@@ -193,7 +193,9 @@ export class IssueImplementationControls{
     const scopeQueue=await QueueStore.open(entry.store);let adoptedScope:ImplementationRequest['adoptedScope'],executorAccount:number;try{const authority=scopeQueue.authority();executorAccount=authority.configuration().profile.executorId;const adoption=authority.forScope(entry.context.scope.id,{item:task,target:entry.target}).currentAdoption;if(!adoption)throw new Error('implementation_scope_adoption_required');const original=authority.inspectRecordedDecision(adoption);if(original.proposal.kind!=='adopt_scope')throw new Error('implementation_scope_adoption_required');adoptedScope={adoption,body:original.proposal.body,bodySha256:hash(canonical(original.proposal.body)),source:original.source.sourceUrl};}finally{scopeQueue.close();}
     const workspaceRequest:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:root,objects:entry.objects,candidate:{kind:'local-git',repository:'local/issue-implementation-source',pr:null,H:entry.H0,B:entry.base,target:entry.target},allowedPaths:entry.allowedPaths,materialPaths:entry.materialPaths,protectedPaths:entry.protectedPaths,contract:goal,testPlan:entry.testPlan,testPlanSha256:entry.testPlanSha256,findings:[],authorization:{source:issue.url+' adopted requirement; actual implement/test permission checked by original authority consumer',allowRepair:true,allowReconcileEnded:false,maxRepairRounds:followup?1:entry.initialRepairRounds??1},demonstrationFixture:entry.demonstrationFixture,generatedDirectories:[],...(entry.materialView?{materialView:entry.materialView}:{}),...(entry.projectFiles?{projectFiles:true as const}:{})};
     const checked=entry.currentCheck?assertWorkCurrent(entry.currentCheck):null,selectedAI=original?original.implementationAI:followup?inheritedAI:checked?checked.binding.implementationAI??undefined:captureImplementationAI(entry.repository);if(selectedAI){const snapshot=parseImplementationAI(selectedAI,entry.repository);if(snapshot.scope.account.id!==executorAccount)throw new Error('ai_settings_outside_project');}
-    const workflowPrompt=original?original.workflowPrompt:followup?inheritedPrompt:entry.workflowPrompt??(entry.projectFiles?(await readCodingWorkflowSource()).prompt('engineering_owner'):undefined);
+    // Legacy standalone catalogs declared the project-tools contract directly.
+    // ProjectWork catalogs must carry the prompt verified in their actual preparation.
+    const workflowPrompt=original?original.workflowPrompt:followup?inheritedPrompt:entry.workflowPrompt??(entry.projectFiles&&!entry.workRequestId?(await readCodingWorkflowSource()).prompt('engineering_owner'):undefined);
     const request:ImplementationRequest={schemaVersion:1,kind:'tongxu-issue-implementation',id:body.requestId,task,adoptedScope,issue:{number:issue.number,body:issue.body,bodySha256:adopted.bodySha256,adjudication:adopted.adjudication},workspaceRequest,...(workflowPrompt?{workflowPrompt}:{}),...((original?original.editProfile:followup?inheritedEdit:'literal-edits-v1')?{editProfile:original?original.editProfile:followup?inheritedEdit:'literal-edits-v1' as const}:{}),...(selectedAI?{implementationAI:selectedAI}:{}),...(continuation?{continuation}:{}),...((original?.origin??work?.origin)?{origin:original?.origin??work?.origin}:{})};
     if(original&&canonical(request)!==canonical(original))throw new Error('implementation_request_id_is_fixed');
     const executorBytes=await regular(entry.config.path);if((JSON.parse(executorBytes.toString()).executionKind??'native_capture')!==entry.executionKind)throw new Error('implementation_executor_kind_mismatch');
@@ -325,7 +327,7 @@ export class IssueImplementationControls{
         }
         q.issueImplementations().problem(id,requestId,'');
         const accepting=()=>{if(!this.accepting)throw new Error('implementation_controller_closing');};
-        let result;try{result=await runIssueImplementation(fixed.path,fixed.sha256,fixed.request,fixed.operationRoot,{refresh,validationDefinition,dispatchGate:handoff?.dispatch,unsent:()=>{accepting();if(firstSend)q.issueImplementations().check(id,requestId,observations);else q.issueImplementations().unsent(id,requestId,observations);},check:effect=>{accepting();q.issueImplementations().check(id,requestId,observations,effect);},dispatch:()=>{if(firstInput)q.issueImplementations().firstInputDispatch(id,requestId,firstInput,observations,proof!);else q.issueImplementations().dispatch(id,requestId,observations);} },...(proof?[{proof,reference:firstInput!}]:[]));}catch(e){if((e as Error).message==='implementation_registered_tests_failed'&&(!fixed.request.workspaceRequest.projectFiles||this.generated.has(id))){const failed=await observeValidationFailure(q.issueImplementations().state(id,requestId));await this.persistValidationFailure(q,id,requestId,failed);if(fixed.request.workspaceRequest.authorization.maxRepairRounds===0){await this.knownFailureSource(q,q.issueImplementations().state(id,requestId));await checkValidationWorkspace(failed,true);const closed=q.issueImplementations().closeValidationFailure(id,requestId,failed);await this.releaseClosedFailure(closed);return closed;}return q.issueImplementations().state(id,requestId);}throw e;}
+        let result;try{result=await runIssueImplementation(fixed.path,fixed.sha256,fixed.request,fixed.operationRoot,{refresh,validationDefinition,dispatchGate:handoff?.dispatch,unsent:()=>{accepting();if(firstSend)q.issueImplementations().check(id,requestId,observations);else q.issueImplementations().unsent(id,requestId,observations);},check:(effect,shared)=>{accepting();this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{if(firstInput)q.issueImplementations().firstInputDispatch(id,requestId,firstInput,observations,proof!);else q.issueImplementations().dispatch(id,requestId,observations);} },...(proof?[{proof,reference:firstInput!}]:[]));}catch(e){if((e as Error).message==='implementation_registered_tests_failed'&&(!fixed.request.workspaceRequest.projectFiles||this.generated.has(id))){const failed=await observeValidationFailure(q.issueImplementations().state(id,requestId));await this.persistValidationFailure(q,id,requestId,failed);if(fixed.request.workspaceRequest.authorization.maxRepairRounds===0){await this.knownFailureSource(q,q.issueImplementations().state(id,requestId));await checkValidationWorkspace(failed,true);const closed=q.issueImplementations().closeValidationFailure(id,requestId,failed);await this.releaseClosedFailure(closed);return closed;}return q.issueImplementations().state(id,requestId);}throw e;}
         const state=q.issueImplementations().complete(id,requestId,result);
         if(result.status==='completed'){const definition=q.tasks().definition(fixed.request.task);q.tasks().observe(definition,await observeTaskWorkspace(definition));}
         for(const resource of fixed.resourceRequests as string[])await resourceAction(entry.store,resource,'record-result','implementer');
@@ -523,7 +525,7 @@ export class IssueImplementationControls{
       const nativeDirectory=join(directory,retry?'native-retry-'+randomUUID():'native');
       const ref={failureSha256:hash(canonical(p.record)),inputSha256:hash(input),definition:definition!,nativeDirectory};
       q.issueImplementations().problem(id,requestId,'');
-      const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{refresh,dispatchGate:handoff?.dispatch,unsent:()=>{},check:effect=>{if(!this.accepting)throw new Error('implementation_controller_closing');q.issueImplementations().check(id,requestId,observations,effect);},dispatch:()=>{
+      const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{refresh,dispatchGate:handoff?.dispatch,unsent:()=>{},check:(effect,shared)=>{if(!this.accepting)throw new Error('implementation_controller_closing');this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{
         q.issueImplementations().reserveValidationCorrection(id,requestId,p,input,definition!,nativeDirectory,observations);
       }},async()=>{
         await checkValidationWorkspace(p,true);await refresh();
@@ -643,6 +645,14 @@ export class IssueImplementationControls{
     const original=await this.endedRepair?.(target,id.slice('supplement-'.length),text,ended.operation,onPublished);
     if(!original||canonical(original)!==canonical(ended))throw new Error('formal_repair_supplement_writer_unresolved');
   }
+  private checkImplementation(q:QueueStore,id:string,requestId:string,observations:OwnerObservation[],effect?:()=>void,sharedWriteTransaction=false){
+    const records=q.issueImplementations();
+    if(sharedWriteTransaction){
+      if(!effect)throw new Error('implementation_dispatch_effect_required');
+      return records.checkInWriteTransaction(id,requestId,observations,effect);
+    }
+    return records.check(id,requestId,observations,effect);
+  }
   private async openPublishedHandoff(ordinary:QueueStore,request:ImplementationRequest){
     const continuation=request.continuation,ended=continuation?.endedRepair;
     if(!continuation||!ended?.published)return;
@@ -659,15 +669,17 @@ export class IssueImplementationControls{
     const formal=sameQueue?ordinary:await QueueStore.open(store);
     const fence=<T>(effect:()=>T)=>formal.formalReviews().publishedHandoffEffect(entry,originalTarget,ended,effect);
     return {
-      dispatch:<T>(record:()=>void,send:()=>T):T=>{
+      dispatch:<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T=>{
         if(formal===ordinary){
           // Commit the durable ordinary intent before the native write. Recheck
           // inside a fresh transaction so the shared queue never nests writes.
           fence(()=>{});
           record();
-          return fence(send);
+          return fence(()=>send(true));
         }
-        return fence(()=>{record();return send();});
+        // Cross-database order: formal before ordinary, for intent and send.
+        // The ordinary intent commits before its final write transaction.
+        return fence(()=>{record();return send(false);});
       },
       close:()=>{if(formal!==ordinary)formal.close();}
     };

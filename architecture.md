@@ -123,7 +123,7 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 初次 Issue 实施沿 `workbench → issue-implementation-controls → 原 TaskRecords / IssueImplementations / authority / resources → issue-implementation`。固定工作区准备、`RepairTools` 的限定写入/预期树与共享宿主提交原语、注册 Docker 测试和原生捕获复用；执行角色是新的 implementer，不调用 finding/repair 循环。测试工具复用 `projectModelTestResult`，核执行健康后只传控制器事实，原日志不进入模型。取消及后续准入区分未来资源定义与实际登记：仅确证未派发的取消终态可无原申请，已有领取/未知/损坏仍沿原资源记录处理。状态与原件留在原队列 operations/events/blobs，没有新队列或批准账本。修改这些共享边界时，除原 repair / resources / authority 外，还核 `tests/project-repair/integration.test.ts` 的正常入口组合和 `tests/w7/github-projects-ui.test.ts` 的项目切换；真实原生验证边界见 [实施说明](docs/issue_implementation.md)。
 
-确证未发的登记沿原固定请求补 bind；已有操作的纯输入准备在原 controller lock 内核原派发、输入、H0 文件/暂存和写者后继续首次发送。`IssueImplementations.unsent` 复用原权限/资源/取消/停止事务检查。普通首次实施和接替首发都先持久化一次派发，再在原队列写事务内复核授权与停止并同步传输。原生/工具/修改或未知占用不进入纯输入准备分支。
+确证未发的登记沿原固定请求补 bind；已有操作的纯输入准备在原 controller lock 内核原派发、输入、H0 文件/暂存和写者后继续首次发送。`IssueImplementations.unsent` 复用原权限/资源/取消/停止事务检查。普通首次实施、接替首发和验证修正先持久化派发，再在原队列写事务内复核授权与停止并同步传输。正式修复接回 H2 同时复核正式审核和普通实施。同库共用最终写事务，分库固定先正式队列、再普通队列。普通派发意图在传输前提交。原生/工具/修改或未知占用不进入纯输入准备分支。
 
 
 ### 正式 PR 外层流程的影响传播
@@ -144,7 +144,9 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 ### 项目首次准备的直接影响面
 
-`workbench → project-work → project-work-preparation → BoundedCodexSession` 只读调查固定 Git 材料；`project-work-store` 保存设置／草案／版本及原请求引用。查看钥匙只请求宿主打开短期 `project-work-owner` 窗口，准确确认后由 `project-work-runtime` 发布并读回真实批准，再编译不可变单条目录交原 `issue-implementation-controls → issue-implementation`。后者及原 QueueStore 仍是派发／权限／资源／报告事实来源。完成回调把完整提交接回真实项目独立分支与成果目录，补充复用原责任，历史仍从原消费者读取。采用上游工作流的 V5 准备从材料清单为项目级工作寻找已有的代表性文件，允许仅新增文件的方案留空可改清单。按文件授权仍从可改清单寻找观察材料。
+`workbench → project-work → project-work-preparation → BoundedCodexSession` 只读调查固定 Git 材料；`project-work-store` 保存设置／草案／版本及原请求引用。查看钥匙只请求宿主打开短期 `project-work-owner` 窗口，准确确认后由 `project-work-runtime` 发布并读回真实批准，再编译不可变单条目录交原 `issue-implementation-controls → issue-implementation`。后者及原 QueueStore 仍是派发／权限／资源／报告事实来源。完成回调把完整提交接回真实项目独立分支与成果目录，补充复用原责任，历史仍从原消费者读取。采用上游工作流的 V5 准备从材料清单为项目级工作寻找已有的代表性文件，允许仅新增文件的方案留空可改清单。按文件授权仍从可改清单寻找观察材料。 实施目录从已核准备捕获取得实际工作流。旧准备可沿原文件范围执行，项目级工具需要兼容准备。授权方式不会替旧准备采用新版提示。
+
+需求双审沿同一项目下的 GitHub Issue 身份保留审核要求，原审核目录按正文与候选分开。返工由原两份交换结论供作者提出同一 Issue 的新正文。本人确认后宿主记录发送意图，更新并读回准确正文，再将 I1 与前版及原报告绑定交两家公司复核。已有 I0 报告保留，准备和实施继续核它们实际消费的正文。
 
 时效恢复沿 `project-work-current` 封存官方零线程／零输入元数据与当前环境、原准备和准确失败前驱。同步门核固定摘要／期限，原实现消费者核权限、来源和占用；不为旧授权增加覆盖器。已知健康失败由原 issued proof 结为原 `failed/H1=null`，先终态／自身claim，后准确lease释放历史，再由 ProjectWork 先核原版本再一次性保存（revision CAS），推进同工作唯一后继；新request／Grant的0轮仅限这次干净H0初始实施，补充仍沿原正常规则。`work-validation-definition` 从受校验 currentCheck 回读同工作原准备，禁止任意路径或跨工作材料。相关改动回归原 ProjectWork/Owner/implementation/Docker fixture、完整结果／补充读取、旧准备与普通repair拒0；活动预览不得调用新的start。
 

@@ -4,7 +4,7 @@ import {promisify} from 'node:util';
 import {canonical} from './comparison.js';
 import type {ProjectChatScope} from './project-chat.js';
 const exec=promisify(execFile);
-type Confirmation={scope:ProjectChatScope;work:string;payload:{version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;purpose?:'validation'};preview:unknown;expiresAt:number;decision:null|'approved'|'declined'};
+type Confirmation={scope:ProjectChatScope;work:string;payload:{version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;purpose?:'validation'|'issue-revision';issueBodySha256?:string};preview:unknown;expiresAt:number;decision:null|'approved'|'declined'};
 /** Read access can request a local prompt, never receive its approval secret.
  * The short-lived, single-use capability goes only to the host's browser. */
 export class ProjectWorkOwner{
@@ -26,4 +26,4 @@ export class ProjectWorkOwner{
   close(){this.pending.clear();}
 }
 
-export const workOwnerPage=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>同序 · 本人确认</title><link rel="stylesheet" href="/app.css"><script src="/project-owner.js" defer></script><main class="owner-confirmation panel"><h1>本人确认这项工作</h1><p>这个窗口由本机同序打开。普通工作台查看链接只能请求确认，不能取得本窗口的批准能力。</p><div id="preview">正在核对准确工作…</div><p class="small">确认后，程序会以已登记 GitHub 账号代发本次准确范围与实施／测试批准，并读回核验。不会因此授权合并、部署、额外计费或重置；模型不能操作本窗口。</p><button id="approve" disabled>确认这份范围并开始</button><button id="decline" class="outline" disabled>暂不批准</button><p id="status" role="status"></p></main></html>`;
+export const workOwnerPage=`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>同序 · 本人确认</title><link rel="stylesheet" href="/app.css"><script src="/project-owner.js" defer></script><main class="owner-confirmation panel"><h1>本人确认这项工作</h1><p>这个窗口由本机同序打开。普通工作台查看链接只能请求确认，不能取得本窗口的批准能力。</p><div id="preview">正在核对准确工作…</div><p id="scope-description" class="small">确认后，程序会以已登记 GitHub 账号代发本次准确范围与实施／测试批准，并读回核验。不会因此授权合并、部署、额外计费或重置；模型不能操作本窗口。</p><button id="approve" disabled>确认这份范围并开始</button><button id="decline" class="outline" disabled>暂不批准</button><p id="status" role="status"></p></main></html>`;

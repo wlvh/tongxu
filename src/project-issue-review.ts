@@ -3,17 +3,19 @@ import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular,exists} from './repair-workspace.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {BoundedCodexSession,readRepairSession} from './repair-native.js';
+import {BoundedCodexSession,projectIssueDraftSchema,readRepairSession} from './repair-native.js';
 import {checkAcpSessionEvents,ExtraCliSession,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
 import {checkCapture} from './live-process.js';
-import {formalReviewSchema,validateFormalReview} from './formal-review-contract.js';
+import {formalReviewSchema,validateFormalReview,type FormalReview} from './formal-review-contract.js';
 import {writeFixed} from './project-work-runtime.js';
 import {safeRelativePath} from './authority-contract.js';
 import {readFormalSource} from './formal-review-material.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
 
-type ReviewMaterial={work:string;repository:string;issue:{number:number;body:string;bodySha256:string;url:string};goal:string;head:string;
+export type IssueRevisionContext={previousBody:string;previousBodySha256:string;proposalSha256:string;correctness:FormalReview;minimality:FormalReview};
+export type ReviewMaterial={work:string;repository:string;issue:{number:number;body:string;bodySha256:string;url:string};goal:string;head:string;
+  revision?:IssueRevisionContext;
   integration?:{previousWorkHead:string;originalBase:string;base:string;tree:string;target:string;diff:string;baseChanges:string;
     registeredTests:unknown;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>};
   additionalSources?:Awaited<ReturnType<typeof readFormalSource>>[]};
@@ -32,6 +34,45 @@ const envelope=(request:ReviewRequest,peer:unknown,material=request.material)=>{
 const read=async(directory:string,name:string)=>regular(join(directory,name),16*1024*1024);
 const rows=(raw:Buffer)=>raw.toString().trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
 const parse=(text:string,material:ReviewMaterial)=>validateFormalReview(JSON.parse(/^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/.exec(text)?.[1]??text),material.head,hash(canonical(material)));
+export const hasIssueAcceptancePlan=(body:string)=>/^#{1,6} 用户视角验收计划\s*\n[\s\S]*\S/m.test(body);
+type RevisionInput={material:ReviewMaterial;correctness:FormalReview;minimality:FormalReview};
+
+export async function readProjectIssueRevision(directory:string,input:RevisionInput){
+  if(!await exists(directory))return null;
+  try{
+    const request=JSON.parse((await read(directory,'request.json')).toString());
+    const author=(await readCodingWorkflowSource()).prompt('issue_author');
+    if(canonical(request)!==canonical({input,author}))throw new Error('project_issue_revision_original_changed');
+    const native=join(directory,'author'),capture=await readRepairSession(native),text=canonical(input);
+    const sent=rows(await read(native,'stdin.ndjson')),starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
+    if(capture.binding.run!==directory||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==hash(canonical(request))||
+       canonical(capture.binding.candidate)!==canonical(subject(input.material))||capture.turns.length!==1||
+       starts.length!==1||starts[0].params.baseInstructions!==author.system||turns.length!==1||
+       canonical(turns[0].params.input)!==canonical([{type:'text',text}])||
+       canonical(turns[0].params.outputSchema)!==canonical(projectIssueDraftSchema))
+      throw new Error('project_issue_revision_original_changed');
+    const result=JSON.parse(capture.turns[0]!.final!.text),body=result.report;
+    if(result.candidateH!==input.material.head||typeof body!=='string'||Buffer.byteLength(body)>64000||
+       !hasIssueAcceptancePlan(body)||hash(body)===input.material.issue.bodySha256)
+      throw new Error('project_issue_revision_invalid');
+    return {state:'ready' as const,body,bodySha256:hash(body),authorSession:capture.binding.sessionId};
+  }catch{return {state:'pending_or_unknown' as const};}
+}
+
+export async function runProjectIssueRevision(directory:string,input:RevisionInput,config:RepairConfig,
+  verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void){
+  const author=(await readCodingWorkflowSource()).prompt('issue_author'),request={input,author},candidate=subject(input.material);
+  await verify();await privateDirectory(directory,true);await writeFixed(join(directory,'request.json'),canonical(request));
+  const session=await BoundedCodexSession.start({
+    executable:config.codexExecutable,directory:join(directory,'author'),operation:directory,candidate,role:'reviewer',
+    system:author.system,inputManifestSha256:hash(canonical(request)),scopeSource:config.scopeSource,
+    arrangementSource:'Read-only Issue author revision using both original exchanged reports',
+    disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
+    timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',beforeTurn:verify,beforeSendSync:admit
+  });
+  onSession(session);
+  try{await session.turn(canonical(input),candidate,projectIssueDraftSchema);}finally{await session.close();}
+}
 function requestedPaths(...reviews:Array<{coverageGaps:string[]}>){
   const paths=[...new Set(reviews.flatMap(review=>review.coverageGaps.filter(gap=>gap.startsWith('source:')).map(gap=>gap.slice(7))))].sort();
   if(paths.length>16||!paths.every(safeRelativePath))throw new Error('project_integration_review_source_request_invalid');

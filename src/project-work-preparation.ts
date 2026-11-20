@@ -178,7 +178,7 @@ export async function readWorkProposal(directory:string,source:FixedRepository){
   const fileScopedProblem=version===5&&!proposal.questions.length&&!observationFits(proposal.allowedPaths)
     ?'project_work_observation_material_limit':null;
   const validationProblem=(proposal.validation.script?workValidationProblem(proposal.validation.script):null)??(!proposal.questions.length&&!observationFits(version===5?proposal.materialPaths:proposal.allowedPaths)?'project_work_observation_material_limit':null);
-  return {proposal,...(fileScopedProblem?{fileScopedProblem}:{}),...(validationProblem?{validationProblem}:{}),proposalDigest:hash(canonical(proposal)),inputSha256:hash(bytes),captureSha256:hash(await regular(join(directory,'native','completed.json'))),ready:result.decision==='confirmed'&&!proposal.questions.length&&!validationProblem,...(version>=2?{preparationVersion:version,validationEnvironment:input.validationEnvironment}:{})};
+  return {proposal,...(version===5?{workflowPrompt:input.workflowPrompt as CodingWorkflowPrompt}:{}),...(typeof input.issue?.body==='string'?{issueBodySha256:hash(input.issue.body)}:{}),...(fileScopedProblem?{fileScopedProblem}:{}),...(validationProblem?{validationProblem}:{}),proposalDigest:hash(canonical(proposal)),inputSha256:hash(bytes),captureSha256:hash(await regular(join(directory,'native','completed.json'))),ready:result.decision==='confirmed'&&!proposal.questions.length&&!validationProblem,...(version>=2?{preparationVersion:version,validationEnvironment:input.validationEnvironment}:{})};
 }
 
 async function readPreparationInput(directory:string,source:FixedRepository){

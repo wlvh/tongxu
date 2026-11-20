@@ -77,6 +77,10 @@ export class IssueImplementations {
     if(terminal)this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(operation,op.generation);
   }
   check(source:string,id:string,observations:OwnerObservation[],effect?:()=>void){return this.transaction(()=>this.checkValue(source,id,observations,effect));}
+  checkInWriteTransaction(source:string,id:string,observations:OwnerObservation[],effect:()=>void){
+    if(!this.db.isTransaction)throw new Error('implementation_dispatch_transaction_required');
+    return this.checkValue(source,id,observations,effect);
+  }
   original(source:string,id:string){return this.fixed(source,id).request;}
   findState(source:string,id:string){
     const recorded=this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind LIKE 'issue_implementation_%' LIMIT 1").get(this.key(source,id));

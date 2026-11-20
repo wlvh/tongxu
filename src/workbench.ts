@@ -410,7 +410,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>4096)throw new Error('project_work_request_limit');chunks.push(Buffer.from(chunk));}
         if(!exactKeys(JSON.parse(Buffer.concat(chunks).toString()),[]))throw new Error('project_work_confirmation_invalid');
         if(url.pathname.endsWith('/decline'))json(res,200,workOwner.decline(capability[1]!));
-        else json(res,202,await workOwner.approve(capability[1]!,async(scope,id,payload)=>{const work=await openProjectWork();if(payload.purpose==='validation')return work.approveValidationMaterial(scope,id,payload);return ai?withAIPreferences(ai.snapshot(scope),()=>work.start(scope,id,payload,true)):work.start(scope,id,payload,true);}));return;
+        else json(res,202,await workOwner.approve(capability[1]!,async(scope,id,payload)=>{const work=await openProjectWork();if(payload.purpose==='issue-revision')return work.publishIssueRevision(scope,id,payload);if(payload.purpose==='validation')return work.approveValidationMaterial(scope,id,payload);return ai?withAIPreferences(ai.snapshot(scope),()=>work.start(scope,id,payload,true)):work.start(scope,id,payload,true);}));return;
       }
       if(url.pathname==='/api/entry'||url.pathname.startsWith('/api/github/')){
         if(!authorized(req)){json(res,401,{error:'viewer_key_required'});return;}
@@ -481,7 +481,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }else json(res,404,{error:'route_not_found'});
           return;
         }
-        const action=/^\/api\/project-work\/([0-9a-f-]{36})\/(prepare|start|receive|continue-first-input|correct-validation|reconcile-validation|recheck|restart-failure|explain|review-issue|integration-preview|integration-verify|integration-review)$/.exec(url.pathname);
+        const action=/^\/api\/project-work\/([0-9a-f-]{36})\/(prepare|start|receive|continue-first-input|correct-validation|reconcile-validation|recheck|restart-failure|explain|review-issue|revise-issue|publish-issue-revision|integration-preview|integration-verify|integration-review)$/.exec(url.pathname);
         if(req.method!=='POST'||!action&&!['/api/project-work/settings','/api/project-work/create','/api/project-work/draft-issue'].includes(url.pathname)){json(res,405,{error:'project_work_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>16384)throw new Error('project_work_request_limit');chunks.push(Buffer.from(chunk));}
@@ -498,6 +498,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           json(res,202,await withAI(()=>work.continueFirstInput(selection,action[1]!,body.requestId)));
         }
         else if(action?.[2]==='review-issue')json(res,202,await withAI(()=>work.reviewIssue(selection,action[1]!,body)));
+        else if(action?.[2]==='revise-issue')json(res,202,await work.reviseIssue(selection,action[1]!,body));
+        else if(action?.[2]==='publish-issue-revision'){
+          const id=action[1]!,preview=await work.issueRevisionConfirmation(selection,id,body);
+          json(res,202,await workOwner.request(selection,id,{version:preview.version,proposalSha256:preview.proposalSha256,
+            issueBodySha256:preview.previousBodySha256,purpose:'issue-revision'},preview));
+        }
         else if(action?.[2]==='reconcile-validation'){
           if(!exactKeys(body,['requestId'])||typeof body.requestId!=='string')throw new Error('project_work_request_invalid');
           const {draft}=await work.detail(selection,action[1]!);

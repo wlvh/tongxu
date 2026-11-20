@@ -66,6 +66,44 @@ export async function applyWorkOwnerProposal(store:string,profile:AuthorityProfi
   const result=await QueueStore.open(store);try{result.authority().apply(sha,observation);}finally{result.close();}
   return sha;
 }
+
+/** The workspace's local Owner capability authorizes one exact Issue body.
+ * A lost PATCH response is resolved only by reading back that body. */
+export async function publishWorkIssueRevision(profile:AuthorityProfile,directory:string,previous:string,body:string,
+  observeBody:()=>Promise<string>,admit:()=>void){
+  const endpoint=`repos/${profile.repository}/issues/${profile.issue}`, intent=join(directory,'publish-intent.json');
+  const expected=canonical({repository:profile.repository,issue:profile.issue,previousBodySha256:hash(previous),bodySha256:hash(body),automaticResend:false});
+  const current=async()=>{
+    const observed=await observeBody();admit();
+    if(observed!==previous&&observed!==body)throw new Error('project_issue_revision_remote_changed');
+    return observed;
+  };
+  const reconcile=async()=>{
+    if((await regular(intent)).toString()!==expected)throw new Error('project_issue_revision_original_changed');
+    if(await current()!==body)throw new Error('project_issue_revision_send_unknown');
+  };
+  if(await exists(intent)){await reconcile();return;}
+  if(await current()===body)return;
+  const binary=await selectGhExecutable(profile.ghExecutable,profile.ghSha256);
+  const gh=async(args:string[])=>{
+    assertGhExecutableUnchanged(binary);
+    if(args.includes('PATCH'))admit();
+    const {stdout}=await exec(binary.realpath,['api','--hostname','github.com',...args],{encoding:'utf8',timeout:30000,maxBuffer:2*1024*1024});
+    return JSON.parse(stdout);
+  };
+  const viewer=await gh(['--method','GET','user']);
+  if(viewer.id!==profile.ownerId||viewer.id!==profile.executorId||!profile.sharedAccountApproval)
+    throw new Error('project_work_owner_identity_not_configured');
+  const payload=join(directory,'publish-body.json');
+  await writeFixed(payload,canonical({body}));
+  if(await current()===body)return;
+  try{await writeFile(intent,expected,{flag:'wx',mode:0o600});}
+  catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;await reconcile();return;}
+  if(await current()===body)return;
+  try{await gh(['--method','PATCH',endpoint,'--input',payload]);}
+  catch{await reconcile();return;}
+  await reconcile();
+}
 /** Import a complete committed result; never copy edited files into the user's
  * checkout. Both the repository ref and the separate result checkout are read
  * back, including when the previous call lost its final receipt. */
