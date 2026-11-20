@@ -88,7 +88,7 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 初次 Issue 实施的受影响组合沿 `tests/project-repair/integration.test.ts` 运行，需上表同一真实 Docker 配置/镜像；包含正常项目 HTTP 入口、原授权/资源、两次合法写入、实际注册测试和宿主 H1，模型为明确程序样例。页面脚本场景在 `tests/w7/github-projects-ui.test.ts`。真实浏览器与正常入口真实 Codex 分开留证，不能以这些组件场景代填。
 
-实施报告的 `candidateH` 固定最初 H0，临时受测提交与宿主 H1 分开。`tests/w5/implementation-native-profile.test.ts` 核单值输出约束、旧捕获兼容，以及错误角色/H0、额外字段和扩大决定范围在发送前拒绝；真实实施/测试/提交和秘书、原负责人组合继续沿 `tests/project-repair/integration.test.ts`，不以该协议组代替真实模型结果。
+实施报告的 `candidateH` 固定最初 H0，临时受测提交与宿主 H1 分开。`tests/w5/implementation-native-profile.test.ts` 核单值输出约束、旧捕获兼容，以及错误角色/H0、额外字段和扩大决定范围在发送前拒绝；真实实施/测试/提交和秘书、原负责人组合继续沿 `tests/project-repair/integration.test.ts`，其中大文件场景核对大于 256 KiB 的无关文件可从工具完整读取，在注册测试中保持字节和执行位，并绑定同一 H1。不以该协议组代替真实模型结果。
 
 项目级文件实施沿原组合场景覆盖旧工具定义的原成果和负责人证明冷读、合法根路径重命名、损坏写入回执的拒绝，以及停止或验证失败后保留未提交的删改名现场。`tests/w5/repair-edits.test.ts` 核工具版本与完整声明、路径回放和未暂存目标观察。`tests/w7/github-projects-ui.test.ts` 核 Issue／PR 详情读到新默认分支后，较早列表响应及前一项目的详情都不能回写该观察。
 
@@ -134,7 +134,7 @@ W2 需真实隔离设施；macOS 显式输出路径应使用真实规范路径�
 
 `formal-workbench` 的 `fix-late-approved` 场景走原工作台路由、Git、SQLite 和双席协议样例。正式修复不改代码时，检查点后的批准可显式交回原实施。用例模拟普通实施边界，检查准确候选、进程原件缺失拒绝、重复点击及原快照保留。
 
-`fix-late-published` 用真实 Git 生成修复提交，通过远端读取和双席协议样例建立本地发布及复审记录，再从项目对话显式接续。Docker 协议样例运行夹具的 Node 验证命令并保留原捕获，普通实施边界使用样例。用例检查旧审批不足以接续、候选退回、写者释放或测试及原生证据缺失、快照保留和重复操作只登记一次。H2 交接另参数化目标替换与撤销无替代：共享／独立队列均在最后发送前拒绝已失效采用，保留原接收者与报告；Owner 页面回归同时核撤销后的空现行授权、历史链接和新目标请求。
+`fix-late-published` 用真实 Git 生成修复提交，通过远端读取和双席协议样例建立本地发布及复审记录，再从项目对话显式接续。Docker 协议样例运行夹具的 Node 验证命令并保留原捕获，普通实施边界使用样例。用例检查旧审批不足以接续、候选退回、写者释放或测试及原生证据缺失、快照保留和重复操作只登记一次。H2 交接另参数化目标替换与撤销无替代：共享／独立队列均在最后发送前拒绝已失效采用，保留原接收者与报告；Owner 页面回归同时核撤销后的空现行授权、历史链接和新目标请求。草稿在被撤销的目标仍生效时打开并编辑。刷新后保留草稿，但禁用保存，直到用户主动重新载入。
 
 同一 formal-round 场景还覆盖真实 AuthorityRecords 在途采用变化：直接 PASS、P2-only、全批反证后新正式 reviewer 三个出口均保留旧报告并等待，重复/冷读不多发；未采用提案及采用不变仍正常结束，发送前采用变化为零输入。formal-review-store 用真实冻结采用材料核新请求，并在已结束阶段/原资源结算后改变采用记录，验证较早的有效检查不能代替最终 PASS 事务的当前性复核；普通 receiver 共存与新候选采集/导入仍沿原场景回归。
 
@@ -159,7 +159,7 @@ W2 需真实隔离设施；macOS 显式输出路径应使用真实规范路径�
 V3准备回归核固定ESM eval/cwd/no-args调用和预算输入绑定；旧完整不兼容require/argv方案仍可读但确认／开始前拒绝。大editable场景以真实Git/Docker使改后总量超过384KiB，保留全部Grant/material写范围，同时小TaskObservation、owner proof、补充／接回可用；改变未被代表观察的获准路径仍由完整树当前性门拒绝。
 
 
-V4准备沿`tests/w5/implementation-native-profile.test.ts`核手写raw JSON正则／反斜杠golden、非法outer JSON、V1—V3完整legacy tuple fixture、live/cold profile双向隔离和交叉元组；通用生产新准备不接受legacy schema。`tests/w7/project-work.test.ts`核旧完整坏inner JSON仍拒绝、原报告／hash只读连续性、源／目标变化和UTF-8的64KiB／512KiB精确边界。原integration新增正常HTTP显式同工作重新准备场景，以真实Docker环境事实、合法旧V3完整捕获、坏内层JSON到V4新proposal，核旧原件不变、零批准／零实施、最近版本不被跳过；固定大文件搜索和UTF-8分段场景还核缺失路径恢复、800,000字节非法查询的有界响应及后续读取。模型及Owner为协议样例，实际真实准备另记。
+V4准备沿`tests/w5/implementation-native-profile.test.ts`核手写raw JSON正则／反斜杠golden、非法outer JSON、V1—V3完整legacy tuple fixture、live/cold profile双向隔离和交叉元组；通用生产新准备不接受legacy schema。`tests/w7/project-work.test.ts`核旧完整坏inner JSON仍拒绝、原报告／hash只读连续性、源／目标变化和UTF-8的64KiB／512KiB精确边界。原integration新增正常HTTP显式同工作重新准备场景，以真实Docker环境事实、合法旧V3完整捕获、坏内层JSON到V4新proposal，核旧原件不变、零批准／零实施、最近版本不被跳过；固定大文件搜索和UTF-8分段场景还核缺失路径恢复、800,000 字节非法查询的有界响应及后续读取，并在接近 768 KiB 时核对完整响应字节累计、回退及原请求捕获。模型及Owner为协议样例，实际真实准备另记。
 
 过期与已结束只读超时恢复沿原 `project-repair` fixtures：旧准备宿主重核零模型／零thread，固定时限和真实元数据；已知健康失败或专用严格只读失败先结清准确原claim与lease历史，同work唯一干净H0后继request/Grant0。覆盖显式新check保留raw-index拒绝、GET不换签、语义flags／坏wire／noop replace永久拒绝、terminal/release/check崩溃冷续、后继0成功及再次失败、普通prepare/repair0拒绝和成功后原补充。模型与Owner为协议程序；Git、HTTP、SQLite和登记Docker实际执行。
 

@@ -105,25 +105,48 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   const bytes=preparationInputBytes(input);
   await writeFile(join(o.directory,'input.json'),bytes,{flag:'wx',mode:0o600});
   const candidate:Candidate={kind:'local-git',repository:'local/project-work-preparation',pr:null,H:o.source.H,B:o.source.H,target:'preparation'},observations:unknown[]=[];let calls=0,total=0,turnStarted:number|null=null;
-  const gate={check,call:async(p:{tool:string;arguments:any;callId:string},before?:()=>void)=>{
+  const limit=768*1024;
+  const charge=(text:string)=>{
+    const size=Buffer.byteLength(text);
+    if(total+size>limit)throw new Error('project_work_preparation_response_budget_exhausted');
+    total+=size;
+  };
+  const gate={check,beforeToolReplay:(result:unknown)=>{
+    // Exact retransmissions keep the original reply but still consume wire bytes.
+    charge((result as {contentItems:[{text:string}]}).contentItems[0].text);
+  },call:async(p:{tool:string;arguments:any;callId:string},before?:()=>void)=>{
     await check();before?.();if(++calls>32)throw new Error('project_work_preparation_tool_limit');let data:unknown;
     if(p.tool==='tongxu_repository_files'&&exactKeys(p.arguments,[]))data=files.map(({path,mode,bytes})=>({path,mode,bytes}));
     else if(p.tool==='tongxu_repository_file'&&p.arguments&&typeof p.arguments.path==='string'&&
       exactKeys(p.arguments,['path',...['startByte','byteCount','contains'].filter(key=>Object.hasOwn(p.arguments,key))]))
       data=await lookupPreparationFile(o.source,files,p.arguments);
     else throw new Error('project_work_preparation_tool_not_allowed');
-    const limit=768*1024,argumentsBytes=Buffer.byteLength(canonical(p.arguments));
-    const base={tool:p.tool,arguments:argumentsBytes<=8192?p.arguments:{},data};
-    const size=Buffer.byteLength(canonical(base));
-    if(total+size<=limit&&size<=limit-1024)total+=size;
-    else{
-      base.arguments={};
-      base.data={unavailable:'preparation_material_budget_remaining',H:o.source.H,remainingDataBytes:limit-total};
-    }
     const elapsedMs=turnStarted===null?null:Math.max(0,Math.floor(performance.now()-turnStarted));
-    const result={...base,remainingTools:32-calls,materialBudget:{limitBytes:limit,usedDataBytes:total,remainingDataBytes:limit-total},timeBudget:{limitMs:o.config.timeoutMs,elapsedMs,remainingMs:elapsedMs===null?null:Math.max(0,o.config.timeoutMs-elapsedMs)}};
-    observations.push(result);await writeFile(join(o.directory,'observations.json'),canonical(observations),{mode:0o600});await check();before?.();
-    return {success:true,contentItems:[{type:'inputText',text:canonical(result)}]};
+    const timeBudget={limitMs:o.config.timeoutMs,elapsedMs,remainingMs:elapsedMs===null?null:Math.max(0,o.config.timeoutMs-elapsedMs)};
+    const encode=(args:unknown,observation:unknown,fallback=false)=>{
+      const payload=(remainingDataBytes:number)=>canonical({tool:p.tool,arguments:args,
+        data:fallback?{unavailable:'preparation_material_budget_remaining',H:o.source.H,remainingDataBytes}:observation});
+      const base=payload(0);
+      const metadata=(used:number,remaining:number)=>canonical({remainingTools:32-calls,
+        materialBudget:{limitBytes:limit,usedDataBytes:used,remainingDataBytes:remaining},timeBudget});
+      const baseBytes=Buffer.byteLength(base)-1; // Drop the closing brace and replace the metadata's opening brace with a comma.
+      const minimum=baseBytes+Buffer.byteLength(metadata(0,0));
+      // Each counter needs at most six digits. At a digit boundary the
+      // serialization can have no exact fixed length. JSON whitespace fills that gap.
+      const maximum=Math.min(minimum+(fallback?15:10),limit-total);
+      for(let size=minimum;size<=maximum;size++){
+        const remaining=limit-total-size, suffix=metadata(total+size,remaining);
+        const extra=fallback?String(remaining).length-1:0;
+        const padding=size-baseBytes-Buffer.byteLength(suffix)-extra;
+        if(padding>=0)return (fallback?payload(remaining):base).slice(0,-1)+','+suffix.slice(1)+' '.repeat(padding);
+      }
+    };
+    const args=Buffer.byteLength(canonical(p.arguments))<=8192?p.arguments:{};
+    const text=encode(args,data)??encode({},null,true);
+    if(text===undefined)throw new Error('project_work_preparation_response_budget_exhausted');
+    observations.push(JSON.parse(text));await writeFile(join(o.directory,'observations.json'),canonical(observations),{mode:0o600});await check();before?.();
+    charge(text);
+    return {success:true,contentItems:[{type:'inputText',text}]};
   }};
   const choice=currentAIChoice('secretary');if(choice&&choice.tool!=='codex')throw new Error('project_work_preparation_codex_required');
   let session:BoundedCodexSession|undefined;

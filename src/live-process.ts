@@ -41,12 +41,12 @@ export class LiveProcess {
   private sequence = 0;
   private serving = Promise.resolve();
   private closing = false;
-  private replies = new Map<string, { request: string; response: unknown }>();
+  private replies = new Map<string, { request: string; response: {id:unknown;result:unknown} }>();
   private acpRequests = new Set<number>();
   private acpResponses = new Set<number>();
   private acpPrompt: number | undefined;
   private pending = new Map<number, { resolve: (x: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
-  constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex') {
+  constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex',private readonly beforeToolReplay?:(result:unknown)=>void) {
     const selected=expected??selectExternalExecutable(command);
     if(selected.configuredPath!==command)throw new Error('external_executable_selection_mismatch');
     assertExternalExecutable(selected);
@@ -94,7 +94,7 @@ export class LiveProcess {
         this.serving = this.serving.then(async () => {
           if (this.closing || this.failure) throw new Error('executor_not_accepting_tools');
           const key = JSON.stringify(m.id), prior = this.replies.get(key), encoded = JSON.stringify(m);
-          if (prior) { if (prior.request !== encoded) throw new Error('conflicting_tool_request_id'); this.send(prior.response); return; }
+          if (prior) { if (prior.request !== encoded) throw new Error('conflicting_tool_request_id'); this.beforeToolReplay?.(prior.response.result); this.send(prior.response); return; }
           const result = await this.onRequest!(m), response = { id: m.id, result };
           this.replies.set(key, { request: encoded, response }); this.send(response);
         }).catch(e => { this.fail(e instanceof Error ? e.message : 'dynamic_tool_failed'); this.send({ id: m.id, error: { code: -32603, message: this.failure } }); });

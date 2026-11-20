@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { hash, privateDirectory } from './snapshot.js';
 import { save } from './live-process.js';
-import { git, gitReadOnly, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, type Grant, type Tree } from './repair-workspace.js';
+import { git, gitReadOnly, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, projectWorkspaceFileLimit, type Grant, type Tree } from './repair-workspace.js';
 import { parsePlan, fingerprint } from './verification.js';
 import { validateDependencies, dependencyDigest } from './sandbox.js';
 import { DockerRuntime, reconcileDocker,type DockerStartGate } from './docker-sandbox.js';
@@ -220,8 +220,8 @@ export async function testProject(workspace: string, directory: string, p: Proje
       directories.add(parent);
     }
     const file=join(parent,filename);
-    if(await exists(file))await regular(file,256*1024);
-    const bytes=await regular(join(workspace,path),256*1024);
+    if(await exists(file))await regular(file,projectWorkspaceFileLimit);
+    const bytes=await regular(join(workspace,path),projectWorkspaceFileLimit);
     if(hash(bytes)!==entry.sha256)throw new Error('project_test_source_changed:'+path);
     await writeFile(file,bytes,{mode:0o600});
     await chmod(file,0o600|(entry.executable??0));
@@ -236,7 +236,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
   for(const [path,entry] of Object.entries(current)){
     const record=tracked.get(path);
     if(!record)throw new Error('project_test_worktree_file_missing_from_candidate:'+path);
-    const bytes=await regular(join(work,path),256*1024);
+    const bytes=await regular(join(work,path),projectWorkspaceFileLimit);
     const object=createHash('sha1').update(Buffer.from(`blob ${bytes.length}\0`)).update(bytes).digest('hex');
     const executable=Boolean((entry.executable??0)&0o100);
     const mode=executable?'100755':'100644';
@@ -251,7 +251,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
       await setupGit(['checkout-index','--force','--ignore-skip-worktree-bits','--prefix='+checkout+'/', '--',...sourcePaths.slice(start,start+32)]);
     for(const path of sourcePaths){
       const file=join(checkout,path);
-      if(hash(await regular(file,256*1024))!==current[path]!.sha256 ||
+      if(hash(await regular(file,projectWorkspaceFileLimit))!==current[path]!.sha256 ||
         Boolean((await lstat(file)).mode&0o100)!==Boolean((current[path]!.executable??0)&0o100))
         throw new Error('project_test_candidate_checkout_mismatch:'+path);
       if(p.projectFiles)await chmod(file,0o600|(current[path]!.executable??0));
@@ -273,7 +273,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
   const executionWork=p.projectFiles?checkout:p.materialView?join(directory,'material-work'):work;
   const separateMount=executionWork!==work;
   if(p.materialView){
-    await mkdir(executionWork,{mode:0o700});for(const [path,entry] of Object.entries(current)){const full=join(executionWork,path);await mkdir(dirname(full),{recursive:true,mode:0o700});await writeFile(full,await regular(join(work,path),256*1024),{mode:0o600});await chmod(full,0o600|(entry.executable??0));}
+    await mkdir(executionWork,{mode:0o700});for(const [path,entry] of Object.entries(current)){const full=join(executionWork,path);await mkdir(dirname(full),{recursive:true,mode:0o700});await writeFile(full,await regular(join(work,path),projectWorkspaceFileLimit),{mode:0o600});await chmod(full,0o600|(entry.executable??0));}
   }
   if(separateMount){
     for(const path of p.generatedDirectories)await mkdir(join(executionWork,path),{recursive:true,mode:0o700});if(fixed.dependencies)await mkdir(join(executionWork,'node_modules'),{mode:0o700});

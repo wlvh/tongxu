@@ -38,21 +38,29 @@ export async function regular(path: string, limit = 1024 * 1024) {
   const st = await lstat(path); if (!st.isFile() || st.nlink !== 1 || st.size > limit) throw new Error('invalid_repair_file');
   const bytes = await readFile(path); if (bytes.length !== st.size) throw new Error('repair_file_changed_during_read'); return bytes;
 }
+export const projectWorkspaceFileLimit = 512 * 1024;
+export const projectWorkspaceTreeLimit = 16 * 1024 * 1024;
 export type Tree = Record<string, { sha256: string; bytes: number; text: string; executable?: number }>;
 export async function tree(workspace: string, project = false): Promise<Tree> {
   if (await realpath(workspace) !== workspace) throw new Error('noncanonical_workspace');
   const result: Tree = Object.create(null);
+  let bytes = 0;
+  const limit = project ? projectWorkspaceTreeLimit : 1024 * 1024;
   const walk = async (sub: string) => {
     for (const name of (await readdir(join(workspace, sub))).sort()) {
       if (!sub && name === '.git') continue;
       const path = sub ? sub + '/' + name : name, full = join(workspace, path), st = await lstat(full);
       if (st.isSymbolicLink() || !/^[A-Za-z0-9_.\/-]+$/.test(path)) throw new Error('unsafe_workspace_entry');
       if (st.isDirectory()) await walk(path);
-      else { const b = await regular(full, 256 * 1024); result[path] = { sha256: hash(b), bytes: b.length, text: new TextDecoder('utf8', { fatal: true }).decode(b), ...(project ? { executable: st.mode & 0o111 } : {}) }; }
+      else {
+        const b = await regular(full, project ? projectWorkspaceFileLimit : 256 * 1024);
+        if ((bytes += b.length) > limit) throw new Error('repair_workspace_limit');
+        result[path] = { sha256: hash(b), bytes: b.length, text: new TextDecoder('utf8', { fatal: true }).decode(b), ...(project ? { executable: st.mode & 0o111 } : {}) };
+      }
       if (Object.keys(result).length > (project ? 2048 : 30)) throw new Error('repair_workspace_limit');
     }
   };
-  await walk(''); if (Buffer.byteLength(JSON.stringify(result)) > (project ? 16 : 1) * 1024 * 1024) throw new Error('repair_workspace_limit'); return result;
+  await walk(''); if (Buffer.byteLength(JSON.stringify(result)) > limit) throw new Error('repair_workspace_limit'); return result;
 }
 export const treeHash = (t: Tree) => hash(JSON.stringify(t));
 export type ProjectFiles = {protectedPaths: string[]};
@@ -115,10 +123,10 @@ export async function checkRepairIndex(workspace:string,operation:string,allowed
     if(h?.mode!=='120000'||v?.length!==1||v[0]!.stage!==0||v[0]!.mode!==h.mode||v[0]!.object!==h.object)throw new Error('repair_preserved_index_requires_explicit_reconciliation');
   }
   const changed=[...new Set([...head.keys(),...staged.keys()])].filter(path=>{const h=head.get(path),v=staged.get(path);return !h||v?.length!==1||v[0]!.stage!==0||v[0]!.mode!==h.mode||v[0]!.object!==h.object;});
-  const blobs:Record<string,string>={},changes=[];let matched=true,total=0;
+  const blobs:Record<string,string>={},changes=[],fileLimit=allowDeletion?projectWorkspaceFileLimit:256*1024;let matched=true,total=0;
   for(const path of changed){const v=staged.get(path)??[],file=current[path];let same=allowDeletion&&!file&&head.has(path)&&v.length===0;
-    if(file){const b=await regular(join(workspace,path),256*1024);if(hash(b)!==file.sha256)throw new Error('repair_index_working_source_changed');const object=createHash('sha1').update(Buffer.from(`blob ${b.length}\0`)).update(b).digest('hex');same=v.length===1&&v[0]!.stage===0&&v[0]!.object===object&&(v[0]!.mode==='100755')===Boolean(file.executable?file.executable&0o100:false);}
-    for(const e of v){if(blobs[e.object])continue;const b=await capture(['cat-file','blob',e.object]);if(b.length>256*1024||(total+=b.length)>16*1024*1024)throw new Error('repair_index_evidence_limit');blobs[e.object]=b.toString('base64');}
+    if(file){const b=await regular(join(workspace,path),fileLimit);if(hash(b)!==file.sha256)throw new Error('repair_index_working_source_changed');const object=createHash('sha1').update(Buffer.from(`blob ${b.length}\0`)).update(b).digest('hex');same=v.length===1&&v[0]!.stage===0&&v[0]!.object===object&&(v[0]!.mode==='100755')===Boolean(file.executable?file.executable&0o100:false);}
+    for(const e of v){if(blobs[e.object])continue;const b=await capture(['cat-file','blob',e.object]);if(b.length>fileLimit||(total+=b.length)>16*1024*1024)throw new Error('repair_index_evidence_limit');blobs[e.object]=b.toString('base64');}
     const accepted=same&&allowedPaths.includes(path);matched&&=accepted;changes.push({path,head:head.get(path)??null,index:v,working:file??null,accepted});
   }
   if(await exists(join(directory,'index.lock'))||!index.equals(await regular(join(directory,'index'),8*1024*1024))||!(await capture(['ls-files','--stage','-z'])).equals(indexRaw)||(await capture(['rev-parse','HEAD'])).toString().trim()!==H)throw new Error('repair_index_changed_during_observation');
@@ -308,7 +316,7 @@ export class RepairTools {
     const calls = join(this.operation, 'calls'); await mkdir(calls, { recursive: true, mode: 0o700 });
     const path = join(calls, p.callId + '.json');
     if (await exists(path)) {
-      const prior = JSON.parse((await regular(path)).toString());
+      const prior = JSON.parse((await regular(path,this.grant.projectFiles?4*1024*1024:undefined)).toString());
       if (JSON.stringify(prior.request) !== JSON.stringify(p) || !prior.response || prior.afterTreeSha256 !== treeHash(current)) throw new Error('duplicate_tool_call_not_reconciled'); return prior.response;
     }
     if (++this.serial > 30) throw new Error('tool_call_budget_exceeded');

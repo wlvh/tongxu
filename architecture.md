@@ -150,6 +150,8 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 `implementation-first-send` 沿原实施控制器的显式动作核对旧元数据捕获，或核对已登记派发但完整通信记录证明未发送首条输入的原请求。后者核对原 writer 交接、已结束的原生进程、未变的工作区和索引，再在原操作锁内复核当前批准与准确输入。选定文件模式沿用原基线，项目文件模式沿用原无基线输入。原 store 追加关联事件并沿用原 claim 和资源；报告与负责人证明共同解析该事件绑定的捕获目录。普通读取只派生资格。传播验证见 `tests/project-repair/integration.test.ts`。
 
+项目实施由 `repair-workspace` 保存完整 UTF-8 文件内容、字节摘要和执行位，`project-repair` 从同一工作树复制并逐项核对测试候选的 Git blob 和模式。项目工作树每个普通文件上限 512 KiB，最多 2,048 个文件，树记录上限 16 MiB。负责人反馈的同步复核采用同样边界。创建及替换工具产出的文件仍限 256 KiB。
+
 共享变动为 selected_files 的完整 Git 稀疏工作树、Docker材料副本与测试树核验、原实施发送前的基线测试、生成目录的当前版本准入以及工作台启动器资源清单。必须回归原 repair/native/authority/resources、project-repair integration、w7 项目切换／秘书／启动器；新增单元／页面测试见 project-work*.test.ts。无第二套执行器或批准账本。能力和部署边界见[首次工作](docs/project_first_use.md)。
 
 `implementation-validation`只读核单次完整原生报告、注册写回执及健康失败Docker原件，固定已知失败；原store登记唯一验证修正，`issue-implementation`在同operation追加一次上下文／测试／提交。`work-validation-definition`核产品准备与准确材料同意，复用原Authority基线来源，不增动作授权。结果／owner proof通过共同capture读取链核新旧原件；失败终态不进入成功补充／接回。
@@ -157,7 +159,7 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 新selected_files任务的TaskDefinition.paths由宿主从固定H选择小代表材料，仅从原allowedPaths选择不超过64KiB的小文件；已有定义原样。TaskObservation仍只承诺其声明路径和完整HEAD/tree，完整当前性另由RepairTools／implementation-owner-feedback及补充前任的全selected树/index/捕获门承担。V3准备显式给出ESM eval/cwd/no argv ABI与分开的材料预算，V1/V2准确分派保持。
 
 
-准备输出V4由`project-work-contract`定义专用proposal对象schema；`repair-native`对live与cold按明确preparation profile及准确prompt/input/schema元组双向隔离，旧V1—V3保持各自字符串解析路径。`project-work`只从ScopedStore取得紧邻版本和固定工作目录，`project-work-preparation`核完整原capture与同source／Issue／goal，追加有界未接受报告数据并在发送前同步核原件。固定 Git 文件搜索／分段观察连同参数和预算元数据受总响应预算约束；超长非法参数只留原捕获，不通过回显撑破响应。它不改原版本或提供执行／材料批准；新proposal仍走原所有验证和Owner门。相关测试沿原project-work／implementation-native-profile及first-use HTTP fixture。
+准备输出V4由`project-work-contract`定义专用proposal对象schema；`repair-native`对live与cold按明确preparation profile及准确prompt/input/schema元组双向隔离，旧V1—V3保持各自字符串解析路径。`project-work`只从ScopedStore取得紧邻版本和固定工作目录，`project-work-preparation`核完整原capture与同source／Issue／goal，追加有界未接受报告数据并在发送前同步核原件。固定 Git 文件搜索／分段观察累计最多 768 KiB，按实际发送的完整响应文本计入参数、预算信息和回退。原生协议重发原回复也计入同一预算。超长非法参数留在原始请求捕获中，剩余预算不足以返回回退时记录失败。它不改原版本或提供执行／材料批准；新proposal仍走原所有验证和Owner门。相关测试沿原project-work／implementation-native-profile及first-use HTTP fixture。
 
 `project-work-current`只采集真实当前官方元数据／环境并封存不可变有限currentCheck，所有新批准与最后派发继续走原Authority／billing消费者。失败接续先以CAS固定唯一前后继，原终态、claim释放及准确lease-history完成后才推进原work版本，不覆盖旧Grant或授权。`implementation-readonly-failure`用运行时签发proof核完整唯一原wire／回执、零禁止效果、结束证明及完整H0/index/flags；独立host失败保留无模型报告含义，普通complete／健康验证失败不放宽。原check的raw变化拒绝与新显式观察分开保存，GET不签proof。
 

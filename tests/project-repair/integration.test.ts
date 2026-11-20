@@ -23,6 +23,7 @@ import {ProjectChat,type SupplementTarget} from '../../src/project-chat.js';
 import type {GitHubReaderFactory} from '../../src/github-projects.js';
 import {canonical} from '../../src/comparison.js';
 import {projectSecretarySchema,BoundedCodexSession,findingSchema} from '../../src/repair-native.js';
+import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {workPreparationInstructionsV3,preparationToolSpecs} from '../../src/project-work-contract.js';
 import {workValidationInvocation,workPreparationBudgets} from '../../src/work-validation-invocation.js';
 import {ProjectWorkStore} from '../../src/project-work-store.js';
@@ -454,6 +455,43 @@ test('selected material implementation preserves full Git history and unselected
  assert.equal((await readFile(join(prepared.operation,'implementer','stdin.ndjson'),'utf8')).includes('UNSELECTED-LARGE-SENTINEL'),false);assert.equal((await readFile(join(prepared.operation,'implementer','stdin.ndjson'),'utf8')).includes('UNSELECTED_LINK_TARGET_SENTINEL'),false);
 });
 
+test('ordinary project implementation reads and preserves an unrelated large executable in the Docker-tested candidate',async t=>{
+ const f=await implementationProject(t),path='unrelated-large.txt',bytes=Buffer.from('界 fixed project data\n'.repeat(14000)),sha256=hash(bytes);
+ assert.ok(bytes.length>256*1024);
+ await writeFile(join(f.objects,path),bytes);await chmod(join(f.objects,path),0o755);
+ const testPath=join(f.objects,'test/normalize.test.mjs');
+ await writeFile(testPath,(await readFile(testPath,'utf8'))+
+   '\nimport {readFileSync,statSync} from "node:fs";import {createHash} from "node:crypto";\n'+
+   'test("preserve unrelated project file",()=>{const p='+JSON.stringify(path)+';assert.equal(createHash("sha256").update(readFileSync(p)).digest("hex"),'+JSON.stringify(sha256)+');assert.equal(statSync(p).mode&0o100,0o100);});\n');
+ await git(f.objects,['add','--',path,'test/normalize.test.mjs']);
+ await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','large unrelated project file']);
+ const script=await readFile(f.config.codexExecutable,'utf8'),read="tool('tongxu_read_file',{path:'src/normalize.mjs'});";
+ assert.ok(script.includes(read));
+ await writeFile(f.config.codexExecutable,script.replace(read,"tool('tongxu_read_file',{path:"+JSON.stringify(path)+"});")
+   .replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'&&!globalThis.largeChecked){"+
+     "if(v.bytes!=="+bytes.length+"||v.sha256!=="+JSON.stringify(sha256)+"||Buffer.byteLength(v.text)!==v.bytes)throw Error('large_file_read_changed');"+
+     "globalThis.largeChecked=true;"+read+"return;}if(stage==='tongxu_read_file'){"));
+ const H=await git(f.objects,['rev-parse','HEAD']),body='Support the optional label fallback.',scope={goals:[body],nonGoals:[],preserve:[],acceptance:['actual tests'],constraints:[]};
+ const request:ImplementationRequest={schemaVersion:1,kind:'tongxu-issue-implementation',id:'large-unrelated',task:'a'.repeat(64),
+   adoptedScope:{adoption:'b'.repeat(64),body:scope,bodySha256:hash(canonical(scope)),source:'fixture'},
+   issue:{number:201,body,bodySha256:hash(body),adjudication:'explicit protocol fixture'},
+   workflowPrompt:(await readCodingWorkflowSource()).prompt('engineering_owner'),
+   workspaceRequest:{...f.request,executionRoot:join(f.root,'large-execution'),candidate:{...f.request.candidate,H,B:H},allowedPaths:[],materialPaths:['README.md'],projectFiles:true}};
+ const prepared=await prepareIssueImplementation(f.configPath,request,request.workspaceRequest.executionRoot);
+ const plan=JSON.parse(await readFile(prepared.plan,'utf8'));
+ const result=await runIssueImplementation(prepared.plan,hash(await readFile(prepared.plan)),request,prepared.operation,
+   {refresh:async()=>{},unsent:()=>{},check:effect=>effect?.(),dispatch:()=>{}});
+ assert.equal(result.status,'completed');if(result.status!=='completed')return;
+ assert.deepEqual(result.changed,['src/normalize.mjs']);assert.equal(result.tests.passed,true);
+ const original=await git(f.objects,['ls-tree',H,'--',path]);
+ assert.match(original,/^100755 blob /);
+ assert.equal(await git(plan.workspace,['ls-tree',result.H1,'--',path]),original);
+ assert.deepEqual(await readFile(join(plan.workspace,path)),bytes);
+ assert.equal(result.testCandidateBinding.candidate.H,result.H1);
+ assert.equal(result.tests.T,await git(plan.workspace,['rev-parse',result.H1+'^{tree}']));
+ assert.equal(result.testCandidateBinding.candidateTree,result.tests.T);
+});
+
 async function firstUseProjectWork(t:TestContext,fault?:string){
  const f=await implementationProject(t);if(fault==='literal-large'){const path=join(f.objects,'src/normalize.mjs'),text=await readFile(path,'utf8');await writeFile(path,text+'\n// padding\n// '+'合成UTF8不可变原文'.repeat(8500));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','synthetic large UTF8 source']);}if(fault==='validation-large'){for(const [path,bytes] of [['src/normalize.mjs',190000],['src/index.mjs',195000]] as Array<[string,number]>){const text=await readFile(join(f.objects,path),'utf8');await writeFile(join(f.objects,path),text+'\n// '+ 'x'.repeat(bytes-Buffer.byteLength(text)-4));}await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','large editable fixture']);}await git(f.objects,['remote','add','origin','https://github.com/fixture/reception.git']);await writeFile(join(f.objects,'unselected-large.txt'),'private unused text '.repeat(fault?.startsWith('project-development')?5:20000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','real repository shape']);for(const name of ['policy-a.md','policy-b.md','policy-c.md'])await writeFile(join(f.objects,name),'Supporting fixed policy. '.repeat(fault==='validation-large'?1500:6000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','bounded read-only policy materials']);
  const proposal={goal:'Preserve trim/default and implement the optional fallback',acceptance:['Blank with Draft returns Draft','Default remains Untitled'],allowedPaths:['validation-large','literal-large'].includes(fault!)?['src/normalize.mjs','src/index.mjs','README.md']:['src/normalize.mjs'],materialPaths:['src/normalize.mjs','src/index.mjs','test/normalize.test.mjs','README.md','policy-a.md','policy-b.md','policy-c.md'],protectedPaths:['test/normalize.test.mjs','policy-a.md','policy-b.md','policy-c.md'],validation:{description:'Actual normalized optional fallback',script:"import assert from 'node:assert/strict';import fs from 'node:fs';import{normalizeLabel}from './src/index.mjs';assert.equal(fs.existsSync('.git'),false);assert.equal(normalizeLabel('  Alpha  '),'Alpha');assert.equal(normalizeLabel(' '),'Untitled');assert.equal(normalizeLabel(' ','Draft'),'Draft');"},questions:[],report:'Protocol preparation read actual source; this is not real model acceptance.'};
@@ -501,6 +539,12 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
    code=code.replace("if(stage==='tongxu_repository_file'){const rejected=", `if(stage==='tongxu_repository_file'){
      const {data:d}=v, path='large-validation.mjs', phase=globalThis.readPhase??0;
      globalThis.readPhase=phase+1;
+     globalThis.readBytes=(globalThis.readBytes??0)+Buffer.byteLength(m.result.contentItems[0].text);
+     const {limitBytes,usedDataBytes,remainingDataBytes}=v.materialBudget;
+     if(usedDataBytes!==globalThis.readBytes||usedDataBytes+remainingDataBytes!==limitBytes||limitBytes!==786432||remainingDataBytes<0)
+       throw Error('preparation_response_budget_mismatch');
+     if(d.unavailable==='preparation_material_budget_remaining'&&d.remainingDataBytes!==remainingDataBytes)
+       throw Error('preparation_fallback_budget_mismatch');
      if(phase===0){if(d.unavailable!=='range_required'||d.H!==context.source.H)throw Error('expected_range_hint');tool('tongxu_repository_file',{path,startByte:0,byteCount:65536});return;}
      if(phase===1){if(d.nextByte!==65535||d.bytes!==65535)throw Error('split_utf8_character');tool('tongxu_repository_file',{path,contains:'界read'});return;}
      if(phase===2){if(d.matches.length!==1||d.matches[0].startByte!==65535||d.matches[0].byteCount!==7)throw Error('expected_exact_search');tool('tongxu_repository_file',{path,...d.matches[0]});return;}
@@ -513,10 +557,19 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
          Object.keys(v.arguments).length||Buffer.byteLength(m.result.contentItems[0].text)>1024))
        throw Error('oversized_search_should_return_bounded_observation');
      if(phase>=5&&!globalThis.budgetSeen){
-       if(d.unavailable==='preparation_material_budget_remaining'){globalThis.budgetSeen=true;tool('tongxu_repository_file',{path:'src/normalize.mjs'});return;}
+       if(d.unavailable==='preparation_material_budget_remaining'){globalThis.budgetSeen=phase;tool('tongxu_repository_file',{path:'src/normalize.mjs'});return;}
        if(phase>18)throw Error('expected_budget_observation');
        tool('tongxu_repository_file',{path,startByte:65542,byteCount:65536});return;
      }
+     if(phase===globalThis.budgetSeen+1){
+       if(d.path!=='src/normalize.mjs'||!d.text)throw Error('small_read_should_fit_after_fallback');
+       tool('tongxu_repository_file',{path,startByte:131078,byteCount:remainingDataBytes-970});return;
+     }
+     if(phase===globalThis.budgetSeen+2){
+       if(!d.text||remainingDataBytes<365||remainingDataBytes>=410)throw Error('expected_near_boundary');
+       tool('tongxu_repository_file',{path,contains:'x'.repeat(800000)});return;
+     }
+     if(d.unavailable!=='preparation_material_budget_remaining'||Object.keys(v.arguments).length)throw Error('expected_bounded_near_limit_fallback');
    }if(stage==='tongxu_repository_file'){const rejected=`);
  }
  if(fault==='project-development'){
@@ -1299,9 +1352,12 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.equal(reads[3].object,await git(f.objects,['rev-parse',H+':large-validation.mjs']));
      assert.equal(reads[3].sha256,hash('界read'));
      assert.equal(reads[5].unavailable,'invalid_text_search');
-     assert.equal(reads.at(-2).unavailable,'preparation_material_budget_remaining');
-     assert.equal(reads.at(-1).path,'src/normalize.mjs');
-     assert.equal(reads.at(-1).H,H);
+     assert.equal(reads.at(-4).unavailable,'preparation_material_budget_remaining');
+     assert.equal(reads.at(-3).path,'src/normalize.mjs');assert.equal(reads.at(-3).H,H);
+     assert.ok(reads.at(-2).text);assert.equal(reads.at(-1).unavailable,'preparation_material_budget_remaining');
+     const raw=(await readFile(join(directory,'native/stdout.ndjson'),'utf8')).trim().split('\n').map(l=>JSON.parse(l));
+     const oversized=raw.filter(m=>m.method==='item/tool/call'&&Buffer.byteLength(m.params.arguments.contains??'')===800000);
+     assert.equal(oversized.length,2);
      await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
      await get('/api/github/projects');
      assert.equal((await get('/api/project-work/'+id)).value.draft.stage,'prepared');

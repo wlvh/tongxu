@@ -9,7 +9,7 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import {messageId} from './message-contract.js';
-import {regular,tree,treeHash,type Tree} from './repair-workspace.js';
+import {regular,tree,treeHash,projectWorkspaceFileLimit,projectWorkspaceTreeLimit,type Tree} from './repair-workspace.js';
 import {readRepairSession} from './repair-native.js';
 import {observeTaskWorkspace,taskGitReadSync,type TaskObservation} from './task-source.js';
 import type {DevelopmentTask} from './task-contract.js';
@@ -64,15 +64,15 @@ export async function readImplementationResult(state:Row){
  * untracked files. Git's working-tree filters and hooks are never executed. */
 function sourceTreeSync(workspace:string):Tree{
  if(realpathSync(workspace)!==workspace)throw new Error('owner_feedback_workspace_changed');
- const result:Tree=Object.create(null);
+ const result:Tree=Object.create(null);let bytes=0;
  const walk=(sub:string)=>{for(const name of readdirSync(join(workspace,sub)).sort()){
   if(!sub&&name==='.git')continue;
   const path=sub?sub+'/'+name:name,full=join(workspace,path),s=lstatSync(full);
   if(s.isSymbolicLink()||!/^[-A-Za-z0-9_.\/]+$/.test(path))throw new Error('owner_feedback_workspace_changed');
   if(s.isDirectory())walk(path);
-  else{if(!s.isFile()||s.nlink!==1||s.size>256*1024||realpathSync(full)!==full)throw new Error('owner_feedback_workspace_changed');const b=readFileSync(full);if(b.length!==s.size)throw new Error('owner_feedback_workspace_changed');result[path]={sha256:hash(b),bytes:b.length,text:new TextDecoder('utf8',{fatal:true}).decode(b),executable:s.mode&0o111};}
+  else{if(!s.isFile()||s.nlink!==1||s.size>projectWorkspaceFileLimit||realpathSync(full)!==full)throw new Error('owner_feedback_workspace_changed');const b=readFileSync(full);if(b.length!==s.size)throw new Error('owner_feedback_workspace_changed');if((bytes+=b.length)>projectWorkspaceTreeLimit)throw new Error('owner_feedback_source_limit');result[path]={sha256:hash(b),bytes:b.length,text:new TextDecoder('utf8',{fatal:true}).decode(b),executable:s.mode&0o111};}
   if(Object.keys(result).length>2048)throw new Error('owner_feedback_source_limit');
- }};walk('');if(Buffer.byteLength(JSON.stringify(result))>16*1024*1024)throw new Error('owner_feedback_source_limit');return result;
+ }};walk('');if(Buffer.byteLength(JSON.stringify(result))>projectWorkspaceTreeLimit)throw new Error('owner_feedback_source_limit');return result;
 }
 function absent(path:string){try{lstatSync(path);return false;}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return true;throw e;}}
 export function assertImplementationOwnerSourceSync(proof:ImplementationOwnerProof){
