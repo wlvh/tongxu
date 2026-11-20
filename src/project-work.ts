@@ -230,7 +230,8 @@ export class ProjectWork{
   async detail(scope:ProjectChatScope,id:string){
     const draft=await this.recover(scope,this.store.get(scope,id));const result=draft.catalog?await this.implementationState(scope,draft):null;
     const diagnostic=async(d:ProjectWorkDraft)=>d.preparation&&!d.preparation.proposal?readWorkPreparationDiagnostic(d.preparation.directory,sourceFor(scope,d)):null;
-    let validationProblem:string|null=null;if(draft.preparation?.proposal&&!draft.catalog){try{validationProblem=(await readWorkProposal(draft.preparation.directory,sourceFor(scope,draft))).validationProblem??null;}catch{}}
+    let validationProblem:string|null=null,fileScopedProblem:string|null=null;
+    if(draft.preparation?.proposal&&!draft.catalog){try{const verified=await readWorkProposal(draft.preparation.directory,sourceFor(scope,draft));validationProblem=verified.validationProblem??null;fileScopedProblem=verified.fileScopedProblem??null;}catch{}}
     const history=[];for(const previous of draft.prior??[]){const old={...draft,...previous};history.push({version:previous.version,delivery:previous.delivery,execution:previous.catalog?await this.implementationState(scope,old):null,preparationDiagnostic:await diagnostic(old)});}
     let validationFailure=null,validationRecovery=null;
     if(draft.catalog&&draft.source&&result?.requests.length){
@@ -243,7 +244,7 @@ export class ProjectWork{
     const integrationReview=preview&&integrationValidation?.state==='tested'?
       await this.integrationReviewState(draft,preview,integrationValidation):null;
     const explanationHead=integrationValidation?.state==='tested'?integrationValidation.H:draft.delivery?.H;
-    return {draft,execution:result,history,validationProblem,issueReview:await this.issueReviewState(scope,draft),
+    return {draft,execution:result,history,validationProblem,fileScopedProblem,issueReview:await this.issueReviewState(scope,draft),
       resultStatus,
       ...(preview?{integrationSource:preview,integrationPreview:await readWorkIntegrationPreview(this.integrationDirectory(draft,preview),preview),
         integrationValidation,integrationReview}:{}),
@@ -484,6 +485,7 @@ export class ProjectWork{
     if(this.active.has(id))return {active:true,alreadyAuthorized:undefined,currentCheckSha256:undefined};if(d.catalog)return {active:undefined,alreadyAuthorized:true,currentCheckSha256:d.currentCheck?.sha256};
     await this.verify(scope);if(!d.currentCheck)captureImplementationAI(scope.repository.fullName);const verified=await readWorkProposal(d.preparation.directory,sourceFor(scope,d)),issue=await this.readIssue(scope,d.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;
     if(verified.validationProblem)throw new Error(verified.validationProblem);
+    if(!b.projectDevelopment&&verified.fileScopedProblem)throw new Error(verified.fileScopedProblem);
     if(verified.validationEnvironment&&verified.validationEnvironment.configurationSha256!==hash(canonical(this.config.verification)))throw new Error('project_work_environment_changed_prepare_again');
     if(!verified.ready||hash(issue.body)!==d.issue.bodySha256||head!==d.preparation.H)throw new Error('project_work_source_changed_prepare_again');
     const profile=workAuthorityProfile(this.config.owner,scope,d.issue.number);if(profile.executorId!==scope.account.id)throw new Error('project_work_owner_identity_not_configured');
@@ -498,6 +500,7 @@ export class ProjectWork{
       if(draft.catalog){const controls=await this.controls(scope);await controls.prepare(draft.source!,{requestId:draft.requestId,issueNumber:draft.issue.number});if(!job.stop)await controls.begin(draft.source!,draft.requestId);return;}
       const verified=await readWorkProposal(draft.preparation!.directory,sourceFor(scope,draft));if(!verified.ready||canonical(verified.proposal)!==canonical(draft.preparation!.proposal))throw new Error('project_work_preparation_changed');
       if(verified.validationProblem)throw new Error(verified.validationProblem);
+      if(!b.projectDevelopment&&verified.fileScopedProblem)throw new Error(verified.fileScopedProblem);
     if(verified.validationEnvironment&&verified.validationEnvironment.configurationSha256!==hash(canonical(this.config.verification)))throw new Error('project_work_environment_changed_prepare_again');
       const issue=await this.readIssue(scope,draft.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;if(hash(issue.body)!==draft.issue.bodySha256||head!==draft.preparation!.H)throw new Error('project_work_source_changed_prepare_again');
       await verifyRepositoryPath(scope,draft.preparation!.repositoryPath);await checkWorkMaterial(sourceFor(scope,draft),verified.proposal);

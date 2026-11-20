@@ -172,10 +172,13 @@ async function readPreparationFinal(directory:string,source:FixedRepository){
 export async function readWorkProposal(directory:string,source:FixedRepository){
   const {bytes,input,version,capture,result}=await readPreparationFinal(directory,source);
   let value;if(version>=4)value=result.proposal;else try{value=JSON.parse(result.report);}catch{throw new Error('project_work_proposal_json_invalid');}
-  const proposal=version>=4?parseWorkPreparationOutput(result,source.H):parseWorkProposal(value);if(result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}await checkWorkMaterial(source,proposal);
-  const fileList=await repositoryFiles(source),observationFits=proposal.allowedPaths.some(path=>fileList.some(f=>f.path===path&&f.bytes<=64*1024));
-  const validationProblem=(proposal.validation.script?workValidationProblem(proposal.validation.script):null)??(!proposal.questions.length&&!observationFits?'project_work_observation_material_limit':null);
-  return {proposal,...(validationProblem?{validationProblem}:{}),proposalDigest:hash(canonical(proposal)),inputSha256:hash(bytes),captureSha256:hash(await regular(join(directory,'native','completed.json'))),ready:result.decision==='confirmed'&&!proposal.questions.length&&!validationProblem,...(version>=2?{preparationVersion:version,validationEnvironment:input.validationEnvironment}:{})};
+  const proposal=version>=4?parseWorkPreparationOutput(result,source.H,version===5):parseWorkProposal(value);if(result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}await checkWorkMaterial(source,proposal);
+  const fileList=await repositoryFiles(source);
+  const observationFits=(paths:string[])=>paths.some(path=>fileList.some(f=>f.path===path&&f.bytes<=64*1024));
+  const fileScopedProblem=version===5&&!proposal.questions.length&&!observationFits(proposal.allowedPaths)
+    ?'project_work_observation_material_limit':null;
+  const validationProblem=(proposal.validation.script?workValidationProblem(proposal.validation.script):null)??(!proposal.questions.length&&!observationFits(version===5?proposal.materialPaths:proposal.allowedPaths)?'project_work_observation_material_limit':null);
+  return {proposal,...(fileScopedProblem?{fileScopedProblem}:{}),...(validationProblem?{validationProblem}:{}),proposalDigest:hash(canonical(proposal)),inputSha256:hash(bytes),captureSha256:hash(await regular(join(directory,'native','completed.json'))),ready:result.decision==='confirmed'&&!proposal.questions.length&&!validationProblem,...(version>=2?{preparationVersion:version,validationEnvironment:input.validationEnvironment}:{})};
 }
 
 async function readPreparationInput(directory:string,source:FixedRepository){

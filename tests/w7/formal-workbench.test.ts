@@ -125,7 +125,7 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  if(revoke){
    const owner=new OwnerControls([f.sources[0]!.id],f.sources);
    const next=await owner.prepare(f.sources[0]!.id,{
-     kind:'goal',scopeVersion:oldScope.scopeVersion+'-next',body:oldScope.body,previousAdoption:f.owner.scope.sha
+     kind:'goal',scopeVersion:oldScope.scopeVersion+'-next',body:oldScope.body,previousAdoption:f.owner.scope.sha,activeAdoption:null
    });
    const proposal=f.owner.a.proposal(next.proposalSha256).proposal;
    assert.equal(proposal.kind,'adopt_scope');

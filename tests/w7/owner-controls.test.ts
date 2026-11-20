@@ -19,7 +19,7 @@ for(const shared of [false,true])test('workbench goal and delegation forms reuse
  const state=async()=>await (await fetch(url.origin+'/api/state',{headers})).json() as any;
  const post=async(body:unknown,action='prepare',id='selected')=>{const r=await fetch(url.origin+'/api/owner-control/'+id+'/'+action,{method:'POST',headers,body:JSON.stringify(body)});return {status:r.status,value:await r.json() as any};};
  const before=f.q.status(),initial=await state();assert.equal(initial.mode,'bounded_owner_proposals');assert.equal(initial.ownerControls[0].currentAdoption,null);assert.deepEqual(f.q.status(),before);assert.equal(await readFile(trace,'utf8'),'');
- const body={goals:['A continues the bounded task'],nonGoals:['No production merge'],preserve:['Keep previous results'],acceptance:['Read the actual final'],constraints:['Subscription only']},request={kind:'goal',scopeVersion:'fixture-scope-next',body,previousAdoption:null};
+ const body={goals:['A continues the bounded task'],nonGoals:['No production merge'],preserve:['Keep previous results'],acceptance:['Read the actual final'],constraints:['Subscription only']},request={kind:'goal',scopeVersion:'fixture-scope-next',body,previousAdoption:null,activeAdoption:null};
  const prepared=await post(request);assert.equal(prepared.status,200);const sha=prepared.value.proposalSha256;assert.equal(f.q.authority().status().scopes.length,0);assert.equal((await post(request)).value.duplicate,true);assert.equal(await readFile(trace,'utf8'),'');
  assert.equal((await post({...request,scopeId:'another'})).status,503);assert.equal((await post(request,'prepare','unselected')).status,503);
  assert.equal((await post({proposalSha256:sha,sourceUrl:'https://github.com/other/repo/issues/7#issuecomment-6200000001'},'apply')).status,503);assert.equal(await readFile(trace,'utf8'),'');
@@ -67,6 +67,14 @@ for(const shared of [false,true])test('workbench goal and delegation forms reuse
  const revokeComment={...c,id:revokeId,node_id:revokeNode,body:revokeText,html_url:revokeUrl},revokeGraph=structuredClone(g);Object.assign(revokeGraph.data.node,{id:revokeNode,fullDatabaseId:String(revokeId),body:revokeText,url:revokeUrl});
  f.q.authority().apply(revokeScope,fixtureOwnerObservation(profile as AuthorityProfile,revokeScope,revokeId,Buffer.from(JSON.stringify(revokeGraph)),Buffer.from(JSON.stringify(revokeComment)),new Date().toISOString()));
  const revoked=await state();assert.equal(revoked.ownerControls[0].currentAdoption,null);assert.equal(revoked.ownerControls[0].currentScope,null);assert.equal(revoked.ownerControls[0].latestAdoption,sha);
+ ui.run("var staleSubmission;const sendOwnerAction=ownerAction;ownerAction=(_entry,_action,body)=>{staleSubmission=body;};");
+ activeGoal.find(n=>n.tag==='form'&&n.attributes.get('aria-label')==='目标请求').onsubmit({preventDefault(){}});
+ const stalePayload=JSON.parse(ui.run("JSON.stringify(staleSubmission);"));
+ assert.equal(stalePayload.activeAdoption,sha);
+ const stale=await post(stalePayload);
+ assert.equal(stale.status,503);assert.equal(stale.value.error,'owner_scope_previous_version_changed');
+ assert.deepEqual((await state()).ownerControls[0].requests,revoked.ownerControls[0].requests);
+ ui.run("ownerAction=sendOwnerAction;");
  ui.run('state='+JSON.stringify(revoked));const revokedView=walk(ui.run("ownerView('goals')"));
  const save=(nodes:any[])=>nodes.find(n=>n.tag==='button'&&n.textContent==='保存目标请求');
  assert.equal(revokedView.find(n=>n.tag==='textarea').value,edited.value);assert.equal(save(revokedView).disabled,true);

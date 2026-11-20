@@ -24,9 +24,16 @@ import type {RepairPlan} from './repair.js';
 type Row=Record<string,any>;
 export type ImplementationRequest={schemaVersion:1;kind:'tongxu-issue-implementation';id:string;task:string;adoptedScope:{adoption:string;body:ScopeBody;bodySha256:string;source:string};issue:{number:number;body:string;bodySha256:string;adjudication:string};workspaceRequest:ProjectRequest;workflowPrompt?:CodingWorkflowPrompt;editProfile?:EditProfile;implementationAI?:ImplementationAI;origin?:ProjectWorkOrigin;continuation?:{logicalOwner:string;originalTarget:{source:string;requestId:string;task:string;operation:string};predecessor:{requestId:string;operation:string;H1:string;resultSha256:string};supplement:{id:string;text:string};amendment?:ReviewedSupplement;endedRepair?:EndedRepairSupplement;history:Array<{requestId:string;operation:string;H0:string;H1:string;sessionId:string;report:Row;supplement?:{id:string;text:string}}>}};
 export type ImplementationGate={refresh():Promise<void>;unsent():void;check(effect?:()=>void):void;dispatch():void;dispatchGate?<T>(record:()=>void,send:()=>T):T;validationDefinition?:unknown};
-function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T):T{
-  if(gate.dispatchGate)return gate.dispatchGate(gate.dispatch,send);
-  gate.dispatch();return send();
+function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
+  if(gate.dispatchGate)return gate.dispatchGate(gate.dispatch,()=>{beforeTransport?.();return send();});
+  gate.dispatch();
+  if(!beforeTransport)return send();
+  // Keep intent durable if transport or the following commit fails. A second
+  // write transaction orders stops and revocations with the synchronous send.
+  let sent:{value:T}|undefined;
+  gate.check(()=>{beforeTransport();sent={value:send()};});
+  if(!sent)throw new Error('implementation_dispatch_effect_not_invoked');
+  return sent.value;
 }
 
 /** The existing fixed-project preparer is used with an empty finding list.
@@ -110,14 +117,13 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     effect=>external.check(effect),()=>external.refresh(),plan.project.materialView?{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]}:undefined,editProfile);
   try{
     const nativeDirectory=firstSend?.reference.nativeDirectory??join(operation,'implementer');
-    const beforeSend=()=>{
-      if(firstSend&&recoveryIndex){
-        assertFixedWorkspaceSnapshot(plan.workspace,plan.candidate.H,initial,recoveryIndex,lease);
-        assertFirstSendFilesSync(firstSend.proof,request.workspaceRequest.executionRoot);
-      }
-      external.check();
+    const verifyFirstSend=()=>{
+      if(!firstSend)return;
+      if(recoveryIndex)assertFixedWorkspaceSnapshot(plan.workspace,plan.candidate.H,initial,recoveryIndex,lease);
+      assertFirstSendFilesSync(firstSend.proof,request.workspaceRequest.executionRoot);
     };
-    session=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate,beforeTurn:()=>external.refresh(),beforeSendSync:beforeSend,dispatchGate:send=>dispatchImplementation(external,send)});
+    const beforeSend=()=>{verifyFirstSend();external.check();};
+    session=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate,beforeTurn:()=>external.refresh(),beforeSendSync:beforeSend,dispatchGate:send=>dispatchImplementation(external,send,firstSend?verifyFirstSend:undefined)});
     await gate.handoff(session.sessionId,'new_implementer_context');
     // This report belongs to its original H0. A test tool may also identify a
     // temporary tested commit; only the host can form the final H1 afterwards.

@@ -1,7 +1,7 @@
 import {implementationEditProfile} from './repair-edits.js';
 import {implementationChoice,implementationTools,verifyImplementationModel} from './implementation-ai.js';
 import {modelChoice,codexThreadChoice,codexTurnChoice,checkMetadataModelRequests} from './ai-execution.js';
-import {lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
+import {existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,realpathSync,renameSync} from 'node:fs';
 import {readdir} from 'node:fs/promises';
 import {join} from 'node:path';
 import {execFile,execFileSync} from 'node:child_process';
@@ -25,12 +25,12 @@ import {assertFixedWorkspaceSnapshot} from './implementation-validation.js';
 import {boundedConfigWarning} from './project-work-current.js';
 import type {RepairPlan} from './repair.js';
 type Row=Record<string,any>;
-export type FirstSendProof={record:Row;input:string;baseline:Row|null;manifest:Row;lease:Lease;currentLease:Lease|null;released:boolean};
+export type FirstSendProof={record:Row;input:string;baseline:Row|null;manifest:Row;lease:Lease;currentLease:Lease|null;released:boolean;retired:Record<string,string>};
 export type FirstSendOrigin={dispatchEvent:number}|{ownerSourceFailureEvent:number};
 const issued=new WeakMap<object,string>();
-const intentSnapshots=new WeakMap<FirstSendProof,{plan:RepairPlan;initial:Tree;index:string;nativePid:number;ownController:boolean;allowed:string[];nativeNames:string[];cleanupFiles:Record<string,string>}>();
+const intentSnapshots=new WeakMap<FirstSendProof,{plan:RepairPlan;initial:Tree;index:string;nativePid:number;ownController:boolean;allowed:string[];nativeNames:string[];cleanupFiles:Record<string,string>;pending?:{path:string;archive:string};retiredRoot:string}>();
 const exec=promisify(execFile),readGit=async(workspace:string,args:string[])=>(await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:8*1024*1024})).stdout.trim();
-const proofDigest=(proof:FirstSendProof)=>hash(canonical({record:proof.record,lease:proof.lease,currentLease:proof.currentLease,released:proof.released}));
+const proofDigest=(proof:FirstSendProof)=>hash(canonical({record:proof.record,lease:proof.lease,currentLease:proof.currentLease,released:proof.released,retired:proof.retired}));
 export function requireFirstSendProof(proof:FirstSendProof){if(issued.get(proof)!==proofDigest(proof)||hash(proof.input)!==proof.record.firstInputSha256||hash(canonical(proof.baseline))!==proof.record.baselineCanonicalSha256||hash(canonical(proof.manifest))!==proof.record.manifestCanonicalSha256)throw new Error('implementation_first_send_proof_required');return proof.record;}
 const json=async(path:string)=>JSON.parse((await regular(path,24*1024*1024)).toString());
 const frames=(b:Buffer)=>{if(!b.length||b.at(-1)!==10)throw new Error('implementation_metadata_partial_frame');return new TextDecoder('utf8',{fatal:true}).decode(b).trim().split('\n').map(l=>JSON.parse(l));};
@@ -84,9 +84,213 @@ function initialThreadWarning(m:Row,threadId:string){
     p.threadId===threadId&&typeof p.message==='string'&&Buffer.byteLength(p.message)<=4096;
 }
 
+const initializePrefix=[
+  {id:1,method:'initialize',params:{clientInfo:{name:'tongxu-controlled-repair',version:'0.1.0'},capabilities:{experimentalApi:true}}},
+  {method:'initialized',params:{}},{id:2,method:'account/read',params:{refreshToken:false}}
+];
+function disabledRemoteControl(m:Row){
+  const p=m.params;
+  return exactKeys(p,['status','serverName','installationId','environmentId'])&&p.status==='disabled'&&p.environmentId===null&&
+    typeof p.serverName==='string'&&p.serverName.length<=256&&typeof p.installationId==='string'&&/^[-A-Za-z0-9]{1,128}$/.test(p.installationId);
+}
+
+async function checkFirstSendLaunch(plan:RepairPlan,native:string,cwd:string,version?:string){
+  const identity=await json(join(native,'executable.json')),launch=await json(join(native,'launch.json'));
+  const args=disabledFeatures.flatMap(n=>['-c',`features.${n}=${n==='code_mode_host'}`]);
+  for(const n of plan.disabledMcpServers)args.push('-c',`mcp_servers.${n}.enabled=false`);
+  args.push('-c','web_search="disabled"','-c','project_doc_max_bytes=0','-c','model_provider="openai"','-c','service_tier="default"','app-server','--listen','stdio://');
+  if(!capturedExternalExecutable(identity.externalSelection,plan.codexExecutable)||identity.externalSelection.sha256!==identity.sha256||
+     identity.externalSelection.realpath!==identity.realpath||version!==undefined&&cliVersion(identity.version,'codex')!==version||
+     identity.path!==plan.codexExecutable||launch.command!==identity.path||launch.cwd!==cwd||canonical(launch.args)!==canonical(args)||
+     canonical(launch.executableSelection??null)!==canonical(identity.externalSelection??null))
+    throw new Error('implementation_first_send_launch_changed');
+  return launch;
+}
+
+async function checkFirstSendHandoff(path:string,sessionId:string,grant:Row,lease:Lease,initial:Tree){
+  if(canonical(await json(path))!==canonical({from:'trusted-preparer',to:sessionId,sessionContinuity:'new_implementer_context',
+    grant,lease,verifiedTreeSha256:treeHash(initial),backgroundCommands:'none-active-in-managed-workspace'}))
+    throw new Error('implementation_first_send_intent_changed');
+}
+
+async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:Row,grant:Row,lease:Lease,
+  native:string,cwd:string,handoffPath:string,failurePath:string,hasIntent:boolean,ownerFailure:boolean,
+  baseline:Row|null,baselineInput:string|null,validationDefinition:unknown){
+  const op=fixed.operationRoot,fenced=hasIntent||ownerFailure;
+  if((hasIntent||ownerFailure)&&!await exists(join(native,'capture-status.json')))throw new Error('implementation_first_send_capture_incomplete');
+  await checkCapture(native);
+  const read=(n:string)=>json(join(native,n)),binding=await read('binding.json'),exit=await read('exit.json'),processRecord=await read('process.json'),thread=await read('thread.json'),configuration=await read('effective-config.json');
+  checkConfig(configuration.config,true);
+  const ended=hasIntent
+    ? processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at))&&
+      (Number.isInteger(exit.code)&&exit.signal===null||exit.code===null&&/^SIG[A-Z0-9]+$/.test(exit.signal))
+    : exit.code===0&&exit.signal===null&&(!ownerFailure||processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at)));
+  if(!ended||processState(processRecord.pid)!=='ended'||binding.role!=='implementer'||binding.scopeSource!==plan.scopeSource||binding.arrangementSource!=='Explicit Issue implementation; one new bounded implementer context; no finding or native resume'||binding.run!==op||binding.sourceKind!==(plan.executionKind??'native_capture')||binding.workspace!==cwd||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256||binding.promptSha256!==hash(manifest.prompt.system)||canonical(binding.turnIds)!=='[]'||canonical(await read('reconciled-tools.json'))!=='[]')throw new Error('implementation_first_send_metadata_changed');
+  const nativeNames=await readdir(native);
+  if(nativeNames.some(n=>n==='completed.json'||n.startsWith('tool-host-')||n==='native-tool-transports.json'||
+    n.startsWith('turn-')&&(!hasIntent||n!=='turn-1-intent.json')||
+    !hasIntent&&n==='inputs.json'||!fenced&&n==='native-boundary-failure.json'))throw new Error('implementation_first_send_input_possible');
+  if(hasIntent||ownerFailure){
+    const known=['binding.json','capture-status.json','effective-config.json','executable.json','exit.json',
+      'expected-requests.json','inputs.json','launch.json','model-choice.json','native-boundary-failure.json',
+      'process.json','reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json',
+      'tool-host.json','turn-1-intent.json'];
+    if(nativeNames.some(name=>name!=='workspace'&&(!known.includes(name))))
+      throw new Error('implementation_first_send_input_possible');
+  }
+  const selected=implementationChoice(fixed.request,plan,manifest),model=selected?modelChoice(selected):undefined;
+  const sent=frames(await regular(join(native,'stdin.ndjson'))),received=frames(await regular(join(native,'stdout.ndjson')));checkMetadataModelRequests(sent);
+  let id=2;const request=(method:string,params:any)=>({id:++id,method,params});
+  const expected=[...initializePrefix,request('config/read',{includeLayers:false,cwd}),request('account/rateLimits/read',{}),
+    ...(model?sent.filter(m=>m.method==='model/list').map(m=>request('model/list',m.params)):[]),
+    request('thread/start',{...codexThreadChoice(model),cwd,ephemeral:true,approvalPolicy:'never',sandbox:'read-only',
+      baseInstructions:manifest.prompt.system,developerInstructions:boundedRoleDeveloperInstructions,
+      dynamicTools:implementationTools(fixed.request,plan,manifest),environments:[],selectedCapabilityRoots:[],runtimeWorkspaceRoots:[cwd]})];
+  const threadRequestId=id;
+  const freshUsage=hasIntent||ownerFailure&&sent.length===expected.length+1;
+  if(freshUsage)expected.push(request('account/rateLimits/read',{}));
+  const expectedRequests=await read('expected-requests.json');
+  let input=baselineInput;
+  const hasHandoff=await exists(handoffPath);
+  if(hasIntent||ownerFailure&&hasHandoff)
+    await checkFirstSendHandoff(handoffPath,binding.sessionId,grant,lease,initial);
+  if(ownerFailure){
+    const reason='owner_original_source_unavailable';
+    if(canonical(await json(failurePath))!==canonical({reason,originalFilesPreserved:true,automaticRetry:false})||
+       (hasHandoff?canonical(await read('native-boundary-failure.json'))!==canonical({reason,stage:'turn_rejected',turnIds:[]})
+         :freshUsage||nativeNames.includes('native-boundary-failure.json')))
+      throw new Error('implementation_first_send_operation_not_metadata');
+    input=implementationFirstInput(fixed.request,plan,initial,null,validationDefinition);
+  }
+  if(hasIntent){
+    const [saved,...other]=await read('inputs.json'),schema=implementationOutputSchema(plan.candidate.H);
+    const intent=await read('turn-1-intent.json');
+    if(!saved||other.length||typeof saved.input!=='string'||canonical(saved.subjectCandidate)!==canonical(plan.candidate)||
+       canonical(saved.schema)!==canonical(schema)||canonical(intent)!==canonical({subjectCandidate:plan.candidate,inputSha256:hash(saved.input),status:'send_registered'}))
+      throw new Error('implementation_first_send_intent_changed');
+    const {validationDefinition}=JSON.parse(saved.input.slice(saved.input.lastIndexOf('\n')+1));
+    if(saved.input!==implementationFirstInput(fixed.request,plan,initial,baseline,validationDefinition))
+      throw new Error('implementation_first_send_intent_changed');
+    input=saved.input;
+    const attempted={id:id+1,method:'turn/start',params:{threadId:binding.threadId,input:[{type:'text',text:input}],approvalPolicy:'never',sandboxPolicy:{type:'readOnly',networkAccess:false},...codexTurnChoice(model),outputSchema:schema}};
+    if(canonical(expectedRequests)!==canonical(expected)&&canonical(expectedRequests)!==canonical([...expected,attempted]))
+      throw new Error('implementation_first_send_intent_changed');
+    if(nativeNames.includes('native-boundary-failure.json')&&canonical(await read('native-boundary-failure.json'))!==canonical({reason:'executor_closed',stage:'turn_rejected',turnIds:[]}))
+      throw new Error('implementation_first_send_input_possible');
+  }
+  const replies=new Map<number,any>(),accountUpdates:Row[]=[];
+  if(canonical(sent)!==canonical(expected)||!hasIntent&&canonical(expectedRequests)!==canonical(expected))throw new Error('implementation_first_send_metadata_unknown');
+  for(const m of received){
+    if(ownerFailure&&(m.method==='configWarning'||m.method==='warning')){
+      if(!(m.method==='configWarning'?boundedConfigWarning(m):initialThreadWarning(m,binding.threadId)))
+        throw new Error('implementation_first_send_metadata_unknown');
+      continue;
+    }
+    if(Object.hasOwn(m,'id')){if(m.method||!Number.isSafeInteger(m.id)||m.id<1||m.id>id||replies.has(m.id)||!Object.hasOwn(m,'result')||Object.hasOwn(m,'error'))throw new Error('implementation_first_send_metadata_unknown');replies.set(m.id,m.result);}else if(m.method==='thread/started'){if(canonical(m.params?.thread)!==canonical(thread.thread))throw new Error('implementation_first_send_metadata_unknown');}else if(m.method==='thread/status/changed'){if(m.params?.threadId!==binding.threadId||m.params?.status?.type!=='idle')throw new Error('implementation_first_send_metadata_unknown');}else if(m.method==='account/updated'){if(!exactKeys(m.params,['authMode','planType']))throw new Error('implementation_first_send_metadata_unknown');accountUpdates.push(m.params);}else if(m.method==='remoteControl/status/changed'){if(!disabledRemoteControl(m))throw new Error('implementation_first_send_metadata_unknown');}else if(m.method!=='account/rateLimits/updated')throw new Error('implementation_first_send_metadata_unknown');}
+  const t=thread.thread;
+  if(accountUpdates.some(p=>p.authMode!=='chatgpt'||p.planType!==replies.get(2)?.account?.planType)||replies.size!==id||replies.get(2)?.account?.type!=='chatgpt'||replies.get(4)?.ordinaryUsageAllowed!==true||canonical(replies.get(3))!==canonical(configuration)||freshUsage&&replies.get(id)?.ordinaryUsageAllowed!==true||canonical(replies.get(threadRequestId))!==canonical(thread)||t?.id!==binding.threadId||t?.sessionId!==binding.sessionId||t?.cwd!==cwd||t?.cliVersion!==resultCliVersion(binding)||t?.parentThreadId!=null||t?.forkedFromId!=null||thread.approvalPolicy!=='never'||thread.sandbox?.type!=='readOnly'||thread.sandbox.networkAccess!==false||thread.modelProvider!=='openai'||thread.cwd!==cwd)throw new Error('implementation_first_send_metadata_changed');
+  await verifyImplementationModel(fixed.request,plan,manifest,native,true);
+  for(const path of thread.instructionSources??[]){const ref=plan.allowedInstructionSources.find(x=>x.path===path);if(!ref||hash(await regular(path))!==ref.sha256)throw new Error('implementation_first_send_instructions_changed');}
+  await checkFirstSendLaunch(plan,native,cwd,resultCliVersion(binding));
+  return {input,nativeNames:nativeNames.sort(),nativePid:processRecord.pid};
+}
+
+async function readUnsentReplacement(fixed:Row,plan:RepairPlan,initial:Tree,manifest:Row,grant:Row,
+  lease:Lease,directory:string,definition:unknown){
+  const native=join(directory,'native'),cwd=join(fixed.operationRoot,'first-input/native/workspace');
+  const failure=join(directory,'failure.json'),handoff=join(fixed.operationRoot,'handoff-'+lease.generation+'-1.json');
+  if(!controllerEnded(lease,false)||canonical((await readdir(directory)).sort())!==canonical(['failure.json','native']))
+    throw new Error('implementation_first_send_checkpoint_changed');
+  const files:Record<string,string>={};
+  let bytes=0;
+  for(const name of await readdir(native)){
+    if(name==='workspace')continue;
+    const file=await regular(join(native,name),4*1024*1024);
+    if((bytes+=file.length)>8*1024*1024)throw new Error('implementation_first_send_evidence_limit');
+    files['native/'+name]=hash(file);
+  }
+  const reason=(await json(failure)).reason;
+  if(reason==='owner_original_source_unavailable'){
+    await readUnsentThread(fixed,plan,initial,manifest,grant,lease,native,cwd,handoff,failure,false,true,null,null,definition);
+  }else{
+    const required=['capture-status.json','executable.json','exit.json','expected-requests.json','launch.json','process.json','stderr.txt','stdin.ndjson','stdout.ndjson'];
+    if(reason!=='executor_rpc_error'||await exists(handoff)||
+       Object.keys(files).some(name=>!required.includes(name.slice('native/'.length))&&name!=='native/tool-host.json')||
+       required.some(name=>!Object.hasOwn(files,'native/'+name))||
+       canonical(await json(failure))!==canonical({reason,originalFilesPreserved:true,automaticRetry:false}))
+      throw new Error('implementation_first_send_checkpoint_changed');
+    await checkCapture(native);
+    const proc=await json(join(native,'process.json')),exit=await json(join(native,'exit.json'));
+    if(proc.status!=='spawn_attempted'||processState(proc.pid)!=='ended'||exit.code!==0||exit.signal!==null||!Number.isFinite(Date.parse(exit.at)))
+      throw new Error('implementation_first_send_checkpoint_changed');
+    const launch=await checkFirstSendLaunch(plan,native,cwd);
+    if(launch.status!=='launch_registered'||!Number.isFinite(Date.parse(launch.startedAt))||Date.parse(exit.at)<Date.parse(launch.startedAt))
+      throw new Error('implementation_first_send_launch_changed');
+    const sent=frames(await regular(join(native,'stdin.ndjson'))),received=frames(await regular(join(native,'stdout.ndjson')));
+    const replies=received.filter(m=>Object.hasOwn(m,'id')),init=replies[0],account=replies[1];
+    if(canonical(sent)!==canonical(initializePrefix)||canonical(await json(join(native,'expected-requests.json')))!==canonical(sent)||
+       replies.length!==2||!exactKeys(init,['id','result'])||init.id!==1||!init.result||typeof init.result!=='object'||
+       !exactKeys(account,['id','error'])||account.id!==2||!exactKeys(account.error,['code','message'])||
+       account.error.code!==-32603||typeof account.error.message!=='string'||!account.error.message||Buffer.byteLength(account.error.message)>4096||
+       received.some(m=>!Object.hasOwn(m,'id')&&!(m.method==='configWarning'&&boundedConfigWarning(m)||m.method==='remoteControl/status/changed'&&disabledRemoteControl(m))))
+      throw new Error('implementation_first_send_metadata_unknown');
+  }
+  files['failure.json']=hash(await regular(failure));
+  for(const [name,sha] of Object.entries(files))assertEvidenceFile(join(directory,name),sha);
+  assertNativeFileSet(native,Object.keys(files).filter(name=>name.startsWith('native/')).map(name=>name.slice('native/'.length)));
+  return files;
+}
+
+function evidenceNames(dir:string){
+  const stat=lstatSync(dir);
+  if(!stat.isDirectory()||realpathSync(dir)!==dir)throw new Error('implementation_first_send_original_changed');
+  return readdirSync(dir).sort();
+}
+function assertNativeFileSet(native:string,files:string[]){
+  if(canonical(evidenceNames(native))!==canonical([...files,'workspace'].sort())||evidenceNames(join(native,'workspace')).length)
+    throw new Error('implementation_first_send_original_changed');
+}
+function assertEvidenceFile(path:string,sha:string){
+  const stat=lstatSync(path);
+  if(!stat.isFile()||stat.nlink!==1||stat.size>24*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)
+    throw new Error('implementation_first_send_original_changed');
+}
+function assertRetiredAttempts(op:string,root:string,files:Record<string,string>,pending?:{path:string;archive:string}){
+  const directory=join(op,'first-input-history'),names=new Set<string>();
+  for(const path of Object.keys(files)){
+    if(path.startsWith('operation/first-input-history/'))names.add(path.split('/')[2]!);
+  }
+  const expected=[...names].filter(n=>join(directory,n)!==pending?.archive).sort();
+  if(canonical(existsSync(directory)?evidenceNames(directory):[])!==canonical(expected))
+    throw new Error('implementation_first_send_original_changed');
+  for(const name of names){
+    const archive=join(directory,name),attempt=pending?.archive===archive?pending.path:archive;
+    const prefix='operation/first-input-history/'+name+'/native/';
+    if(canonical(evidenceNames(attempt))!==canonical(['failure.json','native']))
+      throw new Error('implementation_first_send_original_changed');
+    assertNativeFileSet(join(attempt,'native'),Object.keys(files).filter(key=>key.startsWith(prefix)).map(key=>key.slice(prefix.length)));
+  }
+  for(const [path,sha] of Object.entries(files)){
+    const archivePath=join(root,path);
+    assertEvidenceFile(pending&&archivePath.startsWith(pending.archive+'/')?join(pending.path,archivePath.slice(pending.archive.length+1)):archivePath,sha);
+  }
+}
+
+/** Keep all original bytes at their new archival location before releasing the
+ * replacement lease. The rename is a single step, including on cold recovery. */
+export function retainFirstSendReplacement(proof:FirstSendProof,root:string){
+  requireFirstSendProof(proof);
+  const snapshot=intentSnapshots.get(proof),pending=snapshot?.pending;
+  if(!snapshot||!pending)return;
+  assertRetiredAttempts(proof.record.operationRoot,root,proof.retired,pending);
+  if(!existsSync(snapshot.retiredRoot))mkdirSync(snapshot.retiredRoot,{mode:0o700});
+  if(existsSync(pending.archive))throw new Error('implementation_first_send_checkpoint_changed');
+  renameSync(pending.path,pending.archive);
+}
+
 /** Verify metadata and the complete transported prefix, then bind the exact
  * original dispatch. A prepared request in the contract is not a wire frame. */
-export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownController=false,checkpoint?:Row,validationDefinition?:unknown):Promise<FirstSendProof>{
+export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownController=false,checkpoint?:Row,validationDefinition?:unknown,recordedRetired?:Record<string,string>):Promise<FirstSendProof>{
   const op=fixed.operationRoot,native=join(op,'implementer'),root=fixed.request.workspaceRequest.executionRoot;
   const hasIntent=await exists(join(native,'turn-1-intent.json'));
   const ownerFailure='ownerSourceFailureEvent' in origin;
@@ -104,10 +308,15 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
      data.controllerPid!==null&&lease.controllerPid!==data.controllerPid||
      !controllerEnded(lease,hasIntent&&ownController))throw new Error('implementation_original_controller_active_or_unknown');
   const handoffName='handoff-'+lease.generation+'-1.json',failure=await exists(join(op,'failure.json'));
-  const followup=join(op,'first-input'),history=join(op,'ownership-history');
+  const followup=join(op,'first-input'),history=join(op,'ownership-history'),retiredRoot=join(op,'first-input-history');
+  const hasRetired=await exists(retiredRoot),hasFollowup=await exists(followup);
+  const retired:Record<string,string>={},successors=new Map<string,Lease>();
+  let pending:{path:string;archive:string}|undefined;
+  const hasPending=hasFollowup&&(await readdir(followup)).length>0;
   if(checkpoint){
     if(checkpoint.proofSha256!==hash(canonical(checkpoint.proof))||canonical(checkpoint.proof.lease)!==canonical(lease)||
-       checkpoint.nativeDirectory!==join(followup,'native')||await exists(followup)&&(await readdir(followup)).length)
+       checkpoint.nativeDirectory!==join(followup,'native')||(hasRetired||hasPending)&&
+       (!ownerFailure||!released||checkpoint.replacementDispatchGuard!=='v1'))
       throw new Error('implementation_first_send_checkpoint_changed');
     const releaseName=lease.generation+'-released.json',lockName=lease.generation+'-lock.json';
     const outcome=hasIntent?'verified_unstarted_dispatch':'verified_unstarted_metadata';
@@ -116,7 +325,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
     if(released&&canonical(earlier)!==canonical([lockName,releaseName].sort())||
        !released&&names.length&&canonical(names)!==canonical([releaseName])||
        currentLease&&released&&(checkpoint.replacementDispatchGuard!=='v1'||!fixedLease(currentLease,op)||
-         !await exists(followup)||processState(currentLease.controllerPid)!=='ended'))throw new Error('implementation_first_send_checkpoint_changed');
+         (!hasFollowup&&!hasRetired)||processState(currentLease.controllerPid)!=='ended'))throw new Error('implementation_first_send_checkpoint_changed');
     const readHistory=async(name:string)=>{
       const bytes=await regular(join(history,name)),value=JSON.parse(bytes.toString());
       cleanupFiles[join(history,name)]=hash(bytes);
@@ -134,6 +343,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
       if(checkpoint.replacementDispatchGuard!=='v1'||!fixedLease(next,op)||name!==next.generation+'-released.json'||
          value.outcome!=='verified_unstarted_replacement'||!Number.isFinite(Date.parse(value.at)))
         throw new Error('implementation_first_send_checkpoint_changed');
+      successors.set(next.generation,next);
       const afterName=next.generation+'-lock.json';
       if(next.generation===currentLease?.generation&&!successorNames.includes(afterName)){
         if(canonical(next)!==canonical(currentLease))throw new Error('implementation_first_send_checkpoint_changed');
@@ -142,86 +352,39 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
     }
     if(Object.keys(cleanupFiles).length!==names.length)throw new Error('implementation_first_send_checkpoint_changed');
   }
-  const allowed=['attempt-1','implementer','initial-tree.json','input-manifest.json',...(failure?['failure.json']:[]),...(fenced?[handoffName]:[]),
-    ...(checkpoint&&await exists(history)?['ownership-history']:[]),...(checkpoint&&await exists(followup)?['first-input']:[])].sort();
+  if(released&&currentLease)successors.set(currentLease.generation,currentLease);
+  const archivedNames=hasRetired?await readdir(retiredRoot):[];
+  if(hasPending&&(!currentLease||!released||archivedNames.includes(currentLease.generation)))
+    throw new Error('implementation_first_send_checkpoint_changed');
+  const retainedHandoffs:string[]=[];
+  const observeAttempt=async(name:string,directory:string)=>{
+    const next=successors.get(name);
+    if(!next)throw new Error('implementation_first_send_checkpoint_changed');
+    const files=await readUnsentReplacement(fixed,plan,initial,manifest,grant,next,directory,validationDefinition);
+    for(const [file,sha] of Object.entries(files))retired['operation/first-input-history/'+name+'/'+file]=sha;
+    const handoff='handoff-'+name+'-1.json',path=join(op,handoff);
+    if(await exists(path)){retainedHandoffs.push(handoff);retired['operation/'+handoff]=hash(await regular(path));}
+  };
+  for(const name of archivedNames)await observeAttempt(name,join(retiredRoot,name));
+  if(recordedRetired&&Object.entries(retired).some(([name,sha])=>recordedRetired[name]!==sha))
+    throw new Error('implementation_first_send_original_changed');
+  if(hasPending){
+    const generation=currentLease!.generation;
+    pending={path:followup,archive:join(retiredRoot,generation)};
+    await observeAttempt(generation,followup);
+  }
+  if(recordedRetired&&Object.entries(recordedRetired).some(([name,sha])=>retired[name]!==sha))
+    throw new Error('implementation_first_send_original_changed');
+  const allowed=['attempt-1','implementer','initial-tree.json','input-manifest.json',...(failure?['failure.json']:[]),...(hasIntent||ownerFailure&&await exists(join(op,handoffName))?[handoffName]:[]),
+    ...(checkpoint&&await exists(history)?['ownership-history']:[]),...(checkpoint&&hasFollowup?['first-input']:[]),...(checkpoint&&hasRetired?['first-input-history']:[]),...retainedHandoffs].sort();
   if(!hasIntent&&(!failure||!ownerFailure&&!data.baseline)||canonical((await readdir(op)).sort())!==canonical(allowed)||
      (await readdir(join(op,'attempt-1'))).length||!data.baseline&&(await readdir(root)).some(n=>n.startsWith('preflight-tests-')))
     throw new Error('implementation_first_send_operation_not_metadata');
   const index=fenced||checkpoint?hash(await regular(join(plan.workspace,'.git/index'),8*1024*1024)):'';
   const files:Record<string,string>={};let total=0;
-  const seal=async(dir:string)=>{for(const e of await readdir(dir,{withFileTypes:true})){if(dir===root&&e.name==='workspace')continue;const path=join(dir,e.name);if(e.isSymbolicLink())throw new Error('implementation_first_send_unsafe_evidence');if(checkpoint&&(path===history||path===followup))continue;if(e.isDirectory())await seal(path);else{const b=await regular(path,24*1024*1024);total+=b.length;if(total>48*1024*1024)throw new Error('implementation_first_send_evidence_limit');files[path.slice(root.length+1)]=hash(b);}}};await seal(root);
-  if(fenced&&!await exists(join(native,'capture-status.json')))throw new Error('implementation_first_send_capture_incomplete');
-  await checkCapture(native);
-  const read=(n:string)=>json(join(native,n)),binding=await read('binding.json'),exit=await read('exit.json'),processRecord=await read('process.json'),identity=await read('executable.json'),launch=await read('launch.json'),thread=await read('thread.json'),configuration=await read('effective-config.json');
-  checkConfig(configuration.config,true);
-  const ended=hasIntent
-    ? processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at))&&
-      (Number.isInteger(exit.code)&&exit.signal===null||exit.code===null&&/^SIG[A-Z0-9]+$/.test(exit.signal))
-    : exit.code===0&&exit.signal===null&&(!ownerFailure||processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at)));
-  if(!ended||processState(processRecord.pid)!=='ended'||binding.role!=='implementer'||binding.scopeSource!==plan.scopeSource||binding.arrangementSource!=='Explicit Issue implementation; one new bounded implementer context; no finding or native resume'||binding.run!==op||binding.sourceKind!==(plan.executionKind??'native_capture')||binding.workspace!==join(native,'workspace')||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256||binding.promptSha256!==hash(manifest.prompt.system)||canonical(binding.turnIds)!=='[]'||canonical(await read('reconciled-tools.json'))!=='[]')throw new Error('implementation_first_send_metadata_changed');
-  const nativeNames=await readdir(native);
-  if(nativeNames.some(n=>n==='completed.json'||n.startsWith('tool-host-')||n==='native-tool-transports.json'||
-    n.startsWith('turn-')&&(!hasIntent||n!=='turn-1-intent.json')||
-    !hasIntent&&n==='inputs.json'||!fenced&&n==='native-boundary-failure.json'))throw new Error('implementation_first_send_input_possible');
-  if(fenced){
-    const known=['binding.json','capture-status.json','effective-config.json','executable.json','exit.json',
-      'expected-requests.json','inputs.json','launch.json','model-choice.json','native-boundary-failure.json',
-      'process.json','reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json',
-      'tool-host.json','turn-1-intent.json'];
-    if(nativeNames.some(name=>name!=='workspace'&&(!known.includes(name)||!Object.hasOwn(files,'operation/implementer/'+name))))
-      throw new Error('implementation_first_send_input_possible');
-  }
-  const selected=implementationChoice(fixed.request,plan,manifest),model=selected?modelChoice(selected):undefined;
-  const sent=frames(await regular(join(native,'stdin.ndjson'))),received=frames(await regular(join(native,'stdout.ndjson')));checkMetadataModelRequests(sent);
-  let id=0;const request=(method:string,params:any)=>({id:++id,method,params}),cwd=binding.workspace;
-  const expected=[request('initialize',{clientInfo:{name:'tongxu-controlled-repair',version:'0.1.0'},capabilities:{experimentalApi:true}}),{method:'initialized',params:{}},request('account/read',{refreshToken:false}),request('config/read',{includeLayers:false,cwd}),request('account/rateLimits/read',{}),...(model?sent.filter(m=>m.method==='model/list').map(m=>request('model/list',m.params)):[]),request('thread/start',{...codexThreadChoice(model),cwd,ephemeral:true,approvalPolicy:'never',sandbox:'read-only',baseInstructions:manifest.prompt.system,developerInstructions:boundedRoleDeveloperInstructions,dynamicTools:implementationTools(fixed.request,plan,manifest),environments:[],selectedCapabilityRoots:[],runtimeWorkspaceRoots:[cwd]})];
-  const threadRequestId=id;
-  if(hasIntent)expected.push(request('account/rateLimits/read',{}));
-  const expectedRequests=await read('expected-requests.json');
-  let input=data.input;
-  if(fenced){
-    const handoff=await json(join(op,handoffName));
-    if(canonical(handoff)!==canonical({from:'trusted-preparer',to:binding.sessionId,sessionContinuity:'new_implementer_context',grant,lease,verifiedTreeSha256:treeHash(initial),backgroundCommands:'none-active-in-managed-workspace'}))
-      throw new Error('implementation_first_send_intent_changed');
-  }
-  if(ownerFailure){
-    const reason='owner_original_source_unavailable';
-    if(canonical(await json(join(op,'failure.json')))!==canonical({reason,originalFilesPreserved:true,automaticRetry:false})||
-       canonical(await read('native-boundary-failure.json'))!==canonical({reason,stage:'turn_rejected',turnIds:[]}))
-      throw new Error('implementation_first_send_operation_not_metadata');
-    input=implementationFirstInput(fixed.request,plan,initial,null,validationDefinition);
-  }
-  if(hasIntent){
-    const [saved,...other]=await read('inputs.json'),schema=implementationOutputSchema(plan.candidate.H);
-    const intent=await read('turn-1-intent.json');
-    if(!saved||other.length||typeof saved.input!=='string'||canonical(saved.subjectCandidate)!==canonical(plan.candidate)||
-       canonical(saved.schema)!==canonical(schema)||canonical(intent)!==canonical({subjectCandidate:plan.candidate,inputSha256:hash(saved.input),status:'send_registered'}))
-      throw new Error('implementation_first_send_intent_changed');
-    const {validationDefinition}=JSON.parse(saved.input.slice(saved.input.lastIndexOf('\n')+1));
-    if(saved.input!==implementationFirstInput(fixed.request,plan,initial,data.baseline,validationDefinition))
-      throw new Error('implementation_first_send_intent_changed');
-    input=saved.input;
-    const attempted={id:id+1,method:'turn/start',params:{threadId:binding.threadId,input:[{type:'text',text:input}],approvalPolicy:'never',sandboxPolicy:{type:'readOnly',networkAccess:false},...codexTurnChoice(model),outputSchema:schema}};
-    if(canonical(expectedRequests)!==canonical(expected)&&canonical(expectedRequests)!==canonical([...expected,attempted]))
-      throw new Error('implementation_first_send_intent_changed');
-    if(nativeNames.includes('native-boundary-failure.json')&&canonical(await read('native-boundary-failure.json'))!==canonical({reason:'executor_closed',stage:'turn_rejected',turnIds:[]}))
-      throw new Error('implementation_first_send_input_possible');
-  }
-  const replies=new Map<number,any>(),accountUpdates:Row[]=[];
-  if(canonical(sent)!==canonical(expected)||!hasIntent&&canonical(expectedRequests)!==canonical(expected))throw new Error('implementation_first_send_metadata_unknown');
-  for(const m of received){
-    if(ownerFailure&&(m.method==='configWarning'||m.method==='warning')){
-      if(!(m.method==='configWarning'?boundedConfigWarning(m):initialThreadWarning(m,binding.threadId)))
-        throw new Error('implementation_first_send_metadata_unknown');
-      continue;
-    }
-    if(Object.hasOwn(m,'id')){if(m.method||!Number.isSafeInteger(m.id)||m.id<1||m.id>id||replies.has(m.id)||!Object.hasOwn(m,'result')||Object.hasOwn(m,'error'))throw new Error('implementation_first_send_metadata_unknown');replies.set(m.id,m.result);}else if(m.method==='thread/started'){if(canonical(m.params?.thread)!==canonical(thread.thread))throw new Error('implementation_first_send_metadata_unknown');}else if(m.method==='thread/status/changed'){if(m.params?.threadId!==binding.threadId||m.params?.status?.type!=='idle')throw new Error('implementation_first_send_metadata_unknown');}else if(m.method==='account/updated'){if(!exactKeys(m.params,['authMode','planType']))throw new Error('implementation_first_send_metadata_unknown');accountUpdates.push(m.params);}else if(m.method==='remoteControl/status/changed'){const p=m.params;if(!exactKeys(p,['status','serverName','installationId','environmentId'])||p.status!=='disabled'||p.environmentId!==null||typeof p.serverName!=='string'||p.serverName.length>256||typeof p.installationId!=='string'||!/^[-A-Za-z0-9]{1,128}$/.test(p.installationId))throw new Error('implementation_first_send_metadata_unknown');}else if(m.method!=='account/rateLimits/updated')throw new Error('implementation_first_send_metadata_unknown');}
-  const t=thread.thread;
-  if(accountUpdates.some(p=>p.authMode!=='chatgpt'||p.planType!==replies.get(2)?.account?.planType)||replies.size!==id||replies.get(2)?.account?.type!=='chatgpt'||replies.get(4)?.ordinaryUsageAllowed!==true||canonical(replies.get(3))!==canonical(configuration)||hasIntent&&replies.get(id)?.ordinaryUsageAllowed!==true||canonical(replies.get(threadRequestId))!==canonical(thread)||t?.id!==binding.threadId||t?.sessionId!==binding.sessionId||t?.cwd!==cwd||t?.cliVersion!==resultCliVersion(binding)||t?.parentThreadId!=null||t?.forkedFromId!=null||thread.approvalPolicy!=='never'||thread.sandbox?.type!=='readOnly'||thread.sandbox.networkAccess!==false||thread.modelProvider!=='openai'||thread.cwd!==cwd)throw new Error('implementation_first_send_metadata_changed');
-  await verifyImplementationModel(fixed.request,plan,manifest,native,true);
-  for(const path of thread.instructionSources??[]){const ref=plan.allowedInstructionSources.find(x=>x.path===path);if(!ref||hash(await regular(path))!==ref.sha256)throw new Error('implementation_first_send_instructions_changed');}
-  const args=disabledFeatures.flatMap(n=>['-c',`features.${n}=${n==='code_mode_host'}`]);for(const n of plan.disabledMcpServers)args.push('-c',`mcp_servers.${n}.enabled=false`);args.push('-c','web_search="disabled"','-c','project_doc_max_bytes=0','-c','model_provider="openai"','-c','service_tier="default"','app-server','--listen','stdio://');
-  if(!capturedExternalExecutable(identity.externalSelection,plan.codexExecutable)||identity.externalSelection.sha256!==identity.sha256||identity.externalSelection.realpath!==identity.realpath||cliVersion(identity.version,'codex')!==resultCliVersion(binding)||identity.path!==plan.codexExecutable||launch.command!==identity.path||launch.cwd!==cwd||canonical(launch.args)!==canonical(args)||canonical(launch.executableSelection??null)!==canonical(identity.externalSelection??null))throw new Error('implementation_first_send_launch_changed');
+  const seal=async(dir:string)=>{for(const e of await readdir(dir,{withFileTypes:true})){if(dir===root&&e.name==='workspace')continue;const path=join(dir,e.name);if(e.isSymbolicLink())throw new Error('implementation_first_send_unsafe_evidence');if(checkpoint&&(path===history||path===followup||path===retiredRoot||Object.hasOwn(retired,path.slice(root.length+1))))continue;if(e.isDirectory())await seal(path);else{const b=await regular(path,24*1024*1024);total+=b.length;if(total>48*1024*1024)throw new Error('implementation_first_send_evidence_limit');files[path.slice(root.length+1)]=hash(b);}}};await seal(root);
+  const cwd=join(native,'workspace'),{input,nativeNames,nativePid}=await readUnsentThread(fixed,plan,initial,manifest,grant,lease,
+    native,cwd,join(op,handoffName),join(op,'failure.json'),hasIntent,ownerFailure,data.baseline,data.input,validationDefinition);
   if(await readGit(plan.workspace,['rev-parse','HEAD'])!==plan.candidate.H||await readGit(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored'])||treeHash(await tree(plan.workspace,true))!==treeHash(initial))throw new Error('implementation_first_send_source_changed');
   const view=plan.project!.materialView;
   await checkRepairIndex(plan.workspace,op,[],initial,view?{materialView:view,materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]}:undefined,true);
@@ -240,9 +403,9 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   if(input===null)throw new Error('implementation_first_send_input_possible');
   const record={schemaVersion:1,...origin,operationRoot:op,requestSha256:hash(canonical(fixed.request)),planSha256:fixed.sha256,inputManifestSha256:manifest.inputManifestSha256,baselineDirectory:data.directory,baselineResultSha256:data.directory?hash(await regular(join(data.directory,'result.json'))):null,baselineCanonicalSha256:hash(canonical(data.baseline)),manifestCanonicalSha256:hash(canonical(manifest)),firstInputSha256:hash(input),nativeDirectory:join(op,'first-input','native'),lease,files,...(hasIntent?{dispatchIntentSha256:files['operation/implementer/turn-1-intent.json']}: {}),...(ownerFailure?{indexSha256:index}:{})};
   if(checkpoint&&canonical(checkpoint.proof)!==canonical(record))throw new Error('implementation_first_send_checkpoint_changed');
-  const proof={record,input,baseline:data.baseline,manifest,lease,currentLease,released};
+  const proof={record,input,baseline:data.baseline,manifest,lease,currentLease,released,retired};
   issued.set(proof,proofDigest(proof));
-  if(fenced||checkpoint)intentSnapshots.set(proof,{plan,initial,index,nativePid:processRecord.pid,ownController:hasIntent&&ownController,allowed,nativeNames:nativeNames.sort(),cleanupFiles});
+  if(fenced||checkpoint)intentSnapshots.set(proof,{plan,initial,index,nativePid,ownController:hasIntent&&ownController,allowed,nativeNames:nativeNames.sort(),cleanupFiles,pending,retiredRoot});
   await checkFirstSendFiles(proof,root);
   assertFirstSendCurrent(proof,root);
   if(!controllerEnded(lease,hasIntent&&ownController))throw new Error('implementation_original_controller_active_or_unknown');
@@ -262,27 +425,34 @@ export function assertFirstSendCurrent(proof:FirstSendProof,root:string,expected
   if(canonical(readdirSync(op).sort())!==canonical(allowed)||readdirSync(join(op,'attempt-1')).length||
      canonical(readdirSync(native).sort())!==canonical(nativeNames)||readdirSync(join(native,'workspace')).length)
     throw new Error('implementation_first_send_original_changed');
-  if(allowed.includes('first-input')&&readdirSync(join(op,'first-input')).length)throw new Error('implementation_first_send_checkpoint_changed');
+  if(!snapshot.pending&&allowed.includes('first-input')&&readdirSync(join(op,'first-input')).length)throw new Error('implementation_first_send_checkpoint_changed');
   if(allowed.includes('ownership-history')&&canonical(readdirSync(join(op,'ownership-history')).sort())!==
      canonical(Object.keys(cleanupFiles).map(path=>path.split('/').at(-1)).sort()))throw new Error('implementation_first_send_checkpoint_changed');
   for(const [path,sha] of Object.entries(cleanupFiles))if(hash(readFileSync(path))!==sha)throw new Error('implementation_first_send_checkpoint_changed');
   if(proof.released&&proof.currentLease&&processState(proof.currentLease.controllerPid)!=='ended')
     throw new Error('implementation_first_send_checkpoint_changed');
   assertFixedWorkspaceSnapshot(plan.workspace,plan.candidate.H,initial,index,proof.currentLease);
+  assertFirstSendFilesSync(proof,root,snapshot.pending);
+}
+function assertFirstSendRefs(plan:RepairPlan){
   const gitRefs=execFileSync('/usr/bin/git',['--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false',
     '-C',plan.workspace,'rev-parse','--symbolic-full-name','HEAD'],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:4096,encoding:'utf8'}).trim();
   const base=execFileSync('/usr/bin/git',['--no-replace-objects','-C',plan.workspace,'rev-parse','refs/heads/project-base'],
     {env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:4096,encoding:'utf8'}).trim();
   if(gitRefs!=='refs/heads/repair-project'||base!==plan.candidate.H)throw new Error('implementation_first_send_source_changed');
-  assertFirstSendFilesSync(proof,root);
 }
-export function assertFirstSendFilesSync(proof:FirstSendProof,root:string){
+function assertOriginalNativeFiles(record:Row){
+  const prefix='operation/implementer/';
+  assertNativeFileSet(join(record.operationRoot,'implementer'),
+    Object.keys(record.files).filter(path=>path.startsWith(prefix)).map(path=>path.slice(prefix.length)));
+}
+export function assertFirstSendFilesSync(proof:FirstSendProof,root:string,pending?:{path:string;archive:string}){
   const record=requireFirstSendProof(proof);
-  for(const [name,sha] of Object.entries(record.files) as Array<[string,string]>){
-    const path=join(root,name),stat=lstatSync(path);
-    if(!stat.isFile()||stat.nlink!==1||stat.size>24*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)
-      throw new Error('implementation_first_send_original_changed');
-  }
+  const snapshot=intentSnapshots.get(proof);
+  if(snapshot)assertFirstSendRefs(snapshot.plan);
+  for(const [name,sha] of Object.entries(record.files) as Array<[string,string]>)assertEvidenceFile(join(root,name),sha);
+  assertRetiredAttempts(record.operationRoot,root,proof.retired,pending);
+  assertOriginalNativeFiles(record);
 }
 export async function checkFirstSendFiles(proof:FirstSendProof,root:string){requireFirstSendProof(proof);for(const [name,sha] of Object.entries(proof.record.files))if(hash(await regular(join(root,name),24*1024*1024))!==sha)throw new Error('implementation_first_send_original_changed');}
 /** Legacy results retain their old path; continuations must match the original store event. */
@@ -294,5 +464,7 @@ export async function implementationCaptureDirectory(state:Row){
   for(const [name,sha] of Object.entries(ref.proof.files) as Array<[string,string]>)if(hash(await regular(join(state.plan.request.workspaceRequest.executionRoot,name),24*1024*1024))!==sha)throw new Error('implementation_first_send_original_changed');
   const inputs=await json(join(ref.nativeDirectory,'inputs.json')),binding=await json(join(ref.nativeDirectory,'binding.json')),manifest=await json(join(root,'input-manifest.json')),plan=await json(state.plan.path),sent=frames(await regular(join(ref.nativeDirectory,'stdin.ndjson'),16*1024*1024)),turns=sent.filter(m=>m.method==='turn/start'),starts=sent.filter(m=>m.method==='thread/start');
   if(inputs.length!==1||hash(inputs[0].input)!==ref.firstInputSha256||turns.length!==1||starts.length!==1||canonical(turns[0].params.input)!==canonical([{type:'text',text:inputs[0].input}])||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate)||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||starts[0].params.baseInstructions!==manifest.prompt.system||canonical(starts[0].params.dynamicTools)!==canonical(implementationTools(state.plan.request,plan,manifest))||binding.role!=='implementer'||binding.run!==root||binding.workspace!==join(ref.nativeDirectory,'workspace')||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256||binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))throw new Error('implementation_first_send_capture_changed');
+  assertRetiredAttempts(root,state.plan.request.workspaceRequest.executionRoot,state.firstInputRetired??{});
+  assertOriginalNativeFiles(ref.proof);
   return ref.nativeDirectory;
 }

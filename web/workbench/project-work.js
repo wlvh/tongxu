@@ -112,7 +112,7 @@ function renderProjectWork(){
         if(item.stage==='authorizing')addStart('核对原批准并继续原工作',item.projectDevelopment);
         else if(item.restart)addStart('确认本次重做的原文件范围',false);
         else if(d.development)addStart('使用项目授权开始这项工作',true);
-        else{addStart('授权本项目并开始',true);addStart('仅确认这项工作的文件范围',false);}}
+        else{addStart('授权本项目并开始',true);if(!d.detail.fileScopedProblem)addStart('仅确认这项工作的文件范围',false);}}
     }
     if(current?.execution?.status==='failed')section.append(el('p',current.execution.failureKind==='ended_readonly_timeout'?'本次实施超时已结束；受控本机仅发生读取，没有完整模型报告、改动或成功提交。':'本次修正已明确失败；完整报告与改动保留，没有成功提交，原操作已结束。','github-error'));
     if(current?.execution?.reason&&!active)section.append(el('p',projectWorkError(current.execution.reason),'github-error'));

@@ -144,11 +144,11 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 ### 项目首次准备的直接影响面
 
-`workbench → project-work → project-work-preparation → BoundedCodexSession` 只读调查固定 Git 材料；`project-work-store` 保存设置／草案／版本及原请求引用。查看钥匙只请求宿主打开短期 `project-work-owner` 窗口，准确确认后由 `project-work-runtime` 发布并读回真实批准，再编译不可变单条目录交原 `issue-implementation-controls → issue-implementation`。后者及原 QueueStore 仍是派发／权限／资源／报告事实来源。完成回调把完整提交接回真实项目独立分支与成果目录，补充复用原责任，历史仍从原消费者读取。
+`workbench → project-work → project-work-preparation → BoundedCodexSession` 只读调查固定 Git 材料；`project-work-store` 保存设置／草案／版本及原请求引用。查看钥匙只请求宿主打开短期 `project-work-owner` 窗口，准确确认后由 `project-work-runtime` 发布并读回真实批准，再编译不可变单条目录交原 `issue-implementation-controls → issue-implementation`。后者及原 QueueStore 仍是派发／权限／资源／报告事实来源。完成回调把完整提交接回真实项目独立分支与成果目录，补充复用原责任，历史仍从原消费者读取。采用上游工作流的 V5 准备从材料清单为项目级工作寻找已有的代表性文件，允许仅新增文件的方案留空可改清单。按文件授权仍从可改清单寻找观察材料。
 
 时效恢复沿 `project-work-current` 封存官方零线程／零输入元数据与当前环境、原准备和准确失败前驱。同步门核固定摘要／期限，原实现消费者核权限、来源和占用；不为旧授权增加覆盖器。已知健康失败由原 issued proof 结为原 `failed/H1=null`，先终态／自身claim，后准确lease释放历史，再由 ProjectWork 先核原版本再一次性保存（revision CAS），推进同工作唯一后继；新request／Grant的0轮仅限这次干净H0初始实施，补充仍沿原正常规则。`work-validation-definition` 从受校验 currentCheck 回读同工作原准备，禁止任意路径或跨工作材料。相关改动回归原 ProjectWork/Owner/implementation/Docker fixture、完整结果／补充读取、旧准备与普通repair拒0；活动预览不得调用新的start。
 
-`implementation-first-send` 沿原实施控制器的显式动作核对旧元数据捕获，或核对已登记派发但完整通信记录证明未发送首条输入的原请求。后者核对原 writer 交接、已结束的原生进程、未变的工作区和索引，再在原操作锁内复核当前批准与准确输入。选定文件模式沿用原基线，项目文件模式沿用原无基线输入。原 store 追加关联事件并沿用原 claim 和资源；报告与负责人证明共同解析该事件绑定的捕获目录。普通项目在首发前因本人来源读取失败时，继续原工作还可核对原失败事件、原交接与完整零输入捕获。确认原宿主及原生进程结束后，沿同一请求固定新输入及其捕获路径，第一次实际派发才登记发送事件。普通读取只派生资格。传播验证见 `tests/project-repair/integration.test.ts`。
+`implementation-first-send` 沿原实施控制器的显式动作核对旧元数据捕获，或核对已登记派发但完整通信记录证明未发送首条输入的原请求。后者核对原 writer 交接、已结束的原生进程、未变的工作区和索引，再在原操作锁内复核当前批准与准确输入。选定文件模式沿用原基线，项目文件模式沿用原无基线输入。原 store 追加关联事件并沿用原 claim 和资源；报告与负责人证明共同解析该事件绑定的捕获目录。普通项目在首发前因本人来源读取失败时，继续原工作核对原失败事件、实际到达的交接阶段与完整零输入捕获。接替尝试若也明确结束且零输入，在原检查点绑定其原件摘要，保留捕获后才释放该次写入锁。实际发送前复核原生目录文件集和当前工作区，原队列写事务把最后的授权、停止检查与传输排在同一顺序内，已登记而传输未明的意图保留。成果读回同时核对保留的接替证据。普通读取只派生资格。传播验证见 `tests/project-repair/integration.test.ts`。
 
 项目实施由 `repair-workspace` 保存完整 UTF-8 文件内容、字节摘要和执行位，`project-repair` 从同一工作树复制并逐项核对测试候选的 Git blob 和模式。项目工作树每个普通文件上限 512 KiB，最多 2,048 个文件，树记录上限 16 MiB。负责人反馈的同步复核采用同样边界。创建及替换工具产出的文件仍限 256 KiB。
 

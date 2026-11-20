@@ -22,8 +22,8 @@ export class OwnerControls{
     if(body?.kind==='baseline'&&exactKeys(body,['kind','adoption','contents'])){
       if(!current.currentAdoption||body.adoption!==current.currentAdoption)throw new Error('current_adopted_scope_required');const q=await QueueStore.open(s.store);try{return q.withOwnerTask(s.item,current.scopeId,current.target,a=>{const latest=a.forScope(current.scopeId,{item:s.item,target:current.target});if(latest.currentAdoption!==body.adoption)throw new Error('current_adopted_scope_required');const p=a.baselineProposal(body.adoption,body.contents);return {...a.prepare('workbench-baseline-'+hash(canonical([s.item,p])).slice(0,48),Buffer.from(canonical(p))),baselineAccepted:false,modelStarted:false};});}finally{q.close();}
     }
-    if(body?.kind==='goal'&&exactKeys(body,['kind','scopeVersion','body','previousAdoption'])){
-      if(body.previousAdoption!==current.latestAdoption)throw new Error('owner_scope_previous_version_changed');
+    if(body?.kind==='goal'&&exactKeys(body,['kind','scopeVersion','body','previousAdoption','activeAdoption'])){
+      if(body.activeAdoption!==current.currentAdoption||body.previousAdoption!==current.latestAdoption)throw new Error('owner_scope_previous_version_changed');
       proposal={kind:'adopt_scope',scopeId:current.scopeId,scopeVersion:body.scopeVersion,body:body.body,previousAdoption:current.latestAdoption};
     }else if(body?.kind==='delegate'&&exactKeys(body,['kind','adoption','roles','actions','paths','resourceRefs','expiresAt'])){
       if(body.adoption!==current.currentAdoption)throw new Error('current_adopted_scope_required');
@@ -38,6 +38,11 @@ export class OwnerControls{
     }else throw new Error('owner_control_form_invalid');
     const q=await QueueStore.open(s.store);try{
       return q.withOwnerTask(s.item,current.scopeId,current.target,a=>{
+        if(proposal.kind==='adopt_scope'){
+          const latest=a.forScope(current.scopeId,{item:s.item,target:current.target});
+          if(latest.currentAdoption!==body.activeAdoption||latest.latestAdoption!==proposal.previousAdoption)
+            throw new Error('owner_scope_previous_version_changed');
+        }
         if(proposal.kind==='control'){
           const latest=a.forScope(current.scopeId,{item:s.item,target:current.target});
           if(latest.currentAdoption!==proposal.adoption)throw new Error('current_adopted_scope_required');

@@ -6,7 +6,8 @@ import {readFileSync,writeFileSync} from 'node:fs';
 import {fixture} from './repair-fixture.js';
 import {BoundedCodexSession,implementationSchema,implementationOutputSchema,readRepairSession,type NativeOptions} from '../../src/repair-native.js';
 import {hash} from '../../src/snapshot.js';
-import {workPreparationSchema,workPreparationInstructions,workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3} from '../../src/project-work-contract.js';
+import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
+import {sourcedPreparationInstructions,workPreparationSchema,workPreparationInstructions,workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3} from '../../src/project-work-contract.js';
 import {findingSchema} from '../../src/repair-native.js';
 import {checkCorrectionBootstraps} from '../../src/implementation-validation.js';
 
@@ -14,13 +15,28 @@ import {checkCorrectionBootstraps} from '../../src/implementation-validation.js'
 const preparationGolden=String.raw`{"candidateH":"HEAD","decision":"confirmed","proposal":{"goal":"Inspect source","acceptance":["Retain script bytes"],"allowedPaths":["code.mjs"],"materialPaths":["code.mjs"],"protectedPaths":[],"validation":{"description":"Read only text","script":"const re=/\\d/; const text=\"中文\";\n"},"questions":[],"report":"Synthetic raw golden; no code executed."}}`;
 async function preparationProfile(t:test.TestContext,version=4,profile=true,raw=preparationGolden){
  const f=await fixture(t,'',false),operation=join(f.root,'preparation');await mkdir(operation);const H=JSON.parse(await readFile(f.plan,'utf8')).candidate.H,candidate={kind:'local-git' as const,repository:'local/project-work-preparation',pr:null,H,B:H,target:'preparation'};
- const input={kind:'project_work_engineering_preparation',source:{path:f.root,H,repository:'fixture/source'},issue:{number:1},userGoal:'fixture',...(version>1?{preparationVersion:version,validationEnvironment:{}}:{}),...(version>=3?{validationInvocation:{},materialBudgets:{}}:{})},bytes=JSON.stringify(input),system=[workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3,workPreparationInstructions][version-1]!;
- const final=version===4?raw.replace('HEAD',H):JSON.stringify({candidateH:H,decision:'confirmed',report:'legacy fixture string'});let code=await readFile(f.config.codexExecutable,'utf8');code=code.replace('text:JSON.stringify(report)',"text:typeof report==='string'?report:JSON.stringify(report)");code=code.replace('if(m.params.outputSchema.properties.verdict){',`finish(${JSON.stringify(final)});return;if(m.params.outputSchema.properties.verdict){`);await writeFile(f.config.codexExecutable,code);
+ const workflowPrompt=version===5?(await readCodingWorkflowSource()).prompt('engineering_owner'):undefined;
+ const input={kind:'project_work_engineering_preparation',source:{path:f.root,H,repository:'fixture/source'},issue:{number:1},userGoal:'fixture',...(version>1?{preparationVersion:version,validationEnvironment:{}}:{}),...(version>=3?{validationInvocation:{},materialBudgets:{}}:{}),...(workflowPrompt?{workflowPrompt}:{})};
+ const bytes=JSON.stringify(input),system=workflowPrompt?sourcedPreparationInstructions(workflowPrompt):[workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3,workPreparationInstructions][version-1]!;
+ const final=version>=4?raw.replace('HEAD',H):JSON.stringify({candidateH:H,decision:'confirmed',report:'legacy fixture string'});let code=await readFile(f.config.codexExecutable,'utf8');code=code.replace('text:JSON.stringify(report)',"text:typeof report==='string'?report:JSON.stringify(report)");code=code.replace('if(m.params.outputSchema.properties.verdict){',`finish(${JSON.stringify(final)});return;if(m.params.outputSchema.properties.verdict){`);await writeFile(f.config.codexExecutable,code);
  const session=await BoundedCodexSession.start({executable:f.config.codexExecutable,directory:join(operation,'native'),operation,candidate,role:'verifier_fact',...(profile?{projectPreparation:true}:{}),system,inputManifestSha256:hash(bytes),scopeSource:'fixture',arrangementSource:'Read-only explicit preparation fixture',disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:3000,executionKind:'fixture',beforeTurn:async()=>{},gate:{check:async()=>{},call:async()=>{throw Error('no tools expected');}}});t.after(async()=>{await session.close();await rm(f.root,{recursive:true,force:true});});return {...f,operation,session,candidate,bytes};
 }
 
 for(const version of [1,2,3,4])test('preparation exact legacy fixture and V4 raw final live/cold tuple '+version,async t=>{
  const f=await preparationProfile(t,version),schema=version===4?workPreparationSchema(f.candidate.H):findingSchema,result=await f.session.turn(f.bytes,f.candidate,schema);await f.session.close();const cold=await readRepairSession(join(f.operation,'native'));assert.equal(cold.turns.length,1);if(version===4){assert.equal(cold.turns[0]!.final!.text,preparationGolden.replace('HEAD',f.candidate.H));assert.equal(result.proposal.validation.script,'const re=/\\d/; const text="中文";\n');assert.equal(result.report,undefined);}
+});
+test('preparation permits a confirmed new-file-only result only with the sourced V5 profile',async t=>{
+ const raw=preparationGolden.replace('"allowedPaths":["code.mjs"]','"allowedPaths":[]').replace('"protectedPaths":[]','"protectedPaths":["code.mjs"]');
+ const v4=await preparationProfile(t,4,true,raw);
+ await assert.rejects(v4.session.turn(v4.bytes,v4.candidate,workPreparationSchema(v4.candidate.H)),/project_work_proposal_invalid/);
+ const completed=await preparationProfile(t,5,true,raw);
+ const result=await completed.session.turn(completed.bytes,completed.candidate,workPreparationSchema(completed.candidate.H));
+ await completed.session.close();
+ assert.deepEqual(result.proposal.allowedPaths,[]);
+ const cold=await readRepairSession(join(completed.operation,'native'));
+ assert.equal(cold.turns[0]!.final!.text,raw.replace('HEAD',completed.candidate.H));
+ const unresolved=await preparationProfile(t,5,true,raw.replace('"confirmed"','"needs_owner"'));
+ await assert.rejects(unresolved.session.turn(unresolved.bytes,unresolved.candidate,workPreparationSchema(unresolved.candidate.H)),/project_work_proposal_invalid/);
 });
 for(const mode of ['legacy-in-v4','typed-in-v1','foreign-H','non-preparation','non-preparation-foreign-H'] as const)test('preparation schema/profile '+mode+' refuses before turn/start',async t=>{
  const f=await preparationProfile(t,mode==='typed-in-v1'?1:4,!mode.startsWith('non-preparation')),schema=mode==='legacy-in-v4'?findingSchema:workPreparationSchema(mode.includes('foreign-H')||mode==='foreign-H'?'f'.repeat(40):f.candidate.H);

@@ -99,11 +99,11 @@ export function assertToolTurnOpen(events: any[], request: any) {
   // allowed to execute, even if the request was buffered before its terminal.
   if (events.some(m => m.params?.threadId === p.threadId && (m.method === 'turn/completed' && m.params?.turn?.id === p.turnId || m.method === 'item/completed' && m.params?.turnId === p.turnId && m.params?.item?.id === p.callId))) throw new Error('native_tool_request_after_terminal');
 }
-function validateNativeReport(report: any, candidate: Candidate, schema: unknown) {
+function validateNativeReport(report: any, candidate: Candidate, schema: unknown, sourcedPreparation=false) {
   // The caller subsequently checks the reference against its fixed original
   // manifest/batch. Here the common native transport checks the actual schema
   // and candidate before recording this turn as a complete structured result.
-  if(preparationSchemaFamily(schema)){if(!isWorkPreparationSchema(schema,candidate.H))throw new Error('native_project_preparation_output_required');parseWorkPreparationOutput(report,candidate.H);return;}
+  if(preparationSchemaFamily(schema)){if(!isWorkPreparationSchema(schema,candidate.H))throw new Error('native_project_preparation_output_required');parseWorkPreparationOutput(report,candidate.H,sourcedPreparation);return;}
   if(isDeepStrictEqual(schema,projectIssueDraftSchema)){
     if(!report||Object.keys(report).sort().join()!=='candidateH,report,title'||report.candidateH!==candidate.H||
       typeof report.title!=='string'||!report.title.trim()||report.title.length>4096||typeof report.report!=='string'||!report.report.trim())throw new Error('project_issue_draft_invalid');
@@ -179,7 +179,8 @@ export class BoundedCodexSession {
     if(!isDeepStrictEqual(binding,this.binding)||!isDeepStrictEqual(inputs,this.inputs)||!isDeepStrictEqual(pairs,this.pairs)||binding.promptSha256!==hash(JSON.stringify({system:this.o.system,inputs}))||!isDeepStrictEqual(canonicalReplies(sent,raw,pairs,true),canonicalReplies(contract,raw,pairs,false))||pairs.some((x:any)=>!sent.some(m=>isDeepStrictEqual(m,x.response))))throw new Error('native_original_turn_contract_changed');
     const parsed=parseCodexResult(raw,binding,pairs),turn=parsed.turns.at(-1),input=inputs.at(-1);
     if(parsed.status!=='final_observed'||!turn?.final||!input||turn.id!==binding.turnIds.at(-1))throw new Error('native_original_turn_not_complete');
-    const report=JSON.parse(turn.final.text);validateNativeReport(report,input.subjectCandidate,input.schema);
+    const report=JSON.parse(turn.final.text);validateNativeReport(report,input.subjectCandidate,input.schema,
+      !!this.o.projectPreparation&&workPreparationVersion(this.o.system,JSON.parse(input.input),input.subjectCandidate.H)===5);
     return {binding:structuredClone(binding),turnId:turn.id,report,input:structuredClone(input),originals,wholeProcessCompleted:false,ownedContextCanContinue:this.controlState().ownedRuntime};
   }
   controlState(){const ended=this.activeTurn&&this.rpc.events.some(m=>m.method==='turn/completed'&&m.params?.threadId===this.binding.threadId&&m.params?.turn?.id===this.activeTurn);return {operation:this.o.operation,directory:this.o.directory,role:this.o.role,threadId:this.binding?.threadId??null,sessionId:this.binding?.sessionId??null,turnId:ended?null:this.activeTurn,ownedRuntime:!this.closed&&!this.rpc?.exit,currentTurnActive:Boolean(this.activeTurn&&!ended&&!this.closed&&!this.rpc.failure),controlGateInstalled:Boolean(this.o.control),resumeVerified:false,pauseSupported:false,permissionGranted:false};}
@@ -335,9 +336,11 @@ export class BoundedCodexSession {
   }
   private async runTurn(input: string, candidate: Candidate, schema: unknown) {
     const typed=preparationSchemaFamily(schema);
+    let sourcedPreparation=false;
     if(typed&&!this.o.projectPreparation)throw new Error('native_project_preparation_output_profile_mismatch');
     if(this.o.projectPreparation){
       const original=JSON.parse(input),version=workPreparationVersion(this.o.system,original,candidate.H),expected=version>=4?workPreparationSchema(candidate.H):findingSchema;
+      sourcedPreparation=version===5;
       if((original.repositoryFileSlices??false)!==this.preparationLookup)throw new Error('native_project_preparation_output_profile_mismatch');
       if(!isDeepStrictEqual(schema,expected)||version<4&&this.o.executionKind!=='fixture')throw new Error('native_project_preparation_output_required');
     }
@@ -382,7 +385,7 @@ export class BoundedCodexSession {
     const parsed = parseCodexResult(Buffer.concat([this.previous?.raw??Buffer.alloc(0),await readFile(join(this.o.directory, 'stdout.ndjson'))]), this.binding, this.pairs,this.o.control?{allowInterruptedPredecessors:true}:{}),selected=parsed.turns[index - 1];
     if(this.o.control?parsed.gaps.length||parsed.waiting.length||!selected?.started||selected.terminal!=='completed'||!selected.final||parsed.turns.some(t=>t.terminal===null):parsed.status!=='final_observed')throw new Error('controlled_result_not_final:' + parsed.gaps.join(','));
     const final = selected!.final!, report = JSON.parse(final.text);
-    validateNativeReport(report, candidate, schema);
+    validateNativeReport(report, candidate, schema,sourcedPreparation);
     save(join(this.o.directory, `turn-${index}-final.json`), { turnId: currentTurn, subjectCandidate: candidate, final, report }); return report;
   }
   async close() {
@@ -398,7 +401,8 @@ export class BoundedCodexSession {
         for (const [index, turn] of parsed.turns.entries()) {
           const expected = this.inputs[index];
           if (!expected || !turn.final) throw new Error('controlled_late_final_input_mismatch');
-          validateNativeReport(JSON.parse(turn.final.text), expected.subjectCandidate, expected.schema);
+          validateNativeReport(JSON.parse(turn.final.text), expected.subjectCandidate, expected.schema,
+            !!this.o.projectPreparation&&workPreparationVersion(this.o.system,JSON.parse(expected.input),expected.subjectCandidate.H)===5);
         }
       } catch (error) {
         this.boundaryFailure = error instanceof Error ? error.message : String(error);
@@ -489,7 +493,7 @@ export async function readRepairSession(directory: string) {
     if(binding.role!=='verifier_fact'||c.kind!=='local-git'||c.repository!=='local/project-work-preparation'||c.pr!==null||c.B!==c.H||c.target!=='preparation'||starts.length!==1||turns.length!==1||parsed.turns.length!==1||inputs.length!==1||binding.run!==dirname(directory)||binding.workspace!==join(directory,'workspace')||turn.params.input?.length!==1||turn.params.input[0].type!=='text')throw new Error('native_project_preparation_capture_changed');
     const text=turn.params.input[0].text,original=JSON.parse(text),version=workPreparationVersion(start.params.baseInstructions,original,c.H),schema=version>=4?workPreparationSchema(c.H):findingSchema;
     if(!isDeepStrictEqual(start.params.dynamicTools,preparationToolsFor(original.repositoryFileSlices??false))||!isDeepStrictEqual(turn.params.outputSchema,schema)||!isDeepStrictEqual(inputs,[{input:text,subjectCandidate:c,schema}])||binding.inputManifestSha256!==hash(text)||binding.promptSha256!==hash(JSON.stringify({system:start.params.baseInstructions,inputs})))throw new Error('native_project_preparation_capture_changed');
-    validateNativeReport(JSON.parse(parsed.turns[0]!.final!.text),c,schema);
+    validateNativeReport(JSON.parse(parsed.turns[0]!.final!.text),c,schema,version===5);
   }
   return parsed;
 }
