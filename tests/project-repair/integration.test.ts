@@ -776,6 +776,24 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
    assert.equal(current.plan.workspace,prior.plan.workspace);
    assert.equal(current.operation,prior.operation);
    assert.notEqual(current.result.sessionId,prior.validationFailure.sessionId);
+   const target={source:entry.id,requestId:current.id,task:current.task,operation:current.operation,requestSha256:current.requestSha256};
+   const controls=await IssueImplementationControls.load(failed.draft.catalog.path,failed.draft.catalog.sha256,entry.repository,
+     async number=>({number,title:failed.draft.issue.title,body:failed.draft.issue.body,url:failed.draft.issue.url}),async()=>{});
+   const proof=JSON.parse(canonical(await controls.ownerFeedbackProof(entry.store,target)));
+   const {checkImplementationOwnerSnapshot,assertImplementationOwnerSourceSync}=await import('../../src/implementation-owner-feedback.js');
+   const readOwnerEvidence=async()=>{
+     const reopened=await QueueStore.open(entry.store);
+     try{checkImplementationOwnerSnapshot(reopened.implementationOwnerSnapshot(target),proof);assertImplementationOwnerSourceSync(proof);}
+     finally{reopened.close();}
+   };
+   await readOwnerEvidence();
+   const originalWire=join(prior.validationFailure.nativeDirectory,'stdin.ndjson');
+   try{
+     await writeFile(originalWire,Buffer.concat([originalCapture,Buffer.from('\n')]));
+     await assert.rejects(readOwnerEvidence(),/owner_feedback_original_capture_changed/);
+     await assert.rejects(controls.ownerFeedbackProof(entry.store,target),/implementation_validation_original_changed/);
+   }finally{await writeFile(originalWire,originalCapture);}
+   await readOwnerEvidence();
    t.diagnostic(JSON.stringify({work:id,request:failed.draft.requestId,operation:current.operation,H0:H,H1:result.H1,
      failedSession:prior.validationFailure.sessionId,correctionSession:current.result.sessionId,retainedPath:'src/retained-marker.mjs'}));
    return;
@@ -1960,19 +1978,26 @@ async function supplementPost(f:Awaited<ReturnType<typeof implementationPage>>,a
  const r=await fetch(f.url.origin+'/api/project-secretary/'+action,{method:'POST',headers:{...f.headers,Origin:f.url.origin,'Content-Type':'application/json'},body:JSON.stringify(body)});return {status:r.status,value:await r.json() as any};
 }
 
-async function originalOwnerContact(t:TestContext,resources=true,outcome='implemented',holdQuestion=false){
- const f=await implementationPage(t,resources),id='original-feedback-writer';
- // Explicit fixture capacities, configured before any original request/claim.
- for(const [path,sql] of [[join(f.messages.store,'queue.sqlite'),"UPDATE meta SET value='2' WHERE key='seats'"],...(f.ledger?[[join(f.ledger.root,'original-fixture.sqlite'),'UPDATE capacity SET n=4']]:[])]){const d=new DatabaseSync(path!);d.exec(sql!);d.close();}
+async function ownerContactPlan(f:Awaited<ReturnType<typeof implementationEntry>>,target:{source:string;requestId:string;task:string;operation:string;requestSha256:string},holdQuestion=false){
+ const workspace=join(f.project.root,'feedback-b-source');await cp(f.project.objects,workspace,{recursive:true});
  const questionHeld=join(f.project.root,'feedback-question-held'),questionRelease=join(f.project.root,'feedback-question-release');
- const held=join(f.project.root,'feedback-held'),release=join(f.project.root,'feedback-release'),writer=await readFile(f.project.config.codexExecutable,'utf8'),needle="else if(stage==='tongxu_replace_file'){";
- assert.ok(writer.includes(needle));await writeFile(f.project.config.codexExecutable,outcome==='no_change'?writer.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){"+`fs.writeFileSync(${JSON.stringify(held)},JSON.stringify({pid:process.pid,noChange:true}));const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(timer);finish({candidateH:context.candidate.H,decision:'no_change',report:'Actual no-change protocol fixture, no tool write or new commit.'});}},20);return;`):writer.replace(needle,needle+`if(!fs.existsSync(${JSON.stringify(release)})){fs.writeFileSync(${JSON.stringify(held)},JSON.stringify({pid:process.pid,write:v}));const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(timer);tool('tongxu_run_tests',{});}},20);return;}`));
- const prepared=await f.post('prepare',{requestId:id,issueNumber:74});assert.equal(prepared.status,200,JSON.stringify(prepared));const a=f.messages.q.issueImplementations().state('implementation',id),workspace=join(f.project.root,'feedback-b-source');await cp(f.project.objects,workspace,{recursive:true});
  const definition=parseDevelopmentTask(Buffer.from(canonical({schemaVersion:1,kind:'tongxu-development-task',id:'independent-feedback-b',repository:f.entry.repository,title:'Independent B asks exact A',goal:'Investigate independently and obtain current original-owner feedback before dependent work',acceptance:['Full actual reply and current contract; no writing permission'],source:'Explicit F11 bounded fixture',issue:null,context:f.entry.context,workspace,base:f.entry.base,target:'main',paths:['src/normalize.mjs']}))),b=f.messages.q.tasks().observe(definition,await observeTaskWorkspace(definition));
  const model=await readFile(f.messages.codex,'utf8'),old="'明确标记的进程夹具；核对了固定 sample.js 与前序报告，未调用真实模型。回复 '+x.messageId",replacement=`(()=>{const c=JSON.parse(x.material.find(m=>m.name==='task-owner-context.json').text);if(x.messageId==='feedback-ask'){${holdQuestion?`fs.writeFileSync(${JSON.stringify(questionHeld)},'actual B input held');while(!fs.existsSync(${JSON.stringify(questionRelease)})){Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);}`:''}const p=x.body.match(/"planSha256":"([a-f0-9]{64})"/);return JSON.stringify({kind:'tongxu-task-contact-request',planSha256:p[1],contactId:'original-a',report:'B needs the exact current normalize contract from original A.'});}const sender=c.sender&&c.historyProjection.materials[c.sender.reply.historyRef].value.report;if(x.messageId==='feedback-answer')return 'Actual readonly A received '+JSON.parse(sender).report+' Current head '+c.ownerFeedback.effectiveHead+'; original task '+c.ownerFeedback.logicalOwner;return 'B consumed actual A reply: '+sender+'; current head '+c.ownerFeedback.effectiveHead;})()`;assert.ok(model.includes(old));const changed=model.replace(old,replacement);await writeFile(f.messages.codex,changed);
  const adoption=f.messages.q.authority().forScope(f.entry.context.scope.id,{item:b.item,target:'main'}).currentAdoption,authorization=await f.owner.adopt({kind:'delegate',adoption,roles:['coordinator'],targets:['main'],actions:['coordinate'],paths:[],resourceRefs:f.ledger?[f.ledger.profile.resources[0]!.ref]:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
  const participant=(task:string,actor:string)=>({id:actor,item:task,tool:'codex' as const,role:'issue_owner' as const,parent:null,executable:f.messages.codex,executableSha256:hash(changed),disabledMcpServers:[],allowedInstructionSources:[]}),request=(task:string,name:string,actor:string,question:string)=>({schemaVersion:1 as const,kind:'tongxu-task-owner-request' as const,id:name,task,source:'Explicit F11 current owner contact',question,from:null,participant:participant(task,actor),executionKind:'fixture' as const,authorityIntent:'intent-'+name,...(f.ledger?{resourceBudget:[{ledgerId:f.ledger.profile.ledgerId,resourceRef:f.ledger.profile.resources[0]!.ref,unit:f.ledger.profile.resources[0]!.unit,quantity:1}]}:{}),billing:f.messages.plan.billing,timeoutMs:holdQuestion?60000:10000});
- const target={source:'implementation',requestId:id,task:a.task,operation:a.operation,requestSha256:a.requestSha256},plan:TaskContactChoice={schemaVersion:2,kind:'tongxu-task-owner-choice',authorization:{coordinate:authorization.sha},initial:request(b.item,'feedback-ask','B','Investigate your fixed independent source and ask original A if current shared behavior is unknown.'),contacts:[{id:'original-a',title:'Original writing responsibility A',originalImplementation:target,request:request(a.task,'feedback-answer','A','Answer the exact B question using the original implementation and current committed source.'),followup:request(b.item,'feedback-continue','B','Consume the actual current A response and continue with exact evidence; no writing permission.')} ]};
+ const plan:TaskContactChoice={schemaVersion:2,kind:'tongxu-task-owner-choice',authorization:{coordinate:authorization.sha},initial:request(b.item,'feedback-ask','B','Investigate your fixed independent source and ask original A if current shared behavior is unknown.'),contacts:[{id:'original-a',title:'Original writing responsibility A',originalImplementation:target,request:request(target.task,'feedback-answer','A','Answer the exact B question using the original implementation and current committed source.'),followup:request(b.item,'feedback-continue','B','Consume the actual current A response and continue with exact evidence; no writing permission.')} ]};
+ return {plan,b,definition,questionHeld,questionRelease};
+}
+
+async function originalOwnerContact(t:TestContext,resources=true,outcome='implemented',holdQuestion=false){
+ const f=await implementationPage(t,resources),id='original-feedback-writer';
+ // Explicit fixture capacities, configured before any original request/claim.
+ for(const [path,sql] of [[join(f.messages.store,'queue.sqlite'),"UPDATE meta SET value='2' WHERE key='seats'"],...(f.ledger?[[join(f.ledger.root,'original-fixture.sqlite'),'UPDATE capacity SET n=4']]:[])]){const d=new DatabaseSync(path!);d.exec(sql!);d.close();}
+ const held=join(f.project.root,'feedback-held'),release=join(f.project.root,'feedback-release'),writer=await readFile(f.project.config.codexExecutable,'utf8'),needle="else if(stage==='tongxu_replace_file'){";
+ assert.ok(writer.includes(needle));await writeFile(f.project.config.codexExecutable,outcome==='no_change'?writer.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){"+`fs.writeFileSync(${JSON.stringify(held)},JSON.stringify({pid:process.pid,noChange:true}));const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(timer);finish({candidateH:context.candidate.H,decision:'no_change',report:'Actual no-change protocol fixture, no tool write or new commit.'});}},20);return;`):writer.replace(needle,needle+`if(!fs.existsSync(${JSON.stringify(release)})){fs.writeFileSync(${JSON.stringify(held)},JSON.stringify({pid:process.pid,write:v}));const timer=setInterval(()=>{if(fs.existsSync(${JSON.stringify(release)})){clearInterval(timer);tool('tongxu_run_tests',{});}},20);return;}`));
+ const prepared=await f.post('prepare',{requestId:id,issueNumber:74});assert.equal(prepared.status,200,JSON.stringify(prepared));const a=f.messages.q.issueImplementations().state('implementation',id);
+ const target={source:'implementation',requestId:id,task:a.task,operation:a.operation,requestSha256:a.requestSha256},
+   {plan,b,definition,questionHeld,questionRelease}=await ownerContactPlan(f,target,holdQuestion);
  let feedbackBody=f.body;
  const path=join(f.project.root,'implementation-catalog.json'),controls=await IssueImplementationControls.load(path,hash(await readFile(path)),f.entry.repository,async number=>({number,title:'Original adopted issue',body:feedbackBody,url:'https://github.com/fixture/reception/issues/'+number}),async()=>{});t.after(()=>controls.drain());
  const host={target:(store:string,target:typeof plan.contacts[number]['originalImplementation'])=>controls.ownerFeedbackTarget(store,target!),proof:(store:string,target:typeof plan.contacts[number]['originalImplementation'])=>controls.ownerFeedbackProof(store,target!)};
@@ -2033,7 +2058,7 @@ test('original owner feedback cold read starts no input and explicit continue re
 // Wait on the actual original implementation/ledger, including when the page
 // fixture has already closed its first HTTP server.
 async function finishOriginalOwner(f:Awaited<ReturnType<typeof originalOwnerContact>>){
- const waiting=await runTaskContactChoice(f.messages.store,f.raw(),undefined,{originalImplementation:f.host});assert.equal(waiting.newModelRequests,1);assert.equal(waiting.waiting,'owner_feedback_original_pending_or_unknown');await f.release();
+ const waiting=await runTaskContactChoice(f.messages.store,f.raw(),undefined,{originalImplementation:f.host});assert.equal(waiting.newModelRequests,1,JSON.stringify(waiting));assert.equal(waiting.waiting,'owner_feedback_original_pending_or_unknown');await f.release();
  for(let n=0;n<1500;n++){const s=f.messages.q.issueImplementations().state('implementation',f.writerId);if(s.result&&(s.plan.resourceRequests??[]).every((id:string)=>f.messages.q.resources().settledOutcome(id)))break;await new Promise(r=>setTimeout(r,20));}
  const s=f.messages.q.issueImplementations().state('implementation',f.writerId);assert.equal(s.result.status,'completed');assert.notEqual(s.result.H1,s.result.H0);assert.equal(s.result.completeCapture,true);return s;
 }
@@ -3062,7 +3087,7 @@ test('first input explicit continuation fresh checks original Issue, authority a
  }
 });
 
-for(const scenario of ['before-handoff','after-usage','replacement','late-evidence','cross-process-stop'] as const)
+for(const scenario of ['before-handoff','after-usage','replacement','owner-contact-readback','late-evidence','cross-process-stop','cross-process-stop-original'] as const)
 test('ordinary Owner first input recovery '+scenario,async t=>{
  const f=await implementationEntry(t,false,'normal',false,true),id='owner-first-input-'+scenario;
  const executable=f.project.config.codexExecutable,early=join(f.project.root,'early-account-failure');
@@ -3070,7 +3095,7 @@ test('ordinary Owner first input recovery '+scenario,async t=>{
  const account="if(m.method==='account/read')result={account:{type:'chatgpt'}};";
  assert.ok(program.includes(account));
  program=program.replace(account,`if(m.method==='account/read'&&fs.existsSync(${JSON.stringify(early)})){emit({method:'configWarning',params:{summary:'Fixture warning',details:null}});emit({id:m.id,error:{code:-32603,message:'workspace routing discovery timed out'}});return;}\n`+account);
- if(scenario==='before-handoff'||scenario==='after-usage'){
+ if(['before-handoff','after-usage','owner-contact-readback','cross-process-stop-original'].includes(scenario)){
    const read="tool('tongxu_read_file',{path:'src/index.mjs'});";
    assert.ok(program.includes(read));
    program=program.replace(read,"finish({candidateH:context.candidate.H,decision:'no_change',report:'Observed the first recovered input.'});");
@@ -3081,6 +3106,8 @@ test('ordinary Owner first input recovery '+scenario,async t=>{
  await controls.prepare('implementation',{requestId:id,issueNumber:74});
  const records=f.messages.q.issueImplementations(),initial=records.state('implementation',id),op=initial.plan.operationRoot;
  const state=()=>records.state('implementation',id);
+ const target={source:'implementation',requestId:id,task:initial.task,operation:initial.operation,requestSha256:initial.requestSha256};
+ const contact=scenario==='owner-contact-readback'?await ownerContactPlan(f,target):null;
  const native=join(op,'implementer'),replacement=join(op,'first-input','native'),originalSource=await readFile(f.owner.sourcePath);
  const count=(kind:string)=>{
    const db=new DatabaseSync(join(f.messages.store,'queue.sqlite'),{readOnly:true});
@@ -3127,9 +3154,11 @@ try{
 `;
    await exec(process.execPath,['--input-type=module','--eval',program],{timeout:30000});
  };
- await child(scenario==='before-handoff'||scenario==='after-usage'?scenario:'after-handoff','owner_original_source_unavailable');
- assert.equal(await turnCount(native),0);
- assert.equal(count('issue_implementation_dispatched'),0);
+ if(scenario!=='cross-process-stop-original'){
+   await child(scenario==='before-handoff'||scenario==='after-usage'?scenario:'after-handoff','owner_original_source_unavailable');
+   assert.equal(await turnCount(native),0);
+   assert.equal(count('issue_implementation_dispatched'),0);
+ }
  const ownerDecisions=count('authority_decision_applied');
  const retry=async()=>{
    await controls.begin('implementation',id);
@@ -3140,7 +3169,7 @@ try{
    }
    throw Error('fixture_controller_did_not_end');
  };
- if(scenario==='replacement'){
+ if(scenario==='replacement'||scenario==='owner-contact-readback'){
    await writeFile(early,'try early metadata error');
    await child('early','executor_rpc_error');
    const wire=await readFile(join(replacement,'stdin.ndjson'),'utf8');
@@ -3176,13 +3205,52 @@ try{
      assert.equal(count('issue_implementation_dispatched'),0);
    }finally{await rm(intent);}
    const result=await retry();
-   assert.equal(result.status,'completed',JSON.stringify(result));
+   assert.equal(result.status,scenario==='replacement'?'completed':'no_change',JSON.stringify(result));
    const archiveWires=await Promise.all((await readdir(history)).map(name=>readFile(join(history,name,'native/stdin.ndjson'),'utf8')));
    assert.deepEqual(archiveWires.sort(),[wire,secondWire].sort());
    assert.deepEqual(state().firstInputContinuation,checkpoint);
    const report=await controls.report('implementation',id);
    assert.equal(report.H1,state().result.H1);
-   assert.equal(report.tests.passed,true);
+   if(scenario==='replacement')assert.equal(report.tests.passed,true);
+   else{
+     assert.ok(contact);
+     const {plan,b}=contact;
+     const raw=Buffer.from(canonical(plan)),store=f.messages.store;
+     const host={target:()=>controls.ownerFeedbackTarget(store,target),proof:()=>controls.ownerFeedbackProof(store,target)};
+     let steps=0;
+     const paused=await runTaskContactChoice(store,raw,undefined,{originalImplementation:host,beforeStep:()=>{
+       if(++steps===4)throw new Error('fixture_pause_after_owner_binding');
+     }});
+     assert.equal(paused.waiting,'fixture_pause_after_owner_binding',JSON.stringify(paused));
+     assert.equal(paused.newModelRequests,1);
+     const readContact=()=>observeTaskContactChoice(store,raw,true);
+     const before=await readContact();
+     assert.ok('ownerFeedback' in before&&before.ownerFeedback?.bound);
+     assert.equal(before.ownerFeedback.current,true);
+     const key=before.ownerFeedback.key,trace=await readFile(f.messages.trace);
+     const binding=(await QueueStore.observeOwnerContact(store,b.item,key)).record;
+     for(const [path,add] of [[join(native,'turn-1-intent.json'),true],[archivedOutput,false]] as const){
+       const bytes=add?null:await readFile(path);
+       await writeFile(path,'possible extra input or damaged capture');
+       try{
+         await assert.rejects(controls.report('implementation',id),/implementation_first_send_original_changed/);
+         const cold=await QueueStore.observeOwnerContact(store,b.item,key);
+         assert.equal(cold.applicability.current,false);
+         assert.equal(cold.applicability.reason,'implementation_first_send_original_changed');
+         assert.deepEqual(cold.record,binding);
+         const view=await readContact();
+         assert.ok('ownerFeedback' in view&&view.ownerFeedback);
+         assert.equal(view.ownerFeedback.current,false);
+         await assert.rejects(prepareTaskOwner(store,target.task,'feedback-answer'),/implementation_first_send_original_changed/);
+         await assert.rejects(host.proof(),/implementation_first_send_original_changed/);
+         assert.deepEqual(await readFile(f.messages.trace),trace);
+       }finally{
+         if(bytes===null)await rm(path);else await writeFile(path,bytes);
+       }
+     }
+     assert.equal((await QueueStore.observeOwnerContact(store,b.item,key)).applicability.current,true);
+     assert.ok((await prepareTaskOwner(store,target.task,'feedback-answer')).run);
+   }
    assert.equal(count('issue_implementation_first_input'),1);
  }else if(scenario==='late-evidence'){
    const request=LiveProcess.prototype.request,intent=join(native,'turn-1-intent.json');
@@ -3197,27 +3265,39 @@ try{
    assert.equal(await turnCount(replacement),0);
    assert.equal(count('issue_implementation_dispatched'),0);
    return;
- }else if(scenario==='cross-process-stop'){
-   const dispatch=IssueImplementations.prototype.firstInputDispatch;
-   t.mock.method(IssueImplementations.prototype,'firstInputDispatch',function(this:IssueImplementations,...args:Parameters<IssueImplementations['firstInputDispatch']>){
-     const record=dispatch.apply(this,args);
-     assert.ok(!fsSync.readFileSync(join(replacement,'stdin.ndjson'),'utf8').includes('turn/start'));
+ }else if(scenario==='cross-process-stop'||scenario==='cross-process-stop-original'){
+   const ordinary=scenario==='cross-process-stop-original',directory=ordinary?native:replacement;
+   const stopBeforeTransport=()=>{
+     assert.ok(!fsSync.readFileSync(join(directory,'stdin.ndjson'),'utf8').includes('turn/start'));
      childProcess.execFileSync(process.execPath,['--input-type=module','--eval',`
 import {QueueStore} from ${JSON.stringify(new URL('../../src/queue-store.js',import.meta.url).href)};
 const q=await QueueStore.open(${JSON.stringify(f.messages.store)});
 try{if(!q.issueImplementations().stop('implementation',${JSON.stringify(id)}).stopped)throw Error('stop_not_committed');}
 finally{q.close();}
 `],{timeout:10000});
-     return record;
-   });
+   };
+   if(ordinary){
+     const dispatch=IssueImplementations.prototype.dispatch;
+     t.mock.method(IssueImplementations.prototype,'dispatch',function(this:IssueImplementations,...args:Parameters<IssueImplementations['dispatch']>){
+       dispatch.apply(this,args);
+       stopBeforeTransport();
+     });
+   }else{
+     const dispatch=IssueImplementations.prototype.firstInputDispatch;
+     t.mock.method(IssueImplementations.prototype,'firstInputDispatch',function(this:IssueImplementations,...args:Parameters<IssueImplementations['firstInputDispatch']>){
+       dispatch.apply(this,args);
+       stopBeforeTransport();
+     });
+   }
    const stopped=await retry();
    assert.equal(stopped.stopped,true);
    assert.equal(stopped.reason,'implementation_stopped');
-   assert.equal(await turnCount(replacement),0);
    assert.equal(count('issue_implementation_dispatched'),1,'durable intent is retained');
+   assert.equal(await turnCount(directory),0);
    assert.equal(await turnCount(native),0);
    await retry();
-   assert.equal(await turnCount(replacement),0);
+   assert.equal(await turnCount(directory),0);
+   assert.equal(count('issue_implementation_dispatched'),1);
    return;
  }else{
    const result=await retry();

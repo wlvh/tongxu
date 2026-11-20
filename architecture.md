@@ -123,7 +123,7 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 初次 Issue 实施沿 `workbench → issue-implementation-controls → 原 TaskRecords / IssueImplementations / authority / resources → issue-implementation`。固定工作区准备、`RepairTools` 的限定写入/预期树与共享宿主提交原语、注册 Docker 测试和原生捕获复用；执行角色是新的 implementer，不调用 finding/repair 循环。测试工具复用 `projectModelTestResult`，核执行健康后只传控制器事实，原日志不进入模型。取消及后续准入区分未来资源定义与实际登记：仅确证未派发的取消终态可无原申请，已有领取/未知/损坏仍沿原资源记录处理。状态与原件留在原队列 operations/events/blobs，没有新队列或批准账本。修改这些共享边界时，除原 repair / resources / authority 外，还核 `tests/project-repair/integration.test.ts` 的正常入口组合和 `tests/w7/github-projects-ui.test.ts` 的项目切换；真实原生验证边界见 [实施说明](docs/issue_implementation.md)。
 
-确证未发的登记沿原固定请求补 bind；已有操作的纯输入准备在原 controller lock 内核原派发、输入、H0 文件/暂存和写者后继续首次发送。`IssueImplementations.unsent` 复用原权限/资源/取消/停止事务检查，dispatch 仍只准一次；原生/工具/修改或未知占用不进入该分支，不承担失败现场恢复。
+确证未发的登记沿原固定请求补 bind；已有操作的纯输入准备在原 controller lock 内核原派发、输入、H0 文件/暂存和写者后继续首次发送。`IssueImplementations.unsent` 复用原权限/资源/取消/停止事务检查。普通首次实施和接替首发都先持久化一次派发，再在原队列写事务内复核授权与停止并同步传输。原生/工具/修改或未知占用不进入纯输入准备分支。
 
 
 ### 正式 PR 外层流程的影响传播
@@ -154,7 +154,7 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 共享变动为 selected_files 的完整 Git 稀疏工作树、Docker材料副本与测试树核验、原实施发送前的基线测试、生成目录的当前版本准入以及工作台启动器资源清单。必须回归原 repair/native/authority/resources、project-repair integration、w7 项目切换／秘书／启动器；新增单元／页面测试见 project-work*.test.ts。无第二套执行器或批准账本。能力和部署边界见[首次工作](docs/project_first_use.md)。
 
-`implementation-validation`只读核单次完整原生报告、注册写回执及健康失败Docker原件，固定已知失败；原store登记唯一验证修正，`issue-implementation`在同operation追加一次上下文／测试／提交。`work-validation-definition`核产品准备与准确材料同意，复用原Authority基线来源，不增动作授权。结果／owner proof通过共同capture读取链核新旧原件；失败终态不进入成功补充／接回。
+`implementation-validation`只读核单次完整原生报告、注册写回执及健康失败Docker原件，固定已知失败；原store登记唯一验证修正，`issue-implementation`在同operation追加一次上下文／测试／提交。`work-validation-definition`核产品准备与准确材料同意，复用原Authority基线来源，不增动作授权。结果和原负责人证明通过共同捕获读取链核新旧原件。TaskInbox 复核已保存证明时，从原实施记录同步检查原会话目录的准确文件清单和接替归档，包含验证修正后的接替历史。失败终态不进入成功补充／接回。
 
 新selected_files任务的TaskDefinition.paths由宿主从固定H选择小代表材料，仅从原allowedPaths选择不超过64KiB的小文件；已有定义原样。TaskObservation仍只承诺其声明路径和完整HEAD/tree，完整当前性另由RepairTools／implementation-owner-feedback及补充前任的全selected树/index/捕获门承担。V3准备显式给出ESM eval/cwd/no argv ABI与分开的材料预算，V1/V2准确分派保持。
 

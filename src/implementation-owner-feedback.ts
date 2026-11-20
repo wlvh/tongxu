@@ -1,6 +1,7 @@
 import {verifyImplementationEdits} from './implementation-edits.js';
 import {verifyImplementationModel} from './implementation-ai.js';
 import {readHostReadonlyFailure} from './implementation-readonly-failure.js';
+import {assertFirstInputHistory} from './implementation-first-send.js';
 import {validationResultCapture,readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import {assertUnselectedGitUnchanged} from './repair-workspace.js';
 import {lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
@@ -88,7 +89,10 @@ export function checkImplementationOwnerSnapshot(snapshot:ImplementationOwnerSna
  const latest=snapshot.family.filter(x=>x.logicalOwner===s.logicalOwner&&x.result?.status!=='cancelled_unstarted').at(-1);
  if(!latest||latest.id!==s.id||latest.operation!==s.operation)throw new Error('owner_feedback_original_result_superseded');
  if(snapshot.currentAdoption!==r.adoptedScope.adoption)throw new Error('owner_feedback_adopted_requirement_changed');
- if(proof&&(canonical(proof.target)!==canonical(t)||proof.logicalOwner!==s.logicalOwner||proof.resultSha256!==hash(canonical(s.result))||proof.adoption!==snapshot.currentAdoption||proof.H!==(s.result.H1??s.result.H0)))throw new Error('owner_feedback_fixed_result_changed');
+ if(proof){
+  if(canonical(proof.target)!==canonical(t)||proof.logicalOwner!==s.logicalOwner||proof.resultSha256!==hash(canonical(s.result))||proof.adoption!==snapshot.currentAdoption||proof.H!==(s.result.H1??s.result.H0))throw new Error('owner_feedback_fixed_result_changed');
+  assertFirstInputHistory(s);
+ }
 }
 
 export async function readImplementationOwnerProof(snapshot:ImplementationOwnerSnapshot):Promise<ImplementationOwnerProof>{
@@ -107,6 +111,7 @@ export async function readImplementationOwnerProof(snapshot:ImplementationOwnerS
  if(observation.head!==H)throw new Error('owner_feedback_source_no_longer_current');
  const proof:ImplementationOwnerProof={target:snapshot.target,logicalOwner:s.logicalOwner,resultSha256:hash(canonical(s.result)),H,treeSha256:expected,adoption:r.adoptedScope.adoption,definition,observation,files,
   material:{kind:'tongxu-original-implementation-owner-feedback',originalTarget:snapshot.target,logicalOwner:s.logicalOwner,originalNativeSession:result.sessionId,newReadonlyContext:true,nativeSessionResumed:false,H0:result.H0,H1:result.H1,effectiveHead:H,issue:{number:r.issue.number,bodySha256:r.issue.bodySha256,adoption:r.adoptedScope.adoption,scopeBodySha256:r.adoptedScope.bodySha256},originalReport:result.report,originalResultSha256:hash(canonical(s.result)),permissionsGranted:false}};
- assertImplementationOwnerSourceSync(proof);issued.set(proof,hash(canonical(proof)));return proof;
+ assertImplementationOwnerSourceSync(proof);assertFirstInputHistory(s);
+ issued.set(proof,hash(canonical(proof)));return proof;
 }
 export function requireIssuedImplementationOwnerProof(proof:ImplementationOwnerProof){if(issued.get(proof)!==hash(canonical(proof)))throw new Error('owner_feedback_actual_source_proof_required');assertImplementationOwnerSourceSync(proof);return proof;}

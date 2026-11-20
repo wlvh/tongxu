@@ -446,6 +446,14 @@ function assertOriginalNativeFiles(record:Row){
   assertNativeFileSet(join(record.operationRoot,'implementer'),
     Object.keys(record.files).filter(path=>path.startsWith(prefix)).map(path=>path.slice(prefix.length)));
 }
+/** Recheck the original and archived captures using the queue's bound evidence.
+ * The same evidence applies after a validation correction. */
+export function assertFirstInputHistory(state:Row){
+  const ref=state.firstInputContinuation;
+  if(!ref)return;
+  assertRetiredAttempts(state.plan.operationRoot,state.plan.request.workspaceRequest.executionRoot,state.firstInputRetired??{});
+  assertOriginalNativeFiles(ref.proof);
+}
 export function assertFirstSendFilesSync(proof:FirstSendProof,root:string,pending?:{path:string;archive:string}){
   const record=requireFirstSendProof(proof);
   const snapshot=intentSnapshots.get(proof);
@@ -464,7 +472,6 @@ export async function implementationCaptureDirectory(state:Row){
   for(const [name,sha] of Object.entries(ref.proof.files) as Array<[string,string]>)if(hash(await regular(join(state.plan.request.workspaceRequest.executionRoot,name),24*1024*1024))!==sha)throw new Error('implementation_first_send_original_changed');
   const inputs=await json(join(ref.nativeDirectory,'inputs.json')),binding=await json(join(ref.nativeDirectory,'binding.json')),manifest=await json(join(root,'input-manifest.json')),plan=await json(state.plan.path),sent=frames(await regular(join(ref.nativeDirectory,'stdin.ndjson'),16*1024*1024)),turns=sent.filter(m=>m.method==='turn/start'),starts=sent.filter(m=>m.method==='thread/start');
   if(inputs.length!==1||hash(inputs[0].input)!==ref.firstInputSha256||turns.length!==1||starts.length!==1||canonical(turns[0].params.input)!==canonical([{type:'text',text:inputs[0].input}])||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate)||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||starts[0].params.baseInstructions!==manifest.prompt.system||canonical(starts[0].params.dynamicTools)!==canonical(implementationTools(state.plan.request,plan,manifest))||binding.role!=='implementer'||binding.run!==root||binding.workspace!==join(ref.nativeDirectory,'workspace')||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256||binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))throw new Error('implementation_first_send_capture_changed');
-  assertRetiredAttempts(root,state.plan.request.workspaceRequest.executionRoot,state.firstInputRetired??{});
-  assertOriginalNativeFiles(ref.proof);
+  assertFirstInputHistory(state);
   return ref.nativeDirectory;
 }
