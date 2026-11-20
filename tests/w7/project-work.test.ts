@@ -83,11 +83,39 @@ test('published repair planning reads the tested Git successor and retains the o
  await assert.rejects(supplementTestPlan(original,amendment,proof),/formal_repair_supplement_evidence_missing/);
 });
 test('current billing observations use only official metadata and immutable expiry; partial active attempts cannot be replaced',async t=>{
- const f=await repairFixture(t),parent=join(f.root,'attempt');await mkdir(parent);const directory=join(parent,'billing'),observed=await captureWorkBilling(f.config,directory,()=>{}),sent=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(x=>JSON.parse(x));
+ const f=await repairFixture(t),parent=join(f.root,'attempt');await mkdir(parent);
+ const warning={method:'configWarning',params:{summary:'Fixture ignored a configuration entry',details:null},emittedAtMs:100};
+ const executable=f.config.codexExecutable,original=await readFile(executable,'utf8'),accountRead="if(m.method==='account/read')";
+ assert.ok(original.includes(accountRead));
+ await writeFile(executable,original.replace(accountRead,accountRead+'emit('+JSON.stringify(warning)+');'+accountRead));
+ const directory=join(parent,'billing'),observed=await captureWorkBilling(f.config,directory,()=>{}),sent=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(x=>JSON.parse(x));
  assert.deepEqual(sent.map(x=>x.method),['initialize','initialized','account/read','config/read','account/rateLimits/read']);assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
  const ref=await sealWorkCurrent(join(f.root,'current.json'),{metadataDirectory:directory},observed.observedAt,86400000,[directory]);assert.equal(assertWorkCurrent(ref).observedAt,observed.observedAt);
  const clock=Date.now;try{Date.now=()=>Date.parse(observed.observedAt)+86400001;assert.throws(()=>assertWorkCurrent(ref),/expired/);assert.equal(assertWorkCurrent(ref,undefined,true).observedAt,observed.observedAt);}finally{Date.now=clock;}
  const processPath=join(directory,'process.json'),processBytes=await readFile(processPath);await writeFile(processPath,canonical({pid:process.pid}));await assert.rejects(assertCurrentAttemptEnded(parent,{} as any),/incomplete/);await writeFile(processPath,processBytes);
+ const output=join(directory,'stdout.ndjson'),statusPath=join(directory,'capture-status.json');
+ const stdout=await readFile(output,'utf8'),status=JSON.parse(await readFile(statusPath,'utf8')),warningLine=JSON.stringify(warning);
+ assert.ok(stdout.split('\n').includes(warningLine));
+ const replaceWarning=async(replacement:unknown)=>{
+   const changed=stdout.replace(warningLine,JSON.stringify(replacement));
+   await writeFile(output,changed);
+   // The metadata parser must reject malformed frames even when capture hashes agree.
+   await writeFile(statusPath,canonical({...status,files:{...status.files,'stdout.ndjson':hash(changed)}}));
+ };
+ for(const invalid of [
+   {...warning,id:5},
+   {...warning,emittedAtMs:-1},
+   {...warning,params:{...warning.params,summary:42}},
+   {...warning,params:{...warning.params,details:'界'.repeat(1366)}},
+   {...warning,params:{...warning.params,turnId:'unexpected'}},
+   {...warning,method:'turn/started'},
+   {...warning,method:'unknown/notification'},
+ ]) {
+   await replaceWarning(invalid);
+   await assert.rejects(captureWorkBilling(f.config,directory,()=>{}),/project_work_billing_metadata_invalid/);
+ }
+ await replaceWarning({...warning,params:{...warning.params,summary:'Altered warning text'}});
+ assert.throws(()=>assertWorkCurrent(ref),/project_work_current_check_changed/);
  await writeFile(ref.path,'{}');assert.throws(()=>assertWorkCurrent(ref),/changed/);
 });
 for(const fault of ['account','usage','configuration'])test('current metadata refuses unavailable '+fault+' without a thread or model input',async t=>{
