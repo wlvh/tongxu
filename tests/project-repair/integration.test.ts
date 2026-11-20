@@ -2750,7 +2750,7 @@ async function metadataFirstInputFixture(t:TestContext,legacyProfile=true){
  const pageSettled=async()=>{for(let i=0;i<1000;i++){const s=(await f.get()).value.entries[0].requests.find((x:any)=>x.id===f.id);if(!s.controllerActive&&(s.status||s.reason))return s;await new Promise(r=>setTimeout(r,20));}throw Error('first_input_fixture_timeout');};return {...f,fixed,native,pageSettled};
 }
 for(const legacyProfile of [true,false])test('first input explicit continuation preserves '+(legacyProfile?'legacy':'literal-edits-v1')+' metadata, baseline, claim and complete capture association',async t=>{
- const f=await metadataFirstInputFixture(t,legacyProfile),{readFirstSendProof}=await import('../../src/implementation-first-send.js'),candidate=f.messages.q.issueImplementations().firstSendCandidate('implementation',f.id),proof=await readFirstSendProof(candidate.plan,candidate.dispatchEvent),claims=f.ledger!.state().claims.length;
+ const f=await metadataFirstInputFixture(t,legacyProfile),{readFirstSendProof}=await import('../../src/implementation-first-send.js'),candidate=f.messages.q.issueImplementations().firstSendCandidate('implementation',f.id),proof=await readFirstSendProof(candidate.plan,candidate.origin),claims=f.ledger!.state().claims.length;
  const oldFiles=proof.record.files;assert.equal((await f.control().firstInputContinuation('implementation',f.id)).eligible,true);await f.control().begin('implementation',f.id);await f.control().drain();assert.equal((await readFile(f.project.trace,'utf8')).includes('model-input'),false);
  // The normal HTTP action is explicit; a repeated click shares the active run.
  assert.equal((await f.post('continue-first-input',{requestId:f.id})).status,202);await f.post('continue-first-input',{requestId:f.id});const done=await f.pageSettled();assert.equal(done.status,'completed',JSON.stringify(done));
@@ -2780,7 +2780,7 @@ test('first input metadata proof rejects live controllers, intents, damaged or a
   if(change==='ambiguous'){const p=join(f.fixed.request.workspaceRequest.executionRoot,'preflight-tests-ambiguous');await mkdir(p);restores.push(()=>rm(p,{recursive:true}));}
   if(change==='handoff'){const p=join(f.operation,'handoff-unknown.json');await writeFile(p,'{}');restores.push(()=>rm(p));}
   if(change==='index'){const p=join(f.fixed.workspace,'.git/index'),b=await readFile(p);await git(f.fixed.workspace,['update-index','--force-remove','omitted-link']);restores.push(()=>writeFile(p,b));}
-  try{await assert.rejects(readFirstSendProof(candidate.plan,candidate.dispatchEvent));assert.equal(await exists(join(f.operation,'first-input')),false);assert.deepEqual(await readFile(f.project.trace),trace);}finally{for(const restore of restores)await restore();}
+  try{await assert.rejects(readFirstSendProof(candidate.plan,candidate.origin));assert.equal(await exists(join(f.operation,'first-input')),false);assert.deepEqual(await readFile(f.project.trace),trace);}finally{for(const restore of restores)await restore();}
  }
  await f.control().stop('implementation',f.id);assert.equal((await f.control().firstInputContinuation('implementation',f.id)).eligible,false);await f.post('continue-first-input',{requestId:f.id});await f.pageSettled();assert.equal(await exists(join(f.operation,'first-input')),false);assert.deepEqual(await readFile(f.project.trace),trace);
 });
@@ -2845,8 +2845,8 @@ await controls.drain();
  const wirePath=join(native,'stdin.ndjson'),wire=await readFile(wirePath),originalIntent=await readFile(join(native,'turn-1-intent.json'));
  const capturePath=join(native,'capture-status.json'),capture=await readFile(capturePath);
  assert.ok(!wire.toString().includes('turn/start'));assert.ok(!(await readFile(f.project.trace,'utf8')).includes('model-input'));
- if(!projectFiles)await assert.rejects(readFirstSendProof(candidate.plan,candidate.dispatchEvent),/controller_active_or_unknown/);
- const proof=await readFirstSendProof(candidate.plan,candidate.dispatchEvent,!projectFiles);
+ if(!projectFiles)await assert.rejects(readFirstSendProof(candidate.plan,candidate.origin),/controller_active_or_unknown/);
+ const proof=await readFirstSendProof(candidate.plan,candidate.origin,!projectFiles);
  assert.equal(proof.record.dispatchIntentSha256,hash(originalIntent));
  assert.equal(proof.baseline===null,projectFiles);
  const attempted=JSON.parse(await readFile(join(native,'expected-requests.json'),'utf8')).at(-1);
@@ -2854,17 +2854,17 @@ await controls.drain();
  const withTurn=Buffer.concat([wire,Buffer.from(JSON.stringify(attempted)+'\n')]);
  await writeFile(wirePath,withTurn);
  const status=JSON.parse(capture.toString());status.files['stdin.ndjson']=hash(withTurn);await writeFile(capturePath,canonical(status));
- await assert.rejects(readFirstSendProof(candidate.plan,candidate.dispatchEvent,true),/metadata_unknown/);
+ await assert.rejects(readFirstSendProof(candidate.plan,candidate.origin,true),/metadata_unknown/);
  await writeFile(wirePath,wire);await writeFile(capturePath,capture);
  await rm(capturePath);
- await assert.rejects(readFirstSendProof(candidate.plan,candidate.dispatchEvent,true),/capture_incomplete/);
+ await assert.rejects(readFirstSendProof(candidate.plan,candidate.origin,true),/capture_incomplete/);
  await writeFile(capturePath,capture);
  await mkdir(join(operation,'calls'));
- await assert.rejects(readFirstSendProof(candidate.plan,candidate.dispatchEvent,true),/not_metadata/);
+ await assert.rejects(readFirstSendProof(candidate.plan,candidate.origin,true),/not_metadata/);
  await rm(join(operation,'calls'),{recursive:true});
  const source=join(before.plan.workspace,'src/normalize.mjs'),sourceBytes=await readFile(source);
  await writeFile(source,'changed after the ended original');
- await assert.rejects(readFirstSendProof(candidate.plan,candidate.dispatchEvent,true),/source_changed/);
+ await assert.rejects(readFirstSendProof(candidate.plan,candidate.origin,true),/source_changed/);
  await writeFile(source,sourceBytes);
  await controls.drain();controls=await open();
  assert.deepEqual(await controls.firstInputContinuation('implementation',id),{eligible:true});
@@ -2908,13 +2908,109 @@ await acquireWorkspace(plan.workspace,${JSON.stringify(operation)},false,JSON.pa
  const done=await settled();assert.equal(done.status,'no_change',JSON.stringify(done));
  const result=records.state('implementation',id);
  assert.equal(result.operation,before.operation);assert.equal(result.requestSha256,before.requestSha256);
- assert.equal(result.firstInputContinuation.proof.dispatchEvent,candidate.dispatchEvent);
+ assert.equal(result.firstInputContinuation.proof.dispatchEvent,'dispatchEvent' in candidate.origin?candidate.origin.dispatchEvent:null);
  assert.equal(result.firstInputContinuation.replacementDispatchGuard,'v1');
  assert.deepEqual(await readFile(wirePath),wire);
  assert.deepEqual(await readFile(join(native,'turn-1-intent.json')),originalIntent);
  const trace=await readFile(f.project.trace,'utf8');assert.equal(trace.split('model-input').length-1,1);
  await controls.continueFirstInput('implementation',id);await settled();
  assert.equal(await readFile(f.project.trace,'utf8'),trace);
+});
+
+test('ordinary first input continues a positively ended Owner GET failure before dispatch',async t=>{
+ const f=await implementationPage(t,false,'normal',false,undefined,false,true),id='owner-read-failed-before-dispatch';
+ const executable=f.project.config.codexExecutable,program=await readFile(executable,'utf8'),started="emit({method:'thread/started',params:{thread}});";
+ assert.ok(program.includes(started));
+ await writeFile(executable,program.replace(started,started+
+   "emit({method:'configWarning',params:{summary:'Fixture ignored a setting',details:null},emittedAtMs:100});"+
+   "emit({method:'warning',params:{threadId:thread.id,message:'Fixture legacy setting warning'},emittedAtMs:101});"));
+ assert.equal((await f.post('prepare',{requestId:id,issueNumber:74})).status,200);
+ const records=f.messages.q.issueImplementations(),before=records.state('implementation',id),op=before.plan.operationRoot,native=join(op,'implementer');
+ const ownerBytes=await readFile(f.owner.sourcePath);
+ // Exit the first controller after a real failed source read. The immutable
+ // fixture executable exits nonzero on the empty source, as an EOF read does.
+ const child=`
+import {writeFile,readFile} from 'node:fs/promises';
+import {IssueImplementationControls} from ${JSON.stringify(new URL('../../src/issue-implementation-controls.js',import.meta.url).href)};
+import {RepairTools} from ${JSON.stringify(new URL('../../src/repair-workspace.js',import.meta.url).href)};
+const source=${JSON.stringify(f.owner.sourcePath)},original=await readFile(source),handoff=RepairTools.prototype.handoff;
+RepairTools.prototype.handoff=async function(...args){await handoff.apply(this,args);await writeFile(source,'');};
+const controls=await IssueImplementationControls.load(${JSON.stringify(f.catalogPath)},${JSON.stringify(hash(await readFile(f.catalogPath)))},
+ ${JSON.stringify(f.entry.repository)},async()=>(${JSON.stringify(await f.readIssue())}),async()=>{});
+try{
+ await controls.begin('implementation',${JSON.stringify(id)});
+ for(let attempt=0;attempt<500;attempt++){
+  const s=(await controls.state())[0].requests[0];
+  if(!s.controllerActive&&s.reason){if(s.reason!=='owner_original_source_unavailable')throw Error(s.reason);break;}
+  if(attempt===499)throw Error('fixture_owner_failure_timeout');
+  await new Promise(r=>setTimeout(r,20));
+ }
+}finally{await controls.drain();await writeFile(source,original);}
+`;
+ await exec(process.execPath,['--input-type=module','--eval',child],{timeout:30000});
+ const failed=records.state('implementation',id);assert.equal(failed.phase,'prepared');
+ assert.equal(failed.reason,'owner_original_source_unavailable');assert.equal(failed.stopped,false);assert.equal(failed.result,null);
+ assert.throws(()=>records.firstSendCandidate('implementation',id),/implementation_first_send_not_available/);
+ const original=records.firstSendCandidate('implementation',id,true);assert.ok('ownerSourceFailureEvent' in original.origin);
+ const eventCount=(kind:string)=>{
+   const db=new DatabaseSync(join(f.messages.store,'queue.sqlite'),{readOnly:true});
+   try{return (db.prepare('SELECT count(*) n FROM events WHERE kind=?').get(kind) as {n:number}).n;}
+   finally{db.close();}
+ };
+ const dispatchCount=()=>eventCount('issue_implementation_dispatched');
+ const ownerDecisions=eventCount('authority_decision_applied');
+ assert.equal(dispatchCount(),0);
+ const wire=await readFile(join(native,'stdin.ndjson'),'utf8');assert.ok(wire.includes('thread/start'));assert.ok(!wire.includes('turn/start'));
+ const trace=await readFile(f.project.trace,'utf8');assert.ok(!trace.includes('model-input'));
+ const retry=async()=>{
+   assert.equal((await f.post('start',{requestId:id})).status,202);
+   return f.settled(id);
+ };
+ const lock=join(before.plan.workspace,'.git/tongxu-writer.json'),lease=await readFile(lock);
+ try{
+   await writeFile(lock,canonical({...JSON.parse(lease.toString()),controllerPid:process.pid}));
+   assert.match((await retry()).reason,/controller_active_or_unknown/);
+ }finally{await writeFile(lock,lease);}
+ const path=join(before.plan.workspace,'src/index.mjs'),bytes=await readFile(path);
+ try{
+   await writeFile(path,'external source change');
+   assert.match((await retry()).reason,/source_changed/);
+ }finally{await writeFile(path,bytes);}
+ const stdout=join(native,'stdout.ndjson'),raw=await readFile(stdout);
+ try{
+   await writeFile(stdout,'changed original capture');
+   assert.match((await retry()).reason,/capture_integrity_failed/);
+ }finally{await writeFile(stdout,raw);}
+ const stdin=join(native,'stdin.ndjson'),statusPath=join(native,'capture-status.json'),status=await readFile(statusPath);
+ try{
+   const possibleInput=wire+canonical({id:6,method:'turn/start',params:{}})+'\n',capture=JSON.parse(status.toString());
+   capture.files['stdin.ndjson']=hash(possibleInput);await writeFile(stdin,possibleInput);await writeFile(statusPath,canonical(capture));
+   assert.match((await retry()).reason,/metadata_unknown/);
+ }finally{await writeFile(stdin,wire);await writeFile(statusPath,status);}
+ assert.equal(dispatchCount(),0);assert.equal(await exists(join(op,'first-input')),false);
+ assert.equal(await readFile(f.project.trace,'utf8'),trace);
+ const {readFirstSendProof}=await import('../../src/implementation-first-send.js');
+ const proof=await readFirstSendProof(original.plan,original.origin);
+ const done=await retry();assert.equal(done.status,'completed',JSON.stringify(done));assert.equal(done.stopped,false);
+ const final=records.state('implementation',id);
+ assert.equal(final.operation,before.operation);assert.equal(final.requestSha256,before.requestSha256);
+ assert.equal(final.result.tests.passed,true);assert.notEqual(final.result.H1,final.H0);assert.ok(final.result.H1);
+ assert.equal(final.result.firstInputContinuation.proof.ownerSourceFailureEvent,original.origin.ownerSourceFailureEvent);
+ assert.equal(final.result.firstInputContinuation.proof.dispatchEvent,undefined);assert.equal(dispatchCount(),1);
+ for(const [name,sha] of Object.entries(proof.record.files))
+   assert.equal(hash(await readFile(join(before.plan.request.workspaceRequest.executionRoot,name))),sha,name);
+ assert.deepEqual(await readFile(f.owner.sourcePath),ownerBytes);
+ assert.equal(eventCount('authority_decision_applied'),ownerDecisions);
+ const authorityDirectory=join(f.messages.store,'implementation-authority');
+ for(const name of await readdir(authorityDirectory,{recursive:true})){
+   if(name.endsWith('/comment-request.json')){
+     const {args}=JSON.parse(await readFile(join(authorityDirectory,name),'utf8'));
+     assert.equal(args[args.indexOf('--method')+1],'GET');
+   }
+ }
+ const finishedTrace=await readFile(f.project.trace,'utf8');assert.equal(finishedTrace.split('model-input').length-1,1);
+ const report=await f.get('/api/implementation-report/implementation/'+id);assert.equal(report.status,200);assert.equal(report.value.H1,final.result.H1);
+ await retry();assert.equal(await readFile(f.project.trace,'utf8'),finishedTrace);assert.equal(dispatchCount(),1);
 });
 
 test('first input explicit continuation fresh checks original Issue, authority and held resource without a new stage or claim',async t=>{

@@ -1,6 +1,6 @@
 import {assertWorkCurrent} from './project-work-current.js';
 import {requireValidationFailure,assertValidationClosure,validValidationCorrectionDirectory,type ValidationFailureProof} from './implementation-validation.js';
-import {requireFirstSendProof,type FirstSendProof} from './implementation-first-send.js';
+import {requireFirstSendProof,type FirstSendOrigin,type FirstSendProof} from './implementation-first-send.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {readFileSync,existsSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
@@ -107,19 +107,29 @@ export class IssueImplementations {
   }
   dispatch(source:string,id:string,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.fixed(source,id);if(f.dispatched)throw new Error('implementation_sent_or_unknown_never_resend');
-    this.checkValue(source,id,observations);this.event('dispatched',this.key(source,id),{operation:f.selected!.operation,newNativeContext:true,nativeSessionResumed:false});
-    this.updateOperation(f.selected!.operation,{...this.operation(f.selected!.operation),phase:'active_or_unknown'});
+    this.checkValue(source,id,observations);this.recordDispatch(source,id,f.selected!.operation);
   });}
-  firstSendCandidate(source:string,id:string){
+  private recordDispatch(source:string,id:string,operation:string){
+    this.event('dispatched',this.key(source,id),{operation,newNativeContext:true,nativeSessionResumed:false});
+    this.updateOperation(operation,{...this.operation(operation),phase:'active_or_unknown'});
+  }
+  firstSendCandidate(source:string,id:string,allowOwnerFailure=false){
     const f=this.fixed(source,id),dispatches=f.events.filter(e=>e.kind==='issue_implementation_dispatched');
-    if(f.terminal||f.events.some(e=>['issue_implementation_stopped','issue_implementation_first_input_dispatch'].includes(e.kind))||
-       !f.selected||dispatches.length!==1)throw new Error('implementation_first_send_not_available');
     const checkpoint=f.events.find(e=>e.kind==='issue_implementation_first_input')?.data;
-    return {dispatchEvent:dispatches[0]!.id,plan:f.selected.plan,checkpoint};
+    const ownerFailure=allowOwnerFailure&&!dispatches.length&&f.request.workspaceRequest.projectFiles&&!f.request.continuation&&
+      f.events.findLast(e=>e.kind==='issue_implementation_problem'&&e.data.reason==='owner_original_source_unavailable'&&
+        (!checkpoint||checkpoint.proof.ownerSourceFailureEvent===e.id));
+    if(f.terminal||f.events.some(e=>['issue_implementation_stopped','issue_implementation_first_input_dispatch'].includes(e.kind))||
+       !f.selected||dispatches.length!==1&&!ownerFailure)throw new Error('implementation_first_send_not_available');
+    const origin:FirstSendOrigin=ownerFailure?{ownerSourceFailureEvent:ownerFailure.id}:{dispatchEvent:dispatches[0]!.id};
+    return {origin,operation:f.selected.operation,plan:f.selected.plan,checkpoint};
   }
   firstInput(source:string,id:string,proof:FirstSendProof,observations:OwnerObservation[]){return this.transaction(()=>{
-    const record=requireFirstSendProof(proof),candidate=this.firstSendCandidate(source,id),f=this.fixed(source,id);
-    if(candidate.dispatchEvent!==record.dispatchEvent||f.registered.requestSha256!==record.requestSha256||candidate.plan.sha256!==record.planSha256||candidate.plan.operationRoot!==record.operationRoot)throw new Error('implementation_first_send_binding_changed');
+    const record=requireFirstSendProof(proof),candidate=this.firstSendCandidate(source,id,!!record.ownerSourceFailureEvent),f=this.fixed(source,id);
+    const origin='ownerSourceFailureEvent' in candidate.origin
+      ?record.ownerSourceFailureEvent===candidate.origin.ownerSourceFailureEvent&&record.dispatchEvent===undefined
+      :record.dispatchEvent===candidate.origin.dispatchEvent&&record.ownerSourceFailureEvent===undefined;
+    if(!origin||f.registered.requestSha256!==record.requestSha256||candidate.plan.sha256!==record.planSha256||candidate.plan.operationRoot!==record.operationRoot)throw new Error('implementation_first_send_binding_changed');
     this.checkValue(source,id,observations);
     const guard=candidate.checkpoint?candidate.checkpoint.replacementDispatchGuard:'v1';
     const ref={nativeDirectory:record.nativeDirectory,requestSha256:record.requestSha256,planSha256:record.planSha256,firstInputSha256:record.firstInputSha256,proofSha256:hash(canonical(record)),proof:record,
@@ -131,9 +141,11 @@ export class IssueImplementations {
     this.event('first_input',this.key(source,id),ref);return ref;
   });}
   firstInputDispatch(source:string,id:string,reference:Row,observations:OwnerObservation[]){return this.transaction(()=>{
-    const {checkpoint}=this.firstSendCandidate(source,id);
-    if(!checkpoint||canonical(checkpoint)!==canonical(reference))throw new Error('implementation_first_send_checkpoint_changed');
+    const {checkpoint,origin,operation}=this.firstSendCandidate(source,id,!!reference.proof?.ownerSourceFailureEvent);
+    if(!checkpoint||canonical(checkpoint)!==canonical(reference)||
+       Object.entries(origin).some(([key,id])=>checkpoint.proof[key]!==id))throw new Error('implementation_first_send_checkpoint_changed');
     this.checkValue(source,id,observations);
+    if('ownerSourceFailureEvent' in origin)this.recordDispatch(source,id,operation);
     this.event('first_input_dispatch',this.key(source,id),{nativeDirectory:reference.nativeDirectory,firstInputSha256:reference.firstInputSha256});
   });}
   recordValidationFailure(source:string,id:string,proof:ValidationFailureProof){return this.transaction(()=>{

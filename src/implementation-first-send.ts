@@ -22,9 +22,11 @@ import {resultCliVersion} from './codex-results.js';
 import {inspectRolePrompt} from './role-prompts.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import {assertFixedWorkspaceSnapshot} from './implementation-validation.js';
+import {boundedConfigWarning} from './project-work-current.js';
 import type {RepairPlan} from './repair.js';
 type Row=Record<string,any>;
 export type FirstSendProof={record:Row;input:string;baseline:Row|null;manifest:Row;lease:Lease;currentLease:Lease|null;released:boolean};
+export type FirstSendOrigin={dispatchEvent:number}|{ownerSourceFailureEvent:number};
 const issued=new WeakMap<object,string>();
 const intentSnapshots=new WeakMap<FirstSendProof,{plan:RepairPlan;initial:Tree;index:string;nativePid:number;ownController:boolean;allowed:string[];nativeNames:string[];cleanupFiles:Record<string,string>}>();
 const exec=promisify(execFile),readGit=async(workspace:string,args:string[])=>(await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:8*1024*1024})).stdout.trim();
@@ -75,12 +77,22 @@ function fixedLease(lease:unknown,operation:string):lease is Lease{
   return exactKeys(l,['operation','controllerPid','generation','status'])&&l.operation===operation&&l.status==='held'&&
     Number.isSafeInteger(l.controllerPid)&&l.controllerPid>0&&typeof l.generation==='string'&&/^[a-f0-9-]{36}$/.test(l.generation);
 }
+function initialThreadWarning(m:Row,threadId:string){
+  const stamped=Object.hasOwn(m,'emittedAtMs'),p=m.params;
+  return exactKeys(m,stamped?['method','params','emittedAtMs']:['method','params'])&&
+    (!stamped||Number.isSafeInteger(m.emittedAtMs)&&m.emittedAtMs>=0)&&exactKeys(p,['threadId','message'])&&
+    p.threadId===threadId&&typeof p.message==='string'&&Buffer.byteLength(p.message)<=4096;
+}
 
 /** Verify metadata and the complete transported prefix, then bind the exact
  * original dispatch. A prepared request in the contract is not a wire frame. */
-export async function readFirstSendProof(fixed:Row,dispatchEvent:number,ownController=false,checkpoint?:Row):Promise<FirstSendProof>{
+export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownController=false,checkpoint?:Row,validationDefinition?:unknown):Promise<FirstSendProof>{
   const op=fixed.operationRoot,native=join(op,'implementer'),root=fixed.request.workspaceRequest.executionRoot;
   const hasIntent=await exists(join(native,'turn-1-intent.json'));
+  const ownerFailure='ownerSourceFailureEvent' in origin;
+  if(ownerFailure&&(hasIntent||!fixed.request.workspaceRequest.projectFiles||fixed.request.continuation))
+    throw new Error('implementation_first_send_operation_not_metadata');
+  const fenced=hasIntent||ownerFailure;
   const data=fixed.request.workspaceRequest.projectFiles
     ? {...await readFirstSendMaterial(fixed),baseline:null,directory:null,controllerPid:null,input:null}
     : await readFirstSendBaseline(fixed);
@@ -130,28 +142,28 @@ export async function readFirstSendProof(fixed:Row,dispatchEvent:number,ownContr
     }
     if(Object.keys(cleanupFiles).length!==names.length)throw new Error('implementation_first_send_checkpoint_changed');
   }
-  const allowed=['attempt-1','implementer','initial-tree.json','input-manifest.json',...(failure?['failure.json']:[]),...(hasIntent?[handoffName]:[]),
+  const allowed=['attempt-1','implementer','initial-tree.json','input-manifest.json',...(failure?['failure.json']:[]),...(fenced?[handoffName]:[]),
     ...(checkpoint&&await exists(history)?['ownership-history']:[]),...(checkpoint&&await exists(followup)?['first-input']:[])].sort();
-  if(!hasIntent&&(!failure||!data.baseline)||canonical((await readdir(op)).sort())!==canonical(allowed)||
+  if(!hasIntent&&(!failure||!ownerFailure&&!data.baseline)||canonical((await readdir(op)).sort())!==canonical(allowed)||
      (await readdir(join(op,'attempt-1'))).length||!data.baseline&&(await readdir(root)).some(n=>n.startsWith('preflight-tests-')))
     throw new Error('implementation_first_send_operation_not_metadata');
-  const index=hasIntent||checkpoint?hash(await regular(join(plan.workspace,'.git/index'),8*1024*1024)):'';
+  const index=fenced||checkpoint?hash(await regular(join(plan.workspace,'.git/index'),8*1024*1024)):'';
   const files:Record<string,string>={};let total=0;
   const seal=async(dir:string)=>{for(const e of await readdir(dir,{withFileTypes:true})){if(dir===root&&e.name==='workspace')continue;const path=join(dir,e.name);if(e.isSymbolicLink())throw new Error('implementation_first_send_unsafe_evidence');if(checkpoint&&(path===history||path===followup))continue;if(e.isDirectory())await seal(path);else{const b=await regular(path,24*1024*1024);total+=b.length;if(total>48*1024*1024)throw new Error('implementation_first_send_evidence_limit');files[path.slice(root.length+1)]=hash(b);}}};await seal(root);
-  if(hasIntent&&!await exists(join(native,'capture-status.json')))throw new Error('implementation_first_send_capture_incomplete');
+  if(fenced&&!await exists(join(native,'capture-status.json')))throw new Error('implementation_first_send_capture_incomplete');
   await checkCapture(native);
   const read=(n:string)=>json(join(native,n)),binding=await read('binding.json'),exit=await read('exit.json'),processRecord=await read('process.json'),identity=await read('executable.json'),launch=await read('launch.json'),thread=await read('thread.json'),configuration=await read('effective-config.json');
   checkConfig(configuration.config,true);
   const ended=hasIntent
     ? processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at))&&
       (Number.isInteger(exit.code)&&exit.signal===null||exit.code===null&&/^SIG[A-Z0-9]+$/.test(exit.signal))
-    : exit.code===0&&exit.signal===null;
+    : exit.code===0&&exit.signal===null&&(!ownerFailure||processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at)));
   if(!ended||processState(processRecord.pid)!=='ended'||binding.role!=='implementer'||binding.scopeSource!==plan.scopeSource||binding.arrangementSource!=='Explicit Issue implementation; one new bounded implementer context; no finding or native resume'||binding.run!==op||binding.sourceKind!==(plan.executionKind??'native_capture')||binding.workspace!==join(native,'workspace')||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256||binding.promptSha256!==hash(manifest.prompt.system)||canonical(binding.turnIds)!=='[]'||canonical(await read('reconciled-tools.json'))!=='[]')throw new Error('implementation_first_send_metadata_changed');
   const nativeNames=await readdir(native);
   if(nativeNames.some(n=>n==='completed.json'||n.startsWith('tool-host-')||n==='native-tool-transports.json'||
     n.startsWith('turn-')&&(!hasIntent||n!=='turn-1-intent.json')||
-    !hasIntent&&['inputs.json','native-boundary-failure.json'].includes(n)))throw new Error('implementation_first_send_input_possible');
-  if(hasIntent){
+    !hasIntent&&n==='inputs.json'||!fenced&&n==='native-boundary-failure.json'))throw new Error('implementation_first_send_input_possible');
+  if(fenced){
     const known=['binding.json','capture-status.json','effective-config.json','executable.json','exit.json',
       'expected-requests.json','inputs.json','launch.json','model-choice.json','native-boundary-failure.json',
       'process.json','reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json',
@@ -167,12 +179,23 @@ export async function readFirstSendProof(fixed:Row,dispatchEvent:number,ownContr
   if(hasIntent)expected.push(request('account/rateLimits/read',{}));
   const expectedRequests=await read('expected-requests.json');
   let input=data.input;
+  if(fenced){
+    const handoff=await json(join(op,handoffName));
+    if(canonical(handoff)!==canonical({from:'trusted-preparer',to:binding.sessionId,sessionContinuity:'new_implementer_context',grant,lease,verifiedTreeSha256:treeHash(initial),backgroundCommands:'none-active-in-managed-workspace'}))
+      throw new Error('implementation_first_send_intent_changed');
+  }
+  if(ownerFailure){
+    const reason='owner_original_source_unavailable';
+    if(canonical(await json(join(op,'failure.json')))!==canonical({reason,originalFilesPreserved:true,automaticRetry:false})||
+       canonical(await read('native-boundary-failure.json'))!==canonical({reason,stage:'turn_rejected',turnIds:[]}))
+      throw new Error('implementation_first_send_operation_not_metadata');
+    input=implementationFirstInput(fixed.request,plan,initial,null,validationDefinition);
+  }
   if(hasIntent){
     const [saved,...other]=await read('inputs.json'),schema=implementationOutputSchema(plan.candidate.H);
-    const intent=await read('turn-1-intent.json'),handoff=await json(join(op,handoffName));
+    const intent=await read('turn-1-intent.json');
     if(!saved||other.length||typeof saved.input!=='string'||canonical(saved.subjectCandidate)!==canonical(plan.candidate)||
-       canonical(saved.schema)!==canonical(schema)||canonical(intent)!==canonical({subjectCandidate:plan.candidate,inputSha256:hash(saved.input),status:'send_registered'})||
-       canonical(handoff)!==canonical({from:'trusted-preparer',to:binding.sessionId,sessionContinuity:'new_implementer_context',grant,lease,verifiedTreeSha256:treeHash(initial),backgroundCommands:'none-active-in-managed-workspace'}))
+       canonical(saved.schema)!==canonical(schema)||canonical(intent)!==canonical({subjectCandidate:plan.candidate,inputSha256:hash(saved.input),status:'send_registered'}))
       throw new Error('implementation_first_send_intent_changed');
     const {validationDefinition}=JSON.parse(saved.input.slice(saved.input.lastIndexOf('\n')+1));
     if(saved.input!==implementationFirstInput(fixed.request,plan,initial,data.baseline,validationDefinition))
@@ -186,7 +209,13 @@ export async function readFirstSendProof(fixed:Row,dispatchEvent:number,ownContr
   }
   const replies=new Map<number,any>(),accountUpdates:Row[]=[];
   if(canonical(sent)!==canonical(expected)||!hasIntent&&canonical(expectedRequests)!==canonical(expected))throw new Error('implementation_first_send_metadata_unknown');
-  for(const m of received){if(Object.hasOwn(m,'id')){if(m.method||!Number.isSafeInteger(m.id)||m.id<1||m.id>id||replies.has(m.id)||!Object.hasOwn(m,'result')||Object.hasOwn(m,'error'))throw new Error('implementation_first_send_metadata_unknown');replies.set(m.id,m.result);}else if(m.method==='thread/started'){if(canonical(m.params?.thread)!==canonical(thread.thread))throw new Error('implementation_first_send_metadata_unknown');}else if(m.method==='thread/status/changed'){if(m.params?.threadId!==binding.threadId||m.params?.status?.type!=='idle')throw new Error('implementation_first_send_metadata_unknown');}else if(m.method==='account/updated'){if(!exactKeys(m.params,['authMode','planType']))throw new Error('implementation_first_send_metadata_unknown');accountUpdates.push(m.params);}else if(m.method==='remoteControl/status/changed'){const p=m.params;if(!exactKeys(p,['status','serverName','installationId','environmentId'])||p.status!=='disabled'||p.environmentId!==null||typeof p.serverName!=='string'||p.serverName.length>256||typeof p.installationId!=='string'||!/^[-A-Za-z0-9]{1,128}$/.test(p.installationId))throw new Error('implementation_first_send_metadata_unknown');}else if(m.method!=='account/rateLimits/updated')throw new Error('implementation_first_send_metadata_unknown');}
+  for(const m of received){
+    if(ownerFailure&&(m.method==='configWarning'||m.method==='warning')){
+      if(!(m.method==='configWarning'?boundedConfigWarning(m):initialThreadWarning(m,binding.threadId)))
+        throw new Error('implementation_first_send_metadata_unknown');
+      continue;
+    }
+    if(Object.hasOwn(m,'id')){if(m.method||!Number.isSafeInteger(m.id)||m.id<1||m.id>id||replies.has(m.id)||!Object.hasOwn(m,'result')||Object.hasOwn(m,'error'))throw new Error('implementation_first_send_metadata_unknown');replies.set(m.id,m.result);}else if(m.method==='thread/started'){if(canonical(m.params?.thread)!==canonical(thread.thread))throw new Error('implementation_first_send_metadata_unknown');}else if(m.method==='thread/status/changed'){if(m.params?.threadId!==binding.threadId||m.params?.status?.type!=='idle')throw new Error('implementation_first_send_metadata_unknown');}else if(m.method==='account/updated'){if(!exactKeys(m.params,['authMode','planType']))throw new Error('implementation_first_send_metadata_unknown');accountUpdates.push(m.params);}else if(m.method==='remoteControl/status/changed'){const p=m.params;if(!exactKeys(p,['status','serverName','installationId','environmentId'])||p.status!=='disabled'||p.environmentId!==null||typeof p.serverName!=='string'||p.serverName.length>256||typeof p.installationId!=='string'||!/^[-A-Za-z0-9]{1,128}$/.test(p.installationId))throw new Error('implementation_first_send_metadata_unknown');}else if(m.method!=='account/rateLimits/updated')throw new Error('implementation_first_send_metadata_unknown');}
   const t=thread.thread;
   if(accountUpdates.some(p=>p.authMode!=='chatgpt'||p.planType!==replies.get(2)?.account?.planType)||replies.size!==id||replies.get(2)?.account?.type!=='chatgpt'||replies.get(4)?.ordinaryUsageAllowed!==true||canonical(replies.get(3))!==canonical(configuration)||hasIntent&&replies.get(id)?.ordinaryUsageAllowed!==true||canonical(replies.get(threadRequestId))!==canonical(thread)||t?.id!==binding.threadId||t?.sessionId!==binding.sessionId||t?.cwd!==cwd||t?.cliVersion!==resultCliVersion(binding)||t?.parentThreadId!=null||t?.forkedFromId!=null||thread.approvalPolicy!=='never'||thread.sandbox?.type!=='readOnly'||thread.sandbox.networkAccess!==false||thread.modelProvider!=='openai'||thread.cwd!==cwd)throw new Error('implementation_first_send_metadata_changed');
   await verifyImplementationModel(fixed.request,plan,manifest,native,true);
@@ -196,7 +225,7 @@ export async function readFirstSendProof(fixed:Row,dispatchEvent:number,ownContr
   if(await readGit(plan.workspace,['rev-parse','HEAD'])!==plan.candidate.H||await readGit(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored'])||treeHash(await tree(plan.workspace,true))!==treeHash(initial))throw new Error('implementation_first_send_source_changed');
   const view=plan.project!.materialView;
   await checkRepairIndex(plan.workspace,op,[],initial,view?{materialView:view,materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]}:undefined,true);
-  if(hasIntent){
+  if(fenced){
     const tracked=(await readGit(plan.workspace,['ls-tree','-r','--name-only','-z',plan.candidate.H])).split('\0').filter(Boolean);
     const expectedFlags=tracked.map(path=>(Object.hasOwn(initial,path)?'H ':'S ')+path).sort();
     for(const flag of ['-v','-f']){
@@ -209,11 +238,11 @@ export async function readFirstSendProof(fixed:Row,dispatchEvent:number,ownContr
        (await readdir(cwd)).length)throw new Error('implementation_first_send_source_changed');
   }
   if(input===null)throw new Error('implementation_first_send_input_possible');
-  const record={schemaVersion:1,dispatchEvent,operationRoot:op,requestSha256:hash(canonical(fixed.request)),planSha256:fixed.sha256,inputManifestSha256:manifest.inputManifestSha256,baselineDirectory:data.directory,baselineResultSha256:data.directory?hash(await regular(join(data.directory,'result.json'))):null,baselineCanonicalSha256:hash(canonical(data.baseline)),manifestCanonicalSha256:hash(canonical(manifest)),firstInputSha256:hash(input),nativeDirectory:join(op,'first-input','native'),lease,files,...(hasIntent?{dispatchIntentSha256:files['operation/implementer/turn-1-intent.json']}: {})};
+  const record={schemaVersion:1,...origin,operationRoot:op,requestSha256:hash(canonical(fixed.request)),planSha256:fixed.sha256,inputManifestSha256:manifest.inputManifestSha256,baselineDirectory:data.directory,baselineResultSha256:data.directory?hash(await regular(join(data.directory,'result.json'))):null,baselineCanonicalSha256:hash(canonical(data.baseline)),manifestCanonicalSha256:hash(canonical(manifest)),firstInputSha256:hash(input),nativeDirectory:join(op,'first-input','native'),lease,files,...(hasIntent?{dispatchIntentSha256:files['operation/implementer/turn-1-intent.json']}: {}),...(ownerFailure?{indexSha256:index}:{})};
   if(checkpoint&&canonical(checkpoint.proof)!==canonical(record))throw new Error('implementation_first_send_checkpoint_changed');
   const proof={record,input,baseline:data.baseline,manifest,lease,currentLease,released};
   issued.set(proof,proofDigest(proof));
-  if(hasIntent||checkpoint)intentSnapshots.set(proof,{plan,initial,index,nativePid:processRecord.pid,ownController,allowed,nativeNames:nativeNames.sort(),cleanupFiles});
+  if(fenced||checkpoint)intentSnapshots.set(proof,{plan,initial,index,nativePid:processRecord.pid,ownController:hasIntent&&ownController,allowed,nativeNames:nativeNames.sort(),cleanupFiles});
   await checkFirstSendFiles(proof,root);
   assertFirstSendCurrent(proof,root);
   if(!controllerEnded(lease,hasIntent&&ownController))throw new Error('implementation_original_controller_active_or_unknown');
@@ -227,7 +256,7 @@ export function assertFirstSendCurrent(proof:FirstSendProof,root:string,expected
   const {plan,initial,index,nativePid,ownController,allowed,nativeNames,cleanupFiles}=snapshot;
   if(!controllerEnded(proof.lease,ownController)||processState(nativePid)!=='ended')
     throw new Error('implementation_original_controller_active_or_unknown');
-  if(record.dispatchIntentSha256&&expectedInput&&proof.input!==implementationFirstInput(proof.manifest.request,plan,initial,proof.baseline,expectedInput.validationDefinition))
+  if((record.dispatchIntentSha256||record.ownerSourceFailureEvent)&&expectedInput&&proof.input!==implementationFirstInput(proof.manifest.request,plan,initial,proof.baseline,expectedInput.validationDefinition))
     throw new Error('implementation_first_send_intent_changed');
   const op=record.operationRoot,native=join(op,'implementer');
   if(canonical(readdirSync(op).sort())!==canonical(allowed)||readdirSync(join(op,'attempt-1')).length||
@@ -245,6 +274,10 @@ export function assertFirstSendCurrent(proof:FirstSendProof,root:string,expected
   const base=execFileSync('/usr/bin/git',['--no-replace-objects','-C',plan.workspace,'rev-parse','refs/heads/project-base'],
     {env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:4096,encoding:'utf8'}).trim();
   if(gitRefs!=='refs/heads/repair-project'||base!==plan.candidate.H)throw new Error('implementation_first_send_source_changed');
+  assertFirstSendFilesSync(proof,root);
+}
+export function assertFirstSendFilesSync(proof:FirstSendProof,root:string){
+  const record=requireFirstSendProof(proof);
   for(const [name,sha] of Object.entries(record.files) as Array<[string,string]>){
     const path=join(root,name),stat=lstatSync(path);
     if(!stat.isFile()||stat.nlink!==1||stat.size>24*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)

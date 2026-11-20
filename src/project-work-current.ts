@@ -29,7 +29,7 @@ function predecessor(value:Row){
   for(const row of q.prepare("SELECT data FROM events WHERE kind='authority_revoked'").all() as Row[])if(auth.includes(JSON.parse(row.data).decision))throw new Error('owner_decision_revoked');
  }finally{q.close();}
 }
-function billingConfigWarning(notification:Row){
+export function boundedConfigWarning(notification:Row){
  const stamped=Object.hasOwn(notification,'emittedAtMs'),params=notification.params;
  const boundedText=(value:unknown)=>typeof value==='string'&&Buffer.byteLength(value)<=4096;
  return exactKeys(notification,stamped?['method','params','emittedAtMs']:['method','params'])&&
@@ -40,7 +40,7 @@ function metadata(directory:string,live=true){
  const sent=frames(join(directory,'stdin.ndjson')),received=frames(join(directory,'stdout.ndjson')),methods=['initialize','initialized','account/read','config/read','account/rateLimits/read'];
  if(canonical(sent.map(x=>x.method))!==canonical(methods))throw new Error('project_work_billing_metadata_invalid');
  const replies=sent.filter(x=>x.id!==undefined).map(s=>{const r=received.filter(x=>x.id===s.id&&!x.method);if(r.length!==1||r[0].error||!r[0].result)throw new Error('project_work_billing_metadata_invalid');return r[0].result;});
- if(received.some(x=>Object.hasOwn(x,'method')&&(x.method==='configWarning'?!billingConfigWarning(x):
+ if(received.some(x=>Object.hasOwn(x,'method')&&(x.method==='configWarning'?!boundedConfigWarning(x):
   !['account/updated','account/rateLimits/updated','remoteControl/status/changed'].includes(x.method))))throw new Error('project_work_billing_metadata_invalid');
  if(replies[1]?.account?.type!=='chatgpt'||replies[3]?.ordinaryUsageAllowed!==true)throw new Error('ordinary_usage_unavailable');checkConfig(replies[2]?.config);
  const status=JSON.parse(read(join(directory,'capture-status.json')).toString()),exit=JSON.parse(read(join(directory,'exit.json')).toString()),launch=JSON.parse(read(join(directory,'launch.json')).toString());
