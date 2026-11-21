@@ -30,7 +30,7 @@ export async function readWorkIntegrationValidation(directory:string,input:WorkI
     const produced=await readIntegrationGit(join(verification,'candidate'),step);
     if(!produced.successful||produced.stdout.toString().trim()!==H)throw new Error('project_work_integration_commit_unverified');
     const plan=JSON.parse((await regular(join(verification,'plan.json'))).toString()) as IntegrationPlan;
-    if(plan.workspace!==join(verification,'worktree')||plan.candidate.H!==H||plan.candidate.B!==input.B||
+    if(plan.workspace!==join(verification,'worktree')||plan.candidate.H!==H||plan.candidate.B!==input.B||plan.candidate.target!==input.target||
        canonical(plan.candidate)!==canonical(plan.project.sourceCandidate)||
        await gitReadOnly(plan.workspace,['rev-parse','HEAD'])!==H||
        await gitReadOnly(plan.workspace,['rev-parse','HEAD^{tree}'])!==preview.tree)
@@ -40,7 +40,7 @@ export async function readWorkIntegrationValidation(directory:string,input:WorkI
     const receipt=JSON.parse((await regular(join(verification,'receipt.json'))).toString());
     if(canonical(receipt)!==canonical({input,H,T:preview.tree,planSha256:hash(canonical(plan)),resultSha256:hash(canonical(original.result))}))
       throw new Error('project_work_integration_test_candidate_changed');
-    return {state:original.result.passed?'tested' as const:'failed' as const,H,B:input.B,T:preview.tree,
+    return {state:original.result.passed?'tested' as const:'failed' as const,H,B:input.B,target:input.target,T:preview.tree,
       tests:projectModelTestResult(original.result),formalReview:'not_run',published:false};
   }catch{return {state:'pending_or_unknown' as const,B:input.B};}
 }

@@ -96,14 +96,14 @@ test('a historical combination review offers an explicit fresh review for the sa
   assert.match(texts(content),/Original exchange/);
   const action=start.onclick();
   assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+summary.id+'/integration-review');
-  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H,B,fresh:true});
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H,B,target:'main',fresh:true});
   p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'project_work_integration_fresh_review_unavailable'})});await action;
   assert.match(p.run('projectWorkData().actionError'),/当前无法发起新审查/);
   p.run("projectWorkData().detail.integrationReview={state:'pending_or_unknown'};renderProjectWork();");
   assert.equal(find(p.nodes.get('content'),'对同一组合重新发起双公司审查'),undefined);
 });
 
-test('a clean combination uses the project mode from detail and sends the exact work head and base',async()=>{
+test('a clean combination uses the project mode from detail and sends the exact work head and target',async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40);
   const draft={...detail.draft,stage:'delivered',projectDevelopment:true,catalog:{path:'fixture'},delivery:{status:'received',H}};
   const host=Object.assign(Object.create(ProjectWork.prototype),{
@@ -123,13 +123,28 @@ test('a clean combination uses the project mode from detail and sends the exact 
   const action=verify.onclick();
   assert.equal(p.fetchCalls[2]!.path,'/api/project-work/'+draft.id+'/integration-verify');
   assert.equal(p.fetchCalls[2]!.options.method,'POST');
-  assert.deepEqual(JSON.parse(p.fetchCalls[2]!.options.body),{H,B});
+  assert.deepEqual(JSON.parse(p.fetchCalls[2]!.options.body),{H,B,target:'main'});
   respond(p,2,{error:'project_work_stopped'},503);await action;
   assert.equal(p.fetchCalls.length,3);
   for(const change of [{projectDevelopment:false},{stopRequested:true}]){
     p.run('Object.assign(projectWorkData().detail.draft,'+JSON.stringify({...draft,...change})+');renderProjectWork()');
     assert.equal(find(content,label),undefined);
   }
+});
+
+test('delivery explanation sends the displayed combination commit, base and target',async()=>{
+  const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),combined='d'.repeat(40);
+  const draft={...detail.draft,stage:'delivered',delivery:{status:'received',H}};
+  const value={...detail,draft,resultStatus:{current:true},execution:{requests:[{H1:H,workflow:{revision:'fixture'}}]},
+    integrationSource:{H0:'c'.repeat(40),H,B,target:'release'},integrationPreview:{state:'clean',tree:'tree'},
+    integrationValidation:{state:'tested',H:combined,B,target:'release'},explanationHead:combined};
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:draft.id,works:[summary],detail:value})+
+    ");view='project-work';renderProjectWork();render=()=>{};");
+  const explain=find(p.nodes.get('content'),'生成交付解读');assert.ok(explain);
+  const action=explain.onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+draft.id+'/explain');
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H:combined,B,target:'release'});
+  respond(p,0,{error:'project_work_integration_preview_changed'},503);await action;
 });
 
 for(const end of ['return','stop','work-switch','project-switch','queued-project-switch'])test('ordinary combination review follows its owning work until '+end,async()=>{
@@ -143,7 +158,7 @@ for(const end of ['return','stop','work-switch','project-switch','queued-project
   const start=find(content,'对组合变更发起双公司审查');assert.ok(start);
   const action=start.onclick();
   assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+summary.id+'/integration-review');
-  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H,B});
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H,B,target:'main'});
   respond(0,{state:'running',H});await flush();
   respond(1,list);await flush();
   respond(2,{...value,integrationReview:{state:'running',H}});await action;
@@ -243,15 +258,18 @@ test('ordinary author revision polls until ready and requests Owner confirmation
   assert.equal(p.fetchCalls.filter(c=>c.options.method==='POST').length,2);
 });
 
-for(const kind of ['issueReview','integrationReview'])for(const sources of [[],['OpenAI'],['Moonshot'],['OpenAI','Moonshot']])
-test('ordinary '+kind+' renders exact Owner questions from '+(sources.join(' and ')||'neither company'),async()=>{
+for(const kind of ['issueReview','integrationReview'])for(const sources of [[],['OpenAI'],['Moonshot'],['OpenAI','Moonshot'],['findings only']])
+test('ordinary '+kind+' renders structured reports for '+(sources.join(' and ')||'neither company'),async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),body='## 用户视角验收计划\nVerify the result.';
   const issue={...summary.issue,body,bodySha256:hash(body),url:'https://github.com/fixture/repo1/issues/201'};
   const question=(company:string)=>company+' asks whether to keep the old behavior.';
+  const findingsOnly=sources.includes('findings only');
+  const finding=(company:string)=>({id:company+'-export',priority:1,description:company+' found a legacy export mismatch.',evidence:[company+' inspected legacy-export.mjs.']});
+  const gap=(company:string)=>company+' still needs an archived export example.';
   const report=(company:string,stage:string)=>{
     const ownerQuestions=sources.includes(company)?[question(company)]:[];
-    return validateFormalReview({candidateH:H,reviewedInputSha256:hash(body),verdict:ownerQuestions.length?'OWNER_DECISION_REQUIRED':'PASS',
-      report:company+' '+stage+' original report',findings:[],coverageGaps:[],ownerQuestions},H,hash(body));
+    return validateFormalReview({candidateH:H,reviewedInputSha256:hash(body),verdict:findingsOnly?'REWORK_REQUIRED':ownerQuestions.length?'OWNER_DECISION_REQUIRED':'PASS',
+      report:company+' '+stage+' original report',findings:findingsOnly?[finding(company)]:[],coverageGaps:findingsOnly?[gap(company)]:[],ownerQuestions},H,hash(body));
   };
   const seat=(company:string)=>({initial:report(company,'initial'),exchanged:report(company,'exchanged')});
   const value={...detail,draft:{...detail.draft,issue},canReviseIssue:false,[kind]:{state:'returned',approved:!sources.length,
@@ -262,7 +280,7 @@ test('ordinary '+kind+' renders exact Owner questions from '+(sources.join(' and
   respond(p,0,list);await flush();respond(p,1,value);await flush();
   const content=p.nodes.get('content');
   for(const company of ['OpenAI','Moonshot']){
-    const asked=sources.includes(company),heading=company+' · '+(asked?'OWNER_DECISION_REQUIRED':'PASS');
+    const asked=sources.includes(company),heading=company+' · '+(findingsOnly?'REWORK_REQUIRED':asked?'OWNER_DECISION_REQUIRED':'PASS');
     const reportNode=(node:any):any=>node.tag==='details'&&node.children[0]?.textContent===heading?node:node.children.map(reportNode).find(Boolean);
     const panel=reportNode(content);assert.ok(panel);
     const texts=bodyText(panel);
@@ -270,7 +288,10 @@ test('ordinary '+kind+' renders exact Owner questions from '+(sources.join(' and
     assert.ok(texts.includes(company+' exchanged original report'));
     assert.equal(texts.includes('等待本人决定'),asked);
     assert.equal(texts.includes(question(company)),asked);
-    assert.ok(!texts.includes(question(company==='OpenAI'?'Moonshot':'OpenAI')));
+    const other=company==='OpenAI'?'Moonshot':'OpenAI',actual=finding(company);
+    assert.ok(!texts.includes(question(other)));
+    for(const field of ['P1 · '+actual.id,actual.description,...actual.evidence,gap(company)])assert.equal(texts.includes(field),findingsOnly);
+    assert.ok(!texts.includes(finding(other).id)&&!texts.includes(gap(other)));
   }
   assert.equal(find(content,'让作者根据两份审核报告修订'),undefined);
   assert.equal(find(content,'请本人核对并发布修订'),undefined);

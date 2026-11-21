@@ -18,7 +18,7 @@ function explanationRequest(material:Material,boundOutput?:true){
     schema:boundOutput?deliveryExplanationOutputSchema(material.candidate.H):deliveryExplanationSchema};
 }
 
-export async function readProjectExplanation(directory:string,work:string,H:string){
+export async function readProjectExplanation(directory:string,work:string,H:string,expected?:Pick<Candidate,'B'|'target'>){
   if(!await exists(directory))return null;
   try{
     const request=JSON.parse((await regular(join(directory,'request.json'),1024*1024)).toString());
@@ -34,6 +34,7 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
       parsed.turns.length!==1||canonical(inputs.map((i:any)=>[i.input,i.subjectCandidate,i.schema]))!==
         canonical([[input,request.material.candidate,schema]])||
       outcome?.candidateH!==H||typeof outcome.report!=='string'||!outcome.report.trim())throw new Error('project_delivery_explanation_capture_changed');
+    if(expected&&(request.material.candidate.B!==expected.B||request.material.candidate.target!==expected.target))return null;
     return {state:'returned' as const,H,report:outcome.report,sessionId:parsed.binding.sessionId,
       workflowRevision:request.prompt.revision,promptSha256:request.prompt.sha256,executionKind:parsed.binding.sourceKind};
   }catch{

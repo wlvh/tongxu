@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createContext,runInContext} from 'node:vm';
 import {randomUUID} from 'node:crypto';
+import {validateFormalReview} from '../../src/formal-review-contract.js';
 
 async function page(){
   class Element{[key:string]:any;children:Element[]=[];dataset:Record<string,string>={};value='';textContent='';constructor(readonly tag:string){}append(...children:Element[]){for(const child of children)child.parentElement=this;this.children.push(...children);}replaceChildren(...children:Element[]){const detach=(n:Element)=>{if(n.id&&nodes.get(n.id)===n)nodes.delete(n.id);for(const c of n.children)detach(c);};for(const child of this.children)if(!children.includes(child))detach(child);this.children=[];this.append(...children);}setAttribute(k:string,v:string){this[k]=v;}set id(v:string){this.elementId=v;nodes.set(v,this);}get id(){return this.elementId??'';}focus(){document.activeElement=this;}setSelectionRange(start:number,end:number){this.selectionStart=start;this.selectionEnd=end;}}
@@ -16,6 +17,33 @@ const A='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',B='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbb
 const list={available:true,conversations:[{id:A,title:'A'},{id:B,title:'B'}],busy:[],executionKind:'fixture'};
 const messages=(id:string)=>[{id:id+'-answer',question:'question '+id,status:'completed',answer:'answer '+id,receipt:{reportSha256:id},active:false}];
 const flush=()=>new Promise(r=>setImmediate(r));
+for(const asking of [[],['OpenAI'],['Moonshot'],['OpenAI','Moonshot']])test('supplement review displays exact Owner questions from '+(asking.join(' and ')||'neither company'),async()=>{
+  const p=await page(),H='a'.repeat(40),digest='b'.repeat(64),target={source:'A',requestId:A,task:'task-A',operation:A};
+  const question=(company:string)=>company+' asks whether the download deadline remains inclusive.';
+  const review=(company:string)=>{
+    const ownerQuestions=asking.includes(company)?[question(company)]:[];
+    return validateFormalReview({candidateH:H,reviewedInputSha256:digest,verdict:ownerQuestions.length?'OWNER_DECISION_REQUIRED':'PASS',
+      report:company+' final report',findings:[],coverageGaps:[],ownerQuestions},H,digest);
+  };
+  const planning={state:'returned',approved:!asking.length,openai:review('OpenAI'),moonshot:review('Moonshot')};
+  const supplement={id:B,target,text:'Adjust the download deadline',original:{planning,ready:!asking.length,adopted:false}};
+  p.run(`entryInfo.projectWork=true;Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,supplements:[supplement]})});renderProjectChat()`);
+  const row=p.nodes.get('project-chat-supplements')!.children[0]!;
+  const texts=(node:any):string[]=>[node.textContent,...node.children.flatMap(texts)];
+  for(const company of ['OpenAI','Moonshot']){
+    const asked=asking.includes(company),heading=company+' · '+(asked?'OWNER_DECISION_REQUIRED':'PASS');
+    const panel=row.children.find(node=>node.tag==='details'&&node.children[0]?.textContent===heading);
+    assert.ok(panel);
+    const content=texts(panel);
+    assert.ok(content.includes(company+' final report'));
+    assert.equal(content.includes('等待本人决定'),asked);
+    assert.equal(content.includes(question(company)),asked);
+    assert.ok(!content.includes(question(company==='OpenAI'?'Moonshot':'OpenAI')));
+  }
+  assert.equal(row.children.some(node=>node.textContent==='继续原补充'),!asking.length);
+  assert.ok(!texts(row).some(text=>text.includes('已采用需求')));
+  assert.deepEqual([p.calls.length,p.sends.length],[0,0]);
+});
 test('a delivered late supplement offers explicit ordinary continuation without showing adoption or coverage',async()=>{
   const p=await page(),target={source:'A',requestId:A,task:'task-A',operation:A};
   const row={id:B,target,text:'Late validated change',original:{formalRepair:true,completeCapture:true,delivered:true,adopted:false,

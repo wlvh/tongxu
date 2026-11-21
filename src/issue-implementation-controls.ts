@@ -585,10 +585,11 @@ export class IssueImplementationControls{
           item,target:input.target,candidate:{H,B:input.B,subjectSha256:null}};
         let observations:OwnerObservation[]=[];
         const refresh=async()=>{
-          await check();
+          admit();
           const root=join(entry.store,'integration-authority',randomUUID());
           await mkdir(root,{recursive:true,mode:0o700});observations=[];
           for(const ref of authority.sourceRequests(authorization))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,ref.proposalSha256)));
+          await check();
           admit();authority.checkAction(action,'implementer',authorization,observations);
         };
         return {refresh,start:effect=>{

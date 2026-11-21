@@ -150,6 +150,32 @@ async function openingFixture(t:any,readIssue?:(_scope:ProjectChatScope,n:number
   const work=Object.assign(Object.create(ProjectWork.prototype),{store,active:new Map(),accepting:true,config:{root},verify:async()=>{},readIssue:async(s:ProjectChatScope,n:number)=>{issueReads++;return readIssue?readIssue(s,n):{...openingDraft().issue,number:n};},controls:async()=>assert.fail('opening a saved work must not enter the implementation consumer')});
   return {root,store,work,close,issueReads:()=>issueReads};
 }
+for(const timing of ['source read','admission'])test('combination refuses a default branch rename at '+timing+' with the same base',async t=>{
+  const f=await openingFixture(t),H='a'.repeat(40),B='b'.repeat(40),H0='c'.repeat(40),draft=openingDraft('delivered');
+  const selection={...scope,repository:{...scope.repository,defaultBranch:'main',defaultHead:B}};
+  f.store.create(selection,{...draft,projectDevelopment:true,source:'fixture',catalog:{path:'fixture',sha256:hash('fixture')},
+    preparation:{directory:f.root,repositoryPath:f.root,H:H0,inputSha256:hash('preparation')},
+    delivery:{H,previous:null,branch:'fixture-result',workspace:f.root,status:'received',problem:null}});
+  let observed='main',renameDuringRead=false,starts=0;
+  f.work.readIssue=async()=>{
+    if(renameDuringRead){await Promise.resolve();observed='release';}
+    return {...draft.issue,defaultBranch:observed,defaultHead:B};
+  };
+  f.work.assertIntegrationTarget=(_scope:ProjectChatScope,frozen:{target:string;B:string})=>{
+    if(frozen.target!==observed||frozen.B!==B)throw new Error('project_work_integration_preview_changed');
+  };
+  f.work.implementationState=async()=>({requests:[{id:draft.requestId,status:'completed',H1:H}],
+    reports:[{id:draft.requestId,H1:H,tests:{passed:true}}]});
+  f.work.controls=async()=>({testIntegration:async(_source:string,_request:string,_input:unknown,check:()=>Promise<void>,admit:()=>void)=>{
+    renameDuringRead=timing==='source read';
+    await check();
+    if(timing==='admission')observed='release';
+    admit();starts++;
+  }});
+  await assert.rejects(f.work.integrationPreview(selection,draft.id,{H,B,target:'main'},true),/project_work_integration_preview_changed/);
+  assert.equal(observed,'release');
+  assert.equal(starts,0);
+});
 for(const startsSecond of [false,true])test('stopping a non-initiating work preserves the shared review, starter '+(startsSecond?'second':'first'),async t=>{
   const f=await openingFixture(t),a=openingDraft(),b=openingDraft();
   f.store.create(scope,{...a,issueReviewRequired:true});f.store.create(scope,{...b,issueReviewRequired:true});
@@ -158,14 +184,15 @@ for(const startsSecond of [false,true])test('stopping a non-initiating work pres
   await writeFile(path,bytes);
   let closed=0;
   const job={ownerWork:initiator.id,stop:false,session:{close:async()=>{closed++;}},stopPeer:async()=>{closed++;}};
-  f.work.issueReviews=new Map([[path,job]]);f.work.explanations=new Map();
+  const explanation={ownerWork:initiator.id,stop:false,session:{close:async()=>{closed++;}}};
+  f.work.issueReviews=new Map([[path,job]]);f.work.explanations=new Map([[join(f.root,'candidate-explanation'),explanation]]);
   await f.work.stop(scope,observer.id);
   assert.equal(f.store.get(scope,observer.id).stopRequested,true);
   assert.equal(f.store.get(scope,initiator.id).stopRequested,undefined);
-  assert.equal(closed,0);assert.equal(job.stop,false);
+  assert.equal(closed,0);assert.equal(job.stop,false);assert.equal(explanation.stop,false);
   assert.equal((await readFile(path)).toString(),bytes);
   await f.work.stop(scope,initiator.id);
-  assert.equal(closed,2);assert.equal(job.stop,true);
+  assert.equal(closed,3);assert.equal(job.stop,true);assert.equal(explanation.stop,true);
   assert.equal((await readFile(path)).toString(),bytes);
 });
 test('an unresolved revision reservation survives reopening and refuses another work on the same Issue',async t=>{

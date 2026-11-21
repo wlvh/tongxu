@@ -669,8 +669,10 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
  let publishedIssueCreatedAt=new Date().toISOString(),unrelatedIssueCreatedAt='2020-01-01T00:00:00Z';
  let failFinalRevisionRead:string|undefined;
  let holdFinalRevisionRead:{directory:string;entered:()=>void;release:Promise<void>}|undefined;
+ let beforeCombinationIssueRead:(()=>Promise<void>)|undefined;
  const repository={id:1,nodeId:'R_FIRST',full_name:'fixture/reception',description:'explicit first-use protocol fixture',private:false,archived:false,defaultBranchRef:{name:'main',target:{oid:H}},updated_at:new Date().toISOString()},account={id:101,login:'fixture'};
  const github:GitHubReaderFactory=async()=>({query:async(op,args)=>{
+   if(op==='issue'&&args.number===202)await beforeCombinationIssueRead?.();
    const held=holdFinalRevisionRead;
    if(op==='issue'&&args.number===204&&held&&await exists(join(held.directory,'publish-intent.json'))){
      holdFinalRevisionRead=undefined;held.entered();await held.release;
@@ -1515,9 +1517,10 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      };
      const previewRoute='/api/project-work/'+b+'/integration-preview';
      const nextBase=await advanceBase('upstream.md','Unrelated upstream change.\n'),withNewBase=await detail(b);
+     const workCandidate={H:latestReport.H1,B:nextBase,target:'main'};
      assert.deepEqual([withNewBase.integrationSource.H0,withNewBase.integrationSource.H,withNewBase.integrationSource.B],[H,latestReport.H1,nextBase]);
-     assert.equal((await post(previewRoute,{H:latestReport.H1,B:H})).status,503);
-     const clean=await post(previewRoute,{H:latestReport.H1,B:nextBase});
+     assert.equal((await post(previewRoute,{...workCandidate,B:H})).status,503);
+     const clean=await post(previewRoute,workCandidate);
      assert.equal(clean.value.state,'clean',JSON.stringify(clean.value));
      assert.match(clean.value.tree,/^[a-f0-9]{40}$/);
      assert.deepEqual((await detail(b)).integrationPreview,clean.value);
@@ -1545,33 +1548,62 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      const findVerify=(n:any):any=>n?.tag==='button'&&n.textContent==='生成组合提交并运行登记测试'?n:n?.children.map(findVerify).find(Boolean);
      const verify=findVerify(ui.nodes.get('content'));assert.ok(verify);assert.equal(verify.disabled,false);
      await verify.onclick();
-     assert.deepEqual(writes,[{path:testRoute,body:{H:latestReport.H1,B:nextBase}}]);
+     assert.deepEqual(writes,[{path:testRoute,body:workCandidate}]);
      assert.ok(verificationResponse);
      const combined={status:verificationResponse.status,value:await verificationResponse.json()};
      assert.equal(combined.status,200,JSON.stringify(combined.value));
      assert.equal(combined.value.state,'tested',JSON.stringify(combined.value));
+     assert.equal(combined.value.target,'main');
      assert.notEqual(combined.value.H,latestReport.H1);
      assert.equal(combined.value.T,clean.value.tree);
      assert.deepEqual(combined.value.tests.tools.map((tool:any)=>tool.id),latestReport.tests.tools.map((tool:any)=>tool.id));
      assert.equal(combined.value.formalReview,'not_run');
      assert.deepEqual((await detail(b)).integrationValidation,combined.value);
      assert.equal((await detail(b)).explanationHead,combined.value.H);
-     assert.equal((await post('/api/project-work/'+b+'/explain',{H:combined.value.H})).status,202);
+     const combinedCandidate={...workCandidate,H:combined.value.H},reviewCombination='/api/project-work/'+b+'/integration-review';
+     const explainCombination='/api/project-work/'+b+'/explain';
+     const renameDuringCheck=async(route:string,body:unknown,ready:()=>Promise<boolean>=async()=>true)=>{
+       let entered!:()=>void,resume!:()=>void;
+       const reading=new Promise<void>(resolve=>{entered=resolve;}),release=new Promise<void>(resolve=>{resume=resolve;});
+       beforeCombinationIssueRead=async()=>{
+         if(!await ready())return;
+         beforeCombinationIssueRead=undefined;
+         entered();await release;
+       };
+       const pending=post(route,body);
+       try{
+         await Promise.race([reading,pending.then(result=>assert.fail('Branch observation was not reached: '+JSON.stringify(result)))]);
+         repository.defaultBranchRef.name='release';
+         resume();
+         return await pending;
+       }finally{
+         resume();beforeCombinationIssueRead=undefined;repository.defaultBranchRef.name='main';
+       }
+     };
+     const beforeRename=await readFile(f.trace);
+     for(const route of [explainCombination,reviewCombination]){
+       const refused=await renameDuringCheck(route,combinedCandidate);
+       assert.equal(refused.status,503,JSON.stringify(refused.value));
+       assert.equal(refused.value.error,'project_work_integration_preview_changed');
+     }
+     assert.deepEqual(await readFile(f.trace),beforeRename);
+     assert.equal((await post(explainCombination,combinedCandidate)).status,202);
      const combinedExplanation=await until(()=>detail(b),value=>value.explanation?.state==='returned');
      assert.equal(combinedExplanation.explanation.H,combined.value.H);
-     const combinedInput=JSON.parse(await readFile(join(config.root,'works',b,'version-1','explanation-'+combined.value.H,'request.json'),'utf8')).material;
+     const combinationDirectory=join(config.root,'works',b,'version-1','integration-preview-'+hash(canonical(withNewBase.integrationSource)).slice(0,32));
+     const combinedInput=JSON.parse(await readFile(join(combinationDirectory,'explanation-'+combined.value.H,'request.json'),'utf8')).material;
      assert.equal(combinedInput.candidate.B,nextBase);
+     assert.equal(combinedInput.candidate.target,'main');
      assert.equal(combinedInput.technicalEvidence.combination.implementation,latestReport.H1);
      assert.deepEqual(combinedInput.technicalEvidence.tested.tools,combined.value.tests.tools);
-     const reviewCombination='/api/project-work/'+b+'/integration-review';
-     assert.equal((await post(reviewCombination,{H:latestReport.H1,B:nextBase})).status,503);
-     assert.equal((await post(reviewCombination,{H:combined.value.H,B:nextBase})).status,202);
+     assert.equal((await post(reviewCombination,workCandidate)).status,503);
+     assert.equal((await post(reviewCombination,combinedCandidate)).status,202);
      const combinedReview=await until(()=>detail(b),value=>value.integrationReview?.state!=='running'&&!!value.integrationReview);
      assert.equal(combinedReview.integrationReview.state,'returned',JSON.stringify(combinedReview.integrationReview));
      assert.equal(combinedReview.integrationReview.approved,true);
      assert.equal(combinedReview.integrationReview.correctness.exchanged.candidateH,combined.value.H);
      assert.equal(combinedReview.integrationReview.minimality.exchanged.candidateH,combined.value.H);
-     const reviewDirectory=join(config.root,'works',b,'version-1','integration-preview-'+hash(canonical(combinedReview.integrationSource)).slice(0,32),'dual-review');
+     const reviewDirectory=join(combinationDirectory,'dual-review');
      const reviewInput=JSON.parse(await readFile(join(reviewDirectory,'request.json'),'utf8')).material;
      assert.match(reviewInput.integration.baseChanges,/Unrelated upstream change/);
      assert.equal(reviewInput.integration.originalBase,H);
@@ -1586,17 +1618,32 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      try{assert.equal((await detail(b)).integrationReview.state,'pending_or_unknown');}
      finally{await rename(sourceRecord+'.missing',sourceRecord);}
      const openInputs=await readFile(f.trace);
-     assert.equal((await post(reviewCombination,{H:combined.value.H,B:nextBase})).value.state,'returned');
+     assert.equal((await post(reviewCombination,combinedCandidate)).value.state,'returned');
      assert.deepEqual(await readFile(f.trace),openInputs);
+     const renamedBase=await advanceBase('branch-note.md','Trigger a default branch rename during Docker admission.\n');
+     await git(f.objects,['branch','release',renamedBase]);
+     const renameCandidate={...workCandidate,B:renamedBase};
+     assert.equal((await post(previewRoute,renameCandidate)).value.state,'clean');
+     const renameSource=(await detail(b)).integrationSource;
+     const validationDirectory=join(config.root,'works',b,'version-1','integration-preview-'+hash(canonical(renameSource)).slice(0,32),'validation');
+     const probeRecord=join(validationDirectory,'tests','runtime','probe','execution.json');
+     const refused=await renameDuringCheck(testRoute,renameCandidate,()=>exists(probeRecord));
+     assert.equal(refused.status,503,JSON.stringify(refused.value));
+     const probe=JSON.parse(await readFile(probeRecord,'utf8'));
+     assert.equal(probe.startGateRejected,true);
+     assert.equal(probe.phase,'not_started');
+     assert.equal(probe.clientPid,undefined);
+     assert.equal(await exists(join(validationDirectory,'receipt.json')),false);
+     assert.equal(await exists(join(validationDirectory,'tests','tool-0')),false);
      const badBase=await advanceBase('src/index.mjs','export function normalizeLabel(){ return "changed by upstream"; }\n');
-     assert.equal((await post(previewRoute,{H:latestReport.H1,B:badBase})).value.state,'clean');
-     const failedCombination=await post(testRoute,{H:latestReport.H1,B:badBase});
+     assert.equal((await post(previewRoute,{...workCandidate,B:badBase})).value.state,'clean');
+     const failedCombination=await post(testRoute,{...workCandidate,B:badBase});
      assert.equal(failedCombination.value.state,'failed',JSON.stringify(failedCombination.value));
      assert.equal(failedCombination.value.tests.executionHealthy,true);
      assert.notEqual(failedCombination.value.H,combined.value.H);
      assert.equal((await detail(b)).integrationValidation.state,'failed');
      const conflictingBase=await advanceBase('src/normalize.mjs','export function normalizeLabel(){return "upstream conflict";}\n');
-     const conflict=await post(previewRoute,{H:latestReport.H1,B:conflictingBase});
+     const conflict=await post(previewRoute,{...workCandidate,B:conflictingBase});
      assert.equal(conflict.value.state,'conflicts',JSON.stringify(conflict.value));
      assert.ok(conflict.value.paths.includes('src/normalize.mjs'));
      assert.deepEqual((await detail(b)).integrationPreview,conflict.value);

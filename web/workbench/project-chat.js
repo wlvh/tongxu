@@ -85,7 +85,11 @@ function appendSupplementReview(row,planning){
   else if(planning.state==='ready_to_retry')row.append(el('p','原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
     for(const [company,report] of [['OpenAI',planning.openai],['Moonshot',planning.moonshot]]){
-      if(report)row.append(append(el('details'),el('summary',company+' · '+report.verdict),el('p',report.report,'chat-text')));
+      if(!report)continue;
+      const detail=append(el('details'),el('summary',company+' · '+report.verdict),el('p',report.report,'chat-text'));
+      const questions=report.ownerQuestions??[];
+      if(questions.length)detail.append(el('p','等待本人决定','small'),append(el('ul'),...questions.map(question=>el('li',question))));
+      row.append(detail);
     }
   }
 }

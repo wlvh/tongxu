@@ -263,8 +263,13 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   const openProjectWork=():Promise<ProjectWork>=>{
     if(!p.projectWork||!github)throw new Error('project_work_not_configured');
     return projectWork??=ProjectWork.open(p.projectWork,async(scope,number)=>{
-      const result=await github.read(new URL('http://127.0.0.1/api/github/repositories/'+scope.repository.id+'/issues/'+number+'?account='+scope.account.id)) as Row;return {...result.item,defaultHead:result.repository.defaultHead};
-    },verifyProject,openImplementation,scope=>ai?.workflowRevision(scope)).catch(error=>{projectWork=undefined;throw error;});
+      const result=await github.read(new URL('http://127.0.0.1/api/github/repositories/'+scope.repository.id+'/issues/'+number+'?account='+scope.account.id)) as Row;
+      return {...result.item,defaultHead:result.repository.defaultHead,defaultBranch:result.repository.defaultBranch};
+    },verifyProject,openImplementation,scope=>ai?.workflowRevision(scope),(scope,input)=>{
+      github.assertSelection(scope);
+      const {defaultHead,defaultBranch}=github.selection(scope.account.id,scope.repository.id).repository;
+      if(defaultHead!==input.B||defaultBranch!==input.target)throw new Error('project_work_integration_preview_changed');
+    }).catch(error=>{projectWork=undefined;throw error;});
   };
   let projectChat:Promise<ProjectChat>|undefined;
   const formalForSupplement=async(scope:ReturnType<GitHubProjects['selection']>,...args:Parameters<FormalReviewControls['workRepairInbox']>)=>{
@@ -473,7 +478,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
                 formal.forWork(result.draft.issue,delivery!.H),
                 combination?.state==='tested'?formal.forWork(result.draft.issue,combination.H):null
               ]);
-              return {work,combined:combined?.candidate.B===combination?.B?combined:null};
+              return {work,combined:combination?.state==='tested'&&combined?.candidate.B===combination.B&&combined.candidate.target===combination.target?combined:null};
             };
             const reviews=p.formalReview&&result.resultStatus.current?await formalWork().catch(()=>null):null;
             json(res,200,{...result,formalWork:reviews?.work?{...reviews.work,projectWorkId:result.draft.id}:null,
@@ -521,7 +526,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             if(ref&&result.integrationValidation?.state==='tested'){
               const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
               const original=await formal.forWork(result.draft.issue,result.integrationValidation.H);
-              if(original?.candidate.B===result.integrationValidation.B)throw new Error('project_work_integration_use_original_review');
+              if(original?.candidate.B===result.integrationValidation.B&&original.candidate.target===result.integrationValidation.target)
+                throw new Error('project_work_integration_use_original_review');
             }
           }
           json(res,202,await withAI(()=>work.reviewIntegration(selection,action[1]!,body)));
@@ -647,7 +653,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             if(!selection||!expected||typeof workId!=='string'||!p.projectWork)throw new Error('formal_request_invalid');
             const work=await(await openProjectWork()).detail(selection,workId);
             const combination=work.integrationValidation;
-            const matchesCombined=combination?.state==='tested'&&combination.H===expected.H&&combination.B===expected.B;
+            const matchesCombined=combination?.state==='tested'&&combination.H===expected.H&&combination.B===expected.B&&combination.target===expected.target;
             const binding=work.resultStatus.current&&(work.draft.delivery?.H===expected.H||matchesCombined)?await formal.forWork(work.draft.issue,expected.H):null;
             if(!binding||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(expected))throw new Error('formal_candidate_or_requirements_changed');
             if(p.projectSecretary){

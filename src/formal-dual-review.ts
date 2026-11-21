@@ -14,7 +14,7 @@ import type {QueueFormalRoundHost} from './formal-review-host.js';
 import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.js';
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,requireUnsentCapture} from './formal-capture-gap.js';
-import {formalBatch,formalDisagreements,formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {formalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
@@ -318,11 +318,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(first.sessionId!==exchangedCorrectness.sessionId||second.sessionId!==exchangedImpact.sessionId)throw new Error('formal_original_reviewer_context_changed');
     const reviews=[parseReview(exchangedCorrectness.report),parseReview(exchangedImpact.report)];
     const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange'),...(material.reviewPages?{verifiedPageQueue:host.request.pageQueue??2}:{})};
+    if(reviews.some(r=>formalReviewNext(r).stage==='owner_decision'))return await finish('owner_decision',verdicts);
     // Requests raised for the first time at exchange are evidence gaps. They
     // cannot disappear through the verification/refutation stages.
     if(material.reviewPages&&reviews.some(r=>r.coverageGaps.some(isReviewPageRequest)))return await finish('needs_evidence',verdicts);
     if(reviews.every(r=>r.verdict==='PASS'))return await finish('pass',verdicts);
-    if(reviews.some(r=>r.verdict==='OWNER_DECISION_REQUIRED'))return await finish('owner_decision',verdicts);
     const findings=reviews.flatMap((r,index)=>r.findings.filter(f=>f.priority<2).map(f=>({...f,id:(index?'impact:':'correctness:')+f.id})));
     if(!findings.length)return await finish('needs_evidence',verdicts);
     const batch=formalBatch(source,{...reviews[0]!,verdict:'REWORK_REQUIRED',findings} satisfies FormalReview);
@@ -348,7 +348,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const confirmed=await capturePrompt('correctness-final',reviewFor('conclude-unchanged-candidate',context),formalReviewSchema);
       const confirmedPeer=await captureImpact('impact-final',reviewFor('conclude-unchanged-candidate',context),parseReview);
       const a=parseReview(confirmed.report),b=parseReview(confirmedPeer.report);
-      const status=[a,b].some(r=>r.verdict==='OWNER_DECISION_REQUIRED')?'owner_decision':
+      const status=[a,b].some(r=>formalReviewNext(r).stage==='owner_decision')?'owner_decision':
         a.verdict==='PASS'&&b.verdict==='PASS'?'pass':'needs_evidence';
       return await finish(status,{
         ...batchResult,review:a,peerReview:b,reviewKey:key('correctness-final'),peerReviewKey:key('impact-final')

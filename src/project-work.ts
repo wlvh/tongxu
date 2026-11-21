@@ -32,6 +32,8 @@ import type {BoundedCodexSession} from './repair-native.js';
 type Row=Record<string,any>;
 export type ProjectWorkConfiguration={root:string;executor:{path:string;sha256:string};verification:DockerConfig;preparationTimeoutMs?:number;owner:Omit<AuthorityProfile,'repository'|'issue'|'kind'|'schemaVersion'>};
 type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string};
+type IntegrationTarget=Pick<WorkIntegrationPreviewInput,'B'|'target'>;
+type AssertIntegrationTarget=(scope:ProjectChatScope,input:IntegrationTarget)=>void;
 const now=()=>new Date().toISOString();
 const problem=(e:unknown)=>e instanceof Error&&/^[a-z0-9_:,-]+$/.test(e.message)?e.message:'project_work_preparation_failed';
 const sourceFor=(scope:ProjectChatScope,d:ProjectWorkDraft):FixedRepository=>({path:d.preparation!.repositoryPath,H:d.preparation!.H,repository:scope.repository.fullName});
@@ -40,13 +42,13 @@ const sourceFor=(scope:ProjectChatScope,d:ProjectWorkDraft):FixedRepository=>({p
 export class ProjectWork{
   private active=new Map<string,Job>();private explanations=new Map<string,Job>();private issueProposals=new Map<string,Job>();private issueReviews=new Map<string,Job>();private receiving=new Map<string,Promise<unknown>>();private accepting=true;
   private supplementReads=new Map<string,ReturnType<typeof readReviewedSupplement>>();
-  private constructor(private config:ProjectWorkConfiguration,private store:ProjectWorkStore,private readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,private verify:(scope:ProjectChatScope)=>Promise<void>,private controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,private workflowRevision?:(scope:ProjectChatScope)=>string|undefined){}
-  static async open(reference:{path:string;sha256:string},readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,verify:(scope:ProjectChatScope)=>Promise<void>,controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,workflowRevision?:(scope:ProjectChatScope)=>string|undefined){
+  private constructor(private config:ProjectWorkConfiguration,private store:ProjectWorkStore,private readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,private verify:(scope:ProjectChatScope)=>Promise<void>,private controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,private workflowRevision?:(scope:ProjectChatScope)=>string|undefined,private assertIntegrationTarget?:AssertIntegrationTarget){}
+  static async open(reference:{path:string;sha256:string},readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,verify:(scope:ProjectChatScope)=>Promise<void>,controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,workflowRevision?:(scope:ProjectChatScope)=>string|undefined,assertIntegrationTarget?:AssertIntegrationTarget){
     const bytes=await regular(reference.path,128*1024);if(hash(bytes)!==reference.sha256)throw new Error('project_work_configuration_changed');const c=JSON.parse(bytes.toString()) as ProjectWorkConfiguration;
     if(!exactKeys(c,['root','executor','verification','owner',...(c.preparationTimeoutMs!==undefined?['preparationTimeoutMs']:[])])||typeof c.root!=='string'||resolve(c.root)!==c.root||!exactKeys(c.executor,['path','sha256'])||resolve(c.executor.path)!==c.executor.path||!isAuthorityDigest(c.executor.sha256))throw new Error('project_work_configuration_invalid');
     if(c.preparationTimeoutMs!==undefined&&(!Number.isSafeInteger(c.preparationTimeoutMs)||c.preparationTimeoutMs<1000||c.preparationTimeoutMs>900000))throw new Error('project_work_preparation_timeout_invalid');
     c.verification=parseDockerConfig(c.verification);workAuthorityProfile(c.owner,{account:{id:c.owner.ownerId,login:'configuration'},repository:{id:1,nodeId:'configuration',fullName:'local/configuration'}} as ProjectChatScope,1);
-    return new ProjectWork(c,await ProjectWorkStore.open(c.root),readIssue,verify,controls,workflowRevision);
+    return new ProjectWork(c,await ProjectWorkStore.open(c.root),readIssue,verify,controls,workflowRevision,assertIntegrationTarget);
   }
   async supplementReview(input:SupplementReviewInput,executionKind:string){
     const key=hash(canonical([input,executionKind])),ongoing=this.supplementReads.get(key);
@@ -588,14 +590,15 @@ export class ProjectWork{
     const integrationValidation=preview?await readWorkIntegrationValidation(this.integrationDirectory(draft,preview),preview):null;
     const integrationReview=preview&&integrationValidation?.state==='tested'?
       await this.integrationReviewState(draft,preview,integrationValidation):null;
+    const explanationTarget=integrationValidation?.state==='tested'?preview:null;
     const explanationHead=integrationValidation?.state==='tested'?integrationValidation.H:draft.delivery?.H;
     return {draft:{...draft,...(this.requiresIssueReview(scope,draft)?{issueReviewRequired:true as const}:{})},execution:result,history,validationProblem,fileScopedProblem,preparationModes,issueReview:review,issueRevision,issueRevisionCloseout,canReviseIssue:!!revisionSource,issueProposalChoices,
       resultStatus,
       ...(preview?{integrationSource:preview,integrationPreview:await readWorkIntegrationPreview(this.integrationDirectory(draft,preview),preview),
         integrationValidation,integrationReview}:{}),
-      ...(explanationHead?{explanationHead,explanation:this.explanations.has(draft.id+':'+explanationHead)
+      ...(explanationHead?{explanationHead,explanation:this.explanations.has(this.explanationDirectory(draft,explanationHead,explanationTarget))
         ?{state:'running',H:explanationHead}
-        :await readProjectExplanation(join(this.directory(draft),'explanation-'+explanationHead),draft.id,explanationHead)}:{}),
+        :await this.readExplanation(draft,explanationHead,explanationTarget)}:{}),
       preparationDiagnostic:await diagnostic(draft),validationFailure,validationRecovery,
       firstInputContinuation:draft.source&&resultStatus.latest?{requestId:resultStatus.latest.requestId,
         ...await(await this.controls(scope)).firstInputContinuation(draft.source,resultStatus.latest.requestId)}:null,newModelInputs:0};
@@ -607,6 +610,11 @@ export class ProjectWork{
   }
   private integrationDirectory(d:ProjectWorkDraft,input:WorkIntegrationPreviewInput){
     return join(this.directory(d),'integration-preview-'+hash(canonical(input)).slice(0,32));
+  }
+  private async checkIntegrationSource(scope:ProjectChatScope,d:ProjectWorkDraft,input:IntegrationTarget){
+    const issue=await this.readIssue(scope,d.issue.number);
+    if(issue.defaultBranch!==input.target||issue.defaultHead!==input.B||hash(issue.body)!==d.issue.bodySha256)
+      throw new Error('project_work_integration_preview_changed');
   }
   private async integrationReviewMaterial(d:ProjectWorkDraft,input:WorkIntegrationPreviewInput,
     tested:NonNullable<Awaited<ReturnType<typeof readWorkIntegrationValidation>>>){
@@ -632,7 +640,7 @@ export class ProjectWork{
   }
   async reviewIntegration(scope:ProjectChatScope,id:string,b:unknown){
     const d=this.store.get(scope,id),input=this.integrationInput(scope,d),body=b as Row;
-    if(!exactKeys(body,body?.fresh===true?['H','B','fresh']:['H','B'])||!input||input.B!==body.B||d.stopRequested)
+    if(!exactKeys(body,body?.fresh===true?['H','B','target','fresh']:['H','B','target'])||!input||input.B!==body.B||input.target!==body.target||d.stopRequested)
       throw new Error('project_work_integration_preview_changed');
     const parent=this.integrationDirectory(d,input);
     const tested=await readWorkIntegrationValidation(parent,input);
@@ -652,14 +660,14 @@ export class ProjectWork{
       const active=this.store.get(scope,id);
       if(!this.accepting||job.stop||active.stopRequested||active.version!==d.version||active.delivery?.H!==input.H)
         throw new Error('project_work_integration_preview_changed');
+      this.assertIntegrationTarget?.(scope,input);
     };
     const check=async()=>{
       admit();await this.verify(scope);
-      const issue=await this.readIssue(scope,d.issue.number);
-      if((issue.defaultHead??scope.repository.defaultHead)!==input.B||hash(issue.body)!==d.issue.bodySha256||
-         !this.resultStatus(d,await this.implementationState(scope,d)).current||
+      if(!this.resultStatus(d,await this.implementationState(scope,d)).current||
          canonical(await readWorkIntegrationValidation(parent,input))!==canonical(tested))
         throw new Error('project_work_integration_review_evidence_required');
+      await this.checkIntegrationSource(scope,d,input);
       admit();
     };
     await check();
@@ -672,7 +680,7 @@ export class ProjectWork{
   }
   async integrationPreview(scope:ProjectChatScope,id:string,b:unknown,validate=false){
     const d=this.store.get(scope,id),input=this.integrationInput(scope,d),body=b as Row;
-    if(!exactKeys(b,['H','B'])||!input||body.H!==input.H||body.B!==input.B||!d.catalog||d.stopRequested)
+    if(!exactKeys(b,['H','B','target'])||!input||body.H!==input.H||body.B!==input.B||body.target!==input.target||!d.catalog||d.stopRequested)
       throw new Error('project_work_integration_preview_changed');
     const results=await this.implementationState(scope,d);
     if(!this.resultStatus(d,results).current)
@@ -680,14 +688,13 @@ export class ProjectWork{
     const stillCurrent=()=>{
       const current=this.store.get(scope,id);
       if(!this.accepting||current.stopRequested||current.version!==d.version||current.delivery?.H!==input.H)throw new Error('project_work_integration_preview_changed');
+      this.assertIntegrationTarget?.(scope,input);
     };
     const check=async()=>{
       stillCurrent();
       await this.verify(scope);
-      const issue=await this.readIssue(scope,d.issue.number);
-      if((issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead)!==input.B||hash(issue.body)!==d.issue.bodySha256)
-        throw new Error('project_work_integration_preview_changed');
       if(!this.resultStatus(d,await this.implementationState(scope,d)).current)throw new Error('project_work_integration_preview_evidence_required');
+      await this.checkIntegrationSource(scope,d,input);
       stillCurrent();
     };
     await check();
@@ -819,7 +826,7 @@ export class ProjectWork{
     let d=this.store.get(scope,id);
     this.save(scope,{...d,stopRequested:true,problem:'project_work_stopped'},'stop_requested','Stop original work and all later actions; preserve original records');
     const jobs=[this.active.get(id),...[...this.issueReviews.values()].filter(job=>job.ownerWork===id),
-      ...[...this.explanations].filter(([key])=>key.startsWith(id+':')).map(([,job])=>job)];
+      ...[...this.explanations.values()].filter(job=>job.ownerWork===id)];
     for(const job of jobs)if(job){job.stop=true;await Promise.allSettled([job.session?.close(),job.stopPeer?.()]);}
     d=this.store.get(scope,id);
     if(d.source&&d.catalog)await(await this.controls(scope)).stopWorkFamily(d.source,d.requestId);
@@ -921,15 +928,26 @@ export class ProjectWork{
     const receipt=verified&&!current&&(delivery?.status!=='pending'||delivery.H===verified.H1)?{H:verified.H1!,requestId:verified.id}:null;
     return {current:!!current,receipt,latest:latest?{requestId:latest.id,phase:latest.phase,status:latest.status,H:latest.H1}:null};
   }
+  private explanationDirectory(d:ProjectWorkDraft,H:string,integration:WorkIntegrationPreviewInput|null){
+    return integration?join(this.integrationDirectory(d,integration),'explanation-'+H):join(this.directory(d),'explanation-'+H);
+  }
+  private async readExplanation(d:ProjectWorkDraft,H:string,integration:WorkIntegrationPreviewInput|null){
+    const current=await readProjectExplanation(this.explanationDirectory(d,H,integration),d.id,H,integration??undefined);
+    if(current||!integration)return current;
+    return readProjectExplanation(this.explanationDirectory(d,H,null),d.id,H,integration);
+  }
   async explain(scope:ProjectChatScope,id:string,b:unknown){
-    const d=this.store.get(scope,id),H=(b as Row)?.H as string,workHead=d.delivery?.H;
-    if(!exactKeys(b,['H'])||typeof H!=='string'||!/^[a-f0-9]{40}$/.test(H)||!workHead||d.delivery?.status!=='received')throw new Error('project_delivery_explanation_candidate_required');
-    const path=join(this.directory(d),'explanation-'+H),key=d.id+':'+H;
-    if(this.explanations.has(key))return {state:'running',H};
-    if(await exists(path))return readProjectExplanation(path,d.id,H);
+    const d=this.store.get(scope,id),body=b as Row,H=body?.H as string,workHead=d.delivery?.H;
+    if(!exactKeys(b,H===workHead?['H']:['H','B','target'])||typeof H!=='string'||!/^[a-f0-9]{40}$/.test(H)||!workHead||d.delivery?.status!=='received')throw new Error('project_delivery_explanation_candidate_required');
+    const integration=H!==workHead?this.integrationInput(scope,d):null;
+    if(H!==workHead&&(!integration||integration.B!==body.B||integration.target!==body.target))
+      throw new Error('project_delivery_explanation_candidate_changed');
+    const path=this.explanationDirectory(d,H,integration);
+    if(this.explanations.has(path))return {state:'running',H};
+    const original=await this.readExplanation(d,H,integration);
+    if(original)return original;
     const actual=await this.implementationState(scope,d);
     if(!this.resultStatus(d,actual).current)throw new Error('project_delivery_explanation_candidate_changed');
-    const integration=H!==workHead?this.integrationInput(scope,d):null;
     const integrationDirectory=integration?this.integrationDirectory(d,integration):null;
     const combined=integration?await readWorkIntegrationValidation(integrationDirectory!,integration):null;
     if(H!==workHead&&(combined?.state!=='tested'||combined.H!==H))
@@ -937,18 +955,19 @@ export class ProjectWork{
     const report=actual.reports.find(r=>r.H1===workHead&&r.status==='completed'&&r.tests?.passed===true);
     const workflow=actual.requests.find((r:Row)=>r.id===report?.requestId)?.workflow;
     if(!report?.candidate||!workflow)throw new Error('project_delivery_explanation_workflow_unavailable');
-    const job:Job={stop:false,promise:Promise.resolve()};
+    const job:Job={stop:false,promise:Promise.resolve(),ownerWork:id};
     const allowed=()=>{
       const current=this.store.get(scope,id);
       if(!this.accepting||job.stop||current.stopRequested||current.version!==d.version||current.delivery?.H!==workHead)throw new Error('project_delivery_explanation_candidate_changed');
+      if(integration)this.assertIntegrationTarget?.(scope,integration);
     };
     const check=async()=>{
       allowed();await this.verify(scope);
       if(!this.resultStatus(d,await this.implementationState(scope,d)).current)throw new Error('project_delivery_explanation_candidate_changed');
       if(integration){
-        const issue=await this.readIssue(scope,d.issue.number),proof=await readWorkIntegrationValidation(integrationDirectory!,integration);
-        if((issue.defaultHead??scope.repository.defaultHead)!==integration.B||hash(issue.body)!==d.issue.bodySha256||
-           proof?.state!=='tested'||proof.H!==H||canonical(proof)!==canonical(combined))throw new Error('project_delivery_explanation_candidate_changed');
+        const proof=await readWorkIntegrationValidation(integrationDirectory!,integration);
+        if(proof?.state!=='tested'||proof.H!==H||canonical(proof)!==canonical(combined))throw new Error('project_delivery_explanation_candidate_changed');
+        await this.checkIntegrationSource(scope,d,integration);
       }
       allowed();
     };
@@ -960,10 +979,11 @@ export class ProjectWork{
         ...(combined?.state==='tested'?{combination:{implementation:workHead,base:combined.B,tree:combined.T}}:{testCandidateBinding:report.testCandidateBinding}),
         adoptedRequirements:report.originalValidationFailure?{originalFailedTests:report.originalValidationFailure.tests}:null,
         recordedActions:d.events,formalReview:'no formal review evidence in this explanation input',publication:'no publication evidence in this explanation input',userAcceptance:'no user acceptance evidence in this explanation input'}};
-    if(this.explanations.has(key))return {state:'running',H};
-    allowed();this.explanations.set(key,job);
+    if(integration)await check();
+    if(this.explanations.has(path))return {state:'running',H};
+    allowed();this.explanations.set(path,job);
     job.promise=(async()=>runProjectExplanation(path,material,await this.executor(),check,allowed,session=>{job.session=session;}))()
-      .catch(()=>{/* The registered capture remains readable or explicitly unknown. */}).finally(()=>this.explanations.delete(key));
+      .catch(()=>{/* The registered capture remains readable or explicitly unknown. */}).finally(()=>this.explanations.delete(path));
     return {state:'registered',H};
   }
   async receive(scope:ProjectChatScope,id:string,expected?:{H:string;requestId:string}){
