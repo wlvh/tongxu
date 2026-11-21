@@ -481,7 +481,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }else json(res,404,{error:'route_not_found'});
           return;
         }
-        const action=/^\/api\/project-work\/([0-9a-f-]{36})\/(prepare|start|receive|continue-first-input|correct-validation|reconcile-validation|recheck|restart-failure|explain|review-issue|revise-issue|publish-issue-revision|integration-preview|integration-verify|integration-review)$/.exec(url.pathname);
+        const action=/^\/api\/project-work\/([0-9a-f-]{36})\/(prepare|start|receive|continue-first-input|correct-validation|reconcile-validation|recheck|restart-failure|explain|review-issue|revise-issue|publish-issue-revision|close-unsent-issue-revision|integration-preview|integration-verify|integration-review)$/.exec(url.pathname);
         if(req.method!=='POST'||!action&&!['/api/project-work/settings','/api/project-work/create','/api/project-work/draft-issue','/api/project-work/issue-publication','/api/project-work/abandon-issue-publication'].includes(url.pathname)){json(res,405,{error:'project_work_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>16384)throw new Error('project_work_request_limit');chunks.push(Buffer.from(chunk));}
@@ -501,6 +501,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         }
         else if(action?.[2]==='review-issue')json(res,202,await withAI(()=>work.reviewIssue(selection,action[1]!,body)));
         else if(action?.[2]==='revise-issue')json(res,202,await work.reviseIssue(selection,action[1]!,body));
+        else if(action?.[2]==='close-unsent-issue-revision')json(res,200,await work.closeUnsentIssueRevision(selection,action[1]!,body));
         else if(action?.[2]==='publish-issue-revision'){
           const id=action[1]!,preview=await work.issueRevisionConfirmation(selection,id,body);
           json(res,202,await workOwner.request(selection,id,{version:preview.version,proposalSha256:preview.proposalSha256,

@@ -21,7 +21,7 @@ export type ReviewMaterial={work:string;repository:string;issue:{number:number;b
   integration?:{previousWorkHead:string;originalBase:string;base:string;tree:string;target:string;diff:string;baseChanges:string;
     registeredTests:unknown;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>;reviewPages?:ReviewPages};
   additionalSources?:Awaited<ReturnType<typeof readFormalSource>>[]};
-type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:AIRuntimeChoice;executionKind:'fixture'|'native_capture';verdictProtocol?:1;integrationObjects?:string};
+type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:AIRuntimeChoice;executionKind:'fixture'|'native_capture';verdictProtocol?:1;pageQueue?:2;integrationObjects?:string};
 const subject=(m:ReviewMaterial)=>({kind:'local-git' as const,repository:m.integration?'local/project-integration-review':'local/project-issue-review',pr:null,
   H:m.head,B:m.integration?.base??m.head,target:m.integration?.target??'issue-review'});
 const verdictProtocol={PASS:'Return PASS only with an empty coverageGaps and ownerQuestions array and zero priority 0 or 1 findings. Keep transferable nonblocking observations in priority 2 findings, if applicable.',
@@ -29,14 +29,14 @@ const verdictProtocol={PASS:'Return PASS only with an empty coverageGaps and own
 const envelope=(request:ReviewRequest,peer:unknown,material=request.material)=>{
   return canonical({material,reviewedInputSha256:hash(canonical(material)),peer,responseShape:formalReviewSchema,
     ...(request.verdictProtocol===1?{verdictProtocol}:{}),
-    ...reviewPageProtocol(material.integration?.reviewPages),
+    ...reviewPageProtocol(material.integration?.reviewPages,request.pageQueue),
     ...(request.integrationObjects&&!material.integration?.reviewPages?{sourceLookup:peer===null?
       'During this initial review, request missing exact-candidate source with coverageGaps entries source:<repository-relative file path>. Use REWORK_REQUIRED while material is missing. The host may supply requested Git blobs to both original reviewers for their exchange.':
       'Inspect any additionalSources at the same candidate. Reassess the prior coverage gaps against the actual text. Keep any remaining gap open.'}:{})});
 };
 const integrationPageInput=(request:ReviewRequest,page:unknown)=>canonical({
   material:{head:request.material.head},reviewedInputSha256:hash(canonical(request.material)),page,responseShape:formalReviewSchema,
-  ...reviewPageProtocol(request.material.integration?.reviewPages)
+  ...reviewPageProtocol(request.material.integration?.reviewPages,request.pageQueue)
 });
 const read=async(directory:string,name:string)=>regular(join(directory,name),16*1024*1024);
 export async function recordedIssueReviewMaterial(directory:string){
@@ -196,6 +196,7 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
   const source=await readCodingWorkflowSource(),correctness=source.prompt(material.integration?'pr_review_correctness':'issue_review_completion'),
     minimality=source.prompt(material.integration?'pr_review_impact':'issue_review_minimality');
   const request:ReviewRequest={material,correctness,minimality,peer,executionKind:config.executionKind??'native_capture',verdictProtocol:1,
+    ...(material.integration?.reviewPages?{pageQueue:2 as const}:{}),
     ...(integrationObjects?{integrationObjects}:{})},candidate=subject(material);
   await verify();await privateDirectory(directory,true);await writeFixed(join(directory,'request.json'),canonical(request));
   let gpt:BoundedCodexSession|undefined,kimi:ExtraCliSession|undefined;

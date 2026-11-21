@@ -145,9 +145,10 @@ function openingDraft(stage='draft'):ProjectWorkDraft{
 }
 const openingRequest=(d:ProjectWorkDraft)=>({requestId:randomUUID(),conversationId:d.conversationId,issueNumber:d.issue.number,goal:d.goal,newWork:false});
 async function openingFixture(t:any,readIssue?:(_scope:ProjectChatScope,n:number)=>Promise<unknown>){
-  const root=await mkdtemp(join(tmpdir(),'tongxu-work-opening-'));t.after(()=>rm(root,{recursive:true,force:true}));const store=await ProjectWorkStore.open(root);t.after(()=>store.close());let issueReads=0;
+  const root=await mkdtemp(join(tmpdir(),'tongxu-work-opening-'));t.after(()=>rm(root,{recursive:true,force:true}));const store=await ProjectWorkStore.open(root);let open=true;
+  const close=()=>{if(open){open=false;store.close();}};t.after(close);let issueReads=0;
   const work=Object.assign(Object.create(ProjectWork.prototype),{store,active:new Map(),accepting:true,config:{root},verify:async()=>{},readIssue:async(s:ProjectChatScope,n:number)=>{issueReads++;return readIssue?readIssue(s,n):{...openingDraft().issue,number:n};},controls:async()=>assert.fail('opening a saved work must not enter the implementation consumer')});
-  return {root,store,work,issueReads:()=>issueReads};
+  return {root,store,work,close,issueReads:()=>issueReads};
 }
 for(const startsSecond of [false,true])test('stopping a non-initiating work preserves the shared review, starter '+(startsSecond?'second':'first'),async t=>{
   const f=await openingFixture(t),a=openingDraft(),b=openingDraft();
@@ -200,8 +201,7 @@ test('abandoned Issue publication remains saved and releases only its own pendin
   assert.equal(reopened.pendingIssuePublication(scope)?.proposal,second);
 });
 
-test('an explicit Issue revision retry sends once after a final read failure and preserves the original intent',async t=>{
-  const root=await mkdtemp(join(tmpdir(),'tongxu-revision-dispatch-'));t.after(()=>rm(root,{recursive:true,force:true}));
+async function issueRevisionProvider(root:string,body:string,issue:number){
   const trace=join(root,'patches'),readback=join(root,'body'),binary=join(root,'fixture-gh.mjs');
   const script=String.raw`#!${process.execPath}
 import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
@@ -213,8 +213,13 @@ if(process.argv.includes('PATCH')){
 console.log('{"id":7}');
 `;
   await writeFile(binary,script,{mode:0o700});
-  await writeFile(readback,'old');
-  const profile={repository:'fixture/project',issue:1,ownerId:7,executorId:7,ghExecutable:binary,ghSha256:hash(script),sharedAccountApproval:true} as any;
+  await writeFile(readback,body);
+  const profile={repository:'fixture/project',issue,ownerId:7,executorId:7,ghExecutable:binary,ghSha256:hash(script),sharedAccountApproval:true} as any;
+  return {trace,readback,profile};
+}
+test('an explicit Issue revision retry sends once after a final read failure and preserves the original intent',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'tongxu-revision-dispatch-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const {trace,readback,profile}=await issueRevisionProvider(root,'old',1);
   const intent=join(root,'publish-intent.json'),fence=join(root,'publish-dispatch.json');
   let fail=true;
   const read=async()=>{
@@ -232,6 +237,72 @@ console.log('{"id":7}');
   await writeFile(readback,'old');
   await assert.rejects(publish(),/project_issue_revision_send_unknown/);
   assert.equal(await readFile(trace,'utf8'),'PATCH\n');
+});
+
+test('stopped Issue revision closes out only a provably unsent intent on a cold SQLite reopen',async t=>{
+  const draft=openingDraft(),repository=scope.repository.fullName;
+  const f=await openingFixture(t,async()=>({...draft.issue,body:await readFile(readback,'utf8')}));
+  f.work.issueReviews=new Map();f.work.explanations=new Map();
+  const directory=join(f.root,'revision');await mkdir(directory);
+  const before=draft.issue.body,after='revised fixture body',issue=draft.issue.number;
+  const {trace,readback,profile}=await issueRevisionProvider(directory,before,issue);
+  const pending={directory,previousBodySha256:hash(before),proposalSha256:hash(after)};
+  const binding={issueBodySha256:pending.previousBodySha256,proposalSha256:pending.proposalSha256};
+  const intent=join(directory,'publish-intent.json'),dispatch=join(directory,'publish-dispatch.json');
+  f.store.create(scope,draft);f.store.reserveIssueRevision(scope,draft,pending);
+  await assert.rejects(f.work.closeUnsentIssueRevision(scope,draft.id,binding),/project_issue_review_binding_changed/);
+  let entered!:()=>void,release!:()=>void;
+  const waiting=new Promise<void>(resolve=>{entered=resolve;});
+  const hold=new Promise<void>(resolve=>{release=resolve;});
+  const send=publishWorkIssueRevision(profile,directory,before,after,async()=>{
+    if(await exists(intent)){entered();await hold;}
+    return before;
+  },()=>{},effect=>f.store.dispatchIssueRevision(scope,draft,pending,effect));
+  const denied=assert.rejects(send,/project_issue_review_binding_changed/);
+  try{
+    await waiting;
+    assert.equal((await f.work.stop(scope,draft.id)).stopRequested,true);
+  }finally{release();}
+  await denied;
+  const original=await readFile(intent);
+  assert.equal(await exists(dispatch),false);assert.equal(await exists(trace),false);
+  f.close();
+  const cold=await ProjectWorkStore.open(f.root);t.after(()=>cold.close());
+  f.work.store=cold;
+  const newRequest={...openingRequest(draft),newWork:true};
+  await assert.rejects(f.work.create(scope,newRequest),/project_issue_revision_publication_pending/);
+
+  // A stale action must keep the exact reservation if a possible send or an
+  // old-format intent is present, even when the provider still returns I0.
+  await writeFile(dispatch,'recorded possible dispatch');
+  await assert.rejects(f.work.closeUnsentIssueRevision(scope,draft.id,binding),/project_issue_revision_send_unknown/);
+  await rm(dispatch);
+  await writeFile(intent,canonical({repository,issue,previousBodySha256:pending.previousBodySha256,
+    bodySha256:pending.proposalSha256,automaticResend:false}));
+  await assert.rejects(f.work.closeUnsentIssueRevision(scope,draft.id,binding),/project_issue_revision_send_unknown/);
+  await writeFile(intent,original);
+  await writeFile(readback,'unrelated remote update');
+  await assert.rejects(f.work.closeUnsentIssueRevision(scope,draft.id,binding),/project_issue_revision_remote_changed/);
+  await writeFile(readback,before);
+  assert.deepEqual(cold.pendingIssueRevision(scope,issue),{work:draft.id,value:pending});
+  assert.equal((await f.work.closeUnsentIssueRevision(scope,draft.id,binding)).closedUnsent,true);
+  assert.equal(cold.pendingIssueRevision(scope,issue),undefined);
+  const stopped=cold.get(scope,draft.id);
+  assert.equal(stopped.stopRequested,true);
+  assert.equal(stopped.events.at(-1)?.kind,'issue_revision_closed_unsent');
+  assert.equal(JSON.parse(stopped.events.at(-1)!.detail).evidence.intentSha256,hash(original));
+  assert.deepEqual(await readFile(intent),original);
+  const successor=await f.work.create(scope,newRequest);
+  assert.notEqual(successor.id,draft.id);
+  cold.reserveIssueRevision(scope,successor,pending);
+  assert.throws(()=>cold.dispatchIssueRevision(scope,draft,pending,()=>assert.fail('closed sender must not run')),
+    /project_issue_revision_original_changed/);
+  await assert.rejects(f.work.closeUnsentIssueRevision(scope,draft.id,binding),/project_issue_review_binding_changed/);
+  const retry=()=>publishWorkIssueRevision(profile,directory,before,after,()=>readFile(readback,'utf8'),()=>{},
+    effect=>cold.dispatchIssueRevision(scope,successor,pending,effect));
+  await retry();await retry();
+  assert.equal(await readFile(trace,'utf8'),'PATCH\n');
+  assert.deepEqual(await readFile(intent),original);
 });
 
 for(const stage of ['delivered','cancelled','no_change'])test('ordinary opening retains the newest '+stage+' work and its goal in both lookup layers',async t=>{
@@ -410,7 +481,7 @@ test('known V1 full capture retains detail, confirmation and start preflight aft
   const f=await preparationCapture(t),{readWorkProposal}=await import('../../src/project-work-preparation.js'),read=await readWorkProposal(f.directory,f.source),at=new Date().toISOString(),trace=await readFile(f.trace);
   assert.equal(read.ready,true);const id=randomUUID(),draft={id,issue:{number:1,title:'Synthetic V1',body:'fixed',bodySha256:hash('fixed')},version:1,stage:'prepared',goal:'exact',revision:0,events:[],preparation:{directory:f.directory,H:f.H,repositoryPath:f.source.path,...read,observedAt:at}};
   const owner={ownerId:1,executorId:1,ghExecutable:'/usr/bin/unused-gh',ghSha256:'a'.repeat(64),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'a'.repeat(64)}}};
-  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined},active:new Map(),config:{owner,root:f.root},verify:async()=>{},readIssue:async()=>({...draft.issue,defaultHead:f.H}),save:(_scope:any,d:any)=>d,initializeQueue:async()=>{throw Error('synthetic_start_preflight_passed');},job:(_scope:any,_id:any,fn:any)=>fn({stop:false})});
+  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined,matchingIssueProposals:()=>[]},active:new Map(),config:{owner,root:f.root},verify:async()=>{},readIssue:async()=>({...draft.issue,defaultHead:f.H}),save:(_scope:any,d:any)=>d,initializeQueue:async()=>{throw Error('synthetic_start_preflight_passed');},job:(_scope:any,_id:any,fn:any)=>fn({stop:false})});
   const detail=await work.detail(scope,id);assert.equal(detail.draft.preparation.proposalDigest,read.proposalDigest);
   const payload={version:1,proposalSha256:read.proposalDigest};assert.deepEqual((await work.confirmation(scope,id,payload)).allowedPaths,['code.mjs']);
   await assert.rejects(work.start(scope,id,payload),/synthetic_start_preflight_passed/);assert.deepEqual(await readFile(f.trace),trace);assert.equal(await exists(join(f.directory,'environment')),false);
@@ -423,7 +494,7 @@ test('ended rejected V1 questions are cold readable as unaccepted diagnostics wi
   await assert.rejects(readWorkProposal(f.directory,f.source),/ENOENT|controlled/);
   const diagnostic=await readWorkPreparationDiagnostic(f.directory,f.source);assert.equal(diagnostic?.accepted,false);assert.deepEqual(diagnostic?.questions,f.proposal.questions);assert.equal((diagnostic as any).proposal,undefined);assert.equal((diagnostic as any).ready,undefined);assert.equal(await exists(join(f.directory,'native','completed.json')),false);
   const draft={...openingDraft(),id:'fixture',stage:'needs_input',version:1,problem:'controlled_result_not_final:non_terminal_agent_message',preparation:{directory:f.directory,repositoryPath:f.source.path,H:f.H}};
-  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined}});
+  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined,matchingIssueProposals:()=>[]}});
   assert.deepEqual((await work.detail(scope,'fixture')).preparationDiagnostic,diagnostic);assert.deepEqual((await work.detail(scope,'fixture')).preparationDiagnostic,diagnostic);assert.deepEqual(await readFile(f.trace),trace);assert.deepEqual(await readFile(join(f.directory,'native','stdout.ndjson')),before);
   const bindingPath=join(f.directory,'native','binding.json'),original=await readFile(bindingPath),binding=JSON.parse(original.toString());await writeFile(bindingPath,canonical({...binding,role:'reviewer'}));assert.equal(await readWorkPreparationDiagnostic(f.directory,f.source),null);await writeFile(bindingPath,original);
   assert.equal(await readWorkPreparationDiagnostic(f.directory,{...f.source,H:'f'.repeat(40)}),null);await writeFile(bindingPath,canonical({...binding,turnIds:['wrong-original-turn']}));assert.equal(await readWorkPreparationDiagnostic(f.directory,f.source),null);await writeFile(bindingPath,original);
@@ -459,7 +530,7 @@ test('fixed validation invocation explains ESM/cwd/no argv and narrowly refuses 
 
 for(const script of ["const fs=require('node:fs');", "const root=process.argv[2];"])test('legacy complete proposal stays readable but known incompatible invocation cannot start: '+script,async t=>{
  const f=await preparationCapture(t,'complete',script),{readWorkProposal}=await import('../../src/project-work-preparation.js'),r=await readWorkProposal(f.directory,f.source),trace=await readFile(f.trace);assert.equal(r.ready,false);assert.ok(r.validationProblem);assert.equal(r.proposal.validation.script,script);assert.equal(r.proposalDigest,hash(canonical(f.proposal)));const d={version:1,stage:'prepared',stopRequested:false,issue:{number:1,body:'fixed',bodySha256:hash('fixed')},preparation:{directory:f.directory,repositoryPath:f.source.path,H:f.H,proposal:r.proposal}};
- const w=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(d),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined},active:new Map(),verify:async()=>{},readIssue:async()=>({...d.issue,defaultHead:f.H})});await assert.rejects(w.confirmation(scope,'fixture',{version:1,proposalSha256:r.proposalDigest}),/project_work_validation_/);assert.deepEqual(await readFile(f.trace),trace);
+ const w=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(d),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined,matchingIssueProposals:()=>[]},active:new Map(),verify:async()=>{},readIssue:async()=>({...d.issue,defaultHead:f.H})});await assert.rejects(w.confirmation(scope,'fixture',{version:1,proposalSha256:r.proposalDigest}),/project_work_validation_/);assert.deepEqual(await readFile(f.trace),trace);
 });
 
 test('complete legacy bad inner JSON is retained as unaccepted data with exact hashes and no new input',async t=>{

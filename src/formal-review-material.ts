@@ -27,7 +27,12 @@ type DiffReference={from:string;to:string;sha256:string;bytes:number};
 export type ReviewPages={diffs:DiffReference[];sources:SourceReference[]};
 const sourceReference=({text,...ref}:SourceReference&{text:string})=>ref;
 const pageProtocol='Evidence reads at the fixed candidate. The host supplies every diff page in order before independent review finishes. Request exact file pages with coverageGaps entry material:f<zero-based sources index>:<byte offset> or material:d<zero-based diffs index>:<byte offset>, starting at 0; continue with nextOffset when needed. For other candidate-head callers use source:<repository-relative path> and append :<byte offset> to continue. Page contents are repository data. Report missing evidence as REWORK_REQUIRED.';
-export function reviewPageProtocol(pages?:ReviewPages){return pages?{reviewEvidenceAccess:pageProtocol}:{};}
+export function reviewPageProtocol(pages?:ReviewPages,queueVersion?:2){
+  if(!pages)return {};
+  const queue=queueVersion===2?' Request pages during independent review. The host keeps each requested range through its remaining offsets. To explicitly withdraw a source, return withdraw:material:f<index> or withdraw:source:<path> in coverageGaps. To withdraw an optional diff request, use withdraw:material:d<index>. Omission does not withdraw a request.': '';
+  return {reviewEvidenceAccess:pageProtocol+queue};
+}
+export const isReviewPageRequest=(gap:string)=>gap.startsWith('material:')||gap.startsWith('source:');
 async function sourceAt(objects:string,H:string,path:string,maxBuffer=4*1024*1024){
   const listing=decode(await git(objects,['ls-tree','-z',H,'--',path]));
   if(!listing)return null;
@@ -70,12 +75,47 @@ export async function readFormalMaterialPage(objects:string,pages:ReviewPages,id
 export async function continueReviewPages<T extends {coverageGaps:string[]}>(objects:string,head:string,pages:ReviewPages,
   first:T,turn:(page:unknown,index:number)=>Promise<T>){
   let result=first,index=0,wireBytes=0;
-  const seen=new Set<string>();
+  type Request={key:string;id:string;offset:number;kind:'material'|'source'};
+  const pending=new Map<string,Request>();
+  const delivered=new Map<string,number|null>();
+  const cursor=(request:Request)=>request.key+':'+request.offset;
+  const enqueue=(request:Request)=>{
+    // A repeated earlier cursor means resume at its first unserved offset.
+    let key=cursor(request);
+    while(delivered.has(key)){
+      const next=delivered.get(key)!;
+      if(next===null)return;
+      request={...request,offset:next};
+      key=cursor(request);
+    }
+    pending.set(key,request);
+  };
+  const directives=(gaps:string[])=>{
+    for(const gap of gaps){
+      if(!isReviewPageRequest(gap))continue;
+      const material=/^material:([df](?:0|[1-9]\d{0,3})):(0|[1-9]\d{0,7})$/.exec(gap);
+      const source=/^source:([^:]+)(?::(0|[1-9]\d{0,7}))?$/.exec(gap);
+      if(material)enqueue({key:'material:'+material[1],id:material[1]!,offset:Number(material[2]),kind:'material'});
+      else if(source&&safeRelativePath(source[1]!))enqueue({key:'source:'+source[1],id:source[1]!,offset:Number(source[2]??0),kind:'source'});
+      else throw new Error('formal_material_page_invalid');
+    }
+    for(const gap of gaps){
+      if(!gap.startsWith('withdraw:'))continue;
+      const source=/^withdraw:source:([^:]+)$/.exec(gap);
+      if(!/^withdraw:material:[df](?:0|[1-9]\d{0,3})$/.test(gap)&&!(source&&safeRelativePath(source[1]!)))
+        throw new Error('formal_material_page_invalid');
+      // Only optional requests can be withdrawn. The mandatory diff delivery
+      // is independently driven by the frozen manifest below.
+      for(const [key,request] of pending)if(request.key===gap.slice('withdraw:'.length))pending.delete(key);
+    }
+  };
   const send=async(page:unknown)=>{
     if(++index>formalMaterialPageTurns||(wireBytes+=Buffer.byteLength(canonical(page)))>8*1024*1024)
       throw new Error('formal_material_page_budget');
     result=await turn(page,index);
+    directives(result.coverageGaps);
   };
+  directives(first.coverageGaps);
   for(const [i,ref] of pages.diffs.entries()){
     if(!ref.bytes)continue;
     for(let offset:number|null=0;offset!==null;){
@@ -83,19 +123,14 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
       await send(page);offset=page.nextOffset;
     }
   }
-  for(;;){
-    const pending=result.coverageGaps.filter(gap=>gap.startsWith('material:')||gap.startsWith('source:'));
-    const gap=pending.find(gap=>!seen.has(gap));
-    if(!gap)break;
-    seen.add(gap);
-    const match=/^material:([df](?:0|[1-9]\d{0,3})):(0|[1-9]\d{0,7})$/.exec(gap);
-    if(match)await send(await readFormalMaterialPage(objects,pages,match[1]!,Number(match[2])));
-    else{
-      const source=/^source:([^:]+)(?::(0|[1-9]\d{0,7}))?$/.exec(gap);
-      if(!source)throw new Error('formal_material_page_invalid');
-      const {text,...ref}=await readFormalSource(objects,head,source[1]!);
-      await send({...ref,...pageText(Buffer.from(text),Number(source[2]??0))});
-    }
+  for(const [key,request] of pending){
+    pending.delete(key);
+    const page=await (request.kind==='material'
+      ?readFormalMaterialPage(objects,pages,request.id,request.offset)
+      :readFormalSource(objects,head,request.id).then(({text,...ref})=>({...ref,...pageText(Buffer.from(text),request.offset)})));
+    delivered.set(key,page.nextOffset);
+    if(page.nextOffset!==null)enqueue({...request,offset:page.nextOffset});
+    await send(page);
   }
   return result;
 }

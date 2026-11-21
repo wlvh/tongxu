@@ -1,5 +1,5 @@
 import {join} from 'node:path';
-import {continueReviewPages,reviewPageProtocol} from './formal-review-material.js';
+import {continueReviewPages,isReviewPageRequest,reviewPageProtocol} from './formal-review-material.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
@@ -125,7 +125,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     return {report,sessionId};
   };
   const parseReview=(value:unknown)=>validateFormalReview(value,candidate.H,material.sha256);
-  const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,...reviewPageProtocol(material.reviewPages)});
+  const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,...reviewPageProtocol(material.reviewPages,host.request.pageQueue)});
   const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),16*1024*1024)] as const)));
   const captureFiles=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json'];
   const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-'));
@@ -180,7 +180,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(material.reviewPages){
       const pages=material.reviewPages,objects=host.request.project.objects;
       const pageInput=(page:unknown)=>jsonInput({phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
-        page,responseShape:formalReviewSchema,...reviewPageProtocol(pages)});
+        page,responseShape:formalReviewSchema,...reviewPageProtocol(pages,host.request.pageQueue)});
       correctness=await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
         parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema)).report));
       impact=await continueReviewPages(objects,source.H,pages,impact,async(page,index)=>
@@ -190,7 +190,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const exchangedImpact=await captureImpact('impact-exchange',reviewFor('initial-report-exchange',correctness),parseReview);
     if(first.sessionId!==exchangedCorrectness.sessionId||second.sessionId!==exchangedImpact.sessionId)throw new Error('formal_original_reviewer_context_changed');
     const reviews=[parseReview(exchangedCorrectness.report),parseReview(exchangedImpact.report)];
-    const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange')};
+    const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange'),...(material.reviewPages?{verifiedPageQueue:2 as const}:{})};
+    // Requests raised for the first time at exchange are evidence gaps. They
+    // cannot disappear through the verification/refutation stages.
+    if(material.reviewPages&&reviews.some(r=>r.coverageGaps.some(isReviewPageRequest)))return await finish('needs_evidence',verdicts);
     if(reviews.every(r=>r.verdict==='PASS'))return await finish('pass',verdicts);
     if(reviews.some(r=>r.verdict==='OWNER_DECISION_REQUIRED'))return await finish('owner_decision',verdicts);
     const findings=reviews.flatMap((r,index)=>r.findings.filter(f=>f.priority<2).map(f=>({...f,id:(index?'impact:':'correctness:')+f.id})));

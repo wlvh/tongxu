@@ -172,3 +172,5 @@ V4准备沿`tests/w5/implementation-native-profile.test.ts`核手写raw JSON正�
 `w7/ai-settings` 和 first-use implementer 场景核独立Codex实施角色、中央OwnerIssue合法来源、本项目snapshot→request/plan/manifest→Native实际model-choice、旧无字段默认以及后改偏好不重绑。`w5/repair-edits` 与 first-use literal edits 核UTF-8/BOM、字面唯一匹配及重叠／边界／XOR拒绝、原原子写和最后fence、原p与完整before/after、合成大文件小wire的真实Docker H1／cold／修正／补充。新profile和旧默认精确分派；官方CLI schema接受smoke只建独立thread后close、0turn，不能替代真实产品模型验收。
 
 本轮定向回归由 `formal-review-material` 和 `formal-workbench` 使用 #137 的真实基础与候选 Git 对象，核完整差异、变更大文件、两个原会话线上的分段和组合读回。实际 Git，模型为协议样例。Issue 的正常 HTTP 场景覆盖关闭未提交草案后另开 Issue、旧工作核回原目标、最后读回失败后同一意图只发送一次以及响应丢失后的 I1 冷读。保留移动的单元和 HTTP 场景覆盖项目上限内的大文件、确切差异、重开及原文件变化时的证据待核。
+
+`formal-review-material` 核多个源码请求、页偏移和明确撤回在后续报告变化时仍可重放。`formal-workbench` 核真实大候选的旧入口准入、原零页 PASS 冷读降为待补证、行内旧入口和组合双席逐字节读回。`project-work` 和普通 HTTP 的修订场景核最终读回中停止、准确的未发送结清、I0 冷开及同一意图的一次有效 PATCH；已有可能发送标记及旧意图继续保留待查回。

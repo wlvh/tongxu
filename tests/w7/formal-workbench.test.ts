@@ -233,6 +233,78 @@ test('normal formal controller registers both original reviewers on the full PR 
  t.diagnostic('Full-candidate protocol fixture elapsed '+Math.round(performance.now()-start)+' ms');
 });
 
+test('legacy formal admission rejects compact material and cold readback refuses its old zero-page PASS',async t=>{
+ const workspace=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
+ const H='a3b6f209aedae4d659e4cfbeea37619716ffb88f',B='255a0954fa266130b717a0c8474c6acf3589ea35';
+ try{await git(workspace,['cat-file','-e',H+'^{commit}']);await git(workspace,['cat-file','-e',B+'^{commit}']);}
+ catch{t.skip('full PR 137 Git objects are unavailable');return;}
+ const issue={number:72,body:'Fixture adoption for the exact large PR with a legacy review catalog.',
+   url:'https://github.com/fixture/reception/issues/72'};
+ const {f,peer}=await dualPrograms(t,'pass',undefined,{workspace,H,B,issue});
+ const catalogBytes=await readFile(f.catalog),legacyCatalog=join(f.root,'legacy-formal-catalog.json');
+ const parsed=JSON.parse(catalogBytes.toString());delete parsed.entries[0].workflowContract;
+ const legacyBytes=canonical(parsed);await writeFile(legacyCatalog,legacyBytes);
+ const legacy=()=>FormalReviewControls.load(legacyCatalog,hash(legacyBytes),f.sources,undefined,async()=>f.live);
+ const controller=await legacy();t.after(()=>controller.drain());
+ await assert.rejects(controller.prepare(f.entry.id,'legacy-full-pr'),/formal_legacy_paged_material_unsupported/);
+ assert.equal(f.q.formalReviews().forEntry(f.entry.id).length,0);
+ assert.equal((await f.calls()).length,0);
+
+ // Seed the older stored request shape using the actual compact material.
+ // Its source and adoption come from the real preparation path.
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ const dual=await FormalReviewControls.load(f.catalog,hash(catalogBytes),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ t.after(()=>dual.drain());
+ const {operation}=await dual.prepare(f.entry.id,'historical-paged-legacy'),records=f.q.formalReviews();
+ const {workflowReview:_,pageQueue:__,...request}=records.state(operation).request;
+ assert.equal(request.material.diff,'');
+ assert.ok(request.material.reviewPages.diffs[0].bytes>2**20);
+ const db=new DatabaseSync(join(f.store,'queue.sqlite'));t.after(()=>db.close());
+ const save=(value:unknown)=>{
+   const bytes=Buffer.from(canonical(value)),sha=hash(bytes);
+   db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);return sha;
+ };
+ const original=db.prepare("SELECT data FROM events WHERE kind='formal_review_registered' AND object=?").get(operation) as {data:string};
+ const {value}=JSON.parse(original.data);
+ value.requestSha256=save(request);
+ db.prepare("UPDATE events SET data=? WHERE kind='formal_review_registered' AND object=?")
+   .run(canonical({value,sha256:save(value)}),operation);
+
+ // A cold start of the registered legacy request must never send the compact
+ // inline prompt. Even a correctly shaped prior PASS cannot close it now.
+ await controller.begin(f.entry.id,operation);
+ await waitFor(async()=>!(await controller.report(f.entry.id,operation)).controllerActive);
+ const waiting=await controller.report(f.entry.id,operation);
+ assert.equal(waiting.detail.reason,'formal_legacy_paged_material_unsupported');
+ assert.equal(waiting.stages.length,0);assert.equal((await f.calls()).length,0);
+ const report=validateFormalReview({candidateH:H,reviewedInputSha256:request.material.sha256,verdict:'PASS',
+   report:'Synthetic old zero-page judgment',findings:[],coverageGaps:[],ownerQuestions:[]},H,request.material.sha256);
+ const result={status:'pass',candidate:request.candidate,reviewKey:'round-1/review',review:report};
+ assert.throws(()=>records.finish(operation,result),/formal_legacy_paged_material_unsupported/);
+ const terminal={result};
+ db.prepare('INSERT INTO events(kind,object,data,observed_at) VALUES(?,?,?,?)')
+   .run('formal_review_terminal',operation,canonical({value:terminal,sha256:save(terminal)}),new Date().toISOString());
+ const reopened=await legacy();t.after(()=>reopened.drain());
+ const cold=await reopened.report(f.entry.id,operation);
+ assert.equal(cold.phase,'needs_evidence');assert.equal(cold.result.recordedStatus,'pass');
+ assert.equal(cold.result.reason,'formal_legacy_paged_material_unsupported');
+ assert.deepEqual(cold.result.review,report);assert.equal((await f.calls()).length,0);
+});
+
+test('legacy formal inline material still completes on one direct reviewer report',async t=>{
+ const f=await formalFixture(t);
+ const {operation}=await f.controls.prepare(f.entry.id,'inline-legacy-review');
+ await f.controls.begin(f.entry.id,operation);
+ await waitFor(async()=>!(await f.controls.report(f.entry.id,operation)).controllerActive);
+ const result=await f.controls.report(f.entry.id,operation);
+ assert.ok(result.material.diff.length>0);assert.equal(result.material.reviewPages,undefined);
+ assert.equal(result.phase,'pass',JSON.stringify(result.detail));
+ assert.equal((await f.calls()).length,1);
+});
+
 test('both original combination reviewers read the full PR 137 diff and requested large source',async t=>{
  const workspace=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
  const H='f4c2d08647e35b241c5fe32e7c8950c79378625c',B='255a0954fa266130b717a0c8474c6acf3589ea35';
@@ -244,8 +316,12 @@ test('both original combination reviewers read the full PR 137 diff and requeste
  const fileIndex=paged.reviewPages.sources.findIndex(source=>source.path===path);
  assert.ok(fileIndex>=0);
  const sourceId='f'+fileIndex;
- const requests=(input:string)=>`((page)=>page?.id==='d0'&&page.nextOffset===null?['material:${sourceId}:0']:
-  page?.id==='${sourceId}'&&page.nextOffset!==null?['material:${sourceId}:'+page.nextOffset]:[])(${input}.page)`;
+ const otherPath='src/project-work.ts';
+ const otherIndex=paged.reviewPages.sources.findIndex(source=>source.path===otherPath);
+ assert.ok(otherIndex>=0);
+ const otherId='f'+otherIndex;
+ const requests=(input:string)=>`(${input}.material.integration&&!Object.hasOwn(${input},'page')&&${input}.peer===null
+   ?['material:${sourceId}:0','material:${otherId}:0']:[])`;
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
    'context.candidate??={H:context.material.head};')
@@ -277,6 +353,7 @@ test('both original combination reviewers read the full PR 137 diff and requeste
    const collected=(id:string)=>turns.filter(turn=>turn.page?.id===id).map(turn=>turn.page.text).join('');
    assert.equal(hash(collected('d0')),paged.reviewPages.diffs[0]!.sha256);
    assert.equal(hash(collected(sourceId)),paged.reviewPages.sources[fileIndex]!.sha256);
+   assert.equal(hash(collected(otherId)),paged.reviewPages.sources[otherIndex]!.sha256);
    assert.ok(turns.at(-1).peer);
    t.diagnostic(lane+' combination wire: '+raw.length+' bytes over '+turns.length+' turns');
  }

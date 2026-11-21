@@ -124,16 +124,46 @@ export class ProjectWorkStore{
     if(canonical(this.pendingIssueRevision(scope,draft.issue.number))!==canonical({work:draft.id,value}))
       throw new Error('project_issue_revision_publication_pending');
   }
-  finishIssueRevision(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision){
+  private withIssueRevision<T>(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision,
+    effect:(current:ProjectWorkDraft)=>T){
     this.db.exec('BEGIN IMMEDIATE');
     try{
       const pending=this.pendingIssueRevision(scope,draft.issue.number);
-      if(canonical(pending)!==canonical({work:draft.id,value}))throw new Error('project_issue_revision_original_changed');
+      const current=this.get(scope,draft.id);
+      if(canonical(pending)!==canonical({work:draft.id,value}))
+        throw new Error('project_issue_revision_original_changed');
+      const result=effect(current);
+      this.db.exec('COMMIT');
+      return result;
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
+  }
+  // The effect starts PATCH synchronously after marking possible dispatch.
+  // The provider response is awaited outside this transaction.
+  dispatchIssueRevision(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision,effect:()=>void){
+    return this.withIssueRevision(scope,draft,value,current=>{
+      if(current.stopRequested||current.version!==draft.version||current.issue.bodySha256!==value.previousBodySha256)
+        throw new Error('project_issue_review_binding_changed');
+      return effect();
+    });
+  }
+  finishIssueRevision(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision){
+    return this.withIssueRevision(scope,draft,value,()=>{
       const saved=this.save(scope,draft,draft.revision);
       this.db.prepare('DELETE FROM issue_revision_pending WHERE project=? AND issue=?').run(workProjectKey(scope),draft.issue.number);
-      this.db.exec('COMMIT');
       return saved;
-    }catch(error){this.db.exec('ROLLBACK');throw error;}
+    });
+  }
+  closeUnsentIssueRevision(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision,proof:()=>unknown){
+    return this.withIssueRevision(scope,draft,value,current=>{
+      if(!current.stopRequested||current.version!==draft.version||current.issue.bodySha256!==value.previousBodySha256)
+        throw new Error('project_issue_review_binding_changed');
+      const now=new Date().toISOString(),evidence=proof();
+      const saved=this.save(scope,{...current,problem:'project_work_stopped',events:[...current.events,{
+        at:now,kind:'issue_revision_closed_unsent',detail:canonical({reservation:value,evidence})
+      }]},current.revision);
+      this.db.prepare('DELETE FROM issue_revision_pending WHERE project=? AND issue=?').run(workProjectKey(scope),draft.issue.number);
+      return saved;
+    });
   }
   issueReviewOwner(scope:ProjectChatScope,issue:number){
     const row=this.db.prepare(`SELECT id FROM drafts WHERE project=? AND issue=? AND

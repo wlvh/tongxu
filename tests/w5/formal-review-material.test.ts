@@ -8,6 +8,7 @@ import {execFileSync} from 'node:child_process';
 import {formalReviewMaterial,readFormalSource,formalCombinationEvidence,readFormalMaterialPage,continueReviewPages,type FormalMaterialRequest} from '../../src/formal-review-material.js';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
+import {validateFormalReview} from '../../src/formal-review-contract.js';
 
 async function fixture(t:test.TestContext){
  const objects=await realpath(await mkdtemp(join(tmpdir(),'tongxu-formal-material-')));t.after(()=>rm(objects,{recursive:true,force:true}));
@@ -70,4 +71,44 @@ test('full PR 137 Git material and combination review expose every byte through 
  assert.equal((await readFormalSource(objects,H,path)).text,file.toString());
  t.diagnostic(JSON.stringify({inlineRequestBytes:Buffer.byteLength(canonical(material)),diffBytes:diff.length,
    largeSourceBytes:file.length,elapsedMs:Math.round(performance.now()-started)}));
+});
+
+
+test('review page queue retains simultaneous requests and next offsets through a valid early PASS',async t=>{
+ const f=await fixture(t);
+ const A='src/allowed.mjs',B='outside/caller.mjs';
+ const large='// '+ 'α'.repeat(170000)+'\n',small='export const reader=true;\n';
+ await writeFile(join(f.objects,A),large);await writeFile(join(f.objects,B),small);
+ f.git(['add','.']);f.git(['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','large source']);
+ const H=f.git(['rev-parse','HEAD']),base=f.request.candidate.B;
+ const {paged:{reviewPages:pages}}=await formalCombinationEvidence(f.objects,base,base,H);
+ const a='f'+pages.sources.findIndex(ref=>ref.path===A),b='f'+pages.sources.findIndex(ref=>ref.path===B);
+ const reviewedInputSha256=hash(canonical(pages));
+ const result=(coverageGaps:string[])=>validateFormalReview({candidateH:H,reviewedInputSha256,
+   verdict:coverageGaps.length?'REWORK_REQUIRED':'PASS',report:'Protocol fixture',findings:[],coverageGaps,ownerQuestions:[]},H,reviewedInputSha256);
+ const requests=result(['material:'+a+':0','source:'+B]);
+ const received:Array<{id?:string;path?:string;offset:number;nextOffset:number|null;text:string}>=[];
+ const final=await continueReviewPages(f.objects,H,pages,requests,async page=>{
+   received.push(page as typeof received[number]);return result([]);
+ });
+ assert.equal(final.verdict,'PASS');
+ const sent=received.filter(page=>page.id!=='d0');
+ assert.deepEqual(sent.map(page=>page.id??page.path),[a,B,a]);
+ assert.equal(sent[0]!.offset,0);
+ assert.equal(sent[2]!.offset,sent[0]!.nextOffset);
+ assert.equal(sent[2]!.nextOffset,null);
+ assert.equal(sent[0]!.text+sent[2]!.text,large);
+ assert.equal(sent[1]!.text,small);
+
+ const afterWithdrawal:string[]=[];
+ await continueReviewPages(f.objects,H,pages,result(['material:'+a+':0','material:'+b+':0']),async value=>{
+   const page=value as {id:string;offset:number;nextOffset:number|null};
+   afterWithdrawal.push(page.id);
+   if(page.id===a&&page.offset===0){
+     assert.ok(page.nextOffset);
+     return result(['withdraw:material:'+a]);
+   }
+   return result([]);
+ });
+ assert.deepEqual(afterWithdrawal.filter(id=>id!=='d0'),[a,b]);
 });

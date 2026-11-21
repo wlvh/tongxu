@@ -59,6 +59,21 @@ test('original authorizing version has an explicit same-version lookup action; s
   }
 });
 
+test('a stopped work offers only its exact unsent Issue revision closeout',async()=>{
+  const p=await workPage(),draft={...detail.draft,stopRequested:true};
+  const binding={issueBodySha256:'a'.repeat(64),proposalSha256:'b'.repeat(64)};
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:draft.id,works:[draft],
+    detail:{draft,issueRevisionCloseout:binding}})+");view='project-work';renderProjectWork();render=()=>{};");
+  const close=find(p.nodes.get('content'),'结清已停止的未发送修订');
+  assert.ok(close);assert.equal(p.fetchCalls.length,0);
+  const action=close.onclick(),call=p.fetchCalls[0]!;
+  assert.equal(call.path,'/api/project-work/'+draft.id+'/close-unsent-issue-revision');
+  assert.deepEqual(JSON.parse(call.options.body),binding);
+  call.resolve({ok:false,status:503,json:async()=>({error:'project_issue_revision_send_unknown'})});await action;
+  assert.match(p.run('projectWorkData().actionError'),/原修订可能已经发送/);
+  p.run('projectWorkData().detail.issueRevisionCloseout=null;renderProjectWork();');
+  assert.equal(find(p.nodes.get('content'),'结清已停止的未发送修订'),undefined);
+});
 test('existing project authorization shows the verified V4 file-only action and V5 project action',async()=>{
   const p=await workPage();
   const proposal={goal:'fixed',acceptance:[],allowedPaths:['code.mjs'],protectedPaths:[],questions:[],validation:{description:'exact test',script:'test'}};

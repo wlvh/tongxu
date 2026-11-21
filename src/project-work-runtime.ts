@@ -1,7 +1,7 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {writeFile,mkdir,realpath,lstat,readdir,mkdtemp} from 'node:fs/promises';
-import {readFileSync,writeFileSync} from 'node:fs';
+import {lstatSync,readFileSync,readdirSync,realpathSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {canonical} from './comparison.js';
@@ -68,17 +68,38 @@ export async function applyWorkOwnerProposal(store:string,profile:AuthorityProfi
   return sha;
 }
 
-type IssueRevisionIntent={repository:string;issue:number;previousBodySha256:string;bodySha256:string;automaticResend:false};
+export type IssueRevisionIntent={repository:string;issue:number;previousBodySha256:string;bodySha256:string;automaticResend:false};
 export function issueRevisionIntentKind(bytes:string,expected:IssueRevisionIntent){
   if(bytes===canonical(expected))return 'legacy';
   if(bytes===canonical({...expected,dispatchFence:1}))return 'fenced';
   throw new Error('project_issue_revision_original_changed');
 }
 
+/** Called under the same project work database write transaction as dispatch. */
+export function assertIssueRevisionUnsent(directory:string,expected:IssueRevisionIntent){
+  const existsAt=(path:string)=>{
+    try{lstatSync(path);return true;}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
+  };
+  if(realpathSync(directory)!==directory||!lstatSync(directory).isDirectory())
+    throw new Error('project_issue_revision_original_changed');
+  if(existsAt(join(directory,'publish-dispatch.json'))||
+     readdirSync(directory).some(name=>name.startsWith('publish-attempt-')&&existsAt(join(directory,name,'patch.json'))))
+    throw new Error('project_issue_revision_send_unknown');
+  const intent=join(directory,'publish-intent.json');
+  if(!existsAt(intent))return null;
+  const stat=lstatSync(intent);
+  if(!stat.isFile()||stat.nlink!==1||stat.size>4096||realpathSync(intent)!==intent)
+    throw new Error('project_issue_revision_original_changed');
+  const bytes=readFileSync(intent,'utf8');
+  if(issueRevisionIntentKind(bytes,expected)==='legacy')throw new Error('project_issue_revision_send_unknown');
+  return hash(bytes);
+}
+
 /** The exact intent persists across Owner retries. Only the synchronous
  * dispatch fence permits PATCH. Older intents were themselves the fence. */
 export async function publishWorkIssueRevision(profile:AuthorityProfile,directory:string,previous:string,body:string,
-  observeBody:()=>Promise<string>,admit:()=>void){
+  observeBody:()=>Promise<string>,admit:()=>void,dispatchGate:(effect:()=>void)=>void=effect=>effect()){
   const endpoint=`repos/${profile.repository}/issues/${profile.issue}`,intent=join(directory,'publish-intent.json'),
     dispatch=join(directory,'publish-dispatch.json'),payload=join(directory,'publish-body.json');
   const expected:IssueRevisionIntent={repository:profile.repository,issue:profile.issue,previousBodySha256:hash(previous),bodySha256:hash(body),automaticResend:false};
@@ -126,15 +147,26 @@ export async function publishWorkIssueRevision(profile:AuthorityProfile,director
     if(issueRevisionIntentKind((await regular(intent)).toString(),expected)==='legacy'){await reconcile();return;}
   }
   if(await current('final-read')===body)return;
-  assertGhExecutableUnchanged(binary);
-  if(readFileSync(payload,'utf8')!==canonical({body})||readFileSync(intent,'utf8')!==intentBytes)throw new Error('project_issue_revision_original_changed');
-  admit();
+  let sent:ReturnType<typeof invoke>|undefined;
   try{
-    writeFileSync(dispatch,canonical({state:'dispatch_possible',intentSha256:hash(intentBytes),attempt,endpoint}),{flag:'wx',mode:0o600,flush:true});
-  }catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;await reconcile();return;}
-  // No asynchronous boundary between the final admission, fence and dispatch.
+    dispatchGate(()=>{
+      assertGhExecutableUnchanged(binary);
+      if(readFileSync(payload,'utf8')!==canonical({body})||readFileSync(intent,'utf8')!==intentBytes)
+        throw new Error('project_issue_revision_original_changed');
+      admit();
+      writeFileSync(dispatch,canonical({state:'dispatch_possible',intentSha256:hash(intentBytes),attempt,endpoint}),{flag:'wx',mode:0o600,flush:true});
+      sent=invoke(['--method','PATCH',endpoint,'--input',payload]);
+      // Keep the provider rejection observed even if finalizing the local
+      // transaction fails after the subprocess started.
+      void sent.catch(()=>{});
+    });
+  }catch(error){
+    if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
+    await reconcile();return;
+  }
+  if(!sent)throw new Error('project_issue_revision_dispatch_not_started');
   let response:Awaited<ReturnType<typeof invoke>>;
-  try{response=await invoke(['--method','PATCH',endpoint,'--input',payload]);}
+  try{response=await sent;}
   catch(error){
     const failure=error as NodeJS.ErrnoException & {stdout?:string;stderr?:string};
     await retain('patch',{state:'response_unknown',code:failure.code??null,stdout:failure.stdout??null,stderr:failure.stderr??null});

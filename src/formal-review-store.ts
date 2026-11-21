@@ -136,8 +136,13 @@ export class FormalReviews{
     }catch{return false;}
   }
   state(id:string){const f=this.fixed(id),op=this.operation(id),last=f.events.filter(e=>e.kind==='formal_review_progress').at(-1)?.data,stages=f.events.filter(e=>e.kind==='formal_review_stage_prepared').map(e=>this.stage(id,e.data.stage.key));const stored=f.events.findLast(e=>e.kind==='formal_review_terminal')?.data??null;
-    const terminal=stored?.result.status==='pass'&&f.request.workflowReview&&!this.closedReviewEvidence(stored.result,stages)?
-      {result:{...stored.result,status:'needs_evidence',recordedStatus:'pass',reason:'formal_dual_terminal_capture_missing'}}:stored;
+    let terminal=stored;
+    if(stored?.result.status==='pass'){
+      const reason=f.request.material?.reviewPages&&!f.request.workflowReview?'formal_legacy_paged_material_unsupported'
+        :f.request.material?.reviewPages&&stored.result.verifiedPageQueue!==2?'formal_paged_material_coverage_unverified'
+        :f.request.workflowReview&&!this.closedReviewEvidence(stored.result,stages)?'formal_dual_terminal_capture_missing':null;
+      if(reason)terminal={result:{...stored.result,status:'needs_evidence',recordedStatus:'pass',reason}};
+    }
     return {operation:id,...f.registration,request:f.request,executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement:this.replacement(f)??null,phase:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   replaceEndedDual(id:string,round:number,keys:string[],ended:Row[],workspace:Row|null,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.check(id,observations),state=this.state(id),prefix='round-'+round+'/';
@@ -191,7 +196,10 @@ export class FormalReviews{
     const value={key,result,proof};if(s.returned){if(canonical(s.returned)!==canonical(value))throw new Error('formal_original_result_is_fixed');return s.returned;}this.event('stage_returned',id,value);return value;});}
   progress(id:string,phase:string,detail:Row){return this.transaction(()=>{this.fixed(id);this.event('progress',id,{phase,detail});});}
   stop(id:string){return this.transaction(()=>{this.fixed(id);this.event('stopped',id,{source:'explicit_user_stop',originalsRetained:true});return this.state(id);});}
-  finish(id:string,result:Row){return this.transaction(()=>{const f=this.fixed(id);if(result.status==='pass'){this.check(id);const review=this.stage(id,result.reviewKey);if(review.stage.role!=='reviewer'||!review.returned||!sameFormalCandidate(review.stage.candidate,result.candidate)||validateFormalReview(review.returned.result,review.stage.candidate.H,review.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_its_complete_reviewer');
+  finish(id:string,result:Row){return this.transaction(()=>{const f=this.fixed(id);if(result.status==='pass'){
+    if(f.request.material?.reviewPages&&!f.request.workflowReview)throw new Error('formal_legacy_paged_material_unsupported');
+    if(f.request.material?.reviewPages&&result.verifiedPageQueue!==2)throw new Error('formal_paged_material_coverage_unverified');
+    this.check(id);const review=this.stage(id,result.reviewKey);if(review.stage.role!=='reviewer'||!review.returned||!sameFormalCandidate(review.stage.candidate,result.candidate)||validateFormalReview(review.returned.result,review.stage.candidate.H,review.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_its_complete_reviewer');
     if(f.request.workflowReview){
       if(!this.closedReviewEvidence(result,[this.stage(id,result.reviewKey),this.stage(id,result.peerReviewKey)]))throw new Error('formal_dual_terminal_capture_missing');
       const prefix='round-'+this.executionRound(f)+'/',a=this.stage(id,prefix+'correctness-initial'),b=this.stage(id,prefix+'impact-initial');

@@ -17,7 +17,7 @@ import {randomUUID} from 'node:crypto';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import {ProjectWorkStore,workProjectKey,type ProjectWorkDraft,type ProjectDevelopment,type PendingIssueRevision,type ProjectIssue as Issue} from './project-work-store.js';
 import {prepareWorkProposal,readWorkProposal,checkWorkMaterial,fixedGit,readWorkPreparationDiagnostic,type FixedRepository} from './project-work-preparation.js';
-import {applyWorkOwnerProposal,receiveWorkResult,verifyRepositoryPath,ensureWorkCommit,workAuthorityProfile,writeFixed,publishWorkIssueRevision,issueRevisionIntentKind} from './project-work-runtime.js';
+import {applyWorkOwnerProposal,receiveWorkResult,verifyRepositoryPath,ensureWorkCommit,workAuthorityProfile,writeFixed,publishWorkIssueRevision,issueRevisionIntentKind,assertIssueRevisionUnsent} from './project-work-runtime.js';
 import {exactKeys,isAuthorityDigest,type AuthorityProfile,type ScopeBody} from './authority-contract.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
@@ -374,7 +374,8 @@ export class ProjectWork{
       admit();
       this.store.reserveIssueRevision(scope,d,pending);
       try{
-        await publishWorkIssueRevision(profile,source.directory,d.issue.body,proposal.body,async()=>(await read()).body,admit);
+        await publishWorkIssueRevision(profile,source.directory,d.issue.body,proposal.body,async()=>(await read()).body,admit,
+          effect=>this.store.dispatchIssueRevision(scope,d,pending,effect));
         const live=await read();
         if(live.body!==proposal.body)throw new Error('project_issue_revision_send_unknown');
         this.completeIssueRevision(scope,id,live,pending,source.input);
@@ -385,6 +386,30 @@ export class ProjectWork{
            !this.store.issueRevision(scope,d.issue.number,pending.proposalSha256))throw error;
       }
     });
+  }
+  private issueRevisionCloseoutProof(scope:ProjectChatScope,draft:ProjectWorkDraft,pending:PendingIssueRevision){
+    return assertIssueRevisionUnsent(pending.directory,{
+      repository:scope.repository.fullName,issue:draft.issue.number,previousBodySha256:pending.previousBodySha256,
+      bodySha256:pending.proposalSha256,automaticResend:false
+    });
+  }
+  async closeUnsentIssueRevision(scope:ProjectChatScope,id:string,body:unknown){
+    const b=body as Row,draft=this.store.get(scope,id);
+    const pending=this.store.pendingIssueRevision(scope,draft.issue.number);
+    if(!exactKeys(b,['issueBodySha256','proposalSha256'])||!draft.stopRequested||pending?.work!==id||
+       b.issueBodySha256!==draft.issue.bodySha256||b.issueBodySha256!==pending.value.previousBodySha256||
+       b.proposalSha256!==pending.value.proposalSha256)
+      throw new Error('project_issue_review_binding_changed');
+    await this.verify(scope);
+    const live=await this.readIssue(scope,draft.issue.number),linked=this.store.issueProposalAssociation(scope,draft.issue.number);
+    if(live.number!==draft.issue.number||live.url!==draft.issue.url||hash(live.body)!==pending.value.previousBodySha256||
+       draft.issue.githubIssue&&draft.issue.githubIssue.id!==live.githubIssue?.id||linked&&linked.issueId!==live.githubIssue?.id)
+      throw new Error('project_issue_revision_remote_changed');
+    this.store.closeUnsentIssueRevision(scope,draft,pending.value,()=>({
+      intentSha256:this.issueRevisionCloseoutProof(scope,draft,pending.value),dispatchPossible:false,
+      issue:{number:live.number,url:live.url,githubIssue:live.githubIssue??null,bodySha256:hash(live.body)}
+    }));
+    return {id,closedUnsent:true,originalRetained:true};
   }
   private completeIssueRevision(scope:ProjectChatScope,id:string,live:Issue,pending:PendingIssueRevision,
     reports:Pick<IssueRevisionContext,'correctness'|'minimality'>){
@@ -523,6 +548,16 @@ export class ProjectWork{
     const revisionSource=review?.state==='returned'&&!review.approved?await this.issueRevisionSource(scope,draft):null;
     const issueRevision=revisionSource?(this.issueReviews.has(revisionSource.directory)?{state:'running' as const}:
       await readProjectIssueRevision(revisionSource.directory,revisionSource.input)):null;
+    let issueRevisionCloseout:{issueBodySha256:string;proposalSha256:string}|null=null;
+    if(draft.stopRequested){
+      const pending=this.store.pendingIssueRevision(scope,draft.issue.number);
+      if(pending?.work===id&&pending.value.previousBodySha256===draft.issue.bodySha256){
+        try{
+          this.issueRevisionCloseoutProof(scope,draft,pending.value);
+          issueRevisionCloseout={issueBodySha256:pending.value.previousBodySha256,proposalSha256:pending.value.proposalSha256};
+        }catch{/* Possible sends and unverifiable originals stay readback-only. */}
+      }
+    }
     let validationProblem:string|null=null,fileScopedProblem:string|null=null,preparationModes:{files:boolean;project:boolean}|null=null;
     if(draft.preparation?.proposal&&!draft.catalog){try{
       const verified=await readWorkProposal(draft.preparation.directory,sourceFor(scope,draft));
@@ -541,7 +576,7 @@ export class ProjectWork{
     const integrationReview=preview&&integrationValidation?.state==='tested'?
       await this.integrationReviewState(draft,preview,integrationValidation):null;
     const explanationHead=integrationValidation?.state==='tested'?integrationValidation.H:draft.delivery?.H;
-    return {draft:{...draft,...(this.requiresIssueReview(scope,draft)?{issueReviewRequired:true as const}:{})},execution:result,history,validationProblem,fileScopedProblem,preparationModes,issueReview:review,issueRevision,canReviseIssue:!!revisionSource,issueProposalChoices,
+    return {draft:{...draft,...(this.requiresIssueReview(scope,draft)?{issueReviewRequired:true as const}:{})},execution:result,history,validationProblem,fileScopedProblem,preparationModes,issueReview:review,issueRevision,issueRevisionCloseout,canReviseIssue:!!revisionSource,issueProposalChoices,
       resultStatus,
       ...(preview?{integrationSource:preview,integrationPreview:await readWorkIntegrationPreview(this.integrationDirectory(draft,preview),preview),
         integrationValidation,integrationReview}:{}),
