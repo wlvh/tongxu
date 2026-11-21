@@ -1,9 +1,9 @@
 import {join} from 'node:path';
-import {continueReviewPages,isReviewPageRequest,reviewPageProtocol} from './formal-review-material.js';
+import {continueReviewPages,FormalMaterialPageBudgetExceeded,isReviewPageRequest,reviewPageProtocol} from './formal-review-material.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
-import {BoundedCodexSession,findingSchema,readRepairSession} from './repair-native.js';
+import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBudgetExceeded,nativeCaptureFileLimit,nativeTurnCaptureLimit,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
@@ -21,6 +21,13 @@ export type DualReviewPrompts={
 };
 const jsonInput=(facts:unknown)=>canonical(facts);
 const jsonReport=(raw:string)=>JSON.parse(/^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/.exec(raw)?.[1]??raw);
+const dualClosureLimit=32*1024*1024;
+// Charge the exact known inputs and current on-disk originals. Leave space
+// for the next reply and, during paging, the follow-up exchange and its reply.
+const replyHeadroom=1024*1024;
+const closureMetadataHeadroom=4096;
+const streams=['stdin.ndjson','stdout.ndjson','stderr.txt'];
+const peerStreams=[...streams,'prompt-boundaries.ndjson'];
 function frames(bytes:Buffer){
   const text=new TextDecoder('utf8',{fatal:true}).decode(bytes);
   if(text&&!text.endsWith('\n'))throw new Error('external_cli_incomplete_frame');
@@ -58,13 +65,32 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     return {status:'waiting',reason};
   }
   let {gpt,kimi}=host.dual,retain=false,closingPeerForFix=false;
+  let lastCorrectness:unknown;
   let peerFinal:{input:string;sessionId:string;requestId:number;final:string}|undefined;
+  const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-'));
+  const impactFiles=['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson','profile.json','executable.json','launch.json','process.json','initialize.json','session.json','selection.json',
+    ...Object.keys(extraProfileFiles('kimi',laneDirectory('impact'),prompts.impact.system)),...(kind==='native_capture'?['profile-observed.json']:[])];
+  const size=(lane:string,file:string)=>lstatSync(join(laneDirectory(lane),file)).size;
+  const captureFits=(lane:'correctness'|'impact',growth:Record<string,number>,reserveExchange:boolean)=>{
+    const replies=replyHeadroom*(reserveExchange?2:1);
+    const projected=(file:string)=>size(lane,file)+(growth[file]??0);
+    const files=lane==='correctness'?codexTurnCaptureFiles:impactFiles;
+    const sizes=files.map(projected);
+    const localStreams=lane==='correctness'?streams:peerStreams,otherStreams=lane==='correctness'?peerStreams:streams;
+    const other=lane==='correctness'?'impact':'correctness';
+    return sizes.every(bytes=>bytes<=nativeCaptureFileLimit)&&
+      projected('stdout.ndjson')+projected('stderr.txt')+replies<=nativeCaptureFileLimit&&
+      sizes.reduce((total,bytes)=>total+bytes,replies+closureMetadataHeadroom)<=nativeTurnCaptureLimit&&
+      localStreams.reduce((total,file)=>total+projected(file),replies+closureMetadataHeadroom)+
+        otherStreams.reduce((total,file)=>total+size(other,file),0)<=dualClosureLimit;
+  };
+  let attemptedStage:string|undefined;
   const stageProof=(role:string,inputSha256:string,systemSha256:string,native:unknown)=>({
     role,inputSha256,systemSha256,candidate:source,completeCapture:true,executionKind:kind,native
   });
-  const capturePrompt=async(name:string,input:string,schema:unknown,fix?:OwnedFormalFact)=>{
+  const capturePrompt=async(name:string,input:string,schema:unknown,fix?:OwnedFormalFact,reserveInput?:string)=>{
     const system=prompts.correctness.system,old=await host.original(key(name),input,system);
-    if(old)return {report:old.report,sessionId:old.sessionId as string};
+    if(old){lastCorrectness=old.report;return {report:old.report,sessionId:old.sessionId as string};}
     const initial=name==='correctness-initial';
     const stage=await host.prepare(key(name),fix?'fix':'reviewer',input,system,fix?'fix':'analysis');
     host.activate(stage);
@@ -84,14 +110,18 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         beforeTurn:()=>host.refresh(host.activeStage()),dispatchGate:effect=>host.submit(host.activeStage(),effect)
       });
     }
-    const report=await gpt.turn(input,candidate,schema),capture=await gpt.snapshotCompletedTurn();
+    attemptedStage=key(name);
+    const captureBudget=material.reviewPages&&!initial&&!fix?{reserveInput,
+      accept:(growth:Record<string,number>)=>captureFits('correctness',growth,reserveInput!==undefined)}:undefined;
+    const report=await gpt.turn(input,candidate,schema,captureBudget),capture=await gpt.snapshotCompletedTurn();
     if(capture.input.input!==input||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==material.sha256||
       canonical(capture.report)!==canonical(report))throw new Error('formal_original_native_input_or_result_changed');
     const native={company:'OpenAI',sessionId:capture.binding.sessionId,threadId:capture.binding.threadId,turnId:capture.turnId};
     host.record(stage,report,stageProof('reviewer',stage.inputSha256,stage.systemSha256,native),capture.originals);
+    lastCorrectness=report;
     return {report,sessionId:native.sessionId};
   };
-  const captureImpact=async(name:string,input:string,parse:(value:unknown)=>unknown)=>{
+  const captureImpact=async(name:string,input:string,parse:(value:unknown)=>unknown,reserveInput?:string)=>{
     const system=prompts.impact.system,old=await host.original(key(name),input,system);
     if(old){
       peerFinal={input,sessionId:old.sessionId,requestId:old.requestId,final:old.finalText};
@@ -106,14 +136,23 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       catch(error){await kimi.close();throw error;}
       host.dual.kimi=kimi;
     }
-    const {final,requestId}=await kimi.prompt(input,config.timeoutMs,undefined,()=>host.refresh(stage),effect=>host.submit(stage,effect));
+    const peer=kimi;
+    attemptedStage=key(name);
+    const {final,requestId}=await peer.prompt(input,config.timeoutMs,undefined,async()=>{
+      await host.refresh(stage);
+      if(material.reviewPages&&name!=='impact-initial'){
+        const wireBytes=(text:string)=>Buffer.byteLength(JSON.stringify({jsonrpc:'2.0',id:Number.MAX_SAFE_INTEGER,method:'session/prompt',
+          params:{sessionId:peer.session.sessionId,prompt:[{type:'text',text}]}}))+1;
+        const growth={'stdin.ndjson':wireBytes(input)+(reserveInput===undefined?0:wireBytes(reserveInput)),
+          'prompt-boundaries.ndjson':reserveInput===undefined?512:1024};
+        if(!captureFits('impact',growth,reserveInput!==undefined))throw new FormalCaptureBudgetExceeded();
+      }
+    },effect=>host.submit(stage,effect));
     const report=parse(jsonReport(final)),sessionId=kimi.session.sessionId,originals:Record<string,Buffer>={};
-    const names=['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson','profile.json','executable.json','launch.json','process.json','initialize.json','session.json','selection.json',
-      ...Object.keys(extraProfileFiles('kimi',kimi.directory,system)),...(kind==='native_capture'?['profile-observed.json']:[])];
     let bytes=0;
-    for(const file of names){
-      const original=await regular(join(kimi.directory,file),16*1024*1024);
-      if((bytes+=original.length)>24*1024*1024)throw new Error('native_original_turn_capture_limit');
+    for(const file of impactFiles){
+      const original=await regular(join(kimi.directory,file),nativeCaptureFileLimit);
+      if((bytes+=original.length)>nativeTurnCaptureLimit)throw new Error('native_original_turn_capture_limit');
       originals[file]=original;
     }
     kimi.assertCanForward();
@@ -126,9 +165,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   };
   const parseReview=(value:unknown)=>validateFormalReview(value,candidate.H,material.sha256);
   const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,...reviewPageProtocol(material.reviewPages,host.request.pageQueue)});
-  const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),16*1024*1024)] as const)));
-  const captureFiles=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json'];
-  const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-'));
+  const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),nativeCaptureFileLimit)] as const)));
+  const captureFiles=[...streams,'exit.json','capture-status.json'];
   const closedPeer=async()=>{
     if(!peerFinal)throw new Error('formal_dual_terminal_capture_missing');
     const directory=laneDirectory('impact');
@@ -153,22 +191,22 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     verifyImpactBoundary(parts,peerFinal.input,peerFinal.sessionId,peerFinal.requestId,peerFinal.final);
     return {directory,parts,data};
   };
-  const closedLanes=async(extra:Record<string,unknown>)=>{
+  const closedLanes=async(expected:unknown)=>{
     if(!peerFinal)throw new Error('formal_dual_terminal_capture_missing');
     await host.closeDual();
     const openai=laneDirectory('correctness');
     const completed=await readRepairSession(openai),conclusion=completed.turns.at(-1)?.final;
-    if(!!completed.binding.formalMaterialPaging!==!!material.reviewPages||!conclusion||canonical(parseReview(JSON.parse(conclusion.text)))!==canonical(extra.review))throw new Error('formal_dual_terminal_capture_changed');
+    if(!!completed.binding.formalMaterialPaging!==!!material.reviewPages||!conclusion||canonical(JSON.parse(conclusion.text))!==canonical(expected))throw new Error('formal_dual_terminal_capture_changed');
     const [a,{parts:b}]=await Promise.all([capture(openai,captureFiles),closedPeer()]);
     delete b['process.json'];
     const refs=(parts:Record<string,Buffer>)=>Object.fromEntries(Object.entries(parts).map(([name,bytes])=>[name,hash(bytes)]));
     const originals=[...Object.values(a),...Object.values(b)];
-    if(originals.reduce((bytes,value)=>bytes+value.length,0)>32*1024*1024)throw new Error('native_original_turn_capture_limit');
+    if(originals.reduce((bytes,value)=>bytes+value.length,0)>dualClosureLimit)throw new Error('native_original_turn_capture_limit');
     host.q.formalReviews().retainEvidence(host.operation,new Map(originals.map(bytes=>[hash(bytes),bytes])));
     return {openai:{sessionId:completed.binding.sessionId,files:refs(a)},moonshot:{sessionId:peerFinal.sessionId,files:refs(b)}};
   };
   const finish=async(status:string,extra:Record<string,unknown>={})=>{
-    const originalClosure=status==='pass'||status==='owner_decision'?await closedLanes(extra):undefined;
+    const originalClosure=status==='pass'||status==='owner_decision'?await closedLanes(extra.review):undefined;
     await host.phaseEnded('analysis');
     return host.finish({status,candidate:source,...extra,...(originalClosure?{originalClosure}:{})});
   };
@@ -182,9 +220,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const pageInput=(page:unknown)=>jsonInput({phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
         page,responseShape:formalReviewSchema,...reviewPageProtocol(pages,host.request.pageQueue)});
       correctness=await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
-        parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema)).report),host.request.pageQueue??2);
+        parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema,undefined,
+          reviewFor('initial-report-exchange',impact))).report),host.request.pageQueue??2);
       impact=await continueReviewPages(objects,source.H,pages,impact,async(page,index)=>
-        parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview)).report),host.request.pageQueue??2);
+        parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview,
+          reviewFor('initial-report-exchange',correctness))).report),host.request.pageQueue??2);
     }
     const exchangedCorrectness=await capturePrompt('correctness-exchange',reviewFor('initial-report-exchange',impact),formalReviewSchema);
     const exchangedImpact=await captureImpact('impact-exchange',reviewFor('initial-report-exchange',correctness),parseReview);
@@ -221,7 +261,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const confirmed=await capturePrompt('correctness-final',reviewFor('conclude-unchanged-candidate',context),formalReviewSchema);
       const confirmedPeer=await captureImpact('impact-final',reviewFor('conclude-unchanged-candidate',context),parseReview);
       const a=parseReview(confirmed.report),b=parseReview(confirmedPeer.report);
-      return await finish(a.verdict==='PASS'&&b.verdict==='PASS'?'pass':'needs_evidence',{
+      const status=[a,b].some(r=>r.verdict==='OWNER_DECISION_REQUIRED')?'owner_decision':
+        a.verdict==='PASS'&&b.verdict==='PASS'?'pass':'needs_evidence';
+      return await finish(status,{
         ...batchResult,review:a,peerReview:b,reviewKey:key('correctness-final'),peerReviewKey:key('impact-final')
       });
     }
@@ -283,6 +325,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     }
     const fixed=await host.commitFix(result.report,original,revisions);await host.phaseEnded('fix');
     return await host.finish({status:'awaiting_publication',candidate:source,...batchResult,fix:fixed});
-  }catch(error){retain=!closingPeerForFix&&host.retainDual();throw error;}
+  }catch(error){
+    if(error instanceof FormalCaptureBudgetExceeded||error instanceof FormalMaterialPageBudgetExceeded){
+      const originalClosure=await closedLanes(lastCorrectness);
+      await host.phaseEnded('analysis',host.round);
+      return await host.finish({status:'needs_evidence',candidate:source,reason:error.message,
+        ...(error instanceof FormalCaptureBudgetExceeded?{unsentStage:attemptedStage}:{}),originalClosure});
+    }
+    retain=!closingPeerForFix&&host.retainDual();throw error;
+  }
   finally{if(!retain)await host.closeDual();}
 }

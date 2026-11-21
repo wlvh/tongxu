@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdir,writeFile,readFile,rename,readdir,realpath} from 'node:fs/promises';
-import {join} from 'node:path';
+import {mkdir,mkdtemp,rm,writeFile,readFile,rename,readdir,realpath} from 'node:fs/promises';
+import {dirname,join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {runInNewContext} from 'node:vm';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
@@ -176,7 +178,7 @@ test('dual verification can answer every finding from two valid reports',()=>{
 });
 
 async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4]){
- const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':'pass',mode==='replace-ended',false,project);
+ const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':mode==='refuted'?'refuted':'pass',mode==='replace-ended',false,project);
  const peer=await additionalFixture(t,'kimi',mode==='late-peer'?'after-terminal-text':
   ['late-close','fix-late-close','fix-archived-failure'].includes(mode)?'text-during-close':'complete');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -233,6 +235,138 @@ test('normal formal controller registers both original reviewers on the full PR 
    t.diagnostic(lane+' original wire: '+raw.length+' bytes over '+turns.length+' turns');
  }
  t.diagnostic('Full-candidate protocol fixture elapsed '+Math.round(performance.now()-start)+' ms');
+});
+
+for(const requestedFiles of [3,7])test('formal controller keeps bounded complete originals with '+requestedFiles+' requested large sources',async t=>{
+ const workspace=await realpath(await mkdtemp(join(tmpdir(),'tongxu-capture-budget-')));
+ t.after(()=>rm(workspace,{recursive:true,force:true}));
+ await git(workspace,['init','--template=','--initial-branch=main']);
+ const commit=async(message:string)=>{
+   await git(workspace,['add','.']);
+   await git(workspace,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m',message]);
+   return git(workspace,['rev-parse','HEAD']);
+ };
+ await writeFile(join(workspace,'AGENTS.md'),'Synthetic project rules');
+ await writeFile(join(workspace,'SOP.md'),'Synthetic procedure');
+ const line=JSON.stringify({pattern:'a "quoted" value and a \\ path',message:'synthetic JSONL fixture'});
+ const contents=(line+'\n').repeat(5600);
+ const paths=Array.from({length:7},(_,index)=>'retained-'+index+'.jsonl');
+ for(const path of paths)await writeFile(join(workspace,path),contents);
+ const B=await commit('fixture base');
+ for(let i=0;i<7;i++)await writeFile(join(workspace,'added-'+i+'.jsonl'),contents);
+ const H=await commit('fixture candidate');
+ const issue={number:72,body:'Fixture exact capture',url:'https://github.com/fixture/reception/issues/72'};
+ const {f,peer}=await dualPrograms(t,'pass',undefined,{workspace,H,B,issue});
+ const codex=await readFile(f.n.config.codexExecutable,'utf8');
+ const requests='(context.phase==="independent-initial"?'+JSON.stringify(paths.slice(0,requestedFiles).map(path=>'source:'+path))+':[])';
+ await writeFile(f.n.config.codexExecutable,codex
+   .replace("problem||incomplete?'REWORK_REQUIRED':'PASS'","problem||incomplete||"+requests+".length?'REWORK_REQUIRED':'PASS'")
+   .replace("coverageGaps:incomplete?['Fixture missing caller evidence']:[]","coverageGaps:"+requests));
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ const catalogSha=hash(await readFile(f.catalog));
+ const open=()=>FormalReviewControls.load(f.catalog,catalogSha,f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ const controls=await open();
+ t.after(()=>controls.drain());
+ const {operation}=await controls.prepare(f.entry.id,'paged-capture-budget');
+ await controls.begin(f.entry.id,operation);
+ await waitFor(async()=>!(await controls.report(f.entry.id,operation)).controllerActive,150);
+ const report=await controls.report(f.entry.id,operation),overflow=requestedFiles===7;
+ assert.equal(report.phase,overflow?'needs_evidence':'pass',JSON.stringify(report.detail));
+ const {directory}=f.q.formalReviews().state(operation).request;
+ const a=join(directory,'round-1-correctness-initial','stdin.ndjson');
+ const b=join(directory,'round-1-impact-initial','stdin.ndjson');
+ const originals=await Promise.all([readFile(a),readFile(b)]);
+ const inputs=originals.map(wire=>wire.toString().trim().split('\n').map(line=>JSON.parse(line))
+   .filter(row=>['turn/start','session/prompt'].includes(row.method)).map(row=>JSON.parse((row.params.input??row.params.prompt)[0].text)));
+ const pages=inputs[0]!.filter(input=>input.phase==='fixed-review-material').map(input=>input.page);
+ const stages=report.stages as Array<{key:string;dispatched:boolean;returned:boolean}>;
+ const sent=stages.filter(stage=>stage.dispatched);
+ assert.equal(sent.length,inputs[0]!.length+inputs[1]!.length);
+ assert.ok(sent.every(stage=>stage.returned));
+ assert.ok(report.result.originalClosure.openai.files['stdin.ndjson']);
+ assert.ok(report.result.originalClosure.moonshot.files['stdin.ndjson']);
+ assert.equal(report.resourcesSettled,true);
+ const pageBytes=pages.reduce((n,page)=>n+Buffer.byteLength(canonical(page)),0);
+ if(overflow){
+   assert.equal(report.result.reason,'formal_review_capture_budget');
+   const unsent=stages.find(stage=>stage.key===report.result.unsentStage);
+   assert.equal(unsent?.key,'round-1/correctness-material-'+(pages.length+1));
+   assert.equal(unsent.dispatched,false);
+   assert.equal(unsent.returned,false);
+   await assert.rejects(readFile(join(dirname(a),'turn-'+(inputs[0]!.length+1)+'-intent.json')),{code:'ENOENT'});
+   assert.equal(inputs[1]!.length,1);
+   assert.ok(pageBytes<8*1024*1024&&pages.length<48);
+ }else{
+   for(const path of paths.slice(0,requestedFiles))
+     assert.equal(pages.filter(page=>page.path===path).map(page=>page.text).join(''),contents);
+   assert.equal(inputs[0]!.at(-1).phase,'initial-report-exchange');
+   assert.equal(inputs[1]!.at(-1).phase,'initial-report-exchange');
+ }
+ await controls.drain();
+ const cold=await open();
+ t.after(()=>cold.drain());
+ const repeated=await cold.begin(f.entry.id,operation);
+ assert.equal(repeated.phase,report.phase);
+ assert.equal(repeated.controllerActive,false);
+ assert.deepEqual((await cold.report(f.entry.id,operation)).result,report.result);
+ assert.deepEqual(await Promise.all([readFile(a),readFile(b)]),originals);
+ t.diagnostic(JSON.stringify({requestedFiles,pageBytes,pages:pages.length,sentCount:sent.length,phase:report.phase,unsentStage:report.result.unsentStage}));
+});
+
+for(const questionSource of ['Moonshot','OpenAI','both'])test('formal controller preserves '+questionSource+' Owner questions after full refutation in the normal report',async t=>{
+ const {f,peer}=await dualPrograms(t,'refuted');
+ const openaiQuestion='Should exports remain compatible with older consumers?';
+ const moonshotQuestion='Which export compatibility option is required?';
+ const asksOpenAI=questionSource!=='Moonshot',asksMoonshot=questionSource!=='OpenAI';
+ const codex=await readFile(f.n.config.codexExecutable,'utf8');
+ await writeFile(f.n.config.codexExecutable,codex
+   .replace("text.startsWith('As the formal reviewer')","context.phase==='conclude-unchanged-candidate'")
+   .replace("owner?['Choose the business acceptance requirement and record its impact and reason on Issue 72']:[]",
+     'owner?['+JSON.stringify(openaiQuestion)+']:[]')
+   .replace("owner=\"refuted\"==='owner'||refutation&&\"refuted\"==='refuted-owner'","owner=refutation&&"+asksOpenAI));
+ const peerCode=await readFile(peer.binary,'utf8');
+ await writeFile(peer.binary,peerCode.replaceAll("decision:'confirmed'","decision:'refuted'")
+   .replace("verdict:'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[],ownerQuestions:[]",
+     "verdict:owner?'OWNER_DECISION_REQUIRED':'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[],ownerQuestions:owner?["+JSON.stringify(moonshotQuestion)+"]:[]")
+   .replace("if(responseKind==='message')output=envelope.batch?", "const owner=envelope.phase==='conclude-unchanged-candidate'&&"+asksMoonshot+";if(responseKind==='message')output=envelope.batch?"));
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ t.after(()=>controls.drain());
+ const {operation}=await controls.prepare(f.entry.id,'refuted-owner');
+ await controls.begin(f.entry.id,operation);
+ await waitFor(async()=>!(await controls.report(f.entry.id,operation)).controllerActive);
+ const report=await controls.report(f.entry.id,operation);
+ assert.equal(report.phase,'owner_decision',JSON.stringify(report.detail));
+ assert.equal(report.result.exchangeRounds,1);
+ assert.equal(report.result.review.verdict,asksOpenAI?'OWNER_DECISION_REQUIRED':'PASS');
+ assert.equal(report.result.peerReview.verdict,asksMoonshot?'OWNER_DECISION_REQUIRED':'PASS');
+ assert.ok(report.result.originalClosure.openai);
+ assert.ok(report.result.originalClosure.moonshot);
+ assert.equal(report.result.fix,undefined);
+ assert.ok(report.fullStages.every((stage:{role:string})=>stage.role!=='fix'));
+ const before=[await f.calls(),await peer.calls()];
+ const elements:Record<string,{textContent:string;hidden:boolean}>={};
+ const element=(id:string)=>elements[id]??={textContent:'',hidden:true};
+ const ui={reportNonce:0,gh:{account:{id:7},selected:{id:1}},$:element,showWorkbenchReport:()=>{},
+   document:{querySelector:()=>element('original-summary')},entry:f.entry.id,operation,
+   api:async(path:string)=>{
+     assert.equal(path,'/api/formal-review-report/'+f.entry.id+'/'+operation);
+     return controls.report(f.entry.id,operation);
+   }};
+ runInNewContext(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'),ui);
+ await runInNewContext('formalReport(entry,operation)',ui);
+ const visible=element('report-body').textContent;
+ assert.match(visible,/需要本人决定/);
+ assert.ok(visible.includes(f.live.issue.url));
+ assert.equal(visible.includes('OpenAI · '+openaiQuestion),asksOpenAI);
+ assert.equal(visible.includes('Moonshot · '+moonshotQuestion),asksMoonshot);
+ assert.deepEqual([await f.calls(),await peer.calls()],before);
 });
 
 test('legacy formal admission rejects compact material and cold readback refuses its old zero-page PASS',async t=>{
@@ -927,7 +1061,7 @@ async function projectStopPage(t:test.TestContext){
  const open=async()=>{const app=await startWorkbench(path,undefined,{githubReader:reader,formalSourceReader:async()=>f.live}),url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json','X-Tongxu-Account':'7','X-Tongxu-Project':'1'};let closed=false;const close=async()=>{if(!closed){closed=true;await app.close();}};t.after(close);return {close,headers,get:(route:string)=>fetch(url.origin+route,{headers}),post:(action:string,body:unknown,overrides:Record<string,string>={},entry=f.entry.id)=>fetch(url.origin+'/api/formal-review/'+entry+'/'+action,{method:'POST',headers:{...headers,...overrides},body:JSON.stringify(body)})};};
  return {...f,open,release,setOffline:(v:boolean)=>{offline=v;},queries:()=>queries};
 }
-async function waitFor(check:()=>Promise<boolean>){for(let i=0;i<1000;i++){if(await check())return;await new Promise(r=>setTimeout(r,10));}throw new Error('formal_stop_fixture_timeout');}
+async function waitFor(check:()=>Promise<boolean>,interval=10){for(let i=0;i<1000;i++){if(await check())return;await new Promise(r=>setTimeout(r,interval));}throw new Error('formal_stop_fixture_timeout');}
 for(const cold of [false,true])test('formal project stop is local, rejects wrong ownership and survives '+(cold?'cold offline reopen':'remote outage during reviewer'),async t=>{
  const f=await projectStopPage(t);let p=await f.open();assert.equal((await p.get('/api/github/projects')).status,200);const prepared=await(await p.post('prepare',{requestId:'offline-stop'})).json() as any;assert.ok(prepared.operation,JSON.stringify(prepared));const original=f.q.formalReviews().state(prepared.operation).request;
  if(cold){await p.close();p=await f.open();}else{assert.equal((await p.post('start',{operation:prepared.operation})).status,202);await waitFor(async()=>(await f.calls()).length===1);}

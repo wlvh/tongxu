@@ -128,7 +128,7 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 ### 正式 PR 外层流程的影响传播
 
-`formal-review-controls` 是正常任务页的可信目录消费者，沿原 QueueStore operation/events/blobs 装配 `formal-review-material`、`formal-review` 和 `formal-review-host`。完整不可变 PR 材料及按需调用方读取与可写文件范围分开。正式双审和组合审查的大材料固定完整 Git 差异与文件的摘要清单。两个原会话分别接收完整差异分段，已交付的差异页同时满足该席对同一偏移的请求。每席的源码请求和偏移保留至交付完毕或明确撤回。冷读组合审查按保存的分页版本核对实际输入。缺少完整请求交付证明的旧通过记录保留为历史，用户可为同一受测组合显式发起新审查。旧单席仅接收完整行内材料，缺少分段覆盖证明的历史记录只读保留；新完整审核/整批独立验证使用原 native/Claude 捕获；正式影响角色按冻结选择可由 `formal-kimi` 复用 `ExtraCliSession` 执行，核实际 profile、准确单次输入边界、完整 ACP 和进程退出后登记原阶段。最后异步 host 刷新后同步核档案/会话，再由原 effect 登记并立即写输入，不增加原队列或资源记录之外的执行通道；综合及授权修复保持原事实会话。单轮原日志快照不替代进程退出证据。
+`formal-review-controls` 是正常任务页的可信目录消费者，沿原 QueueStore operation/events/blobs 装配 `formal-review-material`、`formal-review` 和 `formal-review-host`。完整不可变 PR 材料及按需调用方读取与可写文件范围分开。正式双审和组合审查的大材料固定完整 Git 差异与文件的摘要清单。两个原会话分别接收完整差异分段，已交付的差异页同时满足该席对同一偏移的请求。每席的源码请求和偏移保留至交付完毕或明确撤回。冷读组合审查按保存的分页版本核对实际输入。缺少完整请求交付证明的旧通过记录保留为历史，用户可为同一受测组合显式发起新审查。旧单席仅接收完整行内材料，缺少分段覆盖证明的历史记录只读保留；新完整审核/整批独立验证使用原 native/Claude 捕获；正式影响角色按冻结选择可由 `formal-kimi` 复用 `ExtraCliSession` 执行，核实际 profile、准确单次输入边界、完整 ACP 和进程退出后登记原阶段。最后异步 host 刷新后同步核档案/会话，再由原 effect 登记并立即写输入，不增加原队列或资源记录之外的执行通道；综合及授权修复保持原事实会话。正式分页除每席页数和字节门外，发送前按传输编码及累计原件核留存额度，预留报告交换与结束记录的空间。确证未发的超限阶段沿原资源阶段结清路径保存，两席退出及原回执核对后记待补证。全批反证后的合法本人问题沿同一双席捕获校验进入本人决策。单轮原日志快照不替代进程退出证据。
 
 工作台向原正式控制器传入绑定已核项目身份的 AI 设置读取回调；新请求封存时读取当前 AISettings 快照，一次捕获三个角色，定时接续与手工准备使用同一来源。回调不缓存启动时选择，也不改写已有请求；保存选择不可用沿原等待记录处理。调整此装配时核 `tests/w7/formal-workbench.test.ts` 的真实定时器、手工核对、设置变化/默认/不可用和跨项目场景。
 
@@ -157,6 +157,8 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 共享变动为 selected_files 的完整 Git 稀疏工作树、Docker材料副本与测试树核验、原实施发送前的基线测试、生成目录的当前版本准入以及工作台启动器资源清单。必须回归原 repair/native/authority/resources、project-repair integration、w7 项目切换／秘书／启动器；新增单元／页面测试见 project-work*.test.ts。无第二套执行器或批准账本。能力和部署边界见[首次工作](docs/project_first_use.md)。
 
 `implementation-validation`只读核单次完整原生报告、注册写回执及健康失败Docker原件，固定已知失败；原store登记唯一验证修正，`issue-implementation`在同operation追加一次上下文／测试／提交。`work-validation-definition`核产品准备与准确材料同意，复用原Authority基线来源，不增动作授权。结果和原负责人证明通过共同捕获读取链核新旧原件。TaskInbox 复核已保存证明时，从原实施记录同步检查原会话目录的准确文件清单和接替归档，包含验证修正后的接替历史。失败终态不进入成功补充／接回。
+
+项目级只读超时沿原实施失败事务与工作后继入口结清。按冻结项目工具协议和完整 Git 树核原只读效果，已调用登记测试的现场保留待核。同工作唯一 H0 后继以原共享项目队列、原采用和委托为前驱；新开始前同步核原文件、索引和已释放的独立写者占用。
 
 新selected_files任务的TaskDefinition.paths由宿主从固定H选择小代表材料，仅从原allowedPaths选择不超过64KiB的小文件；已有定义原样。TaskObservation仍只承诺其声明路径和完整HEAD/tree，完整当前性另由RepairTools／implementation-owner-feedback及补充前任的全selected树/index/捕获门承担。V3准备显式给出ESM eval/cwd/no argv ABI与分开的材料预算，V1/V2准确分派保持。
 

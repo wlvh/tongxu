@@ -34,7 +34,7 @@ const proofDigest=(proof:FirstSendProof)=>hash(canonical({record:proof.record,le
 export function requireFirstSendProof(proof:FirstSendProof){if(issued.get(proof)!==proofDigest(proof)||hash(proof.input)!==proof.record.firstInputSha256||hash(canonical(proof.baseline))!==proof.record.baselineCanonicalSha256||hash(canonical(proof.manifest))!==proof.record.manifestCanonicalSha256)throw new Error('implementation_first_send_proof_required');return proof.record;}
 const json=async(path:string)=>JSON.parse((await regular(path,24*1024*1024)).toString());
 const frames=(b:Buffer)=>{if(!b.length||b.at(-1)!==10)throw new Error('implementation_metadata_partial_frame');return new TextDecoder('utf8',{fatal:true}).decode(b).trim().split('\n').map(l=>JSON.parse(l));};
-async function readFirstSendMaterial(fixed:Row){
+export async function readFirstSendMaterial(fixed:Row){
   const planBytes=await regular(fixed.path),plan=JSON.parse(planBytes.toString()) as RepairPlan,root=fixed.request.workspaceRequest.executionRoot,op=fixed.operationRoot;
   if(hash(planBytes)!==fixed.sha256||op!==join(root,'operation')||plan.workspace!==fixed.workspace||
      !plan.project||(!plan.project.projectFiles&&plan.project.materialView!=='selected_files')||

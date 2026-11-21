@@ -5,7 +5,7 @@ import {readEndedReadonlyImplementationFailure} from '../../src/implementation-r
 import {projectSupplementReviewMessages} from '../../src/project-supplement-review.js';
 import {ProjectWork} from '../../src/project-work.js';
 import {IssueImplementations} from '../../src/issue-implementation-store.js';
-import {assertWorkCurrent} from '../../src/project-work-current.js';
+import {assertWorkCurrent,captureWorkBilling,sealWorkCurrent} from '../../src/project-work-current.js';
 import {runValidationCorrection} from '../../src/issue-implementation.js';
 import {retainedProjectAdditions} from '../../src/implementation-edits.js';
 import {observeValidationFailure,checkValidationWorkspace,readLatestProjectToolValidation} from '../../src/implementation-validation.js';
@@ -492,7 +492,17 @@ test('ordinary project implementation reads and preserves an unrelated large exe
  assert.equal(result.testCandidateBinding.candidateTree,result.tests.T);
 });
 
+function readonlyImplementationFixture(code:string,fault:string){
+  code=code.replace("import fs from 'node:fs';", "import fs from 'node:fs';import{createHash}from'node:crypto';import{dirname}from'node:path';");
+  const toolStart=code.indexOf('const tool=(name,args)=>'),toolEnd=code.indexOf("\nrl.on('line'",toolStart);assert.ok(toolStart>=0&&toolEnd>toolStart);
+  const replacement=`let fixtureDynamic=null;const tool=(name,args)=>{if(name==='tongxu_replace_file'&&context.request?.continuation)args.text+='\\n// scoped supplement after original result\\n';stage=name;const serial=++implementationToolSerial,callId='call-'+process.pid+'-'+turn+'-'+name+'-'+serial,id='tool-'+current+'-'+name+'-'+serial,time=Date.now();fixtureDynamic={id:callId,type:'dynamicToolCall',tool:name,namespace:null,arguments:args,status:'inProgress',contentItems:null,success:null,startedAtMs:time,completedAtMs:null};const started={method:'item/started',params:{threadId:thread.id,turnId:current,startedAtMs:time,item:fixtureDynamic}},request={id,method:'item/tool/call',params:{threadId:thread.id,turnId:current,callId,tool:name,namespace:null,arguments:args}};emit(started);const directory=dirname(process.cwd()),file=directory+'/native-tool-transports.json',rows=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[],sha=x=>createHash('sha256').update(x).digest('hex');rows.push({requestSha256:sha(JSON.stringify(request)),startSha256:sha(JSON.stringify(started)),callId,threadId:thread.id,turnId:current,transport:'owned-app-server-dynamic-rpc',appServerPid:process.pid,appServerExecutableSha256:sha(fs.readFileSync(process.argv[1])),observedHelperPids:[],helperObservation:'no_helper_observed_not_required_for_direct_rpc'});fs.writeFileSync(file,JSON.stringify(rows),{mode:0o600});log({kind:'tool-request',name});emit(request)};`;
+  code=code.slice(0,toolStart)+replacement+code.slice(toolEnd);
+  code=code.replace("if(m.error)return;const v=JSON.parse", `if(m.error)return;if(fixtureDynamic){const time=Date.now();emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:time,item:{...fixtureDynamic,status:'completed',contentItems:m.result.contentItems,success:m.result.success,completedAtMs:time}}});fixtureDynamic=null;}if(!context.request?.continuation&&(context.request?.workspaceRequest?.authorization?.maxRepairRounds===1||${JSON.stringify(fault==='readonly-zero-failed')})){if(stage==='tongxu_read_file'){${fault==='readonly-project-write'?"tool('tongxu_create_file',{path:'src/readonly-counterexample.mjs',mode:'100644',text:'export const retained=true;'});":fault==='readonly-nonread'?"tool('tongxu_replace_file',{path:'src/normalize.mjs',expectedSha256:JSON.parse(m.result.contentItems[0].text).sha256,text:JSON.parse(m.result.contentItems[0].text).text});":''}return;}if(stage==='tongxu_replace_file'||stage==='tongxu_create_file')return;}const v=JSON.parse`);
+ return code;
+}
+
 async function firstUseProjectWork(t:TestContext,fault?:string){
+ const projectReadonly=fault==='readonly-project-restart';
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
  const issueRevisionCase=fault==='issue-revision'||fault==='issue-revision-legacy'||stopBeforePatch;
@@ -630,11 +640,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
  if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){", "const initialB=context.request?.issue?.number===202&&context.request.continuation?.supplement.text==='Also add a retention deadline for the download.'&&!context.originalReport;if(initialB&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(initialB&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The unchanged candidate failed the new download requirement.'});return;}if(stage==='tongxu_read_file'){");
  if(fault==='literal-large'||fault==='validation-literal'){code=code.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){globalThis.literalBefore=v.text;");code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'){args.edits=[{oldText:globalThis.literalBefore.split('\\n// padding\\n')[0],newText:args.text.trimEnd()}];globalThis.literalBefore=args.text.trimEnd()+globalThis.literalBefore.slice(args.edits[0].oldText.length);delete args.text;}stage=name;const serial=");}
  if(readonlyFault){
-  code=code.replace("import fs from 'node:fs';", "import fs from 'node:fs';import{createHash}from'node:crypto';import{dirname}from'node:path';");
-  const toolStart=code.indexOf('const tool=(name,args)=>'),toolEnd=code.indexOf("\nrl.on('line'",toolStart);assert.ok(toolStart>=0&&toolEnd>toolStart);
-  const replacement=`let fixtureDynamic=null;const tool=(name,args)=>{if(name==='tongxu_replace_file'&&context.request?.continuation)args.text+='\\n// scoped supplement after original result\\n';stage=name;const serial=++implementationToolSerial,callId='call-'+process.pid+'-'+turn+'-'+name+'-'+serial,id='tool-'+current+'-'+name+'-'+serial,time=Date.now();fixtureDynamic={id:callId,type:'dynamicToolCall',tool:name,namespace:null,arguments:args,status:'inProgress',contentItems:null,success:null,startedAtMs:time,completedAtMs:null};const started={method:'item/started',params:{threadId:thread.id,turnId:current,startedAtMs:time,item:fixtureDynamic}},request={id,method:'item/tool/call',params:{threadId:thread.id,turnId:current,callId,tool:name,namespace:null,arguments:args}};emit(started);const directory=dirname(process.cwd()),file=directory+'/native-tool-transports.json',rows=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[],sha=x=>createHash('sha256').update(x).digest('hex');rows.push({requestSha256:sha(JSON.stringify(request)),startSha256:sha(JSON.stringify(started)),callId,threadId:thread.id,turnId:current,transport:'owned-app-server-dynamic-rpc',appServerPid:process.pid,appServerExecutableSha256:sha(fs.readFileSync(process.argv[1])),observedHelperPids:[],helperObservation:'no_helper_observed_not_required_for_direct_rpc'});fs.writeFileSync(file,JSON.stringify(rows),{mode:0o600});log({kind:'tool-request',name});emit(request)};`;
-  code=code.slice(0,toolStart)+replacement+code.slice(toolEnd);
-  code=code.replace("if(m.error)return;const v=JSON.parse", `if(m.error)return;if(fixtureDynamic){const time=Date.now();emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:time,item:{...fixtureDynamic,status:'completed',contentItems:m.result.contentItems,success:m.result.success,completedAtMs:time}}});fixtureDynamic=null;}if(!context.request?.continuation&&(context.request?.workspaceRequest?.authorization?.maxRepairRounds===1||${JSON.stringify(fault==='readonly-zero-failed')})){if(stage==='tongxu_read_file'){${fault==='readonly-nonread'?"tool('tongxu_replace_file',{path:'src/normalize.mjs',expectedSha256:JSON.parse(m.result.contentItems[0].text).sha256,text:JSON.parse(m.result.contentItems[0].text).text});":''}return;}if(stage==='tongxu_replace_file')return;}const v=JSON.parse`);
+  code=readonlyImplementationFixture(code,fault!);
   const wait=LiveProcess.prototype.waitFor;t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:any,budget:number){if(this.directory.startsWith(f.root+'/project-work/')&&(this.directory.includes('/version-1/')||fault==='readonly-zero-failed')&&this.directory.endsWith('/implementer'))return wait.call(this,predicate,1200);return wait.call(this,predicate,budget);});
  }
  if(fault==='project-new-file'){
@@ -673,7 +679,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      failFinalRevisionRead=undefined;return {status:503,headers:{},body:'{}',provenance:'gh-http-body'};
    }
    const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.',state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
- const planPath=join(f.root,'first-use-plan.json');await writeFile(planPath,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'First use',goal:'Protocol end to end, not real user acceptance',sources:[],githubProjects:true,...(fault==='implementation-ai'||['workflow-default','project-new-file','project-development','project-development-failure'].includes(fault!)||issuePeer?{aiSettings:{root:join(f.root,'ai-settings'),configured:issuePeer?[{tool:'kimi',path:issuePeer.binary}]:[{tool:'codex',path:f.config.codexExecutable}],disabledMcpServers:[]}}:{}),projectWork:{path:configPath,sha256:hash(await readFile(configPath))},projectSecretary:{root:join(f.root,'conversations'),codexExecutable:f.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:120000,billing:'existing_subscription_only',executionKind:'fixture'}}));
+ const planPath=join(f.root,'first-use-plan.json');await writeFile(planPath,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'First use',goal:'Protocol end to end, not real user acceptance',sources:[],githubProjects:true,...(fault==='implementation-ai'||['workflow-default','project-new-file','project-development','project-development-failure'].includes(fault!)||projectReadonly||issuePeer?{aiSettings:{root:join(f.root,'ai-settings'),configured:issuePeer?[{tool:'kimi',path:issuePeer.binary}]:[{tool:'codex',path:f.config.codexExecutable}],disabledMcpServers:[]}}:{}),projectWork:{path:configPath,sha256:hash(await readFile(configPath))},projectSecretary:{root:join(f.root,'conversations'),codexExecutable:f.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:120000,billing:'existing_subscription_only',executionKind:'fixture'}}));
  const ownerURLs:string[]=[];const dependencies={githubReader:github,...(fault==='implementation-ai'?{aiProbe:async(tool:any,path:string,directory:string)=>({id:path===f.config.codexExecutable?'fixture-program':hash(path).slice(0,20),tool,path,version:'Explicit fixture',available:path===f.config.codexExecutable,reason:null,authentication:'subscription' as const,models:['fixture-astra','fixture-second','fixture-owner'].map(id=>({id,resolvedId:null,name:id,description:'Explicit model fixture',efforts:['max'],defaultEffort:'max',isDefault:id==='fixture-astra'})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:tool==='codex',ownedControl:true},evidence:directory})}:{}),...(issuePeer?{aiProbe:async(tool:any,path:string,directory:string)=>({
    id:hash(path),tool,path,version:'Explicit fixture',available:path===issuePeer.binary,reason:null,authentication:'subscription' as const,
    models:[{id:'fixture/model-next',resolvedId:null,name:'Kimi fixture',description:'Explicit protocol sample',efforts:['future-depth'],defaultEffort:'future-depth',isDefault:true}],
@@ -683,7 +689,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
  const get=async(path:string)=>{const r=await fetch(url.origin+path,{headers});return {status:r.status,value:await r.json() as any};},post=async(path:string,body:unknown)=>{const r=await fetch(url.origin+path,{method:'POST',headers:{...headers,Origin:url.origin,'Content-Type':'application/json'},body:canonical(body)});return {status:r.status,value:await r.json() as any};};await get('/api/github/projects');
  const chooseImplementer=async(model:string)=>{const settings=(await get('/api/ai-settings')).value;const changed=await post('/api/ai-settings/role',{revision:settings.revision,role:'implementer',choice:{providerId:'fixture-program',model,effort:'max'}});assert.equal(changed.status,200,JSON.stringify(changed.value));};if(fault==='implementation-ai'){assert.equal((await post('/api/ai-settings/scan',{})).status,200);const state=(await get('/api/ai-settings')).value;assert.equal((await post('/api/ai-settings/role',{revision:state.revision,role:'issue_owner',choice:{providerId:'fixture-program',model:'fixture-owner',effort:'max'}})).status,200);}
  const wait=async(id:string,stage:string)=>{const deadline=Date.now()+120000;for(let i=0;i<5000&&Date.now()<deadline;i++){const all=await get('/api/project-work'),work=all.value.works.find((w:any)=>w.id===id);if(work?.stage===stage&&!work.active)return work;if(work?.problem&&work.stage!=='preparing'&&!work.active&&stage!=='needs_input'&&stage!=='authorizing')throw new Error(JSON.stringify(work));await new Promise(r=>setTimeout(r,25));}throw new Error('first_use_fixture_timeout');};
- if(fault==='project-development'||fault==='project-development-failure'){
+ if(projectReadonly||fault==='project-development'||fault==='project-development-failure'){
    const {AISettings}=await import('../../src/ai-settings.js');
    const workflow=await readCodingWorkflowSource();
    t.mock.method(AISettings.prototype,'workflowRevision',()=>workflow.identity.revision);
@@ -1788,7 +1794,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      ProjectWork.prototype.confirmation=async()=>({active:true,alreadyAuthorized:undefined,currentCheckSha256:undefined});ProjectWork.prototype.start=async function(...args){starts++;return start.apply(this,args);};
      try{const active=await post('/api/project-work/'+id+'/start',confirm);assert.equal(active.status,202);assert.equal(active.value.active,true);assert.equal(starts,0);assert.equal(ownerURLs.length,0);assert.equal(JSON.parse(await readFile(originals,'utf8')).length,0);assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,1);}finally{ProjectWork.prototype.confirmation=preview;ProjectWork.prototype.start=start;}
    }
-   const start=await post('/api/project-work/'+id+'/start',confirm);assert.equal(start.status,202);assert.equal(start.value.waitingForOwner,true);const ownerURL=new URL(ownerURLs.at(-1)!),capability=ownerURL.hash.slice(1);assert.equal(JSON.stringify(start.value).includes(capability),false);
+   const start=await post('/api/project-work/'+id+'/start',projectReadonly?{...confirm,projectDevelopment:true}:confirm);assert.equal(start.status,202);assert.equal(start.value.waitingForOwner,true);const ownerURL=new URL(ownerURLs.at(-1)!),capability=ownerURL.hash.slice(1);assert.equal(JSON.stringify(start.value).includes(capability),false);
    assert.equal((await get('/api/project-owner')).status,401);const ownerHeaders={Authorization:'Owner '+capability,Origin:url.origin,'Content-Type':'application/json'};const rejected=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:{...ownerHeaders,Origin:'https://untrusted.invalid'},body:'{}'});assert.equal(rejected.status,403);
    if(fault&&fault!=='receipt-pending'&&!validationFault&&!readonlyFault&&fault!=='implementation-ai'&&fault!=='literal-large'){const hold=fault.startsWith('stop-')?fault.slice(5):fault==='drain'?'adopt-comments':null;await writeFile(originals+'.fault',JSON.stringify(hold?{hold}:fault==='unknown-adopt'?{unknown:true}:{lose:fault==='lost-delegate'?2:1}));if(hold)await writeFile(originals+'.hold','1');}
    const spawn=childProcess.spawn;let receiptFailures=0;
@@ -1821,9 +1827,17 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
        assert.equal(next.draft.version,2);assert.ok(next.draft.currentCheck);assert.equal(next.history[0].execution.reports[0].status,'failed');assert.equal(next.history[0].execution.reports[0].H1,null);assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,2);
        const ended=q.issueImplementations().state(old.source,old.id);assert.equal(ended.result.status,'failed');assert.equal(ended.requestSha256,originalRequest);assert.deepEqual(await readFile(old.plan.path),originalPlan);assert.deepEqual(await readFile(join(old.plan.request.workspaceRequest.executionRoot,'grant.json')),originalGrant);assert.deepEqual(await tree(old.plan.workspace,true),originalWip);assert.equal(await exists(join(old.plan.workspace,'.git/tongxu-writer.json')),false);
        const beforeNext=await readFile(f.trace);await post('/api/project-work/'+id+'/restart-failure',{});await wait(id,'prepared');assert.equal((await get('/api/project-work/'+id)).value.draft.version,2);assert.deepEqual(await readFile(f.trace),beforeNext);
-       const nextStart=await post('/api/project-work/'+id+'/start',{version:2,proposalSha256:next.draft.preparation.proposalDigest});assert.equal(nextStart.value.waitingForOwner,true);const token=new URL(ownerURLs.at(-1)!).hash.slice(1);assert.equal((await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:{Authorization:'Owner '+token,Origin:url.origin,'Content-Type':'application/json'},body:'{}'})).status,202);
+       const startInput={version:2,proposalSha256:next.draft.preparation.proposalDigest};
+       if(projectReadonly){
+         assert.equal(next.draft.id,id);assert.equal(next.draft.preparation.H,H);assert.equal(next.draft.projectDevelopment,true);
+         assert.equal(next.draft.restart.predecessor.project.store,store);
+         assert.equal((await post('/api/project-work/'+id+'/start',startInput)).value.error,'project_development_restart_requires_original_scope');
+       }
+       const nextStart=await post('/api/project-work/'+id+'/start',{...startInput,...(projectReadonly?{projectDevelopment:true}:{})});
+       if(projectReadonly){assert.equal(nextStart.status,202);assert.equal(ownerURLs.length,1);assert.equal(nextStart.value.waitingForOwner,undefined);}
+       else{assert.equal(nextStart.value.waitingForOwner,true);const token=new URL(ownerURLs.at(-1)!).hash.slice(1);assert.equal((await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:{Authorization:'Owner '+token,Origin:url.origin,'Content-Type':'application/json'},body:'{}'})).status,202);}
        let done:any,zeroClosing=false;for(let i=0;i<3000;i++){const v=(await get('/api/project-work/'+id)).value;if(fault==='readonly-zero-failed'&&!zeroClosing&&v.execution?.requests[0]?.reason==='executor_wait_timeout'&&!v.execution.requests[0].controllerActive){zeroClosing=true;await post('/api/project-work/'+id+'/restart-failure',{});}if(v.execution?.requests[0]?.phase==='returned'&&!v.execution.requests[0].controllerActive&&(['validation-restart-failed','readonly-zero-failed'].includes(fault!)||v.draft.delivery?.status==='received')){done=v;break;}if(fault!=='readonly-zero-failed'&&v.execution?.requests[0]?.reason&&!v.execution.requests[0].controllerActive&&v.execution.requests[0].phase!=='returned')throw Error(v.execution.requests[0].reason);await new Promise(r=>setTimeout(r,25));}assert.ok(done,'new zero-round initial must settle');
-       const catalog=JSON.parse(await readFile(done.draft.catalog.path,'utf8')),entry=catalog.entries[0],nextQueue=await QueueStore.open(entry.store);try{const state=nextQueue.issueImplementations().state(entry.id,done.draft.requestId),grant=JSON.parse(await readFile(join(state.plan.request.workspaceRequest.executionRoot,'grant.json'),'utf8'));assert.equal(state.plan.request.workspaceRequest.authorization.maxRepairRounds,0);assert.equal(grant.maxRepairRounds,0);const rejectedRoot=join(f.root,'general-zero'),rejectedRequest=join(f.root,'general-zero.json');await writeFile(rejectedRequest,canonical({...state.plan.request.workspaceRequest,executionRoot:rejectedRoot}));await assert.rejects(prepareProjectRepair(entry.config.path,rejectedRequest,rejectedRoot),/project_authorization_required/);assert.throws(()=>nextQueue.issueImplementations().requireValidationBudget(entry.id,state.id),/empty_budget/);assert.equal(state.result.status,['validation-restart-failed','readonly-zero-failed'].includes(fault!)?'failed':'completed');if(fault==='readonly-zero-failed'){assert.equal(state.result.H1,null);assert.equal(state.result.failureKind,'ended_readonly_timeout');assert.equal(state.result.hostEvidenceComplete,true);assert.equal(await exists(join(state.plan.workspace,'.git/tongxu-writer.json')),false);}if(fault==='validation-restart-failed'){assert.equal(state.result.H1,null);assert.equal(await exists(join(state.plan.workspace,'.git/tongxu-writer.json')),false);const p=await observeValidationFailure(state),input='no dispatch';await assert.rejects(runValidationCorrection(p,state.plan.request,{failureSha256:hash(canonical(p.record)),inputSha256:hash(input),nativeDirectory:join(state.plan.operationRoot,'validation-correction/native')},input,state.firstInputContinuation,{refresh:async()=>{},unsent:()=>{},check:()=>{},dispatch:()=>{throw Error('must_not_dispatch');}}),/implementation_validation_binding_changed/);}}
+       const catalog=JSON.parse(await readFile(done.draft.catalog.path,'utf8')),entry=catalog.entries[0],nextQueue=await QueueStore.open(entry.store);try{const state=nextQueue.issueImplementations().state(entry.id,done.draft.requestId),grant=JSON.parse(await readFile(join(state.plan.request.workspaceRequest.executionRoot,'grant.json'),'utf8'));assert.equal(state.plan.request.workspaceRequest.authorization.maxRepairRounds,0);assert.equal(grant.maxRepairRounds,0);if(projectReadonly){assert.equal(entry.store,store);assert.deepEqual(state.plan.authorization,old.plan.authorization);assert.equal(state.plan.request.workspaceRequest.projectFiles,true);assert.equal(state.result.H0,H);assert.equal(ownerURLs.length,1);assert.equal(JSON.parse(await readFile(originals,'utf8')).length,2);}const rejectedRoot=join(f.root,'general-zero'),rejectedRequest=join(f.root,'general-zero.json');await writeFile(rejectedRequest,canonical({...state.plan.request.workspaceRequest,executionRoot:rejectedRoot}));await assert.rejects(prepareProjectRepair(entry.config.path,rejectedRequest,rejectedRoot),projectReadonly?{message:'project_file_scope_requires_issue_implementation'}:/project_authorization_required/);assert.throws(()=>nextQueue.issueImplementations().requireValidationBudget(entry.id,state.id),/empty_budget/);assert.equal(state.result.status,['validation-restart-failed','readonly-zero-failed'].includes(fault!)?'failed':'completed');if(fault==='readonly-zero-failed'){assert.equal(state.result.H1,null);assert.equal(state.result.failureKind,'ended_readonly_timeout');assert.equal(state.result.hostEvidenceComplete,true);assert.equal(await exists(join(state.plan.workspace,'.git/tongxu-writer.json')),false);}if(fault==='validation-restart-failed'){assert.equal(state.result.H1,null);assert.equal(await exists(join(state.plan.workspace,'.git/tongxu-writer.json')),false);const p=await observeValidationFailure(state),input='no dispatch';await assert.rejects(runValidationCorrection(p,state.plan.request,{failureSha256:hash(canonical(p.record)),inputSha256:hash(input),nativeDirectory:join(state.plan.operationRoot,'validation-correction/native')},input,state.firstInputContinuation,{refresh:async()=>{},unsent:()=>{},check:()=>{},dispatch:()=>{throw Error('must_not_dispatch');}}),/implementation_validation_binding_changed/);}}
        finally{nextQueue.close();}
        if(fault==='validation-restart'){
          const target=(await get('/api/project-secretary')).value.supplementTargets.find((x:any)=>x.source===done.draft.source&&x.requestId===done.draft.requestId);assert.ok(target);const {title,...identity}=target;
@@ -1836,7 +1850,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
    const approval=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:ownerHeaders,body:'{}'});assert.equal(approval.status,202);
    if(readonlyFault){
      let ended:any;for(let i=0;i<2000;i++){const v=(await get('/api/project-work/'+id)).value;if(v.execution?.requests[0]?.reason==='executor_wait_timeout'&&!v.execution.requests[0].controllerActive){ended=v;break;}await new Promise(r=>setTimeout(r,20));}assert.ok(ended);assert.equal(ended.execution.requests[0].completeCapture,false);assert.equal(ended.execution.requests[0].phase,'active_or_unknown');
-     const versionRoot=join(config.root,'works',id,'version-1'),store=join(versionRoot,'queue'),q=await QueueStore.open(store);t.after(()=>q.close());const old=q.issueImplementations().state(ended.draft.source,ended.draft.requestId),audit=()=>{const db=new DatabaseSync(join(store,'queue.sqlite'),{readOnly:true});try{return (db.prepare("SELECT * FROM events WHERE kind LIKE 'issue_implementation_readonly_%' ORDER BY id").all() as any[]).map(e=>({...e,data:JSON.parse(e.data).value}));}finally{db.close();}};
+     const versionRoot=join(config.root,'works',id,'version-1'),store=projectReadonly?JSON.parse(await readFile(ended.draft.catalog.path,'utf8')).entries[0].store:join(versionRoot,'queue'),q=await QueueStore.open(store);t.after(()=>q.close());const old=q.issueImplementations().state(ended.draft.source,ended.draft.requestId),audit=()=>{const db=new DatabaseSync(join(store,'queue.sqlite'),{readOnly:true});try{return (db.prepare("SELECT * FROM events WHERE kind LIKE 'issue_implementation_readonly_%' ORDER BY id").all() as any[]).map(e=>({...e,data:JSON.parse(e.data).value}));}finally{db.close();}};
      const idle=async()=>{for(let i=0;i<1000;i++){const w=(await get('/api/project-work')).value.works.find((w:any)=>w.id===id);if(!w.active&&w.problem)return;await new Promise(r=>setTimeout(r,10));}throw Error('readonly_refusal_timeout');};
      if(['readonly-flags','readonly-wire','readonly-nonread'].includes(fault!)){
        const trace=await readFile(f.trace),wire=join(old.plan.operationRoot,'implementer/stdout.ndjson'),original=await readFile(wire);
@@ -1972,7 +1986,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
 test('first use literal edits preserve large UTF8 source through H1, cold read and supplement',t=>firstUseProjectWork(t,'literal-large'));
 test('first use literal edits preserve the frozen profile across validation correction',t=>firstUseProjectWork(t,'validation-literal'));
 test('first use explicit implementer settings freeze new plans while owner and later settings cannot rebind them',t=>firstUseProjectWork(t,'implementation-ai'));
-for(const mode of ['readonly-restart','readonly-index','readonly-flags','readonly-wire','readonly-nonread','readonly-terminal','readonly-release','readonly-check','readonly-zero-failed'])test('first use ended readonly timeout strict host evidence '+mode,t=>firstUseProjectWork(t,mode));
+for(const mode of ['readonly-restart','readonly-index','readonly-flags','readonly-wire','readonly-nonread','readonly-terminal','readonly-release','readonly-check','readonly-zero-failed','readonly-project-restart'])test('first use ended readonly timeout strict host evidence '+mode,t=>firstUseProjectWork(t,mode));
 for(const mode of ['validation-restart','validation-restart-failed','validation-restart-current','validation-restart-intent','validation-restart-terminal','validation-restart-release','validation-restart-version','validation-restart-check'])test('first use expired failure same-work zero-round restart '+mode,t=>firstUseProjectWork(t,mode));
 test('first use expired complete preparation host recheck without model',t=>firstUseProjectWork(t,'expiry-a'));
 
@@ -2070,6 +2084,99 @@ process.exitCode=child.status??2;`];
  const catalogPath=join(project.root,'implementation-catalog.json');await writeFile(catalogPath,JSON.stringify({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[entry]}));
  return {project,messages,owner,scope,grant,body,ledger,entry,catalogPath,github,readIssue:async()=>({...issue,body:sourceBody,url:'https://github.com/fixture/reception/issues/74'}),changeIssue:(value:string)=>{sourceBody=value;}};
 }
+for(const writes of [false,true])test('project-scoped ended timeout checks real tool originals and SQLite closure; writes='+writes,async t=>{
+ const f=await implementationEntry(t,false,'normal',false,true),id=f.entry.id,requestId='project-readonly-timeout';
+ const fixtureCapacity=new DatabaseSync(join(f.entry.store,'queue.sqlite'));
+ try{fixtureCapacity.prepare("UPDATE meta SET value='2' WHERE key='seats'").run();}finally{fixtureCapacity.close();}
+ const script=await readFile(f.project.config.codexExecutable,'utf8');
+ await writeFile(f.project.config.codexExecutable,readonlyImplementationFixture(script,writes?'readonly-project-write':'readonly-project-restart'));
+ const wait=LiveProcess.prototype.waitFor;
+ t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:(value:any)=>boolean,ms:number){
+   return wait.call(this,predicate,this.directory.startsWith(f.entry.root+'/')?1200:ms);
+ });
+ const catalog=join(f.project.root,'empty-generated-catalog.json'),raw=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[]});
+ await writeFile(catalog,raw);
+ const controls=await IssueImplementationControls.load(catalog,hash(raw),f.entry.repository,f.readIssue,async()=>{});
+ t.after(()=>controls.drain());
+ await controls.includeGenerated([{path:f.catalogPath,sha256:hash(await readFile(f.catalogPath))}]);
+ await controls.prepare(id,{requestId,issueNumber:74});
+ const other=join(f.project.root,'sibling-generated-catalog.json'),otherEntry={...f.entry,id:'sibling-implementation',root:join(f.project.root,'sibling-execution')};
+ const otherRaw=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[otherEntry]});
+ await writeFile(other,otherRaw);
+ await controls.includeGenerated([{path:other,sha256:hash(otherRaw)}]);
+ await controls.prepare(otherEntry.id,{requestId:'other-project-work',issueNumber:74});
+ await controls.stop(otherEntry.id,'other-project-work');
+ await controls.begin(id,requestId);
+ for(let i=0;i<300;i++){
+   const running=(await controls.state())[0]!.requests.find(r=>r.id===requestId);
+   if(!running?.controllerActive)break;
+   await new Promise(resolve=>setTimeout(resolve,20));
+ }
+ const rows=f.messages.q.issueImplementations(),original=rows.state(id,requestId);
+ assert.equal(original.phase,'active_or_unknown',original.reason??undefined);
+ assert.equal(original.reason,'executor_wait_timeout');
+ const op=original.plan!.operationRoot,workspace=original.plan!.workspace,lease=join(workspace,'.git/tongxu-writer.json');
+ const native=join(op,'implementer'),stdout=join(native,'stdout.ndjson'),wire=await readFile(stdout),leaseBytes=await readFile(lease);
+ const prove=()=>readEndedReadonlyImplementationFailure(original,{checkId:randomUUID(),generation:1,controllerReturned:true});
+ if(writes){
+   const added=join(workspace,'src/readonly-counterexample.mjs');
+   assert.equal(await readFile(added,'utf8'),'export const retained=true;');
+   await assert.rejects(prove(),/implementation_readonly_forbidden_effect/);
+   // Even after external restoration, the applied create receipt prohibits closure.
+   await rm(added);
+   await assert.rejects(controls.failureRestartInfo(id,requestId),/implementation_readonly_forbidden_effect/);
+   await assert.rejects(controls.failureRestartInfo(id,requestId),/prior_substantive_rejection/);
+   assert.equal(rows.state(id,requestId).result,null);
+   assert.deepEqual(await readFile(lease),leaseBytes);
+ }else{
+   const processPath=join(native,'process.json'),processBytes=await readFile(processPath);
+   for(const pid of [process.pid,null]){
+     await writeFile(processPath,canonical({...JSON.parse(processBytes.toString()),pid}));
+     await assert.rejects(prove(),/implementation_readonly_child_active_or_unknown/);
+   }
+   await writeFile(processPath,processBytes);
+   await writeFile(stdout,Buffer.concat([wire,Buffer.from('{partial')]));
+   await assert.rejects(prove(),/stage_capture_integrity_failed|implementation_readonly_partial_capture/);
+   await writeFile(stdout,wire);
+   const pending=join(op,'calls','partial-write.pending');
+   await writeFile(pending,'fixture incomplete write');
+   await assert.rejects(prove(),/implementation_readonly_reply_unknown/);
+   await rm(pending);
+   const changed=join(workspace,'src/normalize.mjs'),bytes=await readFile(changed);
+   await writeFile(changed,Buffer.concat([bytes,Buffer.from('\n// unexpected change')]));
+   await assert.rejects(prove(),/implementation_readonly_workspace_changed/);
+   await writeFile(changed,bytes);
+   await mkdir(join(op,'tests'));
+   await assert.rejects(prove(),/implementation_readonly_project_test_effect_unreconciled/);
+   await rm(join(op,'tests'),{recursive:true});
+   const info=await controls.failureRestartInfo(id,requestId);
+   assert.deepEqual(info.project,{store:f.entry.store,adoption:f.scope.sha,delegation:f.grant.sha});
+   await controls.closeKnownFailure(id,requestId,info,()=>{});
+   const ended=rows.state(id,requestId);
+   assert.equal(ended.result.failureKind,'ended_readonly_timeout');
+   assert.equal(ended.result.H1,null);
+   assert.equal(ended.result.completeCapture,false);
+   assert.equal(ended.readonlyFailure.record.projectFiles,true);
+   assert.equal(ended.readonlyFailure.record.baselineDirectory,null);
+   assert.equal(await exists(lease),false);
+   // Exercise the shared-queue predecessor consumer independently of the
+   // HTTP and Docker checks that the ordinary successor preparation also runs.
+   const metadataDirectory=join(f.project.root,'restart-billing');
+   const billing=await captureWorkBilling(f.project.config,metadataDirectory,()=>{});
+   const files=await controls.failureRestartFiles(id,requestId,info);
+   const ref=await sealWorkCurrent(join(f.project.root,'restart-check.json'),{
+     H:original.H0,metadataDirectory,queueDirectory:f.entry.store,
+     predecessor:{...info,store:f.entry.store,source:id,requestId}
+   },billing.observedAt,60000,[metadataDirectory],files);
+   assert.equal(assertWorkCurrent(ref).binding.predecessor.project.delegation,f.grant.sha);
+   await writeFile(join(workspace,'foreign-new-file.txt'),'unexpected predecessor change');
+   assert.throws(()=>assertWorkCurrent(ref),/implementation_validation_tree_changed/);
+   assert.equal(rows.state(id,requestId).result.failureKind,'ended_readonly_timeout');
+ }
+ assert.deepEqual(await readFile(stdout),wire);
+ assert.equal(rows.state(otherEntry.id,'other-project-work').stopped,true);
+});
+
 async function implementationPage(t:TestContext,resources=true,resourceMode='normal',withSecretary=false,decorateGitHub?:(original:GitHubReaderFactory)=>GitHubReaderFactory,selectedLink=false,projectFiles=false,moveTarget?:string,projectFailure=false,largeRetainedMove=false){
  const input=await implementationEntry(t,resources,resourceMode,selectedLink,projectFiles,moveTarget,projectFailure,largeRetainedMove);
  const {project,catalogPath,github}=input;

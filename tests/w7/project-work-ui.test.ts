@@ -157,6 +157,28 @@ test('expired preparation and known failure recovery use explicit separate actio
  const restart={predecessor:{version:1},successor:{version:2}},next={...item,version:2,restart};p.run('projectWorkData().detail='+JSON.stringify({draft:next})+';renderProjectWork();');const texts=(n:any):string=>[n.textContent,...(n.children??[]).map(texts)].join('\n');assert.match(texts(p.nodes.get('content')),/原代码起点（H0）/);assert.match(texts(p.nodes.get('content')),/不迁移旧改动/);assert.equal(find(p.nodes.get('content'),'按原范围修正验证'),undefined);
 });
 
+test('project timeout offers proof checking, retains a test blocker, and starts only with the original project mode',async()=>{
+ const p=await workPage(),title='核对只读超时，结清后从原起点重做一次';
+ p.run('const implementationReason=reason=>reason');
+ const draft={...detail.draft,version:1,stage:'execution',projectDevelopment:true,catalog:{path:'fixture'}},execution={reason:'executor_wait_timeout',phase:'active_or_unknown'};
+ p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().detail='+JSON.stringify({draft})+';projectWorkData().works='+JSON.stringify([{...summary,execution}])+";view='project-work';renderProjectWork();render=()=>{};");
+ const action=find(p.nodes.get('content'),title).onclick();
+ assert.ok(p.fetchCalls[0]!.path.endsWith('/restart-failure'));
+ p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'implementation_readonly_project_test_effect_unreconciled'})});
+ await action;
+ p.run("projectWorkData().works[0].execution.readonlyFailureBlocked='implementation_readonly_project_test_effect_unreconciled';renderProjectWork();");
+ assert.equal(find(p.nodes.get('content'),title),undefined);
+ const proposal={goal:'same goal',acceptance:[],allowedPaths:[],protectedPaths:[],questions:[],validation:{description:'fixed',script:'test'},report:'old proposal'};
+ const next={...draft,catalog:undefined,version:2,stage:'prepared',preparation:{proposal,proposalDigest:'original'},restart:{predecessor:{version:1,project:{}},successor:{version:2}}};
+ p.run('projectWorkData().detail='+JSON.stringify({draft:next})+';projectWorkData().works[0].execution=null;renderProjectWork();');
+ assert.equal(find(p.nodes.get('content'),'使用原项目授权从原起点重做一次'),undefined);
+ p.run('projectWorkData().detail.draft.currentCheck={};renderProjectWork();');
+ const start=find(p.nodes.get('content'),'使用原项目授权从原起点重做一次').onclick();
+ assert.deepEqual(JSON.parse(p.fetchCalls[1]!.options.body),{version:2,proposalSha256:'original',projectDevelopment:true});
+ p.fetchCalls[1]!.resolve({ok:false,status:503,json:async()=>({error:'project_work_restart_project_authorization_changed'})});
+ await start;
+});
+
 test('readonly host failure is visibly incomplete and has no success or supplement action',async()=>{
  const p=await workPage(),item={...detail.draft,version:1,stage:'execution',catalog:{path:'fixture'},source:'fixture'},report={requestId:summary.id,status:'failed',H0:'a'.repeat(40),H1:null,completeCapture:false,hostEvidenceComplete:true,failureKind:'ended_readonly_timeout',report:null,hostReport:'本次实施超时，只有完整读取证据，没有完整模型报告。'};
  p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().detail='+JSON.stringify({draft:item,execution:{reports:[report]},history:[{version:0,execution:{reports:[report]}}]})+';projectWorkData().works='+JSON.stringify([{...summary,stage:'execution',execution:{phase:'returned',status:'failed',failureKind:'ended_readonly_timeout',controllerActive:false}}])+";view='project-work';renderProjectWork();render=()=>{};");

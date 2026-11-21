@@ -96,6 +96,19 @@ export class ProjectWork{
     const grant=this.store.development(scope);
     return grant?.approval&&Date.parse(grant.expiresAt)>Date.now()?grant:null;
   }
+  private checkRestartMode(scope:ProjectChatScope,draft:ProjectWorkDraft,project:boolean,starting=false){
+    if(!draft.restart)return;
+    const original=draft.restart.predecessor.project;
+    if(Boolean(original)!==project||Boolean(draft.projectDevelopment)!==project)throw new Error('project_development_restart_requires_original_scope');
+    if(original){
+      const grant=this.activeDevelopment(scope);
+      if(draft.restart.predecessor.failureKind!=='ended_readonly_timeout'||!grant?.approval||grant.approval.adoption!==original.adoption||
+         grant.approval.delegation!==original.delegation||join(this.config.root,'works',grant.work,'version-'+grant.version,'development','queue')!==original.store)
+        throw new Error('project_work_restart_project_authorization_changed');
+      if(starting&&(draft.version!==draft.restart.successor.version||draft.requestId!==draft.restart.successor.requestId||!draft.currentCheck))
+        throw new Error('project_work_current_check_incomplete');
+    }
+  }
   private developmentScope(grant:ProjectDevelopment){return 'development-'+grant.work+'-v'+grant.version;}
   private async executor(preparation=false){const b=await regular(this.config.executor.path);if(hash(b)!==this.config.executor.sha256)throw new Error('project_work_executor_changed');const config=JSON.parse(b.toString()) as RepairConfig;return preparation&&this.config.preparationTimeoutMs!==undefined?{...config,timeoutMs:this.config.preparationTimeoutMs}:config;}
   async emptyCatalog(){const path=join(this.config.root,'empty-implementation-catalog.json'),bytes=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[]});await writeFixed(path,bytes);return {path,sha256:hash(bytes)};}
@@ -562,7 +575,7 @@ export class ProjectWork{
     if(draft.preparation?.proposal&&!draft.catalog){try{
       const verified=await readWorkProposal(draft.preparation.directory,sourceFor(scope,draft));
       validationProblem=verified.validationProblem??null;fileScopedProblem=verified.fileScopedProblem??null;
-      preparationModes={files:verified.ready&&!fileScopedProblem,project:verified.ready&&!!verified.workflowPrompt&&!draft.restart};
+      preparationModes={files:verified.ready&&!fileScopedProblem,project:verified.ready&&!!verified.workflowPrompt&&(!draft.restart||!!draft.restart.predecessor.project)};
     }catch{}}
     const history=[];for(const previous of draft.prior??[]){const old={...draft,...previous};history.push({version:previous.version,delivery:previous.delivery,execution:previous.catalog?await this.implementationState(scope,old):null,preparationDiagnostic:await diagnostic(old)});}
     let validationFailure=null,validationRecovery=null;
@@ -749,7 +762,7 @@ export class ProjectWork{
   }
   private currentBinding(d:ProjectWorkDraft){
     const restart=d.restart&&d.version===d.restart.successor.version&&d.requestId===d.restart.successor.requestId?d.restart:undefined;
-    return {work:d.id,version:d.version,requestId:d.requestId,proposalSha256:hash(canonical(d.preparation!.proposal)),preparationDirectory:d.preparation!.directory,preparationCaptureSha256:d.preparation!.captureSha256,preparationInputSha256:d.preparation!.inputSha256,issueBodySha256:d.issue.bodySha256,H:d.preparation!.H,configurationSha256:hash(canonical(this.config.verification)),executorSha256:this.config.executor.sha256,implementationAI:d.checking?.implementationAI??null,queueDirectory:join(this.directory(d),'queue'),restartSha256:restart?hash(canonical(restart)):null,predecessor:restart?{...restart.predecessor,store:join(this.config.root,'works',d.id,'version-'+restart.predecessor.version,'queue')}:null,metadataDirectory:join(d.checking!.directory,'billing')};
+    return {work:d.id,version:d.version,requestId:d.requestId,proposalSha256:hash(canonical(d.preparation!.proposal)),preparationDirectory:d.preparation!.directory,preparationCaptureSha256:d.preparation!.captureSha256,preparationInputSha256:d.preparation!.inputSha256,issueBodySha256:d.issue.bodySha256,H:d.preparation!.H,configurationSha256:hash(canonical(this.config.verification)),executorSha256:this.config.executor.sha256,implementationAI:d.checking?.implementationAI??null,queueDirectory:restart?.predecessor.project?.store??join(this.directory(d),'queue'),restartSha256:restart?hash(canonical(restart)):null,predecessor:restart?{...restart.predecessor,store:restart.predecessor.project?.store??join(this.config.root,'works',d.id,'version-'+restart.predecessor.version,'queue')}:null,metadataDirectory:join(d.checking!.directory,'billing')};
   }
   private currentGate(scope:ProjectChatScope,d:ProjectWorkDraft,allowExpired=false){const current=this.store.get(scope,d.id);if(!this.accepting||current.stopRequested)throw new Error('project_work_stopped');if(current.version!==d.version||current.requestId!==d.requestId||canonical(current.issue)!==canonical(d.issue)||canonical(current.preparation)!==canonical(d.preparation)||canonical(current.checking)!==canonical(d.checking)||canonical(current.restart)!==canonical(d.restart))throw new Error('project_work_preparation_changed');if(d.currentCheck){if(canonical(current.currentCheck)!==canonical(d.currentCheck))throw new Error('project_work_current_check_changed');assertWorkCurrent(d.currentCheck,this.currentBinding(d),allowExpired);}}
   private async unchanged(scope:ProjectChatScope,d:ProjectWorkDraft,allowExpired=false){
@@ -760,7 +773,7 @@ export class ProjectWork{
     await verifyRepositoryPath(scope,d.preparation!.repositoryPath);await this.executor();this.currentGate(scope,d,allowExpired);
   }
   private async buildCurrent(scope:ProjectChatScope,id:string){
-    let d=this.store.get(scope,id);if(d.currentCheck){await this.unchanged(scope,d);return d.stage==='needs_input'?this.save(scope,{...d,stage:'prepared',problem:null},'current_check_recovered','Original current check retained; no new observation or model'):d;}
+    let d=this.store.get(scope,id);this.checkRestartMode(scope,d,!!d.projectDevelopment);if(d.currentCheck){await this.unchanged(scope,d);return d.stage==='needs_input'?this.save(scope,{...d,stage:'prepared',problem:null},'current_check_recovered','Original current check retained; no new observation or model'):d;}
     await this.unchanged(scope,d);
     if(!d.checking){const selected=captureImplementationAI(scope.repository.fullName);d=this.save(scope,{...d,checking:{directory:join(this.directory(d),'current-'+randomUUID()),...(selected?{implementationAI:selected}:{})}},'current_check_started','Explicit host recheck; no preparation model or historical timestamp changes');}
     const directory=d.checking!.directory,binding=this.currentBinding(d),path=join(directory,'check.json');await mkdir(directory,{recursive:true,mode:0o700});
@@ -777,14 +790,14 @@ export class ProjectWork{
   }
   async recheck(scope:ProjectChatScope,id:string){return this.job(scope,id,async()=>{let d=this.store.get(scope,id);if(d.catalog||!d.preparation?.proposal||d.stopRequested)throw new Error('project_work_recheck_unavailable');if(d.stage==='authorizing')throw new Error('project_work_authorizing_current_check_fixed');if(!d.currentCheck&&d.checking&&await exists(join(d.checking.directory,'check.json'))){const ref={path:join(d.checking.directory,'check.json'),sha256:hash(await regular(join(d.checking.directory,'check.json')))};assertWorkCurrent(ref,this.currentBinding(d),true);d=this.save(scope,{...d,currentCheck:ref},'current_check_recovered','Recover exact finished check before explicit recheck');}if(d.currentCheck){const value=assertWorkCurrent(d.currentCheck,this.currentBinding(d),true);let fresh=Date.parse(value.expiresAt)<=Date.now()||canonical(d.checking?.implementationAI??null)!==canonical(captureImplementationAI(scope.repository.fullName)??null);if(!fresh){try{assertWorkCurrent(d.currentCheck,this.currentBinding(d));}catch(e){if((e as Error).message!=='external_executable_changed_during_operation')throw e;fresh=true;}}if(fresh)d=this.save(scope,{...d,currentCheck:undefined,checking:undefined},'current_check_expired','Explicit fresh check; prior immutable evidence '+d.currentCheck.sha256+' retained');}else if(d.checking&&!await exists(join(d.checking.directory,'check.json'))){await assertCurrentAttemptEnded(d.checking.directory,this.config.verification);d=this.save(scope,{...d,checking:undefined},'current_check_ended','Previous read-only attempt known ended; retained at '+d.checking.directory);}await this.buildCurrent(scope,id);});}
   async restartFailure(scope:ProjectChatScope,id:string){
-    if(this.store.get(scope,id).projectDevelopment)throw new Error('project_work_use_retained_validation_correction');
     return this.job(scope,id,async()=>{
       let d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');
       if(d.restart){const {predecessor:p,successor:s}=d.restart,last=d.prior?.at(-1);if(!chatId(s.requestId)||s.version!==p.version+1||p.source!=='work-'+d.id+'-v'+p.version||!(d.version===p.version&&d.source===p.source&&d.requestId===p.requestId||d.version===s.version&&d.requestId===s.requestId&&last?.version===p.version&&last.source===p.source&&last.requestId===p.requestId))throw new Error('project_work_restart_predecessor_changed');}
+      this.checkRestartMode(scope,d,!!d.projectDevelopment);
       if(d.restart&&d.version===d.restart.successor.version){if(d.catalog){await(await this.controls(scope)).settleClosedFailure(d.source!,d.requestId);return;}await this.buildCurrent(scope,id);return;}
       if(!d.catalog||!d.source||!d.preparation?.proposal)throw new Error('project_work_original_not_registered');await this.unchanged(scope,d,true);const controls=await this.controls(scope);
-      if(!d.restart){const info=await controls.failureRestartInfo(d.source,d.requestId);d=this.save(scope,{...d,restart:{predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}}},'failure_restart_requested','Explicitly settle strictly proved ended failure and redo once from original H0; original WIP retained, not transferred');}
-      const intent=d.restart!,guard=()=>this.currentGate(scope,d,true);await controls.closeKnownFailure(intent.predecessor.source,intent.predecessor.requestId,intent.predecessor,guard);guard();
+      if(!d.restart){const info=await controls.failureRestartInfo(d.source,d.requestId);const restart={predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}};this.checkRestartMode(scope,{...d,restart},!!d.projectDevelopment);d=this.save(scope,{...d,restart},'failure_restart_requested','Explicitly settle strictly proved ended failure and redo once from original H0; original WIP retained, not transferred');}
+      const intent=d.restart!,guard=()=>{this.currentGate(scope,d,true);this.checkRestartMode(scope,d,!!d.projectDevelopment);};await controls.closeKnownFailure(intent.predecessor.source,intent.predecessor.requestId,intent.predecessor,guard);guard();
       const prior=[...(d.prior??[]),{version:d.version,requestId:d.requestId,source:d.source,catalog:d.catalog,preparation:d.preparation,delivery:d.delivery}];if(prior.length>32)throw new Error('project_work_history_limit');
       d=this.save(scope,{...d,prior,version:intent.successor.version,requestId:intent.successor.requestId,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,stage:'prepared',problem:null},'failed_work_successor_prepared','Original failed/H1=null and own release verified; same work new version starts clean H0, one initial context and zero further corrections');
       await this.buildCurrent(scope,id);
@@ -822,7 +835,7 @@ export class ProjectWork{
   }
   async confirmation(scope:ProjectChatScope,id:string,b:Row){
     if(!exactKeys(b,['version','proposalSha256',...(b.projectDevelopment===true?['projectDevelopment']:[])])||!Number.isSafeInteger(b.version)||!isAuthorityDigest(b.proposalSha256))throw new Error('project_work_confirmation_invalid');
-    const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');if(b.projectDevelopment===true&&d.restart)throw new Error('project_development_restart_requires_original_scope');if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.version!==b.version||!d.preparation?.proposal||hash(canonical(d.preparation.proposal))!==b.proposalSha256)throw new Error('project_work_preparation_changed');
+    const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');this.checkRestartMode(scope,d,b.projectDevelopment===true,true);if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.version!==b.version||!d.preparation?.proposal||hash(canonical(d.preparation.proposal))!==b.proposalSha256)throw new Error('project_work_preparation_changed');
     await this.requireIssueReview(scope,d);
     if(this.active.has(id))return {active:true,alreadyAuthorized:undefined,currentCheckSha256:undefined};if(d.catalog)return {active:undefined,alreadyAuthorized:true,currentCheckSha256:d.currentCheck?.sha256};
     await this.verify(scope);if(!d.currentCheck)captureImplementationAI(scope.repository.fullName);const verified=await readWorkProposal(d.preparation.directory,sourceFor(scope,d)),issue=await this.readCurrentIssue(scope,d.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;
@@ -836,10 +849,10 @@ export class ProjectWork{
     return {active:undefined,alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel:current.binding.implementationAI?['Codex',current.binding.implementationAI.roles.implementer.model,current.binding.implementationAI.roles.implementer.effort??'程序默认强度'].join(' / ')+'（本次核对已固定）':'Codex CLI 默认模型与强度（实际发送时回报）'}:{}),...(d.restart?{restartNotice:'原失败已结清，原改动和报告保留；从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。'}:{}),expiresAt:new Date(expiresAt).toISOString(),project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:verified.proposal.goal,originalGoal:d.goal,acceptance:verified.proposal.acceptance,allowedPaths:verified.proposal.allowedPaths,validation:verified.proposal.validation.description,readableDefinition:{script:verified.proposal.validation.script,sha256:hash(verified.proposal.validation.script),notice:'同意后，这份准确验收定义会只读提供给原工作实施者；定义和测试计划不可修改。'},identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
   }
   async start(scope:ProjectChatScope,id:string,b:Row,ownerConfirmed=false){
-    if(!exactKeys(b,['version','proposalSha256',...(b.currentCheckSha256!==undefined?['currentCheckSha256']:[]),...(b.projectDevelopment===true?['projectDevelopment']:[])])||!Number.isSafeInteger(b.version)||!isAuthorityDigest(b.proposalSha256))throw new Error('project_work_confirmation_invalid');const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');if(b.projectDevelopment===true&&d.restart)throw new Error('project_development_restart_requires_original_scope');if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.currentCheck&&(b.currentCheckSha256!==d.currentCheck.sha256))throw new Error('project_work_current_check_changed');
+    if(!exactKeys(b,['version','proposalSha256',...(b.currentCheckSha256!==undefined?['currentCheckSha256']:[]),...(b.projectDevelopment===true?['projectDevelopment']:[])])||!Number.isSafeInteger(b.version)||!isAuthorityDigest(b.proposalSha256))throw new Error('project_work_confirmation_invalid');const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');this.checkRestartMode(scope,d,b.projectDevelopment===true,true);if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.currentCheck&&(b.currentCheckSha256!==d.currentCheck.sha256))throw new Error('project_work_current_check_changed');
     if(d.version!==b.version||!d.preparation?.proposal||hash(canonical(d.preparation.proposal))!==b.proposalSha256)throw new Error('project_work_preparation_changed');
     return this.job(scope,id,async job=>{
-      let draft=this.store.get(scope,id);if(draft.currentCheck)await this.unchanged(scope,draft);await this.verify(scope);
+      let draft=this.store.get(scope,id);if(draft.currentCheck)await this.unchanged(scope,draft);await this.verify(scope);this.checkRestartMode(scope,draft,b.projectDevelopment===true,true);
       if(draft.catalog){const controls=await this.controls(scope);await controls.prepare(draft.source!,{requestId:draft.requestId,issueNumber:draft.issue.number});if(!job.stop)await controls.begin(draft.source!,draft.requestId);return;}
       const verified=await readWorkProposal(draft.preparation!.directory,sourceFor(scope,draft));if(!verified.ready||this.requiresIssueReview(scope,draft)&&verified.issueBodySha256!==draft.issue.bodySha256||canonical(verified.proposal)!==canonical(draft.preparation!.proposal))throw new Error('project_work_preparation_changed');
       if(b.projectDevelopment===true&&!verified.workflowPrompt)throw new Error('project_work_workflow_migration_required');
@@ -852,6 +865,7 @@ export class ProjectWork{
       await this.requireIssueReview(scope,draft);
       const proposal=verified.proposal,source='work-'+draft.id+'-v'+draft.version,target='tongxu/work-'+draft.id+'-v'+draft.version;
       const expiresAt=draft.currentCheck?assertWorkCurrent(draft.currentCheck,this.currentBinding(draft)).expiresAt:new Date(Date.parse(draft.preparation!.observedAt!)+Math.min(this.config.owner.maxGrantDurationMs,86400000)).toISOString();
+      this.checkRestartMode(scope,draft,b.projectDevelopment===true,true);
       let grant=b.projectDevelopment===true?this.activeDevelopment(scope):null;
       if(b.projectDevelopment===true&&!grant){
         if(!ownerConfirmed)throw new Error('project_development_owner_confirmation_required');

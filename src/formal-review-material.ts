@@ -35,6 +35,9 @@ export function reviewPageProtocol(pages?:ReviewPages,queueVersion?:ReviewPageQu
   return {reviewEvidenceAccess:pageProtocol+queue};
 }
 export const isReviewPageRequest=(gap:string)=>gap.startsWith('material:')||gap.startsWith('source:');
+export class FormalMaterialPageBudgetExceeded extends Error {
+  constructor(){super('formal_material_page_budget');}
+}
 async function sourceAt(objects:string,H:string,path:string,maxBuffer=4*1024*1024){
   const listing=decode(await git(objects,['ls-tree','-z',H,'--',path]));
   if(!listing)return null;
@@ -132,7 +135,7 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
   };
   const send=async(page:unknown)=>{
     if(++index>formalMaterialPageTurns||(wireBytes+=Buffer.byteLength(canonical(page)))>8*1024*1024)
-      throw new Error('formal_material_page_budget');
+      throw new FormalMaterialPageBudgetExceeded();
     result=await turn(page,index);
     directives(result.coverageGaps);
   };
