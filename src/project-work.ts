@@ -34,6 +34,7 @@ export type ProjectWorkConfiguration={root:string;executor:{path:string;sha256:s
 type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string};
 type IntegrationTarget=Pick<WorkIntegrationPreviewInput,'B'|'target'>;
 type AssertIntegrationTarget=(scope:ProjectChatScope,input:IntegrationTarget)=>void;
+export type FormalCombinationBinding={workId:string;version:number;issueBodySha256:string;source:WorkIntegrationPreviewInput;H:string};
 const now=()=>new Date().toISOString();
 const problem=(e:unknown)=>e instanceof Error&&/^[a-z0-9_:,-]+$/.test(e.message)?e.message:'project_work_preparation_failed';
 const sourceFor=(scope:ProjectChatScope,d:ProjectWorkDraft):FixedRepository=>({path:d.preparation!.repositoryPath,H:d.preparation!.H,repository:scope.repository.fullName});
@@ -616,6 +617,22 @@ export class ProjectWork{
     if(issue.defaultBranch!==input.target||issue.defaultHead!==input.B||hash(issue.body)!==d.issue.bodySha256)
       throw new Error('project_work_integration_preview_changed');
   }
+  async checkFormalCombination(scope:ProjectChatScope,binding:FormalCombinationBinding){
+    const {workId,version,issueBodySha256,source,H}=binding;
+    const work=()=>{
+      const d=this.store.get(scope,workId);
+      if(!this.accepting||d.stopRequested||d.version!==version||d.issue.bodySha256!==issueBodySha256||
+         d.delivery?.status!=='received'||d.delivery.H!==source.H||d.preparation?.H!==source.H0||
+         scope.repository.fullName!==source.repository)throw new Error('formal_original_project_work_changed');
+      return d;
+    };
+    const d=work();
+    const proof=await readWorkIntegrationValidation(this.integrationDirectory(d,source),source);
+    if(proof?.state!=='tested'||proof.H!==H||!this.resultStatus(d,await this.implementationState(scope,d)).current)
+      throw new Error('formal_original_project_work_changed');
+    await this.checkIntegrationSource(scope,d,source);
+    return ()=>{work();this.assertIntegrationTarget?.(scope,source);};
+  }
   private async integrationReviewMaterial(d:ProjectWorkDraft,input:WorkIntegrationPreviewInput,
     tested:NonNullable<Awaited<ReturnType<typeof readWorkIntegrationValidation>>>){
     if(tested.state!=='tested')throw new Error('project_work_integration_review_evidence_required');
@@ -932,9 +949,10 @@ export class ProjectWork{
     return integration?join(this.integrationDirectory(d,integration),'explanation-'+H):join(this.directory(d),'explanation-'+H);
   }
   private async readExplanation(d:ProjectWorkDraft,H:string,integration:WorkIntegrationPreviewInput|null){
-    const current=await readProjectExplanation(this.explanationDirectory(d,H,integration),d.id,H,integration??undefined);
+    const expected=integration?{B:integration.B,target:integration.target,issue:d.issue}:undefined;
+    const current=await readProjectExplanation(this.explanationDirectory(d,H,integration),d.id,H,expected);
     if(current||!integration)return current;
-    return readProjectExplanation(this.explanationDirectory(d,H,null),d.id,H,integration);
+    return readProjectExplanation(this.explanationDirectory(d,H,null),d.id,H,expected,true);
   }
   async explain(scope:ProjectChatScope,id:string,b:unknown){
     const d=this.store.get(scope,id),body=b as Row,H=body?.H as string,workHead=d.delivery?.H;

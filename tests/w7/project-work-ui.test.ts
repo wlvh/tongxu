@@ -126,6 +126,17 @@ test('a clean combination uses the project mode from detail and sends the exact 
   assert.deepEqual(JSON.parse(p.fetchCalls[2]!.options.body),{H,B,target:'main'});
   respond(p,2,{error:'project_work_stopped'},503);await action;
   assert.equal(p.fetchCalls.length,3);
+  p.run("projectWorkData().detail.integrationValidation={state:'not_started'};renderProjectWork();");
+  const continuation=find(content,'继续验证同一组合');assert.ok(continuation);
+  assert.equal(p.fetchCalls.length,3);
+  const retry=continuation.onclick();
+  assert.equal(p.fetchCalls[3]!.path,'/api/project-work/'+draft.id+'/integration-verify');
+  assert.deepEqual(JSON.parse(p.fetchCalls[3]!.options.body),{H,B,target:'main'});
+  respond(p,3,{error:'project_work_stopped'},503);await retry;
+  p.run("projectWorkData().detail.integrationValidation={state:'pending_or_unknown'};renderProjectWork();");
+  assert.equal(find(content,'继续验证同一组合'),undefined);
+  assert.equal(find(content,label),undefined);
+  p.run('projectWorkData().detail.integrationValidation=null;');
   for(const change of [{projectDevelopment:false},{stopRequested:true}]){
     p.run('Object.assign(projectWorkData().detail.draft,'+JSON.stringify({...draft,...change})+');renderProjectWork()');
     assert.equal(find(content,label),undefined);
@@ -145,6 +156,40 @@ test('delivery explanation sends the displayed combination commit, base and targ
   assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+draft.id+'/explain');
   assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H:combined,B,target:'release'});
   respond(p,0,{error:'project_work_integration_preview_changed'},503);await action;
+});
+
+test('ordinary combination opens only its target’s formal report and shows both seats’ structured evidence',async()=>{
+  const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),candidate={repository:'fixture/repo1',pr:7,H,B,target:'release'};
+  p.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
+  const draft={...detail.draft,stage:'delivered'},source='fixture-pr',entry='formal-review';
+  const work={entry,source,projectWorkId:draft.id,candidate};
+  const old={candidate:{...candidate,target:'main'},operation:'old',phase:'pass',round:1};
+  const current={candidate,operation:'current',phase:'needs_evidence',round:2};
+  const value={...detail,draft,resultStatus:{current:true},integrationSource:{H0:'c'.repeat(40),B,target:'release'},
+    integrationPreview:{state:'clean',tree:'tree'},integrationValidation:{state:'tested',H,B,target:'release'},integrationFormalWork:work};
+  const seat=(company:string)=>validateFormalReview({candidateH:H,reviewedInputSha256:hash('fixed material'),
+    verdict:'REWORK_REQUIRED',report:'Reviewed. Work remains.',findings:[{id:company+'-finding',priority:1,
+      description:company+' found an export defect',evidence:[company+' inspected the old caller']}],
+    coverageGaps:[company+' needs the acceptance log'],ownerQuestions:[]},H,hash('fixed material'));
+  const a=seat('OpenAI'),b=seat('Moonshot');
+  const report={candidate,phase:'needs_evidence',fullStages:[
+    {key:'round-2/correctness-exchange',proof:{native:{company:'OpenAI'}},result:a},
+    {key:'round-2/impact-exchange',proof:{native:{company:'Moonshot'}},result:{finalText:JSON.stringify(b),report:b}}]};
+  p.run('Object.assign(formalData(),'+JSON.stringify({loaded:true,available:true,entries:[{id:entry,source,requests:[old,current]}]})+');');
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:draft.id,works:[summary],detail:value})+
+    ");view='project-work';renderProjectWork();");
+  const content=p.nodes.get('content');
+  assert.match(bodyText(content),/第 2 轮/);
+  assert.doesNotMatch(bodyText(content),/第 1 轮|正式 PASS| · main/);
+  assert.equal(p.fetchCalls.length,0);
+  const action=find(content,'查看完整原报告').onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/formal-review-report/'+entry+'/current');
+  respond(p,0,report);await action;
+  const visible=bodyText(p.nodes.get('report-body'));
+  for(const r of [a,b])for(const finding of r.findings)
+    for(const field of ['P1 · '+finding.id,finding.description,...finding.evidence,...r.coverageGaps])assert.ok(visible.includes(field),visible);
+  assert.deepEqual(JSON.parse(p.nodes.get('report-raw')!.textContent),report);
+  assert.equal(p.fetchCalls.length,1);
 });
 
 for(const end of ['return','stop','work-switch','project-switch','queued-project-switch'])test('ordinary combination review follows its owning work until '+end,async()=>{

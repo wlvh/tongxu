@@ -1525,6 +1525,20 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.match(clean.value.tree,/^[a-f0-9]{40}$/);
      assert.deepEqual((await detail(b)).integrationPreview,clean.value);
      const testRoute='/api/project-work/'+b+'/integration-verify';
+     const combinationDirectory=join(config.root,'works',b,'version-1','integration-preview-'+hash(canonical(withNewBase.integrationSource)).slice(0,32));
+     const originalAttempt=join(combinationDirectory,'validation','candidate');
+     beforeCombinationIssueRead=async()=>{
+       if(await exists(join(originalAttempt,'launch.json')))repository.defaultBranchRef.name='release';
+     };
+     try{
+       const denied=await post(testRoute,workCandidate);
+       assert.equal(denied.status,503,JSON.stringify(denied.value));
+       assert.equal(denied.value.error,'project_work_integration_preview_changed');
+     }finally{beforeCombinationIssueRead=undefined;repository.defaultBranchRef.name='main';}
+     const refusal=await readFile(join(originalAttempt,'not-started.json'));
+     assert.deepEqual(JSON.parse(refusal.toString()),{reason:'project_work_integration_preview_changed',spawnInvoked:false});
+     assert.equal((await detail(b)).integrationValidation.state,'not_started');
+     assert.equal(await exists(join(combinationDirectory,'validation','candidate-2')),false);
      const {page}=await import('../w7/github-projects-ui-fixture.js');
      const writes:Array<{path:string;body:unknown}>=[];
      let verificationResponse:Response|undefined;
@@ -1545,7 +1559,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.equal(ui.run('Object.hasOwn(projectWorkData().works.find(w=>w.id===projectWorkData().selected),"projectDevelopment")'),false);
      assert.equal(ui.run('projectWorkData().detail.draft.projectDevelopment'),true);
      assert.deepEqual(writes,[]);
-     const findVerify=(n:any):any=>n?.tag==='button'&&n.textContent==='生成组合提交并运行登记测试'?n:n?.children.map(findVerify).find(Boolean);
+     const findVerify=(n:any):any=>n?.tag==='button'&&n.textContent==='继续验证同一组合'?n:n?.children.map(findVerify).find(Boolean);
      const verify=findVerify(ui.nodes.get('content'));assert.ok(verify);assert.equal(verify.disabled,false);
      await verify.onclick();
      assert.deepEqual(writes,[{path:testRoute,body:workCandidate}]);
@@ -1553,6 +1567,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      const combined={status:verificationResponse.status,value:await verificationResponse.json()};
      assert.equal(combined.status,200,JSON.stringify(combined.value));
      assert.equal(combined.value.state,'tested',JSON.stringify(combined.value));
+     assert.deepEqual(await readFile(join(originalAttempt,'not-started.json')),refusal);
      assert.equal(combined.value.target,'main');
      assert.notEqual(combined.value.H,latestReport.H1);
      assert.equal(combined.value.T,clean.value.tree);
@@ -1562,6 +1577,17 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.equal((await detail(b)).explanationHead,combined.value.H);
      const combinedCandidate={...workCandidate,H:combined.value.H},reviewCombination='/api/project-work/'+b+'/integration-review';
      const explainCombination='/api/project-work/'+b+'/explain';
+     const legacyExplanation=join(config.root,'works',b,'version-1','explanation-'+combined.value.H);
+     const {readCodingWorkflowSource}=await import('../../src/coding-workflow-source.js');
+     const explanationPrompt=(await readCodingWorkflowSource()).prompt('delivery_explanation');
+     assert.equal(withNewBase.integrationSource.repository,repository.full_name);
+     assert.equal(latestReport.candidate.repository,'local/project-repair');
+     const legacyRequest=canonical({material:{work:b,issue:withNewBase.draft.issue,goal:withNewBase.draft.goal,
+       candidate:{...latestReport.candidate,H:combined.value.H,B:nextBase,target:'release'},
+       workflowRevision:explanationPrompt.revision,technicalEvidence:{H1:combined.value.H,tested:combined.value.tests,
+         combination:{implementation:latestReport.H1,base:nextBase,tree:combined.value.T}}},prompt:explanationPrompt,boundOutput:true});
+     await mkdir(legacyExplanation,{mode:0o700});await writeFile(join(legacyExplanation,'request.json'),legacyRequest);
+     assert.equal((await detail(b)).explanation,null);
      const renameDuringCheck=async(route:string,body:unknown,ready:()=>Promise<boolean>=async()=>true)=>{
        let entered!:()=>void,resume!:()=>void;
        const reading=new Promise<void>(resolve=>{entered=resolve;}),release=new Promise<void>(resolve=>{resume=resolve;});
@@ -1590,8 +1616,9 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.equal((await post(explainCombination,combinedCandidate)).status,202);
      const combinedExplanation=await until(()=>detail(b),value=>value.explanation?.state==='returned');
      assert.equal(combinedExplanation.explanation.H,combined.value.H);
-     const combinationDirectory=join(config.root,'works',b,'version-1','integration-preview-'+hash(canonical(withNewBase.integrationSource)).slice(0,32));
+     assert.equal((await readFile(join(legacyExplanation,'request.json'))).toString(),legacyRequest);
      const combinedInput=JSON.parse(await readFile(join(combinationDirectory,'explanation-'+combined.value.H,'request.json'),'utf8')).material;
+     assert.equal(combinedInput.candidate.repository,latestReport.candidate.repository);
      assert.equal(combinedInput.candidate.B,nextBase);
      assert.equal(combinedInput.candidate.target,'main');
      assert.equal(combinedInput.technicalEvidence.combination.implementation,latestReport.H1);

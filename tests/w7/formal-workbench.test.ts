@@ -20,6 +20,7 @@ import {FormalReviews,type FormalCaptureGap} from '../../src/formal-review-store
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
+import type {FormalCombinationBinding} from '../../src/project-work.js';
 import {formalCombinationEvidence,readFormalMaterialPage,reviewPageProtocol} from '../../src/formal-review-material.js';
 import {readCombinationReview,readProjectIssueReview,runProjectIssueReview} from '../../src/project-issue-review.js';
 import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
@@ -237,6 +238,43 @@ test('normal formal controller registers both original reviewers on the full PR 
    t.diagnostic(lane+' original wire: '+raw.length+' bytes over '+turns.length+' turns');
  }
  t.diagnostic('Full-candidate protocol fixture elapsed '+Math.round(performance.now()-start)+' ms');
+});
+
+for(const changeAt of ['before start','between seats'])test('work-associated formal dispatch checks the combination target '+changeAt,async t=>{
+ const {f,peer}=await dualPrograms(t,'pass'),candidate=f.live.candidate;
+ const binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H:candidate.H,
+   source:{repository:candidate.repository,target:candidate.target,B:candidate.B,H0:'a'.repeat(40),H:'b'.repeat(40)}};
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:candidate.repository}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ let defaultTarget=candidate.target;
+ const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+   async()=>{},undefined,()=>snapshot,undefined,async actual=>{
+     assert.deepEqual(actual,binding);
+     const check=()=>{if(defaultTarget!==actual.source.target)throw new Error('project_work_integration_preview_changed');};
+     check();return check;
+   });
+ t.after(()=>controls.drain());
+ const prepared=await controls.prepare(f.entry.id,'work-associated-combination',undefined,true,candidate,undefined,binding);
+ if(changeAt==='before start')defaultTarget='release';
+ else{
+   const original=BoundedCodexSession.prototype.snapshotCompletedTurn;
+   t.mock.method(BoundedCodexSession.prototype,'snapshotCompletedTurn',async function(this:BoundedCodexSession){
+     const result=await original.call(this);defaultTarget='release';return result;
+   });
+ }
+ await controls.begin(f.entry.id,prepared.operation);
+ const read=()=>controls.report(f.entry.id,prepared.operation);
+ await waitFor(async()=>!(await read()).controllerActive);
+ const report=await read();
+ await controls.drain();
+ assert.equal(report.phase,'waiting');assert.equal(report.detail?.reason,'project_work_integration_preview_changed');
+ const sent=changeAt==='before start'?[]:['round-1/correctness-initial'];
+ assert.deepEqual(report.stages.filter((stage:{dispatched:boolean})=>stage.dispatched).map((stage:{key:string})=>stage.key),sent);
+ assert.equal((await f.calls()).length,sent.length);assert.equal((await peer.calls()).filter((call:{method:string})=>call.method==='session/prompt').length,0);
+ assert.deepEqual(f.q.formalReviews().state(prepared.operation).request.projectCombination,binding);
+ assert.deepEqual(report.candidate.target,candidate.target);
 });
 
 for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-fits','acp-overflow']){
@@ -848,11 +886,12 @@ for(const mode of ['fix-clean','fix-late-close','fix-archived-failure','fix-disp
  assert.equal(handoffs,mode==='fix-dispatch-late'?1:0);
 });
 
-for(const mode of ['pass','missing-peer','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
+for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
+ const combined=mode==='combination-stale';
  const newAfter=mode==='fix-new-after-published',publishedLate=mode==='fix-late-published'||newAfter;
  const dockerConfig=process.env.TONGXU_TEST_DOCKER_CONFIG;
  const protocol=publishedLate&&!dockerConfig?await dockerProtocolFixture(t):null;
- const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':mode,protocol?.config);
+ const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config);
  const path=join(f.root,'dual-review-workbench.json'),account={id:7,login:'fixture'},repo={
    id:1,nodeId:'R_1',full_name:'fixture/reception',description:'Dual review fixture',private:true,archived:false,
    defaultBranchRef:{name:'fixture',target:{oid:f.live.candidate.B}},updated_at:new Date().toISOString()
@@ -864,7 +903,7 @@ for(const mode of ['pass','missing-peer','fix-late-approved','fix-late-published
  const text='Generate large reports in the background before the download step.';
  let approved=false,handoffs:EndedRepairSupplement[]=[];
  let projectControls={};
- if(mode==='fix'||late){
+ if(mode==='fix'||late||combined){
    const {repository:_,issue:_issue,kind:_kind,schemaVersion:_schema,...owner}=f.q.authority().configuration().profile;
    const configPath=join(f.root,'work-config.json');
    const verification=protocol?.config??(dockerConfig?JSON.parse(await readFile(dockerConfig,'utf8')):unusedDockerFixture);
@@ -877,7 +916,13 @@ for(const mode of ['pass','missing-peer','fix-late-approved','fix-late-published
    // test. This boundary fixture supplies just its received delivery identity.
    t.mock.method(ProjectWork.prototype,'detail',async(_scope:unknown,id:string)=>{
      assert.equal(id,workId);
-     return {draft:{id,source:a.source,requestId:a.requestId,issue:f.entry.issue,delivery:{H:f.live.candidate.H}},resultStatus:{current:true}};
+     const {H,B,target,repository}=f.live.candidate,workHead=combined?'a'.repeat(40):H;
+     return {draft:{id,version:1,source:a.source,requestId:a.requestId,issue:f.entry.issue,delivery:{H:workHead}},resultStatus:{current:true},
+       ...(combined?{integrationSource:{H:workHead,H0:'b'.repeat(40),B,target,repository},integrationValidation:{state:'tested',H,B,target}}:{})};
+   });
+   if(combined)t.mock.method(ProjectWork.prototype,'checkFormalCombination',async function(this:ProjectWork,scope:Parameters<ProjectWork['checkFormalCombination']>[0],binding:FormalCombinationBinding){
+     assert.equal(binding.workId,workId);assert.equal(binding.H,f.live.candidate.H);
+     const check=()=>this['assertIntegrationTarget']!(scope,binding.source);check();return check;
    });
    t.mock.method(IssueImplementationControls.prototype,'supplementTargets',async()=>[{...a,title:'A'},{...b,title:'B'}]);
    if(late){
@@ -891,7 +936,7 @@ for(const mode of ['pass','missing-peer','fix-late-approved','fix-late-published
        if(publishedLate){assert.equal(source?.published?.previousH,ordinaryH);assert.equal(await git(source!.published!.workspace,['rev-parse','HEAD']),source?.H);}
        handoffs.push(source!);return id;
      });
-   }else{
+   }else if(!combined){
      const binary=await readFile(f.n.config.codexExecutable,'utf8');
      const edit="export const value=4;\\n'";
      assert.ok(binary.includes(edit));
@@ -942,9 +987,22 @@ for(const mode of ['pass','missing-peer','fix-late-approved','fix-late-published
  assert.equal((await http('/api/ai-settings/scan',{})).status,200);
  const selection=await http('/api/ai-settings/role',{revision:0,role:'verifier_impact',choice:{providerId:hash(peer.binary),model:'fixture/model-next',effort:'future-depth'}});
  assert.equal(selection.status,200,JSON.stringify(selection.data));
- const prepared=await http(route+'/prepare',{requestId:'dual-review-test',...(mode==='fix'||late?{projectWorkId:workId,expectedCandidate:f.live.candidate}:{})});
+ const prepared=await http(route+'/prepare',{requestId:'dual-review-test',...(mode==='fix'||late||combined?{projectWorkId:workId,expectedCandidate:f.live.candidate}:{})});
  assert.equal(prepared.status,200,JSON.stringify(prepared.data));
  const operation=prepared.data.operation as string;
+ if(combined){
+   assert.equal(repo.defaultBranchRef.name,f.live.candidate.target);
+   repo.defaultBranchRef.name='release';
+   assert.equal((await http(route+'/start',{operation})).status,202);
+   const read=async()=>(await http('/api/formal-review-report/'+f.entry.id+'/'+operation)).data;
+   await waitFor(async()=>!(await read()).controllerActive);
+   const report=await read();
+   assert.equal(report.phase,'waiting');assert.equal(report.detail.reason,'project_work_integration_preview_changed');
+   assert.equal(report.candidate.target,f.live.candidate.target);assert.equal(report.candidate.B,repo.defaultBranchRef.target.oid);
+   assert.equal(report.stages.some((stage:{dispatched:boolean})=>stage.dispatched),false);
+   assert.equal((await f.calls()).length,0);assert.equal((await peer.calls()).length,0);
+   return;
+ }
  let release=()=>{};
  let reached=Promise.resolve();
  if(mode==='fix'){

@@ -2,7 +2,7 @@ import {ReceptionControls} from './reception-controls.js';
 import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject} from './formal-review-controls.js';
 import {IssueImplementationControls} from './issue-implementation-controls.js';
 import {ProjectChat,repairPredecessorMatches} from './project-chat.js';
-import {ProjectWork} from './project-work.js';
+import {ProjectWork,type FormalCombinationBinding} from './project-work.js';
 import {ProjectWorkOwner,workOwnerPage} from './project-work-owner.js';
 import {AISettings,validateAISettingsConfig,withAIPreferences,type AISettingsConfig,type AIPreferenceSnapshot} from './ai-settings.js';
 import type {inspectAIProvider} from './ai-catalog.js';
@@ -204,7 +204,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         return {...receipt,...(approved?{revision:approved}:{})};
       }));
     }:undefined;
-    const formal=plan.formalReview?await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,p.sources,selectedSources,dependencies?.formalSourceReader,verify,project,readPreferences,readInbox):null;
+    const formal=plan.formalReview?await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,p.sources,selectedSources,dependencies?.formalSourceReader,verify,project,readPreferences,readInbox,
+      scope&&p.projectWork?async binding=>(await openProjectWork()).checkFormalCombination(scope,binding):undefined):null;
     return {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions};
   };
   type Local=Awaited<ReturnType<typeof loadLocal>>;
@@ -645,6 +646,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           const expected=body?.expectedCandidate;
           const workId=body?.projectWorkId;
           let projectWork:FormalProjectWork|undefined;
+          let projectCombination:FormalCombinationBinding|undefined;
           if(!exactKeys(body,['requestId',...(Object.hasOwn(body??{},'expectedCandidate')?['expectedCandidate']:[]),...(Object.hasOwn(body??{},'projectWorkId')?['projectWorkId']:[])])||
              Object.hasOwn(body,'expectedCandidate')&&(!exactKeys(expected,['repository','pr','H','B','target'])||
                 !Number.isSafeInteger(expected.pr)||expected.pr<1||!['repository','H','B','target'].every(key=>typeof expected[key]==='string')))
@@ -656,6 +658,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const matchesCombined=combination?.state==='tested'&&combination.H===expected.H&&combination.B===expected.B&&combination.target===expected.target;
             const binding=work.resultStatus.current&&(work.draft.delivery?.H===expected.H||matchesCombined)?await formal.forWork(work.draft.issue,expected.H):null;
             if(!binding||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(expected))throw new Error('formal_candidate_or_requirements_changed');
+            if(matchesCombined){
+              if(!work.integrationSource)throw new Error('formal_original_project_work_changed');
+              projectCombination={workId,version:work.draft.version,issueBodySha256:work.draft.issue.bodySha256,source:work.integrationSource,H:expected.H};
+            }
             if(p.projectSecretary){
               const targets=await(await openImplementation(selection)).supplementTargets();
               const original=targets.find(t=>t.source===work.draft.source&&t.requestId===work.draft.requestId);
@@ -664,7 +670,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               projectWork={id:workId,account:selection.account.id,repository:selection.repository.id,nodeId:selection.repository.nodeId,target};
             }
           }
-          json(res,200,await withAI(()=>formal.prepare(action[1]!,body.requestId,undefined,true,expected,projectWork)));return;
+          json(res,200,await withAI(()=>formal.prepare(action[1]!,body.requestId,undefined,true,expected,projectWork,projectCombination)));return;
         }
         if(action[2]==='check'){if(!exactKeys(body,[]))throw new Error('formal_request_invalid');await withAI(()=>formal.advance());json(res,200,{entries:await formal.state(),remotePublicationNotInferred:true});return;}
         if(action[2]==='replace-ended'){if(!exactKeys(body,['operation','round']))throw new Error('formal_request_invalid');json(res,200,await formal.replaceEndedDual(action[1]!,body.operation,body.round));return;}

@@ -15,6 +15,9 @@ import {hash} from '../../src/snapshot.js';
 import {canonical} from '../../src/comparison.js';
 import {ProjectWorkStore,type ProjectWorkDraft} from '../../src/project-work-store.js';
 import {ProjectWork} from '../../src/project-work.js';
+import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
+import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
+import {previewWorkIntegration,readWorkIntegrationValidation,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
 import {ProjectWorkOwner} from '../../src/project-work-owner.js';
 import {parseWorkProposal} from '../../src/project-work-contract.js';
 import {workPreparationSchema,workPreparationInstructions,workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3,workPreparationVersion,parseWorkPreparationOutput} from '../../src/project-work-contract.js';
@@ -175,6 +178,95 @@ for(const timing of ['source read','admission'])test('combination refuses a defa
   await assert.rejects(f.work.integrationPreview(selection,draft.id,{H,B,target:'main'},true),/project_work_integration_preview_changed/);
   assert.equal(observed,'release');
   assert.equal(starts,0);
+});
+test('an unfinished old-target explanation stays pending for its own target and permits the new target to reach validation',async t=>{
+  const f=await openingFixture(t),draft=openingDraft('delivered'),H='a'.repeat(40),B='b'.repeat(40),H0='c'.repeat(40),workHead='d'.repeat(40);
+  const selection={...scope,repository:{...scope.repository,defaultBranch:'release',defaultHead:B}};
+  f.store.create(selection,{...draft,preparation:{directory:f.root,repositoryPath:f.root,H:H0,inputSha256:hash('preparation')},
+    delivery:{H:workHead,previous:null,branch:'fixture-result',workspace:f.root,status:'received',problem:null}});
+  const directory=f.work.explanationDirectory(draft,H,null);
+  await mkdir(directory,{recursive:true,mode:0o700});
+  const path=join(directory,'request.json'),prompt=(await readCodingWorkflowSource()).prompt('delivery_explanation');
+  const material={work:draft.id,issue:draft.issue,candidate:{kind:'local-git',repository:'local/project-repair',pr:null,H,B,target:'main'},
+    goal:draft.goal,workflowRevision:prompt.revision,technicalEvidence:{}};
+  const bytes=canonical({material,prompt,boundOutput:true});await writeFile(path,bytes);
+  const pending={state:'pending_or_unknown',H};
+  assert.deepEqual(await readProjectExplanation(directory,draft.id,H,{issue:draft.issue,B,target:'main'}),pending);
+  f.work.explanations=new Map();let validations=0;
+  f.work.implementationState=async()=>{validations++;throw new Error('fixture_reached_current_validation');};
+  const integration=f.work.integrationInput(selection,f.store.get(selection,draft.id));
+  assert.equal(await f.work.readExplanation(draft,H,integration),null);
+  assert.equal(validations,0);
+  await assert.rejects(f.work.explain(selection,draft.id,{H,B,target:'release'}),/fixture_reached_current_validation/);
+  assert.equal(validations,1);
+  assert.equal((await readFile(path)).toString(),bytes);
+  for(const change of [
+    {candidate:{...material.candidate,target:null}},
+    {candidate:{...material.candidate,repository:'local/other-work'}},
+    {issue:{...material.issue,url:'https://github.com/fixture/another-project/issues/'+material.issue.number}},
+    {issue:{...material.issue,body:'a different issue body'}},
+  ]){
+    await writeFile(path,canonical({material:{...material,...change},prompt,boundOutput:true}));
+    assert.deepEqual(await f.work.readExplanation(draft,H,integration),pending);
+    assert.deepEqual(await f.work.explain(selection,draft.id,{H,B,target:'release'}),pending);
+  }
+  assert.equal(validations,1);
+});
+
+test('a captured combination explanation keeps its local candidate and reads back under the scoped project Issue',async t=>{
+  const f=await repairFixture(t),draft=openingDraft('delivered'),H='a'.repeat(40),B='b'.repeat(40);
+  const directory=join(f.root,'combination-explanation'),executable=f.config.codexExecutable;
+  const script=await readFile(executable,'utf8'),marker="if(mode==='host-unavailable'&&turn===1)";
+  assert.ok(script.includes(marker));
+  await writeFile(executable,script.replace(marker,"if(context.technicalEvidence){finish({candidateH:context.candidate.H,report:'Captured combination explanation'});return;}"+marker));
+  const candidate={kind:'local-git' as const,repository:'local/project-repair',pr:null,H,B,target:'release'};
+  const workflowRevision=(await readCodingWorkflowSource()).identity.revision;
+  await runProjectExplanation(directory,{work:draft.id,issue:draft.issue,candidate,goal:draft.goal,workflowRevision,technicalEvidence:{}},
+    f.config,async()=>{},()=>{},()=>{});
+  const result=await readProjectExplanation(directory,draft.id,H,{issue:draft.issue,B,target:candidate.target});
+  assert.equal(result?.state,'returned');
+  assert.equal(result.report,'Captured combination explanation');
+  assert.deepEqual(await readProjectExplanation(directory,draft.id,H,{issue:draft.issue,B,target:'main'}),{state:'pending_or_unknown',H});
+});
+
+test('a proven unstarted combination validation cold-reads, preserves its refusal and admits only one continuation',async t=>{
+  const f=await repository(t),directory=join(f.root,'combination');
+  const commit=async(path:string)=>{
+    await writeFile(join(f.source,path),path);await git(f.source,['add','--',path]);
+    await git(f.source,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m',path]);
+    return git(f.source,['rev-parse','HEAD']);
+  };
+  const B=await commit('base.txt');await git(f.source,['checkout','--detach',f.H]);const H=await commit('work.txt');
+  const input={repository:scope.repository.fullName,target:'main',H0:f.H,H,B};
+  const project={projectFiles:true,sourceCandidate:{kind:'local-git',repository:input.repository,pr:null,H,B,target:input.target}} as const;
+  assert.equal((await previewWorkIntegration(directory,input,f.source,async()=>{}))?.state,'clean');
+  let checks=0,authorized=0;
+  const authorize=async()=>{authorized++;throw new Error('fixture_reached_test_authorization');};
+  await assert.rejects(validateWorkIntegration(directory,input,project as Parameters<typeof validateWorkIntegration>[2],async()=>{
+    if(++checks===2)throw new Error('project_work_integration_preview_changed');
+  },authorize),/project_work_integration_preview_changed/);
+  const first=join(directory,'validation','candidate'),refusalPath=join(first,'not-started.json'),refusal=await readFile(refusalPath);
+  assert.deepEqual(JSON.parse(refusal.toString()),{reason:'project_work_integration_preview_changed',spawnInvoked:false});
+  assert.equal((await readWorkIntegrationValidation(directory,input))?.state,'not_started');
+  assert.equal(authorized,0);
+  for(const invalid of ['missing','corrupt','possible effect']){
+    const process=join(first,'process.json');
+    if(invalid==='missing')await rm(refusalPath);
+    if(invalid==='corrupt')await writeFile(refusalPath,'{}');
+    if(invalid==='possible effect')await writeFile(process,'{}');
+    assert.equal((await readWorkIntegrationValidation(directory,input))?.state,'pending_or_unknown');
+    assert.equal((await validateWorkIntegration(directory,input,project as Parameters<typeof validateWorkIntegration>[2],async()=>{},authorize))?.state,'pending_or_unknown');
+    assert.equal(authorized,0);
+    await writeFile(refusalPath,refusal);await rm(process,{force:true});
+  }
+  const begin=()=>validateWorkIntegration(directory,input,project as Parameters<typeof validateWorkIntegration>[2],async()=>{},authorize);
+  const attempts=await Promise.allSettled([begin(),begin()]);
+  assert.equal(attempts.filter(result=>result.status==='rejected'&&result.reason.message==='fixture_reached_test_authorization').length,1);
+  assert.equal(authorized,1);
+  assert.deepEqual(await readFile(refusalPath),refusal);
+  assert.equal((await readWorkIntegrationValidation(directory,input))?.state,'pending_or_unknown');
+  assert.equal((await begin())?.state,'pending_or_unknown');
+  assert.equal(authorized,1);
 });
 for(const startsSecond of [false,true])test('stopping a non-initiating work preserves the shared review, starter '+(startsSecond?'second':'first'),async t=>{
   const f=await openingFixture(t),a=openingDraft(),b=openingDraft();

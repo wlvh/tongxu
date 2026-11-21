@@ -19,6 +19,7 @@ export type FormalRoundHost={
   original(key:string,input:string,system:string):Promise<Row|null>;
   prepare(key:string,role:FormalStage['role'],input:string,system:string,phase:'analysis'|'fix'):Promise<FormalStage>;
   activate(stage:FormalStage):void;refresh(stage:FormalStage):Promise<void>;
+  assertCombinationCurrent?():void;
   submit<T>(stage:FormalStage,effect:()=>T):T;
   record(stage:FormalStage,result:Row,proof:Row,originals:Record<string,Buffer>):void;
   phaseEnded(phase:'analysis'|'fix'):Promise<void>;
@@ -45,7 +46,7 @@ export async function runFormalReviewRound(host:FormalRoundHost){
     const own=!session;
     try{
       if(!session){if(await exists(stage.directory))throw new Error('formal_original_native_unknown_no_resend');
-        session=await BoundedCodexSession.start({...selectedProviderOptions(host.aiSelections?.[role], 'codex', config.codexExecutable),directory:stage.directory,operation:host.directory,candidate,role,system,inputManifestSha256:material.sha256,scopeSource:config.scopeSource,arrangementSource:'Formal complete PR review; new batch verification; same owned fact context for authorized fix',disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',projectRepair:true,gate:role==='verifier_fact'?await host.factGate():await host.reviewGate(),beforeTurn:()=>host.refresh(host.activeStage()),dispatchGate:effect=>host.submit(host.activeStage(),effect)});
+        session=await BoundedCodexSession.start({...selectedProviderOptions(host.aiSelections?.[role], 'codex', config.codexExecutable),directory:stage.directory,operation:host.directory,candidate,role,system,inputManifestSha256:material.sha256,scopeSource:config.scopeSource,arrangementSource:'Formal complete PR review; new batch verification; same owned fact context for authorized fix',disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',projectRepair:true,gate:role==='verifier_fact'?await host.factGate():await host.reviewGate(),beforeTurn:()=>host.refresh(host.activeStage()),beforeSendSync:()=>host.assertCombinationCurrent?.(),dispatchGate:effect=>host.submit(host.activeStage(),effect)});
         if(role==='verifier_fact'){fact={session,gate:await host.factGate(),firstSessionId:session.executionBinding.sessionId,firstThreadId:session.executionBinding.threadId};}
       }
       if(role==='verifier_fact'&&(!fact||session.executionBinding.sessionId!==fact.firstSessionId||session.executionBinding.threadId!==fact.firstThreadId))throw new Error('formal_original_fact_context_changed');

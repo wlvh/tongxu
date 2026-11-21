@@ -402,7 +402,8 @@ export const repairToolSpecs = [
   { type: 'function', name: 'tongxu_replace_file', description: 'Replace exactly one authorized source file after handoff, with optimistic hash checking. No other path or permission is available.', inputSchema: { type: 'object', properties: { path: { type: 'string' }, expectedSha256: { type: 'string' }, text: { type: 'string' } }, required: ['path', 'expectedSha256', 'text'], additionalProperties: false } },
   { type: 'function', name: 'tongxu_run_tests', description: 'Run the fixed trusted pure-function contract outside the writable source; no command argument is accepted.', inputSchema: { type: 'object', properties: {}, additionalProperties: false } }
 ];
-export async function localCandidate(workspace: string, base: string, project = false): Promise<Candidate> { return { kind: 'local-git', repository: project ? 'local/project-repair' : 'local/clamp-fixture', pr: null, H: await git(workspace, ['rev-parse', 'HEAD']), B: base, target: project ? 'project-base' : 'fixture-base' }; }
+export const projectRepairRepository = 'local/project-repair';
+export async function localCandidate(workspace: string, base: string, project = false): Promise<Candidate> { return { kind: 'local-git', repository: project ? projectRepairRepository : 'local/clamp-fixture', pr: null, H: await git(workspace, ['rev-parse', 'HEAD']), B: base, target: project ? 'project-base' : 'fixture-base' }; }
 
 export const projectRepairToolSpecs = repairToolSpecs.map(t => t.name === 'tongxu_run_tests' ? { ...t, description: 'Run the registered project tests in a separate isolated candidate copy. No command argument is accepted.' } : t);
 

@@ -1,8 +1,9 @@
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
+import {shaPattern,validBranchRef} from './contract.js';
 import {readCodingWorkflowSource} from './coding-workflow-source.js';
 import {BoundedCodexSession,deliveryExplanationSchema,deliveryExplanationOutputSchema,readRepairSession} from './repair-native.js';
-import {exists,regular} from './repair-workspace.js';
+import {exists,projectRepairRepository,regular} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {writeFixed} from './project-work-runtime.js';
 import type {RepairConfig} from './repair.js';
@@ -12,16 +13,35 @@ type Material={
   work:string;issue:{number:number;title:string;url:string;body:string;bodySha256:string};
   candidate:Candidate;goal:string;workflowRevision:string;technicalEvidence:unknown;
 };
+type ExplanationTarget=Pick<Candidate,'B'|'target'>&{issue:Pick<Material['issue'],'number'|'url'|'bodySha256'>};
 
 function explanationRequest(material:Material,boundOutput?:true){
   return {input:canonical(boundOutput?{...material,candidateH:material.candidate.H}:material),
     schema:boundOutput?deliveryExplanationOutputSchema(material.candidate.H):deliveryExplanationSchema};
 }
 
-export async function readProjectExplanation(directory:string,work:string,H:string,expected?:Pick<Candidate,'B'|'target'>){
+export async function readProjectExplanation(directory:string,work:string,H:string,expected?:ExplanationTarget,legacy=false){
   if(!await exists(directory))return null;
   try{
-    const request=JSON.parse((await regular(join(directory,'request.json'),1024*1024)).toString());
+    const bytes=await regular(join(directory,'request.json'),1024*1024);
+    const request=JSON.parse(bytes.toString());
+    const {material,prompt}=request,candidate=material.candidate;
+    if(material.work!==work||candidate.H!==H||prompt.use!=='delivery_explanation')
+      throw new Error('project_delivery_explanation_capture_changed');
+    // The local capture uses the implementation's candidate label. The
+    // scoped work and its fixed Issue identify the project repository.
+    if(expected&&(candidate.kind!=='local-git'||candidate.repository!==projectRepairRepository||candidate.pr!==null||
+       material.issue?.number!==expected.issue.number||material.issue.url!==expected.issue.url||
+       typeof material.issue.body!=='string'||material.issue.bodySha256!==expected.issue.bodySha256||
+       hash(material.issue.body)!==expected.issue.bodySha256))throw new Error('project_delivery_explanation_capture_changed');
+    if(expected&&(candidate.B!==expected.B||candidate.target!==expected.target)){
+      if(!legacy||bytes.toString()!==canonical(request)||typeof candidate.B!=='string'||!shaPattern.test(candidate.B)||!validBranchRef(candidate.target)||
+         typeof material.goal!=='string'||
+         !Object.hasOwn(material,'technicalEvidence')||typeof prompt.system!=='string'||hash(prompt.system)!==prompt.sha256||
+         !shaPattern.test(prompt.revision??'')||prompt.revision!==material.workflowRevision||
+         (request.boundOutput!==undefined&&request.boundOutput!==true))throw new Error('project_delivery_explanation_capture_changed');
+      return null;
+    }
     const {input,schema}=explanationRequest(request.material,request.boundOutput);
     const parsed=await readRepairSession(join(directory,'native'));
     const inputs=JSON.parse((await regular(join(directory,'native','inputs.json'),1024*1024)).toString());
@@ -29,12 +49,11 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
     const wire=(await regular(join(directory,'native','stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
     const sent=wire.filter(line=>line.method==='turn/start');
     if(sent.length!==1||canonical(sent[0].params.input)!==canonical([{type:'text',text:input}])||
-      canonical(sent[0].params.outputSchema)!==canonical(schema)||request.material.work!==work||request.material.candidate.H!==H||request.prompt.use!=='delivery_explanation'||
+      canonical(sent[0].params.outputSchema)!==canonical(schema)||
       parsed.binding.run!==directory||parsed.binding.role!=='reviewer'||parsed.binding.inputManifestSha256!==hash(canonical(request))||
       parsed.turns.length!==1||canonical(inputs.map((i:any)=>[i.input,i.subjectCandidate,i.schema]))!==
         canonical([[input,request.material.candidate,schema]])||
       outcome?.candidateH!==H||typeof outcome.report!=='string'||!outcome.report.trim())throw new Error('project_delivery_explanation_capture_changed');
-    if(expected&&(request.material.candidate.B!==expected.B||request.material.candidate.target!==expected.target))return null;
     return {state:'returned' as const,H,report:outcome.report,sessionId:parsed.binding.sessionId,
       workflowRevision:request.prompt.revision,promptSha256:request.prompt.sha256,executionKind:parsed.binding.sourceKind};
   }catch{
