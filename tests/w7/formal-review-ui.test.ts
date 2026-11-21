@@ -79,7 +79,7 @@ test('formal automatic exhaustion shows its limit and leaves the manual check us
  f.calls[0].resolve({ok:true,json:async()=>({})});await action;
 });
 
-test('a stale verifier is visible and its closeout addresses the verifier through the parent entry',async()=>{
+for(const materialChanged of [false,true])test('a stale verifier closes through the parent entry; material changed='+materialChanged,async()=>{
  type Element={tag:string;textContent:string;children:Element[];disabled:boolean;onclick?:()=>Promise<void>;append:(...children:Element[])=>void};
  const element=(tag:string,text=''):Element=>({tag,textContent:text,children:[],disabled:false,
    append(...children:Element[]){this.children.push(...children);}});
@@ -101,9 +101,16 @@ test('a stale verifier is visible and its closeout addresses the verifier throug
  const action=close.onclick();
  assert.match(f.calls[0].path,/registered\/close-unstarted$/);
  assert.deepEqual(JSON.parse(f.calls[0].options.body),{operation:'verifier'});
- Object.assign(verifier,{phase:'closed_unstarted',holdsTarget:false,canCloseUnstarted:false});
+ Object.assign(verifier,{phase:'closed_unstarted',holdsTarget:false,canCloseUnstarted:false,candidateCancelling:true,candidateMaterialChanged:materialChanged});
  f.calls[0].resolve({ok:true,json:async()=>({})});await action;
  nodes.length=0;visit(f.run("formalReviewPanel('source')"));
  assert.equal(nodes.find(n=>n.textContent==='启动正式审核')?.disabled,false);
- assert.equal(nodes.some(n=>n.textContent==='核对已发布的新候选'),false);
+ const check=nodes.find(n=>n.textContent==='核对已发布的新候选');
+ assert.equal(!!check,materialChanged);
+ if(check){
+   assert.equal(check.disabled,false);
+   const replacement=check.onclick!();
+   assert.match(f.calls[1].path,/registered\/check$/);
+   f.calls[1].resolve({ok:true,json:async()=>({})});await replacement;
+ }
 });

@@ -360,6 +360,22 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return closed;
     });
   }
+  startFormalCandidateCloseoutForSourceChange(id:string,parent:string,planBytes:Buffer,sequence:number,observation:import('./event-source.js').EventSourceObservation){
+    return this.transaction(()=>{
+      const events=this.eventRecords(fn=>fn()),profile=events.configurationFor(observation.pr);
+      if(events.observe(observation.pr,sequence,observation).archived)
+        throw new Error('formal_closeout_stale_candidate_unverified');
+      return this.formalReviewRecords(fn=>fn()).startCandidateCloseout(id,parent,planBytes,undefined,{observation,profile});
+    });
+  }
+  finishFormalCandidateCloseout(id:string){
+    return this.transaction(()=>{
+      const closed=this.formalReviewRecords(fn=>fn()).finishCandidateCloseout(id);
+      if(closed.terminal?.result.stale?.materialPacket===closed.packet)
+        this.eventRecords(fn=>fn()).reconcilePackets([closed.item],{operation:id,item:closed.item,packet:closed.packet});
+      return closed;
+    });
+  }
   private formalReviewRecords(transaction:<T>(f:()=>T)=>T){return new FormalReviews(this.db,transaction,new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)),()=>this.resourceRecords(fn=>fn()),item=>this.authorityItem(item),(item,run)=>this.beginCurrent(item,run),id=>this.evaluateCurrent(id));}
   issueImplementations(){return this.issueImplementationRecords(fn=>this.transaction(fn));}
   implementationOwnerSnapshot(target:import('./implementation-owner-feedback.js').ImplementationOwnerTarget):import('./implementation-owner-feedback.js').ImplementationOwnerSnapshot{

@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
-import {readFile,rename,writeFile} from 'node:fs/promises';
+import {readFile,readdir,rename,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {formalFixture,ended} from './formal-round-fixture.js';
 import {sourceFixture} from '../events/source-fixture.js';
-import {readEventSource} from '../../src/event-source.js';
+import {eventMaterialHash,readEventSource} from '../../src/event-source.js';
 import {sourceTick} from '../../src/event-tick.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {git} from '../../src/repair-workspace.js';
@@ -16,6 +16,7 @@ import {FormalReviews} from '../../src/formal-review-store.js';
 import {AuthorityRecords} from '../../src/authority-store.js';
 import {DatabaseSync} from 'node:sqlite';
 import {EventRecords} from '../../src/event-store.js';
+import {QueueStore} from '../../src/queue-store.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
 import type {FormalCombinationBinding} from '../../src/project-work.js';
 
@@ -106,6 +107,214 @@ async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWo
 }
 
 if(process.env.TONGXU_TEST_DOCKER_CONFIG){
+  async function fixtureVerifier(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,
+    docker:Awaited<ReturnType<typeof dockerProtocolFixture>>,read=async()=>f.live){
+    const plan=canonical({schemaVersion:2,executor:docker.config,tools:[{id:'fixture-node-tests',argv:[docker.config.node,'--test','test.mjs'],timeoutMs:10000}]});
+    await writeFile(f.entry.repair.testPlan,plan);
+    f.entry.repair.testPlanSha256=hash(plan);
+    const catalog=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[f.entry]});
+    await writeFile(f.catalog,catalog);
+    f.controls=await FormalReviewControls.load(f.catalog,hash(catalog),f.sources,undefined,read);
+    t.after(()=>f.controls.drain());
+  }
+
+  for(const boundary of ['repeated-failure','saved-link','attempt-missing'] as const)test('published verifier resumes parent preparation '+boundary,async t=>{
+    const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const {f,first}=await publishedFixture(t,false,f=>fixtureVerifier(t,f,docker));
+    const records=f.q.formalReviews(),entry=f.entry.id+':candidate-material';
+    const root=join(records.state(first.operation).request.directory,'next-candidate');
+    const starts=async()=>(await docker.read()).calls.filter((args:string[])=>args[0]==='start').length;
+    const before=await starts();
+    let sourceUnavailable=true;
+    const open=async()=>{
+      const control=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>{
+        if(sourceUnavailable&&existsSync(root)){
+          for(const name of await readdir(root)){
+            if(!name.startsWith('verification'))continue;
+            const file=join(root,name,'verification.json');
+            if(existsSync(file)&&JSON.parse(await readFile(file,'utf8')).status==='running')throw new Error('fixture_source_unavailable');
+          }
+        }
+        return f.live;
+      });
+      t.after(()=>control.drain());
+      return control;
+    };
+    const original=await open();
+    const attempts=boundary==='repeated-failure'?2:1;
+    for(let i=0;i<attempts;i++)await assert.rejects(original.advance(),/formal_next_verifier_not_started/);
+    const originals=new Map<string,Buffer>();
+    for(const {directory} of records.progressHistory(first.operation,'candidate_preparation_attempt')){
+      const probe=join(directory,'docker-runtime','probe','execution.json');
+      const bytes=await readFile(probe),capture=JSON.parse(bytes.toString());
+      assert.equal(capture.phase,'not_started');
+      assert.equal(capture.cleanup,'removed');
+      assert.equal(capture.clientPid,undefined);
+      originals.set(probe,bytes);
+      const report=join(directory,'verification.json');
+      originals.set(report,await readFile(report));
+    }
+    assert.equal(originals.size,attempts*2);
+    assert.equal(await starts(),before);
+    assert.deepEqual(records.forEntry(entry),[]);
+    sourceUnavailable=false;
+    if(boundary!=='repeated-failure'){
+      const checkpoint=boundary==='saved-link'?'candidate_preparation_not_started':'candidate_preparation_attempt';
+      const progress=FormalReviews.prototype.progress;
+      const interrupt=t.mock.method(FormalReviews.prototype,'progress',function(this:FormalReviews,...args:Parameters<typeof progress>){
+        const saved=progress.apply(this,args);
+        if(args[1]===checkpoint)throw new Error('fixture parent checkpoint saved');
+        return saved;
+      });
+      await assert.rejects(original.advance(),/fixture parent checkpoint saved/);
+      interrupt.mock.restore();
+      const [link]=records.progressHistory(first.operation,'candidate_preparation_not_started');
+      assert.equal(existsSync(link.nextDirectory),false);
+    }
+    await original.drain();
+    const cold=await open();
+    if(boundary==='attempt-missing'){
+      await assert.rejects(cold.advance(),/formal_original_next_verifier_unknown/);
+      assert.deepEqual(records.forEntry(entry),[]);
+      assert.equal(await starts(),before);
+    }else{
+      await assert.rejects(cold.advance(false),/formal_next_verifier_preparation_requires_original_inspection/);
+      if(boundary==='repeated-failure'){
+        const [earliest]=originals.keys(),bytes=originals.get(earliest!)!;
+        await writeFile(earliest!,canonical({...JSON.parse(bytes.toString()),cleanup:'unknown'}));
+        await assert.rejects(cold.advance(),/formal_original_next_verifier_unknown/);
+        await writeFile(earliest!,bytes);
+        assert.equal(await starts(),before);
+      }
+      await cold.advance();
+      const child=(await cold.state())[0]!.requests.find(row=>row.round===2);
+      assert.ok(child);
+      assert.equal((await ended({...f,controls:cold},child.operation)).phase,'pass');
+      await cold.advance();
+      assert.equal(records.forEntry(entry).length,1);
+      assert.equal(await starts(),before+3);
+      assert.equal(records.progressHistory(first.operation,'candidate_preparation_not_started').length,attempts);
+    }
+    for(const [path,bytes] of originals)assert.deepEqual(await readFile(path),bytes);
+  });
+
+  for(const reverted of [false,true])test('description-only edit closes stale verifier and admits same-head verification; reverted='+reverted,async t=>{
+    const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+    const docker=await dockerProtocolFixture(t,host.endpoint);
+    let beforeRegister:(()=>Promise<void>)|undefined;
+    const {f,first,fix,remote}=await publishedFixture(t,false,async f=>{
+      if(f.ledger){
+        const db=new DatabaseSync(join(f.ledger.root,'original-fixture.sqlite'));
+        try{db.prepare('UPDATE capacity SET n=6').run();}finally{db.close();}
+        f.entry.budgets.push({...f.entry.budgets[0]!,phase:'candidate'});
+      }
+      await fixtureVerifier(t,f,docker,async()=>{await beforeRegister?.();return f.live;});
+    },reverted);
+    const records=f.q.formalReviews(),entry=f.entry.id+':candidate-material';
+    const root=join(records.state(first.operation).request.directory,'next-candidate');
+    const changedBody=fix.proposedPRBody+'\n\nFixture maintainer clarifies the PR description.';
+    const originalMaterial=eventMaterialHash(f.live.observation!.result.semantic);
+    if(reverted)beforeRegister=async()=>{
+      if(!existsSync(join(root,'verification','verification.json')))return;
+      beforeRegister=undefined;
+      await remote.change({body:changedBody});
+    };
+    const starts=async()=>(await docker.read()).calls.filter((args:string[])=>args[0]==='start').length;
+    const before=await starts(),checkStage=FormalReviews.prototype.checkStage;
+    const reject=t.mock.method(FormalReviews.prototype,'checkStage',function(this:FormalReviews,...args:Parameters<typeof checkStage>){
+      const stage=checkStage.apply(this,args);
+      if(args[1]==='round-2/test-1')throw new Error('fixture_source_unavailable_before_start');
+      return stage;
+    });
+    await assert.rejects(f.controls.advance(),/formal_next_verifier_unstarted_original_requires_inspection/);
+    reject.mock.restore();
+    const [verifier]=records.forEntry(entry);
+    assert.equal(verifier.holdsTarget,true);
+    assert.equal(verifier.stages[0].dispatched,false);
+    const path=join(verifier.stages[0].stage.directory,'docker-runtime','probe','execution.json'),proof=await readFile(path);
+    assert.equal(JSON.parse(proof.toString()).phase,'not_started');
+    assert.equal(JSON.parse(proof.toString()).cleanup,'removed');
+    assert.equal(await starts(),before);
+    const beforeEdit=eventMaterialHash(f.q.events().source(1).currentResult.semantic);
+    if(reverted)assert.notEqual(beforeEdit,originalMaterial);
+    else{
+      assert.equal(beforeEdit,originalMaterial);
+      await assert.rejects(f.controls.closeUnstarted(f.entry.id,verifier.operation),/formal_closeout_stale_candidate_unverified/);
+      assert.equal(records.state(verifier.operation).holdsTarget,true);
+    }
+    await remote.change({body:reverted?fix.proposedPRBody:changedBody});
+    const events=f.q.events(),directory=join(f.store,'source-poll-1-'+randomUUID()),poll=events.beginPoll(1,directory,true);
+    assert.ok(poll.started);
+    const observed=await readEventSource(remote.profile,1,directory,poll.knownPublished);
+    f.live.observation=observed;
+    events.observe(1,poll.sequence,observed);
+    assert.deepEqual(events.reconcilePackets([verifier.item]).items[0]!.waiting,['original_execution_active_or_unknown']);
+    await f.controls.drain();
+    const open=async()=>{
+      const control=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live);
+      t.after(()=>control.drain());
+      return control;
+    };
+    let cold=await open();
+    assert.equal((await cold.report(f.entry.id,verifier.operation)).holdsTarget,true);
+    await assert.rejects(cold.advance(),/formal_candidate_no_longer_current/);
+    if(reverted){
+      const finish=t.mock.method(QueueStore.prototype,'finishFormalCandidateCloseout',()=>{
+        throw new Error('fixture interrupted after original resource settlement');
+      });
+      await assert.rejects(cold.closeUnstarted(f.entry.id,verifier.operation),/fixture interrupted after original resource settlement/);
+      finish.mock.restore();
+      const pending=records.state(verifier.operation);
+      assert.equal(pending.candidateCancelling,true);
+      assert.equal(pending.holdsTarget,true);
+      assert.equal(records.currentSource(verifier.item).packet,verifier.packet);
+      assert.equal(f.ledger!.state().settlements.length,3);
+      await cold.drain();
+      cold=await open();
+    }
+    const closed=await cold.closeUnstarted(f.entry.id,verifier.operation);
+    assert.equal(closed.phase,'closed_unstarted');
+    assert.equal(closed.holdsTarget,false);
+    assert.equal(closed.candidateMaterialChanged,true);
+    const history=(await cold.report(f.entry.id,verifier.operation)).result;
+    const fresh=records.currentSource(verifier.item);
+    assert.equal(fresh.current,true);
+    assert.notEqual(fresh.packet,verifier.packet);
+    assert.equal(history.stale.materialPacket,verifier.packet);
+    assert.equal(history.stale.originalMaterialSha256,beforeEdit);
+    assert.equal(history.stale.currentMaterialSha256,eventMaterialHash(observed.result.semantic));
+    assert.ok(history.stale.captureSha256);
+    if(reverted){
+      assert.equal(history.stale.currentMaterialSha256,originalMaterial);
+      assert.ok(history.resources[0].outcomeSha256);
+      assert.equal(f.ledger!.state().settlements.length,3);
+    }
+    const calls=(await f.calls()).length;
+    await cold.advance(false);
+    assert.equal(records.forEntry(entry).length,1);
+    assert.equal(await starts(),before);
+    assert.equal((await f.calls()).length,calls);
+    await cold.advance();
+    const [old,replacement]=records.forEntry(entry);
+    assert.equal(old.operation,verifier.operation);
+    assert.equal(old.terminal.result.status,'closed_unstarted');
+    assert.equal(old.stages[0].dispatched,false);
+    assert.deepEqual(replacement.request.candidateReplacement,{operation:verifier.operation,packet:fresh.packet});
+    assert.equal(replacement.packet,fresh.packet);
+    assert.equal(replacement.request.candidate.H,fix.H1);
+    assert.equal(replacement.terminal.result.status,'candidate_material_recorded');
+    const child=(await cold.state())[0]!.requests.find(row=>row.round===2&&!row.candidateMaterialOnly);
+    assert.ok(child);
+    assert.equal((await ended({...f,controls:cold},child.operation)).phase,'pass');
+    assert.equal((await cold.closeUnstarted(f.entry.id,verifier.operation)).phase,'closed_unstarted');
+    await cold.advance();
+    assert.equal(records.forEntry(entry).length,2);
+    assert.equal(await starts(),before+3);
+    assert.equal((await f.calls()).length,calls+1);
+    assert.deepEqual(await readFile(path),proof);
+  });
+
   for(const boundary of ['registration','start','retry-link','attempt-missing','stage-registration','stale-closeout','stale-closeout-ledger'] as const)test('published formal combination fences candidate '+boundary,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
     const docker=await dockerProtocolFixture(t,host.endpoint);

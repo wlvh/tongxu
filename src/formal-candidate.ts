@@ -37,36 +37,60 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
    try{const exit=await collect(s,{get:async endpoint=>{await checkLive();const r=await http.request('GET',endpoint);return {status:r.status,body:r.body.toString(),headers:r.headers,provenance:'gh-http-body'};}},candidate=>readFixedObjects(candidate,fix.workspace));if(exit!==0)throw new Error('formal_next_collection_incomplete');}finally{await s.close();}
   }
   const bundle=await loadBundle(snapshot);if(bundle.sourceGaps.length||bundle.candidate.H!==c.H||bundle.candidate.B!==c.B||bundle.candidate.targetRef!==c.target)throw new Error('formal_original_next_collection_incomplete_or_changed');
-  const verificationEntry=entry.id+':candidate-material',prior=records.forEntry(verificationEntry).find(s=>s.request.previousOperation===previous.operation),planBytes=await regular(entry.repair.testPlan);if(hash(planBytes)!==entry.repair.testPlanSha256)throw new Error('formal_next_test_plan_changed');
-  const candidate={...c,requirementsSha256:previous.request.candidate.requirementsSha256},workSha256=hash(canonical({previous:previous.operation,candidate,snapshotSha256:hash(bundle.bytes),planSha256:hash(planBytes),scope:context.scope}));
-  if(prior?.candidateCancelling||prior?.terminal?.result.status==='closed_unstarted')
+  const verificationEntry=entry.id+':candidate-material';
+  const latest=records.forEntry(verificationEntry).findLast(s=>s.request.previousOperation===previous.operation);
+  const closed=latest?.terminal?.result.status==='closed_unstarted'?latest:undefined;
+  const prior=closed?undefined:latest;
+  if(prior?.candidateCancelling||closed&&(!explicit||closed.terminal.result.stale?.materialPacket!==closed.packet))
    throw new Error('formal_original_next_verifier_closed_or_cancelling');
-  const retained=prior?records.candidateVerification(prior.operation,planBytes):undefined;
-  const original=retained?.original;
+  const planBytes=await regular(entry.repair.testPlan),planSha256=hash(planBytes),manifestSha256=hash(bundle.bytes);
+  if(planSha256!==entry.repair.testPlanSha256)throw new Error('formal_next_test_plan_changed');
+  const candidate={...c,requirementsSha256:previous.request.candidate.requirementsSha256},workSha256=hash(canonical({previous:previous.operation,candidate,snapshotSha256:manifestSha256,planSha256,scope:context.scope}));
+  const initialDirectory=join(root,closed?'verification-after-closeout-'+hash(closed.operation).slice(0,24):'verification');
+  const registered=prior?records.candidateVerification(prior.operation,planBytes):undefined;
+  const retained=registered??records.candidateRecovery(previous.operation,root,initialDirectory,planBytes,manifestSha256);
+  const original=registered?.original;
   let operation=prior?.operation as string|undefined,stage:FormalStage|undefined=original?.stage,observations:OwnerObservation[]=[],firstInput=true;
-  let output=retained?.directory??join(root,'verification'),assertCurrent:()=>void;
+  let output=retained.directory,assertCurrent:()=>void;
   if(operation&&!original?.dispatched&&records.progressHistory(operation,'registered_test_intent').length)
    throw new Error('formal_original_next_verifier_unknown');
   if(!original?.dispatched){
-   if(!retained?.pendingPreparation&&operation&&!await exists(output))throw new Error('formal_original_next_verifier_unknown');
-   if(retained?.pendingPreparation||await exists(output)){
+   const present=await exists(output);
+   if(!present&&!retained.pendingPreparation&&(operation||retained.attempted||retained.directories.length>1))
+    throw new Error('formal_original_next_verifier_unknown');
+   if(retained.pendingPreparation||present){
     if(!explicit)throw new Error(operation?'formal_next_verifier_unstarted_original_requires_inspection':'formal_next_verifier_preparation_requires_original_inspection');
-    if(!retained?.pendingPreparation){
-     const {evidence,nextDirectory}=proveUnstartedCandidateVerification(root,output,planBytes,hash(bundle.bytes));
+    if(!retained.pendingPreparation){
+     const {evidence,nextDirectory}=proveUnstartedCandidateVerification(root,output,planBytes,manifestSha256);
      (await checkLive())();
      const evidenceIndexSha256=records.retainEvidence(operation??previous.operation,evidence);
      if(operation)records.progress(operation,'candidate_validation_not_started',{stage:stage?.key??null,directory:output,
        originals:[...evidence.keys()],evidenceIndexSha256,nextDirectory,explicitCheck:true,attemptProtocol:1});
-     else records.progress(previous.operation,'candidate_preparation_not_started',{directory:output,evidenceIndexSha256,nextDirectory,explicitCheck:true});
+     else records.progress(previous.operation,'candidate_preparation_not_started',{initialDirectory,directory:output,
+       originals:[...evidence.keys()],evidenceIndexSha256,nextDirectory,explicitCheck:true,attemptProtocol:1});
      output=nextDirectory;
     }
    }
   }
   const refreshOwner=async()=>{assertCurrent=await checkLive();const a=q.authority(),{profile}=a.configuration();observations=[];for(const ref of a.sourceRequests(entry.authorization.test))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,'owner-'+randomUUID())));};
   const admit=async()=>{
-   await refreshOwner();if(!operation){const packet=await readPacket(snapshot,output,contextPath);assertCurrent();const imported=q.import(packet),pollDir=join(q.directory,`source-poll-${c.pr}-${randomUUID()}`),poll=q.events().beginPoll(c.pr,pollDir,true);if(!poll.started)throw new Error('formal_next_source_refresh_not_due');q.events().observe(c.pr,poll.sequence,await readEventSource(profile,c.pr,pollDir,poll.knownPublished));q.events().reconcilePackets();
+   await refreshOwner();if(!operation){
+    const packet=await readPacket(snapshot,output,contextPath);assertCurrent();
+    // The replacement packet already retains the frozen W1 and original partial W2.
+    // Register against its current source binding before starting the new W2.
+    const item=closed?.item??q.import(packet).item;
+    const events=q.events(),pollDir=join(q.directory,`source-poll-${c.pr}-${randomUUID()}`),poll=events.beginPoll(c.pr,pollDir,true);
+    if(!poll.started)throw new Error('formal_next_source_refresh_not_due');
+    events.observe(c.pr,poll.sequence,await readEventSource(profile,c.pr,pollDir,poll.knownPublished));
+    if(closed)events.reconcilePackets([item],{item,packet:closed.packet,operation:closed.operation});
+    else events.reconcilePackets();
     assertCurrent();
-    const request={...previous.request,id:'candidate-'+previous.operation,entry:verificationEntry,item:imported.item,previousOperation:previous.operation,candidate,workSha256,directory:root,round:previous.request.round+1,candidateMaterialOnly:true,candidateVerificationDirectory:output};operation=records.register('cv-'+hash(canonical([previous.operation,c.H])).slice(0,60),imported.item,request).operation;
+    const replacement=closed?{operation:closed.operation,packet:records.currentSource(item).packet}:undefined;
+    const identity=hash(canonical([previous.operation,c.H,...(replacement?[replacement]:[])])).slice(0,60);
+    const request={...previous.request,id:'candidate-'+(replacement?identity:previous.operation),entry:verificationEntry,item,
+      previousOperation:previous.operation,candidate,workSha256,directory:root,round:previous.request.round+1,
+      candidateMaterialOnly:true,candidateVerificationDirectory:output,...(replacement?{candidateReplacement:replacement}:{})};
+    operation=records.register('cv-'+identity,item,request).operation;
    }
    const source=records.currentSource(records.state(operation!).item),adoption=q.authority().forScope(source.context.scope.id,{item:source.item,target:c.target}).currentAdoption;if(adoption!==previous.request.material.adoptedScope.adoption)throw new Error('formal_next_adopted_scope_changed');const scopeBody=(q.authority().inspectRecordedDecision(adoption).proposal as Row).body,intent='fc-'+hash(operation!).slice(0,48),action={schemaVersion:1 as const,scopeId:context.scope.id,scopeVersion:context.scope.version,scopeBodySha256:hash(canonical(scopeBody)),repository:c.repository,target:c.target,action:'test' as const,item:source.item,candidate:{H:c.H,B:c.B,subjectSha256:null},paths:entry.repair.materialPaths,resourceRefs:entry.budgets.filter(b=>b.phase==='candidate').map(b=>b.resourceRef),payloadSha256:hash(planBytes),formalWorkSha256:workSha256};
    assertCurrent();
@@ -94,7 +118,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
    records.check(operation);
    // This durable event precedes any preparation effect in the linked path.
    records.progress(operation,'candidate_validation_attempt',{directory:output});
-  }
+  }else records.progress(previous.operation,'candidate_preparation_attempt',{initialDirectory,directory:output});
   await verify({snapshots:[snapshot],objects:fix.workspace,plan:entry.repair.testPlan,output},{registered:()=>{},
    executionRegistered:async intent=>{if(operation)records.progress(operation,'registered_test_intent',{intent});},
    startGate:{refresh:async()=>{

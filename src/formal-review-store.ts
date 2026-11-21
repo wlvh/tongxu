@@ -2,7 +2,8 @@ import {existsSync,lstatSync,readdirSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import type {FormalCombinationBinding} from './project-work.js';
 import type {Packet} from './queue-evidence.js';
-import {eventMaterialHash,requireEventSource,interpretEventSource,type EventSourceObservation} from './event-source.js';
+import {eventMaterialHash,materialProjection,requireEventSource,interpretEventSource,type EventSourceObservation} from './event-source.js';
+import {packetSourceMaterial,storedEventMaterial} from './event-gates.js';
 import type {EventProfile} from './event-contract.js';
 import {formalReviewResourceKey} from './formal-review-format.js';
 import type {DatabaseSync} from 'node:sqlite';
@@ -92,6 +93,17 @@ export class FormalReviews{
     if(this.ancestorsStopped(request))throw new Error('formal_stopped');
     const source=this.source(item);if(source.candidate.kind==='development-task'||!source.current||source.prerequisites.length)throw new Error('formal_current_pr_candidate_required');
     validateFormalCandidate(request.candidate);if(source.candidate.H!==request.candidate.H||source.candidate.B!==request.candidate.B||source.candidate.targetRef!==request.candidate.target||source.candidate.repository.toLowerCase()!==request.candidate.repository.toLowerCase()||source.candidate.pr!==request.candidate.pr)throw new Error('formal_initial_candidate_changed');
+    if(request.candidateReplacement){
+      const replacement=request.candidateReplacement,closed=this.state(replacement.operation);
+      const packet=this.db.prepare('SELECT manifest_hash FROM packets WHERE id=? AND item=?').get(source.packet,item) as Row|undefined;
+      const binding={previous:request.previousOperation,candidate:request.candidate,snapshotSha256:packet?.manifest_hash,
+        planSha256:request.project.testPlanSha256,scope:source.context.scope};
+      if(!request.candidateMaterialOnly||closed.terminal?.result.status!=='closed_unstarted'||
+         closed.terminal.result.stale?.materialPacket!==closed.packet||closed.item!==item||source.packet===closed.packet||
+         closed.request.previousOperation!==request.previousOperation||!sameFormalCandidate(closed.request.candidate,request.candidate)||
+         replacement.packet!==source.packet||!packet||hash(canonical(binding))!==request.workSha256)
+        throw new Error('formal_original_next_verifier_binding_required');
+    }
     this.requirements(request,source.context.scope,item);
     const begun=this.begin(item,'formal-review:'+id);if(!begun.operation)throw new Error(begun.blocked?.[0]??'formal_original_operation_unavailable');if(!begun.duplicate)this.evaluate(begun.operation);const op=this.operation(begun.operation);
     {if(op.status!=='complete'||op.result?.formalReview||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('formal_original_operation_active_or_unknown');const generation=op.generation+1;this.db.prepare('UPDATE operations SET generation=? WHERE id=?').run(generation,op.id);this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(op.target,op.id,generation);}
@@ -115,25 +127,39 @@ export class FormalReviews{
          stage.action.payloadSha256!==planSha256||stage.action.formalWorkSha256!==request.workSha256||
          stage.authorization!==request.authorization.test))
       throw new Error('formal_original_next_verifier_binding_required');
-    let directory=request.candidateVerificationDirectory??stage?.directory??join(root,'verification');
-    const directories=[directory],attempts=this.progressHistory(id,'candidate_validation_attempt');
-    let pendingPreparation=false,previousProof:ReturnType<typeof proveUnstartedCandidateVerification>|undefined;
-    for(const link of this.progressHistory(id,'candidate_validation_not_started')){
-      if(link.directory!==directory||(link.stage!==null&&link.stage!==stage?.key))
+    const initial=request.candidateVerificationDirectory??stage?.directory??join(root,'verification');
+    const recovery=this.candidateRecovery(id,root,initial,planBytes,manifestSha256,stage?.key);
+    if(stage&&!recovery.directories.includes(stage.directory))throw new Error('formal_original_next_verifier_binding_required');
+    return {...recovery,original,manifestSha256,planSha256};
+  }
+  candidateRecovery(id:string,root:string,initial:string,planBytes:Buffer,manifestSha256:string,stage?:string){
+    const registered=this.fixed(id).request.candidateMaterialOnly===true;
+    const prefix=registered?'candidate_validation':'candidate_preparation';
+    const belongs=(event:Row)=>registered||(event.initialDirectory??join(root,'verification'))===initial;
+    const attempts=this.progressHistory(id,prefix+'_attempt').filter(belongs);
+    const directories=[initial],checked=new Map<string,Row>();
+    let directory=initial,previousProof:ReturnType<typeof proveUnstartedCandidateVerification>|undefined,attemptProtocol:unknown;
+    for(const link of this.progressHistory(id,prefix+'_not_started').filter(belongs)){
+      // The old pre-registration retry could record the same link again before mkdir failed.
+      const earlier=checked.get(link.directory);
+      if(!registered&&earlier&&canonical(earlier)===canonical(link))continue;
+      if(link.directory!==directory||registered&&link.stage!==null&&link.stage!==stage)
         throw new Error('formal_original_next_verifier_unknown');
       previousProof=proveUnstartedCandidateVerification(root,directory,planBytes,manifestSha256);
       const refs=[...previousProof.evidence].map(([sha256,bytes])=>({sha256,bytes:bytes.length}));
       if(link.nextDirectory!==previousProof.nextDirectory||directories.includes(link.nextDirectory)||
-         canonical(link.originals)!==canonical([...previousProof.evidence.keys()])||
+         (registered||link.originals!==undefined)&&canonical(link.originals)!==canonical([...previousProof.evidence.keys()])||
          this.bytes(link.evidenceIndexSha256).toString()!==canonical(refs))
         throw new Error('formal_original_next_verifier_unknown');
       for(const ref of refs)this.bytes(ref.sha256);
+      checked.set(directory,link);
       directory=link.nextDirectory;directories.push(directory);
-      // Links written by older controllers have no durable preparation boundary.
-      pendingPreparation=link.attemptProtocol===1&&!attempts.some(attempt=>attempt.directory===directory)&&!existsSync(directory);
+      attemptProtocol=link.attemptProtocol;
     }
-    if(stage&&!directories.includes(stage.directory))throw new Error('formal_original_next_verifier_binding_required');
-    return {directory,original,manifestSha256,planSha256,pendingPreparation,previousProof};
+    const attempted=attempts.some(attempt=>attempt.directory===directory);
+    // Older links lack a durable boundary between logging the link and preparing its directory.
+    const pendingPreparation=attemptProtocol===1&&!attempted&&!existsSync(directory);
+    return {directory,directories,attempted,pendingPreparation,previousProof};
   }
   private candidateNoStart(id:string,planBytes:Buffer){
     const {request}=this.fixed(id),state=this.state(id),verification=this.candidateVerification(id,planBytes);
@@ -144,7 +170,7 @@ export class FormalReviews{
     if(!proof)throw new Error('formal_closeout_original_effect_unverified');
     return {proof:{directory:verification.directory,preparationPending:verification.pendingPreparation,originals:[...proof.evidence.keys()]},evidence:proof.evidence};
   }
-  startCandidateCloseout(id:string,parent:string,planBytes?:Buffer,stale?:Row){return this.transaction(()=>{
+  startCandidateCloseout(id:string,parent:string,planBytes?:Buffer,stale?:Row,sourceChange?:{observation:EventSourceObservation;profile:EventProfile}){return this.transaction(()=>{
     const f=this.fixed(id),p=this.fixed(parent),op=this.operation(id),state=this.state(id);
     if(f.request.candidateMaterialOnly!==true||f.request.previousOperation!==parent||
        f.request.entry!==p.request.entry+':candidate-material'||f.request.directory!==join(p.request.directory,'next-candidate'))
@@ -154,6 +180,10 @@ export class FormalReviews{
     if(original){
       this.candidateCancellation(id);
     }else{
+      if(sourceChange){
+        stale=this.candidateMaterialStaleness(f,sourceChange.observation,sourceChange.profile)??undefined;
+        if(!stale)return null;
+      }
       if(!stale||!planBytes)throw new Error('formal_closeout_stale_candidate_unverified');
       if((stale.originalAdoption||stale.originalPacket)&&canonical(this.closeoutStaleness(id))!==canonical(stale))
         throw new Error('formal_closeout_stale_candidate_unverified');
@@ -165,6 +195,35 @@ export class FormalReviews{
     }
     return this.state(id);
   });}
+  private candidateMaterialStaleness(f:ReturnType<FormalReviews['fixed']>,observation:EventSourceObservation,profile:EventProfile){
+    const {repository,pr,H,B,target}=f.request.candidate;
+    requireEventSource(observation,profile,pr);
+    const current=observation.result.candidate;
+    if(!observation.result.complete||!current||current.state!=='open'||current.repository.toLowerCase()!==repository.toLowerCase()||
+       current.pr!==pr||current.H!==H||current.B!==B||current.targetRef!==target)
+      throw new Error('formal_closeout_stale_candidate_unverified');
+    const packet=this.db.prepare('SELECT manifest_hash,summary FROM packets WHERE id=? AND item=?').get(f.registration.packet,f.registration.item) as Row|undefined;
+    if(!packet)throw new Error('formal_closeout_stale_candidate_unverified');
+    const summary=JSON.parse(packet.summary),manifest=JSON.parse(this.bytes(packet.manifest_hash).toString()),original=manifest.candidate;
+    if(summary.composition||original.repository.toLowerCase()!==repository.toLowerCase()||original.pr!==pr||
+       original.H!==H||original.B!==B||original.targetRef!==target)throw new Error('formal_closeout_stale_candidate_unverified');
+    const reference=summary.eventSources?.find((row:Row)=>row.pr===pr);
+    let originalMaterialSha256:string|null;
+    if(reference){
+      const {candidate,originals}=storedEventMaterial(this.db,reference);
+      if(candidate.repository.toLowerCase()!==repository.toLowerCase()||candidate.H!==H||candidate.B!==B||candidate.targetRef!==target)
+        throw new Error('formal_closeout_stale_candidate_unverified');
+      const bodies=(kind:string)=>originals.filter((row:Row)=>row.kind===kind).map((row:Row)=>JSON.parse(row.text));
+      originalMaterialSha256=eventMaterialHash(materialProjection(bodies('pr').at(-1),bodies('comments').flat(),
+        bodies('inline').flat(),bodies('reviews').flat(),observation.knownPublished));
+    }else originalMaterialSha256=packetSourceMaterial(this.db,manifest,observation.knownPublished);
+    if(!originalMaterialSha256)throw new Error('formal_closeout_stale_candidate_unverified');
+    const currentMaterialSha256=eventMaterialHash(observation.result.semantic);
+    if(originalMaterialSha256===currentMaterialSha256)return null;
+    const capture={...observation,profile,records:observation.records.map(({body,...row})=>({...row,bodyBase64:body.toString('base64')}))};
+    return {reason:'formal_candidate_or_requirements_changed',originalMaterialSha256,currentMaterialSha256,
+      materialPacket:f.registration.packet,captureSha256:this.blob(capture)};
+  }
   private candidateCancellation(id:string,forSettlement=true){
     const value=this.fixed(id).events.find(e=>e.kind==='formal_review_candidate_cancelled')?.data;
     if(!value)throw new Error('formal_closeout_original_effect_unverified');
