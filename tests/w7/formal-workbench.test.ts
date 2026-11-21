@@ -252,8 +252,8 @@ async function combinationFormalFixture(t:test.TestContext,mode='pass',executor?
      role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
  }};
  const observed={target:candidate.target,B:candidate.B};
- const open=async(recover?:'exact'|'missing'|'direct')=>{
-   const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+ const open=async(recover?:'exact'|'missing'|'direct',item=f.item)=>{
+   const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),[{...f.sources[0]!,item}],undefined,async()=>f.live,
      async()=>{},undefined,()=>snapshot,undefined,async actual=>{
        assert.equal(actual.workId,binding.workId);
        const check=()=>{if(observed.target!==actual.source.target||observed.B!==actual.source.B)throw new Error('project_work_integration_preview_changed');};
@@ -443,6 +443,95 @@ for(const stale of ['packet','adoption'] as const)test('zero-stage formal closeo
    assert.deepEqual(records.state(operation).request,original.request);
    assert.deepEqual(await f.calls(),[]);
  }finally{await cold.drain();}
+});
+
+for(const handshake of [false,true])test('revoked adoption closes a proven-unsent formal review; handshake='+handshake,async t=>{
+ const {f,peer,open}=await combinationFormalFixture(t),controls=await open();
+ t.after(()=>controls.drain());
+ const {operation}=await controls.prepare(f.entry.id,'before-revocation');
+ const records=f.q.formalReviews(),original=records.state(operation);
+ const {adoption,proposal}=original.request.material.adoptedScope;
+ const revoke=()=>f.owner.adopt({kind:'revoke',decision:adoption});
+ let revocation:string|undefined;
+ if(handshake){
+   const start=BoundedCodexSession.start;
+   t.mock.method(BoundedCodexSession,'start',async function(this:typeof BoundedCodexSession,...args:Parameters<typeof start>){
+     const session=await start.apply(this,args);
+     revocation=(await revoke()).sha;
+     return session;
+   });
+ }else revocation=(await revoke()).sha;
+ await controls.begin(f.entry.id,operation);
+ await waitFor(async()=>!(await controls.report(f.entry.id,operation)).controllerActive);
+ const prior=await controls.report(f.entry.id,operation);
+ assert.equal(prior.detail.reason,'formal_candidate_or_requirements_changed');
+ assert.deepEqual(prior.stages.map((stage:{dispatched:boolean})=>stage.dispatched),handshake?[false]:[]);
+ const {H,B,target}=original.request.candidate,selection={item:original.item,target};
+ assert.equal(f.q.authority().forScope(proposal.scopeId,selection).currentAdoption,null);
+ assert.equal(records.currentSource(original.item).packet,original.packet);
+ await controls.stop(f.entry.id,operation);await controls.drain();
+ const cold=await open();t.after(()=>cold.drain());
+ const closed=await cold.closeUnstarted(f.entry.id,operation);
+ assert.equal(closed.phase,'closed_unstarted');assert.equal(closed.holdsTarget,false);
+ const history=await cold.report(f.entry.id,operation);
+ assert.deepEqual(history.result.stale,{reason:'formal_candidate_or_requirements_changed',originalAdoption:adoption,
+   currentAdoption:null,latestAdoption:adoption,revocation,revocationSource:f.q.authority().inspectRecordedDecision(revocation!).source.sourceUrl});
+ assert.equal(Boolean(history.result.reviewer),handshake);
+ const scopeVersion=proposal.scopeVersion+'-after-revocation';
+ await f.owner.adopt({...proposal,scopeVersion,previousAdoption:adoption});
+ const next=(await f.packet({H,B,target,scopeId:proposal.scopeId,scopeVersion})).item;
+ const current=await open(undefined,next);t.after(()=>current.drain());
+ const replacement=await current.prepare(f.entry.id,'after-revocation');
+ assert.equal(replacement.holdsTarget,true);
+ assert.equal((await cold.closeUnstarted(f.entry.id,operation)).phase,'closed_unstarted');
+ assert.equal(records.state(replacement.operation).holdsTarget,true);
+ assert.deepEqual(records.state(operation).request,original.request);
+ assert.deepEqual([await f.calls(),await peer.calls()],[[],[]]);
+});
+
+for(const reverted of [false,true])test('formal PR description-only closeout reconciles the current packet; reverted='+reverted,async t=>{
+ const f=await formalFixture(t),{sourceFixture}=await import('../events/source-fixture.js'),
+   {sourceTick}=await import('../../src/event-tick.js'),remote=await sourceFixture(t,'fixture/reception');
+ remote.profile.pollIntervalMs=60000;
+ await remote.change({H:f.live.candidate.H,B:f.live.candidate.B,target:f.live.candidate.target,
+   related:{'repos/fixture/reception/issues/72':{number:72,body:f.live.issue.body,html_url:f.live.issue.url}}});
+ f.q.events().configure(Buffer.from(canonical(remote.profile)));await sourceTick(f.store);
+ const originalDescription=(await remote.get()).body;
+ if(reverted)await remote.change({body:'Fixture PR description changed between source polls.'});
+ const open=async()=>FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources);
+ const controls=await open();t.after(()=>controls.drain());
+ const {operation}=await controls.prepare(f.entry.id,'before-description-edit');
+ const records=f.q.formalReviews(),original=records.state(operation);
+ await remote.change({body:reverted?originalDescription:'Fixture maintainer changed only the PR description.'});
+ await controls.begin(f.entry.id,operation);
+ await waitFor(async()=>!(await controls.report(f.entry.id,operation)).controllerActive);
+ const waiting=await controls.report(f.entry.id,operation);
+ assert.equal(waiting.detail.reason,'formal_candidate_or_requirements_changed');
+ assert.deepEqual(waiting.fullStages,[]);
+ await controls.stop(f.entry.id,operation);await controls.drain();
+ const cold=await open();t.after(()=>cold.drain());
+ assert.equal(records.currentSource(original.item).packet,original.packet);
+ await remote.change({mode:'forbidden-comments'});
+ await assert.rejects(cold.closeUnstarted(f.entry.id,operation),/formal_live_source_incomplete/);
+ assert.equal(records.state(operation).holdsTarget,true);
+ await remote.change({mode:'normal'});
+ const intent=join(original.request.directory,'turn-1-intent.json');
+ await writeFile(intent,'{}');
+ await assert.rejects(cold.closeUnstarted(f.entry.id,operation),/formal_closeout_original_effect_unverified/);
+ assert.equal(records.state(operation).holdsTarget,true);
+ await rm(intent);
+ assert.equal((await cold.closeUnstarted(f.entry.id,operation)).phase,'closed_unstarted');
+ const closed=await cold.report(f.entry.id,operation),replacement=await cold.prepare(f.entry.id,'after-description-edit');
+ const next=records.state(replacement.operation);
+ assert.ok(closed.result.stale.captureSha256);
+ assert.equal(closed.result.stale.originalMaterialSha256,original.request.material.sourceEvidence.materialSha256);
+ assert.equal(closed.result.stale.currentMaterialSha256,next.request.material.sourceEvidence.materialSha256);
+ assert.notEqual(next.packet,original.packet);
+ assert.deepEqual(next.request.candidate,original.request.candidate);
+ assert.equal((await cold.closeUnstarted(f.entry.id,operation)).phase,'closed_unstarted');
+ assert.equal(records.state(replacement.operation).holdsTarget,true);
+ assert.deepEqual(records.state(operation).request,original.request);
+ assert.deepEqual(await f.calls(),[]);
 });
 
 test('formal panel shares blockers across entries in one queue but allows the same branch in an independent queue',async t=>{

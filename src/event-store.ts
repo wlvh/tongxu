@@ -146,20 +146,23 @@ export class EventRecords {
   });}
   /** Material changes create a local packet, not another model task. Original
    * calls, immutable W1/W2 evidence and candidate-wide dispatch limits remain. */
-  reconcilePackets(selected?:string[]){return this.transaction(()=>{
+  reconcilePackets(selected?:string[],closedReview?:{item:string;packet:number;operation:string}){return this.transaction(()=>{
     if(!this.db.prepare("SELECT 1 FROM meta WHERE key=? OR key LIKE 'bounded_collected_source_profile:%'").get(profileKey))throw new Error('bounded_event_source_not_configured');const results:Row[]=[];
     if(selected&&(!selected.length||selected.length>8||new Set(selected).size!==selected.length))throw new Error('event_selected_items_invalid');
     const items=(this.db.prepare('SELECT * FROM items ORDER BY created_at,id').all() as Row[]).filter(item=>!selected||selected.includes(item.id));
     if(items.length>256)throw new Error('bounded_event_queue_limit');
     for(const item of items){
       const packet=this.db.prepare('SELECT * FROM packets WHERE id=?').get(item.current_packet) as Row,summary=JSON.parse(packet.summary),candidate=JSON.parse(item.candidate);
+      // A verified PR edit can return to the packet's earlier material. The
+      // closed review still owns the historical operation for that packet.
+      const retired=closedReview&&closedReview.item===item.id&&closedReview.packet===packet.id&&!summary.composition?closedReview.operation:undefined;
       const members=summary.composition?currentMembers(summary.composition):[candidate];
       const sources=members.map(c=>({candidate:c,source:currentEventSource(this.db,effectiveEventCandidate(c,item.latest_source_observation),item.id,packet.id)})).filter(x=>x.source.registered);
       if(!sources.length)continue;
       const reasons=sources.filter(x=>!x.source.current).map(x=>`${x.candidate.pr}:${x.source.reason}`);
       if(item.observation_conflict)reasons.push('observation_order_conflict');
       if(reasons.length){results.push({item:item.id,packet:packet.id,waiting:reasons});continue;}
-      if(sources.every(x=>x.source.materialBound)){results.push({item:item.id,packet:packet.id,changed:false});continue;}
+      if(!retired&&sources.every(x=>x.source.materialBound)){results.push({item:item.id,packet:packet.id,changed:false});continue;}
       if(this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(targetKey(candidate))){results.push({item:item.id,packet:packet.id,waiting:['original_execution_active_or_unknown']});continue;}
       const manifest=JSON.parse(this.bytes(packet.manifest_hash).toString()),report=JSON.parse(this.bytes(packet.report_hash).toString());
       if(summary.composition&&canonical(composeSubject(report,h=>this.bytes(h)))!==canonical(summary.composition))throw new Error('stored_composition_changed');
@@ -176,16 +179,17 @@ export class EventRecords {
           memberManifest=JSON.parse(this.bytes(member.manifestHash).toString());
         }
         const baseline=prior?.materialSha256??packetSourceMaterial(this.db,memberManifest,source.index.knownPublished);
-        if(baseline!==materialSha256){changed=true;references.push({pr:c.pr,projectionSha256:source.state.projectionSha256,materialSha256});}
+        if(retired||baseline!==materialSha256){changed=true;references.push({pr:c.pr,projectionSha256:source.state.projectionSha256,materialSha256});}
         else if(prior)references.push(prior);
       }
       let packetId=packet.id;
       if(changed){
         if(this.db.prepare("SELECT 1 FROM events WHERE kind='pair_registered' AND (json_extract(data,'$.first.item')=? OR json_extract(data,'$.second.item')=?)").get(item.id,item.id)){results.push({item:item.id,packet:packet.id,waiting:['paired_arrangement_requires_new_material_binding']});continue;}
-        const eventSources=references.sort((a,b)=>a.pr-b.pr),fingerprint=hash(canonical({previous:packet.fingerprint,eventSources}));
+        const reentry=retired?{closedReview:retired}:{};
+        const eventSources=references.sort((a,b)=>a.pr-b.pr),fingerprint=hash(canonical({previous:packet.fingerprint,eventSources,...reentry}));
         const inserted=this.db.prepare('INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at) VALUES(?,?,?,?,?,?,?)').run(item.id,fingerprint,packet.manifest_hash,packet.report_hash,packet.context_hash,JSON.stringify({...summary,baseFingerprint:summary.baseFingerprint??packet.fingerprint,eventSources}),now());
         packetId=Number(inserted.lastInsertRowid);this.db.prepare('UPDATE items SET current_packet=? WHERE id=?').run(packetId,item.id);
-        this.event('material_packet',item.id,{packet:packetId,previousPacket:packet.id,previousFingerprint:packet.fingerprint,fingerprint,eventSources,modelTasksStarted:0});
+        this.event('material_packet',item.id,{packet:packetId,previousPacket:packet.id,previousFingerprint:packet.fingerprint,fingerprint,eventSources,...reentry,modelTasksStarted:0});
       }
       for(const {candidate:c} of sources){const state=this.state(c.pr);state.bindings[item.id]=packetId;this.save(c.pr,state);}
       this.event('material_bound',item.id,{packet:packetId,changed,sources:sources.map(x=>({pr:x.candidate.pr,projectionSha256:x.source.state.projectionSha256}))});

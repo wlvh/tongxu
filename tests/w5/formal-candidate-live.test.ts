@@ -13,6 +13,8 @@ import {git} from '../../src/repair-workspace.js';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
 import {FormalReviews} from '../../src/formal-review-store.js';
+import {AuthorityRecords} from '../../src/authority-store.js';
+import {DatabaseSync} from 'node:sqlite';
 import {EventRecords} from '../../src/event-store.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
 import type {FormalCombinationBinding} from '../../src/project-work.js';
@@ -63,8 +65,8 @@ test('formal timer start is serial during a check and drain prevents rearming',a
   }
 });
 
-async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWork?:(f:Awaited<ReturnType<typeof formalFixture>>)=>Promise<FormalCombinationBinding|void>){
-  const f=await formalFixture(t,'confirmed');
+async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWork?:(f:Awaited<ReturnType<typeof formalFixture>>)=>Promise<FormalCombinationBinding|void>,withLedger=false){
+  const f=await formalFixture(t,'confirmed',withLedger);
   const combination=await beforeWork?.(f);
   const prepared=await f.controls.prepare(f.entry.id,'published-live-source',undefined,true,undefined,undefined,combination||undefined);
   await f.controls.begin(f.entry.id,prepared.operation);
@@ -104,7 +106,7 @@ async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWo
 }
 
 if(process.env.TONGXU_TEST_DOCKER_CONFIG){
-  for(const boundary of ['registration','start'] as const)test('published formal combination fences candidate '+boundary,async t=>{
+  for(const boundary of ['registration','start','retry-link','attempt-missing','stage-registration','stale-closeout','stale-closeout-ledger'] as const)test('published formal combination fences candidate '+boundary,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
     const docker=await dockerProtocolFixture(t,host.endpoint);
     let observed='';
@@ -114,9 +116,15 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       const check=()=>{if(observed!==actual.source.B)throw new Error('project_work_integration_preview_changed');};
       check();return check;
     };
+    const withLedger=boundary==='stale-closeout-ledger';
     const {f,first}=await publishedFixture(t,false,async f=>{
       const tests=canonical({schemaVersion:2,executor:docker.config,tools:[{id:'fixture-node-tests',argv:[docker.config.node,'--test','test.mjs'],timeoutMs:10000}]});
       await writeFile(f.entry.repair.testPlan,tests);f.entry.repair.testPlanSha256=hash(tests);
+      if(f.ledger){
+        const db=new DatabaseSync(join(f.ledger.root,'original-fixture.sqlite'));
+        try{db.prepare('UPDATE capacity SET n=3').run();}finally{db.close();}
+        f.entry.budgets.push({...f.entry.budgets[0]!,phase:'candidate'});
+      }
       const catalog=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[f.entry]});
       await writeFile(f.catalog,catalog);
       f.controls=await FormalReviewControls.load(f.catalog,hash(catalog),f.sources,undefined,async()=>f.live,undefined,undefined,undefined,undefined,checkCombination);
@@ -124,7 +132,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       const {repository,target,B,H}=f.live.candidate;observed=B;
       return binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H,
         source:{repository,target,B,H0:'a'.repeat(40),H:'b'.repeat(40)}};
-    });
+    },withLedger);
     const B=first.candidate.B,nextBase=await git(f.entry.objects,['rev-parse',first.candidate.H+'^']);assert.notEqual(nextBase,B);
     const starts=async()=>(await docker.read()).calls.filter((args:string[])=>args[0]==='start').length;
     const before=await starts(),checkStage=FormalReviews.prototype.checkStage;
@@ -139,25 +147,76 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       assert.deepEqual(records.forEntry(entry),[]);
       return;
     }
-    let injected=false;
-    const check=t.mock.method(FormalReviews.prototype,'checkStage',function(this:FormalReviews,id:string,key:string,observations:Parameters<FormalReviews['checkStage']>[2]){
-      const result=checkStage.call(this,id,key,observations);
-      if(!injected&&key==='round-2/test-1'){injected=true;queueMicrotask(()=>{observed=nextBase;});}
-      return result;
-    });
-    await assert.rejects(f.controls.advance(),/project_work_integration_preview_changed/);
-    assert.equal(injected,true);check.mock.restore();
+    if(boundary==='stage-registration'){
+      const reserve=AuthorityRecords.prototype.reserveAction;
+      const failure=t.mock.method(AuthorityRecords.prototype,'reserveAction',function(this:AuthorityRecords,...args:Parameters<typeof reserve>){
+        if(args[0].startsWith('fc-'))throw new Error('fixture authority reservation failed');
+        return reserve.apply(this,args);
+      });
+      await assert.rejects(f.controls.advance(),/formal_next_verifier_unstarted_original_requires_inspection/);
+      failure.mock.restore();
+    }else{
+      let injected=false;
+      const check=t.mock.method(FormalReviews.prototype,'checkStage',function(this:FormalReviews,id:string,key:string,observations:Parameters<FormalReviews['checkStage']>[2]){
+        const result=checkStage.call(this,id,key,observations);
+        if(!injected&&key==='round-2/test-1'){injected=true;queueMicrotask(()=>{observed=nextBase;});}
+        return result;
+      });
+      await assert.rejects(f.controls.advance(),/project_work_integration_preview_changed/);
+      assert.equal(injected,true);check.mock.restore();
+    }
     assert.equal(await starts(),before);
     const old=records.forEntry(entry)[0]!;
-    assert.equal(old.stages[0]!.dispatched,false);assert.equal(old.holdsTarget,true);
-    const directory=old.stages[0]!.stage.directory,path=join(directory,'docker-runtime','probe','execution.json'),proof=await readFile(path);
+    assert.equal(old.stages.length,boundary==='stage-registration'?0:1);
+    assert.equal(old.stages[0]?.dispatched??false,false);assert.equal(old.holdsTarget,true);
+    const directory=old.stages[0]?.stage.directory??join(old.request.directory,'verification');
+    const path=join(directory,'docker-runtime','probe','execution.json'),proof=await readFile(path);
     const capture=JSON.parse(proof.toString());
     assert.equal(capture.phase,'not_started');assert.equal(capture.cleanup,'removed');assert.equal(capture.clientPid,undefined);
-    assert.equal((await f.controls.state())[0]!.requests.length,1);
-    await f.controls.drain();observed=B;
+    const projected=(await f.controls.state())[0]!.requests.find(row=>row.operation===old.operation)!;
+    assert.equal(projected.candidateMaterialOnly,true);assert.equal(projected.canCloseUnstarted,true);
+    const closeStale=boundary.startsWith('stale-closeout');
+    if(boundary==='stale-closeout')await f.controls.stop(f.entry.id,first.operation);
+    if(!closeStale)observed=B;
+    await f.controls.drain();
     const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
       undefined,undefined,undefined,undefined,checkCombination);
     try{
+      if(closeStale){
+        const alternate={...f.live.candidate,H:first.candidate.H,B:nextBase,pr:2};
+        const item=(await f.packet(alternate)).item,other={...f.entry,id:'alternate-pr',source:'alternate-pr-source'};
+        const catalog=join(f.root,'candidate-closeout-catalog.json'),body=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[other]});
+        await writeFile(catalog,body);
+        const replacement=await FormalReviewControls.load(catalog,hash(body),[{...f.sources[0]!,id:other.source,item}],
+          undefined,async()=>({...f.live,candidate:alternate}));
+        t.after(()=>replacement.drain());
+        await assert.rejects(replacement.prepare(other.id,'after-stale-verifier'),/target_occupied_or_unknown/);
+        assert.equal((await cold.report(f.entry.id,old.operation)).candidateMaterialOnly,true);
+        await writeFile(path,canonical({...capture,phase:'running_or_unknown'}));
+        await assert.rejects(cold.closeUnstarted(f.entry.id,old.operation),/formal_original_next_verifier_unknown/);
+        assert.equal(records.state(old.operation).holdsTarget,true);
+        await writeFile(path,proof);
+        const closed=await cold.closeUnstarted(f.entry.id,old.operation);
+        assert.equal(closed.phase,'closed_unstarted');assert.equal(closed.holdsTarget,false);
+        const report=await cold.report(f.entry.id,old.operation);
+        assert.equal(report.result.proof.originals.includes(hash(proof)),true);
+        assert.equal(report.result.stale.reason,'project_work_integration_preview_changed');
+        if(withLedger){
+          const [resource]=report.result.resources;
+          assert.equal(resource.state,'consumed');assert.ok(resource.outcomeSha256);
+          assert.equal(f.ledger!.state().settlements.length,3);
+        }
+        const next=await replacement.prepare(other.id,'after-stale-verifier');
+        assert.equal(next.holdsTarget,true);
+        assert.equal((await cold.closeUnstarted(f.entry.id,old.operation)).phase,'closed_unstarted');
+        assert.equal(records.state(next.operation).holdsTarget,true);
+        assert.equal(records.state(first.operation).terminal?.result.status,'awaiting_publication');
+        await cold.advance();
+        assert.deepEqual(records.state(old.operation).request,old.request);
+        assert.deepEqual(await readFile(path),proof);
+        assert.equal(await starts(),before);
+        return;
+      }
       await assert.rejects(cold.advance(false),/formal_next_verifier_unstarted_original_requires_inspection/);
       assert.equal(await starts(),before);
       const displaced=directory+'-displaced';await rename(directory,displaced);
@@ -168,12 +227,40 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       await assert.rejects(cold.advance(),/formal_original_next_verifier_unknown/);
       assert.equal(await starts(),before);assert.equal(records.state(old.operation).holdsTarget,true);
       await writeFile(path,proof);
-      await cold.advance();
-      const child=(await cold.state())[0]!.requests.find(row=>row.round===2);assert.ok(child);
-      assert.equal((await ended({...f,controls:cold},child.operation)).phase,'pass');
+      let resumed=cold;
+      if(boundary==='retry-link'||boundary==='attempt-missing'){
+        const checkpoint=boundary==='retry-link'?'candidate_validation_not_started':'candidate_validation_attempt';
+        const progress=FormalReviews.prototype.progress;
+        const interrupt=t.mock.method(FormalReviews.prototype,'progress',function(this:FormalReviews,...args:Parameters<typeof progress>){
+          const saved=progress.apply(this,args);
+          if(args[1]===checkpoint)throw new Error('fixture interrupted after saving verifier checkpoint');
+          return saved;
+        });
+        await assert.rejects(cold.advance(),/fixture interrupted after saving verifier checkpoint/);
+        interrupt.mock.restore();
+        const [link]=records.progressHistory(old.operation,'candidate_validation_not_started');
+        assert.equal(existsSync(link.nextDirectory),false);
+        await cold.drain();
+        resumed=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+          undefined,undefined,undefined,undefined,checkCombination);
+        t.after(()=>resumed.drain());
+        if(boundary==='attempt-missing'){
+          await assert.rejects(resumed.advance(),/formal_original_next_verifier_unknown/);
+          assert.equal(records.state(old.operation).holdsTarget,true);
+          assert.deepEqual(await readFile(path),proof);
+          assert.equal(await starts(),before);
+          return;
+        }
+        await assert.rejects(resumed.advance(false),/formal_next_verifier_unstarted_original_requires_inspection/);
+      }
+      await resumed.advance();
+      const child=(await resumed.state())[0]!.requests.find(row=>row.round===2);assert.ok(child);
+      assert.equal((await ended({...f,controls:resumed},child.operation)).phase,'pass');
       const [validation]=records.forEntry(entry);assert.equal(records.forEntry(entry).length,1);
       assert.equal(validation!.operation,old.operation);assert.equal(validation!.terminal?.result.status,'candidate_material_recorded');
-      assert.deepEqual(validation!.stages[0]!.stage,old.stages[0]!.stage);
+      if(old.stages.length)assert.deepEqual(validation!.stages[0]!.stage,old.stages[0]!.stage);
+      else assert.equal(validation!.stages[0]!.stage.key,'round-2/test-1');
+      await resumed.advance();
       assert.deepEqual(await readFile(path),proof);
       assert.equal(records.progressHistory(old.operation,'candidate_validation_not_started').length,1);
       assert.equal(await starts(),before+3);

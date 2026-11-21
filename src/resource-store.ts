@@ -52,12 +52,21 @@ export class ResourceRecords {
     return {id,request:f.request,profileSha256:hash(canonical(f.profile)),executionKind:f.profile.executionKind,state,claim,claimAttempts:sent.length,resultAttempts:settlement.length,pendingResultAttempt,outcome:outcome?.data??null,issues,originalOperation:f.request.operation,resourceBalanceStored:false,automaticRefund:false,newExecutionAllowed:false};
   }
   status(id:string){return this.transaction(()=>this.statusOf(id));}
+  preparedStatus(id:string){return this.transaction(()=>this.events(id).length?this.statusOf(id):null);}
   settledOutcome(id:string){return this.transaction(()=>{const s=this.statusOf(id);if(!s.outcome)return false;this.validateOutcome(s);return ['consumed','released'].includes(s.state)&&Boolean(s.claim?.outcomeSha256)&&s.claim.outcomeSha256===s.outcome.outcomeSha256;});}
-  /** Cancellation only: no provider investment ever dispatched, with an intact
-   * original lookup. This is not a settlement or permission to execute. */
-  unclaimedForCancellation(id:string,operation:string,intent:string){return this.transaction(()=>{
+  /** An intact original lookup must confirm absence. Only the candidate
+   * verifier may also use an explicit refusal or a closed-unsent claim. */
+  unclaimedForCancellation(id:string,operation:string,intent:string,allowReconciledAttempt=false){return this.transaction(()=>{
     const f=this.fixed(id),s=this.statusOf(id),last=f.events.findLast(e=>e.kind==='resource_reply_observed'),problem=f.events.findLast(e=>e.kind==='resource_problem');
-    return f.request.operation===operation&&f.request.authorityIntent===intent&&s.state==='prepared_not_sent'&&s.claimAttempts===0&&s.claim===null&&s.outcome===null&&s.resultAttempts===0&&!s.pendingResultAttempt&&last?.data.command==='lookup'&&last.data.reply.result.state==='absent'&&(!problem||problem.id<last.id);
+    const unclaimed=s.state==='prepared_not_sent'&&(s.claimAttempts===0||allowReconciledAttempt)||
+      allowReconciledAttempt&&s.state==='refused';
+    return f.request.operation===operation&&f.request.authorityIntent===intent&&unclaimed&&s.claim===null&&s.outcome===null&&s.resultAttempts===0&&!s.pendingResultAttempt&&last?.data.command==='lookup'&&last.data.reply.result.state==='absent'&&(!problem||problem.id<last.id);
+  });}
+  currentHeldForCancellation(id:string,operation:string,intent:string){return this.transaction(()=>{
+    const f=this.fixed(id),s=this.statusOf(id),last=f.events.findLast(e=>e.kind==='resource_reply_observed'),problem=f.events.findLast(e=>e.kind==='resource_problem');
+    return f.request.operation===operation&&f.request.authorityIntent===intent&&s.claim?.state==='held'&&
+      last?.data.command==='lookup'&&last.data.reply.result.state==='present'&&last.data.reply.result.claim.state==='held'&&
+      Date.now()-Date.parse(last.data.capturedAt)<=60000&&(!problem||problem.id<last.id);
   });}
   prepare(request:ResourceRequest,observations:OwnerObservation[],callerRole:AuthorityRole){return this.transaction(()=>{
     const p=this.profile(request.ledgerId);parseResourceRequest(request,p);const id=resourceRequestHash(request);

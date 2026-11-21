@@ -1,4 +1,5 @@
 import {controlledSourceOperationMatches} from './resource-contract.js';
+import {installRecompositionTestGuards} from './recomposition-test-guards.js';
 import {exactKeys} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
 import {FormalReviews} from './formal-review-store.js';
@@ -349,6 +350,16 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private taskLinkRecords(transaction:<T>(f:()=>T)=>T){return new TaskCandidateLinks(this.db,transaction,this.taskRecords(),id=>{const item=this.item(id);if(parse(item,'candidate').kind==='development-task')throw new Error('task_link_requires_individual_pr_candidate');const packet=this.packet(item.current_packet),e=this.packetEvidence(packet);return {...this.authorityItem(id),manifestSha256:packet.manifest_hash,verificationSha256:packet.report_hash,collection:e.manifest,verification:e.report};});}
   async refreshTaskLinkSource(id:string){this.taskLinks().configuration();const p=this.tasks().definition(id),source=await observeTaskLinkSource(p);this.transaction(()=>{this.taskRecords().observe(p,source.observation);this.taskLinkRecords(fn=>fn()).observe(source);});return source;}
   formalReviews(){return this.formalReviewRecords(fn=>this.transaction(fn));}
+  closeFormalReviewForSourceChange(id:string,sequence:number,observation:import('./event-source.js').EventSourceObservation,expectedMaterialSha256:string){
+    return this.transaction(()=>{
+      const events=this.eventRecords(fn=>fn()),profile=events.configurationFor(observation.pr);
+      if(events.observe(observation.pr,sequence,observation).archived)
+        throw new Error('formal_closeout_stale_candidate_unverified');
+      const closed=this.formalReviewRecords(fn=>fn()).closeUnstarted(id,undefined,{observation,profile,expectedMaterialSha256});
+      events.reconcilePackets([closed.item],{operation:id,item:closed.item,packet:closed.packet});
+      return closed;
+    });
+  }
   private formalReviewRecords(transaction:<T>(f:()=>T)=>T){return new FormalReviews(this.db,transaction,new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)),()=>this.resourceRecords(fn=>fn()),item=>this.authorityItem(item),(item,run)=>this.beginCurrent(item,run),id=>this.evaluateCurrent(id));}
   issueImplementations(){return this.issueImplementationRecords(fn=>this.transaction(fn));}
   implementationOwnerSnapshot(target:import('./implementation-owner-feedback.js').ImplementationOwnerTarget):import('./implementation-owner-feedback.js').ImplementationOwnerSnapshot{
@@ -982,12 +993,18 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         const candidateTest=!formal&&!implementation&&action.request.action==='test'&&action.request.payloadSha256&&this.candidateValidationRecords(fn=>fn()).handles(action)?this.candidateValidationRecords(fn=>fn()).resourceClaimGate(action,request):null;
         const test=!candidateTest&&!formal&&!implementation&&action.request.action==='test'&&action.request.payloadSha256?this.recompositionTestRecords(fn=>fn()).resourceClaimGate(action,request):null;
         const publication=!formal&&action.request.action==='publish'?this.publicationResourceClaimGate(action,request):null;
-        if(queueFormatVersion(this.db)>=20||receiver||test||candidateTest||publication){queueFeatureVersion(this.db);this.event('member_resource_claim_admitted','resource:'+resourceRequestHash(request),{operation:request.operation,requestSha256:resourceRequestHash(request),...(formal?{formalStageKey:formal.key,formalStageSha256:formal.planSha256,formalAuthorityIntent:formal.authorityIntent}:receiver?{receiverPlanSha256:receiver.planSha256,receiverAuthorityIntent:receiver.authorityIntent}:{}),...(test?{recompositionTestId:test.id,recompositionTestPlanSha256:test.planSha256}:{}),...(candidateTest?{candidateValidationId:candidateTest.id,candidateValidationRequestSha256:candidateTest.requestSha256}:{}),...(publication?{publicationBindingSha256:publication.bindingSha256}:{})});}
+        if(formal&&action.request.action==='test'&&action.request.payloadSha256)installRecompositionTestGuards(this.db);
+        if(queueFormatVersion(this.db)>=20||formal||receiver||test||candidateTest||publication){queueFeatureVersion(this.db);this.event('member_resource_claim_admitted','resource:'+resourceRequestHash(request),{operation:request.operation,requestSha256:resourceRequestHash(request),...(formal?{formalStageKey:formal.key,formalStageSha256:formal.planSha256,formalAuthorityIntent:formal.authorityIntent}:receiver?{receiverPlanSha256:receiver.planSha256,receiverAuthorityIntent:receiver.authorityIntent}:{}),...(test?{recompositionTestId:test.id,recompositionTestPlanSha256:test.planSha256}:{}),...(candidateTest?{candidateValidationId:candidateTest.id,candidateValidationRequestSha256:candidateTest.requestSha256}:{}),...(publication?{publicationBindingSha256:publication.bindingSha256}:{})});}
       }
     },(request,record,dispatch)=>{
       const action=a.reservedAction(request.authorityIntent);
       if(record.source==='verified_integration_candidate_test'||record.source==='verified_member_candidate_test'){const original=this.candidateValidationRecords(fn=>fn()).outcome(request.operation,action,'1970-01-01T00:00:00Z');if(original.source!==record.source||original.state!==record.outcome.state||hash(original.proof)!==record.outcome.evidenceSha256)throw new Error('candidate_validation_resource_outcome_changed');return;}
-      if(record.source==='verified_formal_review_capture'){const original=this.formalReviewRecords(fn=>fn()).outcome(request.operation,action,dispatch);if(original.state!==record.outcome.state||hash(original.proof)!==record.outcome.evidenceSha256)throw new Error('formal_resource_original_outcome_changed');if(dispatch&&action.request.action==='publish')this.event('publication_resource_result_admitted','resource:'+resourceRequestHash(request),{originalOperation:request.operation,outcomeSha256:record.outcomeSha256,formalSource:true});return;}
+      if(record.source==='verified_formal_review_capture'){
+        const formal=this.formalReviewRecords(fn=>fn()),original=formal.outcome(request.operation,action,dispatch);
+        if(dispatch&&formal.state(request.operation).candidateCancelling&&
+           !this.resourceRecords(fn=>fn()).currentHeldForCancellation(resourceRequestHash(request),request.operation,request.authorityIntent))
+          throw new Error('formal_original_resource_outcome_unknown');
+        if(original.state!==record.outcome.state||hash(original.proof)!==record.outcome.evidenceSha256)throw new Error('formal_resource_original_outcome_changed');if(dispatch&&action.request.action==='publish')this.event('publication_resource_result_admitted','resource:'+resourceRequestHash(request),{originalOperation:request.operation,outcomeSha256:record.outcomeSha256,formalSource:true});return;}
       if(record.source==='verified_overall_review_capture'){
         const original=this.overallForAction(request.operation,action.request.payloadSha256,action.requestId);if(!original)throw new Error('overall_original_action_binding_required');const proof=this.overallResourceOutcome(original,action,'1970-01-01T00:00:00Z');
         if(proof.state!==record.outcome.state||hash(proof.proof)!==record.outcome.evidenceSha256)throw new Error('overall_resource_original_outcome_changed');

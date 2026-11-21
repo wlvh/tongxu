@@ -152,6 +152,19 @@ export class AuthorityRecords {
     if(d.proposalSha256!==sha||d.kind!==d.proposal.kind||d.executionKind!==profile.executionKind||canonical(saved)!==canonical(checked.source))throw new Error('authority_recorded_source_index_changed');
     return {proposalSha256:sha,proposal:d.proposal,source:checked.source,executionKind:d.executionKind,...sharedAccountApprovalProjection(profile),originalBytesVerified:true,freshForAction:false};
   });}
+  inspectAdoptionRevocation(scopeId:string){
+    return this.transaction(()=>{
+      const latest=this.latestScope(scopeId);
+      if(!latest)return null;
+      const recorded=this.events('authority-decision:'+latest.proposalSha256,'authority_revoked').find(e=>e.data.decision===latest.proposalSha256);
+      if(!recorded)return null;
+      const adoption=this.inspectRecordedDecision(latest.proposalSha256),revocation=this.inspectRecordedDecision(recorded.data.revocation);
+      if(adoption.proposal.kind!=='adopt_scope'||adoption.proposal.scopeId!==scopeId||
+         adoption.proposal.scopeVersion!==latest.scopeVersion||revocation.proposal.kind!=='revoke'||
+         revocation.proposal.decision!==adoption.proposalSha256)throw new Error('authority_recorded_revocation_changed');
+      return {latestAdoption:adoption.proposalSha256,revocation:revocation.proposalSha256,revocationSource:revocation.source.sourceUrl};
+    });
+  }
   private decision(sha:string){const e=this.events('authority-decision:'+sha,'authority_decision_applied')[0];if(!e)throw new Error('verified_owner_decision_missing');return {...e.data,proposal:this.prepared(sha).proposal};}
   private revoked(sha:string){return this.all('authority_revoked').some(e=>e.data.decision===sha);}
   private latestScope(id:string){return this.events('authority-scope:'+id,'authority_scope_adopted').at(-1)?.data??null;}

@@ -13,6 +13,8 @@ import {checkCapture} from './live-process.js';
 import {exactKeys,isAuthorityDigest,safeRelativePath} from './authority-contract.js';
 import {messageId} from './message-contract.js';
 import {readEventSource,eventMaterialHash,type EventSourceObservation} from './event-source.js';
+import {resourceAction} from './resource-claims.js';
+import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {PublicationHttp} from './publication-http.js';
 import {assemblePromptSet} from './role-prompts.js';
 import {captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationEvidence} from './ai-settings.js';
@@ -69,7 +71,7 @@ export class FormalReviewControls{
  }
  private entry(id:string){const f=this.entries.find(f=>f.entry.id===id);if(!f)throw new Error('formal_entry_not_selected');return f;}
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
- private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0;return {id:s.request.id,operation:s.operation,entry:s.request.entry,round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,phase:r?.status??s.phase,detail:s.detail,stopped:s.stopped,controllerActive:this.active.has(s.operation),ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,canCloseUnstarted:s.canCheckUnstarted&&!this.active.has(s.operation)&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId}:{})})),newModelInputs:0};}
+ private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0;return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,phase:r?.status??s.phase,detail:s.detail,stopped:s.stopped,controllerActive:this.active.has(s.operation),ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,canCloseUnstarted:s.canCheckUnstarted&&!this.active.has(s.operation)&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId}:{})})),newModelInputs:0};}
  private async currentView(s:Row){
   if(s.terminal?.result.status==='pass'&&s.request.material?.sourceEvidence?.adoptedProjectSupplements?.length){
    try{
@@ -80,7 +82,17 @@ export class FormalReviewControls{
   }
   return s;
  }
- async state(){return Promise.all(this.entries.map(async({entry,source})=>{const q=await QueueStore.open(source.store);try{return {id:entry.id,source:source.id,queue:hash(canonical(['formal-review-queue',q.directory])),issue:entry.issue,...(entry.workflowContract?{workflowContract:entry.workflowContract}:{}),requests:await Promise.all(q.formalReviews().forEntry(entry.id).map(async s=>this.public(await this.currentView(s))))};}finally{q.close();}}));}
+ async state(){return Promise.all(this.entries.map(async({entry,source})=>{
+  const q=await QueueStore.open(source.store);
+  try{
+   const all=q.formalReviews().forEntry(entry.id,true),parents=all.filter(s=>s.request.entry===entry.id);
+   const verifiers=all.filter(s=>s.request.candidateMaterialOnly&&
+     parents.some(parent=>parent.operation===s.request.previousOperation)&&(s.holdsTarget||s.terminal?.result.status==='closed_unstarted'));
+   return {id:entry.id,source:source.id,queue:hash(canonical(['formal-review-queue',q.directory])),issue:entry.issue,
+     ...(entry.workflowContract?{workflowContract:entry.workflowContract}:{}),
+     requests:await Promise.all([...parents,...verifiers].map(async s=>this.public(await this.currentView(s))))};
+  }finally{q.close();}
+ }));}
  async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string):Promise<WorkflowActivationEvidence|null>{
   await this.catalog();
   for(const {entry,source} of this.entries){
@@ -562,35 +574,95 @@ export class FormalReviewControls{
      return binding?this.checkCombination(binding):()=>{};
     }:undefined);
  }
- async closeUnstarted(id:string,operation:string){
-  if(this.active.has(operation)||this.hosts.has(operation))throw new Error('formal_closeout_original_effect_unverified');
-  const {entry,source}=this.entry(id),q=await QueueStore.open(source.store);
-  try{return await withQueueRepairLock(source.store,operation,async()=>{
-   const records=q.formalReviews(),state=records.state(operation),request=state.request as FormalFrozenRequest;
-   if(request.entry!==id)throw new Error('formal_entry_not_selected');
-   if(state.terminal?.result.status==='closed_unstarted')return this.public(state);
-   if(this.active.has(operation)||this.hosts.has(operation)||!state.canCheckUnstarted)
-    throw new Error('formal_closeout_original_effect_unverified');
-   await this.catalog();
+ private selectedReview(records:ReturnType<QueueStore['formalReviews']>,id:string,state:Row){
+  if(state.request.entry===id&&!state.request.candidateMaterialOnly)return state;
+  if(state.request.candidateMaterialOnly&&state.request.entry===id+':candidate-material'){
+   const parent=records.state(state.request.previousOperation);
+   if(parent.request.entry===id&&!parent.request.candidateMaterialOnly)return parent;
+  }
+  throw new Error('formal_entry_not_selected');
+ }
+ private async closeCandidateVerifier(q:QueueStore,entry:FormalEntry,source:Source,state:Row,parent:Row){
+  const records=q.formalReviews(),request=state.request;
+  let stale:Row|undefined,planBytes:Buffer|undefined;
+  if(!state.candidateCancelling){
+   planBytes=await regular(entry.repair.testPlan);
+   if(hash(planBytes)!==entry.repair.testPlanSha256)throw new Error('formal_next_test_plan_changed');
    const live=await this.read(entry,source),{repository,pr,H,B,target}=request.candidate;
    if(live.candidate.repository!==repository||live.candidate.pr!==pr||
       live.issue.number!==request.material.issue.number||live.issue.url!==request.material.issue.url)
     throw new Error('formal_closeout_stale_candidate_unverified');
-   let reason:'formal_candidate_or_requirements_changed'|'project_work_integration_preview_changed'|undefined='formal_candidate_or_requirements_changed';
-   if(live.candidate.H===H&&live.candidate.B===B&&live.candidate.target===target&&hash(live.issue.body)===hash(request.material.issue.body)){
-    reason=undefined;
-    if(!records.closeoutStaleness(operation)){
-     const binding=await this.combination(q,state);
+   if(live.candidate.H!==H||live.candidate.B!==B||live.candidate.target!==target||hash(live.issue.body)!==hash(request.material.issue.body))
+    stale={reason:'formal_candidate_or_requirements_changed',candidate:live.candidate,issueBodySha256:hash(live.issue.body)};
+   else{
+    stale=records.closeoutStaleness(state.operation)??undefined;
+    if(!stale){
+     const binding=await this.combination(q,parent);
      if(binding)try{(await this.checkCombination(binding))();}
      catch(error){
       if((error as Error).message!=='project_work_integration_preview_changed')throw error;
-      reason='project_work_integration_preview_changed';
+      stale={reason:'project_work_integration_preview_changed',originalCombination:binding};
      }
     }
    }
-   return this.public(records.closeUnstarted(operation,reason));
-  });}finally{q.close();}
+  }
+  const pending=records.startCandidateCloseout(state.operation,parent.operation,planBytes,stale);
+  for(const resource of (pending.stages[0]?.stage.resources??[]) as ResourceRequest[]){
+   const id=resourceRequestHash(resource),resourceState=q.resources().preparedStatus(id);
+   if(!resourceState||q.resources().settledOutcome(id))continue;
+   await resourceAction(q.directory,id,'lookup','background');
+   if(q.resources().currentHeldForCancellation(id,state.operation,resource.authorityIntent))
+    await resourceAction(q.directory,id,'record-result','background');
+  }
+  return this.public(records.finishCandidateCloseout(state.operation));
  }
+ async closeUnstarted(id:string,operation:string){
+  if(this.active.has(operation)||this.hosts.has(operation))throw new Error('formal_closeout_original_effect_unverified');
+  const {entry,source}=this.entry(id),q=await QueueStore.open(source.store);
+  try{
+   const records=q.formalReviews(),selected=this.selectedReview(records,id,records.state(operation));
+   return await withQueueRepairLock(source.store,selected.operation,async()=>{
+    const state=records.state(operation),request=state.request as FormalFrozenRequest;
+    if(state.terminal?.result.status==='closed_unstarted')return this.public(state);
+    if(this.active.has(operation)||this.hosts.has(operation)||!state.canCheckUnstarted)
+     throw new Error('formal_closeout_original_effect_unverified');
+    await this.catalog();
+    if(selected.operation!==operation)return this.closeCandidateVerifier(q,entry,source,state,records.state(selected.operation));
+    const live=await this.read(entry,source),{repository,pr,H,B,target}=request.candidate;
+    if(live.candidate.repository!==repository||live.candidate.pr!==pr||
+       live.issue.number!==request.material.issue.number||live.issue.url!==request.material.issue.url)
+     throw new Error('formal_closeout_stale_candidate_unverified');
+    let reason:'formal_candidate_or_requirements_changed'|'project_work_integration_preview_changed'|undefined='formal_candidate_or_requirements_changed';
+    if(live.candidate.H===H&&live.candidate.B===B&&live.candidate.target===target&&hash(live.issue.body)===hash(request.material.issue.body)){
+     reason=undefined;
+     const originalMaterial=(request.material.sourceEvidence as Row)?.materialSha256;
+     const currentMaterial=(live.evidence as Row)?.materialSha256;
+     if(isAuthorityDigest(originalMaterial)&&isAuthorityDigest(currentMaterial)&&originalMaterial!==currentMaterial){
+      const events=q.events(),profile=events.configurationFor(pr),directory=join(source.store,'source-poll-'+pr+'-'+randomUUID());
+      const poll=events.beginPoll(pr,directory,true);
+      if(!poll.started)throw new Error('formal_closeout_stale_candidate_unverified');
+      try{
+       const observation=await readEventSource(profile,pr,directory,poll.knownPublished);
+       return this.public(q.closeFormalReviewForSourceChange(operation,poll.sequence,observation,currentMaterial));
+      }catch(error){
+       events.problem(pr,poll.sequence,(error as Error).message);
+       throw error;
+      }
+     }
+     if(!records.closeoutStaleness(operation)){
+      const binding=await this.combination(q,state);
+      if(binding)try{(await this.checkCombination(binding))();}
+      catch(error){
+       if((error as Error).message!=='project_work_integration_preview_changed')throw error;
+       reason='project_work_integration_preview_changed';
+      }
+     }
+    }
+    return this.public(records.closeUnstarted(operation,reason));
+   });
+  }finally{q.close();}
+ }
+
  async replaceEndedDual(id:string,operation:string,round:number){
    if(!Number.isSafeInteger(round)||this.active.has(operation)||this.hosts.has(operation))throw new Error('formal_dual_replacement_not_verified');
    const {entry,source}=this.entry(id),q=await QueueStore.open(source.store);
@@ -633,7 +705,7 @@ export class FormalReviewControls{
    }
   }
  }
- async report(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=await this.currentView(q.formalReviews().state(operation));if(s.request.entry!==id)throw new Error('formal_entry_not_selected');return {...this.public(s),material:s.request.material,prompts:s.request.prompts,...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),fullStages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,proof:s.returned?.proof??null})),result:s.terminal?.result??null,...(s.replacement?{replacement:s.replacement}:{}),originalsRetained:true};}finally{q.close();}}
+ async report(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=await this.currentView(q.formalReviews().state(operation));this.selectedReview(q.formalReviews(),id,s);return {...this.public(s),material:s.request.material,prompts:s.request.prompts,...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),fullStages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,proof:s.returned?.proof??null})),result:s.terminal?.result??null,...(s.replacement?{replacement:s.replacement}:{}),originalsRetained:true};}finally{q.close();}}
  async stop(id:string,operation:string,project:Pick<FormalWorkbenchProject,'account'|'repository'>|undefined=this.workbenchProject,legacyProject?:FormalWorkbenchProject){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=q.formalReviews().state(operation);if(s.request.entry!==id)throw new Error('formal_entry_not_selected');
   // New project requests retain their verified identity in the original blob,
   // so cleanup survives a cold/offline page. Old inputs stay immutable and need
@@ -651,8 +723,10 @@ export class FormalReviewControls{
   for(const {entry,source} of this.entries){
    const q=await QueueStore.open(source.store);
    let previous:Row[];
-   try{previous=q.formalReviews().forEntry(entry.id);}finally{q.close();}
-   for(const old of previous.filter(s=>!s.stopped&&s.terminal?.result.status==='awaiting_publication'&&!previous.some(n=>n.request.previousOperation===s.operation))){
+   try{previous=q.formalReviews().forEntry(entry.id,true);}finally{q.close();}
+   for(const old of previous.filter(s=>!s.stopped&&s.terminal?.result.status==='awaiting_publication'&&
+     !previous.some(n=>n.request.previousOperation===s.operation&&
+       (!n.request.candidateMaterialOnly||n.candidateCancelling||n.terminal?.result.status==='closed_unstarted')))){
     if(!explicit){
      const used=this.automaticChecks.get(old.operation)??0;
      if(used>=automaticCheckLimit)continue;

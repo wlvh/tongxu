@@ -78,3 +78,32 @@ test('formal automatic exhaustion shows its limit and leaves the manual check us
  assert.equal(f.calls.length,1);assert.match(f.calls[0].path,/registered\/check$/);
  f.calls[0].resolve({ok:true,json:async()=>({})});await action;
 });
+
+test('a stale verifier is visible and its closeout addresses the verifier through the parent entry',async()=>{
+ type Element={tag:string;textContent:string;children:Element[];disabled:boolean;onclick?:()=>Promise<void>;append:(...children:Element[])=>void};
+ const element=(tag:string,text=''):Element=>({tag,textContent:text,children:[],disabled:false,
+   append(...children:Element[]){this.children.push(...children);}});
+ const candidate={H:'a'.repeat(40),B:'b'.repeat(40),repository:'fixture/reception',pr:1,target:'main'};
+ const parent={operation:'review',phase:'awaiting_publication',stopped:false,round:1,candidate};
+ const verifier={operation:'verifier',previousOperation:'review',phase:'prepared',stopped:false,round:2,candidate,
+   holdsTarget:true,canCloseUnstarted:true,candidateMaterialOnly:true};
+ const entry={id:'registered',source:'source',queue:'the-queue',requests:[parent,verifier]};
+ const f=await ui({el:element,append:(node:Element,...children:Element[])=>{node.append(...children);return node;},
+   api:async()=>({available:true,entries:[entry]})});
+ await f.run('loadFormalReviews()');
+ const panel=f.run("formalReviewPanel('source')") as Element,nodes:Element[]=[];
+ const visit=(node:Element)=>{nodes.push(node);node.children.forEach(visit);};visit(panel);
+ assert.match(nodes.map(n=>n.textContent).join('\n'),/新候选验证待核对/);
+ assert.equal(nodes.find(n=>n.textContent==='启动正式审核')?.disabled,true);
+ assert.ok(nodes.some(n=>n.textContent==='核对已发布的新候选'));
+ const close=nodes.find(n=>n.textContent==='核实并结清未启动的过期验证');
+ assert.ok(close?.onclick);
+ const action=close.onclick();
+ assert.match(f.calls[0].path,/registered\/close-unstarted$/);
+ assert.deepEqual(JSON.parse(f.calls[0].options.body),{operation:'verifier'});
+ Object.assign(verifier,{phase:'closed_unstarted',holdsTarget:false,canCloseUnstarted:false});
+ f.calls[0].resolve({ok:true,json:async()=>({})});await action;
+ nodes.length=0;visit(f.run("formalReviewPanel('source')"));
+ assert.equal(nodes.find(n=>n.textContent==='启动正式审核')?.disabled,false);
+ assert.equal(nodes.some(n=>n.textContent==='核对已发布的新候选'),false);
+});
