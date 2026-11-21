@@ -6,10 +6,10 @@ import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workf
 import {BoundedCodexSession,projectIssueDraftSchema,readRepairSession} from './repair-native.js';
 import {checkAcpSessionEvents,ExtraCliSession,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
 import {checkCapture} from './live-process.js';
-import {formalReviewSchema,validateFormalReview,type FormalReview} from './formal-review-contract.js';
+import {formalMaterialPageTurns,formalReviewSchema,validateFormalReview,type FormalReview} from './formal-review-contract.js';
 import {writeFixed} from './project-work-runtime.js';
 import {safeRelativePath} from './authority-contract.js';
-import {readFormalSource} from './formal-review-material.js';
+import {continueReviewPages,readFormalSource,reviewPageProtocol,type ReviewPages} from './formal-review-material.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
 import type {IssueProposalAssociation} from './project-work-store.js';
@@ -19,7 +19,7 @@ export type ReviewMaterial={work:string;repository:string;issue:{number:number;b
   association?:IssueProposalAssociation;
   revision?:IssueRevisionContext;
   integration?:{previousWorkHead:string;originalBase:string;base:string;tree:string;target:string;diff:string;baseChanges:string;
-    registeredTests:unknown;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>};
+    registeredTests:unknown;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>;reviewPages?:ReviewPages};
   additionalSources?:Awaited<ReturnType<typeof readFormalSource>>[]};
 type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:AIRuntimeChoice;executionKind:'fixture'|'native_capture';verdictProtocol?:1;integrationObjects?:string};
 const subject=(m:ReviewMaterial)=>({kind:'local-git' as const,repository:m.integration?'local/project-integration-review':'local/project-issue-review',pr:null,
@@ -29,10 +29,15 @@ const verdictProtocol={PASS:'Return PASS only with an empty coverageGaps and own
 const envelope=(request:ReviewRequest,peer:unknown,material=request.material)=>{
   return canonical({material,reviewedInputSha256:hash(canonical(material)),peer,responseShape:formalReviewSchema,
     ...(request.verdictProtocol===1?{verdictProtocol}:{}),
-    ...(request.integrationObjects?{sourceLookup:peer===null?
+    ...reviewPageProtocol(material.integration?.reviewPages),
+    ...(request.integrationObjects&&!material.integration?.reviewPages?{sourceLookup:peer===null?
       'During this initial review, request missing exact-candidate source with coverageGaps entries source:<repository-relative file path>. Use REWORK_REQUIRED while material is missing. The host may supply requested Git blobs to both original reviewers for their exchange.':
       'Inspect any additionalSources at the same candidate. Reassess the prior coverage gaps against the actual text. Keep any remaining gap open.'}:{})});
 };
+const integrationPageInput=(request:ReviewRequest,page:unknown)=>canonical({
+  material:{head:request.material.head},reviewedInputSha256:hash(canonical(request.material)),page,responseShape:formalReviewSchema,
+  ...reviewPageProtocol(request.material.integration?.reviewPages)
+});
 const read=async(directory:string,name:string)=>regular(join(directory,name),16*1024*1024);
 export async function recordedIssueReviewMaterial(directory:string){
   return (JSON.parse((await read(directory,'request.json')).toString()) as ReviewRequest).material;
@@ -116,7 +121,8 @@ async function peerCapture(directory:string,request:ReviewRequest){
       request.peer.effort!==null&&observed.thinkingEffort!==request.peer.effort)throw new Error('project_issue_review_peer_binding_changed');
   }
   const prompts=sent.filter(item=>item.method==='session/prompt');
-  if(typeof sessionId!=='string'||!sessionId||exit.code!==0||exit.signal!==null||prompts.length!==2||boundaries.length!==2)throw new Error('project_issue_review_peer_incomplete');
+  const maxTurns=request.material.integration?.reviewPages?formalMaterialPageTurns+2:2;
+  if(typeof sessionId!=='string'||!sessionId||exit.code!==0||exit.signal!==null||prompts.length<2||prompts.length>maxTurns||boundaries.length!==prompts.length)throw new Error('project_issue_review_peer_incomplete');
   checkAcpSessionEvents(received,sessionId);
   let previous=-1;
   const turns=prompts.map((prompt,index)=>{
@@ -144,17 +150,33 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
     const [gpt,kimi]=await Promise.all([readRepairSession(join(directory,'correctness')),peerCapture(join(directory,'minimality'),request)]);
     const inputs=JSON.parse((await read(join(directory,'correctness'),'inputs.json')).toString());
     const wire=rows(await read(join(directory,'correctness'),'stdin.ndjson')),starts=wire.filter(m=>m.method==='thread/start'),turns=wire.filter(m=>m.method==='turn/start');
-    if(starts.length!==1||starts[0].params.baseInstructions!==request.correctness.system||turns.length!==2||
+    const pages=material.integration?.reviewPages,maxTurns=pages?formalMaterialPageTurns+2:2;
+    if(starts.length!==1||starts[0].params.baseInstructions!==request.correctness.system||turns.length<2||turns.length>maxTurns||
       turns.some((turn,index)=>canonical(turn.params.input)!==canonical([{type:'text',text:inputs[index]?.input}])||
         canonical(turn.params.outputSchema)!==canonical(formalReviewSchema)))throw new Error('project_issue_review_binding_changed');
     if(gpt.binding.run!==directory||gpt.binding.inputManifestSha256!==hash(canonical(request))||gpt.binding.role!=='reviewer'||gpt.binding.sourceKind!==request.executionKind||
-      canonical(gpt.binding.candidate)!==canonical(subject(material))||gpt.turns.length!==2||inputs.length!==2||
+      !!gpt.binding.formalMaterialPaging!==!!pages||canonical(gpt.binding.candidate)!==canonical(subject(material))||gpt.turns.length!==turns.length||inputs.length!==turns.length||
       inputs.some((input:any)=>canonical(input.schema)!==canonical(formalReviewSchema))||gpt.binding.sessionId===kimi.sessionId)throw new Error('project_issue_review_binding_changed');
-    const originalCorrectness=parse(gpt.turns[0]!.final!.text,material),originalMinimality=parse(kimi.turns[0]!.final,material);
-    const reviewed=request.integrationObjects?await exchangeSources(directory,request,requestedPaths(originalCorrectness,originalMinimality),false):material;
-    if(inputs[0].input!==envelope(request,null)||kimi.turns[0]!.input!==inputs[0].input||
-      inputs[1].input!==envelope(request,originalMinimality,reviewed)||kimi.turns[1]!.input!==envelope(request,originalCorrectness,reviewed))throw new Error('project_issue_review_exchange_changed');
-    const correctness=parse(gpt.turns[1]!.final!.text,reviewed),minimality=parse(kimi.turns[1]!.final,reviewed);
+    if(inputs[0].input!==envelope(request,null)||kimi.turns[0]!.input!==inputs[0].input)
+      throw new Error('project_issue_review_exchange_changed');
+    let originalCorrectness=parse(gpt.turns[0]!.final!.text,material),originalMinimality=parse(kimi.turns[0]!.final,material);
+    let a=1,b=1;
+    if(pages){
+      if(!request.integrationObjects)throw new Error('project_integration_review_sources_changed');
+      originalCorrectness=await continueReviewPages(request.integrationObjects,material.head,pages,originalCorrectness,async page=>{
+        if(inputs[a]?.input!==integrationPageInput(request,page))throw new Error('project_integration_review_sources_changed');
+        return parse(gpt.turns[a++]!.final!.text,material);
+      });
+      originalMinimality=await continueReviewPages(request.integrationObjects,material.head,pages,originalMinimality,async page=>{
+        if(kimi.turns[b]?.input!==integrationPageInput(request,page))throw new Error('project_integration_review_sources_changed');
+        return parse(kimi.turns[b++]!.final,material);
+      });
+    }
+    const reviewed=request.integrationObjects&&!pages?await exchangeSources(directory,request,requestedPaths(originalCorrectness,originalMinimality),false):material;
+    if(a+1!==inputs.length||b+1!==kimi.turns.length||
+      inputs[a].input!==envelope(request,originalMinimality,reviewed)||kimi.turns[b]!.input!==envelope(request,originalCorrectness,reviewed))
+      throw new Error('project_issue_review_exchange_changed');
+    const correctness=parse(gpt.turns[a]!.final!.text,reviewed),minimality=parse(kimi.turns[b]!.final,reviewed);
     return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,
       approved:correctness.verdict==='PASS'&&minimality.verdict==='PASS',executionKind:request.executionKind,
       correctness:{sessionId:gpt.binding.sessionId,initial:originalCorrectness,exchanged:correctness},
@@ -184,7 +206,8 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
       arrangementSource:material.integration?'Read-only dual review of the local tested combination':
         'Read-only formal review of the exact published Issue and its acceptance plan',
       disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
-      timeoutMs:config.timeoutMs,executionKind:request.executionKind,beforeTurn:verify,beforeSendSync:admit
+      timeoutMs:config.timeoutMs,executionKind:request.executionKind,beforeTurn:verify,beforeSendSync:admit,
+      ...(material.integration?.reviewPages?{formalMaterialPaging:true as const}:{})
     });
     onSession(gpt);
     kimi=await ExtraCliSession.open('kimi',peer.executable,join(directory,'minimality'),minimality.system,request.executionKind==='fixture');
@@ -192,9 +215,18 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
     await kimi.select({model:peer.model,effort:peer.effort});
     const check=(result:unknown)=>validateFormalReview(result,material.head,hash(canonical(material)));
     const initial=envelope(request,null);
-    const a=check(await gpt.turn(initial,candidate,formalReviewSchema));
-    const b=parse((await kimi.prompt(initial,config.timeoutMs,admit,verify)).final,material);
-    const reviewed=integrationObjects?await exchangeSources(directory,request,requestedPaths(a,b),true):material;
+    let a=check(await gpt.turn(initial,candidate,formalReviewSchema));
+    let b=parse((await kimi.prompt(initial,config.timeoutMs,admit,verify)).final,material);
+    const pages=material.integration?.reviewPages;
+    if(pages){
+      if(!integrationObjects)throw new Error('project_integration_review_sources_changed');
+      const [correctness,impact]=[gpt,kimi];
+      a=await continueReviewPages(integrationObjects,material.head,pages,a,async page=>
+        check(await correctness.turn(integrationPageInput(request,page),candidate,formalReviewSchema)));
+      b=await continueReviewPages(integrationObjects,material.head,pages,b,async page=>
+        parse((await impact.prompt(integrationPageInput(request,page),config.timeoutMs,admit,verify)).final,material));
+    }
+    const reviewed=integrationObjects&&!pages?await exchangeSources(directory,request,requestedPaths(a,b),true):material;
     validateFormalReview(await gpt.turn(envelope(request,b,reviewed),candidate,formalReviewSchema),reviewed.head,hash(canonical(reviewed)));
     parse((await kimi.prompt(envelope(request,a,reviewed),config.timeoutMs,admit,verify)).final,reviewed);
   }catch(error){

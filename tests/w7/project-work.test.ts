@@ -19,7 +19,7 @@ import {ProjectWorkOwner} from '../../src/project-work-owner.js';
 import {parseWorkProposal} from '../../src/project-work-contract.js';
 import {workPreparationSchema,workPreparationInstructions,workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3,workPreparationVersion,parseWorkPreparationOutput} from '../../src/project-work-contract.js';
 import {preparationInputBytes,previousPreparationContext} from '../../src/project-work-preparation.js';
-import {verifyRepositoryPath,receiveWorkResult} from '../../src/project-work-runtime.js';
+import {verifyRepositoryPath,receiveWorkResult,publishWorkIssueRevision} from '../../src/project-work-runtime.js';
 import {repositoryFiles,repositoryFile,checkWorkMaterial} from '../../src/project-work-preparation.js';
 import type {ProjectChatScope} from '../../src/project-chat.js';
 import {captureWorkBilling,sealWorkCurrent,assertWorkCurrent,assertCurrentAttemptEnded} from '../../src/project-work-current.js';
@@ -179,6 +179,61 @@ test('an unresolved revision reservation survives reopening and refuses another 
   assert.equal(f.store.list(scope).length,1);
   assert.deepEqual(other.pendingIssueRevision(scope,original.issue.number),{work:original.id,value});
 });
+test('abandoned Issue publication remains saved and releases only its own pending slot',async t=>{
+  const fresh=openingDraft(),remote={...fresh.issue,githubIssue:{id:20201,authorId:scope.account.id,createdAt:new Date().toISOString()}};
+  const f=await openingFixture(t,async()=>remote);
+  const first=randomUUID(),second=randomUUID(),H='a'.repeat(40);
+  f.store.registerIssueProposal(scope,first,'Original abandoned draft goal',H);
+  f.store.sealIssueProposal(scope,first,fresh.issue.bodySha256);
+  f.store.registerIssueProposal(scope,second,'Next draft goal',H);
+  f.store.beginIssuePublication(scope,first);
+  await assert.rejects(f.work.create(scope,openingRequest(fresh)),/project_issue_proposal_association_required/);
+  assert.throws(()=>f.store.beginIssuePublication(scope,second),/project_issue_publication_already_registered/);
+  assert.deepEqual(await f.work.abandonIssuePublication(scope,{requestId:first}),{publicationAbandoned:true});
+  const reopened=await ProjectWorkStore.open(f.root);t.after(()=>reopened.close());
+  assert.equal(reopened.issuePublicationAbandoned(scope,first),true);
+  assert.equal(reopened.issueProposal(scope,first)?.goal,'Original abandoned draft goal');
+  assert.equal(reopened.publishedIssueForProposal(scope,first),null);
+  assert.equal((await f.work.create(scope,openingRequest(fresh))).issueReviewRequired,undefined);
+  reopened.beginIssuePublication(scope,second);
+  await f.work.abandonIssuePublication(scope,{requestId:first});
+  assert.equal(reopened.pendingIssuePublication(scope)?.proposal,second);
+});
+
+test('an explicit Issue revision retry sends once after a final read failure and preserves the original intent',async t=>{
+  const root=await mkdtemp(join(tmpdir(),'tongxu-revision-dispatch-'));t.after(()=>rm(root,{recursive:true,force:true}));
+  const trace=join(root,'patches'),readback=join(root,'body'),binary=join(root,'fixture-gh.mjs');
+  const script=String.raw`#!${process.execPath}
+import {appendFileSync,readFileSync,writeFileSync} from 'node:fs';
+if(process.argv.includes('PATCH')){
+  appendFileSync(${JSON.stringify(trace)},'PATCH\n');
+  writeFileSync(${JSON.stringify(readback)},JSON.parse(readFileSync(process.argv.at(-1),'utf8')).body);
+  process.exit(17);
+}
+console.log('{"id":7}');
+`;
+  await writeFile(binary,script,{mode:0o700});
+  await writeFile(readback,'old');
+  const profile={repository:'fixture/project',issue:1,ownerId:7,executorId:7,ghExecutable:binary,ghSha256:hash(script),sharedAccountApproval:true} as any;
+  const intent=join(root,'publish-intent.json'),fence=join(root,'publish-dispatch.json');
+  let fail=true;
+  const read=async()=>{
+    if(fail&&await exists(intent)){fail=false;throw new Error('fixture_final_read_failed');}
+    return readFile(readback,'utf8');
+  };
+  const publish=()=>publishWorkIssueRevision(profile,root,'old','new',read,()=>{});
+  await assert.rejects(publish(),/fixture_final_read_failed/);
+  const original=await readFile(intent);
+  assert.equal(await exists(fence),false);assert.equal(await exists(trace),false);
+  await publish();await publish();
+  assert.equal(await readFile(trace,'utf8'),'PATCH\n');
+  assert.deepEqual(await readFile(intent),original);
+  assert.equal(JSON.parse(await readFile(fence,'utf8')).intentSha256,hash(original));
+  await writeFile(readback,'old');
+  await assert.rejects(publish(),/project_issue_revision_send_unknown/);
+  assert.equal(await readFile(trace,'utf8'),'PATCH\n');
+});
+
 for(const stage of ['delivered','cancelled','no_change'])test('ordinary opening retains the newest '+stage+' work and its goal in both lookup layers',async t=>{
   const f=await openingFixture(t),older=openingDraft(),original=openingDraft(stage);f.store.create(scope,older);f.store.create(scope,original);
   for(let i=0;i<2;i++)assert.deepEqual(await f.work.create(scope,{...openingRequest(original),goal:'unprepared words must not overwrite the saved goal'}),original);

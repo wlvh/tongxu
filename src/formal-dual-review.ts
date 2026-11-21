@@ -1,4 +1,5 @@
 import {join} from 'node:path';
+import {continueReviewPages,reviewPageProtocol} from './formal-review-material.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
@@ -75,7 +76,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
         scopeSource:config.scopeSource,arrangementSource:'Formal review with the original reviewer retained through verification and authorized repair',
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
-        timeoutMs:config.timeoutMs,executionKind:kind,projectRepair:true,
+        timeoutMs:config.timeoutMs,executionKind:kind,projectRepair:true,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
         gate:{
           check:async()=>{await host.refresh(host.activeStage());},
           call:async(p,before)=>host.activeStage().role==='fix'?(await host.factGate()).call(p,before):readonly.call(p,before)
@@ -124,7 +125,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     return {report,sessionId};
   };
   const parseReview=(value:unknown)=>validateFormalReview(value,candidate.H,material.sha256);
-  const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema});
+  const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,...reviewPageProtocol(material.reviewPages)});
   const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),16*1024*1024)] as const)));
   const captureFiles=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json'];
   const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-'));
@@ -157,7 +158,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     await host.closeDual();
     const openai=laneDirectory('correctness');
     const completed=await readRepairSession(openai),conclusion=completed.turns.at(-1)?.final;
-    if(!conclusion||canonical(parseReview(JSON.parse(conclusion.text)))!==canonical(extra.review))throw new Error('formal_dual_terminal_capture_changed');
+    if(!!completed.binding.formalMaterialPaging!==!!material.reviewPages||!conclusion||canonical(parseReview(JSON.parse(conclusion.text)))!==canonical(extra.review))throw new Error('formal_dual_terminal_capture_changed');
     const [a,{parts:b}]=await Promise.all([capture(openai,captureFiles),closedPeer()]);
     delete b['process.json'];
     const refs=(parts:Record<string,Buffer>)=>Object.fromEntries(Object.entries(parts).map(([name,bytes])=>[name,hash(bytes)]));
@@ -175,7 +176,16 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const firstInput=reviewFor('independent-initial',null);
     const first=await capturePrompt('correctness-initial',firstInput,formalReviewSchema);
     const second=await captureImpact('impact-initial',firstInput,parseReview);
-    const correctness=parseReview(first.report),impact=parseReview(second.report);
+    let correctness=parseReview(first.report),impact=parseReview(second.report);
+    if(material.reviewPages){
+      const pages=material.reviewPages,objects=host.request.project.objects;
+      const pageInput=(page:unknown)=>jsonInput({phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
+        page,responseShape:formalReviewSchema,...reviewPageProtocol(pages)});
+      correctness=await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
+        parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema)).report));
+      impact=await continueReviewPages(objects,source.H,pages,impact,async(page,index)=>
+        parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview)).report));
+    }
     const exchangedCorrectness=await capturePrompt('correctness-exchange',reviewFor('initial-report-exchange',impact),formalReviewSchema);
     const exchangedImpact=await captureImpact('impact-exchange',reviewFor('initial-report-exchange',correctness),parseReview);
     if(first.sessionId!==exchangedCorrectness.sessionId||second.sessionId!==exchangedImpact.sessionId)throw new Error('formal_original_reviewer_context_changed');

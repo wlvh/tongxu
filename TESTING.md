@@ -170,3 +170,5 @@ V4准备沿`tests/w5/implementation-native-profile.test.ts`核手写raw JSON正�
 过期与已结束只读超时恢复沿原 `project-repair` fixtures：旧准备宿主重核零模型／零thread，固定时限和真实元数据；已知健康失败或专用严格只读失败先结清准确原claim与lease历史，同work唯一干净H0后继request/Grant0。覆盖显式新check保留raw-index拒绝、GET不换签、语义flags／坏wire／noop replace永久拒绝、terminal/release/check崩溃冷续、后继0成功及再次失败、普通prepare/repair0拒绝和成功后原补充。模型与Owner为协议程序；Git、HTTP、SQLite和登记Docker实际执行。
 
 `w7/ai-settings` 和 first-use implementer 场景核独立Codex实施角色、中央OwnerIssue合法来源、本项目snapshot→request/plan/manifest→Native实际model-choice、旧无字段默认以及后改偏好不重绑。`w5/repair-edits` 与 first-use literal edits 核UTF-8/BOM、字面唯一匹配及重叠／边界／XOR拒绝、原原子写和最后fence、原p与完整before/after、合成大文件小wire的真实Docker H1／cold／修正／补充。新profile和旧默认精确分派；官方CLI schema接受smoke只建独立thread后close、0turn，不能替代真实产品模型验收。
+
+本轮定向回归由 `formal-review-material` 和 `formal-workbench` 使用 #137 的真实基础与候选 Git 对象，核完整差异、变更大文件、两个原会话线上的分段和组合读回。实际 Git，模型为协议样例。Issue 的正常 HTTP 场景覆盖关闭未提交草案后另开 Issue、旧工作核回原目标、最后读回失败后同一意图只发送一次以及响应丢失后的 I1 冷读。保留移动的单元和 HTTP 场景覆盖项目上限内的大文件、确切差异、重开及原文件变化时的证据待核。

@@ -31,13 +31,18 @@ export class ProjectWorkStore{
       CREATE TABLE IF NOT EXISTS development(project TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS issue_proposals(project TEXT NOT NULL,id TEXT NOT NULL,goal TEXT NOT NULL,head TEXT NOT NULL,body_sha256 TEXT,PRIMARY KEY(project,id));
       CREATE TABLE IF NOT EXISTS issue_proposal_publications(project TEXT NOT NULL,proposal TEXT NOT NULL,started_at TEXT NOT NULL,issue INTEGER,source TEXT,PRIMARY KEY(project,proposal),UNIQUE(project,issue));
-      CREATE UNIQUE INDEX IF NOT EXISTS project_pending_issue_publication ON issue_proposal_publications(project) WHERE issue IS NULL;
       CREATE TABLE IF NOT EXISTS issue_revision_pending(project TEXT NOT NULL,issue INTEGER NOT NULL,work TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(project,issue));
       CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,project TEXT NOT NULL,issue INTEGER NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS project_work_drafts ON drafts(project,issue);`);
     const issueColumns=db.prepare('PRAGMA table_info(issue_proposals)').all();
     if(!issueColumns.some(column=>column.name==='head'))db.exec('ALTER TABLE issue_proposals ADD COLUMN head TEXT');
     if(!issueColumns.some(column=>column.name==='body_sha256'))db.exec('ALTER TABLE issue_proposals ADD COLUMN body_sha256 TEXT');
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      const publications=db.prepare('PRAGMA table_info(issue_proposal_publications)').all();
+      if(!publications.some(column=>column.name==='abandoned_at'))db.exec('ALTER TABLE issue_proposal_publications ADD COLUMN abandoned_at TEXT');
+      db.exec('CREATE UNIQUE INDEX IF NOT EXISTS project_open_issue_publication ON issue_proposal_publications(project) WHERE issue IS NULL AND abandoned_at IS NULL; DROP INDEX IF EXISTS project_pending_issue_publication; COMMIT');
+    }catch(error){db.exec('ROLLBACK');db.close();throw error;}
     db.exec('CREATE INDEX IF NOT EXISTS issue_proposals_body ON issue_proposals(project,body_sha256)');
     return new ProjectWorkStore(db);
   }
@@ -60,16 +65,29 @@ export class ProjectWorkStore{
     if(result.changes!==1)throw new Error('project_issue_draft_original_changed');
   }
   matchingIssueProposals(scope:ProjectChatScope,bodySha256:string){
-    return this.db.prepare('SELECT id FROM issue_proposals WHERE project=? AND body_sha256=? LIMIT 2').all(workProjectKey(scope),bodySha256).map(row=>row.id as string);
+    return this.db.prepare(`SELECT id FROM issue_proposals d WHERE project=? AND body_sha256=? AND NOT EXISTS
+      (SELECT 1 FROM issue_proposal_publications p WHERE p.project=d.project AND p.proposal=d.id AND p.abandoned_at IS NOT NULL) LIMIT 2`)
+      .all(workProjectKey(scope),bodySha256).map(row=>row.id as string);
   }
   pendingIssuePublication(scope:ProjectChatScope){
-    return this.db.prepare('SELECT proposal,started_at AS startedAt FROM issue_proposal_publications WHERE project=? AND issue IS NULL')
+    return this.db.prepare('SELECT proposal,started_at AS startedAt FROM issue_proposal_publications WHERE project=? AND issue IS NULL AND abandoned_at IS NULL')
       .get(workProjectKey(scope)) as {proposal:string;startedAt:string}|undefined;
   }
   beginIssuePublication(scope:ProjectChatScope,proposal:string){
     const project=workProjectKey(scope);
-    this.db.prepare('INSERT OR IGNORE INTO issue_proposal_publications VALUES (?,?,?,NULL,NULL)').run(project,proposal,new Date().toISOString());
+    this.db.prepare('INSERT OR IGNORE INTO issue_proposal_publications (project,proposal,started_at) VALUES (?,?,?)').run(project,proposal,new Date().toISOString());
     if(this.pendingIssuePublication(scope)?.proposal!==proposal)throw new Error('project_issue_publication_already_registered');
+  }
+  abandonIssuePublication(scope:ProjectChatScope,proposal:string){
+    const project=workProjectKey(scope);
+    const updated=this.db.prepare('UPDATE issue_proposal_publications SET abandoned_at=? WHERE project=? AND proposal=? AND issue IS NULL AND abandoned_at IS NULL')
+      .run(new Date().toISOString(),project,proposal);
+    if(updated.changes!==1&&!this.db.prepare('SELECT 1 FROM issue_proposal_publications WHERE project=? AND proposal=? AND issue IS NULL AND abandoned_at IS NOT NULL').get(project,proposal))
+      throw new Error('project_issue_proposal_association_changed');
+  }
+  issuePublicationAbandoned(scope:ProjectChatScope,proposal:string){
+    return !!this.db.prepare('SELECT 1 FROM issue_proposal_publications WHERE project=? AND proposal=? AND abandoned_at IS NOT NULL')
+      .get(workProjectKey(scope),proposal);
   }
   issueProposalAssociation(scope:ProjectChatScope,issue:number){
     const row=this.db.prepare('SELECT source FROM issue_proposal_publications WHERE project=? AND issue=?').get(workProjectKey(scope),issue);
@@ -87,9 +105,10 @@ export class ProjectWorkStore{
       if(old&&(old.proposalId!==source.proposalId||old.issueId!==source.issueId||old.url!==source.url))
         throw new Error('project_issue_proposal_association_changed');
       if(!old){
-        if(!pending)this.db.prepare('INSERT OR IGNORE INTO issue_proposal_publications VALUES (?,?,?,?,?)')
+        if(!pending)this.db.prepare('INSERT OR IGNORE INTO issue_proposal_publications (project,proposal,started_at,issue,source) VALUES (?,?,?,?,?)')
           .run(project,source.proposalId,source.createdAt,source.number,canonical(source));
-        else this.db.prepare('UPDATE issue_proposal_publications SET source=?,issue=? WHERE project=? AND proposal=? AND issue IS NULL').run(...fields);
+        if(pending)this.db.prepare('UPDATE issue_proposal_publications SET source=?,issue=? WHERE project=? AND proposal=? AND issue IS NULL AND abandoned_at IS NULL').run(...fields);
+        else this.db.prepare('UPDATE issue_proposal_publications SET source=?,issue=? WHERE project=? AND proposal=? AND issue IS NULL AND abandoned_at IS NOT NULL').run(...fields);
         if(this.issueProposalAssociation(scope,source.number)?.proposalId!==source.proposalId)
           throw new Error('project_issue_proposal_association_changed');
       }

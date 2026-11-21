@@ -10,6 +10,7 @@ export type BatchAssessment={id:string;decision:'confirmed'|'refuted'|'needs_evi
 export type FormalVerification={candidateH:string;batchSha256:string;report:string;assessments:BatchAssessment[]};
 const text=(v:unknown,max=128000):v is string=>typeof v==='string'&&!!v.trim()&&v.length<=max&&!v.includes('\0');
 const strings=(v:unknown,max:number):v is string[]=>Array.isArray(v)&&v.length<=max&&v.every(s=>text(s,16000));
+export const formalMaterialPageTurns=48;
 const reviewFindingLimit=20;
 const findingIdLimit=128;
 const object=(properties:Record<string,unknown>)=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});

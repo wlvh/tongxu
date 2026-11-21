@@ -1,6 +1,7 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {writeFile,mkdir,realpath,lstat,readdir} from 'node:fs/promises';
+import {writeFile,mkdir,realpath,lstat,readdir,mkdtemp} from 'node:fs/promises';
+import {readFileSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {canonical} from './comparison.js';
@@ -67,41 +68,79 @@ export async function applyWorkOwnerProposal(store:string,profile:AuthorityProfi
   return sha;
 }
 
-/** The workspace's local Owner capability authorizes one exact Issue body.
- * A lost PATCH response is resolved only by reading back that body. */
+type IssueRevisionIntent={repository:string;issue:number;previousBodySha256:string;bodySha256:string;automaticResend:false};
+export function issueRevisionIntentKind(bytes:string,expected:IssueRevisionIntent){
+  if(bytes===canonical(expected))return 'legacy';
+  if(bytes===canonical({...expected,dispatchFence:1}))return 'fenced';
+  throw new Error('project_issue_revision_original_changed');
+}
+
+/** The exact intent persists across Owner retries. Only the synchronous
+ * dispatch fence permits PATCH. Older intents were themselves the fence. */
 export async function publishWorkIssueRevision(profile:AuthorityProfile,directory:string,previous:string,body:string,
   observeBody:()=>Promise<string>,admit:()=>void){
-  const endpoint=`repos/${profile.repository}/issues/${profile.issue}`, intent=join(directory,'publish-intent.json');
-  const expected=canonical({repository:profile.repository,issue:profile.issue,previousBodySha256:hash(previous),bodySha256:hash(body),automaticResend:false});
-  const current=async()=>{
-    const observed=await observeBody();admit();
+  const endpoint=`repos/${profile.repository}/issues/${profile.issue}`,intent=join(directory,'publish-intent.json'),
+    dispatch=join(directory,'publish-dispatch.json'),payload=join(directory,'publish-body.json');
+  const expected:IssueRevisionIntent={repository:profile.repository,issue:profile.issue,previousBodySha256:hash(previous),bodySha256:hash(body),automaticResend:false};
+  const intentBytes=canonical({...expected,dispatchFence:1});
+  const attempt=await mkdtemp(join(directory,'publish-attempt-'));
+  const retain=(name:string,value:unknown)=>writeFixed(join(attempt,name+'.json'),canonical(value));
+  const current=async(step:string)=>{
+    let observed:string;
+    try{observed=await observeBody();}
+    catch(error){
+      await retain(step,{state:'read_failed',reason:error instanceof Error?error.message:'issue_read_failed'});
+      throw error;
+    }
+    await retain(step,{state:'read_back',sha256:hash(observed),body:observed});
+    admit();
     if(observed!==previous&&observed!==body)throw new Error('project_issue_revision_remote_changed');
     return observed;
   };
   const reconcile=async()=>{
-    if((await regular(intent)).toString()!==expected)throw new Error('project_issue_revision_original_changed');
-    if(await current()!==body)throw new Error('project_issue_revision_send_unknown');
+    if(await current('readback')!==body)throw new Error('project_issue_revision_send_unknown');
   };
-  if(await exists(intent)){await reconcile();return;}
-  if(await current()===body)return;
+  if(await exists(intent)){
+    const kind=issueRevisionIntentKind((await regular(intent)).toString(),expected);
+    if(kind==='legacy'||await exists(dispatch)){await reconcile();return;}
+  }
+  if(await current('initial-read')===body)return;
   const binary=await selectGhExecutable(profile.ghExecutable,profile.ghSha256);
-  const gh=async(args:string[])=>{
-    assertGhExecutableUnchanged(binary);
-    if(args.includes('PATCH'))admit();
-    const {stdout}=await exec(binary.realpath,['api','--hostname','github.com',...args],{encoding:'utf8',timeout:30000,maxBuffer:2*1024*1024});
-    return JSON.parse(stdout);
-  };
-  const viewer=await gh(['--method','GET','user']);
+  const invoke=(args:string[])=>exec(binary.realpath,['api','--hostname','github.com',...args],{encoding:'utf8',timeout:30000,maxBuffer:2*1024*1024});
+  assertGhExecutableUnchanged(binary);
+  const viewerResponse=await invoke(['--method','GET','user']).catch(async error=>{
+    const failure=error as NodeJS.ErrnoException & {stdout?:string;stderr?:string};
+    await retain('viewer',{binary,state:'read_failed',code:failure.code??null,stdout:failure.stdout??null,stderr:failure.stderr??null});
+    throw error;
+  });
+  await retain('viewer',{binary,stdout:viewerResponse.stdout});
+  const viewer=JSON.parse(viewerResponse.stdout);
   if(viewer.id!==profile.ownerId||viewer.id!==profile.executorId||!profile.sharedAccountApproval)
     throw new Error('project_work_owner_identity_not_configured');
-  const payload=join(directory,'publish-body.json');
-  await writeFixed(payload,canonical({body}));
-  if(await current()===body)return;
-  try{await writeFile(intent,expected,{flag:'wx',mode:0o600});}
-  catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;await reconcile();return;}
-  if(await current()===body)return;
-  try{await gh(['--method','PATCH',endpoint,'--input',payload]);}
-  catch{await reconcile();return;}
+  try{await writeFile(payload,canonical({body}),{flag:'wx',mode:0o600,flush:true});}
+  catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(payload)).toString()!==canonical({body}))throw error;}
+  if(await current('prepared-read')===body)return;
+  try{await writeFile(intent,intentBytes,{flag:'wx',mode:0o600,flush:true});}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
+    if(issueRevisionIntentKind((await regular(intent)).toString(),expected)==='legacy'){await reconcile();return;}
+  }
+  if(await current('final-read')===body)return;
+  assertGhExecutableUnchanged(binary);
+  if(readFileSync(payload,'utf8')!==canonical({body})||readFileSync(intent,'utf8')!==intentBytes)throw new Error('project_issue_revision_original_changed');
+  admit();
+  try{
+    writeFileSync(dispatch,canonical({state:'dispatch_possible',intentSha256:hash(intentBytes),attempt,endpoint}),{flag:'wx',mode:0o600,flush:true});
+  }catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;await reconcile();return;}
+  // No asynchronous boundary between the final admission, fence and dispatch.
+  let response:Awaited<ReturnType<typeof invoke>>;
+  try{response=await invoke(['--method','PATCH',endpoint,'--input',payload]);}
+  catch(error){
+    const failure=error as NodeJS.ErrnoException & {stdout?:string;stderr?:string};
+    await retain('patch',{state:'response_unknown',code:failure.code??null,stdout:failure.stdout??null,stderr:failure.stderr??null});
+    await reconcile();return;
+  }
+  await retain('patch',{state:'response_received',stdout:response.stdout,stderr:response.stderr});
   await reconcile();
 }
 /** Import a complete committed result; never copy edited files into the user's

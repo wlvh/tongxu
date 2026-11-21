@@ -1,3 +1,4 @@
+import {formalMaterialPageTurns} from './formal-review-contract.js';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath, writeFile } from 'node:fs/promises';
@@ -19,7 +20,7 @@ export type ResultBinding = {
   schemaVersion: 1; protocol: keyof typeof protocols|'codex-app-server/thread-turn-v1'; runtimeVersion?:string; sourceKind: 'fixture' | 'native_capture';
   role: 'reviewer' | 'verifier_fact' | 'implementer' | 'secretary' | 'issue_owner' | 'acceptance' | 'receiver' | 'protocol_probe'; run: string; sessionId: string; threadId: string;
   turnIds: string[]; workspace: string; scopeSource: string; arrangementSource: string;
-  inputManifestSha256: string; promptSha256: string;
+  inputManifestSha256: string; promptSha256: string; formalMaterialPaging?:true;
   candidate: { repository: string; pr: number | null; H: string; B: string; target: string; kind?: 'github-pr' | 'local-git' | 'development-task' | 'project-conversation'; taskId?: string; sourceSha256?: string; projectId?:number; accountId?:number; conversationId?:string };
 };
 export function resultCliVersion(b:ResultBinding){
@@ -35,7 +36,9 @@ export function validateBinding(x: any): ResultBinding {
   // An owned run is also the original operation's absolute directory. Nested
   // queue evidence can exceed an ID's length without changing its identity.
   if (['sessionId', 'threadId'].some(k => !text(x[k])) || !text(x.run,4096) || x.run.length>256&&(!isAbsolute(x.run)||resolve(x.run)!==x.run) || !text(x.workspace, 4096) || !isAbsolute(x.workspace) || resolve(x.workspace) !== x.workspace || !text(x.scopeSource, 2048) || !text(x.arrangementSource, 2048) || !sha.test(x.inputManifestSha256) || !sha.test(x.promptSha256)) throw new Error('incomplete_result_binding');
-  if (!Array.isArray(x.turnIds) || x.turnIds.length > 8 || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
+  if(Object.hasOwn(x,'formalMaterialPaging')&&(x.formalMaterialPaging!==true||x.role!=='reviewer'||x.protocol!=='codex-app-server/thread-turn-v1'||
+    !(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-integration-review')))throw new Error('invalid_result_binding');
+  if (!Array.isArray(x.turnIds) || x.turnIds.length > 8+(x.formalMaterialPaging?formalMaterialPageTurns:0) || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
   const c = x.candidate;
   if(c?.kind==='project-conversation'){
     // This is a conversation about a repository, not a PR or code acceptance.

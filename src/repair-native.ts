@@ -1,3 +1,4 @@
+import {formalMaterialPageTurns} from './formal-review-contract.js';
 import {parseEditProfile,type EditProfile} from './repair-edits.js';
 import {projectChatToolsFor,projectChatInstructionsFor} from './project-chat-contract.js';
 import {preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,preparationSchemaFamily,isWorkPreparationSchema,parseWorkPreparationOutput} from './project-work-contract.js';
@@ -30,6 +31,7 @@ export type NativeOptions = {
   projectFileToolsVersion?:typeof projectFileMovesVersion;
   executable: string; directory: string; operation: string; candidate: Candidate;
   role: 'implementer' | 'verifier_fact' | 'reviewer' | 'secretary' | 'issue_owner' | 'acceptance'; system: string; inputManifestSha256: string;
+  formalMaterialPaging?: true;
   readonlyMessage?:true;
   projectSecretary?:true;
   projectSecretaryWork?:true;
@@ -314,7 +316,7 @@ export class BoundedCodexSession {
         const current=await this.request('thread/read',{threadId:b.threadId,includeTurns:true});save(join(o.directory,'resume-history.json'),current);
         if(!sameOwnedThread(current.thread,b)||current.thread.status?.type!=='idle'||canonical(current.thread.turns?.map((x:any)=>({id:x.id,status:x.status})))!==canonical(this.previous.parsed.turns.map(x=>({id:x.id,status:x.terminal}))))throw new Error('native_resume_history_changed_or_active');
       }
-      this.binding = this.previous?structuredClone(this.previous.binding):{ schemaVersion: 1, ...currentCodexProtocol(t.cliVersion), sourceKind: o.executionKind, role: o.role, run: o.operation, sessionId: t.sessionId, threadId: t.id, turnIds: [], workspace: cwd, scopeSource: o.scopeSource, arrangementSource: o.role === 'secretary'||o.readonlyMessage||o.role==='implementer'||o.projectPreparation ? o.arrangementSource! : 'Issue7 CW01-CW08: fact/impact/synthesis/explicit writer handoff/repair/fresh review', inputManifestSha256: o.inputManifestSha256, promptSha256: hash(o.system), candidate: o.candidate };
+      this.binding = this.previous?structuredClone(this.previous.binding):{ schemaVersion: 1, ...currentCodexProtocol(t.cliVersion), sourceKind: o.executionKind, role: o.role, run: o.operation, sessionId: t.sessionId, threadId: t.id, turnIds: [], workspace: cwd, scopeSource: o.scopeSource, arrangementSource: o.role === 'secretary'||o.readonlyMessage||o.role==='implementer'||o.projectPreparation ? o.arrangementSource! : 'Issue7 CW01-CW08: fact/impact/synthesis/explicit writer handoff/repair/fresh review', inputManifestSha256: o.inputManifestSha256, promptSha256: hash(o.system), candidate: o.candidate,...(o.formalMaterialPaging?{formalMaterialPaging:true as const}:{}) };
       save(join(o.directory, 'binding.json'), this.binding); save(join(o.directory, 'reconciled-tools.json'), this.pairs);
     } catch (e) { await this.close(); throw e; }
   }
@@ -348,7 +350,8 @@ export class BoundedCodexSession {
     if ((this.o.role==='implementer')!==isImplementationOutputSchema(schema,candidate.H))throw new Error('native_implementation_output_profile_mismatch');
     const expectedSecretarySchema = this.o.projectSecretary ? projectSecretarySchema : secretarySchema;
     if (this.o.role === 'secretary' ? schema !== expectedSecretarySchema : isSecretaryOutputSchema(schema)) throw new Error('native_role_output_schema_mismatch');
-    if (this.closed || this.boundaryFailure || this.binding.turnIds.length >= 8) throw new Error('native_turn_budget_or_closed');
+    const turnLimit=8+(this.o.role==='reviewer'&&this.o.formalMaterialPaging?formalMaterialPageTurns:0);
+    if (this.closed || this.boundaryFailure || this.binding.turnIds.length >= turnLimit) throw new Error('native_turn_budget_or_closed');
     if(this.activeTurn||this.pendingTurn)throw new Error('native_turn_already_active');
     if (await exists(join(this.o.operation, 'revoked.json'))) throw new Error('repair_revoked');
     await this.o.gate?.check();

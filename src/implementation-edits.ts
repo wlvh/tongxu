@@ -4,7 +4,7 @@ import {promisify} from 'node:util';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,treeHash,safeEnv,projectPathWritable,orderedProjectTree,type Tree,type ProjectFiles} from './repair-workspace.js';
+import {regular,treeHash,safeEnv,projectPathWritable,orderedProjectTree,projectWorkspaceFileLimit,type Tree,type ProjectFiles} from './repair-workspace.js';
 import {replacementText,implementationEditProfile,type EditProfile} from './repair-edits.js';
 import {implementationTools} from './implementation-ai.js';
 const exec=promisify(execFile);
@@ -77,7 +77,7 @@ export async function retainedProjectAdditions(workspace:string,operation:string
  const writes=new Set(['tongxu_create_file','tongxu_replace_file','tongxu_delete_file','tongxu_rename_file']);
  const receipts=[];
  for(const name of names.filter(name=>/^[A-Za-z0-9_-]{1,128}\.json$/.test(name))){
-  const receipt=JSON.parse((await regular(join(calls,name))).toString());
+  const receipt=JSON.parse((await regular(join(calls,name),4*1024*1024)).toString());
   if(receipt.request?.callId!==name.slice(0,-5)||!receipt.request.arguments)throw new Error('implementation_edit_receipt_changed');
   if(writes.has(receipt.request.tool)&&receipt.status==='applied')receipts.push(receipt);
  }
@@ -112,13 +112,14 @@ export async function retainedProjectAdditions(workspace:string,operation:string
  };
  await checkRemoved();
  const additions:string[]=[],diffs:string[]=[];
+ let incomplete=false;
  for(const [path,entry] of Object.entries(expected)){
   if(Object.hasOwn(initial,path))continue;
   try{
    const full=join(workspace,path);
-   const digest=async()=>hash(await regular(full,256*1024));
+   const digest=async()=>hash(await regular(full,projectWorkspaceFileLimit));
    const mode=async()=>(await lstat(full)).mode&0o111;
-   if(await digest()!==entry.sha256||await mode()!==entry.executable)continue;
+   if(await digest()!==entry.sha256||await mode()!==entry.executable){incomplete=true;continue;}
    // An addition already present in the index is covered by the main diff.
    if((await exec('/usr/bin/git',['--literal-pathspecs','-C',workspace,'ls-files','--',path],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0'}})).stdout)continue;
    const diff=await exec('/usr/bin/git',['-C',workspace,'diff','--no-index','--no-ext-diff','--no-textconv','--binary','--','/dev/null',path],
@@ -127,10 +128,12 @@ export async function retainedProjectAdditions(workspace:string,operation:string
      throw error;
     });
    if(diff.stdout&&await digest()===entry.sha256&&await mode()===entry.executable){additions.push(path);diffs.push(diff.stdout);}
+   else incomplete=true;
   }catch(error:any){
-   if(!['ENOENT','ENOTDIR'].includes(error.code)&&!['noncanonical_repair_path','invalid_repair_file','repair_file_changed_during_read','implementation_edit_receipt_changed'].includes(error.message))throw error;
+   if(!['ENOENT','ENOTDIR','ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(error.code)&&!['noncanonical_repair_path','invalid_repair_file','repair_file_changed_during_read'].includes(error.message))throw error;
+   incomplete=true;
   }
  }
  await checkRemoved();
- return {additions,diff:diffs.join('')};
+ return {additions,diff:diffs.join(''),...(incomplete?{incomplete:true as const}:{})};
 }

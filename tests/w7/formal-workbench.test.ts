@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {writeFile,readFile,rename,readdir} from 'node:fs/promises';
+import {writeFile,readFile,rename,readdir,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {formalFixture} from '../w5/formal-round-fixture.js';
@@ -17,6 +18,8 @@ import {FormalReviews} from '../../src/formal-review-store.js';
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
+import {formalCombinationEvidence} from '../../src/formal-review-material.js';
+import {readProjectIssueReview,runProjectIssueReview} from '../../src/project-issue-review.js';
 import {IssueImplementationControls} from '../../src/issue-implementation-controls.js';
 import {BoundedCodexSession} from '../../src/repair-native.js';
 import {QueueStore} from '../../src/queue-store.js';
@@ -170,8 +173,8 @@ test('dual verification can answer every finding from two valid reports',()=>{
  assert.throws(()=>validateFormalVerification({...result,assessments:assessments.slice(0,20)},batch),/formal_complete_batch_verification_required/);
 });
 
-async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig){
- const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':'pass',mode==='replace-ended');
+async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4]){
+ const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':'pass',mode==='replace-ended',false,project);
  const peer=await additionalFixture(t,'kimi',mode==='late-peer'?'after-terminal-text':
   ['late-close','fix-late-close','fix-archived-failure'].includes(mode)?'text-during-close':'complete');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -181,6 +184,11 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
  const replacement="if(responseKind==='message')output=envelope.batch?{candidateH:envelope.material.candidate.H,batchSha256:envelope.batch.sha256,report:'Independent fixture impact verification',assessments:envelope.batch.findings.map(f=>({id:f.id,decision:'confirmed',report:'Fixture confirms the finding',evidence:['test.mjs']}))}:{candidateH:envelope.material.candidate.H,reviewedInputSha256:envelope.material.sha256,verdict:'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[],ownerQuestions:[]};";
  assert.ok(peerCode.includes(source));await writeFile(peer.binary,peerCode.replace(source,replacement));
  const catalog=JSON.parse(await readFile(f.catalog,'utf8'));catalog.entries[0].workflowContract='coding-loop-v2';
+ if(project){
+   const entry=catalog.entries[0];
+   entry.contextPaths=[];
+   entry.repair={...entry.repair,allowedPaths:[],materialPaths:['AGENTS.md','SOP.md'],protectedPaths:[]};
+ }
  if(mode==='fix-late-approved'||executor){
    const tests=canonical({schemaVersion:2,executor:executor??unusedDockerFixture,tools:[{id:'fixture-node-tests',argv:['/usr/bin/node','--test','test.mjs'],timeoutMs:10000}]});
    await writeFile(f.entry.repair.testPlan,tests);catalog.entries[0].repair.testPlanSha256=hash(tests);
@@ -188,6 +196,91 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
  await writeFile(f.catalog,canonical(catalog));
  return {f,peer};
 }
+
+test('normal formal controller registers both original reviewers on the full PR 137 Git objects',async t=>{
+ const workspace=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
+ const H='f4c2d08647e35b241c5fe32e7c8950c79378625c',B='255a0954fa266130b717a0c8474c6acf3589ea35';
+ try{await git(workspace,['cat-file','-e',H+'^{commit}']);await git(workspace,['cat-file','-e',B+'^{commit}']);}
+ catch{t.skip('full PR 137 Git objects are unavailable');return;}
+ const issue={number:72,body:'Fixture adoption for the exact complete PR 137 Git object pair.',
+   url:'https://github.com/fixture/reception/issues/72'};
+ const {f,peer}=await dualPrograms(t,'pass',undefined,{workspace,H,B,issue});
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ t.after(()=>controls.drain());
+ const start=performance.now(),prepared=await controls.prepare(f.entry.id,'full-pr-137'),op=prepared.operation as string;
+ assert.equal((await f.calls()).length,0);
+ await controls.begin(f.entry.id,op);
+ await waitFor(async()=>!(await controls.report(f.entry.id,op)).controllerActive);
+ const r=await controls.report(f.entry.id,op);
+ assert.equal(r.phase,'pass',JSON.stringify(r.detail));
+ assert.equal(r.material.candidate.H,H);assert.equal(r.material.candidate.B,B);
+ assert.equal(r.material.changedPaths.length,100);assert.ok(r.material.reviewPages);
+ const request=f.q.formalReviews().state(op).request,diffSha=r.material.diffSha256;
+ for(const [lane,method] of [['correctness','turn/start'],['impact','session/prompt']] as const){
+   const raw=await readFile(join(request.directory,'round-1-'+lane+'-initial','stdin.ndjson'));
+   const turns=raw.toString().trim().split('\n').map(row=>JSON.parse(row))
+     .filter(row=>row.method===method).map(row=>JSON.parse((row.params.input??row.params.prompt)[0].text));
+   const pages=turns.filter(turn=>turn.page?.id==='d0').map(turn=>turn.page);
+   assert.ok(pages.length>1);
+   assert.equal(hash(pages.map(page=>page.text).join('')),diffSha);
+   assert.equal(turns.at(-1).phase,'initial-report-exchange');
+   t.diagnostic(lane+' original wire: '+raw.length+' bytes over '+turns.length+' turns');
+ }
+ t.diagnostic('Full-candidate protocol fixture elapsed '+Math.round(performance.now()-start)+' ms');
+});
+
+test('both original combination reviewers read the full PR 137 diff and requested large source',async t=>{
+ const workspace=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
+ const H='f4c2d08647e35b241c5fe32e7c8950c79378625c',B='255a0954fa266130b717a0c8474c6acf3589ea35';
+ try{await git(workspace,['cat-file','-e',H+'^{commit}']);await git(workspace,['cat-file','-e',B+'^{commit}']);}
+ catch{t.skip('full PR 137 Git objects are unavailable');return;}
+ const {f,peer}=await dualPrograms(t,'pass');
+ const {paged}=await formalCombinationEvidence(workspace,B,B,H);
+ const path='tests/project-repair/integration.test.ts';
+ const fileIndex=paged.reviewPages.sources.findIndex(source=>source.path===path);
+ assert.ok(fileIndex>=0);
+ const sourceId='f'+fileIndex;
+ const requests=(input:string)=>`((page)=>page?.id==='d0'&&page.nextOffset===null?['material:${sourceId}:0']:
+  page?.id==='${sourceId}'&&page.nextOffset!==null?['material:${sourceId}:'+page.nextOffset]:[])(${input}.page)`;
+ const codex=await readFile(f.n.config.codexExecutable,'utf8');
+ await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
+   'context.candidate??={H:context.material.head};')
+   .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:')
+   .replace("problem||incomplete?'REWORK_REQUIRED':'PASS'","problem||incomplete||"+requests('context')+".length?'REWORK_REQUIRED':'PASS'")
+   .replace("coverageGaps:incomplete?['Fixture missing caller evidence']:[]","coverageGaps:"+requests('context')));
+ const impact=await readFile(peer.binary,'utf8');
+ await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
+   .replace("reviewedInputSha256:envelope.material.sha256,verdict:'PASS'",
+     "reviewedInputSha256:envelope.reviewedInputSha256,verdict:"+requests('envelope')+".length?'REWORK_REQUIRED':'PASS'")
+   .replace('findings:[],coverageGaps:[],ownerQuestions:[]','findings:[],coverageGaps:'+requests('envelope')+',ownerQuestions:[]'));
+ const material={work:randomUUID(),repository:'wlvh/tongxu',head:H,goal:'Keep complete fixed evidence',
+   issue:{number:123,body:'Fixed requirements',bodySha256:hash('Fixed requirements'),url:'https://github.com/wlvh/tongxu/issues/123'},
+   integration:{previousWorkHead:H,originalBase:B,base:B,tree:await git(workspace,['rev-parse',H+'^{tree}']),target:'main',
+     registeredTests:{fixture:true},...paged}};
+ const directory=join(f.root,'paged-combination-review');
+ await runProjectIssueReview(directory,material,{
+   tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+   role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()
+ },f.n.config,async()=>{},()=>{},()=>{},()=>{},workspace);
+ const report=await readProjectIssueReview(directory,material);
+ assert.equal(report?.state,'returned');
+ if(report?.state!=='returned')assert.fail(JSON.stringify(report));
+ assert.equal(report.approved,true);
+ for(const [lane,method] of [['correctness','turn/start'],['minimality','session/prompt']] as const){
+   const raw=await readFile(join(directory,lane,'stdin.ndjson'));
+   const turns=raw.toString().trim().split('\n').map(row=>JSON.parse(row))
+     .filter(row=>row.method===method).map(row=>JSON.parse((row.params.input??row.params.prompt)[0].text));
+   const collected=(id:string)=>turns.filter(turn=>turn.page?.id===id).map(turn=>turn.page.text).join('');
+   assert.equal(hash(collected('d0')),paged.reviewPages.diffs[0]!.sha256);
+   assert.equal(hash(collected(sourceId)),paged.reviewPages.sources[fileIndex]!.sha256);
+   assert.ok(turns.at(-1).peer);
+   t.diagnostic(lane+' combination wire: '+raw.length+' bytes over '+turns.length+' turns');
+ }
+});
 
 async function publishFixtureRepair(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,fix:any){
  const {sourceFixture}=await import('../events/source-fixture.js');

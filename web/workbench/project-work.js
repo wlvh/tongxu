@@ -77,8 +77,13 @@ function renderProjectWork(){
       }catch(error){popup.close();throw error;}
     });
     if(originalProposal.publishedIssue)proposal.append(el('p','已关联 GitHub Issue #'+originalProposal.publishedIssue+'。','small'));
-    else proposal.append(githubDraft);
-    if(originalProposal.publicationPending)proposal.append(el('p','发布后，在下方填入 GitHub Issue 编号，选择「关联草案并打开」。','small'));
+    else if(!originalProposal.publicationAbandoned)proposal.append(githubDraft);
+    else proposal.append(el('p','已结束这次待关联的发布，草案仍保留。','small'));
+    if(originalProposal.publicationPending){
+      const abandon=el('button','结束未提交的发布','outline');abandon.disabled=d.pending;
+      abandon.onclick=()=>projectWorkAction(()=>projectWorkPost('/abandon-issue-publication',{requestId:originalProposal.requestId}));
+      proposal.append(el('p','若已提交，在下方填写实际 Issue 编号。若没有在 GitHub 提交，可以结束这次发布。','small'),abandon);
+    }
   }else if(originalProposal)proposal.append(el('p','原草案请求已保存，完整结果待核。','small'));
   page.append(proposal);
   const choose=append(el('section',null,'panel'),el('h2','选择一项 Issue 工作')),number=el('input');number.id='work-issue';number.type='number';number.min='1';number.value=d.issue;number.oninput=()=>{d.issue=number.value;};choose.append(append(el('label','Issue 编号'),number));
@@ -100,6 +105,12 @@ function renderProjectWork(){
   if(item&&item.id===d.selected){
     const resultStatus=d.detail.resultStatus,current=d.works.find(w=>w.id===item.id),active=!!(current?.active||current?.issueReviewActive||current?.execution?.controllerActive),section=append(el('section',null,'panel'),el('h2','Issue #'+item.issue.number+' · '+item.issue.title),el('p',item.delivery?.status==='received'&&resultStatus?.latest&&!resultStatus.current?'此工作有更新一轮，成果状态待核':projectWorkLabels[current?.stage||item.stage]||item.stage));
     const issueReview=d.detail.issueReview;
+    for(const choice of d.detail.issueProposalChoices||[]){
+      const attach=el('button','确认原草案：'+choice.goal,'outline');attach.disabled=d.pending||active;
+      attach.onclick=()=>projectWorkAction(()=>projectWorkPost('/create',{requestId:crypto.randomUUID(),conversationId:item.conversationId,
+        issueNumber:item.issue.number,goal:item.goal,newWork:false,issueProposalId:choice.id}));
+      section.append(attach);
+    }
     if(/^#{1,6} 用户视角验收计划/m.test(item.issue.body)&&!item.catalog&&!item.stopRequested){
       const source=el('a','打开 GitHub 上的 Issue 和验收计划');
       source.href=item.issue.url;source.target='_blank';source.rel='noopener noreferrer';section.append(source);

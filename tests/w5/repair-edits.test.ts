@@ -64,13 +64,15 @@ test('project-file replay preserves legal root keys and rejects invalid remove o
   assert.throws(()=>replayImplementationWrite({...initial},request,record,[],profile,scope),/implementation_edit_receipt_changed/);
  }
 });
-for(const scenario of ['single move','two moves','create then move'])test('retained project files replay '+scenario+' through the final applied host receipt',async t=>{
+for(const scenario of ['single move','large move','two moves','create then move'])test('retained project files replay '+scenario+' through the final applied host receipt',async t=>{
  const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-retained-files-'));
  t.after(()=>rm(root,{recursive:true,force:true}));
  const workspace=join(root,'workspace'),operation=join(root,'operation'),source='clamp.mjs',intermediate='intermediate.mjs',destination='__proto__';
  await mkdir(workspace,{mode:0o700});
  await git(workspace,['init','--template=','--initial-branch=main']);
- await writeFile(join(workspace,source),'export const original=1;\n');
+ const large=scenario==='large move';
+ const originalBytes='export const original=1;\n'+(large?'// '+'x'.repeat(300000)+'\n':'');
+ await writeFile(join(workspace,source),originalBytes,{mode:large?0o700:0o600});
  await git(workspace,['add','--',source]);
  await git(workspace,['-c','user.name=fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgSign=false','commit','-m','test fixture']);
  const index=join(workspace,'.git/index'),originalIndex=await readFile(index),initial=await tree(workspace,true),H0=await git(workspace,['rev-parse','HEAD']);
@@ -93,13 +95,20 @@ for(const scenario of ['single move','two moves','create then move'])test('retai
   await writeFile(join(workspace,intermediate),text,{mode:0o700});
   await record({tool:'tongxu_create_file',arguments:{path:intermediate,text,mode:'100755'}},'z-first',{newFile:(await tree(workspace,true))[intermediate]});
  }
- await move(scenario==='single move'?source:intermediate,destination,'a-last');
+ await move(scenario==='single move'||large?source:intermediate,destination,'a-last');
  const receiptPath=join(calls,'a-last.json'),original=await readFile(receiptPath,'utf8'),receipt=JSON.parse(original);
  const read=()=>retainedProjectAdditions(workspace,operation,H0,{protectedPaths:[]});
  const retained=await read();
  assert.deepEqual(retained.additions,[destination]);
  assert.match(retained.diff,/\+\+\+ b\/__proto__/);
- if(scenario==='create then move')assert.match(retained.diff,/new file mode 100755/);
+ if(scenario==='create then move'||large)assert.match(retained.diff,/new file mode 100755/);
+ if(large){
+   assert.match(retained.diff,/x{300000}/);
+   assert.equal(retained.incomplete,undefined);
+   await writeFile(join(workspace,destination),'changed outside original capture');
+   assert.deepEqual(await read(),{additions:[],diff:'',incomplete:true});
+   await writeFile(join(workspace,destination),originalBytes);
+ }
  assert.deepEqual(await readFile(index),originalIndex);
  assert.equal(await readFile(receiptPath,'utf8'),original);
  assert.equal(await git(workspace,['rev-parse','HEAD']),H0);

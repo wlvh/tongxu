@@ -598,7 +598,7 @@ export class IssueImplementationControls{
     const {workspaceRequest}=state.plan.request;
     const diff=await git(state.plan.workspace,['diff','--no-ext-diff','--no-textconv',state.H0,'--',...workspaceRequest.allowedPaths]);
     const added=projectFiles?await retainedProjectAdditions(state.plan.workspace,state.plan.operationRoot,state.H0,{protectedPaths:workspaceRequest.protectedPaths},state.plan.request.editProfile).catch(()=>null):null;
-    return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,status:'partial_or_unknown',completeCapture:false,H0:state.H0,H1:null,report:null,reason:state.reason,diff:[diff,added?.diff].filter(Boolean).join('\n'),...(added?{retainedAdditions:added.additions}:projectFiles?{evidenceGap:'retained_additions_unverified'}:{}),observationOnly:true,originalExecutionRetained:true};
+    return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,status:'partial_or_unknown',completeCapture:false,H0:state.H0,H1:null,report:null,reason:state.reason,diff:[diff,added?.diff].filter(Boolean).join('\n'),...(added?{retainedAdditions:added.additions}:{}),...(projectFiles&&(!added||added.incomplete)?{evidenceGap:'retained_additions_unverified'}:{}),observationOnly:true,originalExecutionRetained:true};
   }finally{q.close();}}
   async failureLog(id:string,requestId:string,selection:ValidationLogSelection){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const state=q.issueImplementations().state(id,requestId);

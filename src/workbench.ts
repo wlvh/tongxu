@@ -482,13 +482,14 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           return;
         }
         const action=/^\/api\/project-work\/([0-9a-f-]{36})\/(prepare|start|receive|continue-first-input|correct-validation|reconcile-validation|recheck|restart-failure|explain|review-issue|revise-issue|publish-issue-revision|integration-preview|integration-verify|integration-review)$/.exec(url.pathname);
-        if(req.method!=='POST'||!action&&!['/api/project-work/settings','/api/project-work/create','/api/project-work/draft-issue','/api/project-work/issue-publication'].includes(url.pathname)){json(res,405,{error:'project_work_route_not_allowed'});return;}
+        if(req.method!=='POST'||!action&&!['/api/project-work/settings','/api/project-work/create','/api/project-work/draft-issue','/api/project-work/issue-publication','/api/project-work/abandon-issue-publication'].includes(url.pathname)){json(res,405,{error:'project_work_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>16384)throw new Error('project_work_request_limit');chunks.push(Buffer.from(chunk));}
         const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
         if(url.pathname.endsWith('/settings'))json(res,200,await work.settings(selection,body));
         else if(url.pathname.endsWith('/draft-issue'))json(res,202,await work.draftIssue(selection,body));
         else if(url.pathname.endsWith('/issue-publication'))json(res,200,await work.beginIssuePublication(selection,body));
+        else if(url.pathname.endsWith('/abandon-issue-publication'))json(res,200,await work.abandonIssuePublication(selection,body));
         else if(url.pathname.endsWith('/create')){const draft=await work.create(selection,body);(await openProjectChat()).ensureWorkConversation(selection,draft.conversationId,'工作：Issue #'+draft.issue.number+' '+draft.issue.title);json(res,200,draft);}
         else if(action?.[2]==='prepare')json(res,202,await withAI(()=>work.prepare(selection,action[1]!,body)));
         else if(action?.[2]==='start'){try{const preview=await withAI(()=>work.confirmation(selection,action[1]!,body)),payload={...body,...(preview.currentCheckSha256?{currentCheckSha256:preview.currentCheckSha256}:{})},result=preview.active?{id:action[1]!,active:true,originalRetained:true}:preview.alreadyAuthorized?await withAI(()=>work.start(selection,action[1]!,payload)):await workOwner.request(selection,action[1]!,payload,preview);if(!preview.active&&!preview.alreadyAuthorized)work.recordActionProblem(selection,action[1]!,body.version,null);json(res,202,result);}catch(e){work.recordActionProblem(selection,action[1]!,body.version,safeError(e));throw e;}}

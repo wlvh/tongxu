@@ -2,7 +2,7 @@ import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {planAndReviewSupplement,readPlannedSupplement,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningSource} from './project-supplement-planning.js';
 import {hasIssueAcceptancePlan,recordedIssueReviewMaterial,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
-import {readFormalSource} from './formal-review-material.js';
+import {formalCombinationEvidence} from './formal-review-material.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
 import {readProjectExplanation,runProjectExplanation} from './project-delivery-explanation.js';
 import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,validateWorkIntegration,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
@@ -12,12 +12,12 @@ import {assertWorkCurrent,assertCurrentAttemptEnded,captureWorkBilling,sealWorkC
 import {prepareWorkEnvironment,readWorkEnvironment} from './project-work-environment.js';
 import {projectValidationConstraint,readableValidationConstraint} from './work-validation-definition.js';
 import {mkdir,readFile,realpath,writeFile} from 'node:fs/promises';
-import {join,resolve,posix} from 'node:path';
+import {join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import {ProjectWorkStore,workProjectKey,type ProjectWorkDraft,type ProjectDevelopment,type PendingIssueRevision,type ProjectIssue as Issue} from './project-work-store.js';
 import {prepareWorkProposal,readWorkProposal,checkWorkMaterial,fixedGit,readWorkPreparationDiagnostic,type FixedRepository} from './project-work-preparation.js';
-import {applyWorkOwnerProposal,receiveWorkResult,verifyRepositoryPath,ensureWorkCommit,workAuthorityProfile,writeFixed,publishWorkIssueRevision} from './project-work-runtime.js';
+import {applyWorkOwnerProposal,receiveWorkResult,verifyRepositoryPath,ensureWorkCommit,workAuthorityProfile,writeFixed,publishWorkIssueRevision,issueRevisionIntentKind} from './project-work-runtime.js';
 import {exactKeys,isAuthorityDigest,type AuthorityProfile,type ScopeBody} from './authority-contract.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
@@ -110,8 +110,8 @@ export class ProjectWork{
     const saved=this.store.issueProposal(scope,pending?.proposal);if(!saved)return null;
     const state=this.issueProposals.has(join(this.issueDraftRoot(scope),saved.id))?{state:'running',requestId:saved.id}
       :await readProjectIssueDraft(join(this.issueDraftRoot(scope),saved.id),saved.id,scope.repository.fullName);
-    return {requestId:saved.id,goal:saved.goal,publicationPending:!!pending,publishedIssue:this.store.publishedIssueForProposal(scope,saved.id),
-      ...(state??{state:'saved'})};
+    return {...(state??{state:'saved'}),requestId:saved.id,goal:saved.goal,publicationPending:!!pending,
+      publicationAbandoned:this.store.issuePublicationAbandoned(scope,saved.id),publishedIssue:this.store.publishedIssueForProposal(scope,saved.id)};
   }
   private async verifiedIssueProposal(scope:ProjectChatScope,id:string){
     const saved=this.store.issueProposal(scope,id);
@@ -128,7 +128,24 @@ export class ProjectWork{
     this.store.beginIssuePublication(scope,b.requestId);
     return {publicationPending:true};
   }
-  private async associateIssue(scope:ProjectChatScope,issue:Issue,selected?:string){
+  async abandonIssuePublication(scope:ProjectChatScope,body:unknown){
+    const b=body as Row;
+    if(!exactKeys(b,['requestId'])||!chatId(b.requestId))throw new Error('project_issue_draft_invalid');
+    await this.verify(scope);
+    this.store.abandonIssuePublication(scope,b.requestId);
+    return {publicationAbandoned:true};
+  }
+  private issueProposalHints(scope:ProjectChatScope,body:string){
+    const markers=[...body.matchAll(/<!-- tongxu-issue-proposal:([0-9a-f-]{36}) -->/g)].map(match=>match[1]!);
+    const matchingBodies=this.store.matchingIssueProposals(scope,hash(body));
+    return [...new Set([...markers,...matchingBodies])];
+  }
+  private legacyProposalIssue(scope:ProjectChatScope,draft:ProjectWorkDraft){
+    const origin=this.store.issueReviewOwner(scope,draft.issue.number);
+    return [draft.issue,...(origin&&origin!==draft.id?[this.store.get(scope,origin).issue]:[])].find(issue=>
+      this.issueProposalHints(scope,issue.body).length);
+  }
+  private async associateIssue(scope:ProjectChatScope,issue:Issue,selected?:string,retained?:Issue){
     const linked=this.store.issueProposalAssociation(scope,issue.number);
     const remote=issue.githubIssue;
     if(linked){
@@ -139,13 +156,17 @@ export class ProjectWork{
     const pending=this.store.pendingIssuePublication(scope);
     const eligible=pending&&(!remote||(remote.authorId===null||remote.authorId===scope.account.id)&&
       Date.parse(remote.createdAt)+999>=Date.parse(pending.startedAt));
-    const markers=[...issue.body.matchAll(/<!-- tongxu-issue-proposal:([0-9a-f-]{36}) -->/g)].map(match=>match[1]!);
-    const hints=[...new Set([...markers.filter(id=>this.store.issueProposal(scope,id)),...this.store.matchingIssueProposals(scope,hash(issue.body))])];
-    if(hints.length>1||selected&&(selected!==pending?.proposal||!eligible||markers.some(id=>id!==selected)||hints.some(id=>id!==selected)))
+    if(retained&&(retained.number!==issue.number||retained.url!==issue.url||retained.githubIssue&&retained.githubIssue.id!==remote?.id))
+      throw new Error('project_issue_proposal_association_changed');
+    const retainedHints=retained?this.issueProposalHints(scope,retained.body):[];
+    const hints=[...new Set([...this.issueProposalHints(scope,issue.body),...retainedHints])];
+    const explicitLegacy=!!selected&&retainedHints.includes(selected)&&selected!==pending?.proposal;
+    if(!explicitLegacy&&(hints.length>1||selected&&(selected!==pending?.proposal||!eligible||hints.some(id=>id!==selected))))
       throw new Error('project_issue_proposal_association_changed');
     if(eligible&&!selected)throw new Error('project_issue_proposal_association_required');
     const proposalId=selected??hints[0];
     if(!proposalId)return false;
+    if(!this.store.issueProposal(scope,proposalId))throw new Error('project_issue_proposal_association_required');
     if(!remote||remote.authorId!==scope.account.id||issue.url!==`https://github.com/${scope.repository.fullName}/issues/${issue.number}`||
        pending?.proposal===proposalId&&!eligible)
       throw new Error('project_issue_proposal_association_changed');
@@ -227,19 +248,24 @@ export class ProjectWork{
   }
   private async issueReviewState(scope:ProjectChatScope,d:ProjectWorkDraft){
     if(!this.requiresIssueReview(scope,d))return null;
+    if(!this.store.issueProposalAssociation(scope,d.issue.number)&&this.legacyProposalIssue(scope,d))return null;
     const material=this.issueReviewMaterial(scope,d);if(!material)return null;
     const path=this.issueReviewPath(material);
     if(this.issueReviews.has(path))return {state:'running' as const,issueBodySha256:d.issue.bodySha256};
     return await readProjectIssueReview(path,material)??await this.legacyIssueReview(d,material);
   }
   async reviewIssue(scope:ProjectChatScope,id:string,body:unknown){
-    let d=this.store.get(scope,id);
-    if(this.store.pendingIssueRevision(scope,d.issue.number)){
-      await this.readCurrentIssue(scope,d.issue.number);
+    let d=this.store.get(scope,id);const b=body as Row;
+    if(!exactKeys(b,['issueBodySha256'])||b.issueBodySha256!==d.issue.bodySha256||d.stopRequested)throw new Error('project_issue_review_binding_changed');
+    if(this.store.pendingIssueRevision(scope,d.issue.number)||!this.store.issueProposalAssociation(scope,d.issue.number)){
+      await this.verify(scope);
+      const issue=await this.readCurrentIssue(scope,d.issue.number);
       d=this.store.get(scope,id);
+      if(issue.url!==d.issue.url||hash(issue.body)!==d.issue.bodySha256)throw new Error('project_issue_review_binding_changed');
+      await this.associateIssue(scope,issue,undefined,this.legacyProposalIssue(scope,d));
     }
-    const b=body as Row,material=this.issueReviewMaterial(scope,d);
-    if(!exactKeys(b,['issueBodySha256'])||b.issueBodySha256!==d.issue.bodySha256||!material||d.stopRequested)throw new Error('project_issue_review_binding_changed');
+    const material=this.issueReviewMaterial(scope,d);
+    if(b.issueBodySha256!==d.issue.bodySha256||!material||d.stopRequested)throw new Error('project_issue_review_binding_changed');
     if(!hasIssueAcceptancePlan(d.issue.body))throw new Error('project_issue_review_acceptance_plan_required');
     const path=this.issueReviewPath(material),previous=await this.issueReviewState(scope,d);
     if(previous)return previous;
@@ -414,10 +440,10 @@ export class ProjectWork{
       throw new Error('project_issue_revision_original_changed');
     const legacy=reviewPrefix+hash(canonical([draft.issue.bodySha256,head]));
     const intent=join(pending.directory,'publish-intent.json');
-    if(await exists(intent)&&(await regular(intent)).toString()!==canonical({
+    if(await exists(intent))issueRevisionIntentKind((await regular(intent)).toString(),{
       repository:scope.repository.fullName,issue:live.number,previousBodySha256:pending.previousBodySha256,
       bodySha256:pending.proposalSha256,automaticResend:false
-    }))throw new Error('project_issue_revision_original_changed');
+    });
     const material=await recordedIssueReviewMaterial(review);
     if(review!==legacy&&review!==this.issueReviewPath(material)||
        material.work!==work||material.repository!==scope.repository.fullName||material.head!==head||
@@ -442,10 +468,11 @@ export class ProjectWork{
        b.goal.length>2048||b.goal.includes('\0')||typeof b.newWork!=='boolean'||b.issueProposalId!==undefined&&!chatId(b.issueProposalId))
       throw new Error('project_work_draft_invalid');
     await this.verify(scope);
-    const mustRead=b.issueProposalId||this.store.pendingIssuePublication(scope)||this.store.pendingIssueRevision(scope,b.issueNumber);
     let previous:ProjectWorkDraft|undefined;
     try{previous=this.store.get(scope,b.requestId);if(previous.issue.number!==b.issueNumber||previous.conversationId!==b.conversationId||previous.goal!==b.goal)throw new Error('project_work_id_is_fixed');}catch(e){if((e as Error).message!=='project_work_outside_project')throw e;}
     previous??=b.newWork?undefined:this.store.list(scope).find(d=>d.issue.number===b.issueNumber);
+    const legacy=previous&&!this.store.issueProposalAssociation(scope,b.issueNumber)?this.legacyProposalIssue(scope,previous):undefined;
+    const mustRead=b.issueProposalId||this.store.pendingIssuePublication(scope)||this.store.pendingIssueRevision(scope,b.issueNumber)||legacy;
     if(previous&&!mustRead)return previous;
     let issue:Issue={number:b.issueNumber,title:'Issue #'+b.issueNumber,body:'',url:`https://github.com/${scope.repository.fullName}/issues/${b.issueNumber}`},failure:string|null=null;
     try{issue=await this.readCurrentIssue(scope,b.issueNumber);}
@@ -454,7 +481,7 @@ export class ProjectWork{
       failure=problem(e);
     }
     if(issue.number!==b.issueNumber)throw new Error('project_issue_proposal_association_changed');
-    const linked=!failure&&await this.associateIssue(scope,issue,b.issueProposalId);
+    const linked=!failure&&await this.associateIssue(scope,issue,b.issueProposalId,legacy);
     if(previous)return this.store.get(scope,previous.id);
     const at=now(),bodySha256=hash(issue.body),fromProposal=linked||this.store.issueReviewOwner(scope,issue.number);
     return this.store.create(scope,{id:b.requestId,conversationId:b.conversationId,issue:{...issue,bodySha256},goal:b.goal,
@@ -486,6 +513,11 @@ export class ProjectWork{
   }
   async detail(scope:ProjectChatScope,id:string){
     const draft=await this.recover(scope,this.store.get(scope,id));const result=draft.catalog?await this.implementationState(scope,draft):null;
+    const legacy=this.store.issueProposalAssociation(scope,draft.issue.number)?undefined:this.legacyProposalIssue(scope,draft);
+    const issueProposalChoices=legacy?this.issueProposalHints(scope,legacy.body).flatMap(id=>{
+      const draft=this.store.issueProposal(scope,id);
+      return draft?[{id,goal:draft.goal}]:[];
+    }):[];
     const diagnostic=async(d:ProjectWorkDraft)=>d.preparation&&!d.preparation.proposal?readWorkPreparationDiagnostic(d.preparation.directory,sourceFor(scope,d)):null;
     const review=await this.issueReviewState(scope,draft);
     const revisionSource=review?.state==='returned'&&!review.approved?await this.issueRevisionSource(scope,draft):null;
@@ -509,7 +541,7 @@ export class ProjectWork{
     const integrationReview=preview&&integrationValidation?.state==='tested'?
       await this.integrationReviewState(draft,preview,integrationValidation):null;
     const explanationHead=integrationValidation?.state==='tested'?integrationValidation.H:draft.delivery?.H;
-    return {draft:{...draft,...(this.requiresIssueReview(scope,draft)?{issueReviewRequired:true as const}:{})},execution:result,history,validationProblem,fileScopedProblem,preparationModes,issueReview:review,issueRevision,canReviseIssue:!!revisionSource,
+    return {draft:{...draft,...(this.requiresIssueReview(scope,draft)?{issueReviewRequired:true as const}:{})},execution:result,history,validationProblem,fileScopedProblem,preparationModes,issueReview:review,issueRevision,canReviseIssue:!!revisionSource,issueProposalChoices,
       resultStatus,
       ...(preview?{integrationSource:preview,integrationPreview:await readWorkIntegrationPreview(this.integrationDirectory(draft,preview),preview),
         integrationValidation,integrationReview}:{}),
@@ -532,25 +564,13 @@ export class ProjectWork{
     tested:NonNullable<Awaited<ReturnType<typeof readWorkIntegrationValidation>>>){
     if(tested.state!=='tested')throw new Error('project_work_integration_review_evidence_required');
     const directory=this.integrationDirectory(d,input),workspace=join(directory,'validation','worktree');
-    const [diff,baseChanges,workPaths,basePaths]=await Promise.all([
-      gitReadOnly(workspace,['diff','--no-ext-diff','--no-textconv',input.B,tested.H,'--']),
-      gitReadOnly(workspace,['diff','--no-ext-diff','--no-textconv',input.H0,input.B,'--']),
-      gitReadOnly(workspace,['diff','--no-renames','--name-only','-z',input.B,tested.H,'--']),
-      gitReadOnly(workspace,['diff','--no-renames','--name-only','-z',input.H0,input.B,'--'])
-    ]);
-    const paths=[...new Set((workPaths+'\0'+basePaths).split('\0').filter(Boolean))].sort(),rules=new Set(['AGENTS.md','SOP.md']);
-    if(paths.length>256)throw new Error('formal_complete_material_limit');
-    for(const path of paths){
-      for(let parent=posix.dirname(path);parent!=='.'&&parent!=='/';parent=posix.dirname(parent))
-        rules.add(parent+'/AGENTS.md');
-    }
-    const listing=await gitReadOnly(workspace,['ls-tree','-r','-z',tested.H,'--',...new Set([...rules,...paths])]);
-    const present=new Set(listing.split('\0').filter(Boolean).map(line=>line.slice(line.indexOf('\t')+1)));
-    const readFiles=(files:Iterable<string>)=>Promise.all([...files].filter(path=>present.has(path)).map(path=>readFormalSource(workspace,tested.H,path)));
-    const [projectRules,affectedFiles]=await Promise.all([readFiles(rules),readFiles(paths)]);
-    const material={work:d.id,repository:input.repository,issue:{number:d.issue.number,body:d.issue.body,
-      bodySha256:d.issue.bodySha256,url:d.issue.url},goal:d.goal,head:tested.H,
-      integration:{previousWorkHead:input.H,originalBase:input.H0,base:input.B,tree:tested.T,target:input.target,diff,baseChanges,registeredTests:tested.tests,projectRules,affectedFiles}};
+    const {inline,paged}=await formalCombinationEvidence(workspace,input.H0,input.B,tested.H);
+    const base={work:d.id,repository:input.repository,issue:{number:d.issue.number,body:d.issue.body,
+      bodySha256:d.issue.bodySha256,url:d.issue.url},goal:d.goal,head:tested.H};
+    const integration={previousWorkHead:input.H,originalBase:input.H0,base:input.B,tree:tested.T,target:input.target,registeredTests:tested.tests};
+    const complete={...base,integration:{...integration,...inline}};
+    if(!paged.reviewPages.sources.some(file=>file.bytes>256*1024)&&Buffer.byteLength(canonical(complete))<=2*1024*1024)return complete;
+    const material={...base,integration:{...integration,...paged}};
     if(Buffer.byteLength(canonical(material))>2*1024*1024)throw new Error('formal_complete_material_limit');
     return material;
   }

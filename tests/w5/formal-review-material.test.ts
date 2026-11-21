@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,mkdir,rm,realpath} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {execFileSync} from 'node:child_process';
-import {formalReviewMaterial,readFormalSource,type FormalMaterialRequest} from '../../src/formal-review-material.js';
+import {formalReviewMaterial,readFormalSource,formalCombinationEvidence,readFormalMaterialPage,continueReviewPages,type FormalMaterialRequest} from '../../src/formal-review-material.js';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
 
@@ -27,3 +28,46 @@ test('formal material refuses changed adopted requirements or missing mandatory 
 });
 
 test('additional formal caller reads use immutable original objects and refuse paths outside the selected repository',async t=>{const f=await fixture(t),original=await readFormalSource(f.objects,f.request.candidate.H,'outside/caller.mjs');await writeFile(join(f.objects,'outside/caller.mjs'),'uncommitted replacement');assert.deepEqual(await readFormalSource(f.objects,f.request.candidate.H,'outside/caller.mjs'),original);assert.match(original.text,/narrower repair grant/);await assert.rejects(readFormalSource(f.objects,f.request.candidate.H,'../outside'),/source_read_invalid/);await assert.rejects(readFormalSource(f.objects,f.request.candidate.H,'.git/config'),/source_read_invalid/);await assert.rejects(readFormalSource(f.objects,f.request.candidate.H,'missing-caller'),/path_not_regular/);});
+
+
+test('full PR 137 Git material and combination review expose every byte through verified pages',async t=>{
+ const objects=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
+ const H='f4c2d08647e35b241c5fe32e7c8950c79378625c',B='255a0954fa266130b717a0c8474c6acf3589ea35';
+ const run=(...args:string[])=>execFileSync('/usr/bin/git',['--no-replace-objects','-C',objects,...args],{maxBuffer:4*1024*1024,stdio:['ignore','pipe','pipe']});
+ try{run('cat-file','-e',H+'^{commit}');run('cat-file','-e',B+'^{commit}');}catch{t.skip('full PR 137 Git objects are unavailable');return;}
+ const issue={number:123,body:'Preserve the complete requirements for this formal material regression.',url:'https://github.com/wlvh/tongxu/issues/123'};
+ const adoptedScope={goal:'Review the full combined candidate'};
+ const started=performance.now();
+ const material=await formalReviewMaterial({objects,candidate:{repository:'wlvh/tongxu',pr:137,H,B,target:'main',
+   requirementsSha256:hash(canonical({issue,adoptedScope}))},issue,adoptedScope,requiredPaths:[],contextPaths:[]});
+ const combination=await formalCombinationEvidence(objects,B,B,H);
+ const diff=run('diff','--no-ext-diff','--no-textconv','--no-renames','--full-index','--binary',B,H,'--');
+ const path='tests/project-repair/integration.test.ts',file=run('show',H+':'+path);
+ assert.ok(diff.length>1600000&&file.length>256*1024);
+ assert.equal(material.changedPaths.length,100);
+ assert.deepEqual(material.issue,issue);
+ const {sha256,...record}=material;
+ assert.equal(hash(canonical(record)),sha256);
+ for(const manifest of [material.reviewPages,combination.paged.reviewPages]){
+   assert.ok(manifest);
+   const at=manifest.sources.findIndex(source=>source.path===path&&source.H===H);
+   assert.ok(at>=0);
+   let requested='material:f'+at+':0';
+   const pages:Record<string,Buffer[]>=Object.create(null);
+   await continueReviewPages(objects,H,manifest,{coverageGaps:[requested]},async value=>{
+     const page=value as Awaited<ReturnType<typeof readFormalMaterialPage>>;
+     (pages[page.id]??=[]).push(Buffer.from(page.text));
+     assert.ok(Buffer.byteLength(page.text)<=256*1024);
+     if(page.id==='f'+at)requested=page.nextOffset===null?'':'material:f'+at+':'+page.nextOffset;
+     return {coverageGaps:requested?[requested]:[]};
+   });
+   assert.deepEqual(Buffer.concat(pages.d0!),diff);
+   assert.deepEqual(Buffer.concat(pages['f'+at]!),file);
+   assert.equal(manifest.sources[at]!.sha256,hash(file));
+   await assert.rejects(readFormalMaterialPage(objects,{...manifest,diffs:[{...manifest.diffs[0]!,sha256:'0'.repeat(64)}]},'d0',0),/formal_material_page_changed/);
+   await assert.rejects(readFormalMaterialPage(objects,manifest,'f'+at,file.length+1),/formal_material_page_invalid/);
+ }
+ assert.equal((await readFormalSource(objects,H,path)).text,file.toString());
+ t.diagnostic(JSON.stringify({inlineRequestBytes:Buffer.byteLength(canonical(material)),diffBytes:diff.length,
+   largeSourceBytes:file.length,elapsedMs:Math.round(performance.now()-started)}));
+});

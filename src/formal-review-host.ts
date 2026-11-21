@@ -1,4 +1,4 @@
-import {readFormalSource} from './formal-review-material.js';
+import {readFormalSource,readFormalMaterialPage} from './formal-review-material.js';
 import {selectedProviderOptions} from './ai-settings.js';
 import {readRejectedFormalReview,type BoundedCodexSession} from './repair-native.js';
 import type {ExtraCliSession} from './additional-cli.js';
@@ -214,7 +214,25 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   });
  }
  ownedFact(){return this.fact;}holdFact(value:OwnedFormalFact){this.fact=value;}releaseFact(){this.fact=null;}
- async reviewGate(){return {check:async()=>{await this.refresh(this.activeStage());},call:async(p:{tool:string;arguments:any;callId:string},beforeRegistration?:()=>void)=>{await this.refresh(this.activeStage());beforeRegistration?.();if(p.tool==='tongxu_run_tests'){const gate=await this.factGate();return gate.call(p,beforeRegistration);}if(p.tool!=='tongxu_read_file'||!p.arguments||Object.keys(p.arguments).join()!=='path'||++this.readCalls>128)throw new Error('formal_readonly_review_tool_required');const result=await readFormalSource(this.request.project.objects,this.request.candidate.H,p.arguments.path);if((this.readBytes+=result.bytes)>4*1024*1024)throw new Error('formal_additional_source_input_limit');this.records().effect(this.operation,this.activeStage().key,this.observations,()=>{beforeRegistration?.();});this.progress('additional_source_read',{stage:this.activeStage().key,path:result.path,H:result.H,object:result.object,sha256:result.sha256,bytes:result.bytes});return {success:true,contentItems:[{type:'inputText',text:canonical(result)}]};}};}
+ async reviewGate(){
+  return {check:async()=>{await this.refresh(this.activeStage());},call:async(p:{tool:string;arguments:any;callId:string},beforeRegistration?:()=>void)=>{
+   await this.refresh(this.activeStage());beforeRegistration?.();
+   if(p.tool==='tongxu_run_tests')return (await this.factGate()).call(p,beforeRegistration);
+   if(p.tool!=='tongxu_read_file'||!p.arguments||Object.keys(p.arguments).join()!=='path'||typeof p.arguments.path!=='string'||++this.readCalls>128)
+     throw new Error('formal_readonly_review_tool_required');
+   const path=p.arguments.path as string,ref=/^material:([df]\d{1,4}):(\d{1,8})$/.exec(path);
+   const result=ref&&this.material.reviewPages
+     ?await readFormalMaterialPage(this.request.project.objects,this.material.reviewPages,ref[1]!,Number(ref[2]))
+     :await readFormalSource(this.request.project.objects,this.request.candidate.H,path);
+   const encoded=canonical(result);
+   const bytes='bytes' in result?result.bytes:Buffer.byteLength(result.text);
+   if((this.readBytes+=bytes)>4*1024*1024)throw new Error('formal_additional_source_input_limit');
+   this.records().effect(this.operation,this.activeStage().key,this.observations,()=>{beforeRegistration?.();});
+   this.progress('additional_source_read',{stage:this.activeStage().key,path,H:this.request.candidate.H,sha256:result.sha256,
+     bytes,...('object' in result?{object:result.object}:{})});
+   return {success:true,contentItems:[{type:'inputText',text:encoded}]};
+  }};
+ }
  factGate(){return this.projectPromise??=this.prepareProject();}
  private async prepareProject(){const root=this.projectRoot(),request={...this.request.project,executionRoot:root},path=root+'-request.json';if(!await exists(path))await writeFile(path,canonical(request),{flag:'wx',mode:0o600});else if((await regular(path)).toString()!==canonical(request))throw new Error('formal_project_request_changed');await prepareProjectRepair(this.request.configRef.path,path,root);const plan=JSON.parse((await regular(join(root,'plan.json'))).toString()) as RepairPlan,grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
   await privateDirectory(join(root,'operation'),true);const lease=await acquireWorkspace(plan.workspace,join(root,'operation'),false,grant);this.plan=plan;
