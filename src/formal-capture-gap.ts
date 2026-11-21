@@ -4,7 +4,8 @@ import {join} from 'node:path';
 import {safeRelativePath} from './authority-contract.js';
 import {processState} from './repair-workspace.js';
 import {hash} from './snapshot.js';
-import type {FormalCaptureGap} from './formal-review-store.js';
+import {canonical} from './comparison.js';
+import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 
 type Lane=FormalCaptureGap['lanes'][number];
 const streams=['stdin.ndjson','stdout.ndjson','stderr.txt'];
@@ -76,4 +77,53 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
   }catch(error){
     throw new Error('formal_capture_gap_originals_unavailable',{cause:error});
   }
+}
+
+/** Only the original read-only reviewer handshake may precede this closeout. */
+export function proveUnsentFormalReviewer(stage:FormalStage,operation:string,kind:string,executable:string){
+  const directory=stage.directory,workspace=join(directory,'workspace'),names=readdirSync(directory);
+  const required=[...streams,'binding.json','capture-status.json','effective-config.json','executable.json','exit.json',
+    'expected-requests.json','launch.json','process.json','reconciled-tools.json','thread.json'];
+  const allowed=new Set([...required,'model-choice.json','native-boundary-failure.json','tool-host.json','workspace']);
+  const workspaceStat=lstatSync(workspace);
+  if(names.some(name=>!allowed.has(name))||required.some(name=>!names.includes(name))||
+     !workspaceStat.isDirectory()||realpathSync(workspace)!==workspace||readdirSync(workspace).length)
+    throw new Error('formal_closeout_original_effect_unverified');
+  requireUnsentCapture(directory,'reviewer');
+  const originals=names.filter(name=>name!=='workspace');
+  if(originals.reduce((size,name)=>size+lstatSync(join(directory,name)).size,0)>24*1024*1024)
+    throw new Error('formal_closeout_original_effect_unverified');
+  const files=readCaptureGapOriginals(directory,originals);
+  const read=(name:string)=>{
+    const bytes=readFileSync(join(directory,name)),file=files[name];
+    if(!file||file.bytes!==bytes.length||file.sha256!==hash(bytes))throw new Error('formal_closeout_original_effect_unverified');
+    return new TextDecoder('utf8',{fatal:true}).decode(bytes);
+  };
+  const json=(name:string)=>JSON.parse(read(name)),frames=(name:string)=>{
+    const wire=read(name);
+    if(!wire.endsWith('\n'))throw new Error('formal_closeout_original_effect_unverified');
+    return wire.slice(0,-1).split('\n').map(line=>JSON.parse(line));
+  };
+  const {requirementsSha256:_,...candidate}=stage.candidate;
+  const binding=json('binding.json'),identity=json('executable.json'),launch=json('launch.json'),thread=json('thread.json');
+  const sent=frames('stdin.ndjson'),received=frames('stdout.ndjson');
+  const starts=sent.filter(row=>row.method==='thread/start'),start=starts[0];
+  const requestIds=new Set(sent.filter(row=>Number.isSafeInteger(row.id)).map(row=>row.id));
+  const allowedRequests=new Set(['initialize','initialized','account/read','config/read','account/rateLimits/read','model/list','thread/start']);
+  const allowedNotifications=new Set(['thread/started','thread/status/changed','account/updated','account/rateLimits/updated','remoteControl/status/changed']);
+  if(binding.run!==operation||binding.role!=='reviewer'||binding.sourceKind!==kind||binding.workspace!==workspace||
+     binding.inputManifestSha256!==stage.materialSha256||canonical(binding.candidate)!==canonical({kind:'github-pr',...candidate})||
+     canonical(binding.turnIds)!=='[]'||canonical(json('reconciled-tools.json'))!=='[]'||
+     identity.path!==executable||launch.command!==executable||launch.cwd!==workspace||!Number.isFinite(Date.parse(json('exit.json').at))||
+     starts.length!==1||start.params.cwd!==workspace||start.params.ephemeral!==true||start.params.approvalPolicy!=='never'||
+     start.params.sandbox!=='read-only'||typeof start.params.baseInstructions!=='string'||hash(start.params.baseInstructions)!==stage.systemSha256||
+     binding.promptSha256!==stage.systemSha256||typeof binding.threadId!=='string'||!binding.threadId||
+     typeof binding.sessionId!=='string'||!binding.sessionId||thread.thread?.id!==binding.threadId||thread.thread?.sessionId!==binding.sessionId||
+     thread.cwd!==workspace||thread.approvalPolicy!=='never'||thread.sandbox?.type!=='readOnly'||thread.sandbox.networkAccess!==false||
+     sent.some(row=>!allowedRequests.has(row.method))||canonical(sent)!==canonical(json('expected-requests.json'))||
+     received.some(row=>row.method?!allowedNotifications.has(row.method)||Object.hasOwn(row,'id'):
+       !Object.hasOwn(row,'result')||!requestIds.has(row.id))||
+     received.filter(row=>row.id===start.id&&canonical(row.result)===canonical(thread)).length!==1)
+    throw new Error('formal_closeout_original_effect_unverified');
+  return {files,sessionId:binding.sessionId,threadId:binding.threadId};
 }

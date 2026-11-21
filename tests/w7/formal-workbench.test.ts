@@ -242,8 +242,8 @@ test('normal formal controller registers both original reviewers on the full PR 
  t.diagnostic('Full-candidate protocol fixture elapsed '+Math.round(performance.now()-start)+' ms');
 });
 
-async function combinationFormalFixture(t:test.TestContext,mode='pass',executor?:DockerConfig){
- const {f,peer}=await dualPrograms(t,mode,executor),candidate={...f.live.candidate};
+async function combinationFormalFixture(t:test.TestContext,mode='pass',executor?:DockerConfig,withLedger=false){
+ const {f,peer}=await dualPrograms(t,mode,executor,undefined,withLedger),candidate={...f.live.candidate};
  const binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H:candidate.H,
    source:{repository:candidate.repository,target:candidate.target,B:candidate.B,H0:'a'.repeat(40),H:'b'.repeat(40)}};
  const work={id:binding.workId,account:7,repository:1,nodeId:'R_1',target:{source:'work-fixture',requestId:randomUUID(),task:'ordinary-work',operation:randomUUID()}};
@@ -345,6 +345,134 @@ test('stale zero-dispatch formal closeout preserves history and lets the same br
    assert.deepEqual(f.q.formalReviews().state(op).request,request);
    assert.deepEqual([await f.calls(),await peer.calls()],[[],[]]);
  }finally{await controls.drain();await cold?.drain();}
+});
+
+for(const withLedger of [false,true])test('stale formal closeout checks the ended reviewer handshake with held resources='+withLedger,async t=>{
+ const {f,peer,candidate,binding,observed,open}=await combinationFormalFixture(t,'pass',undefined,withLedger);
+ const controls=await open();
+ let cold:FormalReviewControls|undefined;
+ try{
+   const {operation}=await controls.prepare(f.entry.id,'stale-after-handshake',undefined,true,candidate,undefined,binding);
+   const base=await git(f.entry.objects,['rev-parse',candidate.H+'^']);assert.notEqual(base,candidate.B);
+   const start=BoundedCodexSession.start;
+   t.mock.method(BoundedCodexSession,'start',async function(this:typeof BoundedCodexSession,...args:Parameters<typeof start>){
+     const session=await start.apply(this,args);observed.B=base;return session;
+   });
+   await controls.begin(f.entry.id,operation);
+   await waitFor(async()=>!(await controls.report(f.entry.id,operation)).controllerActive);
+   const prior=await controls.report(f.entry.id,operation),fixed=f.q.formalReviews().state(operation);
+   assert.equal(prior.detail.reason,'project_work_integration_preview_changed');
+   assert.equal(prior.canCloseUnstarted,true);
+   assert.deepEqual(prior.stages.map((s:{key:string;dispatched:boolean;returned:boolean})=>[s.key,s.dispatched,s.returned]),[['round-1/correctness-initial',false,false]]);
+   const {directory}=fixed.stages[0]!.stage;
+   const wire=await readFile(join(directory,'stdin.ndjson'));
+   assert.doesNotMatch(wire.toString(),/"method":"turn\/start"/);
+   assert.equal(JSON.parse((await readFile(join(directory,'exit.json'))).toString()).code,0);
+   assert.equal(JSON.parse((await readFile(join(directory,'capture-status.json'))).toString()).status,'complete');
+   await controls.stop(f.entry.id,operation);await controls.drain();
+   const next={...candidate,B:base};await f.packet(next);f.live.candidate=next;
+   cold=await open();
+   const attempt=()=>cold!.closeUnstarted(f.entry.id,operation);
+   const blocked=async()=>{
+     await assert.rejects(attempt(),/formal_closeout_original_effect_unverified/);
+     assert.equal(f.q.formalReviews().state(operation).holdsTarget,true);
+   };
+   if(withLedger){
+     assert.equal(f.ledger!.state().claims.length,1);
+     await blocked();
+     assert.deepEqual([await f.calls(),await peer.calls()],[[],[]]);
+     return;
+   }
+   // Probe one failure at a time on the retained original; none may clear the claim.
+   const intent=join(directory,'turn-1-intent.json');
+   await writeFile(intent,'{}');await blocked();await rm(intent);
+   const project=join(fixed.request.directory,'project');
+   await mkdir(project);await blocked();await rm(project,{recursive:true});
+   const processPath=join(directory,'process.json'),record=await readFile(processPath);
+   await writeFile(processPath,canonical({...JSON.parse(record.toString()),pid:process.pid}));
+   await blocked();await writeFile(processPath,record);
+   await writeFile(join(directory,'stdin.ndjson'),Buffer.concat([wire,Buffer.from('\n')]));
+   await blocked();await writeFile(join(directory,'stdin.ndjson'),wire);
+   const closed=await attempt();assert.equal(closed.phase,'closed_unstarted');assert.equal(closed.holdsTarget,false);
+   const history=await cold.report(f.entry.id,operation);
+   assert.equal(history.result.reviewer.key,'round-1/correctness-initial');
+   assert.equal(history.result.reviewer.files['stdin.ndjson'].sha256,hash(wire));
+   assert.deepEqual(f.q.formalReviews().state(operation).request,fixed.request);
+   const nextBinding={...binding,source:{...binding.source,B:base}};
+   const current=await cold.prepare(f.entry.id,'after-stale-handshake',undefined,true,next,undefined,nextBinding);
+   assert.equal(current.holdsTarget,true);
+   assert.equal((await attempt()).phase,'closed_unstarted');
+   assert.equal(f.q.formalReviews().state(current.operation).holdsTarget,true);
+   assert.deepEqual([await f.calls(),await peer.calls()],[[],[]]);
+ }finally{await controls.drain();await cold?.drain();}
+});
+
+for(const stale of ['packet','adoption'] as const)test('zero-stage formal closeout recognizes a changed '+stale+' without a combination',async t=>{
+ const f=await formalFixture(t),live=f.live,{H,B,target}=live.candidate;
+ const {operation}=await f.controls.prepare(f.entry.id,'before-'+stale);
+ const records=f.q.formalReviews(),original=records.state(operation),scope=original.request.material.adoptedScope.proposal;
+ let currentItem=original.item;
+ const version=scope.scopeVersion+'-next';
+ if(stale==='packet'){
+   assert.equal((await f.packet({H,B})).item,original.item);
+   assert.notEqual(records.currentSource(currentItem).packet,original.packet);
+ }else{
+   await f.owner.adopt({...scope,scopeVersion:version,previousAdoption:original.request.material.adoptedScope.adoption});
+   assert.equal(records.currentSource(currentItem).packet,original.packet);
+ }
+ await f.controls.begin(f.entry.id,operation);
+ await waitFor(async()=>!(await f.controls.report(f.entry.id,operation)).controllerActive);
+ const prior=await f.controls.report(f.entry.id,operation);
+ assert.equal(prior.detail.reason,stale==='packet'?'formal_candidate_no_longer_current':'formal_candidate_or_requirements_changed');
+ assert.deepEqual(prior.fullStages,[]);
+ await f.controls.stop(f.entry.id,operation);await f.controls.drain();
+ if(stale==='adoption')currentItem=(await f.packet({H,B,target,scopeId:scope.scopeId,scopeVersion:version})).item;
+ const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),[{...f.sources[0]!,item:currentItem}],undefined,async()=>live);
+ try{
+   await assert.rejects(cold.prepare(f.entry.id,'after-'+stale),/target_occupied_or_unknown/);
+   const closed=await cold.closeUnstarted(f.entry.id,operation);
+   assert.equal(closed.phase,'closed_unstarted');assert.equal(closed.holdsTarget,false);
+   const evidence=(await cold.report(f.entry.id,operation)).result.stale;
+   if(stale==='packet')assert.deepEqual([evidence.originalPacket,evidence.currentPacket],[original.packet,records.currentSource(currentItem).packet]);
+   else assert.deepEqual([evidence.originalAdoption,evidence.currentAdoption],[original.request.material.adoptedScope.adoption,
+     f.q.authority().forScope(scope.scopeId,{item:currentItem,target}).currentAdoption]);
+   const current=await cold.prepare(f.entry.id,'after-'+stale);
+   assert.equal(current.holdsTarget,true);
+   assert.equal((await cold.closeUnstarted(f.entry.id,operation)).phase,'closed_unstarted');
+   assert.equal(records.state(current.operation).holdsTarget,true);
+   assert.deepEqual(records.state(operation).request,original.request);
+   assert.deepEqual(await f.calls(),[]);
+ }finally{await cold.drain();}
+});
+
+test('formal panel shares blockers across entries in one queue but allows the same branch in an independent queue',async t=>{
+ const a=await formalFixture(t,'pass',false,true),b=await formalFixture(t);
+ assert.notEqual(a.live.candidate.B,b.live.candidate.B);
+ assert.deepEqual([a.live.candidate.repository,a.live.candidate.target],[b.live.candidate.repository,b.live.candidate.target]);
+ const alias={...a.entry,id:'same-queue-entry',source:'same-queue-source'};
+ const other={...b.entry,id:'independent-entry',source:'independent-source'};
+ const catalog=join(a.root,'two-queues.json'),bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,alias,other]});
+ await writeFile(catalog,bytes);
+ const controls=await FormalReviewControls.load(catalog,hash(bytes),[...a.sources,{...a.sources[0]!,id:alias.source},
+   {...b.sources[0]!,id:other.source}],undefined,async entry=>entry.id===other.id?b.live:a.live);
+ t.after(()=>controls.drain());
+ const first=await controls.prepare(a.entry.id,'first-queue');assert.equal(first.holdsTarget,true);
+ const entries=await controls.state();
+ assert.equal(entries[0]!.queue,entries[1]!.queue);assert.notEqual(entries[0]!.queue,entries[2]!.queue);
+ const {page:ui}=await import('./github-projects-ui-fixture.js'),view=await ui();
+ view.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
+ view.run('Object.assign(formalData(),'+JSON.stringify({loaded:true,available:true,entries})+')');
+ const panel=(entry:typeof alias,candidate:typeof a.live.candidate)=>view.run('formalReviewPanel('+JSON.stringify(entry.source)+','+
+   JSON.stringify({entry:entry.id,candidate})+')');
+ const startButton=(p:any)=>p.children.find((n:any)=>n.tag==='button'&&n.textContent==='启动正式审核');
+ const same=panel(alias,a.live.candidate),separate=panel(other,b.live.candidate);
+ assert.equal(startButton(same).disabled,true);
+ assert.match(JSON.stringify(same),/历史候选.*占用该目标分支/);
+ assert.equal(startButton(separate).disabled,false);
+ assert.doesNotMatch(JSON.stringify(separate),/占用该目标分支/);
+ const second=await controls.prepare(other.id,'second-queue');assert.equal(second.holdsTarget,true);
+ assert.equal(a.q.formalReviews().state(first.operation).holdsTarget,true);
+ assert.equal(b.q.formalReviews().state(second.operation).holdsTarget,true);
 });
 
 for(const boundary of ['during Git read','before wire send','on replay'])test('work-associated formal source response is fenced '+boundary,async t=>{

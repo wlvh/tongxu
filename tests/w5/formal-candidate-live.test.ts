@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
-import {readFile,writeFile} from 'node:fs/promises';
+import {readFile,rename,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {formalFixture,ended} from './formal-round-fixture.js';
@@ -12,6 +12,10 @@ import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {git} from '../../src/repair-workspace.js';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
+import {FormalReviews} from '../../src/formal-review-store.js';
+import {EventRecords} from '../../src/event-store.js';
+import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
+import type {FormalCombinationBinding} from '../../src/project-work.js';
 
 function foregroundClock(controls:FormalReviewControls){
   const originalSet=globalThis.setTimeout,originalClear=globalThis.clearTimeout;
@@ -59,10 +63,10 @@ test('formal timer start is serial during a check and drain prevents rearming',a
   }
 });
 
-async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWork?:(f:Awaited<ReturnType<typeof formalFixture>>)=>Promise<void>){
+async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWork?:(f:Awaited<ReturnType<typeof formalFixture>>)=>Promise<FormalCombinationBinding|void>){
   const f=await formalFixture(t,'confirmed');
-  await beforeWork?.(f);
-  const prepared=await f.controls.prepare(f.entry.id,'published-live-source');
+  const combination=await beforeWork?.(f);
+  const prepared=await f.controls.prepare(f.entry.id,'published-live-source',undefined,true,undefined,undefined,combination||undefined);
   await f.controls.begin(f.entry.id,prepared.operation);
   const first=await ended(f,prepared.operation);
   assert.equal(first.phase,'awaiting_publication',JSON.stringify(first.detail));
@@ -100,6 +104,82 @@ async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWo
 }
 
 if(process.env.TONGXU_TEST_DOCKER_CONFIG){
+  for(const boundary of ['registration','start'] as const)test('published formal combination fences candidate '+boundary,async t=>{
+    const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+    const docker=await dockerProtocolFixture(t,host.endpoint);
+    let observed='';
+    let binding:FormalCombinationBinding;
+    const checkCombination=async(actual:FormalCombinationBinding)=>{
+      assert.deepEqual(actual,binding);
+      const check=()=>{if(observed!==actual.source.B)throw new Error('project_work_integration_preview_changed');};
+      check();return check;
+    };
+    const {f,first}=await publishedFixture(t,false,async f=>{
+      const tests=canonical({schemaVersion:2,executor:docker.config,tools:[{id:'fixture-node-tests',argv:[docker.config.node,'--test','test.mjs'],timeoutMs:10000}]});
+      await writeFile(f.entry.repair.testPlan,tests);f.entry.repair.testPlanSha256=hash(tests);
+      const catalog=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[f.entry]});
+      await writeFile(f.catalog,catalog);
+      f.controls=await FormalReviewControls.load(f.catalog,hash(catalog),f.sources,undefined,async()=>f.live,undefined,undefined,undefined,undefined,checkCombination);
+      t.after(()=>f.controls.drain());
+      const {repository,target,B,H}=f.live.candidate;observed=B;
+      return binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H,
+        source:{repository,target,B,H0:'a'.repeat(40),H:'b'.repeat(40)}};
+    });
+    const B=first.candidate.B,nextBase=await git(f.entry.objects,['rev-parse',first.candidate.H+'^']);assert.notEqual(nextBase,B);
+    const starts=async()=>(await docker.read()).calls.filter((args:string[])=>args[0]==='start').length;
+    const before=await starts(),checkStage=FormalReviews.prototype.checkStage;
+    const records=f.q.formalReviews(),entry=f.entry.id+':candidate-material';
+    if(boundary==='registration'){
+      const observe=EventRecords.prototype.observe;
+      t.mock.method(EventRecords.prototype,'observe',function(this:EventRecords,...args:Parameters<EventRecords['observe']>){
+        const result=observe.apply(this,args);observed=nextBase;return result;
+      });
+      await assert.rejects(f.controls.advance(),/formal_next_verifier_not_started/);
+      assert.equal(observed,nextBase);assert.equal(await starts(),before);
+      assert.deepEqual(records.forEntry(entry),[]);
+      return;
+    }
+    let injected=false;
+    const check=t.mock.method(FormalReviews.prototype,'checkStage',function(this:FormalReviews,id:string,key:string,observations:Parameters<FormalReviews['checkStage']>[2]){
+      const result=checkStage.call(this,id,key,observations);
+      if(!injected&&key==='round-2/test-1'){injected=true;queueMicrotask(()=>{observed=nextBase;});}
+      return result;
+    });
+    await assert.rejects(f.controls.advance(),/project_work_integration_preview_changed/);
+    assert.equal(injected,true);check.mock.restore();
+    assert.equal(await starts(),before);
+    const old=records.forEntry(entry)[0]!;
+    assert.equal(old.stages[0]!.dispatched,false);assert.equal(old.holdsTarget,true);
+    const directory=old.stages[0]!.stage.directory,path=join(directory,'docker-runtime','probe','execution.json'),proof=await readFile(path);
+    const capture=JSON.parse(proof.toString());
+    assert.equal(capture.phase,'not_started');assert.equal(capture.cleanup,'removed');assert.equal(capture.clientPid,undefined);
+    assert.equal((await f.controls.state())[0]!.requests.length,1);
+    await f.controls.drain();observed=B;
+    const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+      undefined,undefined,undefined,undefined,checkCombination);
+    try{
+      await assert.rejects(cold.advance(false),/formal_next_verifier_unstarted_original_requires_inspection/);
+      assert.equal(await starts(),before);
+      const displaced=directory+'-displaced';await rename(directory,displaced);
+      try{await assert.rejects(cold.advance(),/formal_original_next_verifier_unknown/);}
+      finally{await rename(displaced,directory);}
+      assert.equal(await starts(),before);assert.equal(records.state(old.operation).holdsTarget,true);
+      await writeFile(path,canonical({...capture,phase:'running_or_unknown'}));
+      await assert.rejects(cold.advance(),/formal_original_next_verifier_unknown/);
+      assert.equal(await starts(),before);assert.equal(records.state(old.operation).holdsTarget,true);
+      await writeFile(path,proof);
+      await cold.advance();
+      const child=(await cold.state())[0]!.requests.find(row=>row.round===2);assert.ok(child);
+      assert.equal((await ended({...f,controls:cold},child.operation)).phase,'pass');
+      const [validation]=records.forEntry(entry);assert.equal(records.forEntry(entry).length,1);
+      assert.equal(validation!.operation,old.operation);assert.equal(validation!.terminal?.result.status,'candidate_material_recorded');
+      assert.deepEqual(validation!.stages[0]!.stage,old.stages[0]!.stage);
+      assert.deepEqual(await readFile(path),proof);
+      assert.equal(records.progressHistory(old.operation,'candidate_validation_not_started').length,1);
+      assert.equal(await starts(),before+3);
+    }finally{await cold.drain();}
+  });
+
   test('formal idle ticks preserve a new work automatic publication opportunity and one successor',async t=>{
     let clock:ReturnType<typeof foregroundClock>|undefined;
     t.after(()=>clock?.restore());

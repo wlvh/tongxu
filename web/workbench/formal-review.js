@@ -27,7 +27,7 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
   const holdsCurrentTarget=r=>r.holdsTarget&&sameTarget(r);
   const open=r=>!r.stopped&&!['pass','needs_evidence','owner_decision','closed_unstarted'].includes(r.phase);
   const requests=entry.requests.filter(r=>matches(r)||r.holdsTarget||r.phase==='closed_unstarted').map(r=>({r,owner:entry}));
-  if(work)for(const other of data.entries)if(other.id!==entry.id)for(const r of other.requests)
+  if(work&&entry.queue)for(const other of data.entries)if(other.id!==entry.id&&other.queue===entry.queue)for(const r of other.requests)
     if(holdsCurrentTarget(r))requests.push({r,owner:other});
   const start=el('button','启动正式审核');
   start.disabled=data.pending||requests.some(({r,owner})=>holdsCurrentTarget(r)||matches(r)&&open(r)&&!eagerSuccessor(owner,r));

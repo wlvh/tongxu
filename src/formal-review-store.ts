@@ -16,7 +16,7 @@ import type {ResourceRecords,ResourceOutcome} from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {sameFormalCandidate,validateFormalCandidate,validateFormalReview,type FormalCandidate} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
-import {verifyCaptureGap} from './formal-capture-gap.js';
+import {proveUnsentFormalReviewer,verifyCaptureGap} from './formal-capture-gap.js';
 type Row=Record<string,any>;
 export function conflictingFormalRepair(requests:Row[],operation:string,target:SupplementTarget,continuing:boolean,active:(id:string)=>boolean){
   return requests.some(other=>{
@@ -69,15 +69,19 @@ export class FormalReviews{
     return false;
   }
   private operation(id:string):Row{const o=this.db.prepare('SELECT * FROM operations WHERE id=?').get(id) as Row|undefined;if(!o)throw new Error('formal_original_operation_required');const result=JSON.parse(o.result??'null'),value=result?.formalReview;if(value){const {recordSha256,...record}=value;if(this.bytes(recordSha256).toString()!==canonical(record))throw new Error('formal_original_operation_changed');}return {...o,result};}
-  private requirements(request:Row,scope:Row,item:string,observations?:OwnerObservation[]){
+  private recordedRequirements(request:Row,scope:Row){
     const {issue,adoptedScope}=request.material??{};
     if(!exactKeys(issue,['number','body','url'])||!Number.isSafeInteger(issue.number)||issue.number<1||typeof issue.body!=='string'||!issue.body.trim()||issue.url!==`https://github.com/${request.candidate.repository}/issues/${issue.number}`||!exactKeys(adoptedScope,['adoption','proposal','source'])||!isAuthorityDigest(adoptedScope.adoption)||hash(canonical({issue,adoptedScope}))!==request.candidate.requirementsSha256)throw new Error('formal_requirements_binding_invalid');
     const recorded=this.authority.inspectRecordedDecision(adoptedScope.adoption),proposal=recorded.proposal;
     if(proposal.kind!=='adopt_scope'||proposal.scopeId!==scope.id||proposal.scopeVersion!==scope.version||canonical({adoption:recorded.proposalSha256,proposal,source:recorded.source.sourceUrl})!==canonical(adoptedScope))throw new Error('formal_requirements_binding_invalid');
-    if(this.authority.forScope(scope.id,{item,target:request.candidate.target}).currentAdoption!==adoptedScope.adoption)throw new Error('formal_candidate_or_requirements_changed');
+    return recorded.proposalSha256;
+  }
+  private requirements(request:Row,scope:Row,item:string,observations?:OwnerObservation[]){
+    const adoption=this.recordedRequirements(request,scope);
+    if(this.authority.forScope(scope.id,{item,target:request.candidate.target}).currentAdoption!==adoption)throw new Error('formal_candidate_or_requirements_changed');
     // A source refresh must be consumed even when the last stage has returned
     // and its resources are settled. This checks requirements, not a new action.
-    if(observations)this.authority.adoptionBaseline(adoptedScope.adoption,observations);
+    if(observations)this.authority.adoptionBaseline(adoption,observations);
   }
   private update(id:string,value:Row,terminal=false){const op=this.operation(id),{recordSha256:_previous,...record}=value,data={...record,recordSha256:this.blob(record)};this.event('operation_admitted',id,{recordSha256:data.recordSha256,status:terminal?'complete':'running'});this.db.prepare('UPDATE operations SET status=?,result=?,finished_at=? WHERE id=?').run(terminal?'complete':'running',canonical({...op.result,formalReview:data}),terminal?now():null,id);if(terminal)this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(id,op.generation);}
   register(id:string,item:string,request:Row){return this.transaction(()=>{
@@ -158,26 +162,60 @@ export class FormalReviews{
     const claim=this.db.prepare('SELECT operation,generation FROM claims WHERE target=?').get(op.target) as Row|undefined;
     return op.status==='running'&&!!claim&&claim.operation===op.id&&claim.generation===op.generation;
   }
-  closeUnstarted(id:string,reason:string){return this.transaction(()=>{
+  private unstartedReviewer(request:Row,stages:ReturnType<FormalReviews['stage']>[]){
+    const first=stages[0];
+    if(stages.length!==1||!first||first.dispatched||first.returned)return undefined;
+    const {stage}=first,key='round-'+request.round+'/'+(request.workflowReview?'correctness-initial':'review');
+    return stage.key===key&&stage.role==='reviewer'&&stage.actorRole==='background'&&stage.action.action==='receive'&&
+      stage.authorization===request.authorization.receive&&stage.materialSha256===request.material.sha256&&
+      sameFormalCandidate(stage.candidate,request.candidate)&&stage.directory===join(request.directory,key.replace('/','-'))?stage:undefined;
+  }
+  closeoutStaleness(id:string){
+    const {registration,request}=this.fixed(id),op=this.operation(id),source=this.source(registration.item),scope=registration.scope;
+    const adoption=this.recordedRequirements(request,scope),candidate=request.candidate;
+    const current=this.authority.forScope(scope.id,{item:registration.item,target:candidate.target}).currentAdoption;
+    if(current&&current!==adoption){
+      const observed=this.authority.inspectRecordedDecision(current);
+      if(observed.proposal.kind==='adopt_scope'&&observed.proposal.scopeId===scope.id)
+        return {reason:'formal_candidate_or_requirements_changed',originalAdoption:adoption,currentAdoption:current};
+    }
+    if(source.current&&!source.prerequisites.length&&source.packet>op.packet&&canonical(source.context.scope)===canonical(scope)&&
+       source.candidate.repository.toLowerCase()===candidate.repository.toLowerCase()&&source.candidate.pr===candidate.pr&&
+       source.candidate.H===candidate.H&&source.candidate.B===candidate.B&&source.candidate.targetRef===candidate.target)
+      return {reason:'formal_candidate_no_longer_current',originalPacket:op.packet,currentPacket:source.packet};
+    return null;
+  }
+  closeUnstarted(id:string,reason?:'formal_candidate_or_requirements_changed'|'project_work_integration_preview_changed'){return this.transaction(()=>{
     const f=this.fixed(id),op=this.operation(id),state=this.state(id);
     if(state.terminal?.result.status==='closed_unstarted')return state;
-    if(!this.ownsTarget(op)||f.events.some(e=>['formal_review_stage_prepared','formal_review_stage_dispatched',
-      'formal_review_stage_returned','formal_review_capture_gap','formal_review_dual_replaced','formal_review_terminal'].includes(e.kind)))
+    if(!state.canCheckUnstarted)
       throw new Error('formal_closeout_original_effect_unverified');
+    const stale=reason?{reason}:this.closeoutStaleness(id);
+    if(!stale)throw new Error('formal_closeout_stale_candidate_unverified');
     const directory=(path:string)=>{
       const stat=lstatSync(path);
       if(!stat.isDirectory()||(stat.mode&0o077)!==0||process.getuid&&stat.uid!==process.getuid()||realpathSync(path)!==path)
         throw new Error('formal_closeout_original_effect_unverified');
       return readdirSync(path).sort();
     };
-    // A zero-stage operation has no executor directory. The only originals a
-    // failed refresh can have created here are read-only Owner observations.
+    const reviewer=this.unstartedReviewer(f.request,state.stages);
+    let handshake:ReturnType<typeof proveUnsentFormalReviewer>|undefined;
     const originals:Record<string,Record<string,string[]>>={};
     const readFiles=['comment-editor-exit.json','comment-editor-request.json','comment-editor-stderr.txt','comment-editor-stdout.json',
       'comment-exit.json','comment-request.json','comment-stderr.txt','comment-stdout.json','executable.json','observation.json','profile.json'];
     try{
       const refs=new Set(Object.values(f.request.authorization).flatMap(authorization=>this.authority.sourceRequests(authorization as string).map(ref=>ref.proposalSha256)));
       for(const name of directory(f.request.directory)){
+        if(reviewer?.directory===join(f.request.directory,name)){
+          directory(reviewer.directory);
+          for(const resource of reviewer.resources){
+            if(!this.resources().unclaimedForCancellation(resourceRequestHash(resource),id,reviewer.authorityIntent))
+              throw new Error('unresolved resource');
+          }
+          const executable=f.request.aiSelections?.reviewer?.executable??f.request.config.codexExecutable;
+          handshake=proveUnsentFormalReviewer(reviewer,f.request.directory,f.request.executionKind,executable);
+          continue;
+        }
         if(!/^authority-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name))throw new Error('unexpected capture');
         const observation=join(f.request.directory,name),sources:Record<string,string[]>={};
         for(const source of directory(observation)){
@@ -190,9 +228,11 @@ export class FormalReviews{
         }
         originals[name]=sources;
       }
+      if(reviewer&&!handshake)throw new Error('missing reviewer capture');
     }catch{throw new Error('formal_closeout_original_effect_unverified');}
-    const result={status:'closed_unstarted',candidate:f.request.candidate,reason,knownUnsent:true,
-      requestSha256:f.registration.requestSha256,generation:op.generation,originals};
+    const result={status:'closed_unstarted',candidate:f.request.candidate,reason:stale.reason,stale,knownUnsent:true,
+      requestSha256:f.registration.requestSha256,generation:op.generation,originals,
+      ...(reviewer&&handshake?{reviewer:{key:reviewer.key,stageSha256:hash(canonical(reviewer)),...handshake}}:{})};
     this.event('terminal',id,{result});
     this.update(id,{...op.result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);
     return this.state(id);
@@ -206,8 +246,10 @@ export class FormalReviews{
       if(reason)terminal={result:{...stored.result,status:'needs_evidence',recordedStatus:'pass',reason}};
     }
     const captureGap=f.events.findLast(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
-    const recovered=f.events.find(e=>e.kind==='formal_review_combination_recovered')?.data,holdsTarget=this.ownsTarget(op);
-    return {holdsTarget,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement:this.replacement(f)??null,phase:stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
+    const recovered=f.events.find(e=>e.kind==='formal_review_combination_recovered')?.data,holdsTarget=this.ownsTarget(op),replacement=this.replacement(f)??null;
+    const canCheckUnstarted=holdsTarget&&!stored&&!captureGap&&!replacement&&!f.request.candidateMaterialOnly&&
+      (!stages.length||!!this.unstartedReviewer(f.request,stages));
+    return {holdsTarget,canCheckUnstarted,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement,phase:stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   replaceEndedDual(id:string,round:number,keys:string[],ended:Row[],workspace:Row|null,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.check(id,observations),state=this.state(id),prefix='round-'+round+'/';
     const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));
