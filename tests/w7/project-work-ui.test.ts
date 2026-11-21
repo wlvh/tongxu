@@ -97,6 +97,61 @@ test('a historical combination review offers an explicit fresh review for the sa
   assert.equal(find(p.nodes.get('content'),'对同一组合重新发起双公司审查'),undefined);
 });
 
+for(const end of ['return','stop','work-switch','project-switch'])test('ordinary combination review follows its owning work until '+end,async()=>{
+  const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40);
+  const value={...detail,resultStatus:{current:true},integrationSource:{H0:'c'.repeat(40),B,target:'main'},
+    integrationPreview:{state:'clean',tree:'tree'},integrationValidation:{state:'tested',H,B},integrationReview:null};
+  const respond=(index:number,body:unknown)=>p.fetchCalls[index]!.resolve({ok:true,status:200,json:async()=>body});
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[summary],detail:value})
+    +");view='project-work';renderProjectWork();render=()=>{};loadProjectChat=()=>{};const ticks=[];setTimeout=fn=>ticks.push(fn);");
+  const content=p.nodes.get('content'),stopText='停止这项工作的后续动作';
+  const start=find(content,'对组合变更发起双公司审查');assert.ok(start);
+  const action=start.onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+summary.id+'/integration-review');
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H,B});
+  respond(0,{state:'running',H});await flush();
+  respond(1,list);await flush();
+  respond(2,{...value,integrationReview:{state:'running',H}});await action;
+  p.run('renderProjectWork()');
+  const stop=find(content,stopText);
+  assert.ok(stop);
+  assert.equal(p.run('ticks.length'),1);
+
+  if(end==='project-switch'){
+    p.run("gh.epoch++;gh.selected={id:2,nodeId:'R2',fullName:'fixture/repo2'};ticks.shift()();");
+    assert.equal(p.fetchCalls.length,3);
+  }else if(end==='work-switch'){
+    const other={...summary,id:'33333333-3333-4333-8333-333333333333'};
+    p.run('openProjectWork(null,'+JSON.stringify(other.id)+')');
+    respond(3,{...list,works:[summary,other]});await flush();
+    respond(4,{...detail,draft:{...detail.draft,id:other.id}});await flush();
+    p.run('renderProjectWork();ticks.shift()();');
+    assert.equal(find(content,stopText),undefined);
+    respond(5,{...list,works:[summary,other]});await flush();
+    assert.equal(p.fetchCalls.length,6);
+  }else if(end==='stop'){
+    const stopped=stop.onclick();
+    assert.equal(p.fetchCalls[3]!.path,'/api/project-work/'+summary.id+'/stop');
+    respond(3,{stopRequested:true});await flush();
+    respond(4,list);await flush();
+    respond(5,{...value,draft:{...detail.draft,stopRequested:true},integrationReview:{state:'pending_or_unknown'}});await stopped;
+    p.run('renderProjectWork()');
+    assert.equal(find(content,stopText),undefined);
+  }else{
+    p.run('ticks.shift()();');
+    respond(3,list);await flush();
+    assert.equal(p.fetchCalls[4]!.path,'/api/project-work/'+summary.id);
+    const seat={initial:{report:'Initial full report'},exchanged:{verdict:'PASS',report:'Original exchange'}};
+    respond(4,{...value,integrationReview:{state:'returned',approved:true,correctness:seat,minimality:seat}});await flush();
+    p.run('renderProjectWork()');
+    const texts=(node:any):string=>[node.textContent,...(node.children??[]).map(texts)].join(' ');
+    assert.match(texts(content),/两家公司已交换并通过该组合的变更审查/);
+    assert.equal(find(content,stopText),undefined);
+    assert.equal(p.run('ticks.length'),0);
+  }
+  assert.equal(p.fetchCalls.filter(c=>c.options.method==='POST').length,end==='stop'?2:1);
+});
+
 test('existing project authorization shows the verified V4 file-only action and V5 project action',async()=>{
   const p=await workPage();
   const proposal={goal:'fixed',acceptance:[],allowedPaths:['code.mjs'],protectedPaths:[],questions:[],validation:{description:'exact test',script:'test'}};

@@ -16,7 +16,7 @@ import {git} from '../../src/repair-workspace.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {formalBatch,formalReviewSchema,validateFormalReview,validateFormalVerification} from '../../src/formal-review-contract.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
-import {FormalReviews} from '../../src/formal-review-store.js';
+import {FormalReviews,type FormalCaptureGap} from '../../src/formal-review-store.js';
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
@@ -29,6 +29,8 @@ import {BoundedCodexSession} from '../../src/repair-native.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {OwnerControls} from '../../src/owner-controls.js';
 import {freezeRepairInbox} from '../../src/formal-repair-inbox.js';
+import {resourceAction} from '../../src/resource-claims.js';
+import {resourceRequestHash} from '../../src/resource-contract.js';
 import type {ImplementationRequest} from '../../src/issue-implementation.js';
 import type {EndedRepairSupplement} from '../../src/project-chat.js';
 import type {DockerConfig} from '../../src/docker-sandbox.js';
@@ -384,6 +386,122 @@ for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-
  if(f.ledger)assert.equal(f.ledger.state().settlements.length,1);
  });
 }
+
+for(const scenario of ['native','acp','possible-send','cold-intact','cold-missing','cold-changed'])test('formal capture-gap first-input closeout '+scenario,async t=>{
+ const native=scenario==='native'||scenario==='possible-send',interrupted=scenario.startsWith('cold-');
+ const {f,peer}=await dualPrograms(t,'pass',undefined,undefined,true);
+ const ledger=f.ledger!;
+ const binary=native?f.n.config.codexExecutable:peer.binary;
+ const code=await readFile(binary,'utf8');
+ const marker=native?"if(m.method==='account/read')result={account:{type:'chatgpt'}};":"if(m.method==='session/new'){if(mode==='profile-delay')";
+ const writeIntent=scenario==='possible-send'?"fs.writeFileSync('../turn-1-intent.json','{}');":'';
+ const inject=native
+   ? "if(m.method==='account/read'){"+writeIntent+"process.stderr.write('x'.repeat(16000000),()=>emit({id:m.id,result:{account:{type:'chatgpt'}}}));return;}\n"
+   : "if(m.method==='session/new'){process.stderr.write('x'.repeat(16000000),()=>emit({id:m.id,result}));return;}\n";
+ assert.ok(code.includes(marker));
+ await writeFile(binary,code.replace(marker,inject+marker));
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ const catalogSha=hash(await readFile(f.catalog));
+ const open=()=>FormalReviewControls.load(f.catalog,catalogSha,f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ const controls=await open();t.after(()=>controls.drain());
+ const {operation}=await controls.prepare(f.entry.id,'capture-gap-'+scenario);
+ const fault='fixture_interruption_after_capture_gap';
+ const interruption=interrupted?t.mock.method(QueueFormalRoundHost.prototype,'finishCaptureGap',async()=>{throw new Error(fault);}):null;
+ const wait=async(c:FormalReviewControls)=>{
+   await waitFor(async()=>!(await c.report(f.entry.id,operation)).controllerActive);
+   return c.report(f.entry.id,operation);
+ };
+ await controls.begin(f.entry.id,operation);
+ let report=await wait(controls);
+ interruption?.mock.restore();
+ const state=f.q.formalReviews().state(operation),lane=native?'correctness':'impact';
+ const stages=state.stages as ReturnType<FormalReviews['stage']>[];
+ const directory=join(state.request.directory,'round-1-'+lane+'-initial'),key='round-1/'+lane+'-initial';
+ const stdin=await readFile(join(directory,'stdin.ndjson')),stderr=await readFile(join(directory,'stderr.txt'));
+ const sent=stdin.toString().trim().split('\n').map(row=>JSON.parse(row)).filter(row=>['turn/start','session/prompt'].includes(row.method));
+ assert.equal(sent.length,0);
+ assert.equal(stderr.length,16000000);
+ const exit=await readFile(join(directory,'exit.json'));
+ assert.equal(JSON.parse(exit.toString()).code,0);
+ assert.equal(stages.find(s=>s.stage.key===key)?.dispatched,false);
+ assert.equal(ledger.state().claims.length,1);
+ const initialCalls=(await f.calls()).length;
+ assert.equal(initialCalls,native?0:1);
+ if(scenario==='possible-send'){
+   assert.equal(report.phase,'waiting');
+   assert.equal(report.detail?.reason,'formal_capture_gap_unbound');
+   assert.equal(state.captureGap,undefined);
+   assert.equal(ledger.state().settlements.length,0);
+   return;
+ }
+ const gap=state.captureGap as FormalCaptureGap;
+ assert.equal(gap.unsentStage,key);
+ assert.equal(gap.unretainedStage,undefined);
+ const laneProof=gap.lanes.find(row=>row.role===(native?'reviewer':'verifier_impact'))!;
+ assert.deepEqual(laneProof.inputs,[]);
+ assert.equal(laneProof.files[native?'inputs.json':'prompt-boundaries.ndjson'],undefined);
+ assert.deepEqual(laneProof.files['exit.json'],{bytes:exit.length,sha256:hash(exit)});
+ await controls.drain();
+ const cold=await open();t.after(()=>cold.drain());
+ if(interrupted){
+   assert.equal(report.phase,'waiting');
+   assert.equal(report.detail?.reason,fault);
+   assert.equal(ledger.state().settlements.length,0);
+   if(scenario!=='cold-intact'){
+     const exitPath=join(directory,'exit.json');
+     if(scenario==='cold-missing')await rename(exitPath,exitPath+'.held');
+     else {
+       const changed=Buffer.from(exit);changed[1]=0x09;
+       assert.notEqual(hash(changed),hash(exit));
+       assert.deepEqual(JSON.parse(changed.toString()),JSON.parse(exit.toString()));
+       // Verify both result preparation and dispatch when phase completion
+       // had already reached SQLite before the interruption.
+       const stage=stages[0]!.stage;
+       f.q.formalReviews().completeResourcePhase(operation,stage.budgetIntent,1);
+       const id=resourceRequestHash(stage.resources[0]!);
+       await writeFile(exitPath,changed);
+       assert.throws(()=>f.q.resources().prepareOutcome(id),/formal_capture_gap_originals_unavailable/);
+       await writeFile(exitPath,exit);
+       f.q.resources().prepareOutcome(id);
+       await writeFile(exitPath,changed);
+       await assert.rejects(resourceAction(f.store,id,'record-result','background'),
+         /formal_capture_gap_originals_unavailable/);
+       assert.equal(f.q.resources().status(id).resultAttempts,0);
+     }
+     await cold.begin(f.entry.id,operation);
+     const missing=await wait(cold);
+     assert.equal(missing.phase,'waiting');
+     assert.equal(missing.detail?.reason,'formal_capture_gap_originals_unavailable');
+     assert.equal(missing.resourcesSettled,false);
+     assert.equal(ledger.state().settlements.length,0);
+     await assert.rejects(cold.replaceEndedDual(f.entry.id,operation,1),/formal_dual_replacement_not_verified/);
+     assert.deepEqual(f.q.formalReviews().state(operation).captureGap,gap);
+     assert.deepEqual(await readFile(join(directory,'stdin.ndjson')),stdin);
+     assert.equal((await f.calls()).length,initialCalls);
+     if(scenario==='cold-missing')await rename(exitPath+'.held',exitPath);
+     else await writeFile(exitPath,exit);
+   }
+   await cold.begin(f.entry.id,operation);
+   report=await wait(cold);
+ }
+ assert.equal(report.phase,'needs_evidence',JSON.stringify(report.detail));
+ assert.equal(report.result.reason,'formal_review_capture_budget');
+ assert.deepEqual(report.result.captureGap,gap);
+ assert.equal(report.resourcesSettled,true);
+ const settlements=ledger.state().settlements;
+ assert.equal(settlements.length,1);
+ assert.equal(JSON.parse(String(settlements[0]!.body)).state,native?'cancelled':'completed');
+ const reopened=await cold.begin(f.entry.id,operation);
+ assert.equal(reopened.controllerActive,false);
+ assert.deepEqual((await cold.report(f.entry.id,operation)).result,report.result);
+ await assert.rejects(cold.replaceEndedDual(f.entry.id,operation,1),/formal_dual_replacement_not_verified/);
+ assert.deepEqual(ledger.state().settlements,settlements);
+ assert.deepEqual(await readFile(join(directory,'stdin.ndjson')),stdin);
+ assert.equal((await f.calls()).length,initialCalls);
+});
 
 for(const questionSource of ['Moonshot','OpenAI','both'])test('formal controller preserves '+questionSource+' Owner questions after full refutation in the normal report',async t=>{
  const {f,peer}=await dualPrograms(t,'refuted');

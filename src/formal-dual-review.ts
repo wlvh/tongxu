@@ -1,7 +1,6 @@
 import {join} from 'node:path';
 import {continueReviewPages,FormalMaterialPageBudgetExceeded,isReviewPageRequest,reviewPageProtocol} from './formal-review-material.js';
-import {createReadStream,lstatSync,readFileSync,realpathSync} from 'node:fs';
-import {createHash} from 'node:crypto';
+import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
 import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBudgetExceeded,nativeCaptureFileLimit,nativeTurnCaptureLimit,readRepairSession} from './repair-native.js';
@@ -14,6 +13,7 @@ import type {OwnedFormalFact} from './formal-review.js';
 import type {QueueFormalRoundHost} from './formal-review-host.js';
 import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.js';
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
+import {readCaptureGapOriginals,requireUnsentCapture} from './formal-capture-gap.js';
 import {formalBatch,formalDisagreements,formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
@@ -248,10 +248,6 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const directory=laneDirectory(lane);
       if(!await exists(directory))continue;
       await checkCapture(directory);
-      const exit=JSON.parse((await regular(join(directory,'exit.json'))).toString());
-      const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
-      if(exit.code!==0||exit.signal!==null||process.status!=='spawn_attempted'||processState(process.pid)!=='ended')
-        throw new Error('formal_capture_gap_process_unresolved');
       const role=lane==='correctness'?'reviewer':'verifier_impact';
       const inputMethod=lane==='correctness'?'turn/start':'session/prompt';
       const wire=readFileSync(join(directory,'stdin.ndjson'));
@@ -273,17 +269,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           await closedPeer();
           sessionId=peerFinal!.sessionId;
         }
-      }
+      }else requireUnsentCapture(directory,role);
       const toolTransports=lane==='correctness'&&await exists(join(directory,'native-tool-transports.json'));
-      if(toolTransports){
-        const transport=JSON.parse((await regular(join(directory,'native-tool-transports.json'),nativeCaptureFileLimit)).toString());
-        if(!Array.isArray(transport)||transport.some(t=>!Array.isArray(t.observedHelperPids)||
-           t.observedHelperPids.some((pid:unknown)=>processState(pid)!=='ended')))
-          throw new Error('formal_capture_gap_process_unresolved');
-      }
-      const names=lane==='correctness'?[...codexTurnCaptureFiles,...captureFiles,...(inputs.length?['completed.json']:[]),...(toolTransports?['native-tool-transports.json']:[])]:
+      const names=lane==='correctness'?[...codexTurnCaptureFiles.filter(file=>file!=='inputs.json'||inputs.length),
+          ...captureFiles,...(inputs.length?['completed.json']:[]),...(toolTransports?['native-tool-transports.json']:[])]:
         [...impactFiles().filter(file=>file!=='prompt-boundaries.ndjson'||inputs.length),...captureFiles];
-      const files:FormalCaptureGap['lanes'][number]['files']={};
       // Also verify that each recorded return is a prefix of the final wire.
       const stdout=readFileSync(join(directory,'stdout.ndjson'));
       for(const stage of stagesForLane.filter(s=>s.returned)){
@@ -294,20 +284,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
             throw new Error('formal_capture_gap_unbound');
         }
       }
-      for(const file of new Set(names)){
-        const path=join(directory,file),before=lstatSync(path);
-        if(!before.isFile()||before.nlink!==1||realpathSync(path)!==path)throw new Error('formal_capture_gap_unbound');
-        const digest=createHash('sha256');
-        let bytes=0;
-        for await(const chunk of createReadStream(path)){digest.update(chunk);bytes+=chunk.length;}
-        const after=lstatSync(path);
-        if(bytes!==before.size||after.size!==bytes||before.ino!==after.ino||before.mtimeMs!==after.mtimeMs)
-          throw new Error('formal_capture_gap_unbound');
-        files[file]={sha256:digest.digest('hex'),bytes};
-      }
-      const status=JSON.parse((await regular(join(directory,'capture-status.json'))).toString());
-      if(status.status!=='complete'||status.failure!==null||
-         streams.some(name=>files[name]?.sha256!==status.files?.[name]))
+      const files=readCaptureGapOriginals(directory,names);
+      if(hash(wire)!==files['stdin.ndjson']?.sha256||hash(stdout)!==files['stdout.ndjson']?.sha256)
         throw new Error('formal_capture_gap_unbound');
       gap.lanes.push({role,sessionId,inputs,files});
     }

@@ -6,16 +6,17 @@ const projectWorkError=code=>({implementation_readonly_project_test_effect_unrec
 function projectWorkKey(){return gh.account&&gh.selected?gh.account.id+':'+gh.selected.id+':'+gh.selected.nodeId:null;}
 function projectWorkData(){const id=projectWorkKey();if(!id)return null;let d=projectWorkProjects.get(id);if(!d||d.epoch!==gh.epoch){d={epoch:gh.epoch,ready:false,loading:false,pending:false,works:[],settings:null,selected:null,detail:null,error:null,actionError:null,issue:'',goal:'',repositoryPath:'',createId:crypto.randomUUID(),newWork:false,requestedIssue:null,composing:false};projectWorkProjects.set(id,d);}return d;}
 async function projectWorkPost(path,body){const r=await workspaceFetch('/api/project-work'+path,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'}),j=await r.json();if(!r.ok)throw new Error(j.error||'project_work_unavailable');return j;}
+function integrationReviewRunning(d){return d.detail?.draft?.id===d.selected&&d.detail?.integrationReview?.state==='running';}
 async function loadProjectWorks(detail=false){
   const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;if(!d||d.loading)return;d.loading=true;
   try{const value=await api('/api/project-work');if(!current())return;Object.assign(d,value,{ready:true,error:null});
     if(!d.repositoryPath&&value.settings)d.repositoryPath=value.settings.repositoryPath;
     if(!d.selected&&!d.newWork){const conversation=chatData()?.conversationId;d.selected=d.requestedIssue!==null?value.works.find(w=>w.issue.number===d.requestedIssue)?.id??null:value.works.find(w=>w.conversationId===conversation)?.id??value.works[0]?.id??null;}
     const summary=value.works.find(w=>w.id===d.selected),signature=JSON.stringify([summary?.updatedAt,summary?.execution?.phase,summary?.execution?.status,summary?.execution?.H1]);
-    if(d.selected&&(detail||signature!==d.detailSignature||d.detail?.explanation?.state==='running'||d.detail?.issueReview?.state==='running')){const result=await api('/api/project-work/'+d.selected);if(!current()||d.selected!==result.draft.id)return;d.detail=result;d.detailSignature=signature;if(!d.goalEdited)d.goal=result.draft.draftGoal??result.draft.goal;}
+    if(d.selected&&(detail||signature!==d.detailSignature||d.detail?.explanation?.state==='running'||d.detail?.issueReview?.state==='running'||integrationReviewRunning(d))){const result=await api('/api/project-work/'+d.selected);if(!current()||d.selected!==result.draft.id)return;d.detail=result;d.detailSignature=signature;if(!d.goalEdited)d.goal=result.draft.draftGoal??result.draft.goal;}
   }catch(e){if(current()){d.error=projectWorkError(e.message);d.ready=true;}}
   finally{d.loading=false;if(current()&&!d.composing)render();}
-  if(current()&&(d.works.some(w=>w.active||w.execution?.controllerActive)||(d.ownerPending||[]).length||d.detail?.explanation?.state==='running'||d.issueProposal?.state==='running'||d.detail?.issueReview?.state==='running'))setTimeout(()=>{if(current())void loadProjectWorks();},1500);
+  if(current()&&(d.works.some(w=>w.active||w.execution?.controllerActive)||(d.ownerPending||[]).length||d.detail?.explanation?.state==='running'||d.issueProposal?.state==='running'||d.detail?.issueReview?.state==='running'||integrationReviewRunning(d)))setTimeout(()=>{if(current())void loadProjectWorks();},1500);
 }
 async function projectWorkAction(action){
   const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;if(!d||d.pending)return;d.pending=true;d.actionError=null;render();
@@ -183,7 +184,7 @@ function renderProjectWork(){
       section.append(recovery);
     }
     if(item.catalog&&!item.stopRequested&&!active&&['registered','prepared'].includes(current?.execution?.phase)){const resume=el('button','继续原工作');resume.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/start',{version:item.version,proposalSha256:item.preparation.proposalSha256||item.preparation.proposalDigest,...(item.projectDevelopment?{projectDevelopment:true}:{})}));section.append(resume);}
-    if(current?.active||current?.ownsIssueReview||current?.execution?.controllerActive){const stop=el('button','停止这项工作的后续动作','outline');stop.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/stop',{}));section.append(stop);}
+    if(current?.active||current?.ownsIssueReview||current?.execution?.controllerActive||!item.stopRequested&&integrationReviewRunning(d)){const stop=el('button','停止这项工作的后续动作','outline');stop.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/stop',{}));section.append(stop);}
     const receipt=resultStatus?.receipt;
     if(receipt||(current?.stage||item.stage)==='waiting_return'){
       const receive=el('button','继续接回原成果');receive.disabled=d.pending;

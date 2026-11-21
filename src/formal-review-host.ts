@@ -14,6 +14,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
 import type {FormalReviews,FormalStage} from './formal-review-store.js';
+import {verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,adoptedRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
@@ -168,10 +169,12 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  async finishCaptureGap(){
   const state=this.records().state(this.operation),gap=state.captureGap;
   if(!gap||gap.round!==this.round)throw new Error('formal_capture_gap_unbound');
+  verifyCaptureGap(this.directory,gap);
   const stages=this.roundStages(state);
   for(const phase of ['analysis','fix'] as const){
     if(stages.some(s=>s.stage.budgetIntent===this.intent(phase)))await this.phaseEnded(phase,this.round);
   }
+  if(!this.records().state(this.operation).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');
   // Close the review claim. A write handoff, if present, remains bound to
   // the original operation until its workspace effects can be reconciled.
   return this.records().finish(this.operation,{status:'needs_evidence',candidate:this.request.candidate,reason:gap.reason,captureGap:gap,

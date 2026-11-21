@@ -13,6 +13,7 @@ import type {ResourceRecords,ResourceOutcome} from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {sameFormalCandidate,validateFormalCandidate,validateFormalReview,type FormalCandidate} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
+import {verifyCaptureGap} from './formal-capture-gap.js';
 type Row=Record<string,any>;
 export function conflictingFormalRepair(requests:Row[],operation:string,target:SupplementTarget,continuing:boolean,active:(id:string)=>boolean){
   return requests.some(other=>{
@@ -264,11 +265,12 @@ export class FormalReviews{
       ...(gap?{captureGapSha256:this.blob(gap),...(dispatched.length!==returned.length?{unretainedStage:gap.unretainedStage}:{})}:{})};
     this.event('resource_phase_completed',id,value);return value;
   });}
-  outcome(operation:string,action:Row):ResourceOutcome{
+  outcome(operation:string,action:Row,forSettlement=false):ResourceOutcome{
     const f=this.fixed(operation),end=f.events.find(e=>e.kind==='formal_review_resource_phase_completed'&&e.data.authorityIntent===action.requestId)?.data;if(!end)throw new Error('formal_original_resource_outcome_unknown');
     const gap=end.captureGapSha256?f.events.find(e=>e.kind==='formal_review_capture_gap')?.data:undefined;
     if(end.captureGapSha256&&(!gap||hash(canonical(gap))!==end.captureGapSha256||end.unretainedStage&&
       this.stage(operation,end.unretainedStage).stage.budgetIntent!==action.requestId))throw new Error('formal_original_resource_outcome_unknown');
+    if(gap&&forSettlement)verifyCaptureGap(f.request.directory,gap);
     const stages=end.keys.map((key:string)=>this.stage(operation,key));if(!stages.length&&!gap||stages.some((s:ReturnType<FormalReviews['stage']>,i:number)=>!s.returned||s.stage.budgetIntent!==action.requestId||hash(canonical(s.returned))!==end.originals[i].returnedSha256))throw new Error('formal_original_resource_outcome_unknown');
     return {state:stages.length||end.unretainedStage?'completed':'cancelled',executionKind:f.request.executionKind==='fixture'?'fixture':'external',source:'verified_formal_review_capture',proof:Buffer.from(canonical({operation,authorityIntent:action.requestId,end,...(gap?{gap}:{stages:stages.map((s:ReturnType<FormalReviews['stage']>)=>s.returned)})}))};
   }
