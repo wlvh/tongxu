@@ -27,6 +27,14 @@ export function conflictingFormalRepair(requests:Row[],operation:string,target:S
   });
 }
 export type FormalStage={key:string;role:'reviewer'|'verifier_fact'|'verifier_impact'|'test'|'fix';candidate:FormalCandidate;inputSha256:string;systemSha256:string;materialSha256:string;actorRole:'background'|'receiver'|'implementer';directory:string;authorityIntent:string;budgetIntent:string;action:ActionRequest;authorization:string;resources:ResourceRequest[]};
+export type FormalCaptureGap={
+  round:number;
+  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget';
+  unsentStage?:string;
+  unretainedStage?:string;
+  lanes:Array<{role:'reviewer'|'verifier_impact';sessionId:string|null;inputs:string[];
+    files:Record<string,{sha256:string;bytes:number}>}>;
+};
 export const formalOperationGuard=`CREATE TRIGGER formal_review_operation_guard BEFORE UPDATE ON operations
 WHEN json_type(OLD.result,'$.formalReview')='object' AND ((OLD.status='running' AND json_extract(OLD.result,'$.formalReview.controllerReturned') IS NOT 1 AND (NEW.status!=OLD.status OR NEW.result!=OLD.result)) OR json_extract(NEW.result,'$.formalReview.recordSha256') IS NOT json_extract(OLD.result,'$.formalReview.recordSha256'))
 AND NOT EXISTS(SELECT 1 FROM events e WHERE e.kind='formal_review_operation_admitted' AND e.object=OLD.id AND json_extract(e.data,'$.value.recordSha256')=json_extract(NEW.result,'$.formalReview.recordSha256') AND json_extract(e.data,'$.value.status')=NEW.status)
@@ -143,7 +151,8 @@ export class FormalReviews{
         :f.request.workflowReview&&!this.closedReviewEvidence(stored.result,stages)?'formal_dual_terminal_capture_missing':null;
       if(reason)terminal={result:{...stored.result,status:'needs_evidence',recordedStatus:'pass',reason}};
     }
-    return {operation:id,...f.registration,request:f.request,executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement:this.replacement(f)??null,phase:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
+    const captureGap=f.events.findLast(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
+    return {operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement:this.replacement(f)??null,phase:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   replaceEndedDual(id:string,round:number,keys:string[],ended:Row[],workspace:Row|null,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.check(id,observations),state=this.state(id),prefix='round-'+round+'/';
     const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));
@@ -175,7 +184,7 @@ export class FormalReviews{
     this.event('stage_prepared',id,{stage,planSha256:hash(canonical(stage)),resourceRequests:stage.resources.map(resourceRequestHash)});
     return this.stage(id,stage.key);
   });}
-  check(id:string,observations?:OwnerObservation[]){this.mode();const f=this.fixed(id),op=this.operation(id),claim=this.db.prepare('SELECT * FROM claims WHERE operation=?').get(id) as Row|undefined;if(f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request)||f.events.some(e=>e.kind==='formal_review_terminal')||op.status!=='running'||!claim||claim.generation!==op.generation)throw new Error('formal_original_execution_stopped_or_unknown');const source=this.source(f.registration.item);if(!source.current||source.prerequisites.length||source.packet!==op.packet||source.candidate.H!==f.request.candidate.H||source.candidate.B!==f.request.candidate.B||source.candidate.targetRef!==f.request.candidate.target)throw new Error('formal_candidate_no_longer_current');this.requirements(f.request,f.registration.scope,f.registration.item,observations);if(this.db.prepare("SELECT 1 FROM controls WHERE scope=? AND kind='investment' AND stopped=1").get(f.registration.scope.id))throw new Error('formal_new_investment_stopped');return f;}
+  check(id:string,observations?:OwnerObservation[]){this.mode();const f=this.fixed(id),op=this.operation(id),claim=this.db.prepare('SELECT * FROM claims WHERE operation=?').get(id) as Row|undefined;if(f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request)||f.events.some(e=>e.kind==='formal_review_terminal'||e.kind==='formal_review_capture_gap')||op.status!=='running'||!claim||claim.generation!==op.generation)throw new Error('formal_original_execution_stopped_or_unknown');const source=this.source(f.registration.item);if(!source.current||source.prerequisites.length||source.packet!==op.packet||source.candidate.H!==f.request.candidate.H||source.candidate.B!==f.request.candidate.B||source.candidate.targetRef!==f.request.candidate.target)throw new Error('formal_candidate_no_longer_current');this.requirements(f.request,f.registration.scope,f.registration.item,observations);if(this.db.prepare("SELECT 1 FROM controls WHERE scope=? AND kind='investment' AND stopped=1").get(f.registration.scope.id))throw new Error('formal_new_investment_stopped');return f;}
   checkStage(id:string,key:string,observations:OwnerObservation[],effect?:()=>void){return this.transaction(()=>this.checkStageValue(id,key,observations,effect));}
   private checkStageValue(id:string,key:string,observations:OwnerObservation[],effect?:()=>void){
     const f=this.check(id);
@@ -194,6 +203,28 @@ export class FormalReviews{
       if(!original||proof.native?.company!=='OpenAI'||proof.native.sessionId!==original.sessionId||proof.native.threadId!==original.threadId)throw new Error('formal_original_reviewer_context_changed');
     }
     const value={key,result,proof};if(s.returned){if(canonical(s.returned)!==canonical(value))throw new Error('formal_original_result_is_fixed');return s.returned;}this.event('stage_returned',id,value);return value;});}
+  recordCaptureGap(id:string,gap:FormalCaptureGap){return this.transaction(()=>{
+    const f=this.fixed(id),state=this.state(id),prefix='round-'+gap.round+'/';
+    if(state.captureGap){
+      if(canonical(state.captureGap)!==canonical(gap))throw new Error('formal_capture_gap_changed');
+      return;
+    }
+    if(!f.request.workflowReview||gap.round!==this.executionRound(f)||state.terminal)
+      throw new Error('formal_capture_gap_unbound');
+    const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));
+    const dispatched=stages.filter(s=>s.dispatched);
+    const unmatched=dispatched.filter(s=>!s.returned).map(s=>s.stage.key);
+    if(canonical(unmatched)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
+       gap.unretainedStage&&gap.reason!=='formal_review_capture_retention_limit'||
+       gap.unsentStage&&(gap.reason!=='formal_review_capture_budget'||!stages.some(s=>s.stage.key===gap.unsentStage&&!s.dispatched)))
+      throw new Error('formal_capture_gap_unbound');
+    for(const role of ['reviewer','verifier_impact'] as const){
+      const owned=gap.lanes.filter(lane=>lane.role===role),inputs=dispatched.filter(s=>
+        (s.stage.role==='verifier_impact'?'verifier_impact':'reviewer')===role).map(s=>s.stage.inputSha256);
+      if(owned.length>1||canonical(owned[0]?.inputs??[])!==canonical(inputs))throw new Error('formal_capture_gap_unbound');
+    }
+    this.event('capture_gap',id,gap);
+  });}
   progress(id:string,phase:string,detail:Row){return this.transaction(()=>{this.fixed(id);this.event('progress',id,{phase,detail});});}
   stop(id:string){return this.transaction(()=>{this.fixed(id);this.event('stopped',id,{source:'explicit_user_stop',originalsRetained:true});return this.state(id);});}
   finish(id:string,result:Row){return this.transaction(()=>{const f=this.fixed(id);if(result.status==='pass'){
@@ -212,7 +243,9 @@ export class FormalReviews{
         peer.returned.proof.native.sessionId!==b.returned.proof.native.sessionId||a.returned.proof.native.sessionId===b.returned.proof.native.sessionId||
         validateFormalReview(peer.returned.result.report,peer.stage.candidate.H,peer.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_two_complete_original_reviewers');
     }
-  }const old=f.events.find(e=>e.kind==='formal_review_terminal');if(old){if(canonical(old.data.result)!==canonical(result))throw new Error('formal_terminal_is_fixed');return this.state(id);}if(f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&!f.events.some(r=>r.kind==='formal_review_stage_returned'&&r.data.key===e.data.key)))throw new Error('formal_original_stage_unknown');this.event('terminal',id,{result});this.update(id,{...this.operation(id).result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);return this.state(id);});}
+  }const old=f.events.find(e=>e.kind==='formal_review_terminal');if(old){if(canonical(old.data.result)!==canonical(result))throw new Error('formal_terminal_is_fixed');return this.state(id);}const gap=f.events.find(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
+    if(gap&&(result.status!=='needs_evidence'||result.reason!==gap.reason||canonical(result.captureGap)!==canonical(gap)))throw new Error('formal_capture_gap_unbound');
+    if(f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key!==gap?.unretainedStage&&!f.events.some(r=>r.kind==='formal_review_stage_returned'&&r.data.key===e.data.key)))throw new Error('formal_original_stage_unknown');this.event('terminal',id,{result});this.update(id,{...this.operation(id).result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);return this.state(id);});}
   candidateContinuation(id:string,packet:Packet,currentPacket:number){const f=this.fixed(id),op=this.operation(id),s=this.state(id);if(f.request.candidateMaterialOnly!==true||op.packet!==currentPacket||op.status!=='complete'||s.terminal?.result.status!=='candidate_material_recorded'||!s.resourcesSettled)throw new Error('formal_original_candidate_continuation_required');const stage=s.stages[0];if(!stage?.returned||stage.stage.role!=='test'||stage.stage.inputSha256!==packet.manifestHash||stage.returned.result.reportSha256!==packet.reportHash||stage.returned.result.run!==packet.summary.reportId||!stage.returned.proof.evidenceIndexSha256||canonical(packet.context.scope)!==canonical(f.registration.scope)||packet.candidate.H!==f.request.candidate.H||packet.candidate.B!==f.request.candidate.B||packet.candidate.targetRef!==f.request.candidate.target||packet.candidate.repository.toLowerCase()!==f.request.candidate.repository.toLowerCase()||packet.candidate.pr!==f.request.candidate.pr)throw new Error('formal_original_candidate_continuation_changed');return true;}
   sourceForReviewRecords(id:string){const f=this.fixed(id),state=this.state(id),published=f.events.find(e=>e.kind==='formal_review_publication_verified')?.data??null;if(published){const original=JSON.parse(this.bytes(published.captureSha256).toString()),records=original.records.map((r:Row)=>({...r,body:Buffer.from(r.bodyBase64,'base64')})),result=interpretEventSource(original.profile,original.pr,records,original.transportGap,original.knownPublished);if(canonical(result)!==canonical(original.result)||!result.complete||result.candidate?.H!==state.terminal?.result.fix?.H1||!records.filter((r:Row)=>r.kind==='pr').every((r:Row)=>JSON.parse(r.body.toString()).body?.includes(state.terminal!.result.fix.publicRecord)))throw new Error('formal_publication_original_changed');}return {candidate:f.request.candidate,context:{scope:f.registration.scope},state,published};}
   admitPublication(id:string,observation:EventSourceObservation,profile:EventProfile){return this.transaction(()=>{const f=this.fixed(id),s=this.state(id),fix=s.terminal?.result.fix;if(s.stopped||s.terminal?.result.status!=='awaiting_publication'||!fix?.testCandidateBinding||fix.H1===f.request.candidate.H)throw new Error('formal_completed_fix_required');requireEventSource(observation,profile,f.request.candidate.pr);const c=observation.result.candidate;if(!observation.result.complete||!c||c.repository.toLowerCase()!==f.request.candidate.repository.toLowerCase()||c.H!==fix.H1||c.B!==f.request.candidate.B||c.targetRef!==f.request.candidate.target||!observation.records.filter(r=>r.kind==='pr').every(r=>JSON.parse(r.body.toString()).body?.includes(fix.publicRecord)))throw new Error('formal_remote_fix_and_record_not_verified');const capture={...observation,profile,records:observation.records.map(({body,...r})=>({...r,bodyBase64:body.toString('base64')}))},value={H:fix.H1,beforeH:f.request.candidate.H,recordSha256:fix.recordSha256,captureSha256:this.blob(capture),observedAt:observation.observedAt};const old=f.events.find(e=>e.kind==='formal_review_publication_verified');if(old){if(old.data.H!==value.H||old.data.recordSha256!==value.recordSha256)throw new Error('formal_publication_is_fixed');return old.data;}this.event('publication_verified',id,value);return value;});}
@@ -220,18 +253,23 @@ export class FormalReviews{
   completeResourcePhase(id:string,authorityIntent:string,endedDualRound?:number){return this.transaction(()=>{
     const f=this.fixed(id),old=f.events.find(e=>e.kind==='formal_review_resource_phase_completed'&&e.data.authorityIntent===authorityIntent);if(old)return old.data;
     const stages=f.events.filter(e=>e.kind==='formal_review_stage_prepared'&&e.data.stage.budgetIntent===authorityIntent).map(e=>this.stage(id,e.data.stage.key));
-    const returned=stages.filter(s=>s.dispatched);
-    if(!returned.length||returned.some(s=>!s.returned)||
-       (endedDualRound===undefined?returned.length!==stages.length:!f.request.workflowReview||
-        endedDualRound!==this.executionRound(f)||stages.some(s=>s.stage.role==='fix'||!s.stage.key.startsWith('round-'+endedDualRound+'/'))))
+    const dispatched=stages.filter(s=>s.dispatched),returned=dispatched.filter(s=>s.returned);
+    const gap=f.events.find(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
+    if((!dispatched.length&&(!gap||!stages.length))||dispatched.some(s=>!s.returned&&s.stage.key!==gap?.unretainedStage)||
+       (endedDualRound===undefined?dispatched.length!==stages.length:!f.request.workflowReview||
+        endedDualRound!==this.executionRound(f)||stages.some(s=>!s.stage.key.startsWith('round-'+endedDualRound+'/')||s.stage.role==='fix'&&!gap)))
       throw new Error('formal_original_resource_outcome_unknown');
     const value={authorityIntent,keys:returned.map(s=>s.stage.key),originals:returned.map(s=>({key:s.stage.key,returnedSha256:this.blob(s.returned!)})),
-      ...(endedDualRound===undefined?{}:{unsentKeys:stages.filter(s=>!s.dispatched).map(s=>s.stage.key)})};
+      ...(endedDualRound===undefined?{}:{unsentKeys:stages.filter(s=>!s.dispatched).map(s=>s.stage.key)}),
+      ...(gap?{captureGapSha256:this.blob(gap),...(dispatched.length!==returned.length?{unretainedStage:gap.unretainedStage}:{})}:{})};
     this.event('resource_phase_completed',id,value);return value;
   });}
   outcome(operation:string,action:Row):ResourceOutcome{
     const f=this.fixed(operation),end=f.events.find(e=>e.kind==='formal_review_resource_phase_completed'&&e.data.authorityIntent===action.requestId)?.data;if(!end)throw new Error('formal_original_resource_outcome_unknown');
-    const stages=end.keys.map((key:string)=>this.stage(operation,key));if(!stages.length||stages.some((s:ReturnType<FormalReviews['stage']>,i:number)=>!s.returned||s.stage.budgetIntent!==action.requestId||hash(canonical(s.returned))!==end.originals[i].returnedSha256))throw new Error('formal_original_resource_outcome_unknown');
-    return {state:'completed',executionKind:f.request.executionKind==='fixture'?'fixture':'external',source:'verified_formal_review_capture',proof:Buffer.from(canonical({operation,authorityIntent:action.requestId,end,stages:stages.map((s:ReturnType<FormalReviews['stage']>)=>s.returned)}))};
+    const gap=end.captureGapSha256?f.events.find(e=>e.kind==='formal_review_capture_gap')?.data:undefined;
+    if(end.captureGapSha256&&(!gap||hash(canonical(gap))!==end.captureGapSha256||end.unretainedStage&&
+      this.stage(operation,end.unretainedStage).stage.budgetIntent!==action.requestId))throw new Error('formal_original_resource_outcome_unknown');
+    const stages=end.keys.map((key:string)=>this.stage(operation,key));if(!stages.length&&!gap||stages.some((s:ReturnType<FormalReviews['stage']>,i:number)=>!s.returned||s.stage.budgetIntent!==action.requestId||hash(canonical(s.returned))!==end.originals[i].returnedSha256))throw new Error('formal_original_resource_outcome_unknown');
+    return {state:stages.length||end.unretainedStage?'completed':'cancelled',executionKind:f.request.executionKind==='fixture'?'fixture':'external',source:'verified_formal_review_capture',proof:Buffer.from(canonical({operation,authorityIntent:action.requestId,end,...(gap?{gap}:{stages:stages.map((s:ReturnType<FormalReviews['stage']>)=>s.returned)})}))};
   }
 }

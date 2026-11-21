@@ -177,8 +177,8 @@ test('dual verification can answer every finding from two valid reports',()=>{
  assert.throws(()=>validateFormalVerification({...result,assessments:assessments.slice(0,20)},batch),/formal_complete_batch_verification_required/);
 });
 
-async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4]){
- const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':mode==='refuted'?'refuted':'pass',mode==='replace-ended',false,project);
+async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4],withLedger=false){
+ const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':mode==='refuted'?'refuted':'pass',mode==='replace-ended'||withLedger,false,project);
  const peer=await additionalFixture(t,'kimi',mode==='late-peer'?'after-terminal-text':
   ['late-close','fix-late-close','fix-archived-failure'].includes(mode)?'text-during-close':'complete');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -237,7 +237,10 @@ test('normal formal controller registers both original reviewers on the full PR 
  t.diagnostic('Full-candidate protocol fixture elapsed '+Math.round(performance.now()-start)+' ms');
 });
 
-for(const requestedFiles of [3,7])test('formal controller keeps bounded complete originals with '+requestedFiles+' requested large sources',async t=>{
+for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-fits','acp-overflow']){
+ const acp=scenario.startsWith('acp'),long=!scenario.startsWith('short'),over=scenario.endsWith('overflow');
+ const requestedFiles=scenario==='short-7'||over?7:scenario==='native-fits'?1:3;
+ test('formal controller keeps bounded complete originals '+scenario,async t=>{
  const workspace=await realpath(await mkdtemp(join(tmpdir(),'tongxu-capture-budget-')));
  t.after(()=>rm(workspace,{recursive:true,force:true}));
  await git(workspace,['init','--template=','--initial-branch=main']);
@@ -256,12 +259,36 @@ for(const requestedFiles of [3,7])test('formal controller keeps bounded complete
  for(let i=0;i<7;i++)await writeFile(join(workspace,'added-'+i+'.jsonl'),contents);
  const H=await commit('fixture candidate');
  const issue={number:72,body:'Fixture exact capture',url:'https://github.com/fixture/reception/issues/72'};
- const {f,peer}=await dualPrograms(t,'pass',undefined,{workspace,H,B,issue});
+ const {f,peer}=await dualPrograms(t,'pass',undefined,{workspace,H,B,issue},scenario==='native-overflow');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  const requests='(context.phase==="independent-initial"?'+JSON.stringify(paths.slice(0,requestedFiles).map(path=>'source:'+path))+':[])';
- await writeFile(f.n.config.codexExecutable,codex
-   .replace("problem||incomplete?'REWORK_REQUIRED':'PASS'","problem||incomplete||"+requests+".length?'REWORK_REQUIRED':'PASS'")
-   .replace("coverageGaps:incomplete?['Fixture missing caller evidence']:[]","coverageGaps:"+requests));
+ if(acp){
+   const code=await readFile(peer.binary,'utf8');
+   const peerRequests=requests.replace('context.phase','envelope.phase');
+   await writeFile(peer.binary,code
+     .replace("verdict:'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[]",
+       "verdict:"+peerRequests+".length?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',findings:[],coverageGaps:"+peerRequests)
+     .replace("if(!(mode==='unsolicited-between-inputs'&&turn===2))emit(chunk(outputText));",`
+       if(turn===${over?26:9}){
+         for(let i=0;i<${over?31:6};i++)
+           emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'agent_thought_chunk',content:{type:'text',text:'t'.repeat(${over?538000:525000})}}}});
+         for(let i=0;i<outputText.length;i+=29)emit(chunk(outputText.slice(i,i+29)));
+       }else emit(chunk(outputText));`));
+ }else{
+   const code=codex
+     .replace("problem||incomplete?'REWORK_REQUIRED':'PASS'","problem||incomplete||"+requests+".length?'REWORK_REQUIRED':'PASS'")
+     .replace("coverageGaps:incomplete?['Fixture missing caller evidence']:[]","coverageGaps:"+requests);
+   await writeFile(f.n.config.codexExecutable,long?code.replace('const finish=(report)=>{',`const finish=(report)=>{
+     if(turn===${over?20:12}){
+       report={...report,report:'r'.repeat(110000),findings:Array.from({length:4},(_,i)=>({
+         id:'P2-'+i,priority:2,description:'Fixture evidence '+i,
+         evidence:Array.from({length:14},(_,j)=>('Excerpt '+j+' ').padEnd(16000,'e'))
+       }))};
+       const text=JSON.stringify(report);
+       for(let i=0;i<text.length;i+=24000)
+         emit({method:'item/agentMessage/delta',params:{threadId:thread.id,turnId:current,itemId:current+'-final',delta:text.slice(i,i+24000)}});
+     }`):code);
+ }
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
    verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
      role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
@@ -273,7 +300,7 @@ for(const requestedFiles of [3,7])test('formal controller keeps bounded complete
  const {operation}=await controls.prepare(f.entry.id,'paged-capture-budget');
  await controls.begin(f.entry.id,operation);
  await waitFor(async()=>!(await controls.report(f.entry.id,operation)).controllerActive,150);
- const report=await controls.report(f.entry.id,operation),overflow=requestedFiles===7;
+ const report=await controls.report(f.entry.id,operation),overflow=scenario==='short-7'||over;
  assert.equal(report.phase,overflow?'needs_evidence':'pass',JSON.stringify(report.detail));
  const {directory}=f.q.formalReviews().state(operation).request;
  const a=join(directory,'round-1-correctness-initial','stdin.ndjson');
@@ -281,29 +308,68 @@ for(const requestedFiles of [3,7])test('formal controller keeps bounded complete
  const originals=await Promise.all([readFile(a),readFile(b)]);
  const inputs=originals.map(wire=>wire.toString().trim().split('\n').map(line=>JSON.parse(line))
    .filter(row=>['turn/start','session/prompt'].includes(row.method)).map(row=>JSON.parse((row.params.input??row.params.prompt)[0].text)));
- const pages=inputs[0]!.filter(input=>input.phase==='fixed-review-material').map(input=>input.page);
+ const pages=inputs[acp?1:0]!.filter(input=>input.phase==='fixed-review-material').map(input=>input.page);
  const stages=report.stages as Array<{key:string;dispatched:boolean;returned:boolean}>;
  const sent=stages.filter(stage=>stage.dispatched);
  assert.equal(sent.length,inputs[0]!.length+inputs[1]!.length);
- assert.ok(sent.every(stage=>stage.returned));
- assert.ok(report.result.originalClosure.openai.files['stdin.ndjson']);
- assert.ok(report.result.originalClosure.moonshot.files['stdin.ndjson']);
  assert.equal(report.resourcesSettled,true);
  const pageBytes=pages.reduce((n,page)=>n+Buffer.byteLength(canonical(page)),0);
- if(overflow){
-   assert.equal(report.result.reason,'formal_review_capture_budget');
-   const unsent=stages.find(stage=>stage.key===report.result.unsentStage);
-   assert.equal(unsent?.key,'round-1/correctness-material-'+(pages.length+1));
-   assert.equal(unsent.dispatched,false);
-   assert.equal(unsent.returned,false);
-   await assert.rejects(readFile(join(dirname(a),'turn-'+(inputs[0]!.length+1)+'-intent.json')),{code:'ENOENT'});
-   assert.equal(inputs[1]!.length,1);
-   assert.ok(pageBytes<8*1024*1024&&pages.length<48);
+ const longStage='round-1/'+(acp?'impact':'correctness')+'-material-'+(acp?(over?25:8):(over?19:11));
+ const stdoutPath=join(dirname(acp?b:a),'stdout.ndjson');
+ const stdout=await readFile(stdoutPath);
+ t.diagnostic(JSON.stringify({scenario,pageBytes,pages:pages.length,sentCount:sent.length,phase:report.phase,
+   stdinBytes:originals.map(bytes=>bytes.length),stdoutBytes:stdout.length,reason:report.result?.reason,
+   unsentStage:report.result?.unsentStage,unretainedStage:report.result?.captureGap?.unretainedStage}));
+ if(long){
+   const rows=stdout.toString().trim().split('\n').map(line=>JSON.parse(line));
+   assert.ok(stdout.length>2*1024*1024);
+   if(acp){
+     assert.ok(rows.some(row=>row.params?.update?.sessionUpdate==='agent_thought_chunk'));
+     assert.equal(rows.filter(row=>row.result?.stopReason==='end_turn').length,inputs[1]!.length);
+   }else{
+     assert.ok(rows.some(row=>row.method==='item/agentMessage/delta'&&row.params.delta.length===24000));
+     assert.equal(rows.filter(row=>row.method==='turn/completed').length,inputs[0]!.length);
+   }
+   assert.equal(stages.find(stage=>stage.key===longStage)?.returned,!over);
+ }
+ if(over){
+   assert.equal(report.result.reason,'formal_review_capture_retention_limit');
+   const gap=report.result.captureGap,lane=gap.lanes.find((l:{role:string})=>l.role===(acp?'verifier_impact':'reviewer'));
+   const turnFiles=acp?['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson','profile.json','executable.json',
+     'launch.json','process.json','initialize.json','session.json','selection.json','workspace/.kimi-code/agents/agent.md']:
+     ['stdout.ndjson','stdin.ndjson','inputs.json','binding.json','reconciled-tools.json','expected-requests.json',
+       'thread.json','executable.json','effective-config.json','launch.json','process.json'];
+   assert.ok(turnFiles.reduce((n,file)=>n+lane.files[file].bytes,0)>24*1024*1024);
+   assert.equal(gap.unretainedStage,longStage);
+   assert.deepEqual(sent.filter(stage=>!stage.returned).map(stage=>stage.key),[longStage]);
+   assert.deepEqual(lane.files['stdout.ndjson'],{sha256:hash(stdout),bytes:stdout.length});
+   assert.equal(lane.inputs.length,inputs[acp?1:0]!.length);
+   assert.ok(lane.files['exit.json']);
+   assert.ok(lane.files['capture-status.json']);
+   assert.ok(gap.lanes.every((l:{inputs:string[]})=>l.inputs.length>0));
+   if(f.ledger){
+     assert.equal(f.ledger.state().claims.length,1);
+     assert.equal(f.ledger.state().settlements.length,1);
+   }
  }else{
-   for(const path of paths.slice(0,requestedFiles))
-     assert.equal(pages.filter(page=>page.path===path).map(page=>page.text).join(''),contents);
-   assert.equal(inputs[0]!.at(-1).phase,'initial-report-exchange');
-   assert.equal(inputs[1]!.at(-1).phase,'initial-report-exchange');
+   assert.ok(sent.every(stage=>stage.returned));
+   assert.ok(report.result.originalClosure.openai.files['stdin.ndjson']);
+   assert.ok(report.result.originalClosure.moonshot.files['stdin.ndjson']);
+   if(overflow){
+     assert.equal(report.result.reason,'formal_review_capture_budget');
+     const unsent=stages.find(stage=>stage.key===report.result.unsentStage);
+     assert.equal(unsent?.key,'round-1/correctness-material-'+(pages.length+1));
+     assert.equal(unsent.dispatched,false);
+     assert.equal(unsent.returned,false);
+     await assert.rejects(readFile(join(dirname(a),'turn-'+(inputs[0]!.length+1)+'-intent.json')),{code:'ENOENT'});
+     assert.equal(inputs[1]!.length,1);
+     assert.ok(pageBytes<8*1024*1024&&pages.length<48);
+   }else{
+     for(const path of paths.slice(0,requestedFiles))
+       assert.equal(pages.filter(page=>page.path===path).map(page=>page.text).join(''),contents);
+     assert.equal(inputs[0]!.at(-1).phase,'initial-report-exchange');
+     assert.equal(inputs[1]!.at(-1).phase,'initial-report-exchange');
+   }
  }
  await controls.drain();
  const cold=await open();
@@ -313,8 +379,11 @@ for(const requestedFiles of [3,7])test('formal controller keeps bounded complete
  assert.equal(repeated.controllerActive,false);
  assert.deepEqual((await cold.report(f.entry.id,operation)).result,report.result);
  assert.deepEqual(await Promise.all([readFile(a),readFile(b)]),originals);
- t.diagnostic(JSON.stringify({requestedFiles,pageBytes,pages:pages.length,sentCount:sent.length,phase:report.phase,unsentStage:report.result.unsentStage}));
-});
+ assert.deepEqual(await readFile(stdoutPath),stdout);
+ if(over)await assert.rejects(cold.replaceEndedDual(f.entry.id,operation,1),/formal_dual_replacement_not_verified/);
+ if(f.ledger)assert.equal(f.ledger.state().settlements.length,1);
+ });
+}
 
 for(const questionSource of ['Moonshot','OpenAI','both'])test('formal controller preserves '+questionSource+' Owner questions after full refutation in the normal report',async t=>{
  const {f,peer}=await dualPrograms(t,'refuted');

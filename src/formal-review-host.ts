@@ -165,6 +165,18 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  record(stage:FormalStage,result:Row,proof:Row,originals:Record<string,Buffer>){this.records().returned(this.operation,stage.key,result,proof,originals);}
  async phaseEnded(phase:'analysis'|'fix',endedDualRound?:number){const intent=this.intent(phase);this.records().completeResourcePhase(this.operation,intent,endedDualRound);for(const b of this.request.budgets.filter(b=>b.phase===phase)){const stage=this.records().state(this.operation).stages.find((s:Row)=>s.stage.budgetIntent===intent)!;const resource=stage.stage.resources.find((r:ResourceRequest)=>r.ledgerId===b.ledgerId&&r.resourceRef===b.resourceRef)!;const id=resourceRequestHash(resource);if(!this.q.resources().settledOutcome(id))await resourceAction(this.q.directory,id,'record-result','background');}}
+ async finishCaptureGap(){
+  const state=this.records().state(this.operation),gap=state.captureGap;
+  if(!gap||gap.round!==this.round)throw new Error('formal_capture_gap_unbound');
+  const stages=this.roundStages(state);
+  for(const phase of ['analysis','fix'] as const){
+    if(stages.some(s=>s.stage.budgetIntent===this.intent(phase)))await this.phaseEnded(phase,this.round);
+  }
+  // Close the review claim. A write handoff, if present, remains bound to
+  // the original operation until its workspace effects can be reconciled.
+  return this.records().finish(this.operation,{status:'needs_evidence',candidate:this.request.candidate,reason:gap.reason,captureGap:gap,
+    ...(gap.unsentStage?{unsentStage:gap.unsentStage}:{})});
+ }
  /** Reconcile only the original closed, read-only first reviewer. No native
   * input, replacement judgment or new authority is created by this cleanup. */
  async settleRejectedReview(){

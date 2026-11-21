@@ -493,7 +493,7 @@ export class FormalReviewControls{
    const {entry,source}=this.entry(id),q=await QueueStore.open(source.store);
    try{return await withQueueRepairLock(source.store,operation,async()=>{
      const state=q.formalReviews().state(operation);
-     if(state.request.entry!==id||state.executionRound!==round||state.phase!=='waiting'||this.hosts.has(operation))throw new Error('formal_dual_replacement_not_verified');
+     if(state.request.entry!==id||state.executionRound!==round||state.phase!=='waiting'||state.captureGap||this.hosts.has(operation))throw new Error('formal_dual_replacement_not_verified');
      return this.public(await this.makeHost(q,operation,state,entry,source).replaceEndedDual());
    });}finally{q.close();}
  }
@@ -509,6 +509,7 @@ export class FormalReviewControls{
      host=this.makeHost(q,operation,state,entry,source);
      this.hosts.set(operation,host);
     }
+    if(state.captureGap)return await host.finishCaptureGap();
     const closed=state.request.workflowReview?null:await host.settleRejectedReview();
     if(closed)return closed;
     try{

@@ -117,21 +117,25 @@ export class LiveProcess {
   send(message: unknown) {
     const line = JSON.stringify(this.protocol==='acp'?{jsonrpc:'2.0',...(message as object)}:message) + '\n'; appendFileSync(join(this.directory, 'stdin.ndjson'), line); this.process.stdin.write(line);
   }
-  request(method: string, params: unknown, timeoutMs = 30_000, beforeSendSync?:()=>void,dispatchGate?:<T>(effect:()=>T)=>T): Promise<any> {
+  request(method: string, params: unknown, timeoutMs = 30_000, beforeSendSync?:(growth:Record<string,number>)=>void,dispatchGate?:<T>(effect:()=>T)=>T): Promise<any> {
     if (this.failure || this.exit) throw new Error(this.failure ?? 'executor_closed');
     const id = ++this.sequence;
+    let boundary:string|undefined;
+    let growth:Record<string,number>={};
     if(this.protocol==='acp'&&method==='session/prompt'){
       if(this.acpPrompt!==undefined)throw new Error('external_cli_prompt_still_pending');
       // Save the exact output prefix observed before this input. A prior turn's
       // terminal response cannot identify where the next input actually began.
       if(this.partial.length)throw new Error('external_cli_partial_before_input');
       const output=readFileSync(join(this.directory,'stdout.ndjson')),input=readFileSync(join(this.directory,'stdin.ndjson'));
-      const requestSha256=hash(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
-      appendFileSync(join(this.directory,'prompt-boundaries.ndjson'),JSON.stringify({schemaVersion:1,requestId:id,requestSha256,stdoutBytes:output.length,stdoutSha256:hash(output),stdoutEvents:this.events.length,stdinBytes:input.length,stdinSha256:hash(input)})+'\n',{mode:0o600});
+      const request=JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n';
+      boundary=JSON.stringify({schemaVersion:1,requestId:id,requestSha256:hash(request),stdoutBytes:output.length,stdoutSha256:hash(output),stdoutEvents:this.events.length,stdinBytes:input.length,stdinSha256:hash(input)})+'\n';
+      growth={'stdin.ndjson':Buffer.byteLength(request),'prompt-boundaries.ndjson':Buffer.byteLength(boundary)};
     }
-    // No asynchronous work is permitted between this original authority/source
-    // check and the actual input write below.
-    beforeSendSync?.();
+    // From the final gate to the original input there is no await. A refusal
+    // leaves neither a prompt frame nor an ACP prompt-boundary record.
+    beforeSendSync?.(growth);
+    if(boundary!==undefined)appendFileSync(join(this.directory,'prompt-boundaries.ndjson'),boundary,{mode:0o600});
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('executor_rpc_timeout')); }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });if(this.protocol==='acp')this.acpRequests.add(id);
