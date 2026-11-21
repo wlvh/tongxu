@@ -29,6 +29,8 @@ import type {RepairConfig} from './repair.js';
 import type {ProjectChatScope,SupplementTarget} from './project-chat.js';
 import type {IssueImplementationControls,ImplementationEntry} from './issue-implementation-controls.js';
 import type {BoundedCodexSession} from './repair-native.js';
+import type {FormalProjectWork} from './formal-repair-inbox.js';
+import type {FormalCandidate} from './formal-review-contract.js';
 type Row=Record<string,any>;
 export type ProjectWorkConfiguration={root:string;executor:{path:string;sha256:string};verification:DockerConfig;preparationTimeoutMs?:number;owner:Omit<AuthorityProfile,'repository'|'issue'|'kind'|'schemaVersion'>};
 type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string};
@@ -616,6 +618,24 @@ export class ProjectWork{
     const issue=await this.readIssue(scope,d.issue.number);
     if(issue.defaultBranch!==input.target||issue.defaultHead!==input.B||hash(issue.body)!==d.issue.bodySha256)
       throw new Error('project_work_integration_preview_changed');
+  }
+  async recoverFormalCombination(scope:ProjectChatScope,work:FormalProjectWork,candidate:FormalCandidate,issue:{number:number;url:string;body:string}):Promise<FormalCombinationBinding|null>{
+    const d=this.store.get(scope,work.id),delivery=d.delivery,H0=d.preparation?.H;
+    if(work.account!==scope.account.id||work.repository!==scope.repository.id||work.nodeId!==scope.repository.nodeId||
+       candidate.repository!==scope.repository.fullName||d.issue.number!==issue.number||d.issue.url!==issue.url||
+       d.issue.bodySha256!==hash(issue.body)||d.source!==work.target.source||d.requestId!==work.target.requestId||
+       delivery?.status!=='received'||!H0)throw new Error('formal_original_project_work_changed');
+    const controls=await this.controls(scope);
+    if(!(await controls.supplementTargets()).some(({title:_,...target})=>canonical(target)===canonical(work.target))||
+       !this.resultStatus(d,await this.implementationState(scope,d)).current)
+      throw new Error('formal_original_project_work_changed');
+    if(delivery.H===candidate.H)return null;
+    // Use the saved PR base and branch to locate the original evidence even
+    // if the current default target has since advanced or changed names.
+    const source={repository:candidate.repository,H0,H:delivery.H,B:candidate.B,target:candidate.target};
+    const proof=await readWorkIntegrationValidation(this.integrationDirectory(d,source),source);
+    if(proof?.state!=='tested'||proof.H!==candidate.H)throw new Error('formal_original_project_work_changed');
+    return {workId:d.id,version:d.version,issueBodySha256:d.issue.bodySha256,source,H:proof.H};
   }
   async checkFormalCombination(scope:ProjectChatScope,binding:FormalCombinationBinding){
     const {workId,version,issueBodySha256,source,H}=binding;

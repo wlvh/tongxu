@@ -1573,8 +1573,33 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.equal(combined.value.T,clean.value.tree);
      assert.deepEqual(combined.value.tests.tools.map((tool:any)=>tool.id),latestReport.tests.tools.map((tool:any)=>tool.id));
      assert.equal(combined.value.formalReview,'not_run');
-     assert.deepEqual((await detail(b)).integrationValidation,combined.value);
-     assert.equal((await detail(b)).explanationHead,combined.value.H);
+     let recoveredLegacy=false;
+     const workDetail=ProjectWork.prototype.detail;
+     const checkLegacy=t.mock.method(ProjectWork.prototype,'detail',async function(this:ProjectWork,...args:Parameters<ProjectWork['detail']>){
+       const value=await workDetail.apply(this,args);
+       if(args[1]===b){
+         const {draft}=value;
+         assert.ok(draft.catalog&&draft.source);
+         const catalog=JSON.parse(await readFile(draft.catalog.path,'utf8'));
+         const original=await QueueStore.open(catalog.entries[0].store);
+         const root=(()=>{try{return original.issueImplementations().state(draft.source!,draft.requestId);}finally{original.close();}})();
+         assert.ok(root.operation&&root.task);
+         const work={id:b,account:account.id,repository:repository.id,nodeId:repository.nodeId,
+           target:{source:draft.source,requestId:draft.requestId,task:root.task,operation:root.operation}};
+         const candidate={repository:repository.full_name,pr:1,H:combined.value.H,B:nextBase,target:'main',requirementsSha256:hash(draft.issue.body)};
+         assert.deepEqual(await this.recoverFormalCombination(args[0],work,candidate,draft.issue),{
+           workId:b,version:draft.version,issueBodySha256:draft.issue.bodySha256,source:withNewBase.integrationSource,H:combined.value.H
+         });
+         recoveredLegacy=true;
+       }
+       return value;
+     });
+     try{
+       const tested=await detail(b);
+       assert.deepEqual(tested.integrationValidation,combined.value);
+       assert.equal(tested.explanationHead,combined.value.H);
+       assert.equal(recoveredLegacy,true);
+     }finally{checkLegacy.mock.restore();}
      const combinedCandidate={...workCandidate,H:combined.value.H},reviewCombination='/api/project-work/'+b+'/integration-review';
      const explainCombination='/api/project-work/'+b+'/explain';
      const legacyExplanation=join(config.root,'works',b,'version-1','explanation-'+combined.value.H);

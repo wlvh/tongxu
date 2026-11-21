@@ -7,9 +7,16 @@ import {parseDockerConfig} from '../../src/docker-sandbox.js';
 
 /** Actual child processes, explicit fake Docker protocol. No daemon/container
  * isolation or external model is claimed by these upgrade/recovery tests. */
-export async function dockerProtocolFixture(t:test.TestContext){
+export async function dockerProtocolFixture(t:test.TestContext,existingEndpoint?:string){
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-docker-compat-')));t.after(()=>rm(root,{recursive:true,force:true}));
-  const socket=join(root,'engine.sock'),server=createServer();await new Promise<void>(r=>server.listen(socket,r));t.after(()=>new Promise<void>(r=>server.close(()=>r())));
+  const socket=join(root,'engine.sock');
+  // The protocol program never connects. An existing socket can satisfy the
+  // runtime's filesystem check when the test sandbox disallows bind().
+  if(!existingEndpoint){
+    const server=createServer();
+    await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(socket,resolve);});
+    t.after(()=>new Promise<void>(resolve=>server.close(()=>resolve())));
+  }
   const state=join(root,'state.json'),client=join(root,'docker'),image='sha256:'+'a'.repeat(64);
   await writeFile(state,JSON.stringify({image,engine:'fixture-original-engine',containers:{},calls:[]}));
   const source=`#!${process.execPath}
@@ -35,7 +42,7 @@ else if(a[0]==='kill'){const v=s.containers[a.at(-1)];v.State={Running:false,Sta
 else if(a[0]!=='logs')process.exit(2);
 `;
   await writeFile(client,source,{mode:0o700});
-  const config=parseDockerConfig({kind:'docker',client,endpoint:'unix://'+socket,image:'tongxu-fixture:current',node:'/usr/bin/node'});
+  const config=parseDockerConfig({kind:'docker',client,endpoint:existingEndpoint??'unix://'+socket,image:'tongxu-fixture:current',node:'/usr/bin/node'});
   const read=async()=>JSON.parse(await readFile(state,'utf8')),set=async(v:any)=>writeFile(state,JSON.stringify({...await read(),...v}));
   return {root,client,config,read,set};
 }

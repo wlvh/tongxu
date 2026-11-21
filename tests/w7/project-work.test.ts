@@ -153,6 +153,24 @@ async function openingFixture(t:any,readIssue?:(_scope:ProjectChatScope,n:number
   const work=Object.assign(Object.create(ProjectWork.prototype),{store,active:new Map(),accepting:true,config:{root},verify:async()=>{},readIssue:async(s:ProjectChatScope,n:number)=>{issueReads++;return readIssue?readIssue(s,n):{...openingDraft().issue,number:n};},controls:async()=>assert.fail('opening a saved work must not enter the implementation consumer')});
   return {root,store,work,close,issueReads:()=>issueReads};
 }
+test('legacy formal recovery distinguishes original direct delivery from missing combination or foreign work',async t=>{
+  const f=await openingFixture(t),draft=openingDraft('delivered'),H='a'.repeat(40),B='b'.repeat(40),source='original-work';
+  const target={source,requestId:draft.requestId,task:randomUUID(),operation:randomUUID()};
+  const work={id:draft.id,account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target};
+  f.store.create(scope,{...draft,source,preparation:{directory:f.root,repositoryPath:f.root,H:B,inputSha256:hash('preparation')},
+    delivery:{H,previous:null,branch:'fixture-work',workspace:f.root,status:'received',problem:null}});
+  f.work.controls=async()=>({supplementTargets:async()=>[{...target,title:'Original responsibility'}]});
+  f.work.implementationState=async()=>({requests:[{id:draft.requestId,status:'completed',H1:H}],
+    reports:[{id:draft.requestId,H1:H,tests:{passed:true}}]});
+  const candidate={repository:scope.repository.fullName,H,B,target:'explicit-release',pr:7,requirementsSha256:hash('scope and issue')};
+  assert.equal(await f.work.recoverFormalCombination(scope,work,candidate,draft.issue),null);
+  await assert.rejects(f.work.recoverFormalCombination(scope,work,{...candidate,H:'c'.repeat(40)},draft.issue),/formal_original_project_work_changed/);
+  await assert.rejects(f.work.recoverFormalCombination(scope,{...work,nodeId:'other'},candidate,draft.issue),/formal_original_project_work_changed/);
+  await assert.rejects(f.work.recoverFormalCombination(scope,{...work,target:{...target,operation:randomUUID()}},candidate,draft.issue),/formal_original_project_work_changed/);
+  await assert.rejects(f.work.recoverFormalCombination(scope,work,candidate,{...draft.issue,body:'new body'}),/formal_original_project_work_changed/);
+  assert.equal(f.issueReads(),0);
+});
+
 for(const timing of ['source read','admission'])test('combination refuses a default branch rename at '+timing+' with the same base',async t=>{
   const f=await openingFixture(t),H='a'.repeat(40),B='b'.repeat(40),H0='c'.repeat(40),draft=openingDraft('delivered');
   const selection={...scope,repository:{...scope.repository,defaultBranch:'main',defaultHead:B}};

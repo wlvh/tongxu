@@ -24,7 +24,9 @@ import {prepareProjectRepair,testProject,projectModelTestResult,bindProjectTestT
 import {readFailedValidationTests} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
 type Row=Record<string,any>;
-export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:string;item:string;round:number;previousOperation:string|null;candidate:FormalStage['candidate'];executionKind:'fixture'|'native_capture';workSha256:string;directory:string;material:FormalRoundHost['material'];config:FormalRoundHost['config'];configRef:{path:string;sha256:string};prompts:{prompts:FormalRoundHost['systems'];promptAssemblies:Row};project:ProjectRequest;authorization:{receive:string;implement:string;test:string};budgets:Array<{phase:'analysis'|'fix'|'candidate';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;aiSelections:Row;pageQueue?:ReviewPageQueue;workflowReview?:DualReviewPrompts;workbenchProject?:{account:number;repository:number;fullName:string};projectWork?:FormalProjectWork;projectCombination?:FormalCombinationBinding;supplementVerification?:Row};
+// An explicit null combination marks a verified direct work delivery. Older
+// work-associated requests omit it and must recover their original binding.
+export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:string;item:string;round:number;previousOperation:string|null;candidate:FormalStage['candidate'];executionKind:'fixture'|'native_capture';workSha256:string;directory:string;material:FormalRoundHost['material'];config:FormalRoundHost['config'];configRef:{path:string;sha256:string};prompts:{prompts:FormalRoundHost['systems'];promptAssemblies:Row};project:ProjectRequest;authorization:{receive:string;implement:string;test:string};budgets:Array<{phase:'analysis'|'fix'|'candidate';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;aiSelections:Row;pageQueue?:ReviewPageQueue;workflowReview?:DualReviewPrompts;workbenchProject?:{account:number;repository:number;fullName:string};projectWork?:FormalProjectWork;projectCombination?:FormalCombinationBinding|null;supplementVerification?:Row};
 
 /** A host for one original operation. Every native turn, registered test and
  * atomic write passes the same authority/claim/source/stop consumers. */
@@ -162,20 +164,21 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  activate(stage:FormalStage){this.active=stage;this.progress(stage.key,{candidate:stage.candidate,role:stage.role});}
  bindDualFixPeer(check:()=>void){this.dualFixPeerCheck=check;}
  assertCombinationCurrent(){
-  if(this.request.projectCombination&&!this.checkCombination)throw new Error('formal_original_project_work_changed');
+  if((this.request.projectCombination||this.refreshCombination)&&!this.checkCombination)throw new Error('formal_original_project_work_changed');
   this.checkCombination?.();
  }
- submit<T>(stage:FormalStage,effect:()=>T):T{
+ effect<T>(stage:FormalStage,effect:()=>T,firstInput=false):T{
   this.accepting();
-  this.assertCombinationCurrent();
   return this.records().effect(this.operation,stage.key,this.observations,()=>{
-   if(this.request.workflowReview&&stage.role==='fix'){
+   this.assertCombinationCurrent();
+   if(firstInput&&this.request.workflowReview&&stage.role==='fix'){
     if(!this.dualFixPeerCheck)throw new Error('formal_dual_terminal_capture_missing');
     this.dualFixPeerCheck();
    }
    return effect();
-  },true);
+  },firstInput);
  }
+ submit<T>(stage:FormalStage,effect:()=>T):T{return this.effect(stage,effect,true);}
  record(stage:FormalStage,result:Row,proof:Row,originals:Record<string,Buffer>){this.records().returned(this.operation,stage.key,result,proof,originals);}
  async phaseEnded(phase:'analysis'|'fix',endedDualRound?:number){const intent=this.intent(phase);this.records().completeResourcePhase(this.operation,intent,endedDualRound);for(const b of this.request.budgets.filter(b=>b.phase===phase)){const stage=this.records().state(this.operation).stages.find((s:Row)=>s.stage.budgetIntent===intent)!;const resource=stage.stage.resources.find((r:ResourceRequest)=>r.ledgerId===b.ledgerId&&r.resourceRef===b.resourceRef)!;const id=resourceRequestHash(resource);if(!this.q.resources().settledOutcome(id))await resourceAction(this.q.directory,id,'record-result','background');}}
  async finishCaptureGap(){
@@ -254,7 +257,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    const encoded=canonical(result);
    const bytes='bytes' in result?result.bytes:Buffer.byteLength(result.text);
    if((this.readBytes+=bytes)>4*1024*1024)throw new Error('formal_additional_source_input_limit');
-   this.records().effect(this.operation,this.activeStage().key,this.observations,()=>{beforeRegistration?.();});
+   this.effect(this.activeStage(),()=>{beforeRegistration?.();});
    this.progress('additional_source_read',{stage:this.activeStage().key,path,H:this.request.candidate.H,sha256:result.sha256,
      bytes,...('object' in result?{object:result.object}:{})});
    return {success:true,contentItems:[{type:'inputText',text:encoded}]};
@@ -264,11 +267,11 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  private async prepareProject(){const root=this.projectRoot(),request={...this.request.project,executionRoot:root},path=root+'-request.json';if(!await exists(path))await writeFile(path,canonical(request),{flag:'wx',mode:0o600});else if((await regular(path)).toString()!==canonical(request))throw new Error('formal_project_request_changed');await prepareProjectRepair(this.request.configRef.path,path,root);const plan=JSON.parse((await regular(join(root,'plan.json'))).toString()) as RepairPlan,grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
   await privateDirectory(join(root,'operation'),true);const lease=await acquireWorkspace(plan.workspace,join(root,'operation'),false,grant);this.plan=plan;
   const current=await tree(plan.workspace,true);this.initial=structuredClone(current);if(treeHash(current)!==grant.treeSha256||await git(plan.workspace,['rev-parse','HEAD'])!==grant.H)throw new Error('formal_project_initial_tree_changed');
-  const refresh=async()=>{if(!this.active)throw new Error('formal_active_stage_required');await this.refresh(this.active);},effect=(run?:()=>void)=>{if(!this.active)throw new Error('formal_active_stage_required');this.accepting();return this.records().effect(this.operation,this.active.key,this.observations,run??(()=>{}));};
+  const refresh=async()=>{if(!this.active)throw new Error('formal_active_stage_required');await this.refresh(this.active);},effect=(run?:()=>void)=>{return this.effect(this.activeStage(),run??(()=>{}));};
   this.gate=new RepairTools(plan.workspace,join(root,'operation'),grant,lease,plan.nodeExecutable,current,grant.H,async(directory,checkNative)=>projectModelTestResult(await this.test(directory,checkNative)),effect,refresh);return this.gate;
  }
  private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');await this.refresh(this.active);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,'background',this.request.authorization.test,this.observations);
-  const start={refresh:async()=>{await this.refresh(this.active);this.q.authority().refreshReservedAction(intent,this.observations);beforeRegistration?.();},start:(effect:()=>void)=>{this.accepting();beforeRegistration?.();this.q.authority().refreshReservedAction(intent,this.observations);this.records().effect(this.operation,this.active!.key,this.observations,effect);}};
+  const start={refresh:async()=>{await this.refresh(this.active);this.q.authority().refreshReservedAction(intent,this.observations);beforeRegistration?.();},start:(effect:()=>void)=>{this.accepting();beforeRegistration?.();this.q.authority().refreshReservedAction(intent,this.observations);this.effect(this.activeStage(),effect);}};
   const result=await testProject(this.plan.workspace,directory,supplement??this.plan.project!,start);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');this.progress('registered_test',{stage:this.active.key,testPlanSha256:result.testPlanSha256,passed:result.passed,H:result.H,T:result.T});return result;
  }
  async fixAvailable(){try{await this.refresh();this.q.reviewRecords().formalFixAllowed(this.operation);const action=this.action('fix'),test=this.action('fix',true);this.q.authority().reserveAction(this.intent('fix'),action,'background',this.request.authorization.implement,this.observations);this.q.authority().reserveAction(this.intent('fix-test'),test,'background',this.request.authorization.test,this.observations);return {available:true,reason:null};}catch(error){return {available:false,reason:error instanceof Error?error.message:'formal_fix_authority_unavailable'};}}

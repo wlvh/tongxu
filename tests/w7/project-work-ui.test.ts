@@ -192,6 +192,36 @@ test('ordinary combination opens only its target’s formal report and shows bot
   assert.equal(p.fetchCalls.length,1);
 });
 
+test('ordinary combination exposes the blocking original and targets its explicit closeout',async()=>{
+  const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),candidate={repository:'fixture/repo1',pr:7,H,B,target:'release'};
+  p.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
+  const draft={...detail.draft,stage:'delivered'},source='fixture-pr',entry='formal-review';
+  const stale={candidate:{...candidate,B:'c'.repeat(40)},operation:'old',phase:'waiting',round:1,holdsTarget:true,canCloseUnstarted:true};
+  const assigned={loaded:true,available:true,entries:[{id:entry,source,requests:[stale]}]};
+  p.run('Object.assign(formalData(),'+JSON.stringify(assigned)+');');
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:draft.id,works:[summary],detail:{...detail,draft,resultStatus:{current:true},
+    integrationSource:{H0:'d'.repeat(40),B,target:'release'},integrationPreview:{state:'clean',tree:'tree'},integrationValidation:{state:'tested',H,B,target:'release'},
+    integrationFormalWork:{entry,source,projectWorkId:draft.id,candidate}}})+");view='project-work';renderProjectWork();render=()=>{};");
+  const content=p.nodes.get('content');
+  assert.equal(find(content,'启动正式审核').disabled,true);
+  assert.match(bodyText(content),/历史候选.*占用该目标分支/s);
+  assert.ok(find(content,'查看完整原报告'));assert.ok(find(content,'停止后续动作'));
+  p.run("formalData().entries[0].requests[0].candidate.target='main';renderProjectWork();");
+  assert.equal(find(content,'启动正式审核').disabled,false);
+  p.run("formalData().entries[0].requests[0].candidate.target='release';formalData().entries[0].requests[0].stopped=true;renderProjectWork();");
+  assert.equal(find(content,'启动正式审核').disabled,true);
+  const close=find(content,'核实并结清未派发的过期审核').onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/formal-review/'+entry+'/close-unstarted');
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{operation:'old'});
+  const history={...stale,phase:'closed_unstarted',holdsTarget:false,canCloseUnstarted:false,stopped:true};
+  respond(p,0,history);await flush();
+  respond(p,1,{...assigned,entries:[{id:entry,source,requests:[history]}]});await close;
+  p.run('renderProjectWork();');
+  assert.equal(find(content,'启动正式审核').disabled,false);
+  assert.equal(find(content,'核实并结清未派发的过期审核'),undefined);
+  assert.ok(find(content,'查看完整原报告'));assert.match(bodyText(content),/已核实未派发并结清/);
+});
+
 for(const end of ['return','stop','work-switch','project-switch','queued-project-switch'])test('ordinary combination review follows its owning work until '+end,async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40);
   const value={...detail,resultStatus:{current:true},integrationSource:{H0:'c'.repeat(40),B,target:'main'},

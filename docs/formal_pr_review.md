@@ -66,6 +66,8 @@ catalog 为 `schemaVersion: 1`、`kind: "tongxu-formal-review-catalog"`、`entri
 
 每轮读分析共用原 receive 资源组；进入写阶段前核完整回合并结算，再用不同 implement 动作的原资源组。新候选自动验证另用 candidate 测试资源组，不能默默增加 analysis 的额度。测试另核准确 test 权限。没有本地余额或自动退款推算。
 
+普通组合页会显示占用同一目标分支的审核，包括过期候选。可先查看原报告或停止后续动作。对过期且确证未启动的请求，选择「核实并结清未派发的过期审核」。系统核对当前来源、原阶段和执行目录后，在原队列释放这次占用并保留历史。已经进入执行阶段或原效果仍待核的请求保留占用。
+
 ## 验证证据
 
 构建后运行 `node --test dist/tests/w5/formal-*.test.js dist/tests/w7/formal-workbench.test.js`；包含修复场景时设置既有 `TONGXU_TEST_DOCKER_CONFIG`。`formal-round` 的模型响应为明确协议样例；Git/SQLite/HTTP/子进程实际执行，Docker 场景确实运行隔离测试。真实浏览器、真实模型/远端操作、独立审核、合入及本人接受分别记录，测试数不替代这些结论。共享边界回归见 [TESTING](../TESTING.md)。

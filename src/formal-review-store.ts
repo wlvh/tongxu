@@ -1,3 +1,6 @@
+import {lstatSync,readdirSync,realpathSync} from 'node:fs';
+import {join} from 'node:path';
+import type {FormalCombinationBinding} from './project-work.js';
 import type {Packet} from './queue-evidence.js';
 import {requireEventSource,interpretEventSource,type EventSourceObservation} from './event-source.js';
 import type {EventProfile} from './event-contract.js';
@@ -144,6 +147,56 @@ export class FormalReviews{
       return true;
     }catch{return false;}
   }
+  recoverProjectCombination(id:string,originalOperation:string,binding:FormalCombinationBinding|null){return this.transaction(()=>{
+    const f=this.fixed(id),old=f.events.find(e=>e.kind==='formal_review_combination_recovered')?.data;
+    const value={requestSha256:f.registration.requestSha256,originalOperation,binding};
+    if(!f.request.projectWork||f.request.projectCombination!==undefined||old&&canonical(old)!==canonical(value))
+      throw new Error('formal_original_project_work_changed');
+    if(!old)this.event('combination_recovered',id,value);
+  });}
+  private ownsTarget(op:Row){
+    const claim=this.db.prepare('SELECT operation,generation FROM claims WHERE target=?').get(op.target) as Row|undefined;
+    return op.status==='running'&&!!claim&&claim.operation===op.id&&claim.generation===op.generation;
+  }
+  closeUnstarted(id:string,reason:string){return this.transaction(()=>{
+    const f=this.fixed(id),op=this.operation(id),state=this.state(id);
+    if(state.terminal?.result.status==='closed_unstarted')return state;
+    if(!this.ownsTarget(op)||f.events.some(e=>['formal_review_stage_prepared','formal_review_stage_dispatched',
+      'formal_review_stage_returned','formal_review_capture_gap','formal_review_dual_replaced','formal_review_terminal'].includes(e.kind)))
+      throw new Error('formal_closeout_original_effect_unverified');
+    const directory=(path:string)=>{
+      const stat=lstatSync(path);
+      if(!stat.isDirectory()||(stat.mode&0o077)!==0||process.getuid&&stat.uid!==process.getuid()||realpathSync(path)!==path)
+        throw new Error('formal_closeout_original_effect_unverified');
+      return readdirSync(path).sort();
+    };
+    // A zero-stage operation has no executor directory. The only originals a
+    // failed refresh can have created here are read-only Owner observations.
+    const originals:Record<string,Record<string,string[]>>={};
+    const readFiles=['comment-editor-exit.json','comment-editor-request.json','comment-editor-stderr.txt','comment-editor-stdout.json',
+      'comment-exit.json','comment-request.json','comment-stderr.txt','comment-stdout.json','executable.json','observation.json','profile.json'];
+    try{
+      const refs=new Set(Object.values(f.request.authorization).flatMap(authorization=>this.authority.sourceRequests(authorization as string).map(ref=>ref.proposalSha256)));
+      for(const name of directory(f.request.directory)){
+        if(!/^authority-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name))throw new Error('unexpected capture');
+        const observation=join(f.request.directory,name),sources:Record<string,string[]>={};
+        for(const source of directory(observation)){
+          if(!refs.has(source))throw new Error('unexpected source');
+          const path=join(observation,source),files=directory(path);
+          if(canonical(files)!==canonical(readFiles)||files.some(file=>{
+            const stat=lstatSync(join(path,file));return !stat.isFile()||stat.nlink!==1;
+          }))throw new Error('unexpected files');
+          sources[source]=files;
+        }
+        originals[name]=sources;
+      }
+    }catch{throw new Error('formal_closeout_original_effect_unverified');}
+    const result={status:'closed_unstarted',candidate:f.request.candidate,reason,knownUnsent:true,
+      requestSha256:f.registration.requestSha256,generation:op.generation,originals};
+    this.event('terminal',id,{result});
+    this.update(id,{...op.result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);
+    return this.state(id);
+  });}
   state(id:string){const f=this.fixed(id),op=this.operation(id),last=f.events.filter(e=>e.kind==='formal_review_progress').at(-1)?.data,stages=f.events.filter(e=>e.kind==='formal_review_stage_prepared').map(e=>this.stage(id,e.data.stage.key));const stored=f.events.findLast(e=>e.kind==='formal_review_terminal')?.data??null;
     let terminal=stored;
     if(stored?.result.status==='pass'){
@@ -153,7 +206,8 @@ export class FormalReviews{
       if(reason)terminal={result:{...stored.result,status:'needs_evidence',recordedStatus:'pass',reason}};
     }
     const captureGap=f.events.findLast(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
-    return {operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement:this.replacement(f)??null,phase:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
+    const recovered=f.events.find(e=>e.kind==='formal_review_combination_recovered')?.data,holdsTarget=this.ownsTarget(op);
+    return {holdsTarget,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement:this.replacement(f)??null,phase:stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   replaceEndedDual(id:string,round:number,keys:string[],ended:Row[],workspace:Row|null,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.check(id,observations),state=this.state(id),prefix='round-'+round+'/';
     const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));

@@ -119,7 +119,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           check:async()=>{await host.refresh(host.activeStage());},
           call:async(p,before)=>host.activeStage().role==='fix'?(await host.factGate()).call(p,before):readonly.call(p,before)
         },
-        beforeTurn:()=>host.refresh(host.activeStage()),beforeSendSync:()=>host.assertCombinationCurrent(),dispatchGate:effect=>host.submit(host.activeStage(),effect)
+        beforeTurn:()=>host.refresh(host.activeStage()),beforeSendSync:()=>host.assertCombinationCurrent(),toolResponseGate:effect=>host.effect(host.activeStage(),effect),dispatchGate:effect=>host.submit(host.activeStage(),effect)
       });
     }
     attemptedStage=key(name);

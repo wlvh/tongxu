@@ -205,7 +205,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       }));
     }:undefined;
     const formal=plan.formalReview?await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,p.sources,selectedSources,dependencies?.formalSourceReader,verify,project,readPreferences,readInbox,
-      scope&&p.projectWork?async binding=>(await openProjectWork()).checkFormalCombination(scope,binding):undefined):null;
+      scope&&p.projectWork?async binding=>(await openProjectWork()).checkFormalCombination(scope,binding):undefined,
+      scope&&p.projectWork?async (...args)=>(await openProjectWork()).recoverFormalCombination(scope,...args):undefined):null;
     return {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions};
   };
   type Local=Awaited<ReturnType<typeof loadLocal>>;
@@ -640,13 +641,13 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(!formal){if(req.method==='GET'&&url.pathname==='/api/formal-review'){json(res,200,{available:false,entries:[]});return;}throw new Error('formal_review_not_configured');}
         if(req.method==='GET'&&url.pathname==='/api/formal-review'){json(res,200,{available:true,entries:await formal.state()});return;}
         const report=/^\/api\/formal-review-report\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/([a-f0-9-]{36})$/.exec(url.pathname);if(req.method==='GET'&&report){json(res,200,await formal.report(report[1]!,report[2]!));return;}
-        const action=/^\/api\/formal-review\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(prepare|start|check|replace-ended)$/.exec(url.pathname);if(req.method!=='POST'||!action){json(res,405,{error:'formal_route_not_allowed'});return;}
+        const action=/^\/api\/formal-review\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(prepare|start|check|replace-ended|close-unstarted)$/.exec(url.pathname);if(req.method!=='POST'||!action){json(res,405,{error:'formal_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>4096){json(res,413,{error:'formal_request_limit'});return;}chunks.push(Buffer.from(chunk));}const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
         if(action[2]==='prepare'){
           const expected=body?.expectedCandidate;
           const workId=body?.projectWorkId;
           let projectWork:FormalProjectWork|undefined;
-          let projectCombination:FormalCombinationBinding|undefined;
+          let projectCombination:FormalCombinationBinding|null|undefined;
           if(!exactKeys(body,['requestId',...(Object.hasOwn(body??{},'expectedCandidate')?['expectedCandidate']:[]),...(Object.hasOwn(body??{},'projectWorkId')?['projectWorkId']:[])])||
              Object.hasOwn(body,'expectedCandidate')&&(!exactKeys(expected,['repository','pr','H','B','target'])||
                 !Number.isSafeInteger(expected.pr)||expected.pr<1||!['repository','H','B','target'].every(key=>typeof expected[key]==='string')))
@@ -668,13 +669,16 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               if(!original)throw new Error('formal_original_project_work_changed');
               const {title:_,...target}=original;
               projectWork={id:workId,account:selection.account.id,repository:selection.repository.id,nodeId:selection.repository.nodeId,target};
+              if(!matchesCombined)projectCombination=null;
             }
           }
           json(res,200,await withAI(()=>formal.prepare(action[1]!,body.requestId,undefined,true,expected,projectWork,projectCombination)));return;
         }
         if(action[2]==='check'){if(!exactKeys(body,[]))throw new Error('formal_request_invalid');await withAI(()=>formal.advance());json(res,200,{entries:await formal.state(),remotePublicationNotInferred:true});return;}
         if(action[2]==='replace-ended'){if(!exactKeys(body,['operation','round']))throw new Error('formal_request_invalid');json(res,200,await formal.replaceEndedDual(action[1]!,body.operation,body.round));return;}
-        if(!exactKeys(body,['operation']))throw new Error('formal_request_invalid');json(res,202,await withAI(()=>formal.begin(action[1]!,body.operation)));return;
+        if(!exactKeys(body,['operation']))throw new Error('formal_request_invalid');
+        if(action[2]==='close-unstarted'){json(res,200,await formal.closeUnstarted(action[1]!,body.operation));return;}
+        json(res,202,await withAI(()=>formal.begin(action[1]!,body.operation)));return;
       }
       if(req.method!=='GET'){
         if(!controls&&!deliveryControls?.writable&&!ownerControls&&!organization&&!overall&&!queueActions&&!secretary&&!returns&&!receptions){json(res,405,{error:'read_only_workbench'});return;}

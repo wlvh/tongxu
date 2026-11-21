@@ -44,6 +44,7 @@ export type NativeOptions = {
   projectSecretaryWork?:true;
   projectPreparation?:true|'file-slices'|'file-search';
   dispatchGate?:<T>(effect:()=>T)=>T;
+  toolResponseGate?:(effect:()=>void)=>void;
   expectedExecutable?:{sha256:string;realpath?:string;version?:string};
   afterTurnStarted?:(turnId:string)=>void;
   scopeSource: string; arrangementSource?: string; disabledMcpServers: string[];
@@ -264,6 +265,12 @@ export class BoundedCodexSession {
     const args = disabledFeatures.flatMap(name => ['-c', `features.${name}=${!!o.gate && name === 'code_mode_host'}`]);
     for (const name of o.disabledMcpServers) { if (!/^[\w-]+$/.test(name)) throw new Error('invalid_mcp_name'); args.push('-c', `mcp_servers.${name}.enabled=false`); }
     args.push('-c', 'web_search="disabled"', '-c', 'project_doc_max_bytes=0', '-c', 'model_provider="openai"', '-c', 'service_tier="default"', 'app-server', '--listen', 'stdio://');
+    const assertActiveTool=(m:any)=>{
+      const p=m.params;
+      if(this.closed||this.boundaryFailure||!this.activeTurn||!this.binding?.turnIds.includes(this.activeTurn)||this.activeTurn!==p.turnId)
+        throw new Error('native_tool_request_after_terminal');
+      assertToolTurnOpen(this.rpc.events,m);
+    };
     this.rpc = new LiveProcess(o.directory, o.executable, args, cwd, process.env, async m => {
       // The acceptance reply and first tool call may arrive in one pipe chunk.
       // Wait for our already-submitted turn, never adopt an ID from the tool.
@@ -288,11 +295,18 @@ export class BoundedCodexSession {
           }
         }
       }
-      const result = await o.gate.call({ tool: p.tool, arguments: p.arguments, callId: p.callId },()=>{if(this.closed||this.boundaryFailure||!this.activeTurn||!this.binding?.turnIds.includes(this.activeTurn)||this.activeTurn!==p.turnId)throw new Error('native_tool_request_after_terminal');assertToolTurnOpen(this.rpc.events,m);});
-      const response = { id: m.id, result };
-      this.pairs.push({ request: m, response }); save(join(o.directory, 'reconciled-tools.json'), this.pairs);
-      this.contract.push(response); save(join(o.directory, 'expected-requests.json'), this.contract); return result;
-    },identity.externalSelection,'codex',o.gate?.beforeToolReplay);
+      return o.gate.call({ tool: p.tool, arguments: p.arguments, callId: p.callId },()=>assertActiveTool(m));
+    },identity.externalSelection,'codex',o.gate?.beforeToolReplay,(request,response,replay,send)=>{
+      const effect=()=>{
+        if(!replay){
+          this.pairs.push({request,response});save(join(o.directory,'reconciled-tools.json'),this.pairs);
+          this.contract.push(response);save(join(o.directory,'expected-requests.json'),this.contract);
+        }
+        send();
+      };
+      if(o.toolResponseGate){assertActiveTool(request);o.toolResponseGate(effect);}
+      else effect();
+    });
     try {
       await this.request('initialize', { clientInfo: { name: o.readonlyMessage?'tongxu-owned-readonly-message':o.role === 'secretary' ? (o.secretaryContacts||o.secretaryQueueActions)?'tongxu-task-secretary':'tongxu-readonly-secretary' : 'tongxu-controlled-repair', version: '0.1.0' }, capabilities: { experimentalApi: true } });
       const notification = { method: 'initialized', params: {} }; this.contract.push(notification); save(join(o.directory, 'expected-requests.json'), this.contract); this.rpc.send(notification);
