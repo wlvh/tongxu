@@ -239,9 +239,12 @@ test('an explicit Issue revision retry sends once after a final read failure and
   assert.equal(await readFile(trace,'utf8'),'PATCH\n');
 });
 
-test('stopped Issue revision closes out only a provably unsent intent on a cold SQLite reopen',async t=>{
+for(const thirdBody of [false,true])test('stopped Issue revision closes out only a provably unsent intent on a cold SQLite reopen; third body='+thirdBody,async t=>{
   const draft=openingDraft(),repository=scope.repository.fullName;
-  const f=await openingFixture(t,async()=>({...draft.issue,body:await readFile(readback,'utf8')}));
+  const githubIssue={id:1000+draft.issue.number,createdAt:draft.createdAt,authorId:101};
+  draft.issue.githubIssue=githubIssue;
+  let observedId=githubIssue.id;
+  const f=await openingFixture(t,async()=>({...draft.issue,githubIssue:{...githubIssue,id:observedId},body:await readFile(readback,'utf8')}));
   f.work.issueReviews=new Map();f.work.explanations=new Map();
   const directory=join(f.root,'revision');await mkdir(directory);
   const before=draft.issue.body,after='revised fixture body',issue=draft.issue.number;
@@ -281,19 +284,30 @@ test('stopped Issue revision closes out only a provably unsent intent on a cold 
     bodySha256:pending.proposalSha256,automaticResend:false}));
   await assert.rejects(f.work.closeUnsentIssueRevision(scope,draft.id,binding),/project_issue_revision_send_unknown/);
   await writeFile(intent,original);
-  await writeFile(readback,'unrelated remote update');
+  observedId++;
   await assert.rejects(f.work.closeUnsentIssueRevision(scope,draft.id,binding),/project_issue_revision_remote_changed/);
-  await writeFile(readback,before);
+  observedId=githubIssue.id;
+  const currentBody=thirdBody?'Independent remote edit':before;
+  await writeFile(readback,currentBody);
   assert.deepEqual(cold.pendingIssueRevision(scope,issue),{work:draft.id,value:pending});
   assert.equal((await f.work.closeUnsentIssueRevision(scope,draft.id,binding)).closedUnsent,true);
   assert.equal(cold.pendingIssueRevision(scope,issue),undefined);
   const stopped=cold.get(scope,draft.id);
   assert.equal(stopped.stopRequested,true);
   assert.equal(stopped.events.at(-1)?.kind,'issue_revision_closed_unsent');
-  assert.equal(JSON.parse(stopped.events.at(-1)!.detail).evidence.intentSha256,hash(original));
+  const evidence=JSON.parse(stopped.events.at(-1)!.detail).evidence;
+  assert.equal(evidence.intentSha256,hash(original));
+  assert.equal(evidence.issue.bodySha256,hash(currentBody));
+  assert.equal(stopped.issue.body,before);
   assert.deepEqual(await readFile(intent),original);
   const successor=await f.work.create(scope,newRequest);
   assert.notEqual(successor.id,draft.id);
+  assert.equal(successor.issue.body,currentBody);
+  if(thirdBody){
+    await assert.rejects(f.work.closeUnsentIssueRevision(scope,draft.id,binding),/project_issue_review_binding_changed/);
+    assert.equal(await exists(dispatch),false);assert.equal(await exists(trace),false);
+    return;
+  }
   cold.reserveIssueRevision(scope,successor,pending);
   assert.throws(()=>cold.dispatchIssueRevision(scope,draft,pending,()=>assert.fail('closed sender must not run')),
     /project_issue_revision_original_changed/);

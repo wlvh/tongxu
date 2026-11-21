@@ -1,7 +1,7 @@
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {planAndReviewSupplement,readPlannedSupplement,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningSource} from './project-supplement-planning.js';
-import {hasIssueAcceptancePlan,recordedIssueReviewMaterial,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
+import {hasIssueAcceptancePlan,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
 import {readProjectExplanation,runProjectExplanation} from './project-delivery-explanation.js';
@@ -402,7 +402,7 @@ export class ProjectWork{
       throw new Error('project_issue_review_binding_changed');
     await this.verify(scope);
     const live=await this.readIssue(scope,draft.issue.number),linked=this.store.issueProposalAssociation(scope,draft.issue.number);
-    if(live.number!==draft.issue.number||live.url!==draft.issue.url||hash(live.body)!==pending.value.previousBodySha256||
+    if(live.number!==draft.issue.number||live.url!==draft.issue.url||
        draft.issue.githubIssue&&draft.issue.githubIssue.id!==live.githubIssue?.id||linked&&linked.issueId!==live.githubIssue?.id)
       throw new Error('project_issue_revision_remote_changed');
     this.store.closeUnsentIssueRevision(scope,draft,pending.value,()=>({
@@ -611,23 +611,29 @@ export class ProjectWork{
   }
   private async integrationReviewState(d:ProjectWorkDraft,input:WorkIntegrationPreviewInput,
     tested:NonNullable<Awaited<ReturnType<typeof readWorkIntegrationValidation>>>){
-    const directory=join(this.integrationDirectory(d,input),'dual-review');
-    if(this.issueReviews.has(directory))return {state:'running',H:tested.state==='tested'?tested.H:null};
-    if(!await exists(directory))return null;
-    return readProjectIssueReview(directory,await this.integrationReviewMaterial(d,input,tested));
+    const parent=this.integrationDirectory(d,input),originalDirectory=join(parent,'dual-review');
+    if(this.issueReviews.has(originalDirectory))return {state:'running',H:tested.state==='tested'?tested.H:null};
+    if(!await exists(originalDirectory))return null;
+    const slot=await readCombinationReview(parent,await this.integrationReviewMaterial(d,input,tested),directory=>this.issueReviews.has(directory));
+    return slot.canStartFresh?{...slot.review,canStartFresh:true}:slot.review;
   }
   async reviewIntegration(scope:ProjectChatScope,id:string,b:unknown){
     const d=this.store.get(scope,id),input=this.integrationInput(scope,d),body=b as Row;
-    if(!exactKeys(body,['H','B'])||!input||input.B!==body.B||d.stopRequested)throw new Error('project_work_integration_preview_changed');
-    const parent=this.integrationDirectory(d,input),directory=join(parent,'dual-review');
+    if(!exactKeys(body,body?.fresh===true?['H','B','fresh']:['H','B'])||!input||input.B!==body.B||d.stopRequested)
+      throw new Error('project_work_integration_preview_changed');
+    const parent=this.integrationDirectory(d,input);
     const tested=await readWorkIntegrationValidation(parent,input);
     if(tested?.state!=='tested'||tested.H!==body.H)throw new Error('project_work_integration_review_evidence_required');
-    const current=await this.integrationReviewState(d,input,tested);
-    if(current)return current;
+    const material=await this.integrationReviewMaterial(d,input,tested);
+    const {directory,review,canStartFresh}=await readCombinationReview(parent,material,path=>this.issueReviews.has(path));
+    if(body.fresh===true&&!canStartFresh){
+      if(review&&'historical' in review)return review;
+      throw new Error('project_work_integration_fresh_review_unavailable');
+    }
+    if(review&&body.fresh!==true)return review;
     const peer=currentAIChoice('verifier_impact');
     if(peer?.tool!=='kimi'||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||peer.project.nodeId!==scope.repository.nodeId)
       throw new Error('project_issue_review_second_company_required');
-    const material=await this.integrationReviewMaterial(d,input,tested);
     const job:Job={stop:false,promise:Promise.resolve(),ownerWork:id};
     const admit=()=>{
       const active=this.store.get(scope,id);

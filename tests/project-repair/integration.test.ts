@@ -493,7 +493,8 @@ test('ordinary project implementation reads and preserves an unrelated large exe
 });
 
 async function firstUseProjectWork(t:TestContext,fault?:string){
- const stopBeforePatch=fault==='issue-revision-stop';
+ const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
+ const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
  const issueRevisionCase=fault==='issue-revision'||fault==='issue-revision-legacy'||stopBeforePatch;
  const f=await implementationProject(t);if(fault==='literal-large'){const path=join(f.objects,'src/normalize.mjs'),text=await readFile(path,'utf8');await writeFile(path,text+'\n// padding\n// '+'合成UTF8不可变原文'.repeat(8500));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','synthetic large UTF8 source']);}if(fault==='validation-large'){for(const [path,bytes] of [['src/normalize.mjs',190000],['src/index.mjs',195000]] as Array<[string,number]>){const text=await readFile(join(f.objects,path),'utf8');await writeFile(join(f.objects,path),text+'\n// '+ 'x'.repeat(bytes-Buffer.byteLength(text)-4));}await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','large editable fixture']);}await git(f.objects,['remote','add','origin','https://github.com/fixture/reception.git']);await writeFile(join(f.objects,'unselected-large.txt'),'private unused text '.repeat(fault?.startsWith('project-development')?5:20000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','real repository shape']);for(const name of ['policy-a.md','policy-b.md','policy-c.md'])await writeFile(join(f.objects,name),'Supporting fixed policy. '.repeat(fault==='validation-large'?1500:6000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','bounded read-only policy materials']);
  const proposal={goal:'Preserve trim/default and implement the optional fallback',acceptance:['Blank with Draft returns Draft','Default remains Untitled'],allowedPaths:['validation-large','literal-large'].includes(fault!)?['src/normalize.mjs','src/index.mjs','README.md']:['src/normalize.mjs'],materialPaths:['src/normalize.mjs','src/index.mjs','test/normalize.test.mjs','README.md','policy-a.md','policy-b.md','policy-c.md'],protectedPaths:['test/normalize.test.mjs','policy-a.md','policy-b.md','policy-c.md'],validation:{description:'Actual normalized optional fallback',script:"import assert from 'node:assert/strict';import fs from 'node:fs';import{normalizeLabel}from './src/index.mjs';assert.equal(fs.existsSync('.git'),false);assert.equal(normalizeLabel('  Alpha  '),'Alpha');assert.equal(normalizeLabel(' '),'Untitled');assert.equal(normalizeLabel(' ','Draft'),'Draft');"},questions:[],report:'Protocol preparation read actual source; this is not real model acceptance.'};
@@ -878,6 +879,12 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      const originalIntent=await readFile(join(revisionDirectory,'publish-intent.json'));
      assert.equal(await exists(join(revisionDirectory,'publish-dispatch.json')),false);
      assert.equal(await exists(originals+'.patches'),false);
+     const thirdBody='A maintainer independently edited the same Issue.\n\n## 用户视角验收计划\n- Use the current body.';
+     if(thirdBodyAfterStop){
+       assert.notEqual(hash(thirdBody),publish.issueBodySha256);
+       assert.notEqual(hash(thirdBody),publish.proposalSha256);
+       await writeFile(originals+'.issue204',thirdBody);
+     }
      await app.close();
      app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);
      headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
@@ -891,11 +898,23 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.equal(stopped.draft.stopRequested,true);
      assert.equal(stopped.issueRevisionCloseout,null);
      assert.equal(stopped.draft.events.at(-1).kind,'issue_revision_closed_unsent');
+     assert.equal(stopped.draft.issue.bodySha256,publish.issueBodySha256);
+     assert.equal(JSON.parse(stopped.draft.events.at(-1).detail).evidence.issue.bodySha256,
+       thirdBodyAfterStop?hash(thirdBody):publish.issueBodySha256);
      assert.deepEqual(await readFile(join(revisionDirectory,'publish-intent.json')),originalIntent);
      const successor=await openIssue(true);
      assert.equal(successor.status,200,JSON.stringify(successor.value));
      assert.notEqual(successor.value.id,id);
      const next='/api/project-work/'+successor.value.id;
+     if(thirdBodyAfterStop){
+       assert.equal(successor.value.issue.body,thirdBody);
+       assert.equal(successor.value.issue.bodySha256,hash(thirdBody));
+       assert.equal((await post(route+'/close-unsent-issue-revision',publish)).status,503);
+       assert.equal((await post(next+'/publish-issue-revision',publish)).status,503);
+       assert.equal(await exists(originals+'.patches'),false);
+       assert.equal(await exists(join(revisionDirectory,'publish-dispatch.json')),false);
+       return;
+     }
      assert.equal((await post(next+'/publish-issue-revision',publish)).value.waitingForOwner,true);
      await approve();
      await poll(()=>read(successor.value.id),value=>value.draft.issue.bodySha256===publish.proposalSha256);
@@ -1972,6 +1991,7 @@ test('normal sourced project preparation implements and tests a new-file-only pr
 test('normal preparation freezes a switched workflow for new work and retains previously prepared inputs',t=>firstUseProjectWork(t,'workflow-default'));
 test('ordinary Issue revision preserves review obligation, reads back I1 and requires both reviewers before implementation',t=>firstUseProjectWork(t,'issue-revision'));
 test('ordinary Issue revision stopped before PATCH closes out after cold reopen and sends once from a new work',t=>firstUseProjectWork(t,'issue-revision-stop'));
+test('ordinary stopped unsent Issue revision closes after a third body and opens new work without PATCH',t=>firstUseProjectWork(t,'issue-revision-stop-third-body'));
 test('ordinary older marked Issue work reopens and sends the saved original goal to both reviewers and revision author',t=>firstUseProjectWork(t,'issue-revision-legacy'));
 for(const fault of ['stop-adopt-comments','stop-adopt-user','stop-delegate-comments','drain','lost-adopt','lost-delegate','unknown-adopt'])test('first use normal HTTP original authorization fault: '+fault,t=>firstUseProjectWork(t,fault));
 

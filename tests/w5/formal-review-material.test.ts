@@ -112,3 +112,25 @@ test('review page queue retains simultaneous requests and next offsets through a
  });
  assert.deepEqual(afterWithdrawal.filter(id=>id!=='d0'),[a,b]);
 });
+
+test('mandatory diff delivery satisfies requests before and after their page without charging twice',async t=>{
+ const f=await fixture(t),B=f.request.candidate.H;
+ // This diff fits once under the wire budget and exceeds it if replayed.
+ await writeFile(join(f.objects,'large.txt'),('"'.repeat(8)+'x'.repeat(56)+'\n').repeat(60000));
+ f.git(['add','large.txt']);
+ f.git(['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','large diff']);
+ const H=f.git(['rev-parse','HEAD']),{paged:{reviewPages:pages}}=await formalCombinationEvidence(f.objects,B,B,H);
+ const received:Array<Awaited<ReturnType<typeof readFormalMaterialPage>>>=[];
+ await continueReviewPages(f.objects,H,pages,{coverageGaps:['material:d0:0']},async value=>{
+   const page=value as typeof received[number];
+   assert.equal(page.id,'d0');
+   assert.equal(page.offset,received.length?received.at(-1)!.nextOffset:0);
+   received.push(page);
+   return {coverageGaps:page.nextOffset===null?['material:d0:0','material:d0:'+page.offset]:
+     ['material:d0:0','material:d0:'+page.offset,'material:d0:'+page.nextOffset]};
+ });
+ assert.ok(received.length>2);
+ assert.equal(received.at(-1)!.nextOffset,null);
+ assert.equal(hash(received.map(page=>page.text).join('')),pages.diffs[0]!.sha256);
+ assert.ok(received.reduce((n,page)=>n+Buffer.byteLength(canonical(page)),0)>4*1024*1024);
+});

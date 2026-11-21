@@ -182,15 +182,15 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const pageInput=(page:unknown)=>jsonInput({phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
         page,responseShape:formalReviewSchema,...reviewPageProtocol(pages,host.request.pageQueue)});
       correctness=await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
-        parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema)).report));
+        parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema)).report),host.request.pageQueue??2);
       impact=await continueReviewPages(objects,source.H,pages,impact,async(page,index)=>
-        parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview)).report));
+        parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview)).report),host.request.pageQueue??2);
     }
     const exchangedCorrectness=await capturePrompt('correctness-exchange',reviewFor('initial-report-exchange',impact),formalReviewSchema);
     const exchangedImpact=await captureImpact('impact-exchange',reviewFor('initial-report-exchange',correctness),parseReview);
     if(first.sessionId!==exchangedCorrectness.sessionId||second.sessionId!==exchangedImpact.sessionId)throw new Error('formal_original_reviewer_context_changed');
     const reviews=[parseReview(exchangedCorrectness.report),parseReview(exchangedImpact.report)];
-    const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange'),...(material.reviewPages?{verifiedPageQueue:2 as const}:{})};
+    const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange'),...(material.reviewPages?{verifiedPageQueue:host.request.pageQueue??2}:{})};
     // Requests raised for the first time at exchange are evidence gaps. They
     // cannot disappear through the verification/refutation stages.
     if(material.reviewPages&&reviews.some(r=>r.coverageGaps.some(isReviewPageRequest)))return await finish('needs_evidence',verdicts);

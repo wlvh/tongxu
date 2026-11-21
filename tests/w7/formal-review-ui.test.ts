@@ -11,6 +11,28 @@ for(const fix of [false,true])test('formal owner report displays the original qu
  await f.run("formalReport('registered','original')");assert.match(element('report-body').textContent,/Choose acceptance requirement A or B/);assert.match(element('report-body').textContent,/需要本人决定/);assert.match(element('report-body').textContent,/https:\/\/github.com\/fixture\/reception\/issues\/72/);assert.match(element('report-body').textContent,/影响范围和答复理由/);assert.equal(element('report-original').hidden,false);
 });
 
+for(const openAI of [false,true])for(const moonshot of [false,true])test('formal Owner handoff labels questions; OpenAI='+openAI+', Moonshot='+moonshot,async()=>{
+ const elements:Record<string,any>={},element=(id:string)=>elements[id]??={textContent:'',hidden:true};
+ const a='Should old exports remain available?',b='Which users should migrate first?';
+ const review={report:'Correctness report',ownerQuestions:openAI?[a]:[]};
+ const peerReview={report:'Impact report',ownerQuestions:moonshot?[b]:[]};
+ const report={candidate:{pr:1,H:'h',B:'b',target:'main'},phase:'owner_decision',
+   material:{issue:{url:'https://github.com/fixture/reception/issues/72'}},result:{review,peerReview},
+   fullStages:[{role:'reviewer',key:'round-1/correctness-exchange',result:review},
+     {role:'verifier_impact',key:'round-1/impact-exchange',result:{report:peerReview}}]};
+ let reads=0;
+ const f=await ui({reportNonce:0,$:element,showWorkbenchReport:()=>{},document:{querySelector:()=>element('summary')},
+   api:async()=>{reads++;return report;}});
+ await f.run("formalReport('registered','original')");
+ const visible=element('report-body').textContent;
+ assert.equal(visible.includes('OpenAI · '+a),openAI);
+ assert.equal(visible.includes('Moonshot · '+b),moonshot);
+ assert.equal(visible.includes('原报告未单列问题'),!openAI&&!moonshot);
+ assert.deepEqual(JSON.parse(element('report-raw').textContent),report);
+ assert.equal(reads,1);
+ assert.deepEqual(f.calls,[]);
+});
+
 test('formal needs-evidence report displays the complete rejected native text and its separate rejection record',async()=>{
  const elements:Record<string,any>={},element=(id:string)=>elements[id]??={textContent:'',hidden:true};
  const original=JSON.stringify({verdict:'PASS',report:'Explicit complete native fixture text',coverageGaps:['The caller was not checked']});

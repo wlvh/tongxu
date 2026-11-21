@@ -139,7 +139,7 @@ export class FormalReviews{
     let terminal=stored;
     if(stored?.result.status==='pass'){
       const reason=f.request.material?.reviewPages&&!f.request.workflowReview?'formal_legacy_paged_material_unsupported'
-        :f.request.material?.reviewPages&&stored.result.verifiedPageQueue!==2?'formal_paged_material_coverage_unverified'
+        :f.request.material?.reviewPages&&stored.result.verifiedPageQueue!==(f.request.pageQueue??2)?'formal_paged_material_coverage_unverified'
         :f.request.workflowReview&&!this.closedReviewEvidence(stored.result,stages)?'formal_dual_terminal_capture_missing':null;
       if(reason)terminal={result:{...stored.result,status:'needs_evidence',recordedStatus:'pass',reason}};
     }
@@ -198,7 +198,7 @@ export class FormalReviews{
   stop(id:string){return this.transaction(()=>{this.fixed(id);this.event('stopped',id,{source:'explicit_user_stop',originalsRetained:true});return this.state(id);});}
   finish(id:string,result:Row){return this.transaction(()=>{const f=this.fixed(id);if(result.status==='pass'){
     if(f.request.material?.reviewPages&&!f.request.workflowReview)throw new Error('formal_legacy_paged_material_unsupported');
-    if(f.request.material?.reviewPages&&result.verifiedPageQueue!==2)throw new Error('formal_paged_material_coverage_unverified');
+    if(f.request.material?.reviewPages&&result.verifiedPageQueue!==(f.request.pageQueue??2))throw new Error('formal_paged_material_coverage_unverified');
     this.check(id);const review=this.stage(id,result.reviewKey);if(review.stage.role!=='reviewer'||!review.returned||!sameFormalCandidate(review.stage.candidate,result.candidate)||validateFormalReview(review.returned.result,review.stage.candidate.H,review.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_its_complete_reviewer');
     if(f.request.workflowReview){
       if(!this.closedReviewEvidence(result,[this.stage(id,result.reviewKey),this.stage(id,result.peerReviewKey)]))throw new Error('formal_dual_terminal_capture_missing');

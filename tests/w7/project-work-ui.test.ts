@@ -74,6 +74,29 @@ test('a stopped work offers only its exact unsent Issue revision closeout',async
   p.run('projectWorkData().detail.issueRevisionCloseout=null;renderProjectWork();');
   assert.equal(find(p.nodes.get('content'),'结清已停止的未发送修订'),undefined);
 });
+test('a historical combination review offers an explicit fresh review for the same tested candidate',async()=>{
+  const p=await workPage();
+  const H='a'.repeat(40),B='b'.repeat(40);
+  const seat={initial:{report:'Original independent review'},exchanged:{verdict:'PASS',report:'Original exchange'}};
+  const historic={state:'returned',approved:false,recordedApproved:true,canStartFresh:true,correctness:seat,minimality:seat};
+  const value={...detail,resultStatus:{current:true},integrationSource:{H0:'c'.repeat(40),B,target:'main'},
+    integrationPreview:{state:'clean',tree:'tree'},integrationValidation:{state:'tested',H,B},integrationReview:historic};
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[summary],detail:value})
+    +");view='project-work';renderProjectWork();render=()=>{};");
+  const content=p.nodes.get('content'),start=find(content,'对同一组合重新发起双公司审查');
+  assert.ok(start);assert.equal(p.fetchCalls.length,0);
+  const texts=(node:any):string=>[node.textContent,...(node.children??[]).map(texts)].join(' ');
+  assert.match(texts(content),/历史报告，材料交付待核/);
+  assert.match(texts(content),/Original exchange/);
+  const action=start.onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+summary.id+'/integration-review');
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H,B,fresh:true});
+  p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'project_work_integration_fresh_review_unavailable'})});await action;
+  assert.match(p.run('projectWorkData().actionError'),/当前无法发起新审查/);
+  p.run("projectWorkData().detail.integrationReview={state:'pending_or_unknown'};renderProjectWork();");
+  assert.equal(find(p.nodes.get('content'),'对同一组合重新发起双公司审查'),undefined);
+});
+
 test('existing project authorization shows the verified V4 file-only action and V5 project action',async()=>{
   const p=await workPage();
   const proposal={goal:'fixed',acceptance:[],allowedPaths:['code.mjs'],protectedPaths:[],questions:[],validation:{description:'exact test',script:'test'}};

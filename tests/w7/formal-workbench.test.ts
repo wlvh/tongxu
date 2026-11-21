@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {writeFile,readFile,rename,readdir,realpath} from 'node:fs/promises';
+import {mkdir,writeFile,readFile,rename,readdir,realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
@@ -12,14 +12,16 @@ import type {AIProvider} from '../../src/ai-catalog.js';
 import {canonical} from '../../src/comparison.js';
 import {git} from '../../src/repair-workspace.js';
 import {additionalFixture} from './additional-cli-fixture.js';
-import {formalBatch,validateFormalReview,validateFormalVerification} from '../../src/formal-review-contract.js';
+import {formalBatch,formalReviewSchema,validateFormalReview,validateFormalVerification} from '../../src/formal-review-contract.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews} from '../../src/formal-review-store.js';
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
-import {formalCombinationEvidence} from '../../src/formal-review-material.js';
-import {readProjectIssueReview,runProjectIssueReview} from '../../src/project-issue-review.js';
+import {formalCombinationEvidence,readFormalMaterialPage,reviewPageProtocol} from '../../src/formal-review-material.js';
+import {readCombinationReview,readProjectIssueReview,runProjectIssueReview} from '../../src/project-issue-review.js';
+import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
+import {ExtraCliSession} from '../../src/additional-cli.js';
 import {IssueImplementationControls} from '../../src/issue-implementation-controls.js';
 import {BoundedCodexSession} from '../../src/repair-native.js';
 import {QueueStore} from '../../src/queue-store.js';
@@ -305,7 +307,10 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-test('both original combination reviewers read the full PR 137 diff and requested large source',async t=>{
+for(const mode of ['current','legacy-partial','legacy-complete'])test(
+ mode==='current'?'both original combination reviewers read the full PR 137 diff and requested large source':
+ 'historical combination exchange preserves the original '+mode+' source capture',async t=>{
+ const legacy=mode!=='current',legacyComplete=mode==='legacy-complete';
  const workspace=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
  const H='f4c2d08647e35b241c5fe32e7c8950c79378625c',B='255a0954fa266130b717a0c8474c6acf3589ea35';
  try{await git(workspace,['cat-file','-e',H+'^{commit}']);await git(workspace,['cat-file','-e',B+'^{commit}']);}
@@ -320,8 +325,11 @@ test('both original combination reviewers read the full PR 137 diff and requeste
  const otherIndex=paged.reviewPages.sources.findIndex(source=>source.path===otherPath);
  assert.ok(otherIndex>=0);
  const otherId='f'+otherIndex;
- const requests=(input:string)=>`(${input}.material.integration&&!Object.hasOwn(${input},'page')&&${input}.peer===null
-   ?['material:${sourceId}:0','material:${otherId}:0']:[])`;
+ const requests=(input:string)=>`((${input}.reviewEvidenceAccess||'').includes('Omission does not withdraw')
+   ?(${input}.material.integration&&${input}.peer===null?['material:${sourceId}:0','material:${otherId}:0']:[])
+   :(${input}.page?.id==='d0'&&${input}.page.nextOffset===null?['material:${sourceId}:0']:
+     ${legacyComplete}&&${input}.page?.id==='${sourceId}'&&${input}.page.nextOffset!==null
+       ?['material:${sourceId}:'+(${input}.page.nextOffset)]:[]))`;
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
    'context.candidate??={H:context.material.head};')
@@ -337,15 +345,103 @@ test('both original combination reviewers read the full PR 137 diff and requeste
    issue:{number:123,body:'Fixed requirements',bodySha256:hash('Fixed requirements'),url:'https://github.com/wlvh/tongxu/issues/123'},
    integration:{previousWorkHead:H,originalBase:B,base:B,tree:await git(workspace,['rev-parse',H+'^{tree}']),target:'main',
      registeredTests:{fixture:true},...paged}};
- const directory=join(f.root,'paged-combination-review');
- await runProjectIssueReview(directory,material,{
-   tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+ const choice={
+   tool:'kimi' as const,executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
    role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()
- },f.n.config,async()=>{},()=>{},()=>{},()=>{},workspace);
+ } as const;
+ const originalDirectory=join(f.root,'dual-review');
+ let directory=originalDirectory;
+ let originals:Buffer[]=[];
+ const captures=[join(originalDirectory,'request.json'),...['correctness','minimality'].map(lane=>join(originalDirectory,lane,'stdin.ndjson'))];
+ if(legacy){
+   const source=await readCodingWorkflowSource();
+   const request={material,correctness:source.prompt('pr_review_correctness'),minimality:source.prompt('pr_review_impact'),
+     peer:choice,executionKind:'fixture',verdictProtocol:1,integrationObjects:workspace};
+   const frozen=canonical(request),reviewedInputSha256=hash(canonical(material));
+   const responseShape=formalReviewSchema,protocol=reviewPageProtocol(paged.reviewPages);
+   const envelope=(peer:unknown)=>canonical({material,reviewedInputSha256,peer,responseShape,...protocol,verdictProtocol:{
+     PASS:'Return PASS only with an empty coverageGaps and ownerQuestions array and zero priority 0 or 1 findings. Keep transferable nonblocking observations in priority 2 findings, if applicable.',
+     REWORK_REQUIRED:'Use for any blocking defect or missing acceptance coverage.',OWNER_DECISION_REQUIRED:'Use for a decision that only the Owner can make. Include at least one concrete owner question.'}});
+   const candidate={kind:'local-git' as const,repository:'local/project-integration-review',pr:null,H,B,target:'main'};
+   await mkdir(originalDirectory,{mode:0o700});
+   await writeFile(captures[0]!,frozen,{mode:0o600});
+   const gpt=await BoundedCodexSession.start({executable:f.n.config.codexExecutable,directory:join(originalDirectory,'correctness'),
+     operation:originalDirectory,candidate,role:'reviewer',system:request.correctness.system,inputManifestSha256:hash(frozen),
+     scopeSource:f.n.config.scopeSource,arrangementSource:'Historical review fixture',disabledMcpServers:f.n.config.disabledMcpServers,
+     allowedInstructionSources:f.n.config.allowedInstructionSources,timeoutMs:f.n.config.timeoutMs,executionKind:'fixture',formalMaterialPaging:true});
+   let kimi:ExtraCliSession|undefined;
+   try{
+     const peerSession=kimi=await ExtraCliSession.open('kimi',choice.executable,join(originalDirectory,'minimality'),request.minimality.system,true);
+     await kimi.select({model:choice.model,effort:choice.effort});
+     const left=(text:string)=>gpt.turn(text,candidate,responseShape);
+     const right=async(text:string)=>JSON.parse((await peerSession.prompt(text,f.n.config.timeoutMs)).final);
+     for(const send of [left,right]){
+       await send(envelope(null));
+     }
+     let a,b;
+     for(const [i,ref] of paged.reviewPages.diffs.entries()){
+       if(!ref.bytes)continue;
+       for(let offset:number|null=0;offset!==null;){
+         const page=await readFormalMaterialPage(workspace,paged.reviewPages,'d'+i,offset);
+         const text=canonical({material:{head:H},reviewedInputSha256,page,responseShape,...protocol});
+         a=await left(text);b=await right(text);offset=page.nextOffset;
+       }
+     }
+     assert.deepEqual(a?.coverageGaps,['material:'+sourceId+':0']);
+     assert.deepEqual(b?.coverageGaps,['material:'+sourceId+':0']);
+     const firstPage=await readFormalMaterialPage(workspace,paged.reviewPages,sourceId,0);
+     assert.ok(firstPage.nextOffset);
+     const text=canonical({material:{head:H},reviewedInputSha256,page:firstPage,responseShape,...protocol});
+     a=await left(text);b=await right(text);
+     if(legacyComplete){
+       assert.deepEqual(a.coverageGaps,['material:'+sourceId+':'+firstPage.nextOffset]);
+       assert.deepEqual(b.coverageGaps,a.coverageGaps);
+       const page=await readFormalMaterialPage(workspace,paged.reviewPages,sourceId,firstPage.nextOffset);
+       assert.equal(page.nextOffset,null);
+       const remainder=canonical({material:{head:H},reviewedInputSha256,page,responseShape,...protocol});
+       a=await left(remainder);b=await right(remainder);
+     }
+     assert.equal(a.verdict,'PASS');assert.equal(b.verdict,'PASS');
+     await left(envelope(b));await right(envelope(a));
+   }finally{await Promise.allSettled([gpt.close(),kimi?.close()]);}
+   originals=await Promise.all(captures.map(path=>readFile(path)));
+   const historic=await readCombinationReview(f.root,material,()=>false);
+   assert.equal(historic.review?.state,'returned');
+   if(historic.review?.state!=='returned')assert.fail(JSON.stringify(historic));
+   if(legacyComplete){
+     assert.equal(historic.review.approved,true);
+     assert.equal(historic.canStartFresh,false);
+     assert.equal(historic.directory,originalDirectory);
+     return;
+   }
+   assert.equal(historic.review.approved,false);
+   assert.equal(historic.review.recordedApproved,true);
+   assert.equal(historic.review.reason,'project_integration_review_legacy_paging_coverage_unverified');
+   assert.equal(historic.review.correctness.exchanged.verdict,'PASS');
+   assert.equal(historic.review.minimality.exchanged.verdict,'PASS');
+   assert.equal(historic.canStartFresh,true);
+   const missing=captures[1]!;
+   await rename(missing,missing+'.missing');
+   try{
+     const unknown=await readCombinationReview(f.root,material,()=>false);
+     assert.equal(unknown.review?.state,'pending_or_unknown');
+     assert.equal(unknown.canStartFresh,false);
+   }finally{await rename(missing+'.missing',missing);}
+   directory=historic.directory;
+   assert.notEqual(directory,originalDirectory);
+ }
+ await runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},workspace);
  const report=await readProjectIssueReview(directory,material);
  assert.equal(report?.state,'returned');
  if(report?.state!=='returned')assert.fail(JSON.stringify(report));
  assert.equal(report.approved,true);
+ if(legacy){
+   const fresh=await readCombinationReview(f.root,material,()=>false);
+   assert.equal(fresh.review?.state,'returned');
+   assert.equal(fresh.canStartFresh,false);
+   assert.ok(fresh.review&&'historical' in fresh.review&&fresh.review.historical?.recordedApproved);
+   assert.deepEqual(await Promise.all(captures.map(path=>readFile(path))),originals);
+ }
  for(const [lane,method] of [['correctness','turn/start'],['minimality','session/prompt']] as const){
    const raw=await readFile(join(directory,lane,'stdin.ndjson'));
    const turns=raw.toString().trim().split('\n').map(row=>JSON.parse(row))
