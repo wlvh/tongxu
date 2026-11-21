@@ -149,6 +149,36 @@ async function openingFixture(t:any,readIssue?:(_scope:ProjectChatScope,n:number
   const work=Object.assign(Object.create(ProjectWork.prototype),{store,active:new Map(),accepting:true,config:{root},verify:async()=>{},readIssue:async(s:ProjectChatScope,n:number)=>{issueReads++;return readIssue?readIssue(s,n):{...openingDraft().issue,number:n};},controls:async()=>assert.fail('opening a saved work must not enter the implementation consumer')});
   return {root,store,work,issueReads:()=>issueReads};
 }
+for(const startsSecond of [false,true])test('stopping a non-initiating work preserves the shared review, starter '+(startsSecond?'second':'first'),async t=>{
+  const f=await openingFixture(t),a=openingDraft(),b=openingDraft();
+  f.store.create(scope,{...a,issueReviewRequired:true});f.store.create(scope,{...b,issueReviewRequired:true});
+  const [initiator,observer]=startsSecond?[b,a]:[a,b];
+  const path=join(f.root,'original-review.json'),bytes=canonical({work:a.id,bodySha256:a.issue.bodySha256});
+  await writeFile(path,bytes);
+  let closed=0;
+  const job={ownerWork:initiator.id,stop:false,session:{close:async()=>{closed++;}},stopPeer:async()=>{closed++;}};
+  f.work.issueReviews=new Map([[path,job]]);f.work.explanations=new Map();
+  await f.work.stop(scope,observer.id);
+  assert.equal(f.store.get(scope,observer.id).stopRequested,true);
+  assert.equal(f.store.get(scope,initiator.id).stopRequested,undefined);
+  assert.equal(closed,0);assert.equal(job.stop,false);
+  assert.equal((await readFile(path)).toString(),bytes);
+  await f.work.stop(scope,initiator.id);
+  assert.equal(closed,2);assert.equal(job.stop,true);
+  assert.equal((await readFile(path)).toString(),bytes);
+});
+test('an unresolved revision reservation survives reopening and refuses another work on the same Issue',async t=>{
+  const original=openingDraft();
+  const f=await openingFixture(t,async()=>original.issue);f.store.create(scope,original);
+  const value={directory:join(f.root,'revision'),previousBodySha256:original.issue.bodySha256,proposalSha256:hash('new remote body')};
+  f.store.reserveIssueRevision(scope,original,value);
+  const other=await ProjectWorkStore.open(f.root);t.after(()=>other.close());
+  assert.deepEqual(other.pendingIssueRevision(scope,original.issue.number),{work:original.id,value});
+  const request={...openingRequest(original),newWork:true};
+  await assert.rejects(f.work.create(scope,request),/project_issue_revision_publication_pending/);
+  assert.equal(f.store.list(scope).length,1);
+  assert.deepEqual(other.pendingIssueRevision(scope,original.issue.number),{work:original.id,value});
+});
 for(const stage of ['delivered','cancelled','no_change'])test('ordinary opening retains the newest '+stage+' work and its goal in both lookup layers',async t=>{
   const f=await openingFixture(t),older=openingDraft(),original=openingDraft(stage);f.store.create(scope,older);f.store.create(scope,original);
   for(let i=0;i<2;i++)assert.deepEqual(await f.work.create(scope,{...openingRequest(original),goal:'unprepared words must not overwrite the saved goal'}),original);
@@ -325,7 +355,7 @@ test('known V1 full capture retains detail, confirmation and start preflight aft
   const f=await preparationCapture(t),{readWorkProposal}=await import('../../src/project-work-preparation.js'),read=await readWorkProposal(f.directory,f.source),at=new Date().toISOString(),trace=await readFile(f.trace);
   assert.equal(read.ready,true);const id=randomUUID(),draft={id,issue:{number:1,title:'Synthetic V1',body:'fixed',bodySha256:hash('fixed')},version:1,stage:'prepared',goal:'exact',revision:0,events:[],preparation:{directory:f.directory,H:f.H,repositoryPath:f.source.path,...read,observedAt:at}};
   const owner={ownerId:1,executorId:1,ghExecutable:'/usr/bin/unused-gh',ghSha256:'a'.repeat(64),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'a'.repeat(64)}}};
-  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined},active:new Map(),config:{owner,root:f.root},verify:async()=>{},readIssue:async()=>({...draft.issue,defaultHead:f.H}),save:(_scope:any,d:any)=>d,initializeQueue:async()=>{throw Error('synthetic_start_preflight_passed');},job:(_scope:any,_id:any,fn:any)=>fn({stop:false})});
+  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined},active:new Map(),config:{owner,root:f.root},verify:async()=>{},readIssue:async()=>({...draft.issue,defaultHead:f.H}),save:(_scope:any,d:any)=>d,initializeQueue:async()=>{throw Error('synthetic_start_preflight_passed');},job:(_scope:any,_id:any,fn:any)=>fn({stop:false})});
   const detail=await work.detail(scope,id);assert.equal(detail.draft.preparation.proposalDigest,read.proposalDigest);
   const payload={version:1,proposalSha256:read.proposalDigest};assert.deepEqual((await work.confirmation(scope,id,payload)).allowedPaths,['code.mjs']);
   await assert.rejects(work.start(scope,id,payload),/synthetic_start_preflight_passed/);assert.deepEqual(await readFile(f.trace),trace);assert.equal(await exists(join(f.directory,'environment')),false);
@@ -337,8 +367,8 @@ test('ended rejected V1 questions are cold readable as unaccepted diagnostics wi
   const f=await preparationCapture(t,'questions'),{readWorkPreparationDiagnostic,readWorkProposal}=await import('../../src/project-work-preparation.js'),before=await readFile(join(f.directory,'native','stdout.ndjson')),trace=await readFile(f.trace);
   await assert.rejects(readWorkProposal(f.directory,f.source),/ENOENT|controlled/);
   const diagnostic=await readWorkPreparationDiagnostic(f.directory,f.source);assert.equal(diagnostic?.accepted,false);assert.deepEqual(diagnostic?.questions,f.proposal.questions);assert.equal((diagnostic as any).proposal,undefined);assert.equal((diagnostic as any).ready,undefined);assert.equal(await exists(join(f.directory,'native','completed.json')),false);
-  const draft={id:'fixture',stage:'needs_input',version:1,problem:'controlled_result_not_final:non_terminal_agent_message',preparation:{directory:f.directory,repositoryPath:f.source.path,H:f.H}};
-  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined}});
+  const draft={...openingDraft(),id:'fixture',stage:'needs_input',version:1,problem:'controlled_result_not_final:non_terminal_agent_message',preparation:{directory:f.directory,repositoryPath:f.source.path,H:f.H}};
+  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined}});
   assert.deepEqual((await work.detail(scope,'fixture')).preparationDiagnostic,diagnostic);assert.deepEqual((await work.detail(scope,'fixture')).preparationDiagnostic,diagnostic);assert.deepEqual(await readFile(f.trace),trace);assert.deepEqual(await readFile(join(f.directory,'native','stdout.ndjson')),before);
   const bindingPath=join(f.directory,'native','binding.json'),original=await readFile(bindingPath),binding=JSON.parse(original.toString());await writeFile(bindingPath,canonical({...binding,role:'reviewer'}));assert.equal(await readWorkPreparationDiagnostic(f.directory,f.source),null);await writeFile(bindingPath,original);
   assert.equal(await readWorkPreparationDiagnostic(f.directory,{...f.source,H:'f'.repeat(40)}),null);await writeFile(bindingPath,canonical({...binding,turnIds:['wrong-original-turn']}));assert.equal(await readWorkPreparationDiagnostic(f.directory,f.source),null);await writeFile(bindingPath,original);
@@ -374,7 +404,7 @@ test('fixed validation invocation explains ESM/cwd/no argv and narrowly refuses 
 
 for(const script of ["const fs=require('node:fs');", "const root=process.argv[2];"])test('legacy complete proposal stays readable but known incompatible invocation cannot start: '+script,async t=>{
  const f=await preparationCapture(t,'complete',script),{readWorkProposal}=await import('../../src/project-work-preparation.js'),r=await readWorkProposal(f.directory,f.source),trace=await readFile(f.trace);assert.equal(r.ready,false);assert.ok(r.validationProblem);assert.equal(r.proposal.validation.script,script);assert.equal(r.proposalDigest,hash(canonical(f.proposal)));const d={version:1,stage:'prepared',stopRequested:false,issue:{number:1,body:'fixed',bodySha256:hash('fixed')},preparation:{directory:f.directory,repositoryPath:f.source.path,H:f.H,proposal:r.proposal}};
- const w=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(d),issueReviewOwner:()=>undefined},active:new Map(),verify:async()=>{},readIssue:async()=>({...d.issue,defaultHead:f.H})});await assert.rejects(w.confirmation(scope,'fixture',{version:1,proposalSha256:r.proposalDigest}),/project_work_validation_/);assert.deepEqual(await readFile(f.trace),trace);
+ const w=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(d),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined},active:new Map(),verify:async()=>{},readIssue:async()=>({...d.issue,defaultHead:f.H})});await assert.rejects(w.confirmation(scope,'fixture',{version:1,proposalSha256:r.proposalDigest}),/project_work_validation_/);assert.deepEqual(await readFile(f.trace),trace);
 });
 
 test('complete legacy bad inner JSON is retained as unaccepted data with exact hashes and no new input',async t=>{

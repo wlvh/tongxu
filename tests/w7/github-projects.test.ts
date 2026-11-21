@@ -8,7 +8,7 @@ import {startWorkbench,parseWorkbenchPlan} from '../../src/workbench.js';
 
 const updated='2026-10-30T00:00:00Z';
 const repo=(id=1,full_name='fixture/one')=>({id,nodeId:'R_'+id,full_name,description:'Explicit test repository',private:true,archived:false,defaultBranchRef:{name:'main',target:{oid:'a'.repeat(40)}},updated_at:updated});
-const issue=(number=9)=>({id:number+100,number,title:'Original <script> text',state:'OPEN',body:'Complete original body\n<script>not executed</script>',author:{login:'fixture-user'},labels:{nodes:[{name:'needs review'}]},updated_at:updated,comments:{totalCount:2}});
+const issue=(number=9)=>({id:number+100,number,title:'Original <script> text',state:'OPEN',body:'Complete original body\n<script>not executed</script>',author:{login:'fixture-user',databaseId:7},labels:{nodes:[{name:'needs review'}]},createdAt:updated,updated_at:updated,comments:{totalCount:2}});
 const pr=(number=65)=>({...issue(number),title:'Draft change',draft:true,headRefName:'feature',baseRefName:'main',merged_at:null});
 const comment=(id:number,body='Complete ordinary comment\n<script>data only</script>')=>({databaseId:id,author:{login:'fixture-user'} as {login:string}|null,createdAt:updated,updatedAt:updated,url:`https://github.com/fixture/one/issues/9#issuecomment-${id}`,body});
 const commentConnection=(nodes:ReturnType<typeof comment>[],older=false)=>({totalCount:nodes.length,edges:nodes.map(node=>({cursor:'comment-'+node.databaseId,node})),pageInfo:{hasPreviousPage:older,startCursor:nodes.length?'comment-'+nodes[0]!.databaseId:null}});
@@ -29,7 +29,7 @@ test('current account discovers paginated accessible projects; Issues exclude PR
   const list=await client.read(url('/api/github/projects')) as any;assert.equal(list.connection.account.id,7);assert.equal(list.hasNext,true);assert.equal(list.repositories[0].url,'https://github.com/fixture/one');
   await client.read(url('/api/github/projects?page=2&account=7&cursor='+encodeURIComponent(list.nextCursor)));const items=await client.read(url('/api/github/repositories/1/issues?account=7')) as any;assert.deepEqual(items.items.map((x:any)=>x.number),[9]);assert.equal(items.readOnly,true);assert.equal(items.modelInputs,0);
   const pulls=await client.read(url('/api/github/repositories/1/pulls?account=7&state=all')) as any;assert.equal(pulls.items[0].draft,true);assert.equal(pulls.items[0].url,'https://github.com/fixture/one/pull/65');
-  const detail=await client.read(url('/api/github/repositories/1/issues/9?account=7')) as any;assert.equal(detail.item.body,issue().body);assert.equal(f.calls.every(x=>['projects','issues','pulls','issue','pull'].includes(x.operation)),true);await client.close();
+  const detail=await client.read(url('/api/github/repositories/1/issues/9?account=7')) as any;assert.equal(detail.item.body,issue().body);assert.deepEqual(detail.item.githubIssue,{id:109,createdAt:updated,authorId:7});assert.equal(f.calls.every(x=>['projects','issues','pulls','issue','pull'].includes(x.operation)),true);await client.close();
 });
 test('undiscovered repositories, injected routes and invalid pagination cannot cause remote requests',async()=>{
   const f=fixture(),client=new GitHubProjects(f.factory);

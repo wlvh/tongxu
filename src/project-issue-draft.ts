@@ -54,7 +54,7 @@ export async function readProjectIssueDraft(directory:string,requestId:string,re
     const b=await completed(directory,manifest,'plan',plan.input,workflow.plan,plan.schema);
     if(a.sessionId===b.sessionId)throw new Error('project_issue_draft_planner_must_be_independent');
     const body=a.report.report+'\n\n## 用户视角验收计划\n\n'+b.report.report;
-    return {requestId,state:'ready' as const,head:draft.head,title:a.report.title,body,bodySha256:hash(body),
+    return {requestId,state:'ready' as const,head:draft.head,originalGoal:draft.goal,title:a.report.title,body,bodySha256:hash(body),
       workflowRevision:workflow.author.revision,authorSession:a.sessionId,plannerSession:b.sessionId};
   }catch{return {requestId,state:'pending_or_unknown' as const};}
 }

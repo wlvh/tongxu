@@ -59,6 +59,27 @@ test('original authorizing version has an explicit same-version lookup action; s
   }
 });
 
+test('existing project authorization shows the verified V4 file-only action and V5 project action',async()=>{
+  const p=await workPage();
+  const proposal={goal:'fixed',acceptance:[],allowedPaths:['code.mjs'],protectedPaths:[],questions:[],validation:{description:'exact test',script:'test'}};
+  const item={...detail.draft,stage:'prepared',version:1,preparation:{preparationVersion:4,proposal,proposalDigest:'a'.repeat(64)}};
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:item.id,works:[item],development:{work:'another work'},
+    detail:{draft:item,preparationModes:{files:true,project:false}}})+");view='project-work';renderProjectWork();render=()=>{};");
+  const content=p.nodes.get('content'),legacy=find(content,'仅确认这项工作的文件范围');
+  assert.ok(legacy);assert.equal(find(content,'使用项目授权开始这项工作'),undefined);
+  const texts=(node:any):string=>[node.textContent,...(node.children??[]).map(texts)].join(' ');
+  assert.match(texts(content),/另行确认工作流迁移/);
+  const action=legacy.onclick();
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{version:1,proposalSha256:'a'.repeat(64)});
+  p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'project_work_stopped'})});await action;
+  p.run('projectWorkData().detail.preparationModes={files:false,project:true};projectWorkData().detail.draft.preparation.preparationVersion=5;renderProjectWork();');
+  assert.equal(find(content,'仅确认这项工作的文件范围'),undefined);
+  const project=find(content,'使用项目授权开始这项工作');assert.ok(project);
+  const next=project.onclick();
+  assert.deepEqual(JSON.parse(p.fetchCalls[1]!.options.body),{version:1,proposalSha256:'a'.repeat(64),projectDevelopment:true});
+  p.fetchCalls[1]!.resolve({ok:false,status:503,json:async()=>({error:'project_work_stopped'})});await next;
+});
+
 test('failed preparation shows pending words on cold read while the old proposal and version remain fixed',async()=>{
   const p=await workPage();p.run('render=()=>{};projectWorkData().selected='+JSON.stringify(summary.id));const read=p.run('loadProjectWorks(true)');p.fetchCalls[0]!.resolve({ok:true,status:200,json:async()=>list});await flush();
   const fixed={...detail.draft,version:1,stage:'authorizing',goal:'original approved goal',draftGoal:'new words retained after missing conditions'};

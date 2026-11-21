@@ -12,9 +12,11 @@ import {safeRelativePath} from './authority-contract.js';
 import {readFormalSource} from './formal-review-material.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
+import type {IssueProposalAssociation} from './project-work-store.js';
 
 export type IssueRevisionContext={previousBody:string;previousBodySha256:string;proposalSha256:string;correctness:FormalReview;minimality:FormalReview};
 export type ReviewMaterial={work:string;repository:string;issue:{number:number;body:string;bodySha256:string;url:string};goal:string;head:string;
+  association?:IssueProposalAssociation;
   revision?:IssueRevisionContext;
   integration?:{previousWorkHead:string;originalBase:string;base:string;tree:string;target:string;diff:string;baseChanges:string;
     registeredTests:unknown;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>};
@@ -32,6 +34,9 @@ const envelope=(request:ReviewRequest,peer:unknown,material=request.material)=>{
       'Inspect any additionalSources at the same candidate. Reassess the prior coverage gaps against the actual text. Keep any remaining gap open.'}:{})});
 };
 const read=async(directory:string,name:string)=>regular(join(directory,name),16*1024*1024);
+export async function recordedIssueReviewMaterial(directory:string){
+  return (JSON.parse((await read(directory,'request.json')).toString()) as ReviewRequest).material;
+}
 const rows=(raw:Buffer)=>raw.toString().trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
 const parse=(text:string,material:ReviewMaterial)=>validateFormalReview(JSON.parse(/^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/.exec(text)?.[1]??text),material.head,hash(canonical(material)));
 export const hasIssueAcceptancePlan=(body:string)=>/^#{1,6} 用户视角验收计划\s*\n[\s\S]*\S/m.test(body);

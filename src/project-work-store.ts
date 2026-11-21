@@ -11,7 +11,11 @@ import type {DockerConfig} from './docker-sandbox.js';
 import type {WorkProposal} from './project-work-contract.js';
 import type {IssueRevisionContext} from './project-issue-review.js';
 type Row=Record<string,any>;
-export type ProjectWorkDraft={id:string;issue:{number:number;title:string;body:string;url:string;bodySha256:string};conversationId:string;goal:string;draftGoal?:string;issueReviewRequired?:true;issueRevisions?:IssueRevisionContext[];createdAt:string;updatedAt:string;revision:number;version:number;requestId:string;stage:string;problem:string|null;stopRequested?:boolean;projectDevelopment?:true;currentCheck?:CurrentCheckRef;checking?:{directory:string;implementationAI?:import('./implementation-ai.js').ImplementationAI};restart?:{predecessor:{version:number;source:string;requestId:string;operation:string;requestSha256:string;planSha256:string;failureSha256:string;failureKind?:'ended_readonly_timeout'};successor:{version:number;requestId:string}};preparation?:{verification?:DockerConfig;workflowPrompt?:CodingWorkflowPrompt;workflowActive?:true;workflowProblem?:string;directory:string;H:string;repositoryPath:string;inputSha256:string;proposal?:WorkProposal;captureSha256?:string;pid?:number;observedAt?:string};catalog?:{path:string;sha256:string};source?:string;delivery?:{H:string;previous:string|null;branch:string;workspace:string;status:'pending'|'received';problem:string|null};prior?:Array<Pick<ProjectWorkDraft,'version'|'requestId'|'source'|'catalog'|'preparation'|'delivery'>>;events:Array<{at:string;kind:string;detail:string}>};
+export type IssueProposalAssociation={proposalId:string;issueId:number;number:number;url:string;authorId:number;createdAt:string;observedBodySha256:string;
+  proposalHead:string;proposalBodySha256:string;originalGoalSha256:string;workflowRevision:string;authorSession:string;plannerSession:string};
+export type PendingIssueRevision={directory:string;previousBodySha256:string;proposalSha256:string};
+export type ProjectIssue={number:number;title:string;body:string;url:string;defaultHead?:string|null;githubIssue?:{id:number;createdAt:string;authorId:number|null}};
+export type ProjectWorkDraft={id:string;issue:ProjectIssue&{bodySha256:string};conversationId:string;goal:string;draftGoal?:string;issueReviewRequired?:true;issueReviewGoal?:string;issueRevisions?:IssueRevisionContext[];createdAt:string;updatedAt:string;revision:number;version:number;requestId:string;stage:string;problem:string|null;stopRequested?:boolean;projectDevelopment?:true;currentCheck?:CurrentCheckRef;checking?:{directory:string;implementationAI?:import('./implementation-ai.js').ImplementationAI};restart?:{predecessor:{version:number;source:string;requestId:string;operation:string;requestSha256:string;planSha256:string;failureSha256:string;failureKind?:'ended_readonly_timeout'};successor:{version:number;requestId:string}};preparation?:{verification?:DockerConfig;workflowPrompt?:CodingWorkflowPrompt;workflowActive?:true;workflowProblem?:string;directory:string;H:string;repositoryPath:string;inputSha256:string;proposal?:WorkProposal;captureSha256?:string;pid?:number;observedAt?:string};catalog?:{path:string;sha256:string};source?:string;delivery?:{H:string;previous:string|null;branch:string;workspace:string;status:'pending'|'received';problem:string|null};prior?:Array<Pick<ProjectWorkDraft,'version'|'requestId'|'source'|'catalog'|'preparation'|'delivery'>>;events:Array<{at:string;kind:string;detail:string}>};
 export const workProjectKey=(scope:ProjectChatScope)=>canonical([scope.account.id,scope.repository.id,scope.repository.nodeId,scope.repository.fullName.toLowerCase()]);
 export type ProjectDevelopment={work:string;version:number;issue:number;expiresAt:string;approval?:{adoption:string;delegation:string}};
 /** Only preparation/settings and references live here. Execution, authority,
@@ -26,6 +30,9 @@ export class ProjectWorkStore{
       CREATE TABLE IF NOT EXISTS settings(project TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS development(project TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS issue_proposals(project TEXT NOT NULL,id TEXT NOT NULL,goal TEXT NOT NULL,head TEXT NOT NULL,body_sha256 TEXT,PRIMARY KEY(project,id));
+      CREATE TABLE IF NOT EXISTS issue_proposal_publications(project TEXT NOT NULL,proposal TEXT NOT NULL,started_at TEXT NOT NULL,issue INTEGER,source TEXT,PRIMARY KEY(project,proposal),UNIQUE(project,issue));
+      CREATE UNIQUE INDEX IF NOT EXISTS project_pending_issue_publication ON issue_proposal_publications(project) WHERE issue IS NULL;
+      CREATE TABLE IF NOT EXISTS issue_revision_pending(project TEXT NOT NULL,issue INTEGER NOT NULL,work TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(project,issue));
       CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,project TEXT NOT NULL,issue INTEGER NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS project_work_drafts ON drafts(project,issue);`);
     const issueColumns=db.prepare('PRAGMA table_info(issue_proposals)').all();
@@ -36,9 +43,9 @@ export class ProjectWorkStore{
   }
   issueProposal(scope:ProjectChatScope,id?:string){
     const project=workProjectKey(scope);
-    const row=id?this.db.prepare('SELECT id,goal,head FROM issue_proposals WHERE project=? AND id=?').get(project,id)
-      :this.db.prepare('SELECT id,goal,head FROM issue_proposals WHERE project=? ORDER BY rowid DESC LIMIT 1').get(project);
-    return row as {id:string;goal:string;head:string|null}|undefined;
+    const row=id?this.db.prepare('SELECT id,goal,head,body_sha256 FROM issue_proposals WHERE project=? AND id=?').get(project,id)
+      :this.db.prepare('SELECT id,goal,head,body_sha256 FROM issue_proposals WHERE project=? ORDER BY rowid DESC LIMIT 1').get(project);
+    return row as {id:string;goal:string;head:string|null;body_sha256:string|null}|undefined;
   }
   registerIssueProposal(scope:ProjectChatScope,id:string,goal:string,head:string){
     this.db.prepare('INSERT OR IGNORE INTO issue_proposals (project,id,goal,head) VALUES (?,?,?,?)').run(workProjectKey(scope),id,goal,head);
@@ -52,15 +59,68 @@ export class ProjectWorkStore{
       .run(bodySha256,workProjectKey(scope),id,bodySha256);
     if(result.changes!==1)throw new Error('project_issue_draft_original_changed');
   }
-  originatedFromProposal(scope:ProjectChatScope,bodySha256:string){
-    return !!this.db.prepare('SELECT 1 FROM issue_proposals WHERE project=? AND body_sha256=? LIMIT 1').get(workProjectKey(scope),bodySha256);
+  matchingIssueProposals(scope:ProjectChatScope,bodySha256:string){
+    return this.db.prepare('SELECT id FROM issue_proposals WHERE project=? AND body_sha256=? LIMIT 2').all(workProjectKey(scope),bodySha256).map(row=>row.id as string);
   }
-  publishedIssueProposal(scope:ProjectChatScope,body:string){
-    const id=/<!-- tongxu-issue-proposal:([0-9a-f-]{36}) -->/.exec(body)?.[1];
-    return !!id&&!!this.db.prepare('SELECT 1 FROM issue_proposals WHERE project=? AND id=?').get(workProjectKey(scope),id);
+  pendingIssuePublication(scope:ProjectChatScope){
+    return this.db.prepare('SELECT proposal,started_at AS startedAt FROM issue_proposal_publications WHERE project=? AND issue IS NULL')
+      .get(workProjectKey(scope)) as {proposal:string;startedAt:string}|undefined;
+  }
+  beginIssuePublication(scope:ProjectChatScope,proposal:string){
+    const project=workProjectKey(scope);
+    this.db.prepare('INSERT OR IGNORE INTO issue_proposal_publications VALUES (?,?,?,NULL,NULL)').run(project,proposal,new Date().toISOString());
+    if(this.pendingIssuePublication(scope)?.proposal!==proposal)throw new Error('project_issue_publication_already_registered');
+  }
+  issueProposalAssociation(scope:ProjectChatScope,issue:number){
+    const row=this.db.prepare('SELECT source FROM issue_proposal_publications WHERE project=? AND issue=?').get(workProjectKey(scope),issue);
+    return row?JSON.parse(row.source as string) as IssueProposalAssociation:undefined;
+  }
+  publishedIssueForProposal(scope:ProjectChatScope,proposal:string){
+    return this.db.prepare('SELECT issue FROM issue_proposal_publications WHERE project=? AND proposal=?')
+      .get(workProjectKey(scope),proposal)?.issue as number|null|undefined;
+  }
+  associateIssueProposal(scope:ProjectChatScope,source:IssueProposalAssociation,pending:boolean){
+    const project=workProjectKey(scope),fields=[canonical(source),source.number,project,source.proposalId] as const;
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const old=this.issueProposalAssociation(scope,source.number);
+      if(old&&(old.proposalId!==source.proposalId||old.issueId!==source.issueId||old.url!==source.url))
+        throw new Error('project_issue_proposal_association_changed');
+      if(!old){
+        if(!pending)this.db.prepare('INSERT OR IGNORE INTO issue_proposal_publications VALUES (?,?,?,?,?)')
+          .run(project,source.proposalId,source.createdAt,source.number,canonical(source));
+        else this.db.prepare('UPDATE issue_proposal_publications SET source=?,issue=? WHERE project=? AND proposal=? AND issue IS NULL').run(...fields);
+        if(this.issueProposalAssociation(scope,source.number)?.proposalId!==source.proposalId)
+          throw new Error('project_issue_proposal_association_changed');
+      }
+      this.db.exec('COMMIT');
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
+  }
+  pendingIssueRevision(scope:ProjectChatScope,issue:number){
+    const row=this.db.prepare('SELECT work,body FROM issue_revision_pending WHERE project=? AND issue=?').get(workProjectKey(scope),issue);
+    return row?{work:row.work as string,value:JSON.parse(row.body as string) as PendingIssueRevision}:undefined;
+  }
+  reserveIssueRevision(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision){
+    this.db.prepare('INSERT OR IGNORE INTO issue_revision_pending VALUES (?,?,?,?)').run(workProjectKey(scope),draft.issue.number,draft.id,canonical(value));
+    if(canonical(this.pendingIssueRevision(scope,draft.issue.number))!==canonical({work:draft.id,value}))
+      throw new Error('project_issue_revision_publication_pending');
+  }
+  finishIssueRevision(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision){
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const pending=this.pendingIssueRevision(scope,draft.issue.number);
+      if(canonical(pending)!==canonical({work:draft.id,value}))throw new Error('project_issue_revision_original_changed');
+      const saved=this.save(scope,draft,draft.revision);
+      this.db.prepare('DELETE FROM issue_revision_pending WHERE project=? AND issue=?').run(workProjectKey(scope),draft.issue.number);
+      this.db.exec('COMMIT');
+      return saved;
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
   }
   issueReviewOwner(scope:ProjectChatScope,issue:number){
-    const row=this.db.prepare("SELECT id FROM drafts WHERE project=? AND issue=? AND json_extract(body,'$.issueReviewRequired')=1 ORDER BY rowid LIMIT 1")
+    const row=this.db.prepare(`SELECT id FROM drafts WHERE project=? AND issue=? AND
+      (json_extract(body,'$.issueReviewRequired')=1 OR EXISTS
+        (SELECT 1 FROM issue_proposal_publications p WHERE p.project=drafts.project AND p.issue=drafts.issue))
+      ORDER BY rowid LIMIT 1`)
       .get(workProjectKey(scope),issue);
     return row?.id as string|undefined;
   }
