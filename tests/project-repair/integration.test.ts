@@ -1522,7 +1522,33 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.match(clean.value.tree,/^[a-f0-9]{40}$/);
      assert.deepEqual((await detail(b)).integrationPreview,clean.value);
      const testRoute='/api/project-work/'+b+'/integration-verify';
-     const combined=await post(testRoute,{H:latestReport.H1,B:nextBase});
+     const {page}=await import('../w7/github-projects-ui-fixture.js');
+     const writes:Array<{path:string;body:unknown}>=[];
+     let verificationResponse:Response|undefined;
+     const ui=await page({hash:url.hash,fetch:async(path,options)=>{
+       const response=await fetch(url.origin+path,{...options,headers:{...options.headers,Origin:url.origin}});
+       if(options.method==='POST'){
+         writes.push({path,body:JSON.parse(options.body)});
+         verificationResponse=response.clone();
+       }
+       return response;
+     }});
+     for(const script of ['implementation','project-work'])
+       ui.run(await readFile(new URL('../../../web/workbench/'+script+'.js',import.meta.url),'utf8'));
+     ui.run('entryInfo={githubProjects:true,projectWork:true};gh.account='+JSON.stringify(account)+
+       ';gh.selected='+JSON.stringify({id:repository.id,nodeId:repository.nodeId,fullName:repository.full_name})+
+       ';state={tasks:[],project:{repository:gh.selected}};setTimeout=()=>0;view="project-work";projectWorkData().selected='+JSON.stringify(b));
+     await ui.run('loadProjectWorks(true)');
+     assert.equal(ui.run('Object.hasOwn(projectWorkData().works.find(w=>w.id===projectWorkData().selected),"projectDevelopment")'),false);
+     assert.equal(ui.run('projectWorkData().detail.draft.projectDevelopment'),true);
+     assert.deepEqual(writes,[]);
+     const findVerify=(n:any):any=>n?.tag==='button'&&n.textContent==='生成组合提交并运行登记测试'?n:n?.children.map(findVerify).find(Boolean);
+     const verify=findVerify(ui.nodes.get('content'));assert.ok(verify);assert.equal(verify.disabled,false);
+     await verify.onclick();
+     assert.deepEqual(writes,[{path:testRoute,body:{H:latestReport.H1,B:nextBase}}]);
+     assert.ok(verificationResponse);
+     const combined={status:verificationResponse.status,value:await verificationResponse.json()};
+     assert.equal(combined.status,200,JSON.stringify(combined.value));
      assert.equal(combined.value.state,'tested',JSON.stringify(combined.value));
      assert.notEqual(combined.value.H,latestReport.H1);
      assert.equal(combined.value.T,clean.value.tree);

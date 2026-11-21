@@ -4,19 +4,48 @@ const projectWorkProjects=new Map();
 const projectWorkLabels={draft:'工作草案已保存',preparing:'同序正在调查并准备',prepared:'工程准备已完成，等待确认',authorizing:'正在核对本次批准',needs_input:'等待补齐条件',execution:'已交给原实施流程',waiting_return:'实施已有结果，等待接回项目',delivered:'完整成果已接回项目',no_change:'原核对未产生新提交'};
 const projectWorkError=code=>({implementation_readonly_project_test_effect_unreconciled:'原实施已调用登记测试，当前只读结清无法核清这项效果。原超时、测试原件和写者占用保留。',project_work_restart_project_authorization_changed:'原项目委托已变化或到期，不能启动这项工作的恢复后继。',project_issue_proposal_association_required:'这条 Issue 可能对应待关联的草案。请核对编号后使用「关联草案并打开」。',project_issue_proposal_association_changed:'草案和 GitHub Issue 的来源未能对应。请核对原项目、编号和发布账号。',project_issue_publication_already_registered:'这个项目已有待关联的草案，请先核对原发布。',project_issue_publication_window_unavailable:'浏览器未打开 GitHub 窗口，请允许本机工作台打开新窗口。',project_issue_revision_send_unknown:'原修订可能已经发送。请核对 GitHub 正文并读取原发布结果。',project_issue_revision_remote_changed:'GitHub 正文已变化。请先核对当前 Issue。',project_issue_revision_publication_pending:'正在等待查回同一 Issue 的原正文更新。未得到准确读回前暂不启动。',project_work_integration_fresh_review_unavailable:'旧组合审查的原件尚未核清，当前无法发起新审查。请刷新查看原报告。',project_work_result_receipt_changed:'原成果记录已经变化，请刷新后核对要接回的准确候选。',project_work_workflow_migration_required:'这项工作按旧工作流准备。可按原文件范围启动。使用项目级工具前，须另行确认工作流迁移。',project_issue_review_approval_pending:'这版 Issue 的双公司审核尚未通过，等待保留的本版审查结果。',project_issue_review_second_company_required:'请先在本项目的 AI 设置中选择可用的 Moonshot 影响核实席位。',project_issue_review_binding_changed:'Issue 正文或采用的验收版本发生变化，请按原入口读取并审查新版本。',implementation_readonly_prior_substantive_rejection:'原检查已发现实质性不一致，这条只读失败收尾不适用；原件和占用保留。',repair_index_changed_during_observation:'本次观察窗口内索引发生变化，未签发证明；原拒绝保留，后续须明确新的检查。',implementation_readonly_observation_changed:'原证明的当前状态已变化，本次不结清；旧观察保留，不在后台重扫重签。',implementation_readonly_child_active_or_unknown:'原生程序或已观察子过程尚未正面证明结束，不释放或重发。',implementation_readonly_controller_active_or_unknown:'原请求的控制权尚未核清，不释放或重发。',project_work_authorizing_current_check_fixed:'本次批准仍须查回原来源；请使用核对原批准入口，不更换条件或重新发送。',project_work_preparation_expired_recheck:'原准备的时效依据已过期；可显式重新核对当前条件，再请本人确认原方案。不会自动重新调查或执行。',project_work_current_check_expired:'这次当前条件核对已过期；请明确重新核对后办理新的有限批准。',project_work_current_check_changed:'当前核对原件或执行器已变化，保留原件，暂不执行。',project_work_restart_limit:'本工作的这一次重做已使用；原失败与报告保留，不再增加修正机会。可明确新建一项任务。',project_work_restart_requires_current_check:'原失败后继不通过普通重新准备增加机会；请使用当前条件核对或原记录继续入口。',project_work_current_check_incomplete:'上次当前核对尚不能完整核清；原件保留，不自动替换或执行。',project_work_proposal_json_invalid:'上次准备已完整结束，但方案中的 JSON 字符串无法读取；原报告保留，请沿同一工作重新准备。',project_work_previous_preparation_changed:'上次准备原件在发送前发生变化，当前准备已停止；请核对原记录。',project_work_preparation_input_limit:'本次准备输入超过原有完整材料上限，原工作保留；不会截断或自动重发。',project_work_observation_material_limit:'本次获准文件无法装配有余量的任务观察，原方案保留。请沿原工作重新核对工程范围，不扩大写权或关闭预算检查。',implementation_observation_material_missing:'本次获准材料不能在原观察预算内装配，原件保留，尚未发送实施。',project_work_validation_esm_syntax_required:'冻结验证定义不是登记的 ESM 脚本语法；原方案保留，请沿本工作重新准备。',project_work_validation_esm_import_required:'登记验证使用 ESM import，没有全局 require；原方案保留，请沿本工作重新准备。',project_work_validation_no_script_arguments:'登记验证从当前目录读取材料，不附加脚本参数；原方案保留，请沿本工作重新准备。',implementation_validation_tree_changed:'原工作文件或索引已变化，原报告与改动保留，暂不发送修正。',implementation_validation_original_changed:'原验证证据已变化，暂不发送修正。',implementation_validation_correction_consumed:'原工作的一次验证修正已经登记，请查看原结果；不会再次发送。',implementation_validation_empty_budget_required:'这条有界修正只支持原条件性空预算且无账本的工作，当前配置不满足。',work_validation_material_consent_required:'需要在本机本人窗口确认这份准确验收定义可只读提供给原实施者。',implementation_validation_writer_active_or_unknown:'原写者或控制程序仍活跃或状态未明，暂不接续修正。',implementation_validation_request_active:'原请求仍在运行，请等待原执行返回。',implementation_original_controller_active_or_unknown:'原控制程序仍在运行或状态未明，暂不发送实施任务。',implementation_first_send_baseline_not_unique:'原测试基线不能唯一核清，原件保留，暂不发送实施任务。',repair_index_file_type_unsupported:'原工作区的完整 Git 索引未通过检查；已有记录保留，不自动重新发送。','controlled_result_not_final:non_terminal_agent_message':'本次准备未通过严格的最终结果核验；原问题和捕获保留，不代表已形成可执行方案。',project_work_environment_changed_prepare_again:'登记的验证环境已变化，请沿原工作明确重新准备；原方案和捕获保留。',project_work_environment_probe_failed:'登记的隔离验证环境探测未完成，请先核对原环境；不会发送实施。',project_work_environment_original_unknown:'原验证环境探测是否结束尚未核清，保留原件，暂不新增准备。',project_work_stopped:'原工作已停止，原件保留。继续处理需明确重新核对这项工作。',project_work_repository_location_required:'先填写并保存这个项目的本机文件夹。草案已经保留。',project_work_repository_identity_mismatch:'这个文件夹的 GitHub 仓库与当前项目不符，请选择正确的项目文件夹。',project_work_repository_path_invalid:'没有找到有效的本机 Git 仓库，请核对文件夹位置。',project_work_source_fetch_failed:'尚未取得这次固定主干资料。请检查网络与现有 GitHub 登录后，继续准备同一工作。',project_work_repository_commit_required:'当前仓库没有可核对的固定提交，草案仍然保留。',project_work_local_owner_window_unavailable:'本机确认窗口未能打开，尚未批准或执行。请检查本机浏览器后重试。',project_work_source_changed_prepare_again:'Issue 或代码起点已变化，请重新准备这项工作。原材料和结果继续保留。',project_work_original_active_or_unknown:'原执行仍在处理或状态未明，先查看原执行；不会另发一次。',project_work_preparation_active_or_unknown:'原准备仍在运行或状态未明，请先刷新查回原记录。',project_work_preparation_interrupted:'前次准备没有完整结束，原件已保留。确认后可重新准备一个版本。',project_work_requirements_need_clarification:'准备发现尚待明确的事项，请看下方问题，补充目标后继续。',project_work_result_branch_changed:'成果分支已被其他操作移动，原成果仍保留；需要先核对该分支。',project_work_result_branch_in_use:'这条成果分支正在其他工作区使用，尚未改动它。',project_work_result_workspace_changed:'成果工作区有外部修改，已保留，尚未覆盖。',project_work_result_git_unknown:'上次成果接回是否结束仍未核清，原现场已保留，暂不新增接回动作。',project_work_owner_source_unknown:'批准评论发送结果尚未核清。继续只查回原评论，不会重复发布。',project_work_preparation_changed:'准备内容已变化，请刷新后核对当前版本。',project_work_owner_identity_not_configured:'当前账号与已登记的批准身份不符，尚未开始执行。',project_work_preparation_stopped:'已停止本次准备；原话与捕获保留。',project_work_previous_result_not_received:'请先接回原完整成果，再核对下一次准备。'}[code]||implementationReason(code));
 function projectWorkKey(){return gh.account&&gh.selected?gh.account.id+':'+gh.selected.id+':'+gh.selected.nodeId:null;}
-function projectWorkData(){const id=projectWorkKey();if(!id)return null;let d=projectWorkProjects.get(id);if(!d||d.epoch!==gh.epoch){d={epoch:gh.epoch,ready:false,loading:false,pending:false,works:[],settings:null,selected:null,detail:null,error:null,actionError:null,issue:'',goal:'',repositoryPath:'',createId:crypto.randomUUID(),newWork:false,requestedIssue:null,composing:false};projectWorkProjects.set(id,d);}return d;}
+function projectWorkData(){const id=projectWorkKey();if(!id)return null;let d=projectWorkProjects.get(id);if(!d||d.epoch!==gh.epoch){d={epoch:gh.epoch,ready:false,loading:false,reloadDetail:false,pending:false,works:[],settings:null,selected:null,detail:null,error:null,actionError:null,issue:'',goal:'',repositoryPath:'',createId:crypto.randomUUID(),newWork:false,requestedIssue:null,composing:false};projectWorkProjects.set(id,d);}return d;}
 async function projectWorkPost(path,body){const r=await workspaceFetch('/api/project-work'+path,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'}),j=await r.json();if(!r.ok)throw new Error(j.error||'project_work_unavailable');return j;}
-function integrationReviewRunning(d){return d.detail?.draft?.id===d.selected&&d.detail?.integrationReview?.state==='running';}
+function projectWorkDetailRunning(d){
+  const detail=d.detail;
+  return detail?.draft&&detail.draft.id===d.selected&&
+    [detail.explanation,detail.issueReview,detail.issueRevision,detail.integrationReview].some(job=>job?.state==='running');
+}
 async function loadProjectWorks(detail=false){
-  const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;if(!d||d.loading)return;d.loading=true;
+  const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;
+  if(!d)return;
+  if(d.loading){
+    // Opening work or finishing an action may request fresher detail during a poll.
+    if(detail)d.reloadDetail=true;
+    return;
+  }
+  d.loading=true;
   try{const value=await api('/api/project-work');if(!current())return;Object.assign(d,value,{ready:true,error:null});
     if(!d.repositoryPath&&value.settings)d.repositoryPath=value.settings.repositoryPath;
+    if(d.reloadDetail)return;
     if(!d.selected&&!d.newWork){const conversation=chatData()?.conversationId;d.selected=d.requestedIssue!==null?value.works.find(w=>w.issue.number===d.requestedIssue)?.id??null:value.works.find(w=>w.conversationId===conversation)?.id??value.works[0]?.id??null;}
     const summary=value.works.find(w=>w.id===d.selected),signature=JSON.stringify([summary?.updatedAt,summary?.execution?.phase,summary?.execution?.status,summary?.execution?.H1]);
-    if(d.selected&&(detail||signature!==d.detailSignature||d.detail?.explanation?.state==='running'||d.detail?.issueReview?.state==='running'||integrationReviewRunning(d))){const result=await api('/api/project-work/'+d.selected);if(!current()||d.selected!==result.draft.id)return;d.detail=result;d.detailSignature=signature;if(!d.goalEdited)d.goal=result.draft.draftGoal??result.draft.goal;}
-  }catch(e){if(current()){d.error=projectWorkError(e.message);d.ready=true;}}
-  finally{d.loading=false;if(current()&&!d.composing)render();}
-  if(current()&&(d.works.some(w=>w.active||w.execution?.controllerActive)||(d.ownerPending||[]).length||d.detail?.explanation?.state==='running'||d.issueProposal?.state==='running'||d.detail?.issueReview?.state==='running'||integrationReviewRunning(d)))setTimeout(()=>{if(current())void loadProjectWorks();},1500);
+    if(d.selected&&(detail||signature!==d.detailSignature||projectWorkDetailRunning(d))){
+      const result=await api('/api/project-work/'+d.selected);
+      if(!current()||d.reloadDetail||d.selected!==result.draft.id)return;
+      d.detail=result;d.detailSignature=signature;if(!d.goalEdited)d.goal=result.draft.draftGoal??result.draft.goal;
+    }
+  }catch(e){if(current()&&!d.reloadDetail){d.error=projectWorkError(e.message);d.ready=true;}}
+  finally{
+    d.loading=false;
+    if(current()){
+      if(d.reloadDetail){
+        d.reloadDetail=false;
+        await loadProjectWorks(true);
+      }else{
+        if(!d.composing)render();
+        // A detail can be ready while its preceding list still shows a running review.
+        if(d.works.some(w=>w.active||w.execution?.controllerActive||w.id===d.selected&&w.issueReviewActive)||(d.ownerPending||[]).length||
+           d.issueProposal?.state==='running'||projectWorkDetailRunning(d))
+          setTimeout(()=>{if(current())void loadProjectWorks();},1500);
+      }
+    }
+  }
 }
 async function projectWorkAction(action){
   const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;if(!d||d.pending)return;d.pending=true;d.actionError=null;render();
@@ -37,6 +66,16 @@ function projectWorkLauncher(){
   if(d&&!d.ready&&!d.loading)queueMicrotask(()=>loadProjectWorks());
   if(d?.error)panel.append(el('p',d.error,'github-error'));
   for(const w of d?.works.slice(0,5)||[]){const button=el('button','Issue #'+w.issue.number+' · '+projectWorkLabels[w.stage],'outline');button.onclick=()=>openProjectWork(null,w.id);panel.append(button);}return panel;
+}
+function projectWorkReviewReport(company,seat,historical=false){
+  const report=append(el('details',null,'panel'),el('summary',company+' · '+seat.exchanged.verdict),
+    historical?el('p','历史报告，材料交付待核。','small'):null,
+    el('p',seat.initial.report,'chat-text'),el('p',seat.exchanged.report,'chat-text'));
+  const questions=seat.exchanged.ownerQuestions??[];
+  if(questions.length){
+    report.append(el('p','等待本人决定','small'),append(el('ul'),...questions.map(question=>el('li',question))));
+  }
+  return report;
 }
 function renderProjectWork(){
   const d=projectWorkData();if(!d||d.composing)return;
@@ -121,7 +160,7 @@ function renderProjectWork(){
       }else if(issueReview.state==='returned'){
         section.append(el('p',issueReview.approved?'两家公司已对本版需求交换并通过。':'本版需求尚待返工或确认。','small'));
         for(const [company,record] of [['OpenAI',issueReview.correctness],['Moonshot',issueReview.minimality]]){
-          if(record)section.append(append(el('details',null,'panel'),el('summary',company+' · '+record.exchanged.verdict),el('p',record.initial.report,'chat-text'),el('p',record.exchanged.report,'chat-text')));
+          if(record)section.append(projectWorkReviewReport(company,record));
         }
         if(d.detail.canReviseIssue){
           const revision=d.detail.issueRevision;
@@ -184,7 +223,7 @@ function renderProjectWork(){
       section.append(recovery);
     }
     if(item.catalog&&!item.stopRequested&&!active&&['registered','prepared'].includes(current?.execution?.phase)){const resume=el('button','继续原工作');resume.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/start',{version:item.version,proposalSha256:item.preparation.proposalSha256||item.preparation.proposalDigest,...(item.projectDevelopment?{projectDevelopment:true}:{})}));section.append(resume);}
-    if(current?.active||current?.ownsIssueReview||current?.execution?.controllerActive||!item.stopRequested&&integrationReviewRunning(d)){const stop=el('button','停止这项工作的后续动作','outline');stop.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/stop',{}));section.append(stop);}
+    if(current?.active||current?.ownsIssueReview||current?.execution?.controllerActive||!item.stopRequested&&d.detail.integrationReview?.state==='running'){const stop=el('button','停止这项工作的后续动作','outline');stop.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/stop',{}));section.append(stop);}
     const receipt=resultStatus?.receipt;
     if(receipt||(current?.stage||item.stage)==='waiting_return'){
       const receive=el('button','继续接回原成果');receive.disabled=d.pending;
@@ -217,9 +256,7 @@ function renderProjectWork(){
             }else if(localReview)section.append(el('p',localReview.state==='running'?'正在审查该组合的变更。':'该组合的原审查记录待核。','small'));
             for(const original of [localReview?.historical,localReview].filter(value=>value?.state==='returned')){
               for(const [company,seat] of [['OpenAI',original.correctness],['Moonshot',original.minimality]]){
-                section.append(append(el('details',null,'panel'),el('summary',company+' · '+seat.exchanged.verdict),
-                  ...(original.recordedApproved?[el('p','历史报告，材料交付待核。','small')]:[]),
-                  el('p',seat.initial.report,'chat-text'),el('p',seat.exchanged.report,'chat-text')));
+                section.append(projectWorkReviewReport(company,seat,original.recordedApproved));
               }
             }
             if(!item.stopRequested&&(!localReview||localReview.canStartFresh)){
@@ -232,7 +269,7 @@ function renderProjectWork(){
         }
         else if(validation?.state==='failed')section.append(el('p','组合提交 '+validation.H+' 的登记测试失败。','github-error'));
         else if(validation)section.append(el('p','本次组合验证的原始结果待核。','small'));
-        else if(current?.projectDevelopment&&!item.stopRequested){
+        else if(item.projectDevelopment&&!item.stopRequested){
           const test=el('button','生成组合提交并运行登记测试','outline');test.disabled=d.pending;
           test.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/integration-verify',{H:integration.H,B:integration.B}));
           section.append(test);
