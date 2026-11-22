@@ -1,3 +1,4 @@
+import {hasIssueAcceptancePlan} from '../../src/project-issue-review.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
@@ -302,11 +303,14 @@ test('ordinary Issue review action displays for the current plan heading and req
   const p=await workPage();
   const issue={...summary.issue,body,bodySha256:hash(body),url:'https://github.com/fixture/repo1/issues/123'};
   p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().works='+JSON.stringify([summary])+
-    ';projectWorkData().detail='+JSON.stringify({...detail,draft:{...detail.draft,issue}})+";view='project-work';renderProjectWork();");
+    ';projectWorkData().detail='+JSON.stringify({...detail,draft:{...detail.draft,issue},issueAcceptancePlan:hasIssueAcceptancePlan(body)})+";view='project-work';renderProjectWork();");
   const content=p.nodes.get('content'),label='对这版 Issue 发起双公司审查';
   assert.ok(find(content,label));
-  p.run("projectWorkData().detail.draft.issue.body='## 用户视角验收计划与关闭条件\\n';renderProjectWork();");
-  assert.equal(find(content,label),undefined);
+  for(const empty of ['## 用户视角验收计划与关闭条件\n','## 用户视角验收计划与关闭条件\n\n## 后续\nUnrelated content.']){
+    p.run('projectWorkData().detail.draft.issue.body='+JSON.stringify(empty)+
+      ';projectWorkData().detail.issueAcceptancePlan='+hasIssueAcceptancePlan(empty)+';renderProjectWork();');
+    assert.equal(find(content,label),undefined);
+  }
 });
 
 test('ordinary author revision polls until ready and requests Owner confirmation only on an exact click',async()=>{
@@ -315,7 +319,7 @@ test('ordinary author revision polls until ready and requests Owner confirmation
   const issue={...summary.issue,body,bodySha256:issueBodySha256,url:'https://github.com/fixture/repo1/issues/201'};
   const seat={initial:{report:'Initial report'},exchanged:{verdict:'REWORK_REQUIRED',report:'Clarify boundary',ownerQuestions:[]}};
   const value={...detail,draft:{...detail.draft,issue},canReviseIssue:true,
-    issueReview:{state:'returned',approved:false,correctness:seat,minimality:seat},issueRevision:null};
+    issueAcceptancePlan:true,issueReview:{state:'returned',approved:false,correctness:seat,minimality:seat},issueRevision:null};
   const activeList={...list,works:[{...summary,issueReviewActive:true,ownsIssueReview:true}]};
   p.run("const ticks=[];setTimeout=fn=>ticks.push(fn);openProjectWork(null,"+JSON.stringify(summary.id)+");");
   respond(p,0,list);await flush();respond(p,1,value);await flush();

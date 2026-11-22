@@ -63,7 +63,7 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
    terminal:{result:{status:'awaiting_publication',fix:{H1:nextH,publicRecord,recordSha256:hash(operation)}}}
  });
  const first=fix('first-repair',1,H0,H1,null),second=fix('second-repair',2,H1,candidate.H,first.operation);
- const requirementsSha256=hash('H2 requirements'),reviewed={operation:'reviewed-H2',item:f.item,stopped:false,resourcesSettled:true,stages:[],
+ const requirementsSha256=hash('H2 requirements'),reviewed={operation:'reviewed-H2',item:f.item,packet:f.q.formalReviews().currentSource(f.item).packet,stopped:false,resourcesSettled:true,stages:[],
    request:{candidate:{...candidate,requirementsSha256},previousOperation:second.operation,projectWork:work,material},terminal:{result:{status:'pass'}}};
  const history=[first,second,reviewed],publicationSha=(operation:string)=>hash(operation+' publication');
  // The original publication and returned reports are fixed fixture inputs.
@@ -614,6 +614,68 @@ for(const http of [false,true])test('formal checks isolate an entry-local wait a
    }finally{await app.close();}
  }
  prepare.mock.restore();
+});
+
+for(const shared of [true,false])for(const http of [false,true])test('damaged formal history is isolated before and after a selected check; shared='+shared+'; http='+http,async t=>{
+ const a=await formalFixture(t);
+ const original=await a.controls.prepare(a.entry.id,'damaged');
+ const records=a.q.formalReviews();
+ records.finish(original.operation,{status:'awaiting_publication',fix:{H1:a.live.candidate.H},fixture:'only this original is removed'});
+ const c=shared?a:await formalFixture(t);
+ const ready=shared?await a.packet({H:a.live.candidate.H,B:a.live.candidate.B,pr:2,target:'independent'}):{item:c.item};
+ const live=shared?{...a.live,candidate:{...a.live.candidate,pr:2,target:'independent'}}:c.live;
+ const entry={...c.entry,id:'ready-entry',source:'ready-source'},sources=[...a.sources,{id:entry.source,store:c.store,item:ready.item}];
+ const catalog=join(a.root,'damaged-history.json'),bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,entry]});
+ await writeFile(catalog,bytes);
+ const read=async(e:{id:string})=>e.id===entry.id?live:a.live;
+ const controls=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,read);
+ t.after(()=>controls.drain());
+ const parent=await controls.prepare(entry.id,'ready');
+ c.q.formalReviews().finish(parent.operation,{status:'awaiting_publication',fix:{H1:live.candidate.H}});
+ const db=new DatabaseSync(join(a.store,'queue.sqlite'));
+ try{
+   if(shared){
+     // A healthy registration predating the routing field still belongs to C.
+     const registration=db.prepare("SELECT data FROM events WHERE kind='formal_review_registered' AND object=?").get(parent.operation) as {data:string};
+     const {value}=JSON.parse(registration.data);delete value.entry;
+     const bytes=Buffer.from(canonical(value)),sha256=hash(bytes);
+     db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
+     db.prepare("UPDATE events SET data=? WHERE kind='formal_review_registered' AND object=?").run(canonical({value,sha256}),parent.operation);
+   }
+   const event=db.prepare("SELECT data FROM events WHERE kind='formal_review_terminal' AND object=?").get(original.operation) as {data:string};
+   assert.equal(db.prepare('DELETE FROM blobs WHERE hash=?').run(JSON.parse(event.data).sha256).changes,1);
+ }
+ finally{db.close();}
+ assert.equal(c.q.formalReviews().forEntry(entry.id,true)[0]?.operation,parent.operation);
+ const visited:string[]=[];
+ t.mock.method(FormalReviewControls.prototype,'prepare',async (id:string)=>{visited.push(id);return parent;});
+ t.mock.method(FormalReviewControls.prototype,'begin',async()=>parent);
+ await controls.advance(false);
+ assert.deepEqual(visited,[entry.id]);
+ visited.length=0;
+ await controls.advance(true,entry.id);
+ assert.deepEqual(visited,[entry.id]);
+ assert.deepEqual((await controls.state(entry.id)).map(item=>item.id),[entry.id]);
+ assert.equal((await controls.state()).find(item=>item.id===a.entry.id)?.problem,'formal_original_missing_or_changed');
+ if(!http)return;
+ const path=join(a.root,'damaged-history-workbench.json');
+ await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Damage isolation',goal:'Selected check',
+   sources:sources.map(source=>({...source,title:source.id})),formalReview:{path:catalog,sha256:hash(bytes)}}));
+ const app=await startWorkbench(path,undefined,{formalSourceReader:read});
+ try{
+   const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
+   visited.length=0;
+   const check=await fetch(url.origin+'/api/formal-review/'+entry.id+'/check',{method:'POST',headers,body:'{}'});
+   const value=await check.json() as any;
+   assert.equal(check.status,200,JSON.stringify(value));
+   assert.deepEqual(value.entries.map((item:any)=>item.id),[entry.id]);
+   assert.deepEqual(visited,[entry.id]);
+   const status=await fetch(url.origin+'/api/formal-review',{headers});
+   const state=await status.json() as any;
+   assert.equal(status.status,200,JSON.stringify(state));
+   assert.equal(state.entries.find((item:any)=>item.id===a.entry.id).problem,'formal_original_missing_or_changed');
+   assert.equal(state.entries.find((item:any)=>item.id===entry.id).requests[0].operation,parent.operation);
+ }finally{await app.close();}
 });
 
 for(const boundary of ['during Git read','before wire send','on replay'])test('work-associated formal source response is fenced '+boundary,async t=>{

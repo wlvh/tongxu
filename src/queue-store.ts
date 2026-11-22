@@ -368,11 +368,20 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return this.formalReviewRecords(fn=>fn()).startCandidateCloseout(id,parent,planBytes,undefined,{observation,profile});
     });
   }
-  finishFormalCandidateCloseout(id:string){
+  finishFormalCandidateCloseout(id:string,check?:{sequence:number;observation:import('./event-source.js').EventSourceObservation}){
     return this.transaction(()=>{
-      const closed=this.formalReviewRecords(fn=>fn()).finishCandidateCloseout(id);
-      if(closed.terminal?.result.stale?.materialPacket===closed.packet){
-        const [binding]=this.eventRecords(fn=>fn()).reconcilePackets([closed.item],{operation:id,item:closed.item,packet:closed.packet}).items;
+      const events=this.eventRecords(fn=>fn());
+      const source=check&&{observation:check.observation,profile:events.configurationFor(check.observation.pr)};
+      if(check){
+        const current=events.source(check.observation.pr);
+        if(!current.complete||current.sequence!==check.sequence)
+          throw new Error('formal_closeout_source_binding_pending');
+        const retained=events.observe(check.observation.pr,check.sequence,check.observation);
+        if(!retained.duplicate||retained.archived)throw new Error('formal_closeout_source_binding_pending');
+      }
+      const closed=this.formalReviewRecords(fn=>fn()).finishCandidateCloseout(id,source);
+      if(closed.terminal?.result.stale?.materialPacket===closed.packet&&!closed.terminal.result.superseded){
+        const [binding]=events.reconcilePackets([closed.item],{operation:id,item:closed.item,packet:closed.packet}).items;
         const current=this.authorityItem(closed.item);
         if(!binding||binding.waiting||binding.packet===closed.packet||binding.packet!==current.packet||!current.current)
           throw new Error('formal_closeout_source_binding_pending');

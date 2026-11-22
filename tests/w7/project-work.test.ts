@@ -713,11 +713,41 @@ test('V1 to V4 prompt and input versions are exact, never inferred from a JSON-l
  for(const [version,system] of [[1,workPreparationInstructionsV1],[2,workPreparationInstructionsV2],[3,workPreparationInstructionsV3],[4,workPreparationInstructions]] as const){const input={...base,...(version>1?{preparationVersion:version,validationEnvironment:{}}:{}),...(version>=3?{validationInvocation:{},materialBudgets:{}}:{})};assert.equal(workPreparationVersion(system,input,H),version);assert.throws(()=>workPreparationVersion(system,{...input,preparationVersion:version===4?3:4},H),/version_changed/);}
 });
 
+test('ordinary confirmation requires a plan and exchanged approval for frozen V5 work',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'tongxu-issue-admission-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const store=await ProjectWorkStore.open(root);t.after(()=>store.close());
+ const workflowPrompt=(await readCodingWorkflowSource()).prompt('engineering_owner');
+ const missing='Fixture Issue with no acceptance plan.';
+ const planned=missing+'\n## 用户视角验收计划\n- Verify the expected result.';
+ const id=randomUUID(),H='a'.repeat(40),proposal={
+   goal:'Fixture',acceptance:['Exact result'],allowedPaths:['src/sample.js'],materialPaths:['src/sample.js'],
+   protectedPaths:[],validation:{description:'Expected result',script:'fixture'},questions:[],report:'Fixture proposal'
+ };
+ const draft:ProjectWorkDraft={id,issue:{number:42,title:'Existing unassociated Issue',body:missing,bodySha256:hash(missing),
+   url:'https://github.com/fixture/project/issues/42',defaultHead:H},conversationId:randomUUID(),goal:proposal.goal,
+   createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:1,requestId:randomUUID(),stage:'prepared',problem:null,events:[],
+   preparation:{directory:root,H,repositoryPath:root,inputSha256:'fixture',proposal,workflowPrompt}};
+ store.create(scope,draft);
+ const work=Object.assign(Object.create(ProjectWork.prototype),{store,config:{root},active:new Map(),issueReviews:new Map(),
+   verify:async()=>assert.fail('an unreviewed draft must not reach Owner preparation')}) as ProjectWork;
+ const input={version:1,proposalSha256:hash(canonical(proposal))};
+ await assert.rejects(work.confirmation(scope,id,input),/project_issue_review_acceptance_plan_required/);
+ const current=store.get(scope,id);
+ store.save(scope,{...current,issue:{...current.issue,body:planned,bodySha256:hash(planned)}},current.revision);
+ await assert.rejects(work.confirmation(scope,id,input),/project_issue_review_approval_pending/);
+ assert.equal(store.get(scope,id).stage,'prepared');
+ assert.equal(store.get(scope,id).catalog,undefined);
+});
+
 test('ordinary Issue review recognizes authored acceptance plan headings and rejects missing plans',async()=>{
   assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划\n- Verify the result.'),true);
   assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划与关闭条件\n- Verify in the ordinary workbench.'),true);
   assert.equal(hasIssueAcceptancePlan('## 用户目标\n- Ship the result.'),false);
   assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划与关闭条件\n'),false);
+  assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划与关闭条件\n\n## 后续\nUnrelated content.'),false);
+  assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划\n<!-- Only an invisible marker. -->\n## 后续\nUnrelated content.'),false);
+  assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划\n### 关键场景\n- Use the normal entry.'),true);
   const snapshot=process.env.TONGXU_TEST_ISSUE_123_SNAPSHOT;
   if(snapshot){
     const issue=JSON.parse(await readFile(snapshot,'utf8'));

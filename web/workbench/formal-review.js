@@ -22,6 +22,7 @@ async function formalReport(entry,operation,expectedProject=formalProject()){if(
     +'\n请沿 '+r.material.issue.url+' 记录问题、影响范围和答复理由。';
 }if(r.result?.fix)$('report-body').textContent+='\n\n修复记录\n'+JSON.stringify(r.result.fix,null,2);$('report-raw').textContent=JSON.stringify(r,null,2);document.querySelector('#report-original summary').textContent='核对完整结果、固定材料与会话绑定';$('report-original').hidden=false;}catch(error){if(nonce===reportNonce)$('report-body').textContent=formalReason(error.message);}}
 function formalReviewPanel(source,work){const project=formalProject(),panel=el('section',null,'formal-review-panel'),data=formalData();if(!data.loaded){if(!data.loading)queueMicrotask(loadFormalReviews);return panel;}if(!data.available)return panel;const entries=data.entries.filter(e=>e.source===source&&(!work||e.id===work.entry));if(!entries.length)return panel;panel.append(el('h3','正式 PR 审核'));if(data.error)panel.append(el('p',data.error,'github-error'));for(const entry of entries){
+  if(entry.problem){panel.append(el('p',formalReason(entry.problem),'github-error'));continue;}
   panel.append(el('p',entry.workflowContract==='coding-loop-v2'?'OpenAI 和 Moonshot 分别完整审核同一候选，随后在各自原会话交换。确证需要修复时由原 OpenAI 会话继续。':'沿原 Codex 审核和事实、影响核实流程处理本配置。','small'));
   const sameTarget=r=>!work||(r.candidate.repository?.toLowerCase()===work.candidate.repository?.toLowerCase()&&r.candidate.target===work.candidate.target);
   const matches=r=>!work||sameTarget(r)&&['H','B','pr'].every(key=>r.candidate[key]===work.candidate[key]);

@@ -225,7 +225,8 @@ export class ProjectWork{
     return {requestId:b.requestId,state:'running'};
   }
   private requiresIssueReview(scope:ProjectChatScope,d:ProjectWorkDraft){
-    return d.issueReviewRequired||!!this.store.issueReviewOwner(scope,d.issue.number)||!!this.store.issueProposalAssociation(scope,d.issue.number);
+    return d.preparation?.preparationVersion===5||d.preparation?.workflowPrompt?.executionContract==='coding-loop-v2'||d.issueReviewRequired||
+      !!this.store.issueReviewOwner(scope,d.issue.number)||!!this.store.issueProposalAssociation(scope,d.issue.number);
   }
   private issueReviewMaterial(scope:ProjectChatScope,d:ProjectWorkDraft,work=this.store.issueReviewOwner(scope,d.issue.number)??d.id):ReviewMaterial|null{
     const head=(d.issue as Row).defaultHead??d.preparation?.H;
@@ -315,8 +316,11 @@ export class ProjectWork{
     return {state:'running',issueBodySha256:d.issue.bodySha256};
   }
   private async requireIssueReview(scope:ProjectChatScope,d:ProjectWorkDraft){
+    if(!this.requiresIssueReview(scope,d))return;
+    if(!hasIssueAcceptancePlan(d.issue.body))throw new Error('project_issue_review_acceptance_plan_required');
     const review=await this.issueReviewState(scope,d);
-    if(this.requiresIssueReview(scope,d)&&(review?.state!=='returned'||!review.approved))throw new Error('project_issue_review_approval_pending');
+    if(review?.state!=='returned'||!review.approved||review.issueBodySha256!==d.issue.bodySha256)
+      throw new Error('project_issue_review_approval_pending');
   }
   private async issueRevisionSource(scope:ProjectChatScope,d:ProjectWorkDraft){
     if(d.catalog||d.stopRequested||d.stage==='authorizing')return null;
@@ -595,7 +599,7 @@ export class ProjectWork{
       await this.integrationReviewState(draft,preview,integrationValidation):null;
     const explanationTarget=integrationValidation?.state==='tested'?preview:null;
     const explanationHead=integrationValidation?.state==='tested'?integrationValidation.H:draft.delivery?.H;
-    return {draft:{...draft,...(this.requiresIssueReview(scope,draft)?{issueReviewRequired:true as const}:{})},execution:result,history,validationProblem,fileScopedProblem,preparationModes,issueReview:review,issueRevision,issueRevisionCloseout,canReviseIssue:!!revisionSource,issueProposalChoices,
+    return {draft:{...draft,...(this.requiresIssueReview(scope,draft)?{issueReviewRequired:true as const}:{})},execution:result,history,validationProblem,fileScopedProblem,preparationModes,issueAcceptancePlan:hasIssueAcceptancePlan(draft.issue.body),issueReview:review,issueRevision,issueRevisionCloseout,canReviseIssue:!!revisionSource,issueProposalChoices,
       resultStatus,
       ...(preview?{integrationSource:preview,integrationPreview:await readWorkIntegrationPreview(this.integrationDirectory(draft,preview),preview),
         integrationValidation,integrationReview}:{}),
@@ -783,7 +787,7 @@ export class ProjectWork{
       const workflowActive=d.preparation?.workflowActive||(!d.version&&this.workflowRevision?.(scope)===firstCodingWorkflowRevision);
       const bodySha256=hash(issue.body);
       const issueReviewRequired=linked||this.requiresIssueReview(scope,d);
-      const preparedVersion=(d.preparation as Row|undefined)?.preparationVersion;
+      const preparedVersion=d.preparation?.preparationVersion;
       const useSourcedWorkflow=preparedVersion===undefined?!!(issueReviewRequired||workflowActive):preparedVersion===5;
       if(useSourcedWorkflow){
         try{workflowPrompt=(await readCodingWorkflowSource()).prompt('engineering_owner');}
@@ -802,6 +806,7 @@ export class ProjectWork{
     await this.verify(scope);
     const current=this.resultStatus(d,await this.implementationState(scope,d)).latest?.requestId;
     if(!current||current!==(requestId??d.requestId))throw new Error('project_work_first_input_request_changed');
+    await this.requireIssueReview(scope,d);
     return (await this.controls(scope)).continueFirstInput(d.source,current);
   }
   private currentBinding(d:ProjectWorkDraft){
@@ -897,7 +902,13 @@ export class ProjectWork{
     if(d.version!==b.version||!d.preparation?.proposal||hash(canonical(d.preparation.proposal))!==b.proposalSha256)throw new Error('project_work_preparation_changed');
     return this.job(scope,id,async job=>{
       let draft=this.store.get(scope,id);if(draft.currentCheck)await this.unchanged(scope,draft);await this.verify(scope);this.checkRestartMode(scope,draft,b.projectDevelopment===true,true);
-      if(draft.catalog){const controls=await this.controls(scope);await controls.prepare(draft.source!,{requestId:draft.requestId,issueNumber:draft.issue.number});if(!job.stop)await controls.begin(draft.source!,draft.requestId);return;}
+      if(draft.catalog){
+        await this.requireIssueReview(scope,draft);
+        const controls=await this.controls(scope);
+        await controls.prepare(draft.source!,{requestId:draft.requestId,issueNumber:draft.issue.number});
+        if(!job.stop)await controls.begin(draft.source!,draft.requestId);
+        return;
+      }
       const verified=await readWorkProposal(draft.preparation!.directory,sourceFor(scope,draft));if(!verified.ready||this.requiresIssueReview(scope,draft)&&verified.issueBodySha256!==draft.issue.bodySha256||canonical(verified.proposal)!==canonical(draft.preparation!.proposal))throw new Error('project_work_preparation_changed');
       if(b.projectDevelopment===true&&!verified.workflowPrompt)throw new Error('project_work_workflow_migration_required');
       if(verified.validationProblem)throw new Error(verified.validationProblem);
@@ -905,8 +916,8 @@ export class ProjectWork{
     if(verified.validationEnvironment&&verified.validationEnvironment.configurationSha256!==hash(canonical(this.config.verification)))throw new Error('project_work_environment_changed_prepare_again');
       const issue=await this.readCurrentIssue(scope,draft.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;if(hash(issue.body)!==draft.issue.bodySha256||head!==draft.preparation!.H)throw new Error('project_work_source_changed_prepare_again');
       await verifyRepositoryPath(scope,draft.preparation!.repositoryPath);await checkWorkMaterial(sourceFor(scope,draft),verified.proposal);
-      draft=this.save(scope,{...draft,stage:'authorizing',problem:null,...(b.projectDevelopment===true?{projectDevelopment:true as const}:{})},'confirmation_requested','Explicit scope/implementation/test confirmation; exact Owner source still required');
       await this.requireIssueReview(scope,draft);
+      draft=this.save(scope,{...draft,stage:'authorizing',problem:null,...(b.projectDevelopment===true?{projectDevelopment:true as const}:{})},'confirmation_requested','Explicit scope/implementation/test confirmation; exact Owner source still required');
       const proposal=verified.proposal,source='work-'+draft.id+'-v'+draft.version,target='tongxu/work-'+draft.id+'-v'+draft.version;
       const expiresAt=draft.currentCheck?assertWorkCurrent(draft.currentCheck,this.currentBinding(draft)).expiresAt:new Date(Date.parse(draft.preparation!.observedAt!)+Math.min(this.config.owner.maxGrantDurationMs,86400000)).toISOString();
       this.checkRestartMode(scope,draft,b.projectDevelopment===true,true);

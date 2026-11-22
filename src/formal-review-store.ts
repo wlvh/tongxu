@@ -56,7 +56,14 @@ export class FormalReviews{
   private blob(value:unknown){const b=Buffer.from(canonical(value)),sha=hash(b);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,b);this.bytes(sha);return sha;}
   private event(kind:string,object:string,value:Row){const sha256=this.blob(value);this.db.prepare('INSERT INTO events(kind,object,data,observed_at) VALUES(?,?,?,?)').run('formal_review_'+kind,object,canonical({value,sha256}),now());}
   private events(id:string):Row[]{return (this.db.prepare("SELECT * FROM events WHERE object=? AND kind LIKE 'formal_review_%' ORDER BY id").all(id) as Row[]).map(e=>{const d=JSON.parse(e.data);if(this.bytes(d.sha256).toString()!==canonical(d.value))throw new Error('formal_history_changed');return {...e,data:d.value};});}
-  private fixed(id:string){const events=this.events(id),registration=events.find(e=>e.kind==='formal_review_registered')?.data;if(!registration)throw new Error('formal_original_request_required');return {events,registration,request:JSON.parse(this.bytes(registration.requestSha256).toString())};}
+  private fixed(id:string){
+    const events=this.events(id),registration=events.find(e=>e.kind==='formal_review_registered')?.data;
+    if(!registration)throw new Error('formal_original_request_required');
+    const request=JSON.parse(this.bytes(registration.requestSha256).toString());
+    // Older registrations may omit the routing key. When present, it records a missing request entry as null.
+    if(registration.entry!==undefined&&registration.entry!==(request.entry??null))throw new Error('formal_history_changed');
+    return {events,registration,request};
+  }
   private replacement(f:ReturnType<FormalReviews['fixed']>){return f.events.findLast(e=>e.kind==='formal_review_dual_replaced')?.data;}
   private executionRound(f:ReturnType<FormalReviews['fixed']>){return (this.replacement(f)?.round??f.request.round) as number;}
   private workSha256(f:ReturnType<FormalReviews['fixed']>){return (this.replacement(f)?.workSha256??f.request.workSha256) as string;}
@@ -100,7 +107,7 @@ export class FormalReviews{
       const binding={previous:request.previousOperation,candidate:request.candidate,snapshotSha256:packet?.manifest_hash,
         planSha256:request.project.testPlanSha256,scope:source.context.scope};
       if(!request.candidateMaterialOnly||closed.terminal?.result.status!=='closed_unstarted'||
-         closed.terminal.result.stale?.materialPacket!==closed.packet||closed.item!==item||source.packet===closed.packet||
+         closed.terminal.result.superseded||closed.terminal.result.stale?.materialPacket!==closed.packet||closed.item!==item||source.packet===closed.packet||
          closed.request.previousOperation!==request.previousOperation||!sameFormalCandidate(closed.request.candidate,request.candidate)||
          replacement.packet!==source.packet||!packet||hash(canonical(binding))!==request.workSha256)
         throw new Error('formal_original_next_verifier_binding_required');
@@ -109,12 +116,26 @@ export class FormalReviews{
     this.requirements(request,source.context.scope,item);
     const begun=this.begin(item,'formal-review:'+id);if(!begun.operation)throw new Error(begun.blocked?.[0]??'formal_original_operation_unavailable');if(!begun.duplicate)this.evaluate(begun.operation);const op=this.operation(begun.operation);
     {if(op.status!=='complete'||op.result?.formalReview||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('formal_original_operation_active_or_unknown');const generation=op.generation+1;this.db.prepare('UPDATE operations SET generation=? WHERE id=?').run(generation,op.id);this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(op.target,op.id,generation);}
-    this.event('registered',op.id,{id,item,packet:op.packet,scope:source.context.scope,requestSha256:this.blob(request)});this.update(op.id,{id,item,candidate:request.candidate,requestSha256:hash(canonical(request)),phase:'prepared',controllerReturned:false});return this.state(op.id);
+    this.event('registered',op.id,{id,item,entry:request.entry,packet:op.packet,scope:source.context.scope,requestSha256:this.blob(request)});this.update(op.id,{id,item,candidate:request.candidate,requestSha256:hash(canonical(request)),phase:'prepared',controllerReturned:false});return this.state(op.id);
   });}
   progressHistory(id:string,phase:string){return this.fixed(id).events.filter(e=>e.kind==='formal_review_progress'&&e.data.phase===phase).map(e=>e.data.detail);}
   retainEvidence(id:string,blobs:Map<string,Buffer>){return this.transaction(()=>{this.fixed(id);return this.keepEvidence(blobs);});}
   private keepEvidence(blobs:Map<string,Buffer>){const refs=[];for(const [sha,bytes] of blobs){if(hash(bytes)!==sha)throw new Error('formal_original_evidence_changed');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);this.bytes(sha);refs.push({sha256:sha,bytes:bytes.length});}return this.blob(refs);}
-  forEntry(entry:string,includeCandidateMaterial=false){const rows=this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' ORDER BY id").all() as Row[];if(rows.length>512)throw new Error('formal_history_bound');return rows.map(e=>this.state(e.object)).filter(s=>s.request.entry===entry||includeCandidateMaterial&&s.request.entry===entry+':candidate-material');}
+  forEntry(entry:string,includeCandidateMaterial=false){
+    // Older registrations keep the entry only in the original request blob.
+    const rows=this.db.prepare(`SELECT e.object FROM events e
+      LEFT JOIN blobs b ON b.hash=json_extract(e.data,'$.value.requestSha256')
+      WHERE e.kind='formal_review_registered' AND COALESCE(json_extract(e.data,'$.value.entry'),
+        CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.entry') END) IN (?,?)
+      ORDER BY e.id LIMIT 513`).all(entry,includeCandidateMaterial?entry+':candidate-material':entry) as Row[];
+    if(rows.length>512)throw new Error('formal_history_bound');
+    return rows.map(e=>{
+      const state=this.state(e.object);
+      if(state.request.entry!==entry&&!(includeCandidateMaterial&&state.request.entry===entry+':candidate-material'))
+        throw new Error('formal_history_changed');
+      return state;
+    });
+  }
   requests(item:string){return (this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' AND json_extract(data,'$.value.item')=? ORDER BY id").all(item) as Row[]).map(e=>this.state(e.object));}
   currentSource(item:string){return this.source(item);}
   candidateVerification(id:string,planBytes:Buffer){
@@ -201,9 +222,11 @@ export class FormalReviews{
     requireEventSource(observation,profile,f.request.candidate.pr);
     const digests=this.candidateMaterialDigests(f,observation);
     if(digests.originalMaterialSha256===digests.currentMaterialSha256)return null;
-    const capture={...observation,profile,records:observation.records.map(({body,...row})=>({...row,bodyBase64:body.toString('base64')}))};
     return {reason:'formal_candidate_or_requirements_changed',...digests,
-      materialPacket:f.registration.packet,captureSha256:this.blob(capture)};
+      materialPacket:f.registration.packet,captureSha256:this.keepCandidateSource(observation,profile)};
+  }
+  private keepCandidateSource(observation:EventSourceObservation,profile:EventProfile){
+    return this.blob({...observation,profile,records:observation.records.map(({body,...row})=>({...row,bodyBase64:body.toString('base64')}))});
   }
   checkCandidateMaterial(id:string,observation:EventSourceObservation|undefined,profile:EventProfile){
     if(!observation)throw new Error('formal_candidate_no_longer_current');
@@ -257,7 +280,7 @@ export class FormalReviews{
       throw new Error('formal_closeout_original_effect_unverified');
     return value;
   }
-  finishCandidateCloseout(id:string){return this.transaction(()=>{
+  finishCandidateCloseout(id:string,source?:{observation:EventSourceObservation;profile:EventProfile}){return this.transaction(()=>{
     const state=this.state(id);
     if(state.terminal?.result.status==='closed_unstarted')return state;
     const cancellation=this.candidateCancellation(id),resources=[];
@@ -268,8 +291,23 @@ export class FormalReviews{
         throw new Error('formal_original_resource_outcome_unknown');
       resources.push({requestSha256:digest,state:record?.state??'never_prepared',outcomeSha256:record?.outcome?.outcomeSha256??null});
     }
+    let superseded:Row|undefined;
+    if(source&&cancellation.stale.materialPacket===state.packet){
+      const {observation,profile}=source,original=state.request.candidate;
+      requireEventSource(observation,profile,original.pr);
+      const current=observation.result.candidate;
+      if(!observation.result.complete||!current||current.state!=='open'||
+         current.repository.toLowerCase()!==original.repository.toLowerCase()||current.pr!==original.pr)
+        throw new Error('formal_closeout_source_binding_pending');
+      if(current.H!==original.H||current.B!==original.B||current.targetRef!==original.target){
+        const earlier=JSON.parse(this.bytes(cancellation.stale.captureSha256).toString());
+        if(Date.parse(observation.observedAt)<=Date.parse(earlier.observedAt))
+          throw new Error('formal_closeout_source_binding_pending');
+        superseded={candidate:current,captureSha256:this.keepCandidateSource(observation,profile)};
+      }
+    }
     const result={status:'closed_unstarted',candidate:state.request.candidate,reason:cancellation.stale.reason,knownUnsent:true,
-      requestSha256:state.requestSha256,...cancellation,resources};
+      requestSha256:state.requestSha256,...cancellation,resources,...(superseded?{superseded}:{})};
     this.event('terminal',id,{result});
     this.update(id,{...this.operation(id).result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);
     return this.state(id);
@@ -277,7 +315,7 @@ export class FormalReviews{
   requireCurrentHandoffReview(reviewed:Row){
     const {repository,pr,H,B,target}=reviewed.request.candidate,current=this.source(reviewed.item);
     if(reviewed.stopped||!reviewed.resourcesSettled||reviewed.terminal?.result.status!=='pass'||
-       !current.current||current.prerequisites.length||current.candidate.H!==H||current.candidate.B!==B||
+       !current.current||current.packet!==reviewed.packet||current.prerequisites.length||current.candidate.H!==H||current.candidate.B!==B||
        current.candidate.targetRef!==target||current.candidate.repository!==repository||current.candidate.pr!==pr)
       throw new Error('formal_repair_supplement_current_base_required');
     const authority=this.authority.forScope(current.context.scope.id,{item:reviewed.item,target});

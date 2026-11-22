@@ -25,7 +25,7 @@ type Row=Record<string,any>;
  * A verifier's actual running report can bind test permission before its first
  * container launch. It is imported as incomplete, never fabricated W2/PASS.
  * Completion and terminal packet import share a queue transaction. */
-export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,previous:Row,live:FormalSource,checkLive:()=>Promise<{assertCurrent:()=>void;observation?:EventSourceObservation}>,explicit=false){
+export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,previous:Row,live:FormalSource,checkLive:()=>Promise<{assertCurrent:()=>void}>,explicit=false){
  return withQueueRepairLock(q.directory,previous.operation,async()=>{
   const fix=previous.terminal?.result.fix,c=live.candidate;if(!fix||!live.observation||c.H!==fix.H1||c.B!==previous.request.candidate.B||c.target!==previous.request.candidate.target)throw new Error('formal_exact_published_fix_required');
   q.formalReviews().admitPublication(previous.operation,live.observation,q.events().configuration());q.reviewRecords().publishedFormalRepair(previous.operation);
@@ -41,7 +41,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
   const latest=records.forEntry(verificationEntry).findLast(s=>s.request.previousOperation===previous.operation);
   const closed=latest?.terminal?.result.status==='closed_unstarted'?latest:undefined;
   const prior=closed?undefined:latest;
-  if(prior?.candidateCancelling||closed&&(!explicit||closed.terminal.result.stale?.materialPacket!==closed.packet))
+  if(prior?.candidateCancelling||closed&&(!explicit||closed.terminal.result.superseded||closed.terminal.result.stale?.materialPacket!==closed.packet))
    throw new Error('formal_original_next_verifier_closed_or_cancelling');
   const planBytes=await regular(entry.repair.testPlan),planSha256=hash(planBytes),manifestSha256=hash(bundle.bytes);
   if(planSha256!==entry.repair.testPlanSha256)throw new Error('formal_next_test_plan_changed');
@@ -72,7 +72,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     }
    }
   }
-  const refreshOwner=async()=>{({assertCurrent,observation:sourceObservation}=await checkLive());const a=q.authority(),{profile}=a.configuration();observations=[];for(const ref of a.sourceRequests(entry.authorization.test))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,'owner-'+randomUUID())));};
+  const refreshOwner=async()=>{({assertCurrent}=await checkLive());const a=q.authority(),{profile}=a.configuration();observations=[];for(const ref of a.sourceRequests(entry.authorization.test))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,'owner-'+randomUUID())));};
   const admit=async()=>{
    await refreshOwner();if(!operation){
     const packet=await readPacket(snapshot,output,contextPath);assertCurrent();
@@ -81,7 +81,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     const item=closed?.item??q.import(packet).item;
     const events=q.events(),pollDir=join(q.directory,`source-poll-${c.pr}-${randomUUID()}`),poll=events.beginPoll(c.pr,pollDir,true);
     if(!poll.started)throw new Error('formal_next_source_refresh_not_due');
-    sourceObservation=await readEventSource(profile,c.pr,pollDir,poll.knownPublished);
+    const sourceObservation=await readEventSource(profile,c.pr,pollDir,poll.knownPublished);
     if(events.observe(c.pr,poll.sequence,sourceObservation).archived)throw new Error('formal_candidate_no_longer_current');
     if(closed)events.reconcilePackets([item],{item,packet:closed.packet,operation:closed.operation});
     else events.reconcilePackets();
@@ -144,6 +144,8 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
    startGate:{refresh:async()=>{
     if(!stage)await admit();
     else{await refreshOwner();await checkResources(stage);}
+    // Owner and ledger reads can outlast an earlier PR observation.
+    sourceObservation=await readEventSource(profile,c.pr,join(root,'before-docker-'+randomUUID()));
    },start:effect=>{
     if(!stage||!operation)throw new Error('formal_original_next_verifier_binding_required');
     records.effect(operation,stage.key,observations,()=>{

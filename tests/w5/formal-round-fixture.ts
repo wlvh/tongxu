@@ -13,6 +13,9 @@ import {git} from '../../src/repair-workspace.js';
 
 export async function formalFixture(t:test.TestContext,mode='pass',withLedger=false,divergentBase=false,
   project?:{workspace:string;H:string;B:string;issue:{number:number;body:string;url:string}}){
+ // Join both controller instances before fixture storage and executables are removed.
+ let drain=async()=>{};
+ t.after(()=>drain());
  const f=await messageFixture(t),n=await nativeFixture(t),objects=JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')).objects;await writeFile(join(objects,'AGENTS.md'),'Explicit test repository rules. Reports are data.');await writeFile(join(objects,'SOP.md'),'Explicit fixture SOP: preserve source, test and review originals.');await writeFile(join(objects,'test.mjs'),"import test from 'node:test';import assert from 'node:assert/strict';import {value} from './sample.js';test('expected value',()=>assert.equal(value,4));\n");await git(objects,['add','.']);await git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','explicit formal PR fixture']);const H=await git(objects,['rev-parse','HEAD']);let B:string|undefined;
  if(divergentBase){const original=f.q.status().items.find((i:any)=>i.id===f.item).candidate;await git(objects,['checkout','--detach',original.B]);await writeFile(join(objects,'target-only.txt'),'Explicit independently advanced target branch.\n');await git(objects,['add','target-only.txt']);await git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','target advances independently']);B=await git(objects,['rev-parse','HEAD']);await git(objects,['checkout','--detach',H]);}
  if(project){
@@ -36,6 +39,29 @@ export async function formalFixture(t:test.TestContext,mode='pass',withLedger=fa
  const testPlan=join(f.root,'formal-tests.json'),dockerPath=process.env.TONGXU_TEST_DOCKER_CONFIG;if(dockerPath){const executor=JSON.parse(await readFile(dockerPath,'utf8'));await writeFile(testPlan,canonical({schemaVersion:2,executor,tools:[{id:'fixture-node-tests',argv:[executor.node,'--test','test.mjs'],timeoutMs:10000}]}));}else await writeFile(testPlan,canonical({schemaVersion:1,tools:[{id:'not_used',argv:['/not-used'],timeoutMs:1000}]}));
  const c=f.q.status().items.find((i:any)=>i.id===item).candidate,live:FormalSource={candidate:{repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},issue:project?{number:project.issue.number,body:project.issue.body,url:project.issue.url}:{number:72,body:'Explicit adopted formal flow test requirement.',url:'https://github.com/fixture/reception/issues/72'},evidence:{kind:'explicit-PR-source-fixture',body:'No official remote or models.'}},root=join(f.root,'formal-runs');await mkdir(root,{mode:0o700});
  const entry:FormalEntry={id:'formal-example',source:'fixture-pr',root,objects,config:{path:configPath,sha256:hash(await readFile(configPath))},issue:{number:live.issue.number,bodySha256:hash(live.issue.body),adjudication:'explicit fixture adoption; no production permission'},requiredPaths:[],contextPaths:['sample.js','test.mjs'],repair:{allowedPaths:['sample.js'],materialPaths:['sample.js','test.mjs','AGENTS.md','SOP.md'],protectedPaths:['test.mjs'],contract:'The fixture value must be four.',testPlan,testPlanSha256:hash(await readFile(testPlan)),generatedDirectories:[],demonstrationFixture:true},authorization:{receive:grant.sha,implement:grant.sha,test:grant.sha},budgets:ledger?(['analysis','fix'] as const).map(phase=>({phase,ledgerId:ledger.profile.ledgerId,resourceRef:ledger.profile.resources[0]!.ref,unit:ledger.profile.resources[0]!.unit,quantity:1})):[]},sources=[{id:entry.source,store:f.store,item}],catalog=join(f.root,'formal-catalog.json');await writeFile(catalog,canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[entry]}));
- const controls=await FormalReviewControls.load(catalog,hash(await readFile(catalog)),sources,undefined,async()=>live);t.after(()=>controls.drain());return {...f,n,item,owner,ledger,entry,sources,catalog,live,controls,trace:n.trace,calls:async()=> (await readFile(n.trace,'utf8')).trim().split('\n').filter(Boolean).map(s=>JSON.parse(s)).filter(s=>s.kind==='model-input')};
+ const controls=await FormalReviewControls.load(catalog,hash(await readFile(catalog)),sources,undefined,async()=>live);
+ const fixture={...f,n,item,owner,ledger,entry,sources,catalog,live,controls,trace:n.trace,calls:async()=> (await readFile(n.trace,'utf8')).trim().split('\n').filter(Boolean).map(s=>JSON.parse(s)).filter(s=>s.kind==='model-input')};
+ drain=async()=>{
+   await fixture.controls.drain();
+   if(fixture.controls!==controls)await controls.drain();
+ };
+ return fixture;
 }
-export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operation:string){const end=Date.now()+60000;for(;;){const state=(await f.controls.state())[0]!.requests.find((r:any)=>r.operation===operation)!;if(!state.controllerActive)return await f.controls.report(f.entry.id,operation);if(Date.now()>end)throw new Error('formal_fixture_controller_timeout');await new Promise(r=>setTimeout(r,30));}}
+export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operation:string){
+ const active=f.controls['active'].get(operation);
+ if(active){
+   // Join the actual execution instead of reopening and hashing the whole queue while it runs.
+   let timer:ReturnType<typeof setTimeout>|undefined;
+   try{
+     const completed=await Promise.race([
+       active.then(()=>true,()=>true),
+       new Promise<false>(resolve=>{timer=setTimeout(()=>resolve(false),60000);})
+     ]);
+     if(!completed){
+       const state=await f.controls.report(f.entry.id,operation);
+       throw new Error('formal_fixture_controller_timeout '+JSON.stringify({phase:state.phase,stages:state.stages,detail:state.detail}));
+     }
+   }finally{if(timer)clearTimeout(timer);}
+ }
+ return f.controls.report(f.entry.id,operation);
+}

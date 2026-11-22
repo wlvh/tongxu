@@ -71,7 +71,7 @@ export class FormalReviewControls{
  }
  private entry(id:string){const f=this.entries.find(f=>f.entry.id===id);if(!f)throw new Error('formal_entry_not_selected');return f;}
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
- private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0;return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,phase:r?.status??s.phase,detail:s.detail,stopped:s.stopped,controllerActive:this.active.has(s.operation),ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,canCloseUnstarted:s.canCheckUnstarted&&!this.active.has(s.operation)&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId}:{})})),newModelInputs:0};}
+ private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0;return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,phase:r?.status??s.phase,detail:s.detail,stopped:s.stopped,controllerActive:this.active.has(s.operation),ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,canCloseUnstarted:s.canCheckUnstarted&&!this.active.has(s.operation)&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId}:{})})),newModelInputs:0};}
  private async currentView(s:Row){
   if(s.terminal?.result.status==='pass'&&s.request.material?.sourceEvidence?.adoptedProjectSupplements?.length){
    try{
@@ -82,16 +82,22 @@ export class FormalReviewControls{
   }
   return s;
  }
- async state(){return Promise.all(this.entries.map(async({entry,source})=>{
-  const q=await QueueStore.open(source.store);
+ async state(id?:string){
+  const entries=id===undefined?this.entries:[this.entry(id)];
+  return Promise.all(entries.map(async({entry,source})=>{
+  const base={id:entry.id,source:source.id,queue:hash(canonical(['formal-review-queue',source.store])),issue:entry.issue,
+    ...(entry.workflowContract?{workflowContract:entry.workflowContract}:{})};
+  let q:QueueStore|undefined;
   try{
+   q=await QueueStore.open(source.store);
    const all=q.formalReviews().forEntry(entry.id,true),parents=all.filter(s=>s.request.entry===entry.id);
    const verifiers=all.filter(s=>s.request.candidateMaterialOnly&&
      parents.some(parent=>parent.operation===s.request.previousOperation)&&(s.holdsTarget||s.terminal?.result.status==='closed_unstarted'));
-   return {id:entry.id,source:source.id,queue:hash(canonical(['formal-review-queue',q.directory])),issue:entry.issue,
-     ...(entry.workflowContract?{workflowContract:entry.workflowContract}:{}),
+   return {...base,problem:undefined,queue:hash(canonical(['formal-review-queue',q.directory])),
      requests:await Promise.all([...parents,...verifiers].map(async s=>this.public(await this.currentView(s))))};
-  }finally{q.close();}
+  }catch(error){
+   return {...base,requests:[],problem:error instanceof Error?error.message:'formal_original_state_unavailable'};
+  }finally{q?.close();}
  }));}
  async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string):Promise<WorkflowActivationEvidence|null>{
   await this.catalog();
@@ -508,7 +514,7 @@ export class FormalReviewControls{
      if(canonical(current.candidate)!==expected||hash(current.issue.body)!==entry.issue.bodySha256)throw new Error('formal_candidate_or_requirements_changed');
      const check=projectCombination?await this.checkCombination(projectCombination):undefined;
      const assertCurrent=()=>{if(!this.accepting)throw new Error('formal_controller_closing');check?.();};
-     assertCurrent();return {assertCurrent,observation:current.observation};
+     assertCurrent();return {assertCurrent};
     },explicit);
     live=await this.read(entry,source);
     if(canonical(live.candidate)!==expected||hash(live.issue.body)!==entry.issue.bodySha256)throw new Error('formal_candidate_or_requirements_changed');
@@ -632,15 +638,19 @@ export class FormalReviewControls{
    if(q.resources().currentHeldForCancellation(id,state.operation,resource.authorityIntent))
     await resourceAction(q.directory,id,'record-result','background');
   }
-  if(state.candidateMaterialCancelling){
+  if(pending.candidateMaterialCancelling){
    const {pr}=request.candidate,events=q.events(),source=events.source(pr);
    const current=source.currentResult?.candidate;
-   if(!source.complete||Date.parse(source.validUntilAt)<=Date.now()||
+   if(state.candidateMaterialCancelling||!source.complete||Date.parse(source.validUntilAt)<=Date.now()||
       current?.H!==request.candidate.H||current.B!==request.candidate.B||current.targetRef!==request.candidate.target||current.state!=='open'){
     const directory=join(q.directory,'source-poll-'+pr+'-'+randomUUID()),poll=events.beginPoll(pr,directory,true);
     if(!poll.started)throw new Error('formal_closeout_source_binding_pending');
-    try{events.observe(pr,poll.sequence,await readEventSource(events.configurationFor(pr),pr,directory,poll.knownPublished));}
-    catch(error){events.problem(pr,poll.sequence,(error as Error).message);throw error;}
+    let observation:EventSourceObservation;
+    try{
+     observation=await readEventSource(events.configurationFor(pr),pr,directory,poll.knownPublished);
+     if(events.observe(pr,poll.sequence,observation).archived)throw new Error('formal_closeout_source_binding_pending');
+    }catch(error){events.problem(pr,poll.sequence,(error as Error).message);throw error;}
+    return this.public(q.finishFormalCandidateCloseout(state.operation,{sequence:poll.sequence,observation}));
    }
   }
   return this.public(q.finishFormalCandidateCloseout(state.operation));
@@ -759,7 +769,7 @@ export class FormalReviewControls{
    for(const old of previous.filter(s=>!s.stopped&&s.terminal?.result.status==='awaiting_publication'&&
      !previous.some(n=>n.request.previousOperation===s.operation&&
        (!n.request.candidateMaterialOnly||(n.terminal?.result.status==='closed_unstarted'?
-         !explicit||n.terminal.result.stale?.materialPacket!==n.packet:n.candidateCancelling))))){
+         !explicit||n.terminal.result.superseded||n.terminal.result.stale?.materialPacket!==n.packet:n.candidateCancelling))))){
     if(!explicit){
      const used=this.automaticChecks.get(old.operation)??0;
      if(used>=automaticCheckLimit)continue;
