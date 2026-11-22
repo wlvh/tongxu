@@ -159,7 +159,7 @@ function renderProjectWork(){
         issueNumber:item.issue.number,goal:item.goal,newWork:false,issueProposalId:choice.id}));
       section.append(attach);
     }
-    if(/^#{1,6} 用户视角验收计划/m.test(item.issue.body)&&!item.catalog&&!item.stopRequested){
+    if(/^#{1,6} 用户视角验收计划(?:与关闭条件)?[ \t]*\r?\n[\s\S]*\S/m.test(item.issue.body)&&!item.catalog&&!item.stopRequested){
       const source=el('a','打开 GitHub 上的 Issue 和验收计划');
       source.href=item.issue.url;source.target='_blank';source.rel='noopener noreferrer';section.append(source);
       if(!issueReview){

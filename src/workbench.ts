@@ -674,7 +674,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }
           json(res,200,await withAI(()=>formal.prepare(action[1]!,body.requestId,undefined,true,expected,projectWork,projectCombination)));return;
         }
-        if(action[2]==='check'){if(!exactKeys(body,[]))throw new Error('formal_request_invalid');await withAI(()=>formal.advance());json(res,200,{entries:await formal.state(),remotePublicationNotInferred:true});return;}
+        if(action[2]==='check'){if(!exactKeys(body,[]))throw new Error('formal_request_invalid');await withAI(()=>formal.advance(true,action[1]!));json(res,200,{entries:await formal.state(),remotePublicationNotInferred:true});return;}
         if(action[2]==='replace-ended'){if(!exactKeys(body,['operation','round']))throw new Error('formal_request_invalid');json(res,200,await formal.replaceEndedDual(action[1]!,body.operation,body.round));return;}
         if(!exactKeys(body,['operation']))throw new Error('formal_request_invalid');
         if(action[2]==='close-unstarted'){json(res,200,await formal.closeUnstarted(action[1]!,body.operation));return;}

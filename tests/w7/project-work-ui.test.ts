@@ -296,6 +296,19 @@ for(const end of ['return','stop','work-switch','project-switch','queued-project
   assert.equal(p.fetchCalls.filter(c=>c.options.method==='POST').length,end==='stop'?2:1);
 });
 
+test('ordinary Issue review action displays for the current plan heading and requires plan text',async()=>{
+  const snapshot=process.env.TONGXU_TEST_ISSUE_123_SNAPSHOT;
+  const body=snapshot?JSON.parse(await readFile(snapshot,'utf8')).body:'## 用户视角验收计划与关闭条件\n- Use the workbench.';
+  const p=await workPage();
+  const issue={...summary.issue,body,bodySha256:hash(body),url:'https://github.com/fixture/repo1/issues/123'};
+  p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().works='+JSON.stringify([summary])+
+    ';projectWorkData().detail='+JSON.stringify({...detail,draft:{...detail.draft,issue}})+";view='project-work';renderProjectWork();");
+  const content=p.nodes.get('content'),label='对这版 Issue 发起双公司审查';
+  assert.ok(find(content,label));
+  p.run("projectWorkData().detail.draft.issue.body='## 用户视角验收计划与关闭条件\\n';renderProjectWork();");
+  assert.equal(find(content,label),undefined);
+});
+
 test('ordinary author revision polls until ready and requests Owner confirmation only on an exact click',async()=>{
   const p=await workPage(),body='## 用户视角验收计划\nVerify the original feature.',issueBodySha256=hash(body);
   const revised=body+'\nVerify the new boundary.',proposalSha256=hash(revised);

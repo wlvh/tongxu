@@ -179,7 +179,8 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       assert.deepEqual(records.forEntry(entry),[]);
       assert.equal(await starts(),before);
     }else{
-      await assert.rejects(cold.advance(false),/formal_next_verifier_preparation_requires_original_inspection/);
+      await cold.advance(false);
+      assert.equal(f.q.formalReviews().state(first.operation).detail.reason,'formal_next_verifier_preparation_requires_original_inspection');
       if(boundary==='repeated-failure'){
         const [earliest]=originals.keys(),bytes=originals.get(earliest!)!;
         await writeFile(earliest!,canonical({...JSON.parse(bytes.toString()),cleanup:'unknown'}));
@@ -197,6 +198,90 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       assert.equal(records.progressHistory(first.operation,'candidate_preparation_not_started').length,attempts);
     }
     for(const [path,bytes] of originals)assert.deepEqual(await readFile(path),bytes);
+  });
+
+  test('registered verifier refuses a description edit before the scheduled source poll',async t=>{
+    const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const {f,fix,remote}=await publishedFixture(t,false,f=>fixtureVerifier(t,f,docker));
+    const records=f.q.formalReviews(),entry=f.entry.id+':candidate-material';
+    const checkStage=FormalReviews.prototype.checkStage;
+    const reject=t.mock.method(FormalReviews.prototype,'checkStage',function(this:FormalReviews,...args:Parameters<typeof checkStage>){
+      const stage=checkStage.apply(this,args);
+      if(args[1]==='round-2/test-1')throw new Error('fixture_before_start');
+      return stage;
+    });
+    try{await assert.rejects(f.controls.advance(),/formal_next_verifier_unstarted_original_requires_inspection/);}
+    finally{reject.mock.restore();}
+    const [verifier]=records.forEntry(entry);
+    const before=(await docker.read()).calls.filter((args:string[])=>args[0]==='start').length;
+    const cached=f.q.events().source(1).sequence;
+    await remote.change({body:fix.proposedPRBody+'\\n\\nEdit observed before the next poll.'});
+    f.live.observation=await readEventSource(remote.profile,1,join(remote.root,'unscheduled-source-read'));
+    assert.notEqual(eventMaterialHash(f.live.observation.result.semantic),eventMaterialHash(f.q.events().source(1).currentResult.semantic));
+    assert.equal(f.q.events().source(1).sequence,cached);
+    await assert.rejects(f.controls.advance(),/formal_candidate_no_longer_current|formal_next_verifier_unstarted_original_requires_inspection/);
+    assert.equal((await docker.read()).calls.filter((args:string[])=>args[0]==='start').length,before);
+    assert.equal(records.state(verifier.operation).stages[0].dispatched,false);
+    assert.equal(records.state(verifier.operation).holdsTarget,true);
+    const retry=records.progressHistory(verifier.operation,'candidate_validation_attempt').at(-1)!;
+    const report=JSON.parse(await readFile(join(retry.directory,'verification.json'),'utf8'));
+    assert.ok(report.gaps.includes('docker_runtime_probe_failed'));
+    const proof=JSON.parse(await readFile(join(retry.directory,'docker-runtime','probe','execution.json'),'utf8'));
+    assert.deepEqual([proof.phase,proof.cleanup,proof.clientPid,proof.reason],
+      ['not_started','removed',undefined,'formal_candidate_no_longer_current']);
+  });
+
+  for(const rebind of [false,true])test('terminal verifier report survives interrupted import; rebind='+rebind,async t=>{
+    const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const {f,fix,remote}=await publishedFixture(t,false,f=>fixtureVerifier(t,f,docker));
+    const records=f.q.formalReviews(),entry=f.entry.id+':candidate-material',finish=FormalReviews.prototype.finish;
+    let result:Parameters<typeof finish>[1]|undefined;
+    const interrupt=t.mock.method(FormalReviews.prototype,'finish',function(this:FormalReviews,...args:Parameters<typeof finish>){
+      const saved=finish.apply(this,args);
+      if(args[1].status==='candidate_material_recorded'){result=args[1];throw new Error('fixture before terminal packet import');}
+      return saved;
+    });
+    try{await assert.rejects(f.controls.advance(),/fixture before terminal packet import/);}
+    finally{interrupt.mock.restore();}
+    const [verifier]=records.forEntry(entry);
+    assert.ok(result);
+    assert.equal(verifier.holdsTarget,true,'a failed import must keep the original claim');
+    assert.equal(verifier.terminal,null);
+    const before=(await docker.read()).calls.filter((args:string[])=>args[0]==='start').length;
+    if(rebind){
+      // Recreate a durable split finish from the previous runtime.
+      records.finish(verifier.operation,result);
+      await remote.change({body:fix.proposedPRBody+'\\n\\nNew material after the old durable finish.'});
+      const dir=join(f.store,'source-poll-1-'+randomUUID()),poll=f.q.events().beginPoll(1,dir,true);
+      assert.ok(poll.started);
+      f.live.observation=await readEventSource(remote.profile,1,dir,poll.knownPublished);
+      f.q.events().observe(1,poll.sequence,f.live.observation);
+      f.q.events().reconcilePackets([verifier.item]);
+      assert.notEqual(records.currentSource(verifier.item).packet,verifier.packet);
+    }
+    await f.controls.drain();
+    const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live);
+    t.after(()=>cold.drain());
+    await cold.advance();
+    const item=f.q.status().items.find((row:any)=>row.id===verifier.item);
+    assert.notEqual(item.currentPacket,verifier.packet);
+    const db=new DatabaseSync(join(f.store,'queue.sqlite'),{readOnly:true});
+    try{
+      const packet=db.prepare('SELECT report_hash FROM packets WHERE id=?').get(item.currentPacket) as {report_hash:string};
+      const blob=db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(packet.report_hash) as {bytes:Uint8Array};
+      const report=JSON.parse(Buffer.from(blob.bytes).toString());
+      assert.equal(packet.report_hash,result.reportSha256);
+      assert.equal(hash(Buffer.from(blob.bytes)),result.reportSha256);
+      assert.ok(report.finishedAt);
+      assert.ok(['complete','partial'].includes(report.status));
+    }finally{db.close();}
+    assert.equal(records.forEntry(entry).length,1);
+    assert.equal((await docker.read()).calls.filter((args:string[])=>args[0]==='start').length,before);
+    const child=(await cold.state())[0]!.requests.find(row=>row.round===2&&!row.candidateMaterialOnly);
+    assert.ok(child);
+    assert.equal((await ended({...f,controls:cold},child.operation)).phase,'pass');
   });
 
   for(const reverted of [false,true])test('description-only edit closes stale verifier and admits same-head verification; reverted='+reverted,async t=>{
@@ -272,6 +357,23 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       assert.equal(f.ledger!.state().settlements.length,3);
       await cold.drain();
       cold=await open();
+      const db=new DatabaseSync(join(f.store,'queue.sqlite'));
+      try{
+        const event=db.prepare("SELECT data FROM events WHERE object=? AND kind='formal_review_candidate_cancelled'").get(verifier.operation) as {data:string};
+        const sha=JSON.parse(event.data).value.stale.captureSha256;
+        const capture=db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(sha) as {bytes:Uint8Array};
+        db.prepare('DELETE FROM blobs WHERE hash=?').run(sha);
+        try{await assert.rejects(cold.closeUnstarted(f.entry.id,verifier.operation),/formal_original_missing_or_changed|formal_closeout_stale_candidate_unverified/);}
+        finally{db.prepare('INSERT INTO blobs VALUES(?,?)').run(sha,capture.bytes);}
+      }finally{db.close();}
+      const later=events.beginPoll(1,join(f.store,'source-poll-1-'+randomUUID()),true);
+      assert.ok(later.started);
+      events.problem(1,later.sequence,'fixture newer poll incomplete');
+      assert.throws(()=>f.q.finishFormalCandidateCloseout(verifier.operation),/formal_closeout_source_binding_pending/);
+      assert.equal(records.state(verifier.operation).terminal,null);
+      assert.equal(records.state(verifier.operation).holdsTarget,true);
+      assert.equal(records.currentSource(verifier.item).packet,verifier.packet);
+      assert.equal(f.ledger!.state().settlements.length,3);
     }
     const closed=await cold.closeUnstarted(f.entry.id,verifier.operation);
     assert.equal(closed.phase,'closed_unstarted');
@@ -295,6 +397,31 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     assert.equal(records.forEntry(entry).length,1);
     assert.equal(await starts(),before);
     assert.equal((await f.calls()).length,calls);
+    if(reverted){
+      const finish=FormalReviews.prototype.finish;
+      let legacyTerminal:Parameters<typeof finish>[1]|undefined;
+      const interruption=t.mock.method(FormalReviews.prototype,'finish',function(this:FormalReviews,...args:Parameters<typeof finish>){
+        const saved=finish.apply(this,args);
+        if(args[1].status==='candidate_material_recorded'){legacyTerminal=args[1];throw new Error('fixture replacement before terminal import');}
+        return saved;
+      });
+      try{await assert.rejects(cold.advance(),/fixture replacement before terminal import/);}
+      finally{interruption.mock.restore();}
+      const replacement=records.forEntry(entry)[1];
+      assert.ok(legacyTerminal);
+      assert.equal(replacement.holdsTarget,true);
+      assert.equal(replacement.terminal,null);
+      records.finish(replacement.operation,legacyTerminal);
+      await remote.change({body:changedBody+'\nA second clarification after the old finish.'});
+      const dir=join(f.store,'source-poll-1-'+randomUUID()),poll=events.beginPoll(1,dir,true);
+      assert.ok(poll.started);
+      f.live.observation=await readEventSource(remote.profile,1,dir,poll.knownPublished);
+      events.observe(1,poll.sequence,f.live.observation);
+      events.reconcilePackets([verifier.item]);
+      assert.notEqual(records.currentSource(verifier.item).packet,replacement.packet);
+      await cold.drain();
+      cold=await open();
+    }
     await cold.advance();
     const [old,replacement]=records.forEntry(entry);
     assert.equal(old.operation,verifier.operation);
@@ -426,7 +553,8 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
         assert.equal(await starts(),before);
         return;
       }
-      await assert.rejects(cold.advance(false),/formal_next_verifier_unstarted_original_requires_inspection/);
+      await cold.advance(false);
+      assert.equal(f.q.formalReviews().state(first.operation).detail.reason,'formal_next_verifier_unstarted_original_requires_inspection');
       assert.equal(await starts(),before);
       const displaced=directory+'-displaced';await rename(directory,displaced);
       try{await assert.rejects(cold.advance(),/formal_original_next_verifier_unknown/);}
@@ -460,7 +588,8 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
           assert.equal(await starts(),before);
           return;
         }
-        await assert.rejects(resumed.advance(false),/formal_next_verifier_unstarted_original_requires_inspection/);
+        await resumed.advance(false);
+        assert.equal(f.q.formalReviews().state(first.operation).detail.reason,'formal_next_verifier_unstarted_original_requires_inspection');
       }
       await resumed.advance();
       const child=(await resumed.state())[0]!.requests.find(row=>row.round===2);assert.ok(child);
@@ -579,7 +708,8 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       assert.equal(capture.clientPid,undefined);
       rejectInitialPreparation=false;
       const before=(await f.calls()).length;
-      await assert.rejects(controls.advance(false),/formal_next_verifier_preparation_requires_original_inspection/);
+      await controls.advance(false);
+      assert.equal(f.q.formalReviews().state(first.operation).detail.reason,'formal_next_verifier_preparation_requires_original_inspection');
       assert.equal((await f.calls()).length,before,'a background tick cannot authorize another preparation');
       if(corrupt){
         await writeFile(probe,JSON.stringify({...capture,phase:'started',cleanup:'unknown'}));

@@ -564,6 +564,58 @@ test('formal panel shares blockers across entries in one queue but allows the sa
  assert.equal(b.q.formalReviews().state(second.operation).holdsTarget,true);
 });
 
+for(const http of [false,true])test('formal checks isolate an entry-local wait across queues and a cold reopen; http='+http,async t=>{
+ const a=await formalFixture(t),c=await formalFixture(t);
+ const other={...c.entry,id:'ready-entry',source:'ready-source'};
+ const sources=[...a.sources,{...c.sources[0]!,id:other.source}];
+ const catalog=join(a.root,'entry-checks.json');
+ const bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[a.entry,other]});
+ await writeFile(catalog,bytes);
+ const aParent=await a.controls.prepare(a.entry.id,'waiting-parent');
+ const initial=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,async entry=>entry.id===other.id?c.live:a.live);
+ const cParent=await initial.prepare(other.id,'ready-parent');await initial.drain();
+ for(const [f,parent] of [[a,aParent],[c,cParent]] as const)
+   f.q.formalReviews().finish(parent.operation,{status:'awaiting_publication',fix:{H1:f.live.candidate.H}});
+ const read=async(entry:{id:string})=>entry.id===other.id?c.live:a.live;
+ const visited:string[]=[];
+ const prepare=t.mock.method(FormalReviewControls.prototype,'prepare',async function(
+   this:FormalReviewControls,id:string,..._args:unknown[]
+ ){
+   visited.push(id);
+   if(id===a.entry.id)throw new Error('formal_next_verifier_preparation_requires_original_inspection');
+   return {...cParent,entry:other.id};
+ });
+ t.mock.method(FormalReviewControls.prototype,'begin',async()=>cParent);
+ const path=join(a.root,'entry-check-workbench.json');
+ await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Entry check fixture',
+   goal:'Isolate an entry-local wait',sources:sources.map(source=>({...source,title:source.id})),
+   formalReview:{path:catalog,sha256:hash(bytes)}}));
+ for(let reopen=0;reopen<2;reopen++){
+   if(!http){
+    const controls=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,read);
+    try{
+      visited.length=0;
+      await controls.advance(false);
+      assert.deepEqual(visited,[a.entry.id,other.id]);
+      const state=a.q.formalReviews().state(aParent.operation);
+      assert.equal(state.detail.reason,'formal_next_verifier_preparation_requires_original_inspection');
+      assert.equal(state.detail.foregroundChecks,1);
+    }finally{await controls.drain();}
+    continue;
+   }
+   const app=await startWorkbench(path,undefined,{formalSourceReader:read});
+   try{
+     const url=new URL(app.url);
+     visited.length=0;
+     const response=await fetch(url.origin+'/api/formal-review/'+other.id+'/check',{method:'POST',
+       headers:{Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'},body:'{}'});
+     assert.equal(response.status,200,await response.text());
+     assert.deepEqual(visited,[other.id]);
+   }finally{await app.close();}
+ }
+ prepare.mock.restore();
+});
+
 for(const boundary of ['during Git read','before wire send','on replay'])test('work-associated formal source response is fenced '+boundary,async t=>{
  const replay=boundary==='on replay';
  const {f,peer,candidate,binding,observed,open}=await combinationFormalFixture(t);

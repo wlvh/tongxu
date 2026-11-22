@@ -11,7 +11,7 @@ import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.j
 import {readPacket} from './queue-evidence.js';
 import {regular,exists} from './repair-workspace.js';
 import {PublicationHttp} from './publication-http.js';
-import {readEventSource} from './event-source.js';
+import {readEventSource,type EventSourceObservation} from './event-source.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
@@ -24,8 +24,8 @@ type Row=Record<string,any>;
 /** The existing collector/verifier produce real next-candidate originals.
  * A verifier's actual running report can bind test permission before its first
  * container launch. It is imported as incomplete, never fabricated W2/PASS.
- * Completion settles that operation before importing the final packet. */
-export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,previous:Row,live:FormalSource,checkLive:()=>Promise<()=>void>,explicit=false){
+ * Completion and terminal packet import share a queue transaction. */
+export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,previous:Row,live:FormalSource,checkLive:()=>Promise<{assertCurrent:()=>void;observation?:EventSourceObservation}>,explicit=false){
  return withQueueRepairLock(q.directory,previous.operation,async()=>{
   const fix=previous.terminal?.result.fix,c=live.candidate;if(!fix||!live.observation||c.H!==fix.H1||c.B!==previous.request.candidate.B||c.target!==previous.request.candidate.target)throw new Error('formal_exact_published_fix_required');
   q.formalReviews().admitPublication(previous.operation,live.observation,q.events().configuration());q.reviewRecords().publishedFormalRepair(previous.operation);
@@ -51,7 +51,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
   const retained=registered??records.candidateRecovery(previous.operation,root,initialDirectory,planBytes,manifestSha256);
   const original=registered?.original;
   let operation=prior?.operation as string|undefined,stage:FormalStage|undefined=original?.stage,observations:OwnerObservation[]=[],firstInput=true;
-  let output=retained.directory,assertCurrent:()=>void;
+  let output=retained.directory,assertCurrent:()=>void,sourceObservation:EventSourceObservation|undefined;
   if(operation&&!original?.dispatched&&records.progressHistory(operation,'registered_test_intent').length)
    throw new Error('formal_original_next_verifier_unknown');
   if(!original?.dispatched){
@@ -62,7 +62,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     if(!explicit)throw new Error(operation?'formal_next_verifier_unstarted_original_requires_inspection':'formal_next_verifier_preparation_requires_original_inspection');
     if(!retained.pendingPreparation){
      const {evidence,nextDirectory}=proveUnstartedCandidateVerification(root,output,planBytes,manifestSha256);
-     (await checkLive())();
+     (await checkLive()).assertCurrent();
      const evidenceIndexSha256=records.retainEvidence(operation??previous.operation,evidence);
      if(operation)records.progress(operation,'candidate_validation_not_started',{stage:stage?.key??null,directory:output,
        originals:[...evidence.keys()],evidenceIndexSha256,nextDirectory,explicitCheck:true,attemptProtocol:1});
@@ -72,7 +72,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     }
    }
   }
-  const refreshOwner=async()=>{assertCurrent=await checkLive();const a=q.authority(),{profile}=a.configuration();observations=[];for(const ref of a.sourceRequests(entry.authorization.test))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,'owner-'+randomUUID())));};
+  const refreshOwner=async()=>{({assertCurrent,observation:sourceObservation}=await checkLive());const a=q.authority(),{profile}=a.configuration();observations=[];for(const ref of a.sourceRequests(entry.authorization.test))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,'owner-'+randomUUID())));};
   const admit=async()=>{
    await refreshOwner();if(!operation){
     const packet=await readPacket(snapshot,output,contextPath);assertCurrent();
@@ -81,7 +81,8 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     const item=closed?.item??q.import(packet).item;
     const events=q.events(),pollDir=join(q.directory,`source-poll-${c.pr}-${randomUUID()}`),poll=events.beginPoll(c.pr,pollDir,true);
     if(!poll.started)throw new Error('formal_next_source_refresh_not_due');
-    events.observe(c.pr,poll.sequence,await readEventSource(profile,c.pr,pollDir,poll.knownPublished));
+    sourceObservation=await readEventSource(profile,c.pr,pollDir,poll.knownPublished);
+    if(events.observe(c.pr,poll.sequence,sourceObservation).archived)throw new Error('formal_candidate_no_longer_current');
     if(closed)events.reconcilePackets([item],{item,packet:closed.packet,operation:closed.operation});
     else events.reconcilePackets();
     assertCurrent();
@@ -107,14 +108,33 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
    }
    records.checkStage(operation!,stage.key,observations);
   };
-  const complete=async()=>{if(!operation||!stage)throw new Error('formal_original_next_verifier_binding_required');const reportBytes=await regular(join(output,'verification.json'),64*1024*1024),packet=await readPacket(snapshot,output,contextPath),report=JSON.parse(reportBytes.toString());await retainW2TerminalCapture(packet,output,records.progressHistory(operation,'registered_test_intent').map(e=>e.intent));const evidenceIndexSha256=records.retainEvidence(operation,packet.blobs);if(!['complete','partial'].includes(report.status)||!report.finishedAt||report.stages.some((s:Row)=>s.tools.some((t:Row)=>['running','unknown'].includes(t.status))))throw new Error('formal_original_next_verifier_unknown');
-   records.returned(operation,stage.key,{status:report.status,run:report.id,reportSha256:hash(reportBytes),executionComplete:report.executionComplete,evidenceComplete:packet.summary.evidenceComplete,gaps:packet.summary.gaps},{evidenceIndexSha256,role:'test',candidate,inputSha256:stage.inputSha256,systemSha256:stage.systemSha256,completeCapture:true,executionKind:previous.request.executionKind},{'verification.json':reportBytes,'manifest.json':bundle.bytes});records.completeResourcePhase(operation,stage.budgetIntent);for(const r of stage.resources)await resourceAction(q.directory,resourceRequestHash(r),'record-result','background');records.finish(operation,{status:'candidate_material_recorded',candidate,reportSha256:hash(reportBytes),evidenceComplete:packet.summary.evidenceComplete,gaps:packet.summary.gaps});const imported=q.importFormalCandidate(packet,operation);q.events().reconcilePackets();return {item:imported.item,operation,reportSha256:hash(reportBytes)};
+  const complete=async()=>{
+   if(!operation||!stage)throw new Error('formal_original_next_verifier_binding_required');
+   const packet=await readPacket(snapshot,output,contextPath),reportBytes=packet.blobs.get(packet.reportHash)!;
+   const report=await retainW2TerminalCapture(packet,output,records.progressHistory(operation,'registered_test_intent').map(e=>e.intent));
+   if(!['complete','partial'].includes(report.status)||!report.finishedAt||
+      report.stages.some((s:Row)=>s.tools.some((t:Row)=>['running','unknown'].includes(t.status))))
+    throw new Error('formal_original_next_verifier_unknown');
+   const evidenceIndexSha256=records.retainEvidence(operation,packet.blobs);
+   const reportResult={reportSha256:packet.reportHash,evidenceComplete:packet.summary.evidenceComplete,gaps:packet.summary.gaps};
+   records.returned(operation,stage.key,{...reportResult,status:report.status,run:report.id,executionComplete:report.executionComplete},
+    {evidenceIndexSha256,role:'test',candidate,inputSha256:stage.inputSha256,systemSha256:stage.systemSha256,
+     completeCapture:true,executionKind:previous.request.executionKind},{'verification.json':reportBytes,'manifest.json':bundle.bytes});
+   records.completeResourcePhase(operation,stage.budgetIntent);
+   for(const r of stage.resources)if(!q.resources().settledOutcome(resourceRequestHash(r)))
+    await resourceAction(q.directory,resourceRequestHash(r),'record-result','background');
+   const imported=q.importFormalCandidate(packet,operation,{status:'candidate_material_recorded',candidate,...reportResult});
+   return {item:imported.item,operation,reportSha256:packet.reportHash};
   };
   if(original?.dispatched){
-   if(prior.terminal){const packet=await readPacket(snapshot,output,contextPath);return {item:q.importFormalCandidate(packet,operation!).item,operation,reportSha256:hash(await regular(join(output,'verification.json'),64*1024*1024))};}return complete();
+   if(prior.terminal){
+    const packet=await readPacket(snapshot,output,contextPath);
+    return {item:q.importFormalCandidate(packet,operation!).item,operation,reportSha256:packet.reportHash};
+   }
+   return complete();
   }
   if(operation){
-   (await checkLive())();
+   (await checkLive()).assertCurrent();
    records.check(operation);
    // This durable event precedes any preparation effect in the linked path.
    records.progress(operation,'candidate_validation_attempt',{directory:output});
@@ -126,7 +146,11 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     else{await refreshOwner();await checkResources(stage);}
    },start:effect=>{
     if(!stage||!operation)throw new Error('formal_original_next_verifier_binding_required');
-    records.effect(operation,stage.key,observations,()=>{assertCurrent();effect();},firstInput);
+    records.effect(operation,stage.key,observations,()=>{
+     assertCurrent();
+     records.checkCandidateMaterial(operation!,sourceObservation,profile);
+     effect();
+    },firstInput);
     firstInput=false;
    }}});
   if(!operation)throw new Error('formal_next_verifier_not_started');await checkLive();

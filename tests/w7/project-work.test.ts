@@ -1,3 +1,4 @@
+import {hasIssueAcceptancePlan} from '../../src/project-issue-review.js';
 import {workValidationProblem,workValidationInvocation} from '../../src/work-validation-invocation.js';
 import test from 'node:test';
 import childProcess from 'node:child_process';
@@ -710,4 +711,18 @@ test('prior reader never accepts missing, partial or async question captures',as
 test('V1 to V4 prompt and input versions are exact, never inferred from a JSON-looking report',()=>{
  const H='a'.repeat(40),base={kind:'project_work_engineering_preparation',source:{H}};
  for(const [version,system] of [[1,workPreparationInstructionsV1],[2,workPreparationInstructionsV2],[3,workPreparationInstructionsV3],[4,workPreparationInstructions]] as const){const input={...base,...(version>1?{preparationVersion:version,validationEnvironment:{}}:{}),...(version>=3?{validationInvocation:{},materialBudgets:{}}:{})};assert.equal(workPreparationVersion(system,input,H),version);assert.throws(()=>workPreparationVersion(system,{...input,preparationVersion:version===4?3:4},H),/version_changed/);}
+});
+
+test('ordinary Issue review recognizes authored acceptance plan headings and rejects missing plans',async()=>{
+  assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划\n- Verify the result.'),true);
+  assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划与关闭条件\n- Verify in the ordinary workbench.'),true);
+  assert.equal(hasIssueAcceptancePlan('## 用户目标\n- Ship the result.'),false);
+  assert.equal(hasIssueAcceptancePlan('## 用户视角验收计划与关闭条件\n'),false);
+  const snapshot=process.env.TONGXU_TEST_ISSUE_123_SNAPSHOT;
+  if(snapshot){
+    const issue=JSON.parse(await readFile(snapshot,'utf8'));
+    assert.equal(issue.number,123);
+    assert.equal(hash(issue.body),'87f69d165746c30336a842803af8cc3706f01d2cc21473df57a34bc7087e0917');
+    assert.equal(hasIssueAcceptancePlan(issue.body),true);
+  }
 });

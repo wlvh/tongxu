@@ -371,8 +371,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   finishFormalCandidateCloseout(id:string){
     return this.transaction(()=>{
       const closed=this.formalReviewRecords(fn=>fn()).finishCandidateCloseout(id);
-      if(closed.terminal?.result.stale?.materialPacket===closed.packet)
-        this.eventRecords(fn=>fn()).reconcilePackets([closed.item],{operation:id,item:closed.item,packet:closed.packet});
+      if(closed.terminal?.result.stale?.materialPacket===closed.packet){
+        const [binding]=this.eventRecords(fn=>fn()).reconcilePackets([closed.item],{operation:id,item:closed.item,packet:closed.packet}).items;
+        const current=this.authorityItem(closed.item);
+        if(!binding||binding.waiting||binding.packet===closed.packet||binding.packet!==current.packet||!current.current)
+          throw new Error('formal_closeout_source_binding_pending');
+      }
       return closed;
     });
   }
@@ -1515,9 +1519,16 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return { ...result, duplicate: false, currentPacket: packetId, modelDispatched: false };
   }
   import(packet: Packet): Row {return this.importPacket(packet);}
-  importFormalCandidate(packet:Packet,operation:string):Row{return this.importPacket(packet,operation);}
-  private importPacket(packet:Packet,formalContinuation?:string):Row {
-    return this.transaction(() => {
+  importFormalCandidate(packet:Packet,operation:string,result?:Row):Row{
+    return this.transaction(()=>{
+      if(result)this.formalReviewRecords(fn=>fn()).finish(operation,result);
+      const imported=this.importPacket(packet,operation,fn=>fn());
+      this.eventRecords(fn=>fn()).reconcilePackets([imported.item]);
+      return imported;
+    });
+  }
+  private importPacket(packet:Packet,formalContinuation?:string,transaction:<T>(fn:()=>T)=>T=fn=>this.transaction(fn)):Row {
+    return transaction(()=>{
       if ((this.db.prepare("SELECT value FROM meta WHERE key='repository'").get() as Row).value !== packet.candidate.repository.toLowerCase()) throw new Error('queue_repository_mismatch');
       if(packet.summary.composition){this.requireCompositionMode();if(canonical(composeSubject(JSON.parse(packet.blobs.get(packet.reportHash)!.toString()),h=>{const b=packet.blobs.get(h);if(!b)throw new Error('composition_original_missing');return b;}))!==canonical(packet.summary.composition))throw new Error('composition_import_changed');}
       const id = candidateKey(packet.candidate, packet.context,packet.summary.composition);
@@ -1526,8 +1537,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const item = this.item(id), previous = item.current_packet ? this.packet(item.current_packet) : undefined;
       const priorSummary = parse(previous, 'summary'), previousBase = previous ? this.basePacketFingerprint(previous) : undefined;
       const known = this.db.prepare('SELECT 1 FROM observations WHERE item=? AND manifest_hash=? AND report_hash=? AND context_hash=?').get(id, packet.manifestHash, packet.reportHash, packet.contextHash);
-      if (known) return { item: id, packet: item.current_packet, duplicate: true, currentPacket: item.current_packet, mode: 'shadow' };
-      this.db.prepare('INSERT INTO observations VALUES(?,?,?,?,?,?)').run(id, packet.fingerprint, packet.manifestHash, packet.reportHash, packet.contextHash, now());
+      const originalContinuation=formalContinuation!==undefined&&this.formalReviewRecords(fn=>fn()).candidateContinuation(formalContinuation,packet,item.current_packet,id);
+      if(originalContinuation&&item.observation_conflict)throw new Error('observation_order_conflict');
+      if (known&&(!originalContinuation||previous?.report_hash===packet.reportHash))
+        return { item: id, packet: item.current_packet, duplicate: true, currentPacket: item.current_packet, mode: 'shadow' };
+      if(!known)this.db.prepare('INSERT INTO observations VALUES(?,?,?,?,?,?)').run(id, packet.fingerprint, packet.manifestHash, packet.reportHash, packet.contextHash, now());
       const incoming = [packet.summary.observation, packet.summary.sourceObservation], watermark = [item.latest_observation, item.latest_source_observation];
       const order = incoming.map((value, i) => !value || !watermark[i] ? null : value < watermark[i] ? -1 : value > watermark[i] ? 1 : 0);
       // Conflict is a persistent state, not a property recomputed from the next pair.
@@ -1535,16 +1549,15 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       // Raw-byte novelty, equal times, new report IDs and one advancing dimension
       // cannot prove reconciliation. Keep raw hashes as evidence, not freshness.
       const jointlyNewer = incoming.every((value, i) => value && (!watermark[i] || value > watermark[i]));
-      const originalContinuation=formalContinuation!==undefined&&this.formalReviewRecords(fn=>fn()).candidateContinuation(formalContinuation,packet,item.current_packet);
       const conflict = !originalContinuation && Boolean(previous && (item.observation_conflict
         ? !jointlyNewer
         : order.includes(null) || (order.includes(-1) && order.includes(1)) || (order.every(n => n === 0) && previousBase !== packet.fingerprint)));
-      const older = Boolean(previous && !conflict && order.includes(-1));
+      const older = Boolean(previous && !originalContinuation && !conflict && order.includes(-1));
       const effectiveConflict = conflict;
       const maximum = incoming.map((value, i) => value && (!watermark[i] || value > watermark[i]) ? value : watermark[i] ?? null);
       this.db.prepare('UPDATE items SET latest_observation=?,latest_source_observation=?,observation_conflict=? WHERE id=?').run(maximum[0], maximum[1], effectiveConflict ? 1 : 0, id);
       // Deduplication is relative to the current state, not every fingerprint in history.
-      if (previous && previousBase === packet.fingerprint && !item.observation_conflict && !conflict) {
+      if (previous && previousBase === packet.fingerprint && !originalContinuation && !item.observation_conflict && !conflict) {
         this.event(older ? 'older_duplicate_archived' : 'duplicate_observation_recorded', id, { packet: previous.id, observation: packet.summary.observation, sourceObservation: packet.summary.sourceObservation });
         return { item: id, packet: previous.id, duplicate: true, archived: older, currentPacket: item.current_packet, mode: 'shadow' };
       }

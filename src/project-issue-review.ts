@@ -44,7 +44,7 @@ export async function recordedIssueReviewMaterial(directory:string){
 }
 const rows=(raw:Buffer)=>raw.toString().trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
 const parse=(text:string,material:ReviewMaterial)=>validateFormalReview(JSON.parse(/^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/.exec(text)?.[1]??text),material.head,hash(canonical(material)));
-export const hasIssueAcceptancePlan=(body:string)=>/^#{1,6} 用户视角验收计划\s*\n[\s\S]*\S/m.test(body);
+export const hasIssueAcceptancePlan=(body:string)=>/^#{1,6} 用户视角验收计划(?:与关闭条件)?[ \t]*\r?\n[\s\S]*\S/m.test(body);
 type RevisionInput={material:ReviewMaterial;correctness:FormalReview;minimality:FormalReview};
 
 export async function readProjectIssueRevision(directory:string,input:RevisionInput){
