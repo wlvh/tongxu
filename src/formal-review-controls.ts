@@ -1,6 +1,6 @@
 import type {FormalCombinationBinding} from './project-work.js';
 import {sourceTick} from './event-tick.js';
-import {prepareFormalCandidate} from './formal-candidate.js';
+import {prepareFormalCandidate,readFormalIssue} from './formal-candidate.js';
 import {mkdir,readdir} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -15,7 +15,6 @@ import {messageId} from './message-contract.js';
 import {readEventSource,eventMaterialHash,type EventSourceObservation} from './event-source.js';
 import {resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
-import {PublicationHttp} from './publication-http.js';
 import {assemblePromptSet} from './role-prompts.js';
 import {captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationEvidence} from './ai-settings.js';
 import {currentReviewPageQueue,formalReviewMaterial} from './formal-review-material.js';
@@ -39,7 +38,29 @@ export type FormalSource={candidate:{repository:string;pr:number;H:string;B:stri
 export type FormalSourceReader=(entry:FormalEntry,source:Source)=>Promise<FormalSource>;
 type VerifyCombination=(binding:FormalCombinationBinding)=>Promise<()=>void>;
 type RecoverCombination=(work:FormalProjectWork,candidate:FormalFrozenRequest['candidate'],issue:FormalSource['issue'])=>Promise<FormalCombinationBinding|null>;
-async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>{await sourceTick(source.store);const q=await QueueStore.open(source.store);try{const candidate=q.formalReviews().currentSource(source.item).candidate,p=q.events().configuration();if(candidate.repository.toLowerCase()!==p.repository.toLowerCase()||!p.prs.includes(candidate.pr))throw new Error('formal_source_profile_not_selected');const directory=join(entry.root,'source-'+randomUUID());await mkdir(entry.root,{recursive:true,mode:0o700});await privateDirectory(entry.root,false);const o=await readEventSource(p,candidate.pr,directory);if(!o.result.complete||!o.result.candidate)throw new Error('formal_live_source_incomplete');const c=o.result.candidate,issueDirectory=join(entry.root,'issue-'+randomUUID());await privateDirectory(issueDirectory,true);const http=new PublicationHttp(issueDirectory,p.ghExecutable,p.ghSha256,p.repository,candidate.pr,c.H,c.targetRef,true,p.executionKind==='github',{issues:[entry.issue.number],collection:false}),r=await http.request('GET',`repos/${p.repository}/issues/${entry.issue.number}`),issue=r.value;if(r.status!==200||issue.number!==entry.issue.number||typeof issue.body!=='string'||issue.html_url!==`https://github.com/${p.repository}/issues/${entry.issue.number}`)throw new Error('formal_issue_source_invalid');return {observation:o,candidate:{repository:p.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},issue:{number:issue.number,body:issue.body,url:issue.html_url},evidence:{candidateMaterial:q.status().items.filter((i:Row)=>i.candidate.H===c.H&&i.candidate.B===c.B&&i.candidate.targetRef===c.targetRef&&i.candidate.pr===c.pr).map((i:Row)=>({item:i.id,packet:i.currentPacket,summary:{evidenceComplete:i.summary.evidenceComplete,gaps:i.summary.gaps,tree:i.summary.tree,reportId:i.summary.reportId,limitations:i.summary.limitations}})),source:'original_registered_source_get',materialSha256:eventMaterialHash(o.result.semantic),observedAt:o.observedAt,nonAtomicRemoteObservation:true,records:o.records.filter(r=>['pr','comments','inline','reviews','target'].includes(r.kind)).map(r=>({kind:r.kind,page:r.page,endpoint:r.endpoint,bodySha256:hash(r.body),body:JSON.parse(r.body.toString())})),checks:o.result.semantic.checks,statuses:o.result.semantic.statuses}};}finally{q.close();}}
+async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>{
+  await sourceTick(source.store);
+  const q=await QueueStore.open(source.store);
+  try{
+    const candidate=q.formalReviews().currentSource(source.item).candidate,p=q.events().configuration();
+    if(candidate.repository.toLowerCase()!==p.repository.toLowerCase()||!p.prs.includes(candidate.pr))
+      throw new Error('formal_source_profile_not_selected');
+    await mkdir(entry.root,{recursive:true,mode:0o700});
+    await privateDirectory(entry.root,false);
+    const observation=await readEventSource(p,candidate.pr,join(entry.root,'source-'+randomUUID())),c=observation.result.candidate;
+    if(!observation.result.complete||!c)throw new Error('formal_live_source_incomplete');
+    const selected={repository:p.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef};
+    const issue=await readFormalIssue(p,selected,entry.issue.number,join(entry.root,'issue-'+randomUUID()));
+    const candidateMaterial=q.status().items.filter((i:Row)=>i.candidate.H===c.H&&i.candidate.B===c.B&&i.candidate.targetRef===c.targetRef&&i.candidate.pr===c.pr)
+      .map((i:Row)=>({item:i.id,packet:i.currentPacket,summary:{evidenceComplete:i.summary.evidenceComplete,gaps:i.summary.gaps,
+        tree:i.summary.tree,reportId:i.summary.reportId,limitations:i.summary.limitations}}));
+    const records=observation.records.filter(r=>['pr','comments','inline','reviews','target'].includes(r.kind))
+      .map(r=>({kind:r.kind,page:r.page,endpoint:r.endpoint,bodySha256:hash(r.body),body:JSON.parse(r.body.toString())}));
+    return {observation,candidate:selected,issue,evidence:{candidateMaterial,source:'original_registered_source_get',
+      materialSha256:eventMaterialHash(observation.result.semantic),observedAt:observation.observedAt,nonAtomicRemoteObservation:true,records,
+      checks:observation.result.semantic.checks,statuses:observation.result.semantic.statuses}};
+  }finally{q.close();}
+}
 const paths=(v:unknown,max:number)=>Array.isArray(v)&&v.length<=max&&new Set(v).size===v.length&&v.every(safeRelativePath);
 const automaticCheckLimit=360;
 
@@ -49,14 +70,15 @@ const automaticCheckLimit=360;
 export class FormalReviewControls{
  private active=new Map<string,Promise<unknown>>();private hosts=new Map<string,QueueFormalRoundHost>();private accepting=true;private timer?:ReturnType<typeof setTimeout>;private checking?:Promise<void>;
  private automaticChecks=new Map<string,number>();
+ private scheduleForegroundCheck(check:()=>void){return setTimeout(check,10000);}
  start(){
   if(this.timer||this.checking||!this.accepting)return;
   const schedule=()=>{
    if(!this.accepting)return;
-   this.timer=setTimeout(()=>{
+   this.timer=this.scheduleForegroundCheck(()=>{
     this.timer=undefined;
     this.checking=this.foregroundCheck().finally(()=>{this.checking=undefined;schedule();});
-   },10000);
+   });
    this.timer.unref();
   };
   schedule();

@@ -10,11 +10,12 @@ import { parseLedgerProfile,resourceRequestHash,type LedgerProfile,type Resource
 import { callResourceProvider,requireLedgerObservation } from '../../src/resource-provider.js';
 
 // Explicit original-ledger fixture only; no production balance.
-export async function fixture(t:test.TestContext,mode='normal'){
-  const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-original-ledger-fixture-'));t.after(()=>rm(root,{recursive:true,force:true}));
+export async function fixture(t:test.TestContext,mode='normal',keepOriginalsOnFailure=false){
+  const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-original-ledger-fixture-'));
+  t.after(async()=>{if(!keepOriginalsOnFailure||t.passed)await rm(root,{recursive:true,force:true});});
   const dbPath=join(root,'original-fixture.sqlite'),db=new DatabaseSync(dbPath);db.exec('CREATE TABLE capacity(n INTEGER NOT NULL);INSERT INTO capacity VALUES(1);CREATE TABLE requests(id TEXT PRIMARY KEY,body TEXT NOT NULL,result TEXT NOT NULL);CREATE TABLE settlements(id TEXT PRIMARY KEY,body TEXT NOT NULL);');db.close();
   const executable=join(root,'provider.mjs'),code=`#!${process.execPath}
-import {DatabaseSync} from 'node:sqlite';import {createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';import {createHash} from 'node:crypto';import {writeFileSync} from 'node:fs';
 const mode=${JSON.stringify(mode)},canonical=x=>x===null||typeof x!=='object'?JSON.stringify(x):Array.isArray(x)?'['+x.map(canonical).join(',')+']':'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canonical(x[k])).join(',')+'}',hash=x=>createHash('sha256').update(x).digest('hex');
 if(process.argv.slice(2).join()!=='--tongxu-ledger-v1')process.exit(5);
 let input='';process.stdin.on('data',b=>input+=b);process.stdin.on('end',()=>{
@@ -36,7 +37,17 @@ else{
 }
 db.exec('COMMIT');db.close();
 if(mode==='lost-after-claim'&&c.command==='claim'||mode==='lost-after-result'&&c.command==='record_result')process.exit(7);
+if(mode==='timeout-after-result'&&c.command==='record_result'){setInterval(()=>{},1000);return;}
 const reply={protocol:c.protocol,ledgerId:c.ledgerId,executionKind:'fixture',command:c.command,requestId:c.requestId,inputSha256:hash(canonical(c)),observedAt:new Date().toISOString(),revision:'fixture-1',result};
+if(mode==='timeout-first-capabilities'&&c.command==='capabilities'){
+ let first=false;
+ try{writeFileSync(${JSON.stringify(dbPath+'.first-capabilities')},'',{flag:'wx'});first=true;}catch(error){if(error.code!=='EEXIST')throw error;}
+ if(first){
+  const keepAlive=setInterval(()=>{},1000);
+  process.once('SIGTERM',()=>{clearInterval(keepAlive);console.log(JSON.stringify({...reply,observedAt:new Date().toISOString()}));});
+  return;
+ }
+}
 if(mode==='wrong-id')reply.requestId='f'.repeat(64);if(mode==='wrong-version')reply.protocol='unknown-v2';
 if(mode==='partial')process.stdout.write('{"protocol":');else{console.log(JSON.stringify(reply));if(mode==='two-replies')console.log(JSON.stringify(reply));}
 });`;

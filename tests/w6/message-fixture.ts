@@ -4,8 +4,23 @@ import { join,basename } from 'node:path';
 import { setup } from '../w3/receiver-fixture.js';
 import { hash } from '../../src/snapshot.js';
 import type { MessagePlan } from '../../src/message-contract.js';
-export async function messageFixture(t:test.TestContext,mode='complete',nativeMetadata=false){
-  const cleanup:Array<()=>unknown>=[],preserve=process.env.TONGXU_MESSAGE_TEST_PRESERVE==='1';const f=await setup({after:(fn:()=>unknown)=>cleanup.push(fn)} as unknown as test.TestContext,'complete',1,!preserve);t.after(async()=>{await cleanup.pop()?.();if(process.env.TONGXU_MESSAGE_TEST_EVIDENCE){await mkdir(process.env.TONGXU_MESSAGE_TEST_EVIDENCE,{recursive:true});if(preserve)await writeFile(join(process.env.TONGXU_MESSAGE_TEST_EVIDENCE,basename(f.root)+'.json'),JSON.stringify({root:f.root,store:f.store,mode,originalsPreservedInPlace:true,officialModels:0},null,2)+'\n');else await cp(f.root,join(process.env.TONGXU_MESSAGE_TEST_EVIDENCE,basename(f.root)),{recursive:true});}for(const fn of cleanup.reverse())await fn();});const trace=join(f.root,'message-calls.ndjson'),quotaFile=join(f.root,'quota-present');await writeFile(trace,'');if(mode==='quota-toggle')await writeFile(quotaFile,'blocked');
+export async function messageFixture(t:test.TestContext,mode='complete',nativeMetadata=false,keepOriginalsOnFailure=false){
+  const cleanup:Array<()=>unknown>=[],preserve=process.env.TONGXU_MESSAGE_TEST_PRESERVE==='1';
+  const f=await setup({after:(fn:()=>unknown)=>cleanup.push(fn)} as unknown as test.TestContext,'complete',1,!preserve);
+  t.after(async()=>{
+    await cleanup.pop()?.(); // Close SQLite before preserving its originals or removing the fixture.
+    const retained=preserve||(keepOriginalsOnFailure&&!t.passed);
+    const evidenceDirectory=process.env.TONGXU_MESSAGE_TEST_EVIDENCE;
+    if(evidenceDirectory){
+      await mkdir(evidenceDirectory,{recursive:true});
+      const destination=join(evidenceDirectory,basename(f.root));
+      if(retained)await writeFile(destination+'.json',JSON.stringify({root:f.root,store:f.store,mode,originalsPreservedInPlace:true,officialModels:0},null,2)+'\n');
+      else await cp(f.root,destination,{recursive:true});
+    }
+    if(!retained)for(const fn of cleanup.reverse())await fn();
+  });
+  const trace=join(f.root,'message-calls.ndjson'),quotaFile=join(f.root,'quota-present');
+  await writeFile(trace,'');if(mode==='quota-toggle')await writeFile(quotaFile,'blocked');
   const script=`#!${process.execPath}
 import fs from 'node:fs';import readline from 'node:readline';
 const quotaFile=${JSON.stringify(quotaFile)},mode=${JSON.stringify(mode)},trace=${JSON.stringify(trace)},claude=process.argv[1].includes('claude-messages'),version=mode.startsWith('304')?'2.1.304':'2.1.233',emit=m=>process.stdout.write(JSON.stringify(m)+'\\n');

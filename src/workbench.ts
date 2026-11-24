@@ -259,7 +259,16 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       ]);
       for(const result of results)if(result.status==='rejected')throw result.reason;
     });return controls;});implementations.set(key,selected);selected.catch(()=>implementations.delete(key));}
-    const controls=await selected;if(p.projectWork){const work=await openProjectWork();controls.setSupplementReview((input,kind)=>work.supplementReview(input,kind),input=>work.supplementReviewState(input));controls.setEndedRepair(async(target,id,text,operation,onPublished)=>(await formalForSupplement(scope,target,id,text,operation,onPublished))?.endedRepair);await controls.includeGenerated(work.catalogs(scope));controls.markGeneratedCurrent(work.currentSources(scope));}return controls;
+    const controls=await selected;
+    if(p.projectWork){
+      const work=await openProjectWork();
+      controls.setIssueApproval((source,request)=>work.implementationIssueApproval(scope,source,request));
+      controls.setSupplementReview((input,kind)=>work.supplementReview(input,kind),input=>work.supplementReviewState(input));
+      controls.setEndedRepair(async(target,id,text,operation,onPublished)=>(await formalForSupplement(scope,target,id,text,operation,onPublished))?.endedRepair);
+      await controls.includeGenerated(work.catalogs(scope));
+      controls.markGeneratedCurrent(work.currentSources(scope));
+    }
+    return controls;
   };
   let projectWork:Promise<ProjectWork>|undefined;
   const openProjectWork=():Promise<ProjectWork>=>{

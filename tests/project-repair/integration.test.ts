@@ -19,13 +19,16 @@ import {additionalFixture} from '../w7/additional-cli-fixture.js';
 import {messageAuthority} from '../w6/message-authority-fixture.js';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
 import {startWorkbench} from '../../src/workbench.js';
-import {ProjectChat,type SupplementTarget} from '../../src/project-chat.js';
+import {ProjectChat,type ProjectChatScope,type SupplementTarget} from '../../src/project-chat.js';
 import type {GitHubReaderFactory} from '../../src/github-projects.js';
 import {canonical} from '../../src/comparison.js';
 import {projectSecretarySchema,BoundedCodexSession,findingSchema} from '../../src/repair-native.js';
 import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {workPreparationInstructionsV3,preparationToolSpecs} from '../../src/project-work-contract.js';
 import {workValidationInvocation,workPreparationBudgets} from '../../src/work-validation-invocation.js';
+import {prepareWorkProposal} from '../../src/project-work-preparation.js';
+import {projectValidationConstraint} from '../../src/work-validation-definition.js';
+import type {IssueReviewApproval} from '../../src/project-issue-review.js';
 import {ProjectWorkStore} from '../../src/project-work-store.js';
 import {DatabaseSync,backup} from 'node:sqlite';
 import nodeTest, { type TestContext } from 'node:test';
@@ -506,7 +509,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
  const issueRevisionCase=fault==='issue-revision'||fault==='issue-revision-legacy'||stopBeforePatch;
- const adoptedReview=projectReadonly||['workflow-default','project-new-file','project-development','project-development-failure'].includes(fault!);
+ const adoptedReview=projectReadonly||['workflow-default','workflow-same-issue','project-new-file','project-new-file-approval-first-send','project-new-file-approval-catalog','project-development','project-development-failure'].includes(fault!);
  let existingPlan=adoptedReview?'\n\n## 用户视角验收计划与关闭条件\n- Run the registered tool and verify the ordinary result.':'';
  const f=await implementationProject(t);if(fault==='literal-large'){const path=join(f.objects,'src/normalize.mjs'),text=await readFile(path,'utf8');await writeFile(path,text+'\n// padding\n// '+'合成UTF8不可变原文'.repeat(8500));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','synthetic large UTF8 source']);}if(fault==='validation-large'){for(const [path,bytes] of [['src/normalize.mjs',190000],['src/index.mjs',195000]] as Array<[string,number]>){const text=await readFile(join(f.objects,path),'utf8');await writeFile(join(f.objects,path),text+'\n// '+ 'x'.repeat(bytes-Buffer.byteLength(text)-4));}await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','large editable fixture']);}await git(f.objects,['remote','add','origin','https://github.com/fixture/reception.git']);await writeFile(join(f.objects,'unselected-large.txt'),'private unused text '.repeat(fault?.startsWith('project-development')?5:20000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','real repository shape']);for(const name of ['policy-a.md','policy-b.md','policy-c.md'])await writeFile(join(f.objects,name),'Supporting fixed policy. '.repeat(fault==='validation-large'?1500:6000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','bounded read-only policy materials']);
  const proposal={goal:'Preserve trim/default and implement the optional fallback',acceptance:['Blank with Draft returns Draft','Default remains Untitled'],allowedPaths:['validation-large','literal-large'].includes(fault!)?['src/normalize.mjs','src/index.mjs','README.md']:['src/normalize.mjs'],materialPaths:['src/normalize.mjs','src/index.mjs','test/normalize.test.mjs','README.md','policy-a.md','policy-b.md','policy-c.md'],protectedPaths:['test/normalize.test.mjs','policy-a.md','policy-b.md','policy-c.md'],validation:{description:'Actual normalized optional fallback',script:"import assert from 'node:assert/strict';import fs from 'node:fs';import{normalizeLabel}from './src/index.mjs';assert.equal(fs.existsSync('.git'),false);assert.equal(normalizeLabel('  Alpha  '),'Alpha');assert.equal(normalizeLabel(' '),'Untitled');assert.equal(normalizeLabel(' ','Draft'),'Draft');"},questions:[],report:'Protocol preparation read actual source; this is not real model acceptance.'};
@@ -749,7 +752,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.equal(denied.status,503,JSON.stringify(denied.value));
      assert.equal(denied.value.error,'project_issue_review_acceptance_plan_required');
      assert.equal(ownerURLs.length,0);
-     assert.equal((await get(route)).value.draft.catalog,undefined);
+     assert.equal((await get(route)).value.draft.catalog,null);
      assert.deepEqual(await readFile(f.trace),trace);
      existingPlan='\n\n## 用户视角验收计划\n- Verify the new file.';
      assert.equal((await post(route+'/prepare',{goal:first.goal})).status,202);
@@ -763,6 +766,90 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      return;
    }
    await approveIssue(id);
+   if(fault==='project-new-file-approval-first-send'||fault==='project-new-file-approval-catalog'){
+     const workRoot=join(config.root,'works',id),review=(await readdir(workRoot)).find(name=>name.startsWith('issue-review-'))!;
+     const capture=join(workRoot,review,'minimality','stdout.ndjson'),hidden=capture+'.fixture-hidden';
+     const read=async()=>(await get(route)).value.draft;
+     const poll=async<T,>(observe:()=>Promise<T>,ready:(value:T)=>unknown)=>{
+       for(let i=0;i<1000;i++){
+         const value=await observe();
+         if(ready(value))return value;
+         await new Promise(r=>setTimeout(r,25));
+       }
+       throw new Error('fixture_first_send_readback_timeout');
+     };
+     const start=()=>post(route+'/start',{...request,projectDevelopment:true});
+     const initialInputs=(await readFile(f.trace,'utf8')).split('model-input').length-1;
+     const holdAtCatalog=fault.endsWith('-catalog');
+     const confirm=ProjectWorkStore.prototype.confirmDevelopment;
+     const confirmHook=holdAtCatalog?t.mock.method(ProjectWorkStore.prototype,'confirmDevelopment',function(this:ProjectWorkStore,...args:Parameters<typeof confirm>){
+       const result=confirm.apply(this,args);
+       fsSync.renameSync(capture,hidden);
+       return result;
+     }):undefined;
+     const beginHook=holdAtCatalog?undefined:t.mock.method(IssueImplementationControls.prototype,'begin',async (_source:string,requestId:string)=>
+       ({id:requestId,controllerActive:false,registrationIsNotExecution:true}));
+     try{
+       assert.equal((await start()).value.waitingForOwner,true);
+       const token=new URL(ownerURLs.at(-1)!).hash.slice(1);
+       const approved=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:{Authorization:'Owner '+token,Origin:url.origin,'Content-Type':'application/json'},body:'{}'});
+       assert.equal(approved.status,202,await approved.text());
+       const registered=await poll(read,item=>holdAtCatalog?item.problem||item.catalog:item.catalog);
+       if(holdAtCatalog){
+         assert.equal(registered.problem,'project_issue_review_approval_pending');
+         assert.equal(registered.catalog,null);
+         assert.equal(await exists(join(workRoot,'version-1','implementation.json')),false);
+         assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,initialInputs);
+       }else{
+         const status=async()=>((await get('/api/implementation')).value.entries.find((e:any)=>e.id===registered.source)?.requests??[]).find((r:any)=>r.id===registered.requestId);
+         await poll(status,item=>item?.phase==='prepared'&&!item.controllerActive);
+         beginHook!.mock.restore();
+         await rename(capture,hidden);
+         assert.equal((await start()).value.error,'project_issue_review_approval_pending');
+         const direct=()=>post('/api/implementation/'+registered.source+'/start',{requestId:registered.requestId});
+         assert.equal((await direct()).status,202);
+         const blocked=await poll(status,item=>item&&!item.controllerActive&&(item.reason||item.status));
+         assert.equal(blocked.reason,'project_issue_review_approval_pending');
+         assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,initialInputs);
+         await rename(hidden,capture);
+         const turn=BoundedCodexSession.prototype.turn;
+         const late=t.mock.method(BoundedCodexSession.prototype,'turn',async function(this:BoundedCodexSession,...args:Parameters<typeof turn>){
+           // The common controller has validated the exchange and the
+           // implementer has finished its handshake. Withdraw the raw evidence
+           // before the actual native request is written.
+           if(JSON.parse(args[0]).request?.id===registered.requestId)await rename(capture,hidden);
+           return turn.apply(this,args);
+         });
+         try{
+           assert.equal((await direct()).status,202);
+           const ended=await poll(status,item=>item?.phase==='active_or_unknown'&&!item.controllerActive);
+           assert.equal(ended.reason,'project_issue_review_approval_pending');
+           const catalog=JSON.parse(await readFile(registered.catalog.path,'utf8')).entries[0],queue=await QueueStore.open(catalog.store);
+           try{
+             const original=queue.issueImplementations().state(registered.source,registered.requestId);
+             assert.equal(original.plan.request.issueReviewSha256,catalog.issueReviewSha256);
+             const wire=await readFile(join(original.plan.operationRoot,'implementer/stdin.ndjson'),'utf8');
+             assert.equal(wire.includes('turn/start'),false);
+           }finally{queue.close();}
+           assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,initialInputs);
+         }finally{late.mock.restore();}
+         await rename(hidden,capture);
+         assert.equal((await post(route+'/continue-first-input',{requestId:registered.requestId})).status,202);
+         await wait(id,'delivered');
+         assert.equal((await direct()).status,202);
+       }
+     }finally{
+       confirmHook?.mock.restore();
+       if(await exists(hidden))await rename(hidden,capture);
+     }
+     if(holdAtCatalog){
+       assert.equal((await start()).status,202);
+       await wait(id,'delivered');
+     }
+     assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,initialInputs+1);
+     assert.equal(ownerURLs.length,1);
+     return;
+   }
    assert.equal((await post(route+'/start',request)).value.error,'project_work_observation_material_limit');
    assert.equal(ownerURLs.length,0);
    assert.equal((await post(route+'/start',{...request,projectDevelopment:true})).value.waitingForOwner,true);
@@ -1039,7 +1126,8 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
    assert.equal(await readFile(originals+'.patches','utf8'),'1\n');
    return;
  }
- if(fault==='workflow-default'){
+ if(fault==='workflow-default'||fault==='workflow-same-issue'){
+   const sameIssue=fault==='workflow-same-issue';
    const {AISettings}=await import('../../src/ai-settings.js');
    const {firstCodingWorkflowRevision}=await import('../../src/coding-workflow-source.js');
    let active=false;
@@ -1051,7 +1139,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
    assert.equal(JSON.parse(oldBytes.toString()).preparationVersion,4);
    assert.equal(before.preparation.workflowActive,undefined);
    active=true;
-   const next={...first,requestId:randomUUID(),conversationId:randomUUID(),issueNumber:202};
+   const next={...first,requestId:randomUUID(),conversationId:randomUUID(),...(sameIssue?{newWork:true}:{issueNumber:202})};
    assert.equal((await post('/api/project-work/create',next)).status,200);
    assert.equal((await post('/api/project-work/'+next.requestId+'/prepare',{goal:next.goal})).status,202);
    await wait(next.requestId,'prepared');
@@ -1083,10 +1171,22 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      }finally{q.close();}
    };
    const beforeRefusal=await readFile(f.trace);
+   let hidden: {path:string;retained:string}|undefined;
+   if(sameIssue){
+     assert.equal((await start(next.requestId,true)).value.error,'project_issue_review_approval_pending');
+     await approveIssue(next.requestId);
+     const root=join(config.root,'works',next.requestId),review=(await readdir(root)).find(name=>name.startsWith('issue-review-'))!;
+     const path=join(root,review,'minimality','stdout.ndjson');
+     hidden={path,retained:path+'.fixture-hidden'};
+     await rename(hidden.path,hidden.retained);
+   }
+   const beforeOldStart=sameIssue?await readFile(f.trace):beforeRefusal;
+   try{
    assert.deepEqual((await start(old,true)).value,{error:'project_work_workflow_migration_required'});
    assert.equal(ownerURLs.length,0);
-   assert.deepEqual(await readFile(f.trace),beforeRefusal);
+   assert.deepEqual(await readFile(f.trace),beforeOldStart);
    assert.equal((await start(old,false)).value.waitingForOwner,true);await approve();await wait(old,'delivered');
+   }finally{if(hidden)await rename(hidden.retained,hidden.path);}
    const legacy=await readDispatch(old),{assembleRolePrompt}=await import('../../src/role-prompts.js');
    assert.equal(legacy.request.workflowPrompt,undefined);
    assert.deepEqual(legacy.manifest.prompt,await assembleRolePrompt('implementer'));
@@ -2381,6 +2481,9 @@ test('ordinary project work reuses one Owner grant across independent A and B, s
 test('fresh adopted unassociated Issue requires review before ordinary HTTP implementation',t=>firstUseProjectWork(t,'project-new-file-unreviewed'));
 test('normal sourced project preparation implements and tests a new-file-only proposal',t=>firstUseProjectWork(t,'project-new-file'));
 test('normal preparation freezes a switched workflow for new work and retains previously prepared inputs',t=>firstUseProjectWork(t,'workflow-default'));
+test('frozen V4 work starts while newer V5 approval on the same Issue is unreadable',t=>firstUseProjectWork(t,'workflow-same-issue'));
+test('ordinary V5 catalog creation refuses approval lost during Owner authorization',t=>firstUseProjectWork(t,'project-new-file-approval-catalog'));
+test('both HTTP start routes refuse unreadable V5 approval before first native input',t=>firstUseProjectWork(t,'project-new-file-approval-first-send'));
 test('ordinary Issue revision preserves review obligation, reads back I1 and requires both reviewers before implementation',t=>firstUseProjectWork(t,'issue-revision'));
 test('ordinary Issue revision stopped before PATCH closes out after cold reopen and sends once from a new work',t=>firstUseProjectWork(t,'issue-revision-stop'));
 test('ordinary stopped unsent Issue revision closes after a third body and opens new work without PATCH',t=>firstUseProjectWork(t,'issue-revision-stop-third-body'));
@@ -2553,6 +2656,176 @@ for(const writes of [false,true])test('project-scoped ended timeout checks real 
  }
  assert.deepEqual(await readFile(stdout),wire);
  assert.equal(rows.state(otherEntry.id,'other-project-work').stopped,true);
+});
+
+test('generated V5 implementation preserves an unsent request when approval disappears at dispatch',async t=>{
+ const f=await implementationEntry(t,false,'normal',false,true),id=randomUUID(),work=randomUUID(),source='work-'+work+'-v1';
+ const {dockerProtocolFixture}=await import('../w2/docker-protocol-fixture.js'),protocol=await dockerProtocolFixture(t,docker.endpoint);
+ const workflowPrompt=(await readCodingWorkflowSource()).prompt('engineering_owner');
+ const root=join(f.project.root,'works',work,'version-1'),testPlan=join(root,'tests.json'),directory=join(root,'preparation');
+ const validation={description:'Check the optional fallback',script:"import assert from 'node:assert/strict';import {normalizeLabel} from './src/index.mjs';assert.equal(normalizeLabel(' '),'Untitled');assert.equal(normalizeLabel(' ','Draft'),'Draft');"};
+ const proposal={goal:f.entry.approvedIssues[0]!.goal,acceptance:f.entry.approvedIssues[0]!.acceptance,
+   allowedPaths:f.entry.allowedPaths,materialPaths:[...new Set([...f.entry.materialPaths,...f.entry.protectedPaths])],protectedPaths:f.entry.protectedPaths,
+   validation,questions:[],report:'Explicit preparation protocol fixture.'};
+ f.changeIssue(f.body+'\n\n## 用户视角验收计划\n- Check the optional fallback.');
+ const issue=await f.readIssue(),bodySha256=hash(issue.body);
+ const prepExecutable=join(f.project.root,'preparation-codex-fixture.mjs');
+ const implementer=await readFile(f.project.config.codexExecutable,'utf8'),marker="if(mode==='host-unavailable'&&turn===1)";
+ assert.ok(implementer.includes(marker));
+ await writeFile(prepExecutable,implementer.replace(marker,
+   `if(context.kind==='project_work_engineering_preparation'){finish({candidateH:context.source.H,decision:'confirmed',proposal:${JSON.stringify(proposal)}});return;}`+marker),{mode:0o700});
+ await mkdir(root,{recursive:true,mode:0o700});
+ const prepared=await prepareWorkProposal({source:{path:f.entry.objects,H:f.entry.H0,repository:f.entry.repository},
+   issue:{...issue,bodySha256},goal:proposal.goal,directory,config:{...f.project.config,codexExecutable:prepExecutable},
+   verification:protocol.config,workflowPrompt,check:async()=>{},stopped:()=>false,onSession:()=>{}});
+ assert.equal(prepared.ready,true);
+ const tests=canonical({schemaVersion:2,executor:protocol.config,
+   tools:[{id:'work-acceptance',argv:[protocol.config.node,'--input-type=module','--eval',validation.script],timeoutMs:30000}]});
+ await writeFile(testPlan,tests);
+ const previous=f.messages.q.authority().inspectRecordedDecision(f.scope.sha).proposal;
+ assert.equal(previous.kind,'adopt_scope');
+ const scopeVersion='implementation-scope-with-validation';
+ const adoption=await f.owner.adopt({kind:'adopt_scope',scopeId:previous.scopeId,scopeVersion,
+   previousAdoption:f.scope.sha,body:{...previous.body,constraints:[...previous.body.constraints,projectValidationConstraint]}});
+ const delegation=await f.owner.adopt({kind:'delegate',adoption:adoption.sha,roles:['implementer'],targets:[],
+   actions:['implement','test'],paths:[],projectFiles:true,resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
+ const path=join(f.project.root,'approval-original'),hidden=path+'.missing',bytes='Explicit approval original fixture';
+ await writeFile(path,bytes);
+ const entry={...f.entry,id:source,root:join(root,'executions'),target:'tongxu/work-'+work+'-v1',testPlan,testPlanSha256:hash(tests),workRequestId:id,
+   context:{...f.entry.context,scope:{...f.entry.context.scope,version:scopeVersion}},
+   materialPaths:proposal.materialPaths,
+   approvedIssues:[{...f.entry.approvedIssues[0]!,bodySha256}],authorization:{implement:delegation.sha,test:delegation.sha},
+   workflowPrompt,issueReviewSha256:hash(bytes)};
+ const raw=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[entry]});
+ await writeFile(f.catalogPath,raw);
+ const empty=join(f.project.root,'empty-implementation-catalog.json'),emptyBytes=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[]});
+ await writeFile(empty,emptyBytes);
+ let withdrawDuringRefresh=false,withdrawAfterApproval=false,holdRefresh:Promise<void>|undefined;
+ const controls=await IssueImplementationControls.load(empty,hash(emptyBytes),entry.repository,f.readIssue,async()=>{
+   if(holdRefresh)await holdRefresh;
+   if(withdrawDuringRefresh){
+     withdrawDuringRefresh=false;
+     await rename(path,hidden);
+   }
+ });
+ await controls.includeGenerated([{path:f.catalogPath,sha256:hash(raw)}]);
+ controls.markGeneratedCurrent(new Set([source]));
+ const {schemaVersion,kind,repository,issue:ownerIssue,...owner}=f.messages.q.authority().configuration().profile;
+ const projectScope={account:{id:owner.ownerId,login:'fixture'},repository:{id:1,nodeId:'R_FIRST',fullName:entry.repository},generation:1} as ProjectChatScope;
+ const productConfig=canonical({root:f.project.root,executor:entry.config,verification:protocol.config,owner});
+ const productConfigPath=join(f.project.root,'project-work-config.json');
+ await writeFile(productConfigPath,productConfig);
+ const product=await ProjectWork.open({path:productConfigPath,sha256:hash(productConfig)},f.readIssue,async()=>{},async()=>controls);
+ t.after(async()=>{await controls.drain();await product.drain();});
+ const store=await ProjectWorkStore.open(f.project.root),at=new Date().toISOString();
+ try{
+   store.create(projectScope,{id:work,conversationId:randomUUID(),issue:{...issue,bodySha256,defaultHead:entry.H0},
+     goal:proposal.goal,createdAt:at,updatedAt:at,revision:0,version:1,requestId:id,stage:'execution',problem:null,source,
+     catalog:{path:f.catalogPath,sha256:hash(raw)},preparation:{...prepared,directory,H:entry.H0,repositoryPath:entry.objects},events:[]});
+ }finally{store.close();}
+ const assertApprovalOriginal=()=>{
+   if(!fsSync.existsSync(path)||hash(fsSync.readFileSync(path))!==entry.issueReviewSha256)
+     throw new Error('project_issue_review_approval_pending');
+ };
+ // Only the exchange reader is a fixture. Both routes use ProjectWork's approval and the original queue/controller.
+ const readReview=async (_scope:ProjectChatScope,_draft:unknown,bind?:(approval:IssueReviewApproval)=>void)=>{
+   assertApprovalOriginal();
+   bind?.({sha256:entry.issueReviewSha256,assertCurrent:assertApprovalOriginal});
+   return {state:'returned',approved:true,issueBodySha256:bodySha256};
+ };
+ t.mock.method(product as unknown as {issueReviewState:typeof readReview},'issueReviewState',readReview);
+ controls.onFinished(target=>product.onFinished(projectScope,target));
+ controls.setIssueApproval(async (actual,request)=>{
+   assert.equal(request.issueReviewSha256,entry.issueReviewSha256);
+   const check=await product.implementationIssueApproval(projectScope,actual,request);
+   if(withdrawAfterApproval)withdrawDuringRefresh=true;
+   return check;
+ });
+ const settled=async()=>{
+   for(let i=0;i<1000;i++){
+     const item=(await controls.state())[0]!.requests[0];
+     if(item&&!item.controllerActive&&(item.reason||item.status))return item;
+     await new Promise(r=>setTimeout(r,20));
+   }
+   assert.fail('fixture_first_send_readback_timeout');
+ };
+ await controls.prepare(source,{requestId:id,issueNumber:74});
+ const original=f.messages.q.issueImplementations().state(source,id),native=join(original.plan.operationRoot,'implementer','stdin.ndjson');
+ const countInputs=async()=>(await readFile(f.project.trace,'utf8')).split('model-input').length-1;
+ const before=await countInputs();
+ await rename(path,hidden);
+ await assert.rejects(product.confirmation(projectScope,work,{version:1,proposalSha256:hash(canonical(prepared.proposal))}),
+   /project_issue_review_approval_pending/);
+ // The Start HTTP handler retains the refused action on the work.
+ product.recordActionProblem(projectScope,work,1,'project_issue_review_approval_pending');
+ await assert.rejects(product.continueFirstInput(projectScope,work,id),/project_issue_review_approval_pending/);
+ await controls.begin(source,id);
+ assert.equal((await settled()).reason,'project_issue_review_approval_pending');
+ assert.equal(await exists(native),false);
+ await rename(hidden,path);
+
+ withdrawAfterApproval=true;
+ await controls.begin(source,id);
+ assert.equal((await settled()).reason,'project_issue_review_approval_pending');
+ assert.equal(await exists(native),false);
+ assert.equal(await countInputs(),before);
+ withdrawAfterApproval=false;
+ await rename(hidden,path);
+
+ const turn=BoundedCodexSession.prototype.turn;
+ const late=t.mock.method(BoundedCodexSession.prototype,'turn',async function(this:BoundedCodexSession,...args:Parameters<typeof turn>){
+   await rename(path,hidden);
+   return turn.apply(this,args);
+ });
+ try{
+   await controls.begin(source,id);
+   const blocked=await settled();
+   assert.equal(blocked.reason,'project_issue_review_approval_pending');
+   assert.equal(blocked.phase,'active_or_unknown');
+   assert.equal(blocked.controllerActive,false);
+   assert.equal(blocked.H1,null);
+   const exit=JSON.parse(await readFile(join(dirname(native),'exit.json'),'utf8'));
+   assert.equal(exit.code,0);
+   assert.equal(exit.signal,null);
+   assert.equal(JSON.parse(await readFile(join(dirname(native),'capture-status.json'),'utf8')).status,'complete');
+   assert.doesNotMatch(await readFile(native,'utf8'),/turn\/start/);
+   assert.equal((await controls.firstInputContinuation(source,id)).eligible,true);
+ }finally{late.mock.restore();if(await exists(hidden))await rename(hidden,path);}
+ const stale=(await product.state(projectScope)).works[0]!;
+ assert.equal(stale.problem,'project_issue_review_approval_pending');
+ assert.equal(stale.execution?.controllerActive,false);
+ let releaseRefresh!:()=>void;
+ holdRefresh=new Promise<void>(resolve=>{releaseRefresh=resolve;});
+ try{
+   assert.equal((await product.continueFirstInput(projectScope,work,id)).controllerActive,true);
+   const continuing=(await product.state(projectScope)).works[0]!;
+   assert.equal(continuing.execution?.controllerActive,true);
+   assert.equal(continuing.problem,null);
+   assert.equal(await countInputs(),before);
+ }finally{holdRefresh=undefined;releaseRefresh();}
+ const finished=await settled();
+ assert.equal(finished.status,'completed',JSON.stringify(finished));
+ assert.ok(finished.H1);
+ const delivered=(await product.state(projectScope)).works[0]!;
+ assert.equal(delivered.stage,'delivered',JSON.stringify(delivered));
+ assert.equal(delivered.delivery?.H,finished.H1);
+ assert.equal(delivered.execution?.controllerActive,false);
+ const history=await ProjectWorkStore.open(f.project.root);
+ try{
+   const events=history.get(projectScope,work).events;
+   assert.ok(events.some(e=>e.kind==='action_failed'&&e.detail==='project_issue_review_approval_pending'));
+   assert.equal(events.filter(e=>e.kind==='first_input_continuation_requested').length,1);
+ }finally{history.close();}
+ assert.equal(await countInputs(),before+1);
+ assert.doesNotMatch(await readFile(native,'utf8'),/turn\/start/);
+ const resumed=f.messages.q.issueImplementations().state(source,id);
+ assert.equal(resumed.operation,original.operation);
+ const recoveredWire=(await readFile(join(resumed.result.firstInputContinuation.nativeDirectory,'stdin.ndjson'),'utf8')).trim().split('\n')
+   .map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start');
+ assert.equal(recoveredWire.length,1);
+ const definition=JSON.parse(recoveredWire[0].params.input[0].text).validationDefinition;
+ assert.equal(definition.script,validation.script);
+ assert.equal(definition.readOnly,true);
 });
 
 async function implementationPage(t:TestContext,resources=true,resourceMode='normal',withSecretary=false,decorateGitHub?:(original:GitHubReaderFactory)=>GitHubReaderFactory,selectedLink=false,projectFiles=false,moveTarget?:string,projectFailure=false,largeRetainedMove=false){
@@ -3272,7 +3545,28 @@ async function unsentImplementation(t:TestContext,selectedLink=false){
  const load=(verify=async()=>{if(!failed&&await exists(join(operation,'input-manifest.json'))){failed=true;throw Error('fixture_source_temporarily_unavailable');}})=>IssueImplementationControls.load(catalog,hashBytes,f.entry.repository,async number=>({number,title:'Optional label fallback',body:f.body,url:'https://github.com/fixture/reception/issues/'+number}),verify);
  const hashBytes=hash(await readFile(catalog));let controls=await load();t.after(()=>controls.drain());
  const settled=async()=>{for(let n=0;n<1000;n++){const s=(await controls.state())[0]!.requests.find(r=>r.id===id);if(s&&!s.controllerActive)return s;await new Promise(r=>setTimeout(r,20));}throw Error('fixture_timeout');};
- await controls.prepare('implementation',{requestId:id,issueNumber:74});await controls.begin('implementation',id);assert.equal((await settled()).reason,'fixture_source_temporarily_unavailable');
+ await controls.prepare('implementation',{requestId:id,issueNumber:74});await controls.begin('implementation',id);
+ try{
+   assert.equal((await settled()).reason,'fixture_source_temporarily_unavailable');
+ }catch(error){
+   // The receiver fixture removes its own queue after this test. Copy the
+   // synthetic subprocess originals before teardown can erase the failure.
+   try{
+     const evidence=join(f.project.root,'first-input-setup-evidence');
+     await mkdir(evidence,{mode:0o700});
+     const authority=join(f.messages.store,'implementation-authority');
+     if(await exists(authority))await cp(authority,join(evidence,'owner-reads'),{
+       recursive:true,filter:path=>fsSync.statSync(path).isDirectory()||/^comment(?:-editor)?-(?:request\.json|exit\.json|stderr\.txt)$/.test(basename(path))
+     });
+     const db=new DatabaseSync(join(f.messages.store,'queue.sqlite'),{readOnly:true});
+     try{
+       const events=db.prepare(`SELECT kind,object,data,observed_at FROM events
+         WHERE kind LIKE 'issue_implementation_%' OR kind LIKE 'authority_%' OR kind LIKE 'resource_%' ORDER BY id`).all();
+       await writeFile(join(evidence,'queue-events.json'),JSON.stringify(events,null,2),{mode:0o600});
+     }finally{db.close();}
+   }catch(retention){t.diagnostic('First-input setup evidence retention failed: '+String(retention));}
+   throw error;
+ }
  const original=f.messages.q.issueImplementations().state('implementation',id);assert.equal(original.phase,'prepared');assert.equal(await readFile(f.project.trace,'utf8'),'');
  assert.equal(await exists(join(original.plan.workspace,'.git','tongxu-writer.json')),false);
  return {...f,id,operation,original,load,settled,control:()=>controls,reopen:async(verify?:()=>Promise<void>)=>{await controls.drain();controls=await load(verify);return controls;}};

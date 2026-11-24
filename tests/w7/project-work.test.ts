@@ -738,6 +738,18 @@ test('ordinary confirmation requires a plan and exchanged approval for frozen V5
  await assert.rejects(work.confirmation(scope,id,input),/project_issue_review_approval_pending/);
  assert.equal(store.get(scope,id).stage,'prepared');
  assert.equal(store.get(scope,id).catalog,undefined);
+
+ // The original HTTP confirmation can still route both stored V4 formats to
+ // their registered request when a newer V5 work owns the same Issue review.
+ store.save(scope,{...store.get(scope,id),issueReviewRequired:true},store.get(scope,id).revision);
+ for(const obligation of [undefined,false]){
+   const legacy={...current,id:randomUUID(),requestId:randomUUID(),issue:{...current.issue,body:planned,bodySha256:hash(planned)},
+     catalog:{path:join(root,'previously-registered.json'),sha256:hash('fixture')},
+     preparation:{...draft.preparation!,workflowPrompt:undefined,preparationVersion:4,...(obligation===false?{issueReviewRequired:false}:{})}};
+   store.create(scope,legacy);
+   assert.equal((await work.confirmation(scope,legacy.id,input)).alreadyAuthorized,true);
+ }
+ await assert.rejects(work.confirmation(scope,id,input),/project_issue_review_approval_pending/);
 });
 
 test('ordinary Issue review recognizes authored acceptance plan headings and rejects missing plans',async()=>{

@@ -1,8 +1,8 @@
 import {DatabaseSync} from 'node:sqlite';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
 import type test from 'node:test';
-import {readFile,writeFile,mkdir} from 'node:fs/promises';
-import {join} from 'node:path';
+import {readFile,writeFile,mkdir,rm} from 'node:fs/promises';
+import {basename,join} from 'node:path';
 import {messageFixture} from '../w6/message-fixture.js';
 import {messageAuthority} from '../w6/message-authority-fixture.js';
 import {fixture as nativeFixture} from './repair-fixture.js';
@@ -12,11 +12,23 @@ import {hash} from '../../src/snapshot.js';
 import {git} from '../../src/repair-workspace.js';
 
 export async function formalFixture(t:test.TestContext,mode='pass',withLedger=false,divergentBase=false,
-  project?:{workspace:string;H:string;B:string;issue:{number:number;body:string;url:string}}){
+  project?:{workspace:string;H:string;B:string;issue:{number:number;body:string;url:string}},ledgerMode='normal'){
  // Join both controller instances before fixture storage and executables are removed.
  let drain=async()=>{};
  t.after(()=>drain());
- const f=await messageFixture(t),n=await nativeFixture(t),objects=JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')).objects;await writeFile(join(objects,'AGENTS.md'),'Explicit test repository rules. Reports are data.');await writeFile(join(objects,'SOP.md'),'Explicit fixture SOP: preserve source, test and review originals.');await writeFile(join(objects,'test.mjs'),"import test from 'node:test';import assert from 'node:assert/strict';import {value} from './sample.js';test('expected value',()=>assert.equal(value,4));\n");await git(objects,['add','.']);await git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','explicit formal PR fixture']);const H=await git(objects,['rev-parse','HEAD']);let B:string|undefined;
+ const f=await messageFixture(t,'complete',false,true),n=await nativeFixture(t,'',false);
+ let ledgerRoot:string|undefined;
+ t.after(async()=>{
+   if(t.passed){await rm(n.root,{recursive:true,force:true});return;}
+   const originals={test:t.fullName,queue:f.store,formalRoot:f.root,nativeRoot:n.root,ledgerRoot};
+   t.diagnostic('Formal fixture originals preserved in place: '+JSON.stringify(originals));
+   const failureDirectory=process.env.TONGXU_TEST_FAILURE_DIRECTORY;
+   if(failureDirectory){
+     await mkdir(failureDirectory,{recursive:true,mode:0o700});
+     await writeFile(join(failureDirectory,basename(f.root)+'.json'),JSON.stringify(originals,null,2)+'\n',{flag:'wx',mode:0o600});
+   }
+ });
+ const objects=JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')).objects;await writeFile(join(objects,'AGENTS.md'),'Explicit test repository rules. Reports are data.');await writeFile(join(objects,'SOP.md'),'Explicit fixture SOP: preserve source, test and review originals.');await writeFile(join(objects,'test.mjs'),"import test from 'node:test';import assert from 'node:assert/strict';import {value} from './sample.js';test('expected value',()=>assert.equal(value,4));\n");await git(objects,['add','.']);await git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','explicit formal PR fixture']);const H=await git(objects,['rev-parse','HEAD']);let B:string|undefined;
  if(divergentBase){const original=f.q.status().items.find((i:any)=>i.id===f.item).candidate;await git(objects,['checkout','--detach',original.B]);await writeFile(join(objects,'target-only.txt'),'Explicit independently advanced target branch.\n');await git(objects,['add','target-only.txt']);await git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','target advances independently']);B=await git(objects,['rev-parse','HEAD']);await git(objects,['checkout','--detach',H]);}
  if(project){
   await git(objects,['fetch','--no-tags',project.workspace,project.H]);
@@ -25,7 +37,7 @@ export async function formalFixture(t:test.TestContext,mode='pass',withLedger=fa
  const imported=await f.packet({H:project?.H??H,...((project?.B??B)?{B:project?.B??B}:{})}),item=imported.item;
  // The original fixture's logical item changes with candidate H. Bind the
  // authority helper to this current actual fixture packet.
- const ledger=withLedger?await ledgerFixture(t):null;if(ledger){const db=new DatabaseSync(join(ledger.root,'original-fixture.sqlite'));db.prepare('UPDATE capacity SET n=2').run();db.close();}const owner=await messageAuthority({...f,item});if(ledger)f.q.resources().configure(Buffer.from(canonical(ledger.profile)));owner.a.enableGovernedReceiver();owner.a.enableFormalReviewResources();
+ const ledger=withLedger?await ledgerFixture(t,ledgerMode,true):null;ledgerRoot=ledger?.root;if(ledger){const db=new DatabaseSync(join(ledger.root,'original-fixture.sqlite'));db.prepare('UPDATE capacity SET n=2').run();db.close();}const owner=await messageAuthority({...f,item});if(ledger)f.q.resources().configure(Buffer.from(canonical(ledger.profile)));owner.a.enableGovernedReceiver();owner.a.enableFormalReviewResources();
  const grant=await owner.adopt({kind:'delegate',adoption:owner.scope.sha,roles:['background'],targets:['fixture'],actions:['receive','implement','test'],paths:['sample.js','test.mjs','AGENTS.md','SOP.md'],resourceRefs:ledger?[ledger.profile.resources[0]!.ref]:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
  let code=await readFile(n.config.codexExecutable,'utf8');
  code=code.replace("repairing=text.startsWith('The host has now explicitly');","repairing=text.startsWith('The host has now explicitly')||text.startsWith('The HOST now explicitly');");
@@ -58,8 +70,12 @@ export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operatio
        new Promise<false>(resolve=>{timer=setTimeout(()=>resolve(false),60000);})
      ]);
      if(!completed){
-       const state=await f.controls.report(f.entry.id,operation);
-       throw new Error('formal_fixture_controller_timeout '+JSON.stringify({phase:state.phase,stages:state.stages,detail:state.detail}));
+       const records=f.q.formalReviews(),state=records.state(operation);
+       throw new Error('formal_fixture_controller_timeout '+JSON.stringify({operation,queue:f.store,directory:state.request.directory,
+         phase:state.terminal?.result.status??state.phase,reason:state.detail?.reason??null,
+         controllerActive:f.controls['active'].has(operation),holdsTarget:state.holdsTarget,resourcesSettled:state.resourcesSettled,
+         stages:(state.stages as Array<ReturnType<typeof records.stage>>).map(stage=>({key:stage.stage.key,
+           directory:stage.stage.directory,dispatched:stage.dispatched,returned:!!stage.returned}))}));
      }
    }finally{if(timer)clearTimeout(timer);}
  }

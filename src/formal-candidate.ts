@@ -12,6 +12,7 @@ import {readPacket} from './queue-evidence.js';
 import {regular,exists} from './repair-workspace.js';
 import {PublicationHttp} from './publication-http.js';
 import {readEventSource,type EventSourceObservation} from './event-source.js';
+import type {EventProfile} from './event-contract.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
@@ -20,6 +21,17 @@ import type {QueueStore} from './queue-store.js';
 import type {FormalEntry,FormalSource} from './formal-review-controls.js';
 import type {FormalStage} from './formal-review-store.js';
 type Row=Record<string,any>;
+
+export async function readFormalIssue(profile:EventProfile,candidate:FormalSource['candidate'],number:number,directory:string):Promise<FormalSource['issue']>{
+  await privateDirectory(directory,true);
+  const http=new PublicationHttp(directory,profile.ghExecutable,profile.ghSha256,profile.repository,candidate.pr,candidate.H,candidate.target,
+    true,profile.executionKind==='github',{issues:[number],collection:false});
+  const response=await http.request('GET',`repos/${profile.repository}/issues/${number}`),issue=response.value;
+  if(response.status!==200||issue.number!==number||typeof issue.body!=='string'||
+     issue.html_url!==`https://github.com/${profile.repository}/issues/${number}`)
+    throw new Error('formal_issue_source_invalid');
+  return {number:issue.number,body:issue.body,url:issue.html_url};
+}
 
 /** The existing collector/verifier produce real next-candidate originals.
  * A verifier's actual running report can bind test permission before its first
@@ -139,13 +151,22 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
    // This durable event precedes any preparation effect in the linked path.
    records.progress(operation,'candidate_validation_attempt',{directory:output});
   }else records.progress(previous.operation,'candidate_preparation_attempt',{initialDirectory,directory:output});
-  await verify({snapshots:[snapshot],objects:fix.workspace,plan:entry.repair.testPlan,output},{registered:()=>{},
+  let refreshFailure:string|undefined;
+  const {report}=await verify({snapshots:[snapshot],objects:fix.workspace,plan:entry.repair.testPlan,output},{registered:()=>{},
    executionRegistered:async intent=>{if(operation)records.progress(operation,'registered_test_intent',{intent});},
    startGate:{refresh:async()=>{
-    if(!stage)await admit();
-    else{await refreshOwner();await checkResources(stage);}
-    // Owner and ledger reads can outlast an earlier PR observation.
-    sourceObservation=await readEventSource(profile,c.pr,join(root,'before-docker-'+randomUUID()));
+    try{
+     if(!stage)await admit();
+     else{await refreshOwner();await checkResources(stage);}
+     // Read the adopted Issue and PR after the Owner and ledger waits.
+     const issue=await readFormalIssue(profile,c,entry.issue.number,join(root,'before-docker-issue-'+randomUUID()));
+     if(canonical(issue)!==canonical(previous.request.material.issue))
+       throw new Error('formal_candidate_or_requirements_changed');
+     sourceObservation=await readEventSource(profile,c.pr,join(root,'before-docker-'+randomUUID()));
+    }catch(error){
+     refreshFailure=error instanceof Error&&/^[a-z0-9_]{1,128}$/.test(error.message)?error.message:'formal_candidate_refresh_failed';
+     throw error;
+    }
    },start:effect=>{
     if(!stage||!operation)throw new Error('formal_original_next_verifier_binding_required');
     records.effect(operation,stage.key,observations,()=>{
@@ -155,6 +176,9 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     },firstInput);
     firstInput=false;
    }}});
+  if(firstInput)records.progress(previous.operation,'candidate_preparation_blocked',{
+   directory:output,verifierOperation:operation??null,reportId:report.id,gaps:report.gaps,
+   ...(refreshFailure?{refreshFailure}:{})});
   if(!operation)throw new Error('formal_next_verifier_not_started');await checkLive();
   if(firstInput)throw new Error('formal_next_verifier_unstarted_original_requires_inspection');
   return complete();

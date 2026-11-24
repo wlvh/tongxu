@@ -175,8 +175,14 @@ async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:
     const attempted={id:id+1,method:'turn/start',params:{threadId:binding.threadId,input:[{type:'text',text:input}],approvalPolicy:'never',sandboxPolicy:{type:'readOnly',networkAccess:false},...codexTurnChoice(model),outputSchema:schema}};
     if(canonical(expectedRequests)!==canonical(expected)&&canonical(expectedRequests)!==canonical([...expected,attempted]))
       throw new Error('implementation_first_send_intent_changed');
-    if(nativeNames.includes('native-boundary-failure.json')&&canonical(await read('native-boundary-failure.json'))!==canonical({reason:'executor_closed',stage:'turn_rejected',turnIds:[]}))
-      throw new Error('implementation_first_send_input_possible');
+    if(nativeNames.includes('native-boundary-failure.json')){
+      const boundary=await read('native-boundary-failure.json');
+      const approvalBlocked=!fixed.request.continuation&&(fixed.request.issueReviewSha256||fixed.request.workflowPrompt)&&
+        boundary.reason==='project_issue_review_approval_pending'&&
+        canonical(await json(failurePath))===canonical({reason:boundary.reason,originalFilesPreserved:true,automaticRetry:false});
+      if(canonical(boundary)!==canonical({reason:approvalBlocked?'project_issue_review_approval_pending':'executor_closed',stage:'turn_rejected',turnIds:[]}))
+        throw new Error('implementation_first_send_input_possible');
+    }
   }
   const replies=new Map<number,any>(),accountUpdates:Row[]=[];
   if(canonical(sent)!==canonical(expected)||!hasIntent&&canonical(expectedRequests)!==canonical(expected))throw new Error('implementation_first_send_metadata_unknown');

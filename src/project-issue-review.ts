@@ -1,4 +1,5 @@
 import {join} from 'node:path';
+import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular,exists} from './repair-workspace.js';
@@ -22,6 +23,7 @@ export type ReviewMaterial={work:string;repository:string;issue:{number:number;b
     registeredTests:unknown;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>;reviewPages?:ReviewPages};
   additionalSources?:Awaited<ReturnType<typeof readFormalSource>>[]};
 type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:AIRuntimeChoice;executionKind:'fixture'|'native_capture';verdictProtocol?:1;pageQueue?:ReviewPageQueue;integrationObjects?:string};
+export type IssueReviewApproval={sha256:string;assertCurrent:()=>void};
 const subject=(m:ReviewMaterial)=>({kind:'local-git' as const,repository:m.integration?'local/project-integration-review':'local/project-issue-review',pr:null,
   H:m.head,B:m.integration?.base??m.head,target:m.integration?.target??'issue-review'});
 const verdictProtocol={PASS:'Return PASS only with an empty coverageGaps and ownerQuestions array and zero priority 0 or 1 findings. Keep transferable nonblocking observations in priority 2 findings, if applicable.',
@@ -153,11 +155,37 @@ async function peerCapture(directory:string,request:ReviewRequest){
   return {sessionId,turns};
 }
 
-export async function readProjectIssueReview(directory:string,material:ReviewMaterial){
+// Seal the existing reader's inputs, including absence of a capture failure.
+// Read only named files. The Kimi workspace may link to a credential store.
+function issueApprovalOriginals(directory:string,request:ReviewRequest){
+  const common=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json','capture-failure.json'];
+  const names=['request.json',
+    ...[...common,'completed.json','binding.json','reconciled-tools.json','expected-requests.json','inputs.json','native-tool-transports.json'].map(name=>'correctness/'+name),
+    ...[...common,'prompt-boundaries.ndjson','session.json','launch.json','selection.json',
+      ...(request.executionKind==='native_capture'?['profile.json','profile-observed.json','kimi-home/config.toml',
+        ...Object.keys(extraProfileFiles('kimi',join(directory,'minimality'),request.minimality.system))]:[])].map(name=>'minimality/'+name)];
+  return hash(canonical(names.map(name=>{
+    const path=join(directory,name);
+    let stat;
+    try{stat=lstatSync(path);}catch(error){
+      if((error as NodeJS.ErrnoException).code==='ENOENT')return [name,null];
+      throw error;
+    }
+    if(!stat.isFile()||stat.nlink!==1||stat.size>16*1024*1024||realpathSync(path)!==path)
+      throw new Error('project_issue_review_approval_pending');
+    const bytes=readFileSync(path);
+    if(bytes.length!==stat.size)throw new Error('project_issue_review_approval_pending');
+    return [name,hash(bytes)];
+  })));
+}
+
+export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void){
   if(!await exists(directory))return null;
   try{
-    const request=JSON.parse((await read(directory,'request.json')).toString()) as ReviewRequest;
+    const requestBytes=await read(directory,'request.json'),request=JSON.parse(requestBytes.toString()) as ReviewRequest;
     if(canonical(request.material)!==canonical(material)||request.peer.tool!=='kimi')throw new Error('project_issue_review_binding_changed');
+    const approvalSha256=bindApproval?issueApprovalOriginals(directory,request):undefined;
+    if(bindApproval&&!(await read(directory,'request.json')).equals(requestBytes))throw new Error('project_issue_review_binding_changed');
     const [gpt,kimi]=await Promise.all([readRepairSession(join(directory,'correctness')),peerCapture(join(directory,'minimality'),request)]);
     const inputs=JSON.parse((await read(join(directory,'correctness'),'inputs.json')).toString());
     const wire=rows(await read(join(directory,'correctness'),'stdin.ndjson')),starts=wire.filter(m=>m.method==='thread/start'),turns=wire.filter(m=>m.method==='turn/start');
@@ -192,6 +220,14 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
     const correctness=parse(gpt.turns[a]!.final!.text,reviewed),minimality=parse(kimi.turns[b]!.final,reviewed);
     const passed=correctness.verdict==='PASS'&&minimality.verdict==='PASS';
     const legacyPagedPass=passed&&!legacyCoverageComplete;
+    if(bindApproval&&approvalSha256&&passed&&!legacyPagedPass){
+      const assertCurrent=()=>{
+        try{if(issueApprovalOriginals(directory,request)===approvalSha256)return;}catch{/* Evidence is no longer readable. */}
+        throw new Error('project_issue_review_approval_pending');
+      };
+      assertCurrent();
+      bindApproval({sha256:approvalSha256,assertCurrent});
+    }
     return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,
       approved:passed&&!legacyPagedPass,executionKind:request.executionKind,
       ...(legacyPagedPass?{recordedApproved:true as const,reason:'project_integration_review_legacy_paging_coverage_unverified' as const}:{}),

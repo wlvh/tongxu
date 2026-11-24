@@ -5,8 +5,13 @@ import { join } from 'node:path';
 import { hash } from '../../src/snapshot.js';
 import type { EventProfile } from '../../src/event-contract.js';
 
-export async function sourceFixture(t:test.TestContext,repository='fixture/events'){
-  const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-event-source-fixture-'));t.after(()=>rm(root,{recursive:true,force:true}));const statePath=join(root,'source.json'),exe=join(root,'gh-source.mjs');
+export async function sourceFixture(t:test.TestContext,repository='fixture/events',keepOriginalsOnFailure=false){
+  const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-event-source-fixture-'));
+  t.after(async()=>{
+    if(!keepOriginalsOnFailure||t.passed)await rm(root,{recursive:true,force:true});
+    else t.diagnostic('Source fixture originals: '+root);
+  });
+  const statePath=join(root,'source.json'),exe=join(root,'gh-source.mjs');
   const state={H:'a'.repeat(40),B:'b'.repeat(40),target:'main',body:null,updatedAt:'2026-10-20T00:00:00Z',comments:[],inline:[],reviews:[],checks:[],statuses:[],mode:'normal',prReads:0,requests:[]};await writeFile(statePath,JSON.stringify(state),{mode:0o600});
   const source=`#!${process.execPath}\nimport fs from 'node:fs';const file=${JSON.stringify(statePath)},s=JSON.parse(fs.readFileSync(file,'utf8')),args=process.argv.slice(2),path=args.at(-1),method=args[args.indexOf('--method')+1];s.requests.push({path,method,env:Object.keys(process.env)});const prefix=${JSON.stringify('repos/'+repository)};let status=200,value,link='';
 if(method!=='GET')throw new Error('fixture mutation forbidden');

@@ -182,8 +182,8 @@ test('dual verification can answer every finding from two valid reports',()=>{
  assert.throws(()=>validateFormalVerification({...result,assessments:assessments.slice(0,20)},batch),/formal_complete_batch_verification_required/);
 });
 
-async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4],withLedger=false){
- const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':mode==='refuted'?'refuted':'pass',mode==='replace-ended'||withLedger,false,project);
+async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4],withLedger=false,ledgerMode='normal'){
+ const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':mode==='refuted'?'refuted':'pass',mode==='replace-ended'||withLedger,false,project,mode==='replace-ended'?'timeout-first-capabilities':ledgerMode);
  const peer=await additionalFixture(t,'kimi',mode==='late-peer'?'after-terminal-text':
   ['late-close','fix-late-close','fix-archived-failure'].includes(mode)?'text-during-close':'complete');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -923,7 +923,7 @@ for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-
 
 for(const scenario of ['native','acp','possible-send','cold-intact','cold-missing','cold-changed'])test('formal capture-gap first-input closeout '+scenario,async t=>{
  const native=scenario==='native'||scenario==='possible-send',interrupted=scenario.startsWith('cold-');
- const {f,peer}=await dualPrograms(t,'pass',undefined,undefined,true);
+ const {f,peer}=await dualPrograms(t,'pass',undefined,undefined,true,scenario==='cold-changed'?'timeout-first-capabilities':'normal');
  const ledger=f.ledger!;
  const binary=native?f.n.config.codexExecutable:peer.binary;
  const code=await readFile(binary,'utf8');
@@ -940,7 +940,7 @@ for(const scenario of ['native','acp','possible-send','cold-intact','cold-missin
  }};
  const catalogSha=hash(await readFile(f.catalog));
  const open=()=>FormalReviewControls.load(f.catalog,catalogSha,f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
- const controls=await open();t.after(()=>controls.drain());
+ let controls=await open();t.after(()=>controls.drain());
  const {operation}=await controls.prepare(f.entry.id,'capture-gap-'+scenario);
  const fault='fixture_interruption_after_capture_gap';
  const interruption=interrupted?t.mock.method(QueueFormalRoundHost.prototype,'finishCaptureGap',async()=>{throw new Error(fault);}):null;
@@ -948,12 +948,53 @@ for(const scenario of ['native','acp','possible-send','cold-intact','cold-missin
    await waitFor(async()=>!(await c.report(f.entry.id,operation)).controllerActive);
    return c.report(f.entry.id,operation);
  };
- await controls.begin(f.entry.id,operation);
+ let recoveredClaim: {id:string;stage:ReturnType<FormalReviews['stage']>['stage']}|undefined;
+ assert.equal((await controls.begin(f.entry.id,operation)).controllerActive,true);
  let report=await wait(controls);
+ if(scenario==='cold-changed'){
+   assert.equal(report.phase,'waiting');
+   assert.equal(report.detail?.reason,'resource_provider_timeout_result_unknown');
+   assert.deepEqual(report.stages,[{key:'round-1/correctness-initial',role:'reviewer',dispatched:false,returned:false}]);
+   const {stage}=f.q.formalReviews().stage(operation,'round-1/correctness-initial');
+   const id=resourceRequestHash(stage.resources[0]!),resourceDirectory=join(f.store,'resource-'+id);
+   const [attempt]=await readdir(resourceDirectory);
+   assert.ok(attempt&&attempt.startsWith('capabilities-'));
+   const capture=join(resourceDirectory,attempt);
+   const readCapture=async(file:string)=>JSON.parse(await readFile(join(capture,file),'utf8'));
+   const launch=await readCapture('launch.json'),exit=await readCapture('exit.json');
+   assert.equal((await readCapture('fixed-input.json')).command,'capabilities');
+   assert.equal((await readCapture('stdout.ndjson')).requestId,id);
+   assert.equal((await readCapture('capture-status.json')).status,'complete');
+   assert.equal(exit.code,0);
+   assert.equal(exit.signal,null);
+   const timedOut=f.q.resources().status(id);
+   assert.equal(timedOut.state,'prepared_not_sent');
+   assert.equal(timedOut.claimAttempts,0);
+   assert.deepEqual(ledger.state().claims,[]);
+   assert.deepEqual((await readdir(dirname(stage.directory))).filter(name=>name.startsWith('round-')),[]);
+   assert.equal((await f.calls()).length,0);
+   t.diagnostic(JSON.stringify({operation,capture,startedAt:launch.startedAt,endedAt:exit.at,phase:report.phase,
+     reason:report.detail?.reason,stage:stage.key,resource:timedOut.state,claimAttempts:timedOut.claimAttempts}));
+   await controls.drain();
+   controls=await open();
+   assert.equal((await controls.begin(f.entry.id,operation)).controllerActive,true);
+   report=await wait(controls);
+   recoveredClaim={id,stage};
+ }
  interruption?.mock.restore();
  const state=f.q.formalReviews().state(operation),lane=native?'correctness':'impact';
  const stages=state.stages as ReturnType<FormalReviews['stage']>[];
  const directory=join(state.request.directory,'round-1-'+lane+'-initial'),key='round-1/'+lane+'-initial';
+ const pending=JSON.stringify({operation,phase:report.phase,reason:report.detail?.reason??report.result?.reason,
+   stages:report.stages,claims:ledger.state().claims.length,at:new Date().toISOString()});
+ assert.equal(report.phase,interrupted||scenario==='possible-send'?'waiting':'needs_evidence',pending);
+ assert.equal(report.detail?.reason??report.result?.reason,interrupted?fault:
+   scenario==='possible-send'?'formal_capture_gap_unbound':'formal_review_capture_budget',pending);
+ assert.ok(stages.some(s=>s.stage.key===key),pending);
+ if(recoveredClaim){
+   assert.deepEqual(f.q.formalReviews().stage(operation,recoveredClaim.stage.key).stage,recoveredClaim.stage);
+   assert.equal(f.q.resources().status(recoveredClaim.id).claimAttempts,1);
+ }
  const stdin=await readFile(join(directory,'stdin.ndjson')),stderr=await readFile(join(directory,'stderr.txt'));
  const sent=stdin.toString().trim().split('\n').map(row=>JSON.parse(row)).filter(row=>['turn/start','session/prompt'].includes(row.method));
  assert.equal(sent.length,0);
@@ -1172,6 +1213,42 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.ok(result.material.diff.length>0);assert.equal(result.material.reviewPages,undefined);
  assert.equal(result.phase,'pass',JSON.stringify(result.detail));
  assert.equal((await f.calls()).length,1);
+});
+
+test('Issue approval seals both original exchanges until the first-input check',async t=>{
+ const {f,peer}=await dualPrograms(t,'pass');
+ const codex=await readFile(f.n.config.codexExecutable,'utf8');
+ await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
+   'context.candidate??={H:context.material.head};')
+   .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:'));
+ const impact=await readFile(peer.binary,'utf8');
+ await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
+   .replace('reviewedInputSha256:envelope.material.sha256,','reviewedInputSha256:envelope.reviewedInputSha256,'));
+ const issue=f.live.issue,body=issue.body+'\n\n## 用户视角验收计划\n- Verify the original behavior.';
+ const material={work:randomUUID(),repository:f.live.candidate.repository,head:f.live.candidate.H,goal:'Verify the fixed Issue',
+   issue:{...issue,body,bodySha256:hash(body)}};
+ const choice={tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,
+   settingsRevision:0,role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()} as const;
+ const directory=join(f.root,'issue-review');
+ await runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{});
+ let approval:import('../../src/project-issue-review.js').IssueReviewApproval|undefined;
+ const read=async()=>{
+   approval=undefined;
+   return readProjectIssueReview(directory,material,value=>{approval=value;});
+ };
+ assert.equal((await read())?.state,'returned');
+ const original=approval!;
+ assert.ok(original.sha256);
+ const wire=join(directory,'minimality','stdout.ndjson'),hidden=wire+'.missing';
+ await rename(wire,hidden);
+ try{
+   assert.throws(original.assertCurrent,/project_issue_review_approval_pending/);
+   assert.equal((await read())?.state,'pending_or_unknown');
+   assert.equal(approval,undefined);
+ }finally{await rename(hidden,wire);}
+ assert.equal((await read())?.state,'returned');
+ assert.equal(approval!.sha256,original.sha256);
+ original.assertCurrent();
 });
 
 for(const mode of ['current','legacy-partial','legacy-complete'])test(
@@ -1745,7 +1822,15 @@ for(const mode of ['missing-peer','late-peer','late-close','resume-live','replac
  const report=()=>control.report(id,op);
  await control.begin(id,op);
  await waitFor(async()=>!(await report()).controllerActive);
- const original=await report();
+ let original=await report();
+ if(mode==='replace-ended'&&original.detail.reason==='resource_provider_timeout_result_unknown'){
+  const firstAttempt=original;
+  assert.ok(firstAttempt.stages.every((stage:any)=>!stage.dispatched&&!stage.returned));
+  assert.equal(f.ledger!.state().claims.length,0);
+  await control.drain();control=await open();
+  await control.begin(id,op);await waitFor(async()=>!(await report()).controllerActive);
+  original=await report();
+ }
  if(mode==='replace-fix-wait'){
   assert.equal(original.detail.reason,'explicit_fixture_waiting_for_fix_authority');
   assert.equal(original.ownsOriginalSessions,true);

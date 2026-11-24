@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync,readFileSync,writeFileSync} from 'node:fs';
 import {ResourceRecords} from '../../src/resource-store.js';
+import {resourceRequestHash} from '../../src/resource-contract.js';
+import {resourceAction} from '../../src/resource-claims.js';
 import {readFile,readdir,rename,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -21,27 +23,25 @@ import {QueueStore} from '../../src/queue-store.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
 import type {FormalCombinationBinding} from '../../src/project-work.js';
 
-function foregroundClock(controls:FormalReviewControls){
-  const originalSet=globalThis.setTimeout,originalClear=globalThis.clearTimeout;
-  const timers=new Map<ReturnType<typeof setTimeout>,()=>void>();
-  globalThis.setTimeout=((callback:(...args:any[])=>void,delay?:number,...args:any[])=>{
-    if(delay!==10000)return originalSet(callback,delay,...args);
-    const handle={unref(){return handle;}} as unknown as ReturnType<typeof setTimeout>;
-    timers.set(handle,()=>callback(...args));
+function foregroundClock(t:test.TestContext,controls:FormalReviewControls){
+  let scheduled:{handle:ReturnType<typeof setTimeout>;check:()=>void}|undefined;
+  const control=controls as unknown as {scheduleForegroundCheck:(check:()=>void)=>ReturnType<typeof setTimeout>};
+  const schedule=t.mock.method(control,'scheduleForegroundCheck',(check:()=>void)=>{
+    const handle=setTimeout(check,10000);
+    clearTimeout(handle);
+    scheduled={handle,check};
     return handle;
-  }) as typeof setTimeout;
-  globalThis.clearTimeout=((handle:ReturnType<typeof setTimeout>)=>{
-    if(!timers.delete(handle))originalClear(handle);
-  }) as typeof clearTimeout;
+  });
   return {
-    pending:()=>timers.size,
+    pending:()=>scheduled&&controls['timer']===scheduled.handle?1:0,
     fire(){
-      const scheduled=timers.entries().next().value;
-      assert.ok(scheduled,'foreground discovery timer must remain scheduled');
-      timers.delete(scheduled[0]);scheduled[1]();
+      assert.ok(scheduled&&controls['timer']===scheduled.handle,'foreground discovery timer must remain scheduled');
+      const {check}=scheduled;
+      scheduled=undefined;
+      check();
     },
-    async tick(){this.fire();await (controls as any).checking;},
-    restore(){globalThis.setTimeout=originalSet;globalThis.clearTimeout=originalClear;}
+    async tick(){this.fire();await controls['checking'];},
+    restore(){schedule.mock.restore();}
   };
 }
 
@@ -50,13 +50,17 @@ test('formal timer start is serial during a check and drain prevents rearming',a
   const root=await mkdtemp(join(tmpdir(),'formal-timer-'));
   const catalog=join(root,'catalog.json'),bytes=Buffer.from(canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[]}));
   await writeFile(catalog,bytes);
-  const controls=await FormalReviewControls.load(catalog,hash(bytes),[]),clock=foregroundClock(controls);
+  const controls=await FormalReviewControls.load(catalog,hash(bytes),[]),clock=foregroundClock(t,controls);
   let release!:()=>void;
   const pending=new Promise<void>(resolve=>{release=resolve;});
   let checks=0;
   controls.advance=async()=>{checks++;await pending;};
   try{
     controls.start();controls.start();assert.equal(clock.pending(),1);
+    // A Docker watchdog happens to use the same delay as the foreground poll.
+    const unrelated=setTimeout(()=>{},10000);
+    try{assert.equal(clock.pending(),1,'an unrelated watchdog must remain on the real clock');}
+    finally{clearTimeout(unrelated);}
     clock.fire();controls.start();controls.start();
     assert.equal(clock.pending(),0,'start during checking cannot schedule another timer');
     const drained=controls.drain();release();await drained;
@@ -75,7 +79,7 @@ async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWo
   const first=await ended(f,prepared.operation);
   assert.equal(first.phase,'awaiting_publication',JSON.stringify(first.detail));
   const fix=first.result.fix;
-  const remote=await sourceFixture(t,'fixture/reception');
+  const remote=await sourceFixture(t,'fixture/reception',true);
   const source=(await readFile(remote.profile.ghExecutable,'utf8'))
     .replace('number:1,body:s.body','id:101,number:1,body:s.body')
     .replace('comments:s.comments.length','commits:s.collectionCommits.length,changed_files:s.collectionFiles.length,comments:s.comments.length');
@@ -107,6 +111,58 @@ async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWo
   return {f,first,fix,remote};
 }
 
+test('formal returned review preserves the original unsettled claim after a provider result timeout',async t=>{
+  const f=await formalFixture(t,'pass',true,false,undefined,'timeout-after-result');
+  const {operation}=await f.controls.prepare(f.entry.id,'provider-result-timeout');
+  await f.controls.begin(f.entry.id,operation);
+  const blocked=await ended(f,operation);
+  assert.equal(blocked.phase,'waiting');
+  assert.equal(blocked.detail.reason,'resource_provider_timeout_result_unknown');
+  assert.equal(blocked.controllerActive,false);
+  assert.equal(blocked.holdsTarget,true);
+  assert.equal(blocked.resourcesSettled,false);
+  assert.equal(blocked.stages.length,1);
+  assert.equal(blocked.stages[0]!.returned,true);
+  const stage=f.q.formalReviews().stage(operation,'round-1/review').stage;
+  const id=resourceRequestHash(stage.resources[0]!),resources=f.q.resources();
+  const claim=resources.status(id),dispatch=resources.originalDispatch(id,'result');
+  const input=JSON.parse(await readFile(join(dispatch.directory,'stdin.ndjson'),'utf8'));
+  const exit=JSON.parse(await readFile(join(dispatch.directory,'exit.json'),'utf8'));
+  assert.equal(claim.state,'result_pending');
+  assert.equal(claim.resultAttempts,1);
+  assert.equal(dispatch.controllerReturned,true);
+  assert.equal(input.requestId,id);
+  assert.equal(input.outcome.claimId,claim.claim.id);
+  assert.equal(exit.signal,'SIGTERM');
+  assert.equal(await readFile(join(dispatch.directory,'stdout.ndjson'),'utf8'),'');
+  // The fixture provider applied the exact effect before withholding the reply.
+  // Only the ledger can prove it, so the operation stays blocked in the queue.
+  assert.deepEqual(f.ledger!.state().settlements.map(row=>row.id),[id]);
+  assert.equal((await f.calls()).length,1);
+  assert.throws(()=>f.q.formalReviews().finish(operation,{status:'pass',candidate:stage.candidate,reviewKey:stage.key}),
+    /formal_original_resource_outcome_unknown/);
+  await f.controls.drain();
+  const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live);
+  try{
+    await cold.begin(f.entry.id,operation);
+    const resumed=await ended({...f,controls:cold},operation);
+    assert.equal(resumed.detail.reason,'formal_original_resource_outcome_unknown');
+    assert.equal(resumed.holdsTarget,true);
+    assert.equal(resumed.resourcesSettled,false);
+    assert.equal(resources.status(id).resultAttempts,1);
+    assert.equal((await f.calls()).length,1);
+    await resourceAction(f.store,id,'lookup','background');
+    assert.equal(resources.settledOutcome(id),true);
+    await cold.begin(f.entry.id,operation);
+    const settled=await ended({...f,controls:cold},operation);
+    assert.equal(settled.phase,'pass');
+    assert.equal(settled.holdsTarget,false);
+    assert.equal(resources.status(id).resultAttempts,1);
+    assert.deepEqual(f.ledger!.state().settlements.map(row=>row.id),[id]);
+    assert.equal((await f.calls()).length,1);
+  }finally{await cold.drain();}
+});
+
 if(process.env.TONGXU_TEST_DOCKER_CONFIG){
   async function fixtureVerifier(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,
     docker:Awaited<ReturnType<typeof dockerProtocolFixture>>,read=async()=>f.live){
@@ -121,7 +177,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
 
   for(const boundary of ['repeated-failure','saved-link','attempt-missing'] as const)test('published verifier resumes parent preparation '+boundary,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
-    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const docker=await dockerProtocolFixture(t,host.endpoint,true);
     const {f,first}=await publishedFixture(t,false,f=>fixtureVerifier(t,f,docker));
     const records=f.q.formalReviews(),entry=f.entry.id+':candidate-material';
     const root=join(records.state(first.operation).request.directory,'next-candidate');
@@ -146,6 +202,10 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     const attempts=boundary==='repeated-failure'?2:1;
     for(let i=0;i<attempts;i++)await assert.rejects(original.advance(),/formal_next_verifier_not_started/);
     const originals=new Map<string,Buffer>();
+    const blocked=records.progressHistory(first.operation,'candidate_preparation_blocked');
+    assert.equal(blocked.length,attempts);
+    assert.ok(blocked.every(event=>event.verifierOperation===null&&event.refreshFailure==='fixture_source_unavailable'&&
+      event.gaps.includes('docker_runtime_probe_failed')));
     for(const {directory} of records.progressHistory(first.operation,'candidate_preparation_attempt')){
       const probe=join(directory,'docker-runtime','probe','execution.json');
       const bytes=await readFile(probe),capture=JSON.parse(bytes.toString());
@@ -203,7 +263,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
 
   test('registered verifier refuses a description edit before the scheduled source poll',async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
-    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const docker=await dockerProtocolFixture(t,host.endpoint,true);
     const {f,fix,remote}=await publishedFixture(t,false,f=>fixtureVerifier(t,f,docker));
     const records=f.q.formalReviews(),entry=f.entry.id+':candidate-material';
     const checkStage=FormalReviews.prototype.checkStage;
@@ -233,17 +293,19 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       ['not_started','removed',undefined,'formal_candidate_no_longer_current']);
   });
 
-  for(const boundary of ['owner','resource'] as const)for(const afterProbe of [false,true])
-  test('verifier refuses edits during late '+boundary+' lookup; afterProbe='+afterProbe,async t=>{
+  for(const material of ['PR','Issue'] as const)for(const boundary of ['owner','resource'] as const)for(const afterProbe of [false,true])
+  test('verifier refuses '+material+' edits during late '+boundary+' lookup; afterProbe='+afterProbe,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
-    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const docker=await dockerProtocolFixture(t,host.endpoint,true);
     let remote:Awaited<ReturnType<typeof sourceFixture>>|undefined,changed=false,refreshed=false;
+    let editIssue:()=>void;
     const {f,remote:source}=await publishedFixture(t,false,async f=>{
       if(f.ledger){
         const db=new DatabaseSync(join(f.ledger.root,'original-fixture.sqlite'));
         try{db.prepare('UPDATE capacity SET n=6').run();}finally{db.close();}
         f.entry.budgets.push({...f.entry.budgets[0]!,phase:'candidate'});
       }
+      editIssue=()=>{f.live.issue={...f.live.issue,body:f.live.issue.body+'\nEdited Issue only.'};};
       await fixtureVerifier(t,f,docker,async()=>{
         if(remote&&changed&&!refreshed){
           f.live.observation=await readEventSource(remote.profile,1,join(remote.root,'late-material-read'));
@@ -265,19 +327,28 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     const baseline=starts();
     const change=()=>{
       if(changed||starts()!==baseline+Number(afterProbe))return;
-      const state=JSON.parse(readFileSync(source.statePath,'utf8'));
-      writeFileSync(source.statePath,JSON.stringify({...state,body:state.body+'\nEdited during '+boundary+' lookup.'}));
+      if(material==='Issue'){
+        editIssue();
+        const path='repos/fixture/reception/issues/72';
+        const state=JSON.parse(readFileSync(source.statePath,'utf8'));
+        state.related[path].body+='\nEdited Issue only.';
+        writeFileSync(source.statePath,JSON.stringify(state));
+      }
+      else{
+        const state=JSON.parse(readFileSync(source.statePath,'utf8'));
+        writeFileSync(source.statePath,JSON.stringify({...state,body:state.body+'\nEdited during '+boundary+' lookup.'}));
+      }
       changed=true;
     };
     const owner=AuthorityRecords.prototype.sourceRequests,resource=ResourceRecords.prototype.preparedStatus;
     if(boundary==='owner')t.mock.method(AuthorityRecords.prototype,'sourceRequests',function(this:AuthorityRecords,...args:Parameters<typeof owner>){
-      const refs=owner.apply(this,args);change();return refs;
+      const refs=owner.apply(this,args);queueMicrotask(change);return refs;
     });
     else t.mock.method(ResourceRecords.prototype,'preparedStatus',function(this:ResourceRecords,...args:Parameters<typeof resource>){
-      const result=resource.apply(this,args);change();return result;
+      const result=resource.apply(this,args);queueMicrotask(change);return result;
     });
     try{await f.controls.advance();}catch(error){
-      assert.match((error as Error).message,/formal_candidate_no_longer_current|formal_next_verifier_unstarted_original_requires_inspection|formal_closeout_stale_candidate_unverified/);
+      assert.match((error as Error).message,/formal_candidate_or_requirements_changed|formal_candidate_no_longer_current|formal_next_verifier_unstarted_original_requires_inspection|formal_closeout_stale_candidate_unverified/);
     }
     await f.controls.drain();
     assert.equal(changed,true);
@@ -288,7 +359,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
 
   for(const rebind of [false,true])test('terminal verifier report survives interrupted import; rebind='+rebind,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
-    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const docker=await dockerProtocolFixture(t,host.endpoint,true);
     const {f,fix,remote}=await publishedFixture(t,false,f=>fixtureVerifier(t,f,docker));
     const records=f.q.formalReviews(),entry=f.entry.id+':candidate-material',finish=FormalReviews.prototype.finish;
     let result:Parameters<typeof finish>[1]|undefined;
@@ -338,11 +409,11 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     assert.equal((await ended({...f,controls:cold},child.operation)).phase,'pass');
   });
 
-  for(const mode of ['changed','reverted','superseded-head','superseded-target'] as const)test(mode.startsWith('superseded')?'pending verifier closeout survives candidate advance; '+mode:
+  for(const mode of ['changed','reverted','superseded-head','superseded-target','superseded-closed'] as const)test(mode.startsWith('superseded')?'pending verifier closeout survives candidate advance; '+mode:
     'description-only edit closes stale verifier and admits same-head verification; reverted='+(mode==='reverted'),async t=>{
     const reverted=mode!=='changed';
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
-    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const docker=await dockerProtocolFixture(t,host.endpoint,true);
     let beforeRegister:(()=>Promise<void>)|undefined;
     const {f,first,fix,remote}=await publishedFixture(t,false,async f=>{
       if(f.ledger){
@@ -371,6 +442,9 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     await assert.rejects(f.controls.advance(),/formal_next_verifier_unstarted_original_requires_inspection/);
     reject.mock.restore();
     const [verifier]=records.forEntry(entry);
+    const [blocked]=records.progressHistory(first.operation,'candidate_preparation_blocked');
+    assert.equal(blocked.verifierOperation,verifier.operation);
+    assert.equal(blocked.refreshFailure,'fixture_source_unavailable_before_start');
     assert.equal(verifier.holdsTarget,true);
     assert.equal(verifier.stages[0].dispatched,false);
     const path=join(verifier.stages[0].stage.directory,'docker-runtime','probe','execution.json'),proof=await readFile(path);
@@ -437,7 +511,14 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       events.observe(1,cached.sequence,await readEventSource(remote.profile,1,cachedDir,cached.knownPublished));
       assert.equal(events.source(1).complete,true);
       assert.equal(events.source(1).candidate.H,fix.H1);
-      const moved=mode==='superseded-head'?{H:first.candidate.H}:{B:first.candidate.H,target:'fixture-retargeted'};
+      if(mode==='superseded-closed'){
+        await remote.change({prState:'closed'});
+        await assert.rejects(cold.closeUnstarted(f.entry.id,verifier.operation),/formal_closeout_source_binding_pending/);
+        assert.equal(events.source(1).lastCapturedResult.complete,true);
+        assert.equal(records.state(verifier.operation).terminal,null);
+        assert.equal(records.state(verifier.operation).holdsTarget,true);
+      }
+      const moved=mode==='superseded-target'?{B:first.candidate.H,target:'fixture-retargeted'}:{H:first.candidate.H};
       await remote.change({...moved,mode:'forbidden-comments'});
       await assert.rejects(cold.closeUnstarted(f.entry.id,verifier.operation),/formal_closeout_source_binding_pending/);
       assert.equal(records.state(verifier.operation).holdsTarget,true);
@@ -454,6 +535,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       assert.equal(result.superseded.candidate.H,moved.H??fix.H1);
       assert.equal(result.superseded.candidate.B,moved.B??first.candidate.B);
       assert.equal(result.superseded.candidate.targetRef,moved.target??first.candidate.target);
+      assert.equal(result.superseded.candidate.state,mode==='superseded-closed'?'closed':'open');
       assert.equal((await cold.closeUnstarted(f.entry.id,verifier.operation)).phase,'closed_unstarted');
       assert.equal(f.ledger!.state().settlements.length,3);
       assert.equal(await starts(),before);
@@ -528,7 +610,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
 
   for(const boundary of ['registration','start','retry-link','attempt-missing','stage-registration','stale-closeout','stale-closeout-ledger'] as const)test('published formal combination fences candidate '+boundary,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
-    const docker=await dockerProtocolFixture(t,host.endpoint);
+    const docker=await dockerProtocolFixture(t,host.endpoint,true);
     let observed='';
     let binding:FormalCombinationBinding;
     const checkCombination=async(actual:FormalCombinationBinding)=>{
@@ -693,7 +775,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     let clock:ReturnType<typeof foregroundClock>|undefined;
     t.after(()=>clock?.restore());
     const {f,first,fix}=await publishedFixture(t,false,async f=>{
-      clock=foregroundClock(f.controls);
+      clock=foregroundClock(t,f.controls);
       const read=(f.controls as any).read;
       let sourceReads=0;
       (f.controls as any).read=async(...args:any[])=>{sourceReads++;return read(...args);};
@@ -718,7 +800,9 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
   });
 
   test('formal work automatic limit is visible and manual publication check remains usable',async t=>{
-    const {f,first,fix}=await publishedFixture(t),clock=foregroundClock(f.controls);
+    const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+    const docker=await dockerProtocolFixture(t,host.endpoint,true);
+    const {f,first,fix}=await publishedFixture(t,false,f=>fixtureVerifier(t,f,docker)),clock=foregroundClock(t,f.controls);
     const read=(f.controls as any).read;
     let sourceReads=0;
     (f.controls as any).read=async(...args:any[])=>{sourceReads++;return read(...args);};
@@ -740,7 +824,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
   });
 
   test('formal stopped original stays stopped after timer start and publication',async t=>{
-    const {f,first}=await publishedFixture(t),clock=foregroundClock(f.controls),before=(await f.calls()).length;
+    const {f,first}=await publishedFixture(t),clock=foregroundClock(t,f.controls),before=(await f.calls()).length;
     try{
       await f.controls.stop(f.entry.id,first.operation);
       f.controls.start();await clock.tick();f.controls.start();await clock.tick();

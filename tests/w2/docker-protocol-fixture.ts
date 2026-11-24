@@ -4,11 +4,16 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createServer} from 'node:net';
 import {parseDockerConfig} from '../../src/docker-sandbox.js';
+import {workEnvironmentProbe} from '../../src/project-work-environment.js';
 
 /** Actual child processes, explicit fake Docker protocol. No daemon/container
  * isolation or external model is claimed by these upgrade/recovery tests. */
-export async function dockerProtocolFixture(t:test.TestContext,existingEndpoint?:string){
-  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-docker-compat-')));t.after(()=>rm(root,{recursive:true,force:true}));
+export async function dockerProtocolFixture(t:test.TestContext,existingEndpoint?:string,keepOriginalsOnFailure=false){
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-docker-compat-')));
+  t.after(async()=>{
+    if(!keepOriginalsOnFailure||t.passed)await rm(root,{recursive:true,force:true});
+    else t.diagnostic('Docker protocol originals: '+root);
+  });
   const socket=join(root,'engine.sock');
   // The protocol program never connects. An existing socket can satisfy the
   // runtime's filesystem check when the test sandbox disallows bind().
@@ -36,6 +41,8 @@ else if(a[0]==='create'){
  const run=work?spawnSync(process.execPath,command,{cwd:work.Source,encoding:'utf8'}):null,exit=run?run.status??1:0;
  v.State={Running:false,Status:'exited',ExitCode:exit};save();
  if(run){process.stdout.write(run.stdout??'');process.stderr.write(run.stderr??'');process.exitCode=exit;}
+ else if(command.length===2&&command[0]==='-e'&&command[1]===${JSON.stringify(workEnvironmentProbe)})
+   out({node:'v100.0.0',childProcess:true,bash:null,workPresent:false});
  else out({node:'v100.0.0',sqliteTransactions:true,git:'git version 999',uid:Number(v.Config.User.split(':')[0]),seccomp:true,noNewPrivileges:true,capabilitiesEmpty:true});
 }else if(a[0]==='rm'){delete s.containers[a[1]];save();}
 else if(a[0]==='kill'){const v=s.containers[a.at(-1)];v.State={Running:false,Status:'exited',ExitCode:137};save();}

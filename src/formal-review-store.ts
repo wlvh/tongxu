@@ -296,7 +296,7 @@ export class FormalReviews{
       const {observation,profile}=source,original=state.request.candidate;
       requireEventSource(observation,profile,original.pr);
       const current=observation.result.candidate;
-      if(!observation.result.complete||!current||current.state!=='open'||
+      if(!observation.result.complete||!current||
          current.repository.toLowerCase()!==original.repository.toLowerCase()||current.pr!==original.pr)
         throw new Error('formal_closeout_source_binding_pending');
       if(current.H!==original.H||current.B!==original.B||current.targetRef!==original.target){
@@ -304,7 +304,7 @@ export class FormalReviews{
         if(Date.parse(observation.observedAt)<=Date.parse(earlier.observedAt))
           throw new Error('formal_closeout_source_binding_pending');
         superseded={candidate:current,captureSha256:this.keepCandidateSource(observation,profile)};
-      }
+      }else if(current.state!=='open')throw new Error('formal_closeout_source_binding_pending');
     }
     const result={status:'closed_unstarted',candidate:state.request.candidate,reason:cancellation.stale.reason,knownUnsent:true,
       requestSha256:state.requestSha256,...cancellation,resources,...(superseded?{superseded}:{})};
@@ -579,7 +579,9 @@ export class FormalReviews{
     }
   }const old=f.events.find(e=>e.kind==='formal_review_terminal');if(old){if(canonical(old.data.result)!==canonical(result))throw new Error('formal_terminal_is_fixed');return this.state(id);}const gap=f.events.find(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
     if(gap&&(result.status!=='needs_evidence'||result.reason!==gap.reason||canonical(result.captureGap)!==canonical(gap)))throw new Error('formal_capture_gap_unbound');
-    if(f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key!==gap?.unretainedStage&&!f.events.some(r=>r.kind==='formal_review_stage_returned'&&r.data.key===e.data.key)))throw new Error('formal_original_stage_unknown');this.event('terminal',id,{result});this.update(id,{...this.operation(id).result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);return this.state(id);});}
+    if(f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key!==gap?.unretainedStage&&!f.events.some(r=>r.kind==='formal_review_stage_returned'&&r.data.key===e.data.key)))throw new Error('formal_original_stage_unknown');
+    if(!this.state(id).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');
+    this.event('terminal',id,{result});this.update(id,{...this.operation(id).result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);return this.state(id);});}
   hasCurrentCandidateVerification(entry:string,item:string,packet:number){
     const selected=this.db.prepare('SELECT report_hash FROM packets WHERE id=? AND item=?').get(packet,item) as Row|undefined;
     return !!selected&&this.forEntry(entry).some(s=>s.item===item&&s.terminal?.result.status==='candidate_material_recorded'&&

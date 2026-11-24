@@ -131,13 +131,38 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   return {schemaVersion:1,scopeId:source.context.scope.id,scopeVersion:source.context.scope.version,scopeBodySha256:hash(canonical(body)),repository:this.request.candidate.repository,target:this.request.candidate.target,item:this.request.item,candidate:{H:this.request.candidate.H,B:this.request.candidate.B,subjectSha256:null},action:test?'test':phase==='analysis'?'receive':'implement',paths:phase==='analysis'&&!test?[]:test?this.request.project.materialPaths:this.request.project.allowedPaths,resourceRefs:this.request.budgets.filter(b=>b.phase===phase).map(b=>b.resourceRef),formalWorkSha256:this.records().state(this.operation).workSha256,...(test?{payloadSha256:testPlanSha256}:{})};
  }
  private intent(phase:string){return 'fr-'+hash(canonical(this.round===this.request.round?[this.operation,phase]:[this.operation,this.round,phase])).slice(0,48);}
+ private async claimStageResources(resources:ResourceRequest[]){
+  for(const request of resources){
+   const state=await prepareResourceRequest(this.q.directory,Buffer.from(canonical(request)),'background');
+   if(state.state==='prepared_not_sent')await resourceAction(this.q.directory,state.id,'claim','background');
+  }
+ }
  async prepare(key:string,role:FormalStage['role'],input:string,system:string,phase:'analysis'|'fix'){
-  const existing=this.records().state(this.operation).stages.find((s:Row)=>s.stage.key===key);if(existing){if(existing.stage.inputSha256!==hash(input)||existing.stage.systemSha256!==hash(system))throw new Error('formal_original_input_is_fixed');return existing.stage;}
+  const existing=this.records().state(this.operation).stages.find((s:Row)=>s.stage.key===key) as ReturnType<FormalReviews['stage']>|undefined;
+  if(existing){
+   const {stage,dispatched,returned}=existing;
+   if(stage.inputSha256!==hash(input)||stage.systemSha256!==hash(system))throw new Error('formal_original_input_is_fixed');
+   if(!dispatched&&!returned&&stage.resources.length&&!await exists(stage.directory)){
+    const resources=this.q.resources();
+    const unsent=stage.resources.filter(request=>{
+     const status=resources.preparedStatus(resourceRequestHash(request));
+     return !status||status.state==='prepared_not_sent'&&status.claimAttempts===0;
+    });
+    if(unsent.length){
+     await this.refresh();
+     // A read-only capabilities failure can leave the stage registered before
+     // its first claim. Resume that exact request through the original gate.
+     await this.claimStageResources(unsent);
+    }
+    await this.refresh(stage);
+   }
+   return stage;
+  }
   await this.refresh();const action=this.action(phase),intent=this.intent(phase),authorization=this.request.authorization[phase==='analysis'?'receive':'implement'];this.q.authority().reserveAction(intent,action,'background',authorization,this.observations);
   const resources:ResourceRequest[]=this.request.budgets.filter(b=>b.phase===phase).map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:action.repository,operation:this.operation,authorityIntent:intent,role:'background',actionSha256:hash(canonical(action))}));
   const stage:FormalStage={key,role,candidate:this.request.candidate,inputSha256:hash(input),systemSha256:hash(system),materialSha256:this.material.sha256,actorRole:'background',directory:join(this.directory,key.replace('/','-')),authorityIntent:intent,budgetIntent:intent,action,authorization,resources};
   this.records().prepareStage(this.operation,stage);
-  for(const r of resources){const state=await prepareResourceRequest(this.q.directory,Buffer.from(canonical(r)),'background');if(state.state==='prepared_not_sent')await resourceAction(this.q.directory,state.id,'claim','background');}
+  await this.claimStageResources(resources);
   return stage;
  }
  activeStage(){if(!this.active)throw new Error('formal_active_stage_required');return this.active;}
@@ -180,7 +205,20 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  submit<T>(stage:FormalStage,effect:()=>T):T{return this.effect(stage,effect,true);}
  record(stage:FormalStage,result:Row,proof:Row,originals:Record<string,Buffer>){this.records().returned(this.operation,stage.key,result,proof,originals);}
- async phaseEnded(phase:'analysis'|'fix',endedDualRound?:number){const intent=this.intent(phase);this.records().completeResourcePhase(this.operation,intent,endedDualRound);for(const b of this.request.budgets.filter(b=>b.phase===phase)){const stage=this.records().state(this.operation).stages.find((s:Row)=>s.stage.budgetIntent===intent)!;const resource=stage.stage.resources.find((r:ResourceRequest)=>r.ledgerId===b.ledgerId&&r.resourceRef===b.resourceRef)!;const id=resourceRequestHash(resource);if(!this.q.resources().settledOutcome(id))await resourceAction(this.q.directory,id,'record-result','background');}}
+ async phaseEnded(phase:'analysis'|'fix',endedDualRound?:number){
+  const intent=this.intent(phase),records=this.records(),resources=this.q.resources();
+  records.completeResourcePhase(this.operation,intent,endedDualRound);
+  for(const b of this.request.budgets.filter(b=>b.phase===phase)){
+   const stage=records.state(this.operation).stages.find((s:Row)=>s.stage.budgetIntent===intent)!;
+   const resource=stage.stage.resources.find((r:ResourceRequest)=>r.ledgerId===b.ledgerId&&r.resourceRef===b.resourceRef)!;
+   const id=resourceRequestHash(resource);
+   if(resources.settledOutcome(id))continue;
+   await resourceAction(this.q.directory,id,'record-result','background');
+   // An existing result attempt returns without a second write. Its original
+   // provider outcome still needs to be read back before advancing the round.
+   if(!resources.settledOutcome(id))throw new Error('formal_original_resource_outcome_unknown');
+  }
+ }
  async finishCaptureGap(){
   const state=this.records().state(this.operation),gap=state.captureGap;
   if(!gap||gap.round!==this.round)throw new Error('formal_capture_gap_unbound');
