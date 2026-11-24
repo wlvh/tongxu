@@ -8,7 +8,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {BoundedCodexSession,findingSchema,readRepairSession} from './repair-native.js';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
-import {regular,safeEnv,exists} from './repair-workspace.js';
+import {regular,safeEnv,exists,projectWorkspaceFileLimit} from './repair-workspace.js';
 import {exactKeys} from './authority-contract.js';
 import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,type WorkProposal} from './project-work-contract.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
@@ -39,9 +39,12 @@ async function readTrackedBlob(source:FixedRepository,file:TrackedFile){
   return bytes;
 }
 export async function repositoryFile(source:FixedRepository,path:string){
+  return readWholeTrackedFile(source,path,wholeFileLimit);
+}
+async function readWholeTrackedFile(source:FixedRepository,path:string,maxBytes:number){
   if(!readable(path))throw new Error('project_work_file_not_readable');
   const file=(await repositoryFiles(source)).find(f=>f.path===path);
-  if(!file||!['100644','100755'].includes(file.mode)||file.bytes>wholeFileLimit)throw new Error('project_work_file_not_readable');
+  if(!file||!['100644','100755'].includes(file.mode)||file.bytes>maxBytes)throw new Error('project_work_file_not_readable');
   const bytes=await readTrackedBlob(source,file);
   return {path,text:new TextDecoder('utf8',{fatal:true}).decode(bytes),sha256:hash(bytes),bytes:bytes.length};
 }
@@ -83,8 +86,9 @@ async function lookupPreparationFile(source:FixedRepository,files:TrackedFile[],
   try{text=new TextDecoder('utf8',{fatal:true,ignoreBOM:ranged}).decode(slice);}catch{return {...identity,unavailable:'not_utf8_text'};}
   return {...identity,text,bytes:slice.length,sha256:hash(slice),...(ranged?{startByte:start,nextByte:end<raw.length?end:null}:{})};
 }
-export async function checkWorkMaterial(source:FixedRepository,proposal:WorkProposal){
-  let total=0,editable=0;const material:Record<string,unknown>={};for(const path of proposal.materialPaths){const f=await repositoryFile(source,path);total+=f.bytes;material[path]=f;if(proposal.allowedPaths.includes(path))editable+=f.bytes;}
+export async function checkWorkMaterial(source:FixedRepository,proposal:WorkProposal,projectFiles=false){
+  const maxBytes=projectFiles?projectWorkspaceFileLimit:wholeFileLimit;
+  let total=0,editable=0;const material:Record<string,unknown>={};for(const path of proposal.materialPaths){const f=await readWholeTrackedFile(source,path,maxBytes);total+=f.bytes;material[path]=f;if(proposal.allowedPaths.includes(path))editable+=f.bytes;}
   // This is the initial editable/material budget. Generic observations use a
   // representative file; execution still checks the complete selected tree.
   if(editable>384*1024||Buffer.byteLength(canonical(material))>768*1024)throw new Error('project_work_material_limit');
@@ -169,14 +173,17 @@ async function readPreparationFinal(directory:string,source:FixedRepository){
   const result=JSON.parse(capture.turns[0].final.text);if(!['confirmed','needs_owner'].includes(result.decision)||result.candidateH!==source.H)throw new Error('project_work_preparation_invalid_result');
   return {...original,capture,result};
 }
-export async function readWorkProposal(directory:string,source:FixedRepository){
+export async function readWorkProposal(directory:string,source:FixedRepository,scope:'project'|'files'='project'){
   const {bytes,input,version,capture,result}=await readPreparationFinal(directory,source);
   let value;if(version>=4)value=result.proposal;else try{value=JSON.parse(result.report);}catch{throw new Error('project_work_proposal_json_invalid');}
-  const proposal=version>=4?parseWorkPreparationOutput(result,source.H,version===5):parseWorkProposal(value);if(result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}await checkWorkMaterial(source,proposal);
+  const proposal=version>=4?parseWorkPreparationOutput(result,source.H,version===5):parseWorkProposal(value);if(result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}
+  await checkWorkMaterial(source,proposal,version===5&&scope==='project');
   const fileList=await repositoryFiles(source);
   const observationFits=(paths:string[])=>paths.some(path=>fileList.some(f=>f.path===path&&f.bytes<=64*1024));
-  const fileScopedProblem=version===5&&!proposal.questions.length&&!observationFits(proposal.allowedPaths)
-    ?'project_work_observation_material_limit':null;
+  const fileScopedProblem=version===5&&!proposal.questions.length
+    ?fileList.some(f=>f.bytes>wholeFileLimit&&proposal.materialPaths.includes(f.path))?'project_work_file_not_readable'
+      :!observationFits(proposal.allowedPaths)?'project_work_observation_material_limit':null
+    :null;
   const validationProblem=(proposal.validation.script?workValidationProblem(proposal.validation.script):null)??(!proposal.questions.length&&!observationFits(version===5?proposal.materialPaths:proposal.allowedPaths)?'project_work_observation_material_limit':null);
   return {proposal,...(version===5?{workflowPrompt:input.workflowPrompt as CodingWorkflowPrompt}:{}),...(typeof input.issue?.body==='string'?{issueBodySha256:hash(input.issue.body)}:{}),...(fileScopedProblem?{fileScopedProblem}:{}),...(validationProblem?{validationProblem}:{}),proposalDigest:hash(canonical(proposal)),inputSha256:hash(bytes),captureSha256:hash(await regular(join(directory,'native','completed.json'))),ready:result.decision==='confirmed'&&!proposal.questions.length&&!validationProblem,...(version>=2?{preparationVersion:version,validationEnvironment:input.validationEnvironment}:{})};
 }

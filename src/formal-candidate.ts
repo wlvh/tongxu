@@ -158,11 +158,11 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     try{
      if(!stage)await admit();
      else{await refreshOwner();await checkResources(stage);}
-     // Read the adopted Issue and PR after the Owner and ledger waits.
+     sourceObservation=await readEventSource(profile,c.pr,join(root,'before-docker-'+randomUUID()));
+     // The paginated PR read can outlast the earlier Issue observation.
      const issue=await readFormalIssue(profile,c,entry.issue.number,join(root,'before-docker-issue-'+randomUUID()));
      if(canonical(issue)!==canonical(previous.request.material.issue))
        throw new Error('formal_candidate_or_requirements_changed');
-     sourceObservation=await readEventSource(profile,c.pr,join(root,'before-docker-'+randomUUID()));
     }catch(error){
      refreshFailure=error instanceof Error&&/^[a-z0-9_]{1,128}$/.test(error.message)?error.message:'formal_candidate_refresh_failed';
      throw error;

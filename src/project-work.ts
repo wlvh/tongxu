@@ -917,7 +917,7 @@ export class ProjectWork{
     const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');this.checkRestartMode(scope,d,b.projectDevelopment===true,true);if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.version!==b.version||!d.preparation?.proposal||hash(canonical(d.preparation.proposal))!==b.proposalSha256)throw new Error('project_work_preparation_changed');
     await this.requireIssueReview(scope,d);
     if(this.active.has(id))return {active:true,alreadyAuthorized:undefined,currentCheckSha256:undefined};if(d.catalog)return {active:undefined,alreadyAuthorized:true,currentCheckSha256:d.currentCheck?.sha256};
-    await this.verify(scope);if(!d.currentCheck)captureImplementationAI(scope.repository.fullName);const verified=await readWorkProposal(d.preparation.directory,sourceFor(scope,d)),issue=await this.readCurrentIssue(scope,d.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;
+    await this.verify(scope);if(!d.currentCheck)captureImplementationAI(scope.repository.fullName);const verified=await readWorkProposal(d.preparation.directory,sourceFor(scope,d),b.projectDevelopment===true?'project':'files'),issue=await this.readCurrentIssue(scope,d.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;
     if(b.projectDevelopment===true&&!verified.workflowPrompt)throw new Error('project_work_workflow_migration_required');
     if(verified.validationProblem)throw new Error(verified.validationProblem);
     if(!b.projectDevelopment&&verified.fileScopedProblem)throw new Error(verified.fileScopedProblem);
@@ -939,13 +939,13 @@ export class ProjectWork{
         if(!job.stop)await controls.begin(draft.source!,draft.requestId);
         return;
       }
-      const verified=await readWorkProposal(draft.preparation!.directory,sourceFor(scope,draft));if(!verified.ready||this.requiresIssueReview(scope,draft)&&verified.issueBodySha256!==draft.issue.bodySha256||canonical(verified.proposal)!==canonical(draft.preparation!.proposal))throw new Error('project_work_preparation_changed');
+      const verified=await readWorkProposal(draft.preparation!.directory,sourceFor(scope,draft),b.projectDevelopment===true?'project':'files');if(!verified.ready||this.requiresIssueReview(scope,draft)&&verified.issueBodySha256!==draft.issue.bodySha256||canonical(verified.proposal)!==canonical(draft.preparation!.proposal))throw new Error('project_work_preparation_changed');
       if(b.projectDevelopment===true&&!verified.workflowPrompt)throw new Error('project_work_workflow_migration_required');
       if(verified.validationProblem)throw new Error(verified.validationProblem);
       if(!b.projectDevelopment&&verified.fileScopedProblem)throw new Error(verified.fileScopedProblem);
     if(verified.validationEnvironment&&verified.validationEnvironment.configurationSha256!==hash(canonical(this.config.verification)))throw new Error('project_work_environment_changed_prepare_again');
       const issue=await this.readCurrentIssue(scope,draft.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;if(hash(issue.body)!==draft.issue.bodySha256||head!==draft.preparation!.H)throw new Error('project_work_source_changed_prepare_again');
-      await verifyRepositoryPath(scope,draft.preparation!.repositoryPath);await checkWorkMaterial(sourceFor(scope,draft),verified.proposal);
+      await verifyRepositoryPath(scope,draft.preparation!.repositoryPath);await checkWorkMaterial(sourceFor(scope,draft),verified.proposal,b.projectDevelopment===true&&verified.preparationVersion===5);
       await this.requireIssueReview(scope,draft);
       draft=this.save(scope,{...draft,stage:'authorizing',problem:null,...(b.projectDevelopment===true?{projectDevelopment:true as const}:{})},'confirmation_requested','Explicit scope/implementation/test confirmation; exact Owner source still required');
       const proposal=verified.proposal,source='work-'+draft.id+'-v'+draft.version,target='tongxu/work-'+draft.id+'-v'+draft.version;

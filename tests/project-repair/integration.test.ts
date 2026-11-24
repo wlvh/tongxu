@@ -504,12 +504,12 @@ function readonlyImplementationFixture(code:string,fault:string){
  return code;
 }
 
-async function firstUseProjectWork(t:TestContext,fault?:string){
+async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
  const projectReadonly=fault==='readonly-project-restart';
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
  const issueRevisionCase=fault==='issue-revision'||fault==='issue-revision-legacy'||stopBeforePatch;
- const adoptedReview=projectReadonly||['workflow-default','workflow-same-issue','project-new-file','project-new-file-approval-first-send','project-new-file-approval-catalog','project-development','project-development-failure'].includes(fault!);
+ const adoptedReview=projectReadonly||['workflow-default','workflow-same-issue','project-new-file','project-new-file-approval-first-send','project-new-file-approval-catalog','project-development','project-development-failure','preparation-large-file'].includes(fault!);
  let existingPlan=adoptedReview?'\n\n## 用户视角验收计划与关闭条件\n- Run the registered tool and verify the ordinary result.':'';
  const f=await implementationProject(t);if(fault==='literal-large'){const path=join(f.objects,'src/normalize.mjs'),text=await readFile(path,'utf8');await writeFile(path,text+'\n// padding\n// '+'合成UTF8不可变原文'.repeat(8500));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','synthetic large UTF8 source']);}if(fault==='validation-large'){for(const [path,bytes] of [['src/normalize.mjs',190000],['src/index.mjs',195000]] as Array<[string,number]>){const text=await readFile(join(f.objects,path),'utf8');await writeFile(join(f.objects,path),text+'\n// '+ 'x'.repeat(bytes-Buffer.byteLength(text)-4));}await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','large editable fixture']);}await git(f.objects,['remote','add','origin','https://github.com/fixture/reception.git']);await writeFile(join(f.objects,'unselected-large.txt'),'private unused text '.repeat(fault?.startsWith('project-development')?5:20000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','real repository shape']);for(const name of ['policy-a.md','policy-b.md','policy-c.md'])await writeFile(join(f.objects,name),'Supporting fixed policy. '.repeat(fault==='validation-large'?1500:6000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','bounded read-only policy materials']);
  const proposal={goal:'Preserve trim/default and implement the optional fallback',acceptance:['Blank with Draft returns Draft','Default remains Untitled'],allowedPaths:['validation-large','literal-large'].includes(fault!)?['src/normalize.mjs','src/index.mjs','README.md']:['src/normalize.mjs'],materialPaths:['src/normalize.mjs','src/index.mjs','test/normalize.test.mjs','README.md','policy-a.md','policy-b.md','policy-c.md'],protectedPaths:['test/normalize.test.mjs','policy-a.md','policy-b.md','policy-c.md'],validation:{description:'Actual normalized optional fallback',script:"import assert from 'node:assert/strict';import fs from 'node:fs';import{normalizeLabel}from './src/index.mjs';assert.equal(fs.existsSync('.git'),false);assert.equal(normalizeLabel('  Alpha  '),'Alpha');assert.equal(normalizeLabel(' '),'Untitled');assert.equal(normalizeLabel(' ','Draft'),'Draft');"},questions:[],report:'Protocol preparation read actual source; this is not real model acceptance.'};
@@ -517,6 +517,11 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
    await writeFile(join(f.objects,'large-validation.mjs'),'//'+ 'a'.repeat(65533)+'界read'+ 'z'.repeat(200000));
    await git(f.objects,['add','--','large-validation.mjs']);
    await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','large tracked UTF-8 test material']);
+   proposal.materialPaths.push('large-validation.mjs');
+   proposal.validation.script+="\nconst large=fs.readFileSync('./large-validation.mjs','utf8');assert.equal(Buffer.byteLength(large),265542);assert.ok(large.includes('界read'));";
+   const {AISettings}=await import('../../src/ai-settings.js');
+   const {firstCodingWorkflowRevision}=await import('../../src/coding-workflow-source.js');
+   t.mock.method(AISettings.prototype,'workflowRevision',()=>firstCodingWorkflowRevision);
  }
  if(fault==='validation-legacy'){
   const editorPath='.vscode/launch.json';
@@ -662,7 +667,8 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
    fs.appendFileSync(file+'.patches','1\\n');fs.writeFileSync(file+'.issue204',body);process.exit(17);
  }if(a.includes('graphql'))`):ghCode;
  await writeFile(gh,publisher,{mode:0o700});
- const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification:docker,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(publisher),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
+ const verification=direct?(await (await import('../w2/docker-protocol-fixture.js')).dockerProtocolFixture(t,docker.endpoint)).config:docker;
+ const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(publisher),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
  const issuePeer=adoptedReview||issueRevisionCase?await additionalFixture(t,'kimi'):null;
  if(issuePeer){
    const source=await readFile(issuePeer.binary,'utf8');
@@ -694,6 +700,58 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
    models:[{id:'fixture/model-next',resolvedId:null,name:'Kimi fixture',description:'Explicit protocol sample',efforts:['future-depth'],defaultEffort:'future-depth',isDefault:true}],
    observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:false,ownedControl:false,impactReports:tool==='kimi'},evidence:directory
  })}:{}),ownerWindowOpen:async(value:string)=>{ownerURLs.push(value);}};
+ if(direct){
+   assert.equal(fault,'preparation-large-file');
+   const {withAIPreferences}=await import('../../src/ai-settings.js');
+   const workflow=await readCodingWorkflowSource(),id=randomUUID(),repo={id:1,nodeId:'R_FIRST',fullName:'fixture/reception',defaultHead:H,defaultBranch:'main'};
+   const scope={account,repository:repo,generation:1} as ProjectChatScope;
+   const readIssue=async(number:number)=>({number,title:'Large work material',body:'Preserve trim/default; add optional fallback.'+existingPlan,
+     url:`https://github.com/${repo.fullName}/issues/${number}`,defaultHead:H});
+   let controls:IssueImplementationControls|undefined;
+   const work:ProjectWork=await ProjectWork.open({path:configPath,sha256:hash(canonical(config))},(_scope,number)=>readIssue(number),async()=>{},async()=>{
+     if(!controls){
+       const empty=await work.emptyCatalog();
+       controls=await IssueImplementationControls.load(empty.path,empty.sha256,repo.fullName,readIssue,async()=>{});
+       controls.setIssueApproval((source,request)=>work.implementationIssueApproval(scope,source,request));
+       controls.onFinished(target=>work.onFinished(scope,target));
+     }
+     await controls.includeGenerated(work.catalogs(scope));
+     controls.markGeneratedCurrent(work.currentSources(scope));
+     return controls;
+   },()=>workflow.identity.revision);
+   t.after(async()=>{await controls?.drain();await work.drain();});
+   const until=async(predicate:(view:Awaited<ReturnType<ProjectWork['detail']>>)=>unknown)=>{
+     for(let i=0;i<1000;i++){
+       const view=await work.detail(scope,id);
+       if(predicate(view))return view;
+       assert.equal(view.draft.problem,null);
+       await new Promise(resolve=>setTimeout(resolve,25));
+     }
+     assert.fail('large_project_material_fixture_timeout');
+   };
+   const goal='Please implement the original Issue';
+   await work.settings(scope,{repositoryPath:f.objects});
+   await work.create(scope,{requestId:id,conversationId:randomUUID(),issueNumber:201,goal,newWork:false});
+   await work.prepare(scope,id,{goal});
+   const {draft}=await until(v=>v.draft.stage==='prepared');
+   assert.equal(draft.preparation?.preparationVersion,5);
+   assert.ok(draft.preparation?.proposal?.materialPaths.includes('large-validation.mjs'));
+   await withAIPreferences({revision:0,scope,roles:{verifier_impact:{tool:'kimi',executable:issuePeer!.binary,
+     model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,role:'verifier_impact',
+     project:{account:account.id,repository:repo.id,nodeId:repo.nodeId},catalogObservedAt:new Date().toISOString()}}},
+     ()=>work.reviewIssue(scope,id,{issueBodySha256:draft.issue.bodySha256}));
+   await until(v=>v.issueReview?.state==='returned'&&v.issueReview.approved);
+   const request={version:draft.version,proposalSha256:hash(canonical(draft.preparation!.proposal))};
+   await assert.rejects(work.confirmation(scope,id,request),/project_work_file_not_readable/);
+   const project={...request,projectDevelopment:true};
+   const confirmation=await work.confirmation(scope,id,project);
+   assert.ok('projectDevelopment' in confirmation&&confirmation.projectDevelopment);
+   await work.start(scope,id,project,true);
+   const done=await until(v=>v.draft.stage==='delivered'),report=done.execution!.reports[0]!;
+   assert.equal(report.tests.passed,true);
+   assert.equal(await git(f.objects,['rev-parse',report.H1+':large-validation.mjs']),await git(f.objects,['rev-parse',H+':large-validation.mjs']));
+   return;
+ }
  let app=await startWorkbench(planPath,undefined,dependencies);t.after(()=>app.close());let url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),'x-tongxu-account':'101','x-tongxu-project':'1'};
  const get=async(path:string)=>{const r=await fetch(url.origin+path,{headers});return {status:r.status,value:await r.json() as any};},post=async(path:string,body:unknown)=>{const r=await fetch(url.origin+path,{method:'POST',headers:{...headers,Origin:url.origin,'Content-Type':'application/json'},body:canonical(body)});return {status:r.status,value:await r.json() as any};};await get('/api/github/projects');
  const chooseImplementer=async(model:string)=>{const settings=(await get('/api/ai-settings')).value;const changed=await post('/api/ai-settings/role',{revision:settings.revision,role:'implementer',choice:{providerId:'fixture-program',model,effort:'max'}});assert.equal(changed.status,200,JSON.stringify(changed.value));};if(fault==='implementation-ai'){assert.equal((await post('/api/ai-settings/scan',{})).status,200);const state=(await get('/api/ai-settings')).value;assert.equal((await post('/api/ai-settings/role',{revision:state.revision,role:'issue_owner',choice:{providerId:'fixture-program',model:'fixture-owner',effort:'max'}})).status,200);}
@@ -2054,6 +2112,27 @@ async function firstUseProjectWork(t:TestContext,fault?:string){
      assert.equal((await get('/api/project-work/'+id)).value.draft.stage,'prepared');
      assert.deepEqual(await readFile(join(directory,'native/completed.json')),original);
      assert.equal(ownerURLs.length,0);
+     const route='/api/project-work/'+id;
+     const prepared=(await get(route)).value;
+     assert.equal(prepared.draft.preparation.preparationVersion,5);
+     assert.ok(prepared.draft.preparation.proposal.materialPaths.includes('large-validation.mjs'));
+     await approveIssue(id);
+     const request={version:prepared.draft.version,proposalSha256:prepared.draft.preparation.proposalDigest};
+     const fileScoped=await post(route+'/start',request);
+     assert.equal(fileScoped.status,503);
+     assert.equal(fileScoped.value.error,'project_work_file_not_readable');
+     assert.equal(ownerURLs.length,0);
+     assert.equal((await post(route+'/start',{...request,projectDevelopment:true})).value.waitingForOwner,true);
+     const token=new URL(ownerURLs[0]!).hash.slice(1);
+     assert.equal((await fetch(url.origin+'/api/project-owner/approve',{method:'POST',
+       headers:{Authorization:'Owner '+token,Origin:url.origin,'Content-Type':'application/json'},body:'{}'})).status,202);
+     await wait(id,'delivered');
+     const done=(await get(route)).value,report=done.execution.reports[0];
+     const catalog=JSON.parse(await readFile(done.draft.catalog.path,'utf8'));
+     assert.equal(catalog.entries[0].projectFiles,true);
+     assert.ok(catalog.entries[0].materialPaths.includes('large-validation.mjs'));
+     assert.equal(report.tests.passed,true);
+     assert.equal(await git(f.objects,['rev-parse',report.H1+':large-validation.mjs']),reads[3].object);
      return;
    }
    if(fault==='validation-restart-current'){await post('/api/project-work/'+id+'/recheck',{});await wait(id,'prepared');detail=(await get('/api/project-work/'+id)).value;assert.ok(detail.draft.currentCheck);}
@@ -2471,6 +2550,7 @@ for(const mode of ['validation-legacy','validation-future','validation-failed','
 
 test('first use normal HTTP rejected preparation questions cold read and explicit same-work next version',t=>firstUseProjectWork(t,'preparation-questions'));
 test('ordinary preparation reads a large tracked file in exact UTF-8 slices and recovers a missing lookup',t=>firstUseProjectWork(t,'preparation-large-file'));
+test('V5 project controller starts with required large tracked material and tests the same blob',t=>firstUseProjectWork(t,'preparation-large-file',true));
 test('first use normal HTTP explicit V4 preparation reuses only the immediately previous complete unaccepted report without implementation',t=>firstUseProjectWork(t,'preparation-typed-retry'));
 
 test('first use normal HTTP receives the pending original result before its completed supplement',t=>firstUseProjectWork(t,'receipt-pending'));
@@ -2659,13 +2739,13 @@ for(const writes of [false,true])test('project-scoped ended timeout checks real 
 });
 
 test('generated V5 implementation preserves an unsent request when approval disappears at dispatch',async t=>{
- const f=await implementationEntry(t,false,'normal',false,true),id=randomUUID(),work=randomUUID(),source='work-'+work+'-v1';
+ const f=await implementationEntry(t,false,'normal',false,true,undefined,false,true),id=randomUUID(),work=randomUUID(),source='work-'+work+'-v1';
  const {dockerProtocolFixture}=await import('../w2/docker-protocol-fixture.js'),protocol=await dockerProtocolFixture(t,docker.endpoint);
  const workflowPrompt=(await readCodingWorkflowSource()).prompt('engineering_owner');
  const root=join(f.project.root,'works',work,'version-1'),testPlan=join(root,'tests.json'),directory=join(root,'preparation');
- const validation={description:'Check the optional fallback',script:"import assert from 'node:assert/strict';import {normalizeLabel} from './src/index.mjs';assert.equal(normalizeLabel(' '),'Untitled');assert.equal(normalizeLabel(' ','Draft'),'Draft');"};
+ const validation={description:'Check the optional fallback and the large tracked input',script:"import assert from 'node:assert/strict';import {statSync} from 'node:fs';import {normalizeLabel} from './src/index.mjs';assert.equal(normalizeLabel(' '),'Untitled');assert.equal(normalizeLabel(' ','Draft'),'Draft');assert.equal(statSync('large-retained.mjs').size,300004);"};
  const proposal={goal:f.entry.approvedIssues[0]!.goal,acceptance:f.entry.approvedIssues[0]!.acceptance,
-   allowedPaths:f.entry.allowedPaths,materialPaths:[...new Set([...f.entry.materialPaths,...f.entry.protectedPaths])],protectedPaths:f.entry.protectedPaths,
+   allowedPaths:f.entry.allowedPaths,materialPaths:[...new Set([...f.entry.materialPaths,...f.entry.protectedPaths,'large-retained.mjs'])],protectedPaths:f.entry.protectedPaths,
    validation,questions:[],report:'Explicit preparation protocol fixture.'};
  f.changeIssue(f.body+'\n\n## 用户视角验收计划\n- Check the optional fallback.');
  const issue=await f.readIssue(),bodySha256=hash(issue.body);
@@ -2679,6 +2759,8 @@ test('generated V5 implementation preserves an unsent request when approval disa
    issue:{...issue,bodySha256},goal:proposal.goal,directory,config:{...f.project.config,codexExecutable:prepExecutable},
    verification:protocol.config,workflowPrompt,check:async()=>{},stopped:()=>false,onSession:()=>{}});
  assert.equal(prepared.ready,true);
+ assert.equal(prepared.preparationVersion,5);
+ assert.equal(prepared.fileScopedProblem,'project_work_file_not_readable');
  const tests=canonical({schemaVersion:2,executor:protocol.config,
    tools:[{id:'work-acceptance',argv:[protocol.config.node,'--input-type=module','--eval',validation.script],timeoutMs:30000}]});
  await writeFile(testPlan,tests);
@@ -2820,6 +2902,8 @@ test('generated V5 implementation preserves an unsent request when approval disa
  assert.doesNotMatch(await readFile(native,'utf8'),/turn\/start/);
  const resumed=f.messages.q.issueImplementations().state(source,id);
  assert.equal(resumed.operation,original.operation);
+ assert.equal(await git(resumed.plan.workspace,['rev-parse',resumed.result.H1+':large-retained.mjs']),
+   await git(f.entry.objects,['rev-parse',f.entry.H0+':large-retained.mjs']));
  const recoveredWire=(await readFile(join(resumed.result.firstInputContinuation.nativeDirectory,'stdin.ndjson'),'utf8')).trim().split('\n')
    .map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start');
  assert.equal(recoveredWire.length,1);
@@ -4273,6 +4357,84 @@ test('first input explicit continuation fresh checks original Issue, authority a
   if(fault==='resource'){const db=new DatabaseSync(join(f.ledger!.root,'original-fixture.sqlite'));try{const row=db.prepare('SELECT id,result FROM requests').get() as any,result=JSON.parse(row.result);result.claim.state='consumed';result.claim.outcomeSha256='a'.repeat(64);db.prepare('UPDATE requests SET result=? WHERE id=?').run(JSON.stringify(result),row.id);}finally{db.close();}}
   await f.post('continue-first-input',{requestId:f.id});const ended=await f.pageSettled();assert.ok(ended.reason);assert.equal(ended.completeCapture,false);assert.equal(await exists(join(f.operation,'first-input')),false);assert.deepEqual(await readFile(f.project.trace),before);assert.equal(f.ledger!.state().claims.length,claims);assert.equal(f.ledger!.state().settlements.length,0);assert.equal(f.messages.q.issueImplementations().state('implementation',f.id).firstInputContinuation,null);
  }
+});
+
+test('final pre-turn Issue edit during resource lookup refuses input and recovers the original request',async t=>{
+ const f=await implementationEntry(t,true,'normal',false,true),id='late-issue-first-input';
+ const executable=f.project.config.codexExecutable,program=await readFile(executable,'utf8');
+ const read="tool('tongxu_read_file',{path:'src/index.mjs'});";
+ assert.ok(program.includes(read));
+ await writeFile(executable,program.replace(read,"finish({candidateH:context.candidate.H,decision:'no_change',report:'Observed original Issue.'});"));
+ const catalogSha256=hash(await readFile(f.catalogPath));
+ const issue=await f.readIssue(),issueBody=join(f.project.root,'current-issue-body');
+ await writeFile(issueBody,issue.body);
+ const controls=await IssueImplementationControls.load(f.catalogPath,catalogSha256,f.entry.repository,
+   async()=>({...issue,body:await readFile(issueBody,'utf8')}),async()=>{});
+ t.after(()=>controls.drain());
+ await controls.prepare('implementation',{requestId:id,issueNumber:74});
+ const records=f.messages.q.issueImplementations(),original=records.state('implementation',id);
+ const native=join(original.plan.operationRoot,'implementer');
+ const resource=original.plan.resourceRequests[0]!;
+ const child=`
+import assert from 'node:assert/strict';
+import {writeFileSync} from 'node:fs';
+import {readFile} from 'node:fs/promises';
+import {IssueImplementationControls} from ${JSON.stringify(new URL('../../src/issue-implementation-controls.js',import.meta.url).href)};
+import {ResourceRecords} from ${JSON.stringify(new URL('../../src/resource-store.js',import.meta.url).href)};
+import {LiveProcess} from ${JSON.stringify(new URL('../../src/live-process.js',import.meta.url).href)};
+const issue=${JSON.stringify(issue)},issueBody=${JSON.stringify(issueBody)};let armed=false,changed=false,reads=0;
+const request=LiveProcess.prototype.request,status=ResourceRecords.prototype.status;
+LiveProcess.prototype.request=async function(method,...args){
+ const result=await request.call(this,method,...args);
+ if(this.directory===${JSON.stringify(native)}&&method==='account/rateLimits/read'&&++reads===2)armed=true;
+ return result;
+};
+ResourceRecords.prototype.status=function(id){
+ const state=status.call(this,id);
+ if(armed&&!changed&&id===${JSON.stringify(resource)})queueMicrotask(()=>{
+  writeFileSync(issueBody,issue.body+'\\nEdited only the Issue during the final resource lookup.');changed=true;
+ });
+ return state;
+};
+const controls=await IssueImplementationControls.load(${JSON.stringify(f.catalogPath)},${JSON.stringify(catalogSha256)},
+ ${JSON.stringify(f.entry.repository)},async()=>({...issue,body:await readFile(issueBody,'utf8')}),async()=>{});
+try{
+ await controls.begin('implementation',${JSON.stringify(id)});
+ for(let attempt=0;attempt<1000;attempt++){
+   if(!(await controls.state())[0].requests[0].controllerActive)break;
+   await new Promise(resolve=>setTimeout(resolve,20));
+ }
+ assert.equal(changed,true);
+}finally{await controls.drain();}
+`;
+ await exec(process.execPath,['--input-type=module','--eval',child],{timeout:30000});
+ const wire=async(directory:string)=>(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ const before=await wire(native);
+ assert.equal(before.filter(frame=>frame.method==='turn/start').length,0);
+ assert.equal(before.filter(frame=>frame.method==='account/rateLimits/read').length,2);
+ const refused=records.state('implementation',id);
+ assert.equal(refused.reason,'implementation_issue_source_changed');
+ assert.equal(refused.phase,'prepared');
+ assert.equal(refused.result,null);
+ assert.equal(await exists(join(native,'turn-1-intent.json')),false);
+ assert.equal(f.ledger!.state().claims.length,1);
+ assert.equal(f.ledger!.state().settlements.length,0);
+ assert.equal(f.messages.q.resources().status(resource).claimAttempts,1);
+ assert.notEqual(await readFile(issueBody,'utf8'),issue.body);
+ await writeFile(issueBody,issue.body);
+ assert.deepEqual(await controls.firstInputContinuation('implementation',id),{eligible:true});
+ await controls.continueFirstInput('implementation',id);
+ for(let attempt=0;attempt<1000&&(await controls.state())[0]!.requests[0]!.controllerActive;attempt++)await new Promise(resolve=>setTimeout(resolve,20));
+ const completed=records.state('implementation',id);
+ assert.equal(completed.result?.status,'no_change',completed.reason);
+ assert.equal(completed.operation,original.operation);
+ assert.equal(completed.requestSha256,original.requestSha256);
+ assert.equal((await wire(completed.firstInputContinuation.nativeDirectory)).filter(frame=>frame.method==='turn/start').length,1);
+ assert.deepEqual(await wire(native),before);
+ assert.equal(f.ledger!.state().claims.length,1);
+ assert.equal(f.ledger!.state().settlements.length,1);
+ assert.equal(f.messages.q.resources().status(resource).claimAttempts,1);
+ assert.equal(f.messages.q.resources().status(resource).resultAttempts,1);
 });
 
 function stopImplementationInOtherProcess(store:string,source:string,id:string){

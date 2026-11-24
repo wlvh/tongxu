@@ -26,7 +26,8 @@ import {boundedConfigWarning} from './project-work-current.js';
 import type {RepairPlan} from './repair.js';
 type Row=Record<string,any>;
 export type FirstSendProof={record:Row;input:string;baseline:Row|null;manifest:Row;lease:Lease;currentLease:Lease|null;released:boolean;retired:Record<string,string>};
-export type FirstSendOrigin={dispatchEvent:number}|{ownerSourceFailureEvent:number};
+export type FirstSendOrigin={dispatchEvent:number}|{ownerSourceFailureEvent:number}|{issueSourceFailureEvent:number};
+type FirstSendSourceFailure='owner_original_source_unavailable'|'implementation_issue_source_changed';
 const issued=new WeakMap<object,string>();
 const intentSnapshots=new WeakMap<FirstSendProof,{plan:RepairPlan;initial:Tree;index:string;nativePid:number;ownController:boolean;allowed:string[];nativeNames:string[];cleanupFiles:Record<string,string>;pending?:{path:string;archive:string};retiredRoot:string}>();
 const exec=promisify(execFile),readGit=async(workspace:string,args:string[])=>(await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:8*1024*1024})).stdout.trim();
@@ -114,23 +115,23 @@ async function checkFirstSendHandoff(path:string,sessionId:string,grant:Row,leas
 }
 
 async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:Row,grant:Row,lease:Lease,
-  native:string,cwd:string,handoffPath:string,failurePath:string,hasIntent:boolean,ownerFailure:boolean,
+  native:string,cwd:string,handoffPath:string,failurePath:string,hasIntent:boolean,sourceFailure:FirstSendSourceFailure|undefined,
   baseline:Row|null,baselineInput:string|null,validationDefinition:unknown){
-  const op=fixed.operationRoot,fenced=hasIntent||ownerFailure;
-  if((hasIntent||ownerFailure)&&!await exists(join(native,'capture-status.json')))throw new Error('implementation_first_send_capture_incomplete');
+  const op=fixed.operationRoot,fenced=hasIntent||!!sourceFailure;
+  if(fenced&&!await exists(join(native,'capture-status.json')))throw new Error('implementation_first_send_capture_incomplete');
   await checkCapture(native);
   const read=(n:string)=>json(join(native,n)),binding=await read('binding.json'),exit=await read('exit.json'),processRecord=await read('process.json'),thread=await read('thread.json'),configuration=await read('effective-config.json');
   checkConfig(configuration.config,true);
   const ended=hasIntent
     ? processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at))&&
       (Number.isInteger(exit.code)&&exit.signal===null||exit.code===null&&/^SIG[A-Z0-9]+$/.test(exit.signal))
-    : exit.code===0&&exit.signal===null&&(!ownerFailure||processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at)));
+    : exit.code===0&&exit.signal===null&&(!sourceFailure||processRecord.status==='spawn_attempted'&&Number.isFinite(Date.parse(exit.at)));
   if(!ended||processState(processRecord.pid)!=='ended'||binding.role!=='implementer'||binding.scopeSource!==plan.scopeSource||binding.arrangementSource!=='Explicit Issue implementation; one new bounded implementer context; no finding or native resume'||binding.run!==op||binding.sourceKind!==(plan.executionKind??'native_capture')||binding.workspace!==cwd||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256||binding.promptSha256!==hash(manifest.prompt.system)||canonical(binding.turnIds)!=='[]'||canonical(await read('reconciled-tools.json'))!=='[]')throw new Error('implementation_first_send_metadata_changed');
   const nativeNames=await readdir(native);
   if(nativeNames.some(n=>n==='completed.json'||n.startsWith('tool-host-')||n==='native-tool-transports.json'||
     n.startsWith('turn-')&&(!hasIntent||n!=='turn-1-intent.json')||
     !hasIntent&&n==='inputs.json'||!fenced&&n==='native-boundary-failure.json'))throw new Error('implementation_first_send_input_possible');
-  if(hasIntent||ownerFailure){
+  if(fenced){
     const known=['binding.json','capture-status.json','effective-config.json','executable.json','exit.json',
       'expected-requests.json','inputs.json','launch.json','model-choice.json','native-boundary-failure.json',
       'process.json','reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json',
@@ -147,20 +148,22 @@ async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:
       baseInstructions:manifest.prompt.system,developerInstructions:boundedRoleDeveloperInstructions,
       dynamicTools:implementationTools(fixed.request,plan,manifest),environments:[],selectedCapabilityRoots:[],runtimeWorkspaceRoots:[cwd]})];
   const threadRequestId=id;
-  const freshUsage=hasIntent||ownerFailure&&sent.length===expected.length+1;
+  const freshUsage=hasIntent||!!sourceFailure&&sent.length===expected.length+1;
   if(freshUsage)expected.push(request('account/rateLimits/read',{}));
   const expectedRequests=await read('expected-requests.json');
   let input=baselineInput;
   const hasHandoff=await exists(handoffPath);
-  if(hasIntent||ownerFailure&&hasHandoff)
+  if(hasIntent||sourceFailure&&hasHandoff)
     await checkFirstSendHandoff(handoffPath,binding.sessionId,grant,lease,initial);
-  if(ownerFailure){
-    const reason='owner_original_source_unavailable';
-    if(canonical(await json(failurePath))!==canonical({reason,originalFilesPreserved:true,automaticRetry:false})||
-       (hasHandoff?canonical(await read('native-boundary-failure.json'))!==canonical({reason,stage:'turn_rejected',turnIds:[]})
+  if(sourceFailure){
+    // The final Issue check follows both handoff and the per-turn usage read.
+    // An earlier source error alone cannot prove a late, unsent refusal.
+    if(sourceFailure==='implementation_issue_source_changed'&&(!hasHandoff||!freshUsage)||
+       canonical(await json(failurePath))!==canonical({reason:sourceFailure,originalFilesPreserved:true,automaticRetry:false})||
+       (hasHandoff?canonical(await read('native-boundary-failure.json'))!==canonical({reason:sourceFailure,stage:'turn_rejected',turnIds:[]})
          :freshUsage||nativeNames.includes('native-boundary-failure.json')))
       throw new Error('implementation_first_send_operation_not_metadata');
-    input=implementationFirstInput(fixed.request,plan,initial,null,validationDefinition);
+    input=implementationFirstInput(fixed.request,plan,initial,baseline,validationDefinition);
   }
   if(hasIntent){
     const [saved,...other]=await read('inputs.json'),schema=implementationOutputSchema(plan.candidate.H);
@@ -187,7 +190,7 @@ async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:
   const replies=new Map<number,any>(),accountUpdates:Row[]=[];
   if(canonical(sent)!==canonical(expected)||!hasIntent&&canonical(expectedRequests)!==canonical(expected))throw new Error('implementation_first_send_metadata_unknown');
   for(const m of received){
-    if(ownerFailure&&(m.method==='configWarning'||m.method==='warning')){
+    if(sourceFailure&&(m.method==='configWarning'||m.method==='warning')){
       if(!(m.method==='configWarning'?boundedConfigWarning(m):initialThreadWarning(m,binding.threadId)))
         throw new Error('implementation_first_send_metadata_unknown');
       continue;
@@ -202,10 +205,12 @@ async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:
 }
 
 async function readUnsentReplacement(fixed:Row,plan:RepairPlan,initial:Tree,manifest:Row,grant:Row,
-  lease:Lease,directory:string,definition:unknown){
+  lease:Lease,directory:string,definition:unknown,allowLegacy:boolean,ownController:boolean){
   const native=join(directory,'native'),cwd=join(fixed.operationRoot,'first-input/native/workspace');
   const failure=join(directory,'failure.json'),handoff=join(fixed.operationRoot,'handoff-'+lease.generation+'-1.json');
-  if(!controllerEnded(lease,false)||canonical((await readdir(directory)).sort())!==canonical(['failure.json','native']))
+  const reason=(await json(failure)).reason;
+  if(!controllerEnded(lease,reason==='implementation_issue_source_changed'&&ownController)||
+     canonical((await readdir(directory)).sort())!==canonical(['failure.json','native']))
     throw new Error('implementation_first_send_checkpoint_changed');
   const files:Record<string,string>={};
   let bytes=0;
@@ -215,12 +220,11 @@ async function readUnsentReplacement(fixed:Row,plan:RepairPlan,initial:Tree,mani
     if((bytes+=file.length)>8*1024*1024)throw new Error('implementation_first_send_evidence_limit');
     files['native/'+name]=hash(file);
   }
-  const reason=(await json(failure)).reason;
-  if(reason==='owner_original_source_unavailable'){
-    await readUnsentThread(fixed,plan,initial,manifest,grant,lease,native,cwd,handoff,failure,false,true,null,null,definition);
+  if(reason==='implementation_issue_source_changed'||allowLegacy&&reason==='owner_original_source_unavailable'){
+    await readUnsentThread(fixed,plan,initial,manifest,grant,lease,native,cwd,handoff,failure,false,reason,null,null,definition);
   }else{
     const required=['capture-status.json','executable.json','exit.json','expected-requests.json','launch.json','process.json','stderr.txt','stdin.ndjson','stdout.ndjson'];
-    if(reason!=='executor_rpc_error'||await exists(handoff)||
+    if(!allowLegacy||reason!=='executor_rpc_error'||await exists(handoff)||
        Object.keys(files).some(name=>!required.includes(name.slice('native/'.length))&&name!=='native/tool-host.json')||
        required.some(name=>!Object.hasOwn(files,'native/'+name))||
        canonical(await json(failure))!==canonical({reason,originalFilesPreserved:true,automaticRetry:false}))
@@ -300,9 +304,11 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   const op=fixed.operationRoot,native=join(op,'implementer'),root=fixed.request.workspaceRequest.executionRoot;
   const hasIntent=await exists(join(native,'turn-1-intent.json'));
   const ownerFailure='ownerSourceFailureEvent' in origin;
-  if(ownerFailure&&(hasIntent||!fixed.request.workspaceRequest.projectFiles||fixed.request.continuation))
+  const issueFailure='issueSourceFailureEvent' in origin;
+  const sourceFailure=ownerFailure?'owner_original_source_unavailable':issueFailure?'implementation_issue_source_changed':undefined;
+  if(sourceFailure&&hasIntent||ownerFailure&&(!fixed.request.workspaceRequest.projectFiles||fixed.request.continuation))
     throw new Error('implementation_first_send_operation_not_metadata');
-  const fenced=hasIntent||ownerFailure;
+  const fenced=hasIntent||!!sourceFailure,ownsOriginal=(hasIntent||issueFailure)&&ownController;
   const data=fixed.request.workspaceRequest.projectFiles
     ? {...await readFirstSendMaterial(fixed),baseline:null,directory:null,controllerPid:null,input:null}
     : await readFirstSendBaseline(fixed);
@@ -312,7 +318,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   const released=!!checkpoint&&canonical(currentLease)!==canonical(lease);
   if(!fixedLease(lease,op)||
      data.controllerPid!==null&&lease.controllerPid!==data.controllerPid||
-     !controllerEnded(lease,hasIntent&&ownController))throw new Error('implementation_original_controller_active_or_unknown');
+     !controllerEnded(lease,ownsOriginal))throw new Error('implementation_original_controller_active_or_unknown');
   const handoffName='handoff-'+lease.generation+'-1.json',failure=await exists(join(op,'failure.json'));
   const followup=join(op,'first-input'),history=join(op,'ownership-history'),retiredRoot=join(op,'first-input-history');
   const hasRetired=await exists(retiredRoot),hasFollowup=await exists(followup);
@@ -322,7 +328,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   if(checkpoint){
     if(checkpoint.proofSha256!==hash(canonical(checkpoint.proof))||canonical(checkpoint.proof.lease)!==canonical(lease)||
        checkpoint.nativeDirectory!==join(followup,'native')||(hasRetired||hasPending)&&
-       (!ownerFailure||!released||checkpoint.replacementDispatchGuard!=='v1'))
+       (!released||checkpoint.replacementDispatchGuard!=='v1'))
       throw new Error('implementation_first_send_checkpoint_changed');
     const releaseName=lease.generation+'-released.json',lockName=lease.generation+'-lock.json';
     const outcome=hasIntent?'verified_unstarted_dispatch':'verified_unstarted_metadata';
@@ -331,7 +337,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
     if(released&&canonical(earlier)!==canonical([lockName,releaseName].sort())||
        !released&&names.length&&canonical(names)!==canonical([releaseName])||
        currentLease&&released&&(checkpoint.replacementDispatchGuard!=='v1'||!fixedLease(currentLease,op)||
-         (!hasFollowup&&!hasRetired)||processState(currentLease.controllerPid)!=='ended'))throw new Error('implementation_first_send_checkpoint_changed');
+         (!hasFollowup&&!hasRetired)||!controllerEnded(currentLease,ownController)))throw new Error('implementation_first_send_checkpoint_changed');
     const readHistory=async(name:string)=>{
       const bytes=await regular(join(history,name)),value=JSON.parse(bytes.toString());
       cleanupFiles[join(history,name)]=hash(bytes);
@@ -366,7 +372,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   const observeAttempt=async(name:string,directory:string)=>{
     const next=successors.get(name);
     if(!next)throw new Error('implementation_first_send_checkpoint_changed');
-    const files=await readUnsentReplacement(fixed,plan,initial,manifest,grant,next,directory,validationDefinition);
+    const files=await readUnsentReplacement(fixed,plan,initial,manifest,grant,next,directory,validationDefinition,ownerFailure,ownController);
     for(const [file,sha] of Object.entries(files))retired['operation/first-input-history/'+name+'/'+file]=sha;
     const handoff='handoff-'+name+'-1.json',path=join(op,handoff);
     if(await exists(path)){retainedHandoffs.push(handoff);retired['operation/'+handoff]=hash(await regular(path));}
@@ -381,16 +387,16 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   }
   if(recordedRetired&&Object.entries(recordedRetired).some(([name,sha])=>retired[name]!==sha))
     throw new Error('implementation_first_send_original_changed');
-  const allowed=['attempt-1','implementer','initial-tree.json','input-manifest.json',...(failure?['failure.json']:[]),...(hasIntent||ownerFailure&&await exists(join(op,handoffName))?[handoffName]:[]),
+  const allowed=['attempt-1','implementer','initial-tree.json','input-manifest.json',...(failure?['failure.json']:[]),...(hasIntent||sourceFailure&&await exists(join(op,handoffName))?[handoffName]:[]),
     ...(checkpoint&&await exists(history)?['ownership-history']:[]),...(checkpoint&&hasFollowup?['first-input']:[]),...(checkpoint&&hasRetired?['first-input-history']:[]),...retainedHandoffs].sort();
-  if(!hasIntent&&(!failure||!ownerFailure&&!data.baseline)||canonical((await readdir(op)).sort())!==canonical(allowed)||
+  if(!hasIntent&&(!failure||!sourceFailure&&!data.baseline)||canonical((await readdir(op)).sort())!==canonical(allowed)||
      (await readdir(join(op,'attempt-1'))).length||!data.baseline&&(await readdir(root)).some(n=>n.startsWith('preflight-tests-')))
     throw new Error('implementation_first_send_operation_not_metadata');
   const index=fenced||checkpoint?hash(await regular(join(plan.workspace,'.git/index'),8*1024*1024)):'';
   const files:Record<string,string>={};let total=0;
   const seal=async(dir:string)=>{for(const e of await readdir(dir,{withFileTypes:true})){if(dir===root&&e.name==='workspace')continue;const path=join(dir,e.name);if(e.isSymbolicLink())throw new Error('implementation_first_send_unsafe_evidence');if(checkpoint&&(path===history||path===followup||path===retiredRoot||Object.hasOwn(retired,path.slice(root.length+1))))continue;if(e.isDirectory())await seal(path);else{const b=await regular(path,24*1024*1024);total+=b.length;if(total>48*1024*1024)throw new Error('implementation_first_send_evidence_limit');files[path.slice(root.length+1)]=hash(b);}}};await seal(root);
   const cwd=join(native,'workspace'),{input,nativeNames,nativePid}=await readUnsentThread(fixed,plan,initial,manifest,grant,lease,
-    native,cwd,join(op,handoffName),join(op,'failure.json'),hasIntent,ownerFailure,data.baseline,data.input,validationDefinition);
+    native,cwd,join(op,handoffName),join(op,'failure.json'),hasIntent,sourceFailure,data.baseline,data.input,validationDefinition);
   if(await readGit(plan.workspace,['rev-parse','HEAD'])!==plan.candidate.H||await readGit(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored'])||treeHash(await tree(plan.workspace,true))!==treeHash(initial))throw new Error('implementation_first_send_source_changed');
   const view=plan.project!.materialView;
   await checkRepairIndex(plan.workspace,op,[],initial,view?{materialView:view,materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]}:undefined,true);
@@ -407,14 +413,14 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
        (await readdir(cwd)).length)throw new Error('implementation_first_send_source_changed');
   }
   if(input===null)throw new Error('implementation_first_send_input_possible');
-  const record={schemaVersion:1,...origin,operationRoot:op,requestSha256:hash(canonical(fixed.request)),planSha256:fixed.sha256,inputManifestSha256:manifest.inputManifestSha256,baselineDirectory:data.directory,baselineResultSha256:data.directory?hash(await regular(join(data.directory,'result.json'))):null,baselineCanonicalSha256:hash(canonical(data.baseline)),manifestCanonicalSha256:hash(canonical(manifest)),firstInputSha256:hash(input),nativeDirectory:join(op,'first-input','native'),lease,files,...(hasIntent?{dispatchIntentSha256:files['operation/implementer/turn-1-intent.json']}: {}),...(ownerFailure?{indexSha256:index}:{})};
+  const record={schemaVersion:1,...origin,operationRoot:op,requestSha256:hash(canonical(fixed.request)),planSha256:fixed.sha256,inputManifestSha256:manifest.inputManifestSha256,baselineDirectory:data.directory,baselineResultSha256:data.directory?hash(await regular(join(data.directory,'result.json'))):null,baselineCanonicalSha256:hash(canonical(data.baseline)),manifestCanonicalSha256:hash(canonical(manifest)),firstInputSha256:hash(input),nativeDirectory:join(op,'first-input','native'),lease,files,...(hasIntent?{dispatchIntentSha256:files['operation/implementer/turn-1-intent.json']}: {}),...(sourceFailure?{indexSha256:index}:{})};
   if(checkpoint&&canonical(checkpoint.proof)!==canonical(record))throw new Error('implementation_first_send_checkpoint_changed');
   const proof={record,input,baseline:data.baseline,manifest,lease,currentLease,released,retired};
   issued.set(proof,proofDigest(proof));
-  if(fenced||checkpoint)intentSnapshots.set(proof,{plan,initial,index,nativePid,ownController:hasIntent&&ownController,allowed,nativeNames:nativeNames.sort(),cleanupFiles,pending,retiredRoot});
+  if(fenced||checkpoint)intentSnapshots.set(proof,{plan,initial,index,nativePid,ownController:ownsOriginal,allowed,nativeNames:nativeNames.sort(),cleanupFiles,pending,retiredRoot});
   await checkFirstSendFiles(proof,root);
   assertFirstSendCurrent(proof,root);
-  if(!controllerEnded(lease,hasIntent&&ownController))throw new Error('implementation_original_controller_active_or_unknown');
+  if(!controllerEnded(lease,ownsOriginal))throw new Error('implementation_original_controller_active_or_unknown');
   return proof;
 }
 
@@ -425,7 +431,7 @@ export function assertFirstSendCurrent(proof:FirstSendProof,root:string,expected
   const {plan,initial,index,nativePid,ownController,allowed,nativeNames,cleanupFiles}=snapshot;
   if(!controllerEnded(proof.lease,ownController)||processState(nativePid)!=='ended')
     throw new Error('implementation_original_controller_active_or_unknown');
-  if((record.dispatchIntentSha256||record.ownerSourceFailureEvent)&&expectedInput&&proof.input!==implementationFirstInput(proof.manifest.request,plan,initial,proof.baseline,expectedInput.validationDefinition))
+  if((record.dispatchIntentSha256||record.ownerSourceFailureEvent||record.issueSourceFailureEvent)&&expectedInput&&proof.input!==implementationFirstInput(proof.manifest.request,plan,initial,proof.baseline,expectedInput.validationDefinition))
     throw new Error('implementation_first_send_intent_changed');
   const op=record.operationRoot,native=join(op,'implementer');
   if(canonical(readdirSync(op).sort())!==canonical(allowed)||readdirSync(join(op,'attempt-1')).length||
@@ -435,7 +441,7 @@ export function assertFirstSendCurrent(proof:FirstSendProof,root:string,expected
   if(allowed.includes('ownership-history')&&canonical(readdirSync(join(op,'ownership-history')).sort())!==
      canonical(Object.keys(cleanupFiles).map(path=>path.split('/').at(-1)).sort()))throw new Error('implementation_first_send_checkpoint_changed');
   for(const [path,sha] of Object.entries(cleanupFiles))if(hash(readFileSync(path))!==sha)throw new Error('implementation_first_send_checkpoint_changed');
-  if(proof.released&&proof.currentLease&&processState(proof.currentLease.controllerPid)!=='ended')
+  if(proof.released&&proof.currentLease&&!controllerEnded(proof.currentLease,ownController))
     throw new Error('implementation_first_send_checkpoint_changed');
   assertFixedWorkspaceSnapshot(plan.workspace,plan.candidate.H,initial,index,proof.currentLease);
   assertFirstSendFilesSync(proof,root,snapshot.pending);

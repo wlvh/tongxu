@@ -123,16 +123,18 @@ export class IssueImplementations {
     const ownerFailure=allowOwnerFailure&&!dispatches.length&&f.request.workspaceRequest.projectFiles&&!f.request.continuation&&
       f.events.findLast(e=>e.kind==='issue_implementation_problem'&&e.data.reason==='owner_original_source_unavailable'&&
         (!checkpoint||checkpoint.proof.ownerSourceFailureEvent===e.id));
+    const issueFailure=!dispatches.length&&f.events.findLast(e=>e.kind==='issue_implementation_problem'&&
+      e.data.reason==='implementation_issue_source_changed'&&(!checkpoint||checkpoint.proof.issueSourceFailureEvent===e.id));
     if(f.terminal||f.events.some(e=>['issue_implementation_stopped','issue_implementation_first_input_dispatch'].includes(e.kind))||
-       !f.selected||dispatches.length!==1&&!ownerFailure)throw new Error('implementation_first_send_not_available');
-    const origin:FirstSendOrigin=ownerFailure?{ownerSourceFailureEvent:ownerFailure.id}:{dispatchEvent:dispatches[0]!.id};
+       !f.selected||dispatches.length!==1&&!ownerFailure&&!issueFailure)throw new Error('implementation_first_send_not_available');
+    const origin:FirstSendOrigin=ownerFailure?{ownerSourceFailureEvent:ownerFailure.id}:
+      issueFailure?{issueSourceFailureEvent:issueFailure.id}:{dispatchEvent:dispatches[0]!.id};
     return {origin,operation:f.selected.operation,plan:f.selected.plan,checkpoint,retired:this.retiredFirstInput(f.events,checkpoint)};
   }
   firstInput(source:string,id:string,proof:FirstSendProof,observations:OwnerObservation[]){return this.transaction(()=>{
     const record=requireFirstSendProof(proof),candidate=this.firstSendCandidate(source,id,!!record.ownerSourceFailureEvent),f=this.fixed(source,id);
-    const origin='ownerSourceFailureEvent' in candidate.origin
-      ?record.ownerSourceFailureEvent===candidate.origin.ownerSourceFailureEvent&&record.dispatchEvent===undefined
-      :record.dispatchEvent===candidate.origin.dispatchEvent&&record.ownerSourceFailureEvent===undefined;
+    const origin=['ownerSourceFailureEvent','issueSourceFailureEvent','dispatchEvent'].every(key=>
+      record[key]===(candidate.origin as Record<string,number>)[key]);
     if(!origin||f.registered.requestSha256!==record.requestSha256||candidate.plan.sha256!==record.planSha256||candidate.plan.operationRoot!==record.operationRoot)throw new Error('implementation_first_send_binding_changed');
     this.checkValue(source,id,observations);
     const guard=candidate.checkpoint?candidate.checkpoint.replacementDispatchGuard:'v1';
@@ -161,7 +163,7 @@ export class IssueImplementations {
     if(!checkpoint||canonical(checkpoint)!==canonical(reference)||
        Object.entries(origin).some(([key,id])=>checkpoint.proof[key]!==id))throw new Error('implementation_first_send_checkpoint_changed');
     this.checkValue(source,id,observations);
-    if('ownerSourceFailureEvent' in origin)this.recordDispatch(source,id,operation);
+    if(!('dispatchEvent' in origin))this.recordDispatch(source,id,operation);
     if(canonical(requireFirstSendProof(proof))!==canonical(reference.proof)||canonical(proof.retired)!==canonical(retired))throw new Error('implementation_first_send_binding_changed');
     this.event('first_input_dispatch',this.key(source,id),{nativeDirectory:reference.nativeDirectory,firstInputSha256:reference.firstInputSha256,
       ...(Object.keys(retired).length?{retired}:{})});

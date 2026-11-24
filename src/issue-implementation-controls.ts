@@ -311,9 +311,14 @@ export class IssueImplementationControls{
           const review=await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair);
           if(canonical(review)!==canonical(continuation.amendment))throw new Error('project_supplement_review_binding_changed');
         }
+        const refreshIssue=async()=>{
+          const issue=await this.read(original.issue);
+          if(issue.number!==fixed.request.issue.number||hash(issue.body)!==fixed.request.issue.bodySha256)
+            throw new Error('implementation_issue_source_changed');
+        };
         const refresh=async()=>{
           if(this.retired.has(id))throw new Error('implementation_stopped');
-          if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify();const issue=await this.read(original.issue);if(hash(issue.body)!==fixed.request.issue.bodySha256)throw new Error('implementation_issue_source_changed');
+          if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify();await refreshIssue();
           const authority=q.authority(),profile=authority.configuration().profile,refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
           for(const authorization of [...Object.values(fixed.authorization),...(this.definitionConsentBaseline(q,entry,original)?[this.definitionConsentBaseline(q,entry,original)!]:[])] as string[])for(const ref of authority.sourceRequests(authorization))refs.set(ref.proposalSha256,ref);
           const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];
@@ -324,7 +329,8 @@ export class IssueImplementationControls{
         const ownerFailure=!firstSend&&original.phase==='prepared'&&!!fixed.request.workspaceRequest.projectFiles&&!continuation&&
           await exists(failurePath)&&JSON.parse((await regular(failurePath)).toString()).reason==='owner_original_source_unavailable';
         const candidate=firstSend||ownerFailure?q.issueImplementations().firstSendCandidate(id,requestId,ownerFailure):null;
-        const originalProof=candidate&&!ownerFailure?await readFirstSendProof(candidate.plan,candidate.origin,true,candidate.checkpoint,undefined,candidate.retired):null;
+        const sourceFailure=candidate&&!('dispatchEvent' in candidate.origin)?candidate:null;
+        const originalProof=candidate&&!sourceFailure?await readFirstSendProof(candidate.plan,candidate.origin,true,candidate.checkpoint,undefined,candidate.retired):null;
         await refresh();const authority=q.authority();
         if(requiresIssueApproval){
           if(!this.issueApproval)throw new Error('project_issue_review_approval_pending');
@@ -338,7 +344,7 @@ export class IssueImplementationControls{
         // Owner and resource reads awaited above can outlast the original review read.
         assertIssueApproval?.();
         const validationDefinition=await this.readableDefinition(entry,original,observations,false);
-        const proof=ownerFailure&&candidate?await readFirstSendProof(candidate.plan,candidate.origin,false,candidate.checkpoint,validationDefinition,candidate.retired):originalProof;
+        const proof=sourceFailure?await readFirstSendProof(sourceFailure.plan,sourceFailure.origin,true,sourceFailure.checkpoint,validationDefinition,sourceFailure.retired):originalProof;
         if(proof)assertFirstSendCurrent(proof,fixed.request.workspaceRequest.executionRoot,{validationDefinition});
         const firstInput=proof?q.issueImplementations().firstInput(id,requestId,proof,observations):null;
         if(proof){
@@ -351,7 +357,7 @@ export class IssueImplementationControls{
         }
         q.issueImplementations().problem(id,requestId,'');
         const accepting=()=>{if(!this.accepting)throw new Error('implementation_controller_closing');};
-        let result;try{result=await runIssueImplementation(fixed.path,fixed.sha256,fixed.request,fixed.operationRoot,{refresh,validationDefinition,beforeFirstInput:assertIssueApproval,dispatchGate:handoff?.dispatch,unsent:()=>{accepting();if(firstSend)q.issueImplementations().check(id,requestId,observations);else q.issueImplementations().unsent(id,requestId,observations);},check:(effect,shared)=>{accepting();this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{if(firstInput)q.issueImplementations().firstInputDispatch(id,requestId,firstInput,observations,proof!);else q.issueImplementations().dispatch(id,requestId,observations);} },...(proof?[{proof,reference:firstInput!}]:[]));}catch(e){if((e as Error).message==='implementation_registered_tests_failed'&&(!fixed.request.workspaceRequest.projectFiles||this.generated.has(id))){const failed=await observeValidationFailure(q.issueImplementations().state(id,requestId));await this.persistValidationFailure(q,id,requestId,failed);if(fixed.request.workspaceRequest.authorization.maxRepairRounds===0){await this.knownFailureSource(q,q.issueImplementations().state(id,requestId));await checkValidationWorkspace(failed,true);const closed=q.issueImplementations().closeValidationFailure(id,requestId,failed);await this.releaseClosedFailure(closed);return closed;}return q.issueImplementations().state(id,requestId);}throw e;}
+        let result;try{result=await runIssueImplementation(fixed.path,fixed.sha256,fixed.request,fixed.operationRoot,{refresh,refreshIssue,validationDefinition,beforeFirstInput:assertIssueApproval,dispatchGate:handoff?.dispatch,unsent:()=>{accepting();if(firstSend)q.issueImplementations().check(id,requestId,observations);else q.issueImplementations().unsent(id,requestId,observations);},check:(effect,shared)=>{accepting();this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{if(firstInput)q.issueImplementations().firstInputDispatch(id,requestId,firstInput,observations,proof!);else q.issueImplementations().dispatch(id,requestId,observations);} },...(proof?[{proof,reference:firstInput!}]:[]));}catch(e){if((e as Error).message==='implementation_registered_tests_failed'&&(!fixed.request.workspaceRequest.projectFiles||this.generated.has(id))){const failed=await observeValidationFailure(q.issueImplementations().state(id,requestId));await this.persistValidationFailure(q,id,requestId,failed);if(fixed.request.workspaceRequest.authorization.maxRepairRounds===0){await this.knownFailureSource(q,q.issueImplementations().state(id,requestId));await checkValidationWorkspace(failed,true);const closed=q.issueImplementations().closeValidationFailure(id,requestId,failed);await this.releaseClosedFailure(closed);return closed;}return q.issueImplementations().state(id,requestId);}throw e;}
         const state=q.issueImplementations().complete(id,requestId,result);
         if(result.status==='completed'){const definition=q.tasks().definition(fixed.request.task);q.tasks().observe(definition,await observeTaskWorkspace(definition));}
         for(const resource of fixed.resourceRequests as string[])await resourceAction(entry.store,resource,'record-result','implementer');

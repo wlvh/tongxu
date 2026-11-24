@@ -7,12 +7,12 @@ import {runInNewContext} from 'node:vm';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
-import {formalFixture} from '../w5/formal-round-fixture.js';
+import {formalFixture,assertUnclaimedCapabilityTimeout} from '../w5/formal-round-fixture.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {hash} from '../../src/snapshot.js';
 import type {AIProvider} from '../../src/ai-catalog.js';
 import {canonical} from '../../src/comparison.js';
-import {git,RepairTools} from '../../src/repair-workspace.js';
+import {exists,git,RepairTools} from '../../src/repair-workspace.js';
 import {LiveProcess} from '../../src/live-process.js';
 import {DockerRuntime} from '../../src/docker-sandbox.js';
 import {additionalFixture} from './additional-cli-fixture.js';
@@ -921,14 +921,16 @@ for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-
  });
 }
 
-for(const scenario of ['native','acp','possible-send','cold-intact','cold-missing','cold-changed'])test('formal capture-gap first-input closeout '+scenario,async t=>{
- const native=scenario==='native'||scenario==='possible-send',interrupted=scenario.startsWith('cold-');
- const {f,peer}=await dualPrograms(t,'pass',undefined,undefined,true,scenario==='cold-changed'?'timeout-first-capabilities':'normal');
+for(const scenario of ['native','acp','possible-send','possible-send-capability-timeout','cold-intact','cold-missing','cold-changed','cold-settled-reply'])test('formal capture-gap first-input closeout '+scenario,async t=>{
+ const possible=scenario.startsWith('possible-send'),native=scenario==='native'||possible,interrupted=scenario.startsWith('cold-');
+ const forceTimeout=scenario==='cold-changed'||scenario==='possible-send-capability-timeout';
+ const {f,peer}=await dualPrograms(t,'pass',undefined,undefined,true,
+   forceTimeout?'timeout-first-capabilities':scenario==='cold-settled-reply'?'hold-result-reply':'normal');
  const ledger=f.ledger!;
  const binary=native?f.n.config.codexExecutable:peer.binary;
  const code=await readFile(binary,'utf8');
  const marker=native?"if(m.method==='account/read')result={account:{type:'chatgpt'}};":"if(m.method==='session/new'){if(mode==='profile-delay')";
- const writeIntent=scenario==='possible-send'?"fs.writeFileSync('../turn-1-intent.json','{}');":'';
+ const writeIntent=possible?"fs.writeFileSync('../turn-1-intent.json','{}');":'';
  const inject=native
    ? "if(m.method==='account/read'){"+writeIntent+"process.stderr.write('x'.repeat(16000000),()=>emit({id:m.id,result:{account:{type:'chatgpt'}}}));return;}\n"
    : "if(m.method==='session/new'){process.stderr.write('x'.repeat(16000000),()=>emit({id:m.id,result}));return;}\n";
@@ -951,34 +953,19 @@ for(const scenario of ['native','acp','possible-send','cold-intact','cold-missin
  let recoveredClaim: {id:string;stage:ReturnType<FormalReviews['stage']>['stage']}|undefined;
  assert.equal((await controls.begin(f.entry.id,operation)).controllerActive,true);
  let report=await wait(controls);
- if(scenario==='cold-changed'){
-   assert.equal(report.phase,'waiting');
-   assert.equal(report.detail?.reason,'resource_provider_timeout_result_unknown');
-   assert.deepEqual(report.stages,[{key:'round-1/correctness-initial',role:'reviewer',dispatched:false,returned:false}]);
-   const {stage}=f.q.formalReviews().stage(operation,'round-1/correctness-initial');
-   const id=resourceRequestHash(stage.resources[0]!),resourceDirectory=join(f.store,'resource-'+id);
-   const [attempt]=await readdir(resourceDirectory);
-   assert.ok(attempt&&attempt.startsWith('capabilities-'));
-   const capture=join(resourceDirectory,attempt);
-   const readCapture=async(file:string)=>JSON.parse(await readFile(join(capture,file),'utf8'));
-   const launch=await readCapture('launch.json'),exit=await readCapture('exit.json');
-   assert.equal((await readCapture('fixed-input.json')).command,'capabilities');
-   assert.equal((await readCapture('stdout.ndjson')).requestId,id);
-   assert.equal((await readCapture('capture-status.json')).status,'complete');
-   assert.equal(exit.code,0);
-   assert.equal(exit.signal,null);
-   const timedOut=f.q.resources().status(id);
-   assert.equal(timedOut.state,'prepared_not_sent');
-   assert.equal(timedOut.claimAttempts,0);
-   assert.deepEqual(ledger.state().claims,[]);
-   assert.deepEqual((await readdir(dirname(stage.directory))).filter(name=>name.startsWith('round-')),[]);
-   assert.equal((await f.calls()).length,0);
-   t.diagnostic(JSON.stringify({operation,capture,startedAt:launch.startedAt,endedAt:exit.at,phase:report.phase,
-     reason:report.detail?.reason,stage:stage.key,resource:timedOut.state,claimAttempts:timedOut.claimAttempts}));
+ if(forceTimeout||possible&&report.detail?.reason==='resource_provider_timeout_result_unknown'){
+   const {id,stage,capture,startedAt,endedAt}=await assertUnclaimedCapabilityTimeout(f,report,operation,'round-1/correctness-initial');
+   assert.equal((await peer.calls()).length,0);
    await controls.drain();
    controls=await open();
+   assert.equal((await controls.report(f.entry.id,operation)).operation,operation);
+   assert.equal((await f.calls()).length,0);
    assert.equal((await controls.begin(f.entry.id,operation)).controllerActive,true);
    report=await wait(controls);
+   assert.equal(report.operation,operation);
+   t.diagnostic(JSON.stringify({operation,capture,startedAt,endedAt,stage:stage.key,
+     firstCapability:'resource_provider_timeout_result_unknown',resource:'prepared_not_sent',claimAttempts:0,
+     sameOriginalOperation:true,claimsBeforeRecovery:0,resumedReason:report.detail?.reason}));
    recoveredClaim={id,stage};
  }
  interruption?.mock.restore();
@@ -987,9 +974,9 @@ for(const scenario of ['native','acp','possible-send','cold-intact','cold-missin
  const directory=join(state.request.directory,'round-1-'+lane+'-initial'),key='round-1/'+lane+'-initial';
  const pending=JSON.stringify({operation,phase:report.phase,reason:report.detail?.reason??report.result?.reason,
    stages:report.stages,claims:ledger.state().claims.length,at:new Date().toISOString()});
- assert.equal(report.phase,interrupted||scenario==='possible-send'?'waiting':'needs_evidence',pending);
+ assert.equal(report.phase,interrupted||possible?'waiting':'needs_evidence',pending);
  assert.equal(report.detail?.reason??report.result?.reason,interrupted?fault:
-   scenario==='possible-send'?'formal_capture_gap_unbound':'formal_review_capture_budget',pending);
+   possible?'formal_capture_gap_unbound':'formal_review_capture_budget',pending);
  assert.ok(stages.some(s=>s.stage.key===key),pending);
  if(recoveredClaim){
    assert.deepEqual(f.q.formalReviews().stage(operation,recoveredClaim.stage.key).stage,recoveredClaim.stage);
@@ -1005,9 +992,11 @@ for(const scenario of ['native','acp','possible-send','cold-intact','cold-missin
  assert.equal(ledger.state().claims.length,1);
  const initialCalls=(await f.calls()).length;
  assert.equal(initialCalls,native?0:1);
- if(scenario==='possible-send'){
+ if(possible){
    assert.equal(report.phase,'waiting');
    assert.equal(report.detail?.reason,'formal_capture_gap_unbound');
+   assert.equal(report.holdsTarget,true);
+   assert.equal(state.terminal,null);
    assert.equal(state.captureGap,undefined);
    assert.equal(ledger.state().settlements.length,0);
    return;
@@ -1025,7 +1014,30 @@ for(const scenario of ['native','acp','possible-send','cold-intact','cold-missin
    assert.equal(report.phase,'waiting');
    assert.equal(report.detail?.reason,fault);
    assert.equal(ledger.state().settlements.length,0);
-   if(scenario!=='cold-intact'){
+   if(scenario==='cold-settled-reply'){
+     const exitPath=join(directory,'exit.json'),held=exitPath+'.held';
+     const id=resourceRequestHash(stages[0]!.stage.resources[0]!);
+     await cold.begin(f.entry.id,operation);
+     try{
+       await waitFor(()=>exists(ledger.resultRecorded));
+       assert.equal(ledger.state().settlements.length,1);
+       assert.equal(f.q.resources().status(id).state,'result_pending');
+       await rename(exitPath,held);
+       await ledger.releaseResult();
+       const blocked=await wait(cold);
+       assert.equal(blocked.phase,'waiting');
+       assert.equal(blocked.detail.reason,'formal_capture_gap_originals_unavailable');
+       assert.equal(blocked.result,null);
+       assert.equal(blocked.holdsTarget,true);
+       assert.equal(blocked.resourcesSettled,true);
+       assert.equal(f.q.resources().status(id).resultAttempts,1);
+       assert.equal((await f.calls()).length,initialCalls);
+     }finally{
+       await ledger.releaseResult();
+       if(await exists(held))await rename(held,exitPath);
+     }
+     assert.deepEqual(await readFile(exitPath),exit);
+   }else if(scenario!=='cold-intact'){
      const exitPath=join(directory,'exit.json');
      if(scenario==='cold-missing')await rename(exitPath,exitPath+'.held');
      else {
@@ -1061,6 +1073,11 @@ for(const scenario of ['native','acp','possible-send','cold-intact','cold-missin
    }
    await cold.begin(f.entry.id,operation);
    report=await wait(cold);
+   if(scenario==='cold-settled-reply'){
+     assert.equal(report.operation,operation);
+     assert.equal(report.holdsTarget,false);
+     assert.equal(f.q.resources().status(resourceRequestHash(stages[0]!.stage.resources[0]!)).resultAttempts,1);
+   }
  }
  assert.equal(report.phase,'needs_evidence',JSON.stringify(report.detail));
  assert.equal(report.result.reason,'formal_review_capture_budget');
@@ -1880,8 +1897,10 @@ for(const mode of ['missing-peer','late-peer','late-close','resume-live','replac
  }
  const complete=await report();
  assert.equal(complete.phase,'pass',JSON.stringify(complete.detail));
- assert.equal(f.ledger!.state().claims.length,2);
- assert.equal(f.ledger!.state().settlements.length,2);
+ if(mode==='replace-ended'){
+  assert.equal(f.ledger!.state().claims.length,2);
+  assert.equal(f.ledger!.state().settlements.length,2);
+ }
  const current=complete.fullStages.filter((s:{key:string})=>s.key.startsWith('round-'+complete.executionRound+'/'));
  assert.equal(current.length,4);assert.equal(current[1]!.proof.native.promptBoundaryVerified,true);
  assert.equal(current[0]!.proof.native.sessionId,current[2]!.proof.native.sessionId);

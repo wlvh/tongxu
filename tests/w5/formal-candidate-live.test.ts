@@ -7,7 +7,7 @@ import {resourceAction} from '../../src/resource-claims.js';
 import {readFile,readdir,rename,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {formalFixture,ended} from './formal-round-fixture.js';
+import {formalFixture,ended,assertUnclaimedCapabilityTimeout} from './formal-round-fixture.js';
 import {sourceFixture} from '../events/source-fixture.js';
 import {eventMaterialHash,readEventSource} from '../../src/event-source.js';
 import {sourceTick} from '../../src/event-tick.js';
@@ -20,6 +20,7 @@ import {AuthorityRecords} from '../../src/authority-store.js';
 import {DatabaseSync} from 'node:sqlite';
 import {EventRecords} from '../../src/event-store.js';
 import {QueueStore} from '../../src/queue-store.js';
+import {PublicationHttp} from '../../src/publication-http.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
 import type {FormalCombinationBinding} from '../../src/project-work.js';
 
@@ -71,12 +72,29 @@ test('formal timer start is serial during a check and drain prevents rearming',a
   }
 });
 
-async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWork?:(f:Awaited<ReturnType<typeof formalFixture>>)=>Promise<FormalCombinationBinding|void>,withLedger=false){
-  const f=await formalFixture(t,'confirmed',withLedger);
+async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWork?:(f:Awaited<ReturnType<typeof formalFixture>>)=>Promise<FormalCombinationBinding|void>,withLedger=false,forceFirstCapabilityTimeout=false){
+  const f=await formalFixture(t,'confirmed',withLedger,false,undefined,forceFirstCapabilityTimeout?'timeout-first-capabilities':'normal');
   const combination=await beforeWork?.(f);
   const prepared=await f.controls.prepare(f.entry.id,'published-live-source',undefined,true,undefined,undefined,combination||undefined);
   await f.controls.begin(f.entry.id,prepared.operation);
-  const first=await ended(f,prepared.operation);
+  let first=await ended(f,prepared.operation);
+  if(forceFirstCapabilityTimeout||withLedger&&first.detail?.reason==='resource_provider_timeout_result_unknown'){
+    const {operation}=prepared;
+    const {id,stage,capture,startedAt,endedAt}=await assertUnclaimedCapabilityTimeout(f,first,operation,'round-1/review');
+    assert.equal((await f.controls.begin(f.entry.id,operation)).controllerActive,true);
+    first=await ended(f,operation);
+    assert.equal(first.operation,operation);
+    const reviewer=f.q.formalReviews().stage(operation,stage.key);
+    assert.deepEqual(reviewer.stage,stage);
+    assert.ok(reviewer.returned);
+    const inputs=(await readFile(join(stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n')
+      .map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start');
+    assert.equal(inputs.length,1);
+    assert.equal(hash(inputs[0].params.input[0].text),stage.inputSha256);
+    assert.equal(f.q.resources().status(id).claimAttempts,1);
+    t.diagnostic(JSON.stringify({operation,capture,startedAt,endedAt,firstCapability:'resource_provider_timeout_result_unknown',
+      sameOriginalOperation:true,claimsBeforeRecovery:0,originalReviewerInputs:inputs.length,resumedPhase:first.phase}));
+  }
   assert.equal(first.phase,'awaiting_publication',JSON.stringify(first.detail));
   const fix=first.result.fix;
   const remote=await sourceFixture(t,'fixture/reception',true);
@@ -293,8 +311,10 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       ['not_started','removed',undefined,'formal_candidate_no_longer_current']);
   });
 
-  for(const material of ['PR','Issue'] as const)for(const boundary of ['owner','resource'] as const)for(const afterProbe of [false,true])
-  test('verifier refuses '+material+' edits during late '+boundary+' lookup; afterProbe='+afterProbe,async t=>{
+  for(const material of ['PR','Issue'] as const)for(const boundary of ['owner','resource','PR source'] as const)for(const afterProbe of [false,true]){
+  if(material==='PR'&&boundary==='PR source')continue;
+  for(const forceTimeout of material==='PR'&&boundary==='resource'&&afterProbe?[false,true]:[false])
+  test('verifier refuses '+material+' edits during late '+boundary+' lookup; afterProbe='+afterProbe+(forceTimeout?' after first capability timeout recovery':''),async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
     const docker=await dockerProtocolFixture(t,host.endpoint,true);
     let remote:Awaited<ReturnType<typeof sourceFixture>>|undefined,changed=false,refreshed=false;
@@ -313,7 +333,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
         }
         return f.live;
       });
-    },boundary==='resource');
+    },boundary==='resource',forceTimeout);
     remote=source;
     const checkStage=FormalReviews.prototype.checkStage;
     const holdRegistration=t.mock.method(FormalReviews.prototype,'checkStage',function(this:FormalReviews,...args:Parameters<typeof checkStage>){
@@ -344,9 +364,17 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     if(boundary==='owner')t.mock.method(AuthorityRecords.prototype,'sourceRequests',function(this:AuthorityRecords,...args:Parameters<typeof owner>){
       const refs=owner.apply(this,args);queueMicrotask(change);return refs;
     });
-    else t.mock.method(ResourceRecords.prototype,'preparedStatus',function(this:ResourceRecords,...args:Parameters<typeof resource>){
+    else if(boundary==='resource')t.mock.method(ResourceRecords.prototype,'preparedStatus',function(this:ResourceRecords,...args:Parameters<typeof resource>){
       const result=resource.apply(this,args);queueMicrotask(change);return result;
     });
+    else {
+      const request=PublicationHttp.prototype.request;
+      t.mock.method(PublicationHttp.prototype,'request',async function(this:PublicationHttp,...args:Parameters<typeof request>){
+        const response=await request.apply(this,args);
+        if(args[1]==='repos/fixture/reception/pulls/1'&&response.directory.includes('/before-docker-'))change();
+        return response;
+      });
+    }
     try{await f.controls.advance();}catch(error){
       assert.match((error as Error).message,/formal_candidate_or_requirements_changed|formal_candidate_no_longer_current|formal_next_verifier_unstarted_original_requires_inspection|formal_closeout_stale_candidate_unverified/);
     }
@@ -356,6 +384,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     const [verifier]=f.q.formalReviews().forEntry(f.entry.id+':candidate-material');
     assert.equal(verifier.stages[0].dispatched,afterProbe);
   });
+  }
 
   for(const rebind of [false,true])test('terminal verifier report survives interrupted import; rebind='+rebind,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));

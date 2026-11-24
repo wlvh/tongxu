@@ -1,14 +1,16 @@
 import {DatabaseSync} from 'node:sqlite';
+import assert from 'node:assert/strict';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
 import type test from 'node:test';
-import {readFile,writeFile,mkdir,rm} from 'node:fs/promises';
-import {basename,join} from 'node:path';
+import {readFile,writeFile,mkdir,readdir,rm} from 'node:fs/promises';
+import {basename,dirname,join} from 'node:path';
 import {messageFixture} from '../w6/message-fixture.js';
 import {messageAuthority} from '../w6/message-authority-fixture.js';
 import {fixture as nativeFixture} from './repair-fixture.js';
 import {FormalReviewControls,type FormalEntry,type FormalSource} from '../../src/formal-review-controls.js';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
+import {resourceRequestHash} from '../../src/resource-contract.js';
 import {git} from '../../src/repair-workspace.js';
 
 export async function formalFixture(t:test.TestContext,mode='pass',withLedger=false,divergentBase=false,
@@ -80,4 +82,36 @@ export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operatio
    }finally{if(timer)clearTimeout(timer);}
  }
  return f.controls.report(f.entry.id,operation);
+}
+
+/** An interrupted fixture can continue only after proving the first claim and native input never started. */
+export async function assertUnclaimedCapabilityTimeout(f:Awaited<ReturnType<typeof formalFixture>>,
+  report:Awaited<ReturnType<FormalReviewControls['report']>>,operation:string,key:string){
+ assert.equal(report.operation,operation);
+ assert.equal(report.phase,'waiting');
+ assert.equal(report.controllerActive,false);
+ assert.equal(report.detail?.reason,'resource_provider_timeout_result_unknown');
+ assert.deepEqual(report.stages,[{key,role:'reviewer',dispatched:false,returned:false}]);
+ const {stage}=f.q.formalReviews().stage(operation,key);
+ assert.equal(stage.resources.length,1);
+ const id=resourceRequestHash(stage.resources[0]!),resource=f.q.resources().status(id);
+ assert.equal(resource.originalOperation,operation);
+ assert.equal(resource.state,'prepared_not_sent');
+ assert.equal(resource.claimAttempts,0);
+ assert.deepEqual(f.ledger!.state().claims,[]);
+ assert.deepEqual((await readdir(dirname(stage.directory))).filter(name=>name.startsWith('round-')),[]);
+ assert.equal((await f.calls()).length,0);
+ const resourceDirectory=join(f.store,'resource-'+id),attempts=await readdir(resourceDirectory);
+ assert.equal(attempts.length,1);
+ const [attempt]=attempts;
+ assert.ok(attempt&&attempt.startsWith('capabilities-'));
+ const capture=join(resourceDirectory,attempt);
+ const read=async(file:string)=>JSON.parse(await readFile(join(capture,file),'utf8'));
+ const launch=await read('launch.json'),exit=await read('exit.json');
+ assert.equal((await read('fixed-input.json')).command,'capabilities');
+ assert.equal((await read('stdout.ndjson')).requestId,id);
+ assert.equal((await read('capture-status.json')).status,'complete');
+ assert.equal(exit.code,0);
+ assert.equal(exit.signal,null);
+ return {id,stage,capture,startedAt:launch.startedAt,endedAt:exit.at};
 }

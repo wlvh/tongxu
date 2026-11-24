@@ -230,6 +230,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(!this.records().state(this.operation).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');
   // Close the review claim. A write handoff, if present, remains bound to
   // the original operation until its workspace effects can be reconciled.
+  verifyCaptureGap(this.directory,gap);
   return this.records().finish(this.operation,{status:'needs_evidence',candidate:this.request.candidate,reason:gap.reason,captureGap:gap,
     ...(gap.unsentStage?{unsentStage:gap.unsentStage}:{})});
  }

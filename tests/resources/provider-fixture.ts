@@ -14,8 +14,9 @@ export async function fixture(t:test.TestContext,mode='normal',keepOriginalsOnFa
   const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-original-ledger-fixture-'));
   t.after(async()=>{if(!keepOriginalsOnFailure||t.passed)await rm(root,{recursive:true,force:true});});
   const dbPath=join(root,'original-fixture.sqlite'),db=new DatabaseSync(dbPath);db.exec('CREATE TABLE capacity(n INTEGER NOT NULL);INSERT INTO capacity VALUES(1);CREATE TABLE requests(id TEXT PRIMARY KEY,body TEXT NOT NULL,result TEXT NOT NULL);CREATE TABLE settlements(id TEXT PRIMARY KEY,body TEXT NOT NULL);');db.close();
+  const resultRecorded=dbPath+'.result-recorded',releaseResultPath=dbPath+'.release-result';
   const executable=join(root,'provider.mjs'),code=`#!${process.execPath}
-import {DatabaseSync} from 'node:sqlite';import {createHash} from 'node:crypto';import {writeFileSync} from 'node:fs';
+import {DatabaseSync} from 'node:sqlite';import {createHash} from 'node:crypto';import {existsSync,writeFileSync} from 'node:fs';
 const mode=${JSON.stringify(mode)},canonical=x=>x===null||typeof x!=='object'?JSON.stringify(x):Array.isArray(x)?'['+x.map(canonical).join(',')+']':'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canonical(x[k])).join(',')+'}',hash=x=>createHash('sha256').update(x).digest('hex');
 if(process.argv.slice(2).join()!=='--tongxu-ledger-v1')process.exit(5);
 let input='';process.stdin.on('data',b=>input+=b);process.stdin.on('end',()=>{
@@ -39,6 +40,12 @@ db.exec('COMMIT');db.close();
 if(mode==='lost-after-claim'&&c.command==='claim'||mode==='lost-after-result'&&c.command==='record_result')process.exit(7);
 if(mode==='timeout-after-result'&&c.command==='record_result'){setInterval(()=>{},1000);return;}
 const reply={protocol:c.protocol,ledgerId:c.ledgerId,executionKind:'fixture',command:c.command,requestId:c.requestId,inputSha256:hash(canonical(c)),observedAt:new Date().toISOString(),revision:'fixture-1',result};
+if(mode==='hold-result-reply'&&c.command==='record_result'){
+ writeFileSync(${JSON.stringify(resultRecorded)},'');
+ const release=${JSON.stringify(releaseResultPath)};
+ const wait=setInterval(()=>{if(existsSync(release)){clearInterval(wait);console.log(JSON.stringify(reply));}},10);
+ return;
+}
 if(mode==='timeout-first-capabilities'&&c.command==='capabilities'){
  let first=false;
  try{writeFileSync(${JSON.stringify(dbPath+'.first-capabilities')},'',{flag:'wx'});first=true;}catch(error){if(error.code!=='EEXIST')throw error;}
@@ -57,5 +64,6 @@ if(mode==='partial')process.stdout.write('{"protocol":');else{console.log(JSON.s
   const cmd=(command:LedgerCommand['command'],r=request,outcome:LedgerCommand['outcome']=null):LedgerCommand=>({protocol:profile.protocol,ledgerId:profile.ledgerId,command,requestId:resourceRequestHash(r),request:command==='capabilities'?null:r,outcome});
   let n=0;const call=(c:LedgerCommand,gate?:(directory:string)=>void)=>callResourceProvider(profile,c,join(root,'call-'+(++n)),gate);
   const state=()=>{const d=new DatabaseSync(dbPath);try{return {remaining:(d.prepare('SELECT n FROM capacity').get() as any).n,claims:d.prepare('SELECT * FROM requests').all(),settlements:d.prepare('SELECT * FROM settlements').all()};}finally{d.close();}};
-  return {root,profile,request,cmd,call,state};
+  const releaseResult=()=>writeFile(releaseResultPath,'');
+  return {root,profile,request,cmd,call,state,resultRecorded,releaseResult};
 }
