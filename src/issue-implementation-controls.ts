@@ -30,7 +30,7 @@ import type {ProjectContract,ProjectRequest} from './project-repair.js';
 import type {DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
 import type {PublishedHandoffLocation} from './formal-review-controls.js';
-import {assertFirstSendCurrent,ImplementationIssueSourceError,readFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
+import {assertFirstSendCurrent,implementationSourceReadError,ImplementationIssueSourceError,readFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
 import {releaseWorkspace} from './repair-workspace.js';
 import {readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
@@ -325,7 +325,7 @@ export class IssueImplementationControls{
         const refreshIssue=()=>this.refreshIssue(fixed.request.issue);
         const refresh=async()=>{
           if(this.retired.has(id))throw new Error('implementation_stopped');
-          if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify();await refreshIssue();
+          if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
           const authority=q.authority(),profile=authority.configuration().profile,refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
           for(const authorization of [...Object.values(fixed.authorization),...(this.definitionConsentBaseline(q,entry,original)?[this.definitionConsentBaseline(q,entry,original)!]:[])] as string[])for(const ref of authority.sourceRequests(authorization))refs.set(ref.proposalSha256,ref);
           const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];
@@ -372,15 +372,13 @@ export class IssueImplementationControls{
       });
     }catch(error){
       q.issueImplementations().problem(id,requestId,error instanceof Error?error.message:'implementation_unknown',
-        error instanceof ImplementationIssueSourceError?error.originalFailureSha256:undefined);
+        error instanceof ImplementationIssueSourceError?error.originalFailureSha256:undefined,
+        error instanceof ImplementationIssueSourceError?error.refusal:undefined);
       throw error;
     }finally{handoff?.close();q.close();}
   }
   private async refreshIssue(expected:ImplementationRequest['issue']){
-    const issue=await this.read(expected.number).catch(error=>{
-      if(error instanceof Error&&error.message==='github_connection_unavailable')throw new ImplementationIssueSourceError(error.message);
-      throw error;
-    });
+    const issue=await this.read(expected.number).catch(error=>implementationSourceReadError(error,'issue'));
     if(issue.number!==expected.number||hash(issue.body)!==expected.bodySha256)
       throw new ImplementationIssueSourceError('implementation_issue_source_changed');
   }
@@ -499,7 +497,7 @@ export class IssueImplementationControls{
   }
   async validationState(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const s=q.issueImplementations().state(id,requestId);if(s.result||s.validationCorrection)return null;const p=await observeValidationFailure(s);let reason:string|null=null;
-    try{if(this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');q.issueImplementations().requireValidationBudget(id,requestId);await checkValidationWorkspace(p,true);await checkCorrectionBootstraps(p.record.operationRoot);await this.validationDefinition(entry,s);if(s.stopped)throw new Error('implementation_stopped');}catch(e){reason=(e as Error).message;}
+    try{if(this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');q.issueImplementations().requireValidationBudget(id,requestId);await checkValidationWorkspace(p,true);checkCorrectionBootstraps(p.record.operationRoot,q.issueImplementations().correctionBootstraps(id,requestId));await this.validationDefinition(entry,s);if(s.stopped)throw new Error('implementation_stopped');}catch(e){reason=(e as Error).message;}
     return {requestId,eligible:reason===null,reason,report:p.record.report,tests:p.record.tests,changed:p.record.changed,completeCapture:true};
   }catch{return null;}finally{q.close();}}
   private async releasedCorrection(s:Row){
@@ -552,7 +550,7 @@ export class IssueImplementationControls{
     }finally{q.close();}
   }
   async definitionConsentPreview(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
-    const s=q.issueImplementations().state(id,requestId);if(!this.generated.has(entry.id))throw new Error('work_validation_definition_not_product_work');if(s.result||s.validationCorrection||this.active.has(id+':'+requestId))throw new Error('implementation_validation_correction_consumed');q.issueImplementations().requireValidationBudget(id,requestId);const p=await observeValidationFailure(s);await checkValidationWorkspace(p,true);await checkCorrectionBootstraps(p.record.operationRoot);await this.persistValidationFailure(q,id,requestId,p);
+    const s=q.issueImplementations().state(id,requestId);if(!this.generated.has(entry.id))throw new Error('work_validation_definition_not_product_work');if(s.result||s.validationCorrection||this.active.has(id+':'+requestId))throw new Error('implementation_validation_correction_consumed');q.issueImplementations().requireValidationBudget(id,requestId);const p=await observeValidationFailure(s);await checkValidationWorkspace(p,true);checkCorrectionBootstraps(p.record.operationRoot,q.issueImplementations().correctionBootstraps(id,requestId));await this.persistValidationFailure(q,id,requestId,p);
     const d=await this.validationDefinition(entry,s);if(definitionScopeAllows(s.plan.request,d)||s.definitionConsent)return {alreadyAuthorized:true};
     const proposal=q.authority().baselineProposal(d.adoption,definitionConsentContents(d)),prepared=q.authority().prepare('work-validation-material-'+hash(canonical(proposal)),Buffer.from(canonical(proposal)));
     return {proposalSha256:prepared.proposalSha256,definition:d,adoption:d.adoption};
@@ -575,18 +573,21 @@ export class IssueImplementationControls{
       handoff=await this.openPublishedHandoff(q,request);
       if(continuation?.amendment&&canonical(await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair))!==canonical(continuation.amendment))throw new Error('project_supplement_review_binding_changed');
       const refreshIssue=()=>this.refreshIssue(request.issue);
-      const refresh=async()=>{if(!this.accepting)throw new Error('implementation_controller_closing');await this.catalog();if(current.plan.catalogSha256!==this.catalogHash(id))throw new Error('implementation_original_catalog_changed');await this.verify();await refreshIssue();
+      const refresh=async()=>{if(!this.accepting)throw new Error('implementation_controller_closing');await this.catalog();if(current.plan.catalogSha256!==this.catalogHash(id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
         if(continuation)await this.checkSupplementPredecessor(entry,request);
         const a=q.authority(),profile=a.configuration().profile,refs=new Map<string,ReturnType<typeof a.sourceRequests>[number]>(),s=q.issueImplementations().state(id,requestId);for(const auth of [...Object.values(current.plan.authorization),...(s.definitionConsent?[s.definitionConsent.baseline]:[])] as string[])for(const r of a.sourceRequests(auth))refs.set(r.proposalSha256,r);
         const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];for(const r of refs.values())observations.push(await readOwnerSource(profile,r.proposalSha256,r.commentId,join(root,r.proposalSha256)));q.issueImplementations().check(id,requestId,observations);
       };
       await refresh();const definition=await this.readableDefinition(entry,q.issueImplementations().state(id,requestId),observations,true),input=validationCorrectionInput(p,current.plan.request,definition);await checkValidationWorkspace(p,true);await refresh();
-      const retry=await checkCorrectionBootstraps(p.record.operationRoot),directory=join(p.record.operationRoot,'validation-correction');
+      const retry=checkCorrectionBootstraps(p.record.operationRoot,q.issueImplementations().correctionBootstraps(id,requestId)),directory=join(p.record.operationRoot,'validation-correction');
       await mkdir(directory,{mode:0o700,recursive:true});
       const nativeDirectory=join(directory,retry?'native-retry-'+randomUUID():'native');
       const ref={failureSha256:hash(canonical(p.record)),inputSha256:hash(input),definition:definition!,nativeDirectory};
+      const bootstrap={nativeDirectory,operation:p.record.operationRoot as string,requestSha256:current.requestSha256 as string,
+        failureSha256:ref.failureSha256,inputSha256:ref.inputSha256,definitionSha256:hash(canonical(definition)),lease:p.lease!};
+      q.issueImplementations().startCorrectionBootstrap(id,requestId,p,bootstrap);
       q.issueImplementations().problem(id,requestId,'');
-      const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{refresh,refreshIssue,dispatchGate:handoff?.dispatch,unsent:()=>{},check:(effect,shared)=>{if(!this.accepting)throw new Error('implementation_controller_closing');this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{
+      const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{refresh,refreshIssue,correctionBootstrapEnded:evidence=>q.issueImplementations().endCorrectionBootstrap(id,requestId,bootstrap,evidence),dispatchGate:handoff?.dispatch,unsent:()=>{},check:(effect,shared)=>{if(!this.accepting)throw new Error('implementation_controller_closing');this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{
         q.issueImplementations().reserveValidationCorrection(id,requestId,p,input,definition!,nativeDirectory,observations);
       }},async()=>{
         await checkValidationWorkspace(p,true);await refresh();

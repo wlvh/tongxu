@@ -2,8 +2,8 @@ import {implementationEditProfile,type EditProfile} from './repair-edits.js';
 import {implementationChoice,implementationProjectFileToolsVersion,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {selectedProviderOptions} from './ai-settings.js';
 import {implementationFirstInput} from './implementation-first-input.js';
-import {assertFirstSendFilesSync,checkFirstSendFiles,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
-import {requireValidationFailure,verifyValidationFiles,checkValidationWorkspace,validValidationCorrectionDirectory,type ValidationFailureProof,readFailedValidationTests,readLatestProjectToolValidation,assertFixedWorkspaceSnapshot} from './implementation-validation.js';
+import {assertFirstSendFilesSync,checkFirstSendFiles,forgetEndedFirstSendReplacements,recordEndedFirstSendReplacement,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
+import {requireValidationFailure,verifyValidationFiles,checkValidationWorkspace,validValidationCorrectionDirectory,captureCorrectionBootstrap,type CorrectionBootstrapEvidence,type ValidationFailureProof,readFailedValidationTests,readLatestProjectToolValidation,assertFixedWorkspaceSnapshot} from './implementation-validation.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {mkdir,writeFile,readdir} from 'node:fs/promises';
 import {randomUUID} from 'node:crypto';
@@ -23,7 +23,7 @@ import type {RepairPlan} from './repair.js';
 
 type Row=Record<string,any>;
 export type ImplementationRequest={schemaVersion:1;kind:'tongxu-issue-implementation';id:string;task:string;adoptedScope:{adoption:string;body:ScopeBody;bodySha256:string;source:string};issue:{number:number;body:string;bodySha256:string;adjudication:string};workspaceRequest:ProjectRequest;workflowPrompt?:CodingWorkflowPrompt;issueReviewSha256?:string;editProfile?:EditProfile;implementationAI?:ImplementationAI;origin?:ProjectWorkOrigin;continuation?:{logicalOwner:string;originalTarget:{source:string;requestId:string;task:string;operation:string};predecessor:{requestId:string;operation:string;H1:string;resultSha256:string};supplement:{id:string;text:string};amendment?:ReviewedSupplement;endedRepair?:EndedRepairSupplement;history:Array<{requestId:string;operation:string;H0:string;H1:string;sessionId:string;report:Row;supplement?:{id:string;text:string}}>}};
-export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<void>;unsent():void;check(effect?:()=>void,sharedWriteTransaction?:boolean):void;dispatch():void;beforeFirstInput?():void;dispatchGate?<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T;validationDefinition?:unknown};
+export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<void>;unsent():void;check(effect?:()=>void,sharedWriteTransaction?:boolean):void;dispatch():void;beforeFirstInput?():void;dispatchGate?<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T;validationDefinition?:unknown;correctionBootstrapEnded?(evidence:CorrectionBootstrapEvidence):void};
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
   // Keep intent durable if transport or the following commit fails. A second
   // write transaction orders stops and revocations with the synchronous send.
@@ -114,7 +114,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   await external.refresh();external.unsent();await originalPreparation();
   const lease=await acquireWorkspace(plan.workspace,operation,false,grant);
   let session:BoundedCodexSession|undefined;
-  let projectValidationCallId:string|undefined;
+  let projectValidationCallId:string|undefined,failedReplacement=false;
   const gate=new RepairTools(plan.workspace,operation,grant,lease,plan.nodeExecutable,structuredClone(initial),plan.candidate.H,
     async directory=>{const result=await testProject(plan.workspace,directory,plan.project!,{refresh:()=>external.refresh(),start:effect=>external.check(effect)});if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(result);},
     effect=>external.check(effect),()=>external.refresh(),plan.project.materialView?{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]}:undefined,editProfile);
@@ -171,13 +171,22 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   }catch(error){
     const failure=canonical({
       reason:error instanceof Error?error.message:'implementation_unknown',originalFilesPreserved:true,automaticRetry:false,
-      ...(error instanceof ImplementationIssueSourceError&&error.reason==='github_connection_unavailable'?{issueReadUnavailable:true}:{}),
+      ...(error instanceof ImplementationIssueSourceError?error.failureFields():{}),
       ...(projectValidationCallId?{projectValidationCallId}:{})
     });
     await writeFile(join(operation,firstSend?'first-input/failure.json':'failure.json'),failure,{flag:'wx',mode:0o600});
     if(!firstSend&&error instanceof ImplementationIssueSourceError)error.originalFailureSha256=hash(failure);
+    failedReplacement=!!firstSend;
     throw error;
-  }finally{await session?.close();}
+  }finally{
+    await session?.close();
+    if(firstSend){
+      if(failedReplacement)await recordEndedFirstSendReplacement(firstSend.proof,lease,external.validationDefinition).catch(()=>{
+        // The original error remains visible. An unsealed attempt is ineligible.
+      });
+      else forgetEndedFirstSendReplacements(operation);
+    }
+  }
 }
 
 export function validationCorrectionInput(proof:ValidationFailureProof,request:ImplementationRequest,definition:unknown){
@@ -198,7 +207,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
  await verifyValidationFiles(record);validateProjectContract(plan.project!,grant);
  if(reference.failureSha256!==hash(canonical(record))||reference.inputSha256!==hash(input)||!validValidationCorrectionDirectory(operation,reference.nativeDirectory)||grant.maxRepairRounds!==1||!projectFiles&&plan.project?.materialView!=='selected_files')throw new Error('implementation_validation_binding_changed');
  const billing=plan.billing;if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||hash(await regular(billing.evidence))!==billing.evidenceSha256||!Number.isFinite(Date.parse(billing.observedAt))||Date.now()-Date.parse(billing.observedAt)>86400000||Date.parse(billing.observedAt)>Date.now()+60000)throw new Error('implementation_billing_unavailable');
- let session:BoundedCodexSession|undefined,sessionId:string,dispatched=false,dispatchRegistered=false;
+ let session:BoundedCodexSession|undefined,sessionId:string,dispatched=false,dispatchRegistered=false,launchAttempted=false,turnEntered=false;
  const editProfile=implementationEditProfile(request,plan,proof.manifest);
  const refresh=async()=>{await external.refresh();await verifyValidationFiles(record);if(await exists(join(operation,'revoked.json')))throw new Error('repair_revoked');};
  const openWriter=async()=>{
@@ -211,8 +220,8 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
  let writer:ReturnType<typeof openWriter>|undefined;
  const getWriter=()=>{if(!dispatched)throw new Error('implementation_validation_correction_not_admitted');return writer??=openWriter();};
  try{
-  session=await BoundedCodexSession.start({...selectedProviderOptions(implementationChoice(request,plan,proof.manifest),'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)},beforeTurn:async()=>{if(admit)await checkValidationWorkspace(proof,true);await refresh();await external.refreshIssue?.();},beforeSendSync:()=>external.check(),dispatchGate:send=>dispatchImplementation({...external,dispatch:()=>{external.dispatch();dispatchRegistered=true;}},()=>{dispatched=true;return send();})});
-  sessionId=session.sessionId;
+  session=await BoundedCodexSession.start({...selectedProviderOptions(implementationChoice(request,plan,proof.manifest),'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,beforeNativeLaunch:()=>{launchAttempted=true;},gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)},beforeTurn:async()=>{if(admit)await checkValidationWorkspace(proof,true);await refresh();await external.refreshIssue?.();},beforeSendSync:()=>external.check(),dispatchGate:send=>dispatchImplementation({...external,dispatch:()=>{external.dispatch();dispatchRegistered=true;}},()=>{dispatched=true;return send();})});
+  sessionId=session.sessionId;turnEntered=true;
   const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H)),exercised=session.exercisedTools;await session.close();session=undefined;
   const {gate,lease}=await getWriter();
   await mkdir(join(directory,'commit'),{mode:0o700});
@@ -233,5 +242,19 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const committed=await commitScopedCandidate(plan.workspace,directory,'commit',1,plan.candidate,current,grant,gate,'implement: correct registered validation for adopted Issue #'+request.issue.number,'tongxu controlled implementation runner');
   if(!projectFiles)await assertUnselectedGitUnchanged(plan.workspace,request.workspaceRequest.candidate.H,committed.candidate.H,[...plan.project!.materialPaths,...plan.project!.protectedPaths]);
   const result={...common,...(latest?{projectValidationCallId:latest.callId}:{}),status:'completed' as const,H1:committed.candidate.H,candidate:committed.candidate,changed,diff:committed.diff,testCandidateBinding:await bindProjectTestToCandidate(plan.workspace,committed.candidate,tests),formalReview:false,published:false,userAccepted:false};save(join(directory,'result.json'),result);gate.phase='closed';await releaseWorkspace(plan.workspace,lease,'completed');return result;
- }catch(e){save(dispatchRegistered?join(directory,'failure.json'):reference.nativeDirectory+'-bootstrap-failure.json',{reason:e instanceof Error?e.message:'implementation_unknown',automaticRetry:false,originalFilesPreserved:true});throw e;}finally{await session?.close();}
+ }catch(error){
+  const reason=error instanceof Error?error.message:'implementation_unknown';
+  await writeFile(dispatchRegistered?join(directory,'failure.json'):reference.nativeDirectory+'-bootstrap-failure.json',
+    canonical({reason,automaticRetry:false,originalFilesPreserved:true}),{flag:'wx',mode:0o600});
+  await session?.close();session=undefined;
+  if(!dispatchRegistered&&external.correctionBootstrapEnded){
+    try{
+      external.correctionBootstrapEnded(captureCorrectionBootstrap(reference.nativeDirectory,
+        turnEntered?'before_input':launchAttempted?'initializing':'before_launch',reason,reference.inputSha256));
+    }catch{
+      // Preserve the original error. The registered attempt stays unknown.
+    }
+  }
+  throw error;
+ }finally{await session?.close();}
 }

@@ -16,6 +16,29 @@ export async function ordinaryFile(path: string, limit: number): Promise<Buffer>
   const s = await lstat(path); if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1 || s.size > limit) throw new Error('publication_file_invalid');
   return readFile(path);
 }
+// Bounded direct material, with no pagination across multiple responses.
+// This query is the only GraphQL transport available on the read-only path.
+const sourceActor='author{... on User{databaseId} ... on Bot{databaseId} ... on Mannequin{databaseId}}';
+const sourcePage='totalCount pageInfo{hasNextPage hasPreviousPage}';
+const candidateSourceQuery=`query TongxuCandidateStart($owner:String!,$name:String!,$pr:Int!,$issue:Int!,$target:String!){
+ repository(owner:$owner,name:$name){
+  databaseId nameWithOwner
+  target:ref(qualifiedName:$target){name prefix target{... on Commit{oid}}}
+  issue(number:$issue){databaseId number body url}
+  pull:pullRequest(number:$pr){
+   databaseId number body state isDraft headRefOid baseRefOid baseRefName baseRepository{databaseId}
+   comments(first:100){${sourcePage} nodes{databaseId body ${sourceActor}}}
+   reviews(first:100){${sourcePage} nodes{databaseId body state commit{oid} ${sourceActor}}}
+   reviewThreads(first:100){${sourcePage} nodes{id comments(first:100){${sourcePage}
+    nodes{databaseId body path line outdated commit{oid} ${sourceActor}}
+   }}}
+  }
+ }
+}`;
+export function candidateSourceInput(repository:string,pr:number,issue:number,target:string){
+  const [owner,name]=repository.split('/');
+  return {query:candidateSourceQuery,variables:{owner,name,pr,issue,target:'refs/heads/'+target}};
+}
 export class PublicationHttp {
   private selected?:GhExecutableSelection;
   get executableSelection(){return this.selected?{...this.selected}:undefined;}
@@ -35,6 +58,13 @@ export class PublicationHttp {
   async request(method: 'GET' | 'POST', endpoint: string, payload?: any, hooks?: DispatchHooks): Promise<HttpReply> {
     this.allowed(method, endpoint);
     if (method === 'POST' && (!hooks || !payload)) throw new Error('publication_dispatch_hooks_required');
+    return this.capture(method,endpoint,payload,hooks);
+  }
+  async candidateSource(issue:number):Promise<HttpReply>{
+    if(!this.readOnly||!this.sourceScope?.issues.includes(issue))throw new Error('readonly_source_scope_invalid');
+    return this.capture('POST','graphql',candidateSourceInput(this.repository,this.pr,issue,this.target));
+  }
+  private async capture(method:'GET'|'POST',endpoint:string,payload?:any,hooks?:DispatchHooks):Promise<HttpReply>{
     const probeEnvironment=this.readOnly&&!this.existingGitHubAuth?{cwd:this.directory,env:{PATH:'/usr/bin:/bin',HOME:this.directory,GH_CONFIG_DIR:this.directory,GH_HOST:'github.com',GH_PROMPT_DISABLED:'1',GH_PAGER:'cat',PAGER:'cat'}}:undefined;
     const selected=this.selected??=await selectGhExecutable(this.executable,this.executableHash,undefined,probeEnvironment);
     assertGhExecutableUnchanged(selected);

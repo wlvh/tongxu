@@ -21,6 +21,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {EventRecords} from '../../src/event-store.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {PublicationHttp} from '../../src/publication-http.js';
+import {readCandidateStartSource} from '../../src/formal-candidate-source.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
 import type {FormalCombinationBinding} from '../../src/project-work.js';
 
@@ -45,6 +46,38 @@ function foregroundClock(t:test.TestContext,controls:FormalReviewControls){
     restore(){schedule.mock.restore();}
   };
 }
+
+test('candidate launch binds one complete GraphQL capture to one start intent',async t=>{
+  const f=await sourceFixture(t),repository=f.profile.repository,H='a'.repeat(40),B='b'.repeat(40);
+  const issue={number:72,body:'Accepted requirements',url:`https://github.com/${repository}/issues/72`};
+  const author={id:7},comment={id:19,body:'Overall comment',user:author};
+  await f.change({body:'PR body',comments:[comment],
+    inline:[{...comment,id:20,body:'Line comment',path:'src/main.js',line:4,commit_id:H}],
+    reviews:[{...comment,id:21,body:'Review body',state:'APPROVED',commit_id:H}],
+    related:{[`repos/${repository}/issues/${issue.number}`]:{id:172,...issue,html_url:issue.url}}});
+  const rest=await readEventSource(f.profile,1,join(f.root,'original-REST'));
+  assert.equal(rest.result.complete,true);
+  const candidate={repository,pr:1,H,B,target:'main'},intent={id:'fixture-docker-id',containerId:'fixture-container',directory:f.root,binding:null};
+  const binding={operation:'fixture-operation',stage:'round-2/test-1',run:'fixture-run',planSha256:hash('test plan'),intent};
+  const observe=(name:string)=>readCandidateStartSource(join(f.root,name),f.profile,candidate,issue,binding);
+  const source=await observe('complete');
+  assert.throws(()=>source({...binding,intent:{...intent,containerId:'different-container'}}),/formal_candidate_start_source_incomplete/);
+  assert.equal(source(binding),eventMaterialHash(rest.result.semantic));
+  assert.throws(()=>source(binding),/formal_candidate_start_source_incomplete/);
+  for(const mode of ['bad-pagination','missing-thread-count','forbidden-comments']){
+    await f.change({mode});
+    await assert.rejects(observe(mode),/formal_candidate_start_source_incomplete/);
+  }
+  await f.change({mode:'normal',exitCode:1});
+  await assert.rejects(observe('nonzero-process-exit'),/formal_candidate_start_source_incomplete/);
+  await f.change({exitCode:0});
+  const changed=await observe('changed-original'),folder=join(f.root,'changed-original');
+  const [http]=await readdir(folder);
+  const path=join(folder,http!,'stdout.http');
+  const raw=await readFile(path);
+  await writeFile(path,Buffer.concat([raw,Buffer.from(' ')]));
+  assert.throws(()=>changed(binding),/formal_candidate_start_source_incomplete/);
+});
 
 test('formal timer start is serial during a check and drain prevents rearming',async t=>{
   const {mkdtemp}=await import('node:fs/promises'),{tmpdir}=await import('node:os');
@@ -99,7 +132,7 @@ async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWo
   const fix=first.result.fix;
   const remote=await sourceFixture(t,'fixture/reception',true);
   const source=(await readFile(remote.profile.ghExecutable,'utf8'))
-    .replace('number:1,body:s.body','id:101,number:1,body:s.body')
+    .replace('value={number:1,body:s.body','value={id:101,number:1,body:s.body')
     .replace('comments:s.comments.length','commits:s.collectionCommits.length,changed_files:s.collectionFiles.length,comments:s.comments.length');
   await writeFile(remote.profile.ghExecutable,source);
   remote.profile.ghSha256=hash(source);
@@ -343,8 +376,10 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     });
     try{await assert.rejects(f.controls.advance(),/formal_next_verifier_unstarted_original_requires_inspection/);}
     finally{holdRegistration.mock.restore();}
-    const starts=()=>JSON.parse(readFileSync(join(docker.root,'state.json'),'utf8')).calls.filter((args:string[])=>args[0]==='start').length;
-    const baseline=starts();
+    const dockerCalls=(command:string)=>JSON.parse(readFileSync(join(docker.root,'state.json'),'utf8')).calls.filter((args:string[])=>args[0]===command).length;
+    const starts=()=>dockerCalls('start'),baseline=starts(),beforeCreates=dockerCalls('create');
+    const graphReads=async()=>(await source.get()).requests.filter((request:{path:string})=>request.path==='graphql').length;
+    const beforeReads=await graphReads();
     const change=()=>{
       if(changed||starts()!==baseline+Number(afterProbe))return;
       if(material==='Issue'){
@@ -365,19 +400,14 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       const result=resource.apply(this,args);queueMicrotask(change);return result;
     });
     else {
-      const request=PublicationHttp.prototype.request;
-      let prCaptured!:()=>void,targetReads=0;
-      const completedPr=new Promise<void>(resolve=>{prCaptured=resolve;});
-      t.mock.method(PublicationHttp.prototype,'request',async function(this:PublicationHttp,...args:Parameters<typeof request>){
-        const response=await request.apply(this,args);
-        if(!response.directory.includes('/before-docker-')||starts()!==baseline+Number(afterProbe))return response;
-        if(boundary==='Issue source'&&args[1].startsWith('repos/fixture/reception/git/ref/heads/')&&++targetReads===2)prCaptured();
-        const endpoint=boundary==='PR source'?'pulls/1':'issues/72';
-        if(args[1]==='repos/fixture/reception/'+endpoint){
-          if(boundary==='Issue source')await completedPr;
-          change();
-        }
-        return response;
+      const read=PublicationHttp.prototype.candidateSource;
+      t.mock.method(PublicationHttp.prototype,'candidateSource',async function(this:PublicationHttp,issue:number){
+        assert.match(this.directory,/before-docker-/);
+        // Inject in the interval formerly occupied by the outstanding
+        // counterpart, before the single response is taken.
+        await Promise.resolve();
+        change();
+        return read.call(this,issue);
       });
     }
     try{await f.controls.advance();}catch(error){
@@ -388,6 +418,14 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     assert.equal(starts(),baseline+Number(afterProbe),'the invalidated container must not start');
     const [verifier]=f.q.formalReviews().forEntry(f.entry.id+':candidate-material');
     assert.equal(verifier.stages[0].dispatched,afterProbe);
+    const reads=await graphReads()-beforeReads;
+    assert.ok(reads>=1+Number(afterProbe)&&reads<=dockerCalls('create')-beforeCreates);
+    const attempts=(await readdir(verifier.request.directory as string)).filter(name=>name.startsWith('before-docker-'));
+    assert.equal(reads,attempts.length);
+    for(const attempt of attempts){
+      const files=await readdir(join(verifier.request.directory,attempt));
+      assert.equal(files.filter(name=>name.startsWith('http-')).length,1,'one source response in an admitted refresh');
+    }
   });
   }
 

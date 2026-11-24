@@ -22,7 +22,8 @@ export function parseDockerConfig(value: unknown): DockerConfig {
 }
 type Binding = { run: string; stage: number; tool: string; head: string; tree: string; planHash: string };
 type OutputMount = { source: string; path: string; writable: boolean };
-export type DockerStartGate={refresh?:()=>Promise<void>;start?:(effect:()=>void)=>void};
+export type DockerStartIntent={id:string;containerId:string;directory:string;binding:Readonly<Binding>|null};
+export type DockerStartGate={refresh?:(intent?:DockerStartIntent)=>Promise<void>;start?:(effect:()=>void,intent?:DockerStartIntent)=>void};
 type Options = { directory: string; work?: string; resultDirectory?: string; dependencies?: string; readOnlyWork?: true; outputMounts?: OutputMount[]; argv: string[]; timeoutMs: number; maxBytes: number; binding?: Binding; onSpawn?: (pid: number) => Promise<void>;startGate?:DockerStartGate };
 type Connection = { config: DockerConfig; imageId?:string; clientSelection?:ExternalExecutable; clientSha256: string; engineId: string; serverVersion: string; imageEnv: string[]; uid: number; gid: number };
 type RecordData = {
@@ -157,7 +158,8 @@ export class DockerRuntime {
       r.phase = 'start_intent'; await save();
       const launch=()=>{const selected=this.connection.clientSelection??selectExternalExecutable(this.connection.config.client);assertExternalExecutable(selected);return spawn(selected.realpath, command(this.connection.config, this.settings, ['start', '--attach', r.containerId!]), { env: clientEnv(this.settings), stdio: ['ignore', 'pipe', 'pipe'], detached: true });};
       const spawned:{child?:ReturnType<typeof launch>}={};
-      try{await o.startGate?.refresh?.();const effect=()=>{spawned.child=launch();};if(o.startGate?.start)o.startGate.start(effect);else effect();if(!spawned.child)throw new Error('docker_start_gate_did_not_launch');}
+      const intent=Object.freeze({id:r.id,containerId:r.containerId,directory:o.directory,binding:o.binding?Object.freeze({...o.binding}):null});
+      try{await o.startGate?.refresh?.(intent);const effect=()=>{spawned.child=launch();};if(o.startGate?.start)o.startGate.start(effect,intent);else effect();if(!spawned.child)throw new Error('docker_start_gate_did_not_launch');}
       catch(e){if(!spawned.child)r.startGateRejected=true;throw e;}
       const child=spawned.child;
       r.clientPid = child.pid; r.phase = 'running_or_unknown';

@@ -48,6 +48,7 @@ export type NativeOptions = {
   toolResponseGate?:(effect:()=>void)=>void;
   expectedExecutable?:{sha256:string;realpath?:string;version?:string};
   afterTurnStarted?:(turnId:string)=>void;
+  beforeNativeLaunch?():void;
   scopeSource: string; arrangementSource?: string; disabledMcpServers: string[];
   persistent?: boolean;
   resumeFrom?: string;
@@ -272,6 +273,7 @@ export class BoundedCodexSession {
         throw new Error('native_tool_request_after_terminal');
       assertToolTurnOpen(this.rpc.events,m);
     };
+    o.beforeNativeLaunch?.();
     this.rpc = new LiveProcess(o.directory, o.executable, args, cwd, process.env, async m => {
       // The acceptance reply and first tool call may arrive in one pipe chunk.
       // Wait for our already-submitted turn, never adopt an ID from the tool.

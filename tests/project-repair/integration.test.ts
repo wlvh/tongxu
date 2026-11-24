@@ -845,19 +845,88 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
      };
      const prior=await readState();
      const correct=()=>work.correctValidation(scope,failed.draft.id,id);
+     const start=BoundedCodexSession.start,initialNative=join(prior.plan.operationRoot,'validation-correction/native');
+     const failBeforeLaunch=t.mock.method(BoundedCodexSession,'start',async(options:Parameters<typeof start>[0])=>{
+       if(options.directory===initialNative)throw new Error('version_failed');
+       return start.call(BoundedCodexSession,options);
+     });
+     try{
+       await correct();
+       await until(v=>v.execution?.requests[0]?.controllerActive===false&&v.execution.requests[0]?.reason==='version_failed');
+       assert.equal(await exists(initialNative),false);
+       assert.equal((await controls!.validationState(entry.id,id))?.eligible,true);
+     }finally{failBeforeLaunch.mock.restore();}
      const {refusedNative,refusedWire}=await refuseLateCorrection(prior,correct,async()=>(await controls!.state())[0]!.requests[0]!);
      const after=await readState();
      assert.equal(after.validationCorrection,null);
      assert.equal(after.operation,prior.operation);
      assert.deepEqual(after.plan.resourceRequests,[]);
-     const boundary=join(refusedNative,'native-boundary-failure.json'),retained=boundary+'.held';
-     await rename(boundary,retained);
+     const boundary=join(refusedNative,'native-boundary-failure.json'),bootstrap=refusedNative+'-bootstrap-failure.json';
+     const correctionRoot=dirname(refusedNative),leasePath=join(prior.plan.workspace,'.git/tongxu-writer.json');
+     const lease=await readFile(leasePath),originalAttempts=(await readdir(correctionRoot)).sort();
+     const refuseDamaged=async(paths:string[],possibleSend=false)=>{
+       const moved=paths.map((path,i)=>[path,join(f.root,'held-correction-original-'+i)] as const);
+       for(const [path,retained] of moved)await rename(path,retained);
+       const intent=join(refusedNative,'turn-1-intent.json'),inputs=join(refusedNative,'inputs.json');
+       try{
+         if(possibleSend){
+           await writeFile(intent,canonical({status:'send_registered',inputSha256:'0'.repeat(64)}));
+           await writeFile(inputs,canonical([{input:'Possible prior input'}]));
+         }
+         const evidence=await controls!.validationState(entry.id,id);
+         assert.equal(evidence?.eligible,false);
+         assert.equal(evidence?.reason,'implementation_validation_bootstrap_unknown');
+         await correct();
+         for(let n=0;n<500;n++){
+           const view=(await controls!.state())[0]!.requests[0]!;
+           if(!view.controllerActive){assert.equal(view.reason,'implementation_validation_bootstrap_unknown');break;}
+           if(n===499)assert.fail('damaged correction did not settle');
+           await new Promise(resolve=>setTimeout(resolve,20));
+         }
+         const refused=await readState();
+         assert.equal(refused.validationCorrection,null);
+         assert.equal(refused.operation,prior.operation);
+         assert.equal(refused.requestSha256,prior.requestSha256);
+         assert.deepEqual(await readFile(leasePath),lease);
+       }finally{
+         if(possibleSend){await rm(intent);await rm(inputs);}
+         for(const [path,retained] of moved)await rename(retained,path);
+       }
+       assert.deepEqual((await readdir(correctionRoot)).sort(),originalAttempts,'no new attempt or input directory');
+       assert.deepEqual(await readFile(join(refusedNative,'stdin.ndjson')),refusedWire);
+     };
+     await refuseDamaged([boundary]);
+     await refuseDamaged([boundary,bootstrap]);
+     await refuseDamaged(['launch.json','process.json','stdin.ndjson','stdout.ndjson','exit.json'].map(name=>join(refusedNative,name)),true);
+     await refuseDamaged([refusedNative,bootstrap]);
+     const boundaryBytes=await readFile(boundary);
+     await writeFile(boundary,canonical({reason:'executor_closed',stage:'turn_rejected',turnIds:[]}));
      try{
-       const evidence=await controls!.validationState(entry.id,id);
-       assert.equal(evidence?.eligible,false);
-       assert.equal(evidence?.reason,'implementation_validation_bootstrap_unknown');
-     }
-     finally{await rename(retained,boundary);}
+       await correct();
+       await until(v=>v.execution?.requests[0]?.controllerActive===false&&v.execution.requests[0]?.reason==='implementation_validation_bootstrap_unknown');
+       assert.equal((await readState()).validationCorrection,null);
+       assert.deepEqual((await readdir(correctionRoot)).sort(),originalAttempts);
+     }finally{await writeFile(boundary,boundaryBytes);}
+     const reserve=IssueImplementations.prototype.reserveValidationCorrection,held=join(f.root,'held-at-dispatch');
+     let checkedAtDispatch=false;
+     const invalidateAtDispatch=t.mock.method(IssueImplementations.prototype,'reserveValidationCorrection',
+       function(this:IssueImplementations,...args:Parameters<typeof reserve>){
+         checkedAtDispatch=true;
+         fsSync.renameSync(boundary,held);
+         try{return reserve.apply(this,args);}
+         finally{fsSync.renameSync(held,boundary);}
+       });
+     try{
+       const trace=await readFile(f.trace);
+       await correct();
+       await until(v=>v.execution?.requests[0]?.controllerActive===false&&v.execution.requests[0]?.reason==='implementation_validation_bootstrap_unknown');
+       assert.equal(checkedAtDispatch,true);
+       assert.equal((await readState()).validationCorrection,null);
+       assert.ok((await readFile(f.trace)).subarray(trace.length).toString().trim().split('\n').filter(Boolean)
+         .every(line=>JSON.parse(line).kind!=='model-input'));
+       assert.deepEqual(await readFile(leasePath),lease);
+       assert.equal((await controls!.validationState(entry.id,id))?.eligible,true);
+     }finally{invalidateAtDispatch.mock.restore();}
      await correct();
      const done=await until(v=>v.draft.stage==='delivered'),result=await readState();
      assert.equal(result.operation,prior.operation);
@@ -4489,8 +4558,9 @@ test('first input explicit continuation fresh checks original Issue, authority a
  }
 });
 
-for(const scenario of ['late-issue','before-handoff','connection-error','issue-definition','issue-owner','issue-executor',
-                       'dispatch-owner','dispatch-executor','issue-owner-stopped'] as const)
+for(const scenario of ['late-issue','before-handoff','connection-error','service-error','rate-limit','project-rate-limit','unclassified-error',
+                       'issue-definition','issue-owner','issue-executor','dispatch-owner','dispatch-executor','issue-owner-stopped',
+                       'issue-owner-warm','issue-executor-warm','dispatch-owner-warm','dispatch-executor-warm'] as const)
 test(scenario==='late-issue'?'final pre-turn Issue edit during resource lookup refuses input and recovers the original request':
   'first-input source recovery '+scenario,async t=>{
  const f=await implementationEntry(t,true,'normal',false,true),id='late-issue-first-input';
@@ -4503,6 +4573,8 @@ test(scenario==='late-issue'?'final pre-turn Issue edit during resource lookup r
  const catalogSha256=hash(await readFile(f.catalogPath));
  const issue=await f.readIssue(),issueBody=join(f.project.root,'current-issue-body');
  await writeFile(issueBody,issue.body);
+ const sourceErrors:Record<string,string>={'connection-error':'github_connection_unavailable','service-error':'github_service_unavailable',
+   'rate-limit':'github_rate_limited','project-rate-limit':'github_rate_limited','unclassified-error':'fixture_unrelated_read_error'};
  const controls=await IssueImplementationControls.load(f.catalogPath,catalogSha256,f.entry.repository,
    async()=>({...issue,body:await readFile(issueBody,'utf8')}),async()=>{});
  t.after(()=>controls.drain());
@@ -4531,7 +4603,7 @@ import {ResourceRecords} from ${JSON.stringify(new URL('../../src/resource-store
 import {LiveProcess} from ${JSON.stringify(new URL('../../src/live-process.js',import.meta.url).href)};
 import {RepairTools} from ${JSON.stringify(new URL('../../src/repair-workspace.js',import.meta.url).href)};
 const issue=${JSON.stringify(issue)},issueBody=${JSON.stringify(issueBody)};let armed=false,changed=false,reads=0;
-const fault=${JSON.stringify(fault)},directory=${JSON.stringify(directory)},owner=${JSON.stringify(f.owner.sourcePath)};
+const fault=${JSON.stringify(fault)},sourceError=${JSON.stringify(sourceErrors[fault]??null)},directory=${JSON.stringify(directory)},owner=${JSON.stringify(f.owner.sourcePath)};
 const ownerBytes=await readFile(owner),handoff=RepairTools.prototype.handoff;
 if(fault==='owner')RepairTools.prototype.handoff=async function(...args){await handoff.apply(this,args);await writeFile(owner,'');changed=true;};
 const request=LiveProcess.prototype.request,status=ResourceRecords.prototype.status;
@@ -4541,7 +4613,8 @@ LiveProcess.prototype.request=async function(method,...args){
   if(fault==='before-handoff'&&method==='thread/start'){await writeFile(issueBody,issue.body+' Edited before handoff.');changed=true;}
   if(method==='account/rateLimits/read'&&++reads===2){
    if(fault==='dispatch'){await this.close();changed=true;}
-   if(fault==='late-issue'||fault==='connection-error')armed=true;
+   if(fault==='project-rate-limit'){await writeFile(issueBody,'fixture unavailable project selection');changed=true;}
+   else if(fault==='late-issue'||sourceError)armed=true;
   }
  }
  return result;
@@ -4556,9 +4629,11 @@ ResourceRecords.prototype.status=function(id){
 const controls=await IssueImplementationControls.load(${JSON.stringify(f.catalogPath)},${JSON.stringify(catalogSha256)},
  ${JSON.stringify(f.entry.repository)},async()=>{
   const body=await readFile(issueBody,'utf8');
-  if(fault==='connection-error'&&body!==issue.body)throw new Error('github_connection_unavailable');
+  if(sourceError&&body!==issue.body)throw new Error(sourceError);
   return {...issue,body};
- },async()=>{});
+ },async()=>{
+  if(fault==='project-rate-limit'&&changed)throw new Error(sourceError);
+ });
 try{
  await controls[${JSON.stringify(replace?'continueFirstInput':'begin')}]('implementation',${JSON.stringify(id)});
  for(let attempt=0;attempt<1000;attempt++){
@@ -4571,14 +4646,14 @@ try{
  await exec(process.execPath,['--input-type=module','--eval',child],{timeout:30000});
  };
  const dispatch=scenario.startsWith('dispatch-');
- const origin=dispatch?'dispatch':scenario==='before-handoff'||scenario==='connection-error'?scenario:'late-issue';
+ const origin=dispatch?'dispatch':scenario==='before-handoff'||sourceErrors[scenario]?scenario:'late-issue';
  await run(origin,native);
  const wire=async(directory:string)=>(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
  const before=await wire(native);
  assert.equal(before.filter(frame=>frame.method==='turn/start').length,0);
  assert.equal(before.filter(frame=>frame.method==='account/rateLimits/read').length,origin==='before-handoff'?1:2);
  const refused=records.state('implementation',id);
- assert.equal(refused.reason,dispatch?'executor_closed':origin==='connection-error'?'github_connection_unavailable':'implementation_issue_source_changed');
+ assert.equal(refused.reason,dispatch?'executor_closed':sourceErrors[origin]??'implementation_issue_source_changed');
  assert.equal(refused.phase,dispatch?'active_or_unknown':'prepared');
  assert.equal(refused.result,null);
  assert.equal(await exists(join(native,'turn-1-intent.json')),dispatch);
@@ -4586,7 +4661,15 @@ try{
  assert.equal(f.ledger!.state().settlements.length,0);
  assert.equal(f.messages.q.resources().status(resource).claimAttempts,1);
  if(!dispatch)assert.notEqual(await readFile(issueBody,'utf8'),issue.body);
- if(scenario==='connection-error'){
+ if(scenario==='unclassified-error'){
+   await writeFile(issueBody,issue.body);
+   assert.equal((await controls.firstInputContinuation('implementation',id)).eligible,false);
+   await continueAndWait();
+   assert.equal(records.state('implementation',id).reason,'implementation_first_send_not_available');
+   assert.deepEqual(await wire(native),before);
+   return;
+ }
+ if(sourceErrors[scenario]){
    const bound=records.firstSendCandidate('implementation',id).origin;
    // This retry fails before making a new native attempt. Its new diagnostic
    // must not replace the captured Issue-read failure that fixed the origin.
@@ -4594,6 +4677,9 @@ try{
    assert.equal(records.state('implementation',id).reason,'implementation_issue_source_changed');
    assert.deepEqual(records.firstSendCandidate('implementation',id).origin,bound);
    assert.equal(await exists(replacement),false);
+   const originalFailure=JSON.parse(await readFile(join(original.plan.operationRoot,'failure.json'),'utf8'));
+   if(scenario==='connection-error')assert.equal(originalFailure.issueReadUnavailable,true);
+   else assert.deepEqual(originalFailure.sourceRefusal,{reason:sourceErrors[scenario],read:scenario==='project-rate-limit'?'project':'issue'});
  }
  await writeFile(issueBody,issue.body);
  if(!dispatch){
@@ -4624,6 +4710,14 @@ try{
      });
      await continueAndWait();
      watch.mock.restore();edit.mock.restore();
+   }else if(scenario.endsWith('-warm')){
+     const ownerBytes=await readFile(f.owner.sourcePath),handoff=RepairTools.prototype.handoff;
+     const fail=second==='owner'?t.mock.method(RepairTools.prototype,'handoff',async function(this:RepairTools,...args:Parameters<typeof handoff>){
+       await handoff.apply(this,args);
+       await writeFile(f.owner.sourcePath,'');
+     }):null;
+     try{await continueAndWait();}
+     finally{fail?.mock.restore();await writeFile(f.owner.sourcePath,ownerBytes);}
    }else await run(second,replacement,true);
    if(second==='executor')await rm(early);
    const retry=records.state('implementation',id);

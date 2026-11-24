@@ -34,8 +34,23 @@ export async function sourceFixture(t:test.TestContext,repository='fixture/event
   const state={H:'a'.repeat(40),B:'b'.repeat(40),target:'main',body:null,updatedAt:'2026-10-20T00:00:00Z',comments:[],inline:[],reviews:[],checks:[],statuses:[],mode:'normal',prReads:0,requests:[]};await writeFile(statePath,JSON.stringify(state),{mode:0o600});
   const source=`#!${process.execPath}\nimport fs from 'node:fs';const withSourceState=${withSourceState.toString()};withSourceState(${JSON.stringify(statePath)},s=>{
 const args=process.argv.slice(2),path=args.at(-1),method=args[args.indexOf('--method')+1];s.requests.push({path,method,env:Object.keys(process.env)});const prefix=${JSON.stringify('repos/'+repository)};let status=200,value,link='';
-if(method!=='GET')throw new Error('fixture mutation forbidden');
-if(path===prefix+'/pulls/1'){s.prReads++;value={number:1,body:s.body,state:s.prState??'open',draft:false,comments:s.comments.length,review_comments:s.inline.length,updated_at:s.updatedAt,head:{sha:s.H,repo:{id:12}},base:{sha:'0'.repeat(40),ref:s.target,repo:{id:12,full_name:s.reportedRepo??${JSON.stringify(repository)}}}};if(s.mode==='move-during-read'&&s.prReads%2===1)s.H='c'.repeat(40);}
+if(method==='POST'&&path==='graphql'){
+const {query,variables:v}=JSON.parse(fs.readFileSync(0,'utf8'));
+if(!query.startsWith('query TongxuCandidateStart(')||v.owner+'/'+v.name!==prefix.slice(6)||v.pr!==1||!v.target.startsWith('refs/heads/'))throw new Error('fixture unknown read query');
+const page=nodes=>({nodes,totalCount:nodes.length,pageInfo:{hasNextPage:false,hasPreviousPage:false}});
+const actor=r=>({databaseId:r.id,body:r.body,author:{databaseId:r.user?.id}});
+const issue=s.related?.[prefix+'/issues/'+v.issue];
+const threads=s.inline.map(r=>({id:'thread-'+r.id,comments:page([{...actor(r),path:r.path,line:r.line??null,outdated:r.line==null,commit:{oid:r.commit_id}}])}));
+const graphRepository={databaseId:12,nameWithOwner:s.reportedRepo??prefix.slice(6),target:v.target==='refs/heads/'+s.target?{name:s.target,prefix:'refs/heads/',target:{oid:s.B}}:null,
+issue:issue?{databaseId:issue.id,number:issue.number,body:issue.body,url:issue.html_url}:null,pull:{databaseId:101,number:1,body:s.body??'',state:(s.prState??'open').toUpperCase(),isDraft:false,headRefOid:s.H,baseRefOid:s.B,baseRefName:s.target,baseRepository:{databaseId:12},
+comments:page(s.comments.map(actor)),reviews:page(s.reviews.map(r=>({...actor(r),state:r.state,commit:{oid:r.commit_id}}))),reviewThreads:page(threads)}};
+if(s.mode==='forbidden-comments'){value={errors:[{message:'fixture denied'}],data:{repository:graphRepository}};}
+else if(s.mode==='bad-pagination'){graphRepository.pull.reviews.pageInfo.hasNextPage=true;value={data:{repository:graphRepository}};}
+else if(s.mode==='missing-thread-count'){delete graphRepository.pull.reviewThreads.totalCount;value={data:{repository:graphRepository}};}
+else value={data:{repository:graphRepository}};
+}
+else if(method!=='GET')throw new Error('fixture mutation forbidden');
+else if(path===prefix+'/pulls/1'){s.prReads++;value={number:1,body:s.body,state:s.prState??'open',draft:false,comments:s.comments.length,review_comments:s.inline.length,updated_at:s.updatedAt,head:{sha:s.H,repo:{id:12}},base:{sha:'0'.repeat(40),ref:s.target,repo:{id:12,full_name:s.reportedRepo??${JSON.stringify(repository)}}}};if(s.mode==='move-during-read'&&s.prReads%2===1)s.H='c'.repeat(40);}
 else if(s.related&&s.related[path])value=s.related[path];
 else if(path===prefix+'/git/ref/heads/'+encodeURIComponent(s.target))value={ref:'refs/heads/'+s.target,object:{type:'commit',sha:s.B}};
 else {const url=new URL('https://api.github.com/'+path),page=Number(url.searchParams.get('page')),kind=path.includes('/check-runs?')?'checks':path.includes('/statuses?')?'statuses':path.includes('/reviews?')?'reviews':path.includes('/pulls/1/comments?')?'inline':path.includes('/issues/1/comments?')?'comments':null;if(!kind){status=404;value={message:'fixture endpoint unavailable'};}else{const rows=s[kind],selected=rows.slice((page-1)*100,page*100);value=kind==='checks'?{total_count:rows.length,check_runs:selected}:selected;if(rows.length>page*100){url.searchParams.set('page',String(page+1));link='<'+url.href+'>; rel="next"';}if(s.mode==='forbidden-comments'&&kind==='comments'){status=403;value={message:'explicit fixture denied'};}if(s.mode==='bad-pagination'&&kind==='reviews')link='unparseable header';}}

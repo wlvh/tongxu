@@ -7,7 +7,7 @@ import {readdir} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {canonical,samples} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,exists,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,checkRepairIndex,projectTestNamespace,type Tree,type Grant} from './repair-workspace.js';
+import {regular,exists,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,checkRepairIndex,projectTestNamespace,type Tree,type Grant,type Lease} from './repair-workspace.js';
 import {projectTestPlan,projectModelTestResult} from './project-repair.js';
 import {dockerTerminalEvidence,dockerEvidenceMatches} from './docker-sandbox.js';
 import {readRepairSession,implementationOutputSchema} from './repair-native.js';
@@ -113,7 +113,7 @@ async function registeredChildrenEnded(directory:string,operation:string,workspa
 }
 const issued=new WeakMap<object,string>();
 const closureReady=new WeakMap<object,string>();
-export type ValidationFailureProof={record:Row;initial:Tree;current:Tree;plan:Row;manifest:Row;lease:Row};
+export type ValidationFailureProof={record:Row;initial:Tree;current:Tree;plan:Row;manifest:Row;lease:Lease};
 type ValidationReadback=ValidationFailureProof&{readback?:{diff:string;tests:Row};log?:Buffer};
 export function requireValidationFailure(p:ValidationFailureProof){if(issued.get(p)!==hash(canonical(p.record))||treeHash(p.current)!==p.record.treeSha256||treeHash(p.initial)!==p.record.initialTreeSha256)throw new Error('implementation_validation_proof_required');return p.record;}
 /** No current workspace/liveness requirement is needed to read a retained
@@ -204,43 +204,113 @@ export function validValidationCorrectionDirectory(operation:string,nativeDirect
    /^native(?:-retry-[a-f0-9-]{36})?$/.test(basename(nativeDirectory));
 }
 
-export async function checkCorrectionBootstraps(operation:string){
- const directory=join(operation,'validation-correction');
- if(!await exists(directory))return false;
- const originals=await readdir(directory,{withFileTypes:true});
- for(const file of originals){
-  const path=join(directory,file.name);
-  if(file.isFile()&&/^native(?:-retry-[a-f0-9-]{36})?-bootstrap-failure\.json$/.test(file.name))continue;
-  if(!file.isDirectory()||!validValidationCorrectionDirectory(operation,path))throw new Error('implementation_validation_bootstrap_unknown');
-  const names=await readdir(path);
-  if(names.some(name=>/^(turn-\d+-final\.json$|completed\.json$|tool-host-|native-tool-transports\.json$|capture-failure\.json$)/.test(name)))
-   throw new Error('implementation_validation_bootstrap_unknown');
-  if(!names.includes('launch.json')){
-   if(names.some(name=>['process.json','stdin.ndjson','stdout.ndjson','exit.json'].includes(name)))throw new Error('implementation_validation_bootstrap_unknown');
-   continue;
-  }
-  const process=await json(join(path,'process.json')),exit=await json(join(path,'exit.json')),capture=await json(join(path,'capture-status.json'));
-  if(process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||!Number.isFinite(Date.parse(exit.at))||
-     capture.status!=='complete'||capture.failure!==null)throw new Error('implementation_validation_bootstrap_unknown');
-  const boundary=names.includes('native-boundary-failure.json')?await json(join(path,'native-boundary-failure.json')):null;
-  const refusalPath=path+'-bootstrap-failure.json',refusal=await exists(refusalPath)?await json(refusalPath):null;
-  const sourceFailure=[boundary?.reason,refusal?.reason].find(reason=>
-   reason==='implementation_issue_source_changed'||reason==='github_connection_unavailable');
-  if(sourceFailure&&(exit.code!==0||exit.signal!==null||
-     canonical(boundary)!==canonical({reason:sourceFailure,stage:'turn_rejected',turnIds:[]})||
-     canonical(refusal)!==canonical({reason:sourceFailure,automaticRetry:false,originalFilesPreserved:true})||
-     names.some(name=>name==='inputs.json'||name.startsWith('turn-')))){
-   throw new Error('implementation_validation_bootstrap_unknown');
-  }
-  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt']){
-   const wire=await regular(join(path,name),16*1024*1024);
-   if(hash(wire)!==capture.files?.[name]||name!=='stderr.txt'&&wire.toString().split('\n').filter(Boolean).some(line=>{
-     const message=JSON.parse(line);
-     return message.method==='turn/start'||message.method==='turn/steer'||message.method==='turn/started'||message.method==='item/tool/call';
-   }))throw new Error('implementation_validation_bootstrap_unknown');
-  }
+export type CorrectionBootstrapBinding={
+ nativeDirectory:string;operation:string;requestSha256:string;failureSha256:string;
+ inputSha256:string;definitionSha256:string;lease:Lease;
+};
+export type CorrectionBootstrapEvidence={
+ phase:'before_launch'|'initializing'|'before_input';reason:string;
+ files:Record<string,string>|null;refusalSha256:string;pid:number|null;
+};
+export type CorrectionBootstrapAttempt={binding:CorrectionBootstrapBinding;evidence?:CorrectionBootstrapEvidence};
+
+function unknownCorrectionBootstrap():never{throw new Error('implementation_validation_bootstrap_unknown');}
+const correctionMetadataFiles=new Set(['binding.json','capture-status.json','effective-config.json','executable.json',
+ 'exit.json','expected-requests.json','inputs.json','launch.json','model-choice.json','native-boundary-failure.json','process.json',
+ 'reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json','tool-host.json','turn-1-intent.json']);
+const correctionMetadataMethods=new Set(['initialize','initialized','account/read','config/read',
+ 'account/rateLimits/read','model/list','thread/start']);
+
+function correctionFile(path:string,limit=16*1024*1024){
+ const stat=lstatSync(path);
+ if(!stat.isFile()||stat.nlink!==1||stat.size>limit||realpathSync(path)!==path)unknownCorrectionBootstrap();
+ return readFileSync(path);
+}
+function correctionNames(path:string){
+ if(!lstatSync(path).isDirectory()||realpathSync(path)!==path)unknownCorrectionBootstrap();
+ return readdirSync(path).sort();
+}
+function correctionFrames(raw:Buffer){
+ if(raw.length&&raw.at(-1)!==10)unknownCorrectionBootstrap();
+ return raw.length?new TextDecoder('utf8',{fatal:true}).decode(raw).trim().split('\n').map(line=>JSON.parse(line)):[];
+}
+
+/** Capture the phase observed by the executing controller after its native
+ * child has closed. A directory left by an interrupted controller is unknown. */
+export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrapEvidence['phase'],reason:string,inputSha256:string):CorrectionBootstrapEvidence{
+ const refusal=correctionFile(path+'-bootstrap-failure.json',65536);
+ if(canonical(JSON.parse(refusal.toString()))!==canonical({reason,automaticRetry:false,originalFilesPreserved:true}))
+   unknownCorrectionBootstrap();
+ const names=existsSync(path)?correctionNames(path):null,files:Record<string,string>|null=names?{}:null;
+ if(names?.includes('workspace')){
+   if(correctionNames(join(path,'workspace')).length)unknownCorrectionBootstrap();
+   files!.workspace=hash('');
  }
- return originals.length>0;
+ const originals=new Map<string,Buffer>();
+ for(const name of names??[]){
+   if(name==='workspace')continue;
+   if(!correctionMetadataFiles.has(name))unknownCorrectionBootstrap();
+   const bytes=correctionFile(join(path,name));
+   originals.set(name,bytes);files![name]=hash(bytes);
+ }
+ if(phase==='before_launch'){
+   if([...originals.keys()].some(name=>name!=='executable.json'&&name!=='tool-host.json'))unknownCorrectionBootstrap();
+   return {phase,reason,files,refusalSha256:hash(refusal),pid:null};
+ }
+ const read=(name:string)=>{
+   const original=originals.get(name);if(!original)unknownCorrectionBootstrap();
+   return JSON.parse(original.toString());
+ };
+ const launch=read('launch.json'),process=read('process.json'),exit=read('exit.json'),capture=read('capture-status.json');
+ if(!files?.workspace||launch.cwd!==join(path,'workspace')||launch.status!=='launch_registered'||!Number.isFinite(Date.parse(launch.startedAt))||
+    process.status!=='spawn_attempted'||!Number.isSafeInteger(process.pid)||process.pid<=0||processState(process.pid)!=='ended'||
+    !Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt)||exit.code!==0||exit.signal!==null||
+    capture.status!=='complete'||capture.failure!==null)unknownCorrectionBootstrap();
+ for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt']){
+   if(!originals.has(name)||files![name]!==capture.files?.[name])unknownCorrectionBootstrap();
+ }
+ const sent=correctionFrames(originals.get('stdin.ndjson')!),received=correctionFrames(originals.get('stdout.ndjson')!);
+ if(!sent.length||sent.some(frame=>!correctionMetadataMethods.has(frame.method))||
+    canonical(sent)!==canonical(read('expected-requests.json'))||
+    received.some(frame=>frame.method?.startsWith('turn/')||frame.method?.startsWith('item/')||
+      frame.method==='error'||frame.method&&Object.hasOwn(frame,'id')))unknownCorrectionBootstrap();
+ if(phase==='before_input'){
+   const binding=read('binding.json'),thread=read('thread.json');
+   if(binding.role!=='implementer'||binding.run!==dirname(dirname(path))||binding.workspace!==launch.cwd||
+      typeof binding.threadId!=='string'||binding.threadId!==thread.thread?.id||
+      typeof binding.sessionId!=='string'||binding.sessionId!==thread.thread?.sessionId)unknownCorrectionBootstrap();
+   if(originals.has('inputs.json')||originals.has('turn-1-intent.json')){
+     const inputs=read('inputs.json'),intent=read('turn-1-intent.json'),input=inputs[0];
+     if(inputs.length!==1||typeof input?.input!=='string'||hash(input.input)!==inputSha256||
+        canonical(input.subjectCandidate)!==canonical(binding.candidate)||
+        canonical(intent)!==canonical({subjectCandidate:binding.candidate,inputSha256,status:'send_registered'}))
+       unknownCorrectionBootstrap();
+   }
+   if(canonical(read('native-boundary-failure.json'))!==canonical({reason,stage:'turn_rejected',turnIds:[]})||
+      canonical(binding.turnIds)!=='[]'||canonical(read('reconciled-tools.json'))!=='[]'||
+      !sent.some(frame=>frame.method==='thread/start'))unknownCorrectionBootstrap();
+ }else if(originals.has('native-boundary-failure.json')||originals.has('binding.json')||originals.has('inputs.json')||originals.has('turn-1-intent.json')){
+   unknownCorrectionBootstrap();
+ }
+ return {phase,reason,files,refusalSha256:hash(refusal),pid:process.pid};
+}
+
+export function checkCorrectionBootstraps(operation:string,attempts:CorrectionBootstrapAttempt[],active?:string){
+ try{
+   const expected:string[]=[];
+   for(const {binding,evidence} of attempts){
+     const path=binding.nativeDirectory;
+     if(binding.operation!==operation||!validValidationCorrectionDirectory(operation,path))unknownCorrectionBootstrap();
+     if(path===active&&!evidence){expected.push(basename(path));continue;}
+     if(!evidence||canonical(captureCorrectionBootstrap(path,evidence.phase,evidence.reason,binding.inputSha256))!==canonical(evidence))
+       unknownCorrectionBootstrap();
+     expected.push(basename(path)+'-bootstrap-failure.json');
+     if(evidence.files!==null)expected.push(basename(path));
+   }
+   const directory=join(operation,'validation-correction');
+   if(canonical(existsSync(directory)?correctionNames(directory):[])!==canonical(expected.sort()))unknownCorrectionBootstrap();
+   return attempts.length>0;
+ }catch{unknownCorrectionBootstrap();}
 }
 /** Final synchronous proof consumption before releasing the queue claim. */
 export function assertFixedWorkspaceSnapshot(workspace:string,H:string,current:Tree,index:string,lease:Row|null){

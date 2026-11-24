@@ -1,6 +1,6 @@
 import {assertWorkCurrent} from './project-work-current.js';
-import {requireValidationFailure,assertValidationClosure,validValidationCorrectionDirectory,type ValidationFailureProof} from './implementation-validation.js';
-import {requireFirstSendProof,type FirstSendOrigin,type FirstSendProof} from './implementation-first-send.js';
+import {requireValidationFailure,assertValidationClosure,validValidationCorrectionDirectory,checkCorrectionBootstraps,captureCorrectionBootstrap,type CorrectionBootstrapAttempt,type CorrectionBootstrapBinding,type CorrectionBootstrapEvidence,type ValidationFailureProof} from './implementation-validation.js';
+import {requireFirstSendProof,type FirstSendOrigin,type FirstSendProof,type ImplementationSourceRefusal} from './implementation-first-send.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {readFileSync,existsSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
@@ -124,21 +124,22 @@ export class IssueImplementations {
       f.events.findLast(e=>e.kind==='issue_implementation_problem'&&e.data.reason==='owner_original_source_unavailable'&&
         (!checkpoint||checkpoint.proof.ownerSourceFailureEvent===e.id));
     const issueFailures=dispatches.length?[]:f.events.filter(e=>e.kind==='issue_implementation_problem'&&
-      (e.data.reason==='implementation_issue_source_changed'||e.data.reason==='github_connection_unavailable'&&e.data.issueFailureSha256)&&
+      (e.data.reason==='implementation_issue_source_changed'||(e.data.reason==='github_connection_unavailable'||e.data.sourceRefusal)&&e.data.issueFailureSha256)&&
       (!checkpoint||checkpoint.proof.issueSourceFailureEvent===e.id));
     const issueFailure=issueFailures.find(e=>e.data.issueFailureSha256)??issueFailures.at(-1);
     if(f.terminal||f.events.some(e=>['issue_implementation_stopped','issue_implementation_first_input_dispatch'].includes(e.kind))||
        !f.selected||dispatches.length!==1&&!ownerFailure&&!issueFailure)throw new Error('implementation_first_send_not_available');
     const origin:FirstSendOrigin=ownerFailure?{ownerSourceFailureEvent:ownerFailure.id}:
       issueFailure?{issueSourceFailureEvent:issueFailure.id,
-        ...(issueFailure.data.reason==='github_connection_unavailable'?{issueReadUnavailable:true as const}:{}),
+        ...(issueFailure.data.sourceRefusal?{sourceRefusal:issueFailure.data.sourceRefusal}:
+          issueFailure.data.reason==='github_connection_unavailable'?{issueReadUnavailable:true as const}:{}),
         ...(issueFailure.data.issueFailureSha256?{issueFailureSha256:issueFailure.data.issueFailureSha256}:{})}:{dispatchEvent:dispatches[0]!.id};
     return {origin,operation:f.selected.operation,plan:f.selected.plan,checkpoint,retired:this.retiredFirstInput(f.events,checkpoint)};
   }
   firstInput(source:string,id:string,proof:FirstSendProof,observations:OwnerObservation[]){return this.transaction(()=>{
     const record=requireFirstSendProof(proof),candidate=this.firstSendCandidate(source,id,!!record.ownerSourceFailureEvent),f=this.fixed(source,id);
-    const origin=['ownerSourceFailureEvent','issueSourceFailureEvent','dispatchEvent','issueReadUnavailable','issueFailureSha256'].every(key=>
-      record[key]===(candidate.origin as Record<string,unknown>)[key]);
+    const origin=['ownerSourceFailureEvent','issueSourceFailureEvent','dispatchEvent','issueReadUnavailable','issueFailureSha256','sourceRefusal'].every(key=>
+      canonical(record[key]??null)===canonical((candidate.origin as Record<string,unknown>)[key]??null));
     if(!origin||f.registered.requestSha256!==record.requestSha256||candidate.plan.sha256!==record.planSha256||candidate.plan.operationRoot!==record.operationRoot)throw new Error('implementation_first_send_binding_changed');
     this.checkValue(source,id,observations);
     const guard=candidate.checkpoint?candidate.checkpoint.replacementDispatchGuard:'v1';
@@ -165,7 +166,7 @@ export class IssueImplementations {
   firstInputDispatch(source:string,id:string,reference:Row,observations:OwnerObservation[],proof:FirstSendProof){return this.transaction(()=>{
     const {checkpoint,origin,operation,retired}=this.firstSendCandidate(source,id,!!reference.proof?.ownerSourceFailureEvent);
     if(!checkpoint||canonical(checkpoint)!==canonical(reference)||
-       Object.entries(origin).some(([key,id])=>checkpoint.proof[key]!==id))throw new Error('implementation_first_send_checkpoint_changed');
+       Object.entries(origin).some(([key,value])=>canonical(checkpoint.proof[key]??null)!==canonical(value)))throw new Error('implementation_first_send_checkpoint_changed');
     this.checkValue(source,id,observations);
     if(!('dispatchEvent' in origin))this.recordDispatch(source,id,operation);
     if(canonical(requireFirstSendProof(proof))!==canonical(reference.proof)||canonical(proof.retired)!==canonical(retired))throw new Error('implementation_first_send_binding_changed');
@@ -226,11 +227,62 @@ export class IssueImplementations {
     const result={status:'failed',requestId:id,task:f.request.task,H0:f.request.workspaceRequest.candidate.H,H1:null,report:record.report,sessionId:record.sessionId,completeCapture:true,testsDirectory:record.testsDirectory,tests:JSON.parse(bytes.toString()),treeSha256:record.treeSha256,firstInputContinuation:this.state(source,id).firstInputContinuation??undefined,failureClosure:{failureSha256:hash(canonical(record)),lease:proof.lease,originalFilesPreserved:true,newModelRequests:0}};
     const resultSha256=this.blob(result);this.event('terminal',this.key(source,id),{operation:s.operation,resultSha256});this.updateOperation(s.operation,{...this.operation(s.operation),phase:'returned',resultSha256,controllerReturned:true},true);return this.state(source,id);
   });}
+  correctionBootstraps(source:string,id:string):CorrectionBootstrapAttempt[]{
+    const attempts:CorrectionBootstrapAttempt[]=[];
+    let validationFailed=false;
+    for(const event of this.fixed(source,id).events){
+      if(event.kind==='issue_implementation_validation_failed')validationFailed=true;
+      // Historical controllers cleared the problem immediately before native
+      // correction startup. A lost directory cannot erase that attempt.
+      if(validationFailed&&!attempts.length&&event.kind==='issue_implementation_problem'&&event.data.reason==='')
+        throw new Error('implementation_validation_bootstrap_unknown');
+      if(event.kind==='issue_implementation_correction_bootstrap_started'){
+        attempts.push({binding:event.data as CorrectionBootstrapBinding});
+      }else if(event.kind==='issue_implementation_correction_bootstrap_ended'){
+        const attempt=attempts.at(-1);
+        if(!attempt||attempt.evidence||canonical(attempt.binding)!==canonical(event.data.binding))
+          throw new Error('implementation_validation_bootstrap_unknown');
+        attempt.evidence=event.data.evidence;
+      }
+    }
+    return attempts;
+  }
+  startCorrectionBootstrap(source:string,id:string,proof:ValidationFailureProof,binding:CorrectionBootstrapBinding){
+    return this.transaction(()=>{
+      const f=this.fixed(source,id),record=requireValidationFailure(proof),attempts=this.correctionBootstraps(source,id);
+      const {nativeDirectory,...identity}=binding;
+      if(f.terminal||f.events.some(e=>['issue_implementation_stopped','issue_implementation_validation_correction'].includes(e.kind))||
+         record.requestSha256!==f.registered.requestSha256||binding.requestSha256!==record.requestSha256||
+         binding.operation!==record.operationRoot||record.operationRoot!==f.selected?.plan.operationRoot||
+         binding.failureSha256!==hash(canonical(record))||canonical(binding.lease)!==canonical(proof.lease)||
+         !validValidationCorrectionDirectory(record.operationRoot,nativeDirectory)||attempts.some(({binding:previous})=>{
+           const {nativeDirectory:previousDirectory,...previousIdentity}=previous;
+           return previousDirectory===nativeDirectory||canonical(identity)!==canonical(previousIdentity);
+         }))throw new Error('implementation_validation_bootstrap_unknown');
+      checkCorrectionBootstraps(record.operationRoot,attempts);
+      this.event('correction_bootstrap_started',this.key(source,id),binding);
+    });
+  }
+  endCorrectionBootstrap(source:string,id:string,binding:CorrectionBootstrapBinding,evidence:CorrectionBootstrapEvidence){
+    return this.transaction(()=>{
+      const attempts=this.correctionBootstraps(source,id),attempt=attempts.at(-1);
+      if(!attempt||attempt.evidence||canonical(attempt.binding)!==canonical(binding))
+        throw new Error('implementation_validation_bootstrap_unknown');
+      if(canonical(captureCorrectionBootstrap(binding.nativeDirectory,evidence.phase,evidence.reason,binding.inputSha256))!==canonical(evidence))
+        throw new Error('implementation_validation_bootstrap_unknown');
+      this.event('correction_bootstrap_ended',this.key(source,id),{binding,evidence});
+    });
+  }
   reserveValidationCorrection(source:string,id:string,proof:ValidationFailureProof,input:string,definition:Row,nativeDirectory:string,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.fixed(source,id),record=requireValidationFailure(proof);if(f.events.some(e=>e.kind==='issue_implementation_validation_correction')||!f.events.some(e=>e.kind==='issue_implementation_validation_failed'&&canonical(e.data)===canonical(record)))throw new Error('implementation_validation_correction_consumed');
     if(f.request.workspaceRequest.authorization.maxRepairRounds!==1||f.selected?.plan.resourceRequests.length||this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');
     if(!validValidationCorrectionDirectory(record.operationRoot,nativeDirectory))throw new Error('implementation_validation_binding_changed');
     this.checkValue(source,id,observations);assertValidationClosure(proof);
+    const attempts=this.correctionBootstraps(source,id),attempt=attempts.at(-1);
+    if(!attempt||attempt.evidence||canonical(attempt.binding)!==canonical({nativeDirectory,operation:record.operationRoot,
+      requestSha256:record.requestSha256,failureSha256:hash(canonical(record)),inputSha256:hash(input),
+      definitionSha256:hash(canonical(definition)),lease:proof.lease}))throw new Error('implementation_validation_bootstrap_unknown');
+    checkCorrectionBootstraps(record.operationRoot,attempts,nativeDirectory);
     const ref={failureSha256:hash(canonical(record)),inputSha256:hash(input),definition,nativeDirectory};this.event('validation_correction',this.key(source,id),ref);return ref;
   });}
   complete(source:string,id:string,result:Row){return this.transaction(()=>{
@@ -259,9 +311,9 @@ export class IssueImplementations {
     }
   });}
   stop(source:string,id:string){return this.transaction(()=>{const f=this.fixed(source,id);if(!f.terminal&&!f.events.some(e=>e.kind==='issue_implementation_stopped'))this.event('stopped',this.key(source,id),{operation:f.selected?.operation??null,existingFilesRetained:true,newModelRequests:0});return this.state(source,id);});}
-  problem(source:string,id:string,reason:string,issueFailureSha256?:string){return this.transaction(()=>{
+  problem(source:string,id:string,reason:string,issueFailureSha256?:string,sourceRefusal?:ImplementationSourceRefusal){return this.transaction(()=>{
     this.fixed(source,id);
-    this.event('problem',this.key(source,id),{reason:reason.slice(0,256),...(issueFailureSha256?{issueFailureSha256}:{})});
+    this.event('problem',this.key(source,id),{reason:reason.slice(0,256),...(issueFailureSha256?{issueFailureSha256,...(sourceRefusal?{sourceRefusal}:{})}:{})});
     return this.state(source,id);
   });}
   private operation(id:string){const row=this.db.prepare('SELECT result FROM operations WHERE id=?').get(id) as Row|undefined,value=row&&JSON.parse(row.result??'null')?.implementation;if(!value||this.bytes(value.recordSha256).toString()!==canonical(Object.fromEntries(Object.entries(value).filter(([key])=>key!=='recordSha256'))))throw new Error('implementation_operation_changed');return value;}

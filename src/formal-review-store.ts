@@ -240,6 +240,14 @@ export class FormalReviews{
     if(!observation.result.complete||!current||current.state!=='open'||current.repository.toLowerCase()!==repository.toLowerCase()||
        current.pr!==pr||current.H!==H||current.B!==B||current.targetRef!==target)
       throw new Error('formal_closeout_stale_candidate_unverified');
+    return {originalMaterialSha256:this.originalCandidateMaterial(f,observation.knownPublished),
+      currentMaterialSha256:eventMaterialHash(observation.result.semantic)};
+  }
+  checkCandidateStartMaterial(id:string,materialSha256:string){
+    if(this.originalCandidateMaterial(this.fixed(id),[])!==materialSha256)throw new Error('formal_candidate_no_longer_current');
+  }
+  private originalCandidateMaterial(f:ReturnType<FormalReviews['fixed']>,knownPublished:EventSourceObservation['knownPublished']){
+    const {repository,pr,H,B,target}=f.request.candidate;
     const packet=this.db.prepare('SELECT manifest_hash,summary FROM packets WHERE id=? AND item=?').get(f.registration.packet,f.registration.item) as Row|undefined;
     if(!packet)throw new Error('formal_closeout_stale_candidate_unverified');
     const summary=JSON.parse(packet.summary),manifest=JSON.parse(this.bytes(packet.manifest_hash).toString()),original=manifest.candidate;
@@ -253,10 +261,10 @@ export class FormalReviews{
         throw new Error('formal_closeout_stale_candidate_unverified');
       const bodies=(kind:string)=>originals.filter((row:Row)=>row.kind===kind).map((row:Row)=>JSON.parse(row.text));
       originalMaterialSha256=eventMaterialHash(materialProjection(bodies('pr').at(-1),bodies('comments').flat(),
-        bodies('inline').flat(),bodies('reviews').flat(),observation.knownPublished));
-    }else originalMaterialSha256=packetSourceMaterial(this.db,manifest,observation.knownPublished);
+        bodies('inline').flat(),bodies('reviews').flat(),knownPublished));
+    }else originalMaterialSha256=packetSourceMaterial(this.db,manifest,knownPublished);
     if(!originalMaterialSha256)throw new Error('formal_closeout_stale_candidate_unverified');
-    return {originalMaterialSha256,currentMaterialSha256:eventMaterialHash(observation.result.semantic)};
+    return originalMaterialSha256;
   }
   private candidateCancellation(id:string,forSettlement=true){
     const f=this.fixed(id),value=f.events.find(e=>e.kind==='formal_review_candidate_cancelled')?.data;
