@@ -1823,7 +1823,8 @@ for(const mode of ['missing-peer','late-peer','late-close','resume-live','replac
  await control.begin(id,op);
  await waitFor(async()=>!(await report()).controllerActive);
  let original=await report();
- if(mode==='replace-ended'&&original.detail.reason==='resource_provider_timeout_result_unknown'){
+ if(mode==='replace-ended'){
+  assert.equal(original.detail.reason,'resource_provider_timeout_result_unknown');
   const firstAttempt=original;
   assert.ok(firstAttempt.stages.every((stage:any)=>!stage.dispatched&&!stage.returned));
   assert.equal(f.ledger!.state().claims.length,0);
@@ -1879,6 +1880,8 @@ for(const mode of ['missing-peer','late-peer','late-close','resume-live','replac
  }
  const complete=await report();
  assert.equal(complete.phase,'pass',JSON.stringify(complete.detail));
+ assert.equal(f.ledger!.state().claims.length,2);
+ assert.equal(f.ledger!.state().settlements.length,2);
  const current=complete.fullStages.filter((s:{key:string})=>s.key.startsWith('round-'+complete.executionRound+'/'));
  assert.equal(current.length,4);assert.equal(current[1]!.proof.native.promptBoundaryVerified,true);
  assert.equal(current[0]!.proof.native.sessionId,current[2]!.proof.native.sessionId);
