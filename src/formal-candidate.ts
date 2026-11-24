@@ -10,7 +10,7 @@ import {verify,loadBundle} from './verification.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {readPacket} from './queue-evidence.js';
 import {regular,exists} from './repair-workspace.js';
-import {PublicationHttp} from './publication-http.js';
+import {PublicationHttp,ordinaryFile} from './publication-http.js';
 import {readEventSource,type EventSourceObservation} from './event-source.js';
 import type {EventProfile} from './event-contract.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
@@ -27,7 +27,8 @@ export async function readFormalIssue(profile:EventProfile,candidate:FormalSourc
   const http=new PublicationHttp(directory,profile.ghExecutable,profile.ghSha256,profile.repository,candidate.pr,candidate.H,candidate.target,
     true,profile.executionKind==='github',{issues:[number],collection:false});
   const response=await http.request('GET',`repos/${profile.repository}/issues/${number}`),issue=response.value;
-  if(response.status!==200||issue.number!==number||typeof issue.body!=='string'||
+  const exit=JSON.parse((await ordinaryFile(join(response.directory,'exit.json'),64*1024)).toString());
+  if(exit.code!==0||exit.signal!==null||exit.failure!==null||response.status!==200||issue.number!==number||typeof issue.body!=='string'||
      issue.html_url!==`https://github.com/${profile.repository}/issues/${number}`)
     throw new Error('formal_issue_source_invalid');
   return {number:issue.number,body:issue.body,url:issue.html_url};
@@ -63,7 +64,18 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
   const retained=registered??records.candidateRecovery(previous.operation,root,initialDirectory,planBytes,manifestSha256);
   const original=registered?.original;
   let operation=prior?.operation as string|undefined,stage:FormalStage|undefined=original?.stage,observations:OwnerObservation[]=[],firstInput=true;
-  let output=retained.directory,assertCurrent:()=>void,sourceObservation:EventSourceObservation|undefined;
+  let output=retained.directory,assertCurrent:()=>void;
+  let startEvidence:{operation:string;stage:string;first:CandidateSources;last:CandidateSources}|undefined;
+  type CandidateSources={pr:EventSourceObservation;issue:FormalSource['issue']};
+  const observeSources=async(directory:string):Promise<CandidateSources>=>{
+   const [pr,issue]=await Promise.allSettled([
+    readEventSource(profile,c.pr,directory+'-pr'),
+    readFormalIssue(profile,c,entry.issue.number,directory+'-issue'),
+   ]);
+   if(pr.status==='rejected')throw pr.reason;
+   if(issue.status==='rejected')throw issue.reason;
+   return {pr:pr.value,issue:issue.value};
+  };
   if(operation&&!original?.dispatched&&records.progressHistory(operation,'registered_test_intent').length)
    throw new Error('formal_original_next_verifier_unknown');
   if(!original?.dispatched){
@@ -155,23 +167,30 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
   const {report}=await verify({snapshots:[snapshot],objects:fix.workspace,plan:entry.repair.testPlan,output},{registered:()=>{},
    executionRegistered:async intent=>{if(operation)records.progress(operation,'registered_test_intent',{intent});},
    startGate:{refresh:async()=>{
+    startEvidence=undefined;
     try{
      if(!stage)await admit();
      else{await refreshOwner();await checkResources(stage);}
-     sourceObservation=await readEventSource(profile,c.pr,join(root,'before-docker-'+randomUUID()));
-     // The paginated PR read can outlast the earlier Issue observation.
-     const issue=await readFormalIssue(profile,c,entry.issue.number,join(root,'before-docker-issue-'+randomUUID()));
-     if(canonical(issue)!==canonical(previous.request.material.issue))
-       throw new Error('formal_candidate_or_requirements_changed');
+     const attempt=join(root,'before-docker-'+randomUUID());
+     // Both first captures finish before either final read starts. Validate
+     // both pairs against the same immutable requirements and packet at spawn.
+     const first=await observeSources(attempt+'-first'),last=await observeSources(attempt+'-last');
+     startEvidence={operation:operation!,stage:stage!.key,first,last};
     }catch(error){
      refreshFailure=error instanceof Error&&/^[a-z0-9_]{1,128}$/.test(error.message)?error.message:'formal_candidate_refresh_failed';
      throw error;
     }
    },start:effect=>{
-    if(!stage||!operation)throw new Error('formal_original_next_verifier_binding_required');
+    const evidence=startEvidence;startEvidence=undefined;
+    if(!stage||!operation||evidence?.operation!==operation||evidence.stage!==stage.key)
+     throw new Error('formal_original_next_verifier_binding_required');
     records.effect(operation,stage.key,observations,()=>{
      assertCurrent();
-     records.checkCandidateMaterial(operation!,sourceObservation,profile);
+     for(const {pr,issue} of [evidence.first,evidence.last]){
+      if(canonical(issue)!==canonical(previous.request.material.issue))
+       throw new Error('formal_candidate_or_requirements_changed');
+      records.checkCandidateMaterial(operation!,pr,profile);
+     }
      effect();
     },firstInput);
     firstInput=false;

@@ -6,6 +6,7 @@ import {checkCodexChoice,checkCodexSelected,codexThreadChoice,codexTurnChoice,ca
 import type {AIModelChoice} from './ai-catalog.js';
 import {assertExternalExecutable,type ExternalExecutable} from './external-executable.js';
 import { mkdir, readFile, realpath, stat,writeFile } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import { join, dirname, resolve } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
@@ -381,7 +382,12 @@ export class BoundedCodexSession {
     await this.o.gate?.check();
     const usage = await this.request('account/rateLimits/read', {}); if (usage.ordinaryUsageAllowed !== true) throw new Error('ordinary_usage_unavailable');
     await this.o.beforeTurn?.();
-    if (await exists(join(this.o.operation, 'revoked.json'))) throw new Error('repair_revoked');
+    try {
+      lstatSync(join(this.o.operation,'revoked.json'));
+      throw new Error('repair_revoked');
+    } catch(error) {
+      if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+    }
     this.o.beforeSendSync?.();
     assertExternalExecutable(this.selectedExecutable);
     // From this final synchronous gate through intent and send there is no await.

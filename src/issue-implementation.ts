@@ -2,7 +2,7 @@ import {implementationEditProfile,type EditProfile} from './repair-edits.js';
 import {implementationChoice,implementationProjectFileToolsVersion,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {selectedProviderOptions} from './ai-settings.js';
 import {implementationFirstInput} from './implementation-first-input.js';
-import {assertFirstSendFilesSync,checkFirstSendFiles,type FirstSendProof} from './implementation-first-send.js';
+import {assertFirstSendFilesSync,checkFirstSendFiles,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
 import {requireValidationFailure,verifyValidationFiles,checkValidationWorkspace,validValidationCorrectionDirectory,type ValidationFailureProof,readFailedValidationTests,readLatestProjectToolValidation,assertFixedWorkspaceSnapshot} from './implementation-validation.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {mkdir,writeFile,readdir} from 'node:fs/promises';
@@ -169,7 +169,14 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     const recorded={...result,...(projectValidationCallId?{projectValidationCallId}:{})};
     save(join(operation,'result.json'),recorded);gate.phase='closed';await releaseWorkspace(plan.workspace,lease,'completed');return recorded;
   }catch(error){
-    save(join(operation,firstSend?'first-input/failure.json':'failure.json'),{reason:error instanceof Error?error.message:'implementation_unknown',originalFilesPreserved:true,automaticRetry:false,...(projectValidationCallId?{projectValidationCallId}:{})});throw error;
+    const failure=canonical({
+      reason:error instanceof Error?error.message:'implementation_unknown',originalFilesPreserved:true,automaticRetry:false,
+      ...(error instanceof ImplementationIssueSourceError&&error.reason==='github_connection_unavailable'?{issueReadUnavailable:true}:{}),
+      ...(projectValidationCallId?{projectValidationCallId}:{})
+    });
+    await writeFile(join(operation,firstSend?'first-input/failure.json':'failure.json'),failure,{flag:'wx',mode:0o600});
+    if(!firstSend&&error instanceof ImplementationIssueSourceError)error.originalFailureSha256=hash(failure);
+    throw error;
   }finally{await session?.close();}
 }
 
@@ -204,7 +211,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
  let writer:ReturnType<typeof openWriter>|undefined;
  const getWriter=()=>{if(!dispatched)throw new Error('implementation_validation_correction_not_admitted');return writer??=openWriter();};
  try{
-  session=await BoundedCodexSession.start({...selectedProviderOptions(implementationChoice(request,plan,proof.manifest),'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)},beforeTurn:async()=>{if(admit)await checkValidationWorkspace(proof,true);await refresh();},beforeSendSync:()=>external.check(),dispatchGate:send=>dispatchImplementation({...external,dispatch:()=>{external.dispatch();dispatchRegistered=true;}},()=>{dispatched=true;return send();})});
+  session=await BoundedCodexSession.start({...selectedProviderOptions(implementationChoice(request,plan,proof.manifest),'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)},beforeTurn:async()=>{if(admit)await checkValidationWorkspace(proof,true);await refresh();await external.refreshIssue?.();},beforeSendSync:()=>external.check(),dispatchGate:send=>dispatchImplementation({...external,dispatch:()=>{external.dispatch();dispatchRegistered=true;}},()=>{dispatched=true;return send();})});
   sessionId=session.sessionId;
   const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H)),exercised=session.exercisedTools;await session.close();session=undefined;
   const {gate,lease}=await getWriter();

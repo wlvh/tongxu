@@ -1,3 +1,4 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
 import fsSync from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import {LiveProcess} from '../../src/live-process.js';
@@ -18,6 +19,7 @@ import {messageFixture} from '../w6/message-fixture.js';
 import {additionalFixture} from '../w7/additional-cli-fixture.js';
 import {messageAuthority} from '../w6/message-authority-fixture.js';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
+import {ResourceRecords} from '../../src/resource-store.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {ProjectChat,type ProjectChatScope,type SupplementTarget} from '../../src/project-chat.js';
 import type {GitHubReaderFactory} from '../../src/github-projects.js';
@@ -33,7 +35,8 @@ import {ProjectWorkStore} from '../../src/project-work-store.js';
 import {DatabaseSync,backup} from 'node:sqlite';
 import nodeTest, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, writeFile, readFile, chmod, readdir, rm, cp, symlink, rename } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, chmod, readdir, rm, cp, symlink, rename } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join, resolve, basename, dirname } from 'node:path';
 import { fixture } from '../w5/repair-fixture.js';
 import { type ProjectRequest,prepareProjectRepair, testProject, projectModelTestResult, reconcileProjectTests, bindProjectTestToCandidate, needsProjectReviewBindingSupplement } from '../../src/project-repair.js';
@@ -62,19 +65,62 @@ const docker = parseDockerConfig(JSON.parse(await readFile(configPath, 'utf8')))
 const fixtureRoots = new WeakMap<TestContext, string[]>();
 function test(name: string, body: (t: TestContext) => Promise<void>) {
   return nodeTest(name, async t => {
-    const roots: string[] = []; fixtureRoots.set(t, roots); let completed = false;
+    const roots: string[] = [];
+    const fixtureCleanups: Array<() => unknown> = [];
+    fixtureRoots.set(t, roots);
+    let completed = false;
+
+    // Run under Node's after hook so fixtures still see the test body's
+    // result. Node stops running later hooks at the first rejected hook.
     t.after(async () => {
-      if (completed) { for (const root of roots) await rm(root, { recursive: true, force: true }); return; }
-      const evidence = resolve(process.env.TONGXU_TEST_FAILURE_DIRECTORY ?? '.test-failures'); await mkdir(evidence, { recursive: true, mode: 0o700 });
-      for (const root of roots) {
-        const retained = join(evidence, basename(root)); await cp(root, retained, { recursive: true, errorOnExist: true, force: false });
-        await writeFile(join(retained, 'failure-retention.json'), JSON.stringify({ test: name, originalRoot: root, originalPreserved: true, copyIsDiagnostic: true, containerState: 'must_reconcile_original_records_before_cleanup' }, null, 2));
-        t.diagnostic('Failure evidence retained: ' + retained + '; original execution paths preserved: ' + root);
+      const errors: unknown[] = [];
+      for (const cleanup of fixtureCleanups) {
+        try { await cleanup(); }
+        catch (error) { errors.push(error); }
+      }
+      try {
+        if (completed && !errors.length) {
+          for (const root of roots) await rm(root, { recursive: true, force: true });
+        } else if (roots.length) {
+          const evidence = resolve(process.env.TONGXU_TEST_FAILURE_DIRECTORY ?? '.test-failures');
+          await mkdir(evidence, { recursive: true, mode: 0o700 });
+          for (const root of roots) {
+            const retained = join(evidence, basename(root));
+            await cp(root, retained, { recursive: true, errorOnExist: true, force: false });
+            await writeFile(join(retained, 'failure-retention.json'), JSON.stringify({ test: name, originalRoot: root, originalPreserved: true, copyIsDiagnostic: true, containerState: 'must_reconcile_original_records_before_cleanup' }, null, 2));
+            t.diagnostic('Failure evidence retained: ' + retained + '; original execution paths preserved: ' + root);
+          }
+        }
+      } catch (error) { errors.push(error); }
+      if (errors.length) {
+        // Node keeps the body error when both the body and its after hook fail.
+        if (!completed) for (const error of errors) t.diagnostic(error instanceof Error ? error.stack ?? error.message : String(error));
+        throw new AggregateError(errors, 'project fixture cleanup failed');
       }
     });
-    await body(t); completed = true;
+    t.after = cleanup => {
+      if (cleanup) fixtureCleanups.push(cleanup.length > 1
+        ? () => promisify(cleanup).call(t, t)
+        : () => cleanup.call(t, t, () => {}));
+    };
+    await body(t);
+    completed = true;
   });
 }
+
+test('project fixture cleanup keeps the original root until all teardown callbacks finish', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'tongxu-cleanup-order-'));
+  fixtureRoots.get(t)!.push(root);
+  const marker = join(root, 'state');
+  await writeFile(marker, 'running');
+  t.after(async () => {
+    assert.equal(await readFile(marker, 'utf8'), 'running');
+    await writeFile(marker, 'closed');
+  });
+  t.after(async () => {
+    assert.equal(await readFile(marker, 'utf8'), 'closed');
+  });
+});
 
 // Every model message is generated by the explicit local fake. Only the
 // registered project tests use the existing real Docker executor.
@@ -683,6 +729,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
  let failFinalRevisionRead:string|undefined;
  let holdFinalRevisionRead:{directory:string;entered:()=>void;release:Promise<void>}|undefined;
  let beforeCombinationIssueRead:(()=>Promise<void>)|undefined;
+ let correctionIssueEdit='';
  const repository={id:1,nodeId:'R_FIRST',full_name:'fixture/reception',description:'explicit first-use protocol fixture',private:false,archived:false,defaultBranchRef:{name:'main',target:{oid:H}},updated_at:new Date().toISOString()},account={id:101,login:'fixture'};
  const github:GitHubReaderFactory=async()=>({query:async(op,args)=>{
    if(op==='issue'&&args.number===202)await beforeCombinationIssueRead?.();
@@ -693,19 +740,62 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
    if(op==='issue'&&args.number===204&&failFinalRevisionRead&&await exists(join(failFinalRevisionRead,'publish-intent.json'))&&!await exists(join(failFinalRevisionRead,'publish-dispatch.json'))){
      failFinalRevisionRead=undefined;return {status:503,headers:{},body:'{}',provenance:'gh-http-body'};
    }
-   const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan,state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
+   const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+(args.number===201?correctionIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
  const planPath=join(f.root,'first-use-plan.json');await writeFile(planPath,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'First use',goal:'Protocol end to end, not real user acceptance',sources:[],githubProjects:true,...(fault==='implementation-ai'||['workflow-default','project-new-file','project-new-file-unreviewed','project-development','project-development-failure'].includes(fault!)||projectReadonly||issuePeer?{aiSettings:{root:join(f.root,'ai-settings'),configured:issuePeer?[{tool:'kimi',path:issuePeer.binary}]:[{tool:'codex',path:f.config.codexExecutable}],disabledMcpServers:[]}}:{}),projectWork:{path:configPath,sha256:hash(await readFile(configPath))},projectSecretary:{root:join(f.root,'conversations'),codexExecutable:f.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:120000,billing:'existing_subscription_only',executionKind:'fixture'}}));
  const ownerURLs:string[]=[];const dependencies={githubReader:github,...(fault==='implementation-ai'?{aiProbe:async(tool:any,path:string,directory:string)=>({id:path===f.config.codexExecutable?'fixture-program':hash(path).slice(0,20),tool,path,version:'Explicit fixture',available:path===f.config.codexExecutable,reason:null,authentication:'subscription' as const,models:['fixture-astra','fixture-second','fixture-owner'].map(id=>({id,resolvedId:null,name:id,description:'Explicit model fixture',efforts:['max'],defaultEffort:'max',isDefault:id==='fixture-astra'})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:tool==='codex',ownedControl:true},evidence:directory})}:{}),...(issuePeer?{aiProbe:async(tool:any,path:string,directory:string)=>({
    id:hash(path),tool,path,version:'Explicit fixture',available:path===issuePeer.binary,reason:null,authentication:'subscription' as const,
    models:[{id:'fixture/model-next',resolvedId:null,name:'Kimi fixture',description:'Explicit protocol sample',efforts:['future-depth'],defaultEffort:'future-depth',isDefault:true}],
    observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:false,ownedControl:false,impactReports:tool==='kimi'},evidence:directory
  })}:{}),ownerWindowOpen:async(value:string)=>{ownerURLs.push(value);}};
+ const refuseLateCorrection=async(prior:{plan:any;operation:string;source:string;id:string},
+   correct:()=>Promise<unknown>,state:()=>Promise<{controllerActive:boolean;reason:string}>)=>{
+   const context=new AsyncLocalStorage<string>(),start=BoundedCodexSession.start,sourceRequests=AuthorityRecords.prototype.sourceRequests;
+   let refusedNative='';
+   const trackTurn=t.mock.method(BoundedCodexSession,'start',async(options:Parameters<typeof start>[0])=>{
+     if(!options.directory.startsWith(join(prior.plan.operationRoot,'validation-correction/native')))
+       return start.call(BoundedCodexSession,options);
+     const beforeTurn=options.beforeTurn!;
+     return start.call(BoundedCodexSession,{...options,beforeTurn:()=>context.run(options.directory,beforeTurn)});
+   });
+   const editDuringOwner=t.mock.method(AuthorityRecords.prototype,'sourceRequests',function(this:AuthorityRecords,...args:Parameters<typeof sourceRequests>){
+     const refs=sourceRequests.apply(this,args),directory=context.getStore();
+     if(directory&&refs.length&&!refusedNative){
+       refusedNative=directory;
+       queueMicrotask(()=>{correctionIssueEdit='\nIssue edited during final Owner observation.';});
+     }
+     return refs;
+   });
+   const workspace=prior.plan.workspace,leasePath=join(workspace,'.git/tongxu-writer.json');
+   const oldLease=await readFile(leasePath),oldTrace=await readFile(f.trace);
+   try{
+     await correct();
+     let current=await state();
+     for(let i=0;i<1000&&current.controllerActive;i++){
+       await new Promise(resolve=>setTimeout(resolve,20));
+       current=await state();
+     }
+     assert.equal(current.controllerActive,false);
+     assert.equal(current.reason,'implementation_issue_source_changed');
+     assert.ok(refusedNative&&correctionIssueEdit);
+     const refusedWire=await readFile(join(refusedNative,'stdin.ndjson'));
+     const methods=refusedWire.toString().trim().split('\n').map(line=>JSON.parse(line).method);
+     assert.equal(methods.filter(method=>method==='account/rateLimits/read').length,2);
+     assert.equal(methods.includes('turn/start'),false);
+     assert.equal(await exists(join(refusedNative,'turn-1-intent.json')),false);
+     assert.deepEqual(await readFile(leasePath),oldLease);
+     const trace=await readFile(f.trace);
+     assert.deepEqual(trace.subarray(0,oldTrace.length),oldTrace);
+     assert.ok(trace.subarray(oldTrace.length).toString().trim().split('\n').filter(Boolean)
+       .every(line=>JSON.parse(line).kind!=='model-input'));
+     return {refusedNative,refusedWire};
+   }finally{trackTurn.mock.restore();editDuringOwner.mock.restore();correctionIssueEdit='';}
+ };
  if(direct){
-   assert.equal(fault,'preparation-large-file');
+   assert.ok(fault==='preparation-large-file'||fault==='project-development-failure');
    const {withAIPreferences}=await import('../../src/ai-settings.js');
    const workflow=await readCodingWorkflowSource(),id=randomUUID(),repo={id:1,nodeId:'R_FIRST',fullName:'fixture/reception',defaultHead:H,defaultBranch:'main'};
    const scope={account,repository:repo,generation:1} as ProjectChatScope;
-   const readIssue=async(number:number)=>({number,title:'Large work material',body:'Preserve trim/default; add optional fallback.'+existingPlan,
+   const readIssue=async(number:number)=>({number,title:'Original project work',body:'Preserve trim/default; add optional fallback.'+existingPlan+correctionIssueEdit,
      url:`https://github.com/${repo.fullName}/issues/${number}`,defaultHead:H});
    let controls:IssueImplementationControls|undefined;
    const work:ProjectWork=await ProjectWork.open({path:configPath,sha256:hash(canonical(config))},(_scope,number)=>readIssue(number),async()=>{},async()=>{
@@ -735,18 +825,51 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
    await work.prepare(scope,id,{goal});
    const {draft}=await until(v=>v.draft.stage==='prepared');
    assert.equal(draft.preparation?.preparationVersion,5);
-   assert.ok(draft.preparation?.proposal?.materialPaths.includes('large-validation.mjs'));
+   if(fault==='preparation-large-file')assert.ok(draft.preparation?.proposal?.materialPaths.includes('large-validation.mjs'));
    await withAIPreferences({revision:0,scope,roles:{verifier_impact:{tool:'kimi',executable:issuePeer!.binary,
      model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,role:'verifier_impact',
      project:{account:account.id,repository:repo.id,nodeId:repo.nodeId},catalogObservedAt:new Date().toISOString()}}},
      ()=>work.reviewIssue(scope,id,{issueBodySha256:draft.issue.bodySha256}));
    await until(v=>v.issueReview?.state==='returned'&&v.issueReview.approved);
    const request={version:draft.version,proposalSha256:hash(canonical(draft.preparation!.proposal))};
-   await assert.rejects(work.confirmation(scope,id,request),/project_work_file_not_readable/);
+   if(fault==='preparation-large-file')await assert.rejects(work.confirmation(scope,id,request),/project_work_file_not_readable/);
    const project={...request,projectDevelopment:true};
    const confirmation=await work.confirmation(scope,id,project);
    assert.ok('projectDevelopment' in confirmation&&confirmation.projectDevelopment);
    await work.start(scope,id,project,true);
+   if(fault==='project-development-failure'){
+     const failed=await until(v=>v.validationFailure?.eligible===true),catalog=JSON.parse(await readFile(failed.draft.catalog!.path,'utf8'));
+     const entry=catalog.entries[0],id=failed.draft.requestId,readState=async()=>{
+       const q=await QueueStore.open(entry.store);
+       try{return q.issueImplementations().state(entry.id,id);}finally{q.close();}
+     };
+     const prior=await readState();
+     const correct=()=>work.correctValidation(scope,failed.draft.id,id);
+     const {refusedNative,refusedWire}=await refuseLateCorrection(prior,correct,async()=>(await controls!.state())[0]!.requests[0]!);
+     const after=await readState();
+     assert.equal(after.validationCorrection,null);
+     assert.equal(after.operation,prior.operation);
+     assert.deepEqual(after.plan.resourceRequests,[]);
+     const boundary=join(refusedNative,'native-boundary-failure.json'),retained=boundary+'.held';
+     await rename(boundary,retained);
+     try{
+       const evidence=await controls!.validationState(entry.id,id);
+       assert.equal(evidence?.eligible,false);
+       assert.equal(evidence?.reason,'implementation_validation_bootstrap_unknown');
+     }
+     finally{await rename(retained,boundary);}
+     await correct();
+     const done=await until(v=>v.draft.stage==='delivered'),result=await readState();
+     assert.equal(result.operation,prior.operation);
+     assert.equal(result.requestSha256,prior.requestSha256);
+     assert.deepEqual(result.plan.resourceRequests,[]);
+     assert.equal(result.result.status,'completed');
+     assert.equal(done.execution!.reports[0]!.tests.passed,true);
+     assert.deepEqual(await readFile(join(refusedNative,'stdin.ndjson')),refusedWire);
+     const wire=(await readFile(join(result.validationCorrection.nativeDirectory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+     assert.equal(wire.filter(frame=>frame.method==='turn/start').length,1);
+     return;
+   }
    const done=await until(v=>v.draft.stage==='delivered'),report=done.execution!.reports[0]!;
    assert.equal(report.tests.passed,true);
    assert.equal(await git(f.objects,['rev-parse',report.H1+':large-validation.mjs']),await git(f.objects,['rev-parse',H+':large-validation.mjs']));
@@ -1304,6 +1427,9 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
    assert.deepEqual(await readFile(join(prior.plan.workspace,'.git/tongxu-writer.json')),oldLease);
    assert.deepEqual(await readFile(f.trace),oldTrace);
    const bootstrap=join(prior.plan.operationRoot,'validation-correction/native-bootstrap-failure.json'),failureBytes=await readFile(bootstrap);
+   const {refusedNative,refusedWire}=await refuseLateCorrection(prior,async()=>{
+     assert.equal((await correct()).status,202);
+   },async()=>(await detail()).execution.requests[0]);
    const complete=IssueImplementations.prototype.complete;
    let loseReceipt=true;
    t.mock.method(IssueImplementations.prototype,'complete',function(this:IssueImplementations,...args:Parameters<IssueImplementations['complete']>){
@@ -1344,6 +1470,9 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
    const current=store.issueImplementations().state(entry.id,failed.draft.requestId);store.close();
    assert.equal(current.plan.workspace,prior.plan.workspace);
    assert.equal(current.operation,prior.operation);
+   assert.deepEqual(await readFile(join(refusedNative,'stdin.ndjson')),refusedWire);
+   const correctionWire=(await readFile(join(current.validationCorrection.nativeDirectory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+   assert.equal(correctionWire.filter(frame=>frame.method==='turn/start').length,1);
    assert.notEqual(current.result.sessionId,prior.validationFailure.sessionId);
    const target={source:entry.id,requestId:current.id,task:current.task,operation:current.operation,requestSha256:current.requestSha256};
    const controls=await IssueImplementationControls.load(failed.draft.catalog.path,failed.draft.catalog.sha256,entry.repository,
@@ -2557,6 +2686,7 @@ test('first use normal HTTP receives the pending original result before its comp
 
 test('first use normal HTTP prepares two unconfigured works, preserves a missing-location draft, returns real branches and cold reads without duplicate inputs',t=>firstUseProjectWork(t));
 test('ordinary project work cold-corrects an actual failure in the same checkout without discarding its edits',t=>firstUseProjectWork(t,'project-development-failure'));
+test('validation correction refuses a late Issue edit and continues the original request after restoration',t=>firstUseProjectWork(t,'project-development-failure',true));
 test('ordinary project work reuses one Owner grant across independent A and B, stops only A, and implements a reviewed supplement after reopening',t=>firstUseProjectWork(t,'project-development'));
 test('fresh adopted unassociated Issue requires review before ordinary HTTP implementation',t=>firstUseProjectWork(t,'project-new-file-unreviewed'));
 test('normal sourced project preparation implements and tests a new-file-only proposal',t=>firstUseProjectWork(t,'project-new-file'));
@@ -4050,7 +4180,7 @@ for (const outcome of ['no_change', 'incomplete'] as const) test('historical sec
 
 
 test('fixed preparation environment uses no source mounts, binds original evidence and preserves stop/unknown',async t=>{
- const f=await fixture(t);fixtureRoots.get(t)!.push(f.root);const H='a'.repeat(40),T='b'.repeat(40),directory=join(f.root,'work-environment');
+ const f=await fixture(t,'',false);fixtureRoots.get(t)!.push(f.root);const H='a'.repeat(40),T='b'.repeat(40),directory=join(f.root,'work-environment');
  const observed=await prepareWorkEnvironment(docker,directory,H,T,{refresh:async()=>{},start:effect=>effect()});assert.equal(observed.sourceMounted,false);assert.equal(observed.networkAccess,false);assert.equal(observed.observed.workPresent,false);assert.equal(typeof observed.observed.childProcess,'boolean');assert.deepEqual(await readWorkEnvironment(directory,H,T),observed);
  const recordPath=join(directory,'capability/execution.json'),bytes=await readFile(recordPath),record=JSON.parse(bytes.toString());assert.deepEqual(record.paths,{});assert.ok(record.createArgs.includes('--network=none'));assert.equal(record.createArgs.includes('--mount'),false);assert.equal(record.binding.head,H);assert.equal(record.binding.tree,T);
  const proofPath=join(directory,'observation.json'),proofBytes=await readFile(proofPath),proof=JSON.parse(proofBytes.toString());
@@ -4359,34 +4489,61 @@ test('first input explicit continuation fresh checks original Issue, authority a
  }
 });
 
-test('final pre-turn Issue edit during resource lookup refuses input and recovers the original request',async t=>{
+for(const scenario of ['late-issue','before-handoff','connection-error','issue-definition','issue-owner','issue-executor',
+                       'dispatch-owner','dispatch-executor','issue-owner-stopped'] as const)
+test(scenario==='late-issue'?'final pre-turn Issue edit during resource lookup refuses input and recovers the original request':
+  'first-input source recovery '+scenario,async t=>{
  const f=await implementationEntry(t,true,'normal',false,true),id='late-issue-first-input';
  const executable=f.project.config.codexExecutable,program=await readFile(executable,'utf8');
  const read="tool('tongxu_read_file',{path:'src/index.mjs'});";
- assert.ok(program.includes(read));
- await writeFile(executable,program.replace(read,"finish({candidateH:context.candidate.H,decision:'no_change',report:'Observed original Issue.'});"));
+ const account="if(m.method==='account/read')result={account:{type:'chatgpt'}};",early=join(f.project.root,'early-account-failure');
+ assert.ok(program.includes(read)&&program.includes(account));
+ await writeFile(executable,program.replace(read,"finish({candidateH:context.candidate.H,decision:'no_change',report:'Observed original Issue.'});")
+   .replace(account,`if(m.method==='account/read'&&fs.existsSync(${JSON.stringify(early)})){emit({id:m.id,error:{code:-32603,message:'fixture account read failed'}});return;}\n`+account));
  const catalogSha256=hash(await readFile(f.catalogPath));
  const issue=await f.readIssue(),issueBody=join(f.project.root,'current-issue-body');
  await writeFile(issueBody,issue.body);
  const controls=await IssueImplementationControls.load(f.catalogPath,catalogSha256,f.entry.repository,
    async()=>({...issue,body:await readFile(issueBody,'utf8')}),async()=>{});
  t.after(()=>controls.drain());
+ if(scenario==='issue-definition')
+   t.mock.method(controls as unknown as {readableDefinition:()=>Promise<unknown>},'readableDefinition',async()=>({description:'Frozen fixture validation',readOnly:true}));
  await controls.prepare('implementation',{requestId:id,issueNumber:74});
  const records=f.messages.q.issueImplementations(),original=records.state('implementation',id);
+ const continueAndWait=async()=>{
+   await controls.continueFirstInput('implementation',id);
+   for(let attempt=0;attempt<1000;attempt++){
+     if(!(await controls.state())[0]!.requests[0]!.controllerActive)return;
+     await new Promise(resolve=>setTimeout(resolve,20));
+   }
+   assert.fail('first_input_continuation_did_not_end');
+ };
  const native=join(original.plan.operationRoot,'implementer');
  const resource=original.plan.resourceRequests[0]!;
+ const replacement=join(original.plan.operationRoot,'first-input','native');
+ const run=async(fault:string,directory:string,replace=false)=>{
  const child=`
 import assert from 'node:assert/strict';
 import {writeFileSync} from 'node:fs';
-import {readFile} from 'node:fs/promises';
+import {readFile,writeFile} from 'node:fs/promises';
 import {IssueImplementationControls} from ${JSON.stringify(new URL('../../src/issue-implementation-controls.js',import.meta.url).href)};
 import {ResourceRecords} from ${JSON.stringify(new URL('../../src/resource-store.js',import.meta.url).href)};
 import {LiveProcess} from ${JSON.stringify(new URL('../../src/live-process.js',import.meta.url).href)};
+import {RepairTools} from ${JSON.stringify(new URL('../../src/repair-workspace.js',import.meta.url).href)};
 const issue=${JSON.stringify(issue)},issueBody=${JSON.stringify(issueBody)};let armed=false,changed=false,reads=0;
+const fault=${JSON.stringify(fault)},directory=${JSON.stringify(directory)},owner=${JSON.stringify(f.owner.sourcePath)};
+const ownerBytes=await readFile(owner),handoff=RepairTools.prototype.handoff;
+if(fault==='owner')RepairTools.prototype.handoff=async function(...args){await handoff.apply(this,args);await writeFile(owner,'');changed=true;};
 const request=LiveProcess.prototype.request,status=ResourceRecords.prototype.status;
 LiveProcess.prototype.request=async function(method,...args){
  const result=await request.call(this,method,...args);
- if(this.directory===${JSON.stringify(native)}&&method==='account/rateLimits/read'&&++reads===2)armed=true;
+ if(this.directory===directory){
+  if(fault==='before-handoff'&&method==='thread/start'){await writeFile(issueBody,issue.body+' Edited before handoff.');changed=true;}
+  if(method==='account/rateLimits/read'&&++reads===2){
+   if(fault==='dispatch'){await this.close();changed=true;}
+   if(fault==='late-issue'||fault==='connection-error')armed=true;
+  }
+ }
  return result;
 };
 ResourceRecords.prototype.status=function(id){
@@ -4397,40 +4554,121 @@ ResourceRecords.prototype.status=function(id){
  return state;
 };
 const controls=await IssueImplementationControls.load(${JSON.stringify(f.catalogPath)},${JSON.stringify(catalogSha256)},
- ${JSON.stringify(f.entry.repository)},async()=>({...issue,body:await readFile(issueBody,'utf8')}),async()=>{});
+ ${JSON.stringify(f.entry.repository)},async()=>{
+  const body=await readFile(issueBody,'utf8');
+  if(fault==='connection-error'&&body!==issue.body)throw new Error('github_connection_unavailable');
+  return {...issue,body};
+ },async()=>{});
 try{
- await controls.begin('implementation',${JSON.stringify(id)});
+ await controls[${JSON.stringify(replace?'continueFirstInput':'begin')}]('implementation',${JSON.stringify(id)});
  for(let attempt=0;attempt<1000;attempt++){
    if(!(await controls.state())[0].requests[0].controllerActive)break;
    await new Promise(resolve=>setTimeout(resolve,20));
  }
- assert.equal(changed,true);
-}finally{await controls.drain();}
+ if(fault!=='executor')assert.equal(changed,true);
+}finally{await controls.drain();if(fault==='owner')await writeFile(owner,ownerBytes);}
 `;
  await exec(process.execPath,['--input-type=module','--eval',child],{timeout:30000});
+ };
+ const dispatch=scenario.startsWith('dispatch-');
+ const origin=dispatch?'dispatch':scenario==='before-handoff'||scenario==='connection-error'?scenario:'late-issue';
+ await run(origin,native);
  const wire=async(directory:string)=>(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
  const before=await wire(native);
  assert.equal(before.filter(frame=>frame.method==='turn/start').length,0);
- assert.equal(before.filter(frame=>frame.method==='account/rateLimits/read').length,2);
+ assert.equal(before.filter(frame=>frame.method==='account/rateLimits/read').length,origin==='before-handoff'?1:2);
  const refused=records.state('implementation',id);
- assert.equal(refused.reason,'implementation_issue_source_changed');
- assert.equal(refused.phase,'prepared');
+ assert.equal(refused.reason,dispatch?'executor_closed':origin==='connection-error'?'github_connection_unavailable':'implementation_issue_source_changed');
+ assert.equal(refused.phase,dispatch?'active_or_unknown':'prepared');
  assert.equal(refused.result,null);
- assert.equal(await exists(join(native,'turn-1-intent.json')),false);
+ assert.equal(await exists(join(native,'turn-1-intent.json')),dispatch);
  assert.equal(f.ledger!.state().claims.length,1);
  assert.equal(f.ledger!.state().settlements.length,0);
  assert.equal(f.messages.q.resources().status(resource).claimAttempts,1);
- assert.notEqual(await readFile(issueBody,'utf8'),issue.body);
+ if(!dispatch)assert.notEqual(await readFile(issueBody,'utf8'),issue.body);
+ if(scenario==='connection-error'){
+   const bound=records.firstSendCandidate('implementation',id).origin;
+   // This retry fails before making a new native attempt. Its new diagnostic
+   // must not replace the captured Issue-read failure that fixed the origin.
+   await continueAndWait();
+   assert.equal(records.state('implementation',id).reason,'implementation_issue_source_changed');
+   assert.deepEqual(records.firstSendCandidate('implementation',id).origin,bound);
+   assert.equal(await exists(replacement),false);
+ }
  await writeFile(issueBody,issue.body);
+ if(!dispatch){
+   const failure=join(original.plan.operationRoot,'failure.json'),bytes=await readFile(failure);
+   await writeFile(failure,Buffer.concat([bytes,Buffer.from('\n')]));
+   try{assert.equal((await controls.firstInputContinuation('implementation',id)).eligible,false);}
+   finally{await writeFile(failure,bytes);}
+ }
  assert.deepEqual(await controls.firstInputContinuation('implementation',id),{eligible:true});
- await controls.continueFirstInput('implementation',id);
- for(let attempt=0;attempt<1000&&(await controls.state())[0]!.requests[0]!.controllerActive;attempt++)await new Promise(resolve=>setTimeout(resolve,20));
+ const second=scenario.includes('owner')?'owner':scenario.includes('executor')?'executor':scenario==='issue-definition'?'late-issue':null;
+ let replacementWire:unknown;
+ if(second){
+   if(second==='executor')await writeFile(early,'return the fixture RPC failure');
+   if(scenario==='issue-definition'){
+     // Keep the definition supplied by the original controller when creating the checkpoint.
+     const request=LiveProcess.prototype.request;
+     let reads=0,armed=false;
+     const watch=t.mock.method(LiveProcess.prototype,'request',async function(this:LiveProcess,...args:Parameters<typeof request>){
+       const reply=await request.apply(this,args);
+       if(this.directory===replacement&&args[0]==='account/rateLimits/read'&&++reads===2)armed=true;
+       return reply;
+     });
+     const status=ResourceRecords.prototype.status;
+     const edit=t.mock.method(ResourceRecords.prototype,'status',function(this:ResourceRecords,id:string){
+       const result=status.call(this,id);
+       if(armed&&id===resource){armed=false;fsSync.writeFileSync(issueBody,issue.body+' Edited during replacement.');}
+       return result;
+     });
+     await continueAndWait();
+     watch.mock.restore();edit.mock.restore();
+   }else await run(second,replacement,true);
+   if(second==='executor')await rm(early);
+   const retry=records.state('implementation',id);
+   assert.equal(retry.reason,second==='owner'?'owner_original_source_unavailable':second==='executor'?'executor_rpc_error':'implementation_issue_source_changed');
+   assert.equal(retry.operation,original.operation);
+   assert.equal(retry.requestSha256,original.requestSha256);
+   assert.ok(retry.firstInputContinuation);
+   assert.equal(retry.result,null);
+   const attempted=await wire(replacement);
+   replacementWire=attempted;
+   assert.equal(attempted.filter(frame=>frame.method==='turn/start').length,0);
+   assert.equal(f.ledger!.state().claims.length,1);
+   assert.equal(f.ledger!.state().settlements.length,0);
+   await writeFile(issueBody,issue.body);
+   assert.deepEqual(await controls.firstInputContinuation('implementation',id),{eligible:true});
+   const possible=join(replacement,'turn-1-intent.json');
+   await writeFile(possible,'possible input');
+   assert.equal((await controls.firstInputContinuation('implementation',id)).eligible,false);
+   await continueAndWait();
+   assert.equal(records.state('implementation',id).result,null);
+   assert.deepEqual(await wire(replacement),attempted);
+   assert.equal(f.ledger!.state().claims.length,1);
+   assert.equal(f.ledger!.state().settlements.length,0);
+   await rm(possible);
+   if(scenario==='issue-owner-stopped'){
+     await controls.stop('implementation',id);
+     assert.equal((await controls.firstInputContinuation('implementation',id)).eligible,false);
+     await continueAndWait();
+     assert.equal(records.state('implementation',id).result,null);
+     assert.deepEqual(await wire(replacement),attempted);
+     return;
+   }
+ }
+ await continueAndWait();
  const completed=records.state('implementation',id);
  assert.equal(completed.result?.status,'no_change',completed.reason);
  assert.equal(completed.operation,original.operation);
  assert.equal(completed.requestSha256,original.requestSha256);
  assert.equal((await wire(completed.firstInputContinuation.nativeDirectory)).filter(frame=>frame.method==='turn/start').length,1);
  assert.deepEqual(await wire(native),before);
+ if(second){
+   const history=join(original.plan.operationRoot,'first-input-history'),[retired]=await readdir(history);
+   assert.ok(retired);
+   assert.deepEqual(await wire(join(history,retired,'native')),replacementWire);
+ }
  assert.equal(f.ledger!.state().claims.length,1);
  assert.equal(f.ledger!.state().settlements.length,1);
  assert.equal(f.messages.q.resources().status(resource).claimAttempts,1);

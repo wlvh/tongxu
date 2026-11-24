@@ -30,7 +30,7 @@ import type {ProjectContract,ProjectRequest} from './project-repair.js';
 import type {DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
 import type {PublishedHandoffLocation} from './formal-review-controls.js';
-import {assertFirstSendCurrent,readFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
+import {assertFirstSendCurrent,ImplementationIssueSourceError,readFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
 import {releaseWorkspace} from './repair-workspace.js';
 import {readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
@@ -286,7 +286,18 @@ export class IssueImplementationControls{
   private publicState(s:Row){return {sourceId:'implementation-'+hash(canonical([s.source,s.id])).slice(0,32),id:s.id,task:s.task,logicalOwner:s.logicalOwner,supplement:s.supplement,issue:s.issue,workflow:s.workflow,lastRecordedAt:s.lastRecordedAt,H0:s.H0,H1:s.result?.H1??null,phase:s.phase,reason:s.reason,...(s.readonlyFailureBlocked?{readonlyFailureBlocked:s.readonlyFailureBlocked}:{}),controllerActive:this.active.has(s.source+':'+s.id),status:s.result?.status??(s.validationFailure&&!s.validationCorrection?'validation_failed':null),stopped:s.stopped,hostEvidenceComplete:s.result?.hostEvidenceComplete===true,failureKind:s.result?.failureKind??null,completeCapture:s.result?.completeCapture===true||!!s.validationFailure};}
   async taskSources(){const sources:Array<{id:string;title:string;store:string;item:string}>=[];for(const entry of this.entries){const q=await QueueStore.open(entry.store);try{for(const state of q.issueImplementations().requests(entry.id)){if(q.issueImplementations().original(entry.id,state.id).continuation)continue;const definition=q.tasks().definition(state.task);if(definition.repository.toLowerCase()!==entry.repository.toLowerCase())throw new Error('implementation_project_binding_changed');sources.push({id:'implementation-'+hash(canonical([entry.id,state.id])).slice(0,32),title:'Issue #'+state.issue+' · '+definition.title,store:entry.store,item:state.task});}}finally{q.close();}}return sources;}
   async state(){return Promise.all(this.entries.map(async entry=>{const q=await QueueStore.open(entry.store);try{return {id:entry.id,requests:q.issueImplementations().requests(entry.id).map(s=>this.publicState(s))};}finally{q.close();}}));}
-  async firstInputContinuation(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{if(this.active.has(id+':'+requestId))throw new Error('implementation_original_controller_active_or_unknown');const candidate=q.issueImplementations().firstSendCandidate(id,requestId);await readFirstSendProof(candidate.plan,candidate.origin,true,candidate.checkpoint,undefined,candidate.retired);return {eligible:true};}catch(e){return {eligible:false,reason:e instanceof Error?e.message:'implementation_first_send_unknown'};}finally{q.close();}}
+  async firstInputContinuation(id:string,requestId:string){
+    const entry=this.entry(id),q=await QueueStore.open(entry.store);
+    try{
+      if(this.active.has(id+':'+requestId))throw new Error('implementation_original_controller_active_or_unknown');
+      const candidate=q.issueImplementations().firstSendCandidate(id,requestId);
+      const definition='dispatchEvent' in candidate.origin?undefined:
+        await this.readableDefinition(entry,q.issueImplementations().state(id,requestId),undefined,false);
+      await readFirstSendProof(candidate.plan,candidate.origin,true,candidate.checkpoint,definition,candidate.retired);
+      return {eligible:true};
+    }catch(e){return {eligible:false,reason:e instanceof Error?e.message:'implementation_first_send_unknown'};}
+    finally{q.close();}
+  }
   async continueFirstInput(id:string,requestId:string){return this.beginSelected(id,requestId,true);}
   async begin(id:string,requestId:string){return this.beginSelected(id,requestId,false);}
   private async beginSelected(id:string,requestId:string,firstSend:boolean){
@@ -311,11 +322,7 @@ export class IssueImplementationControls{
           const review=await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair);
           if(canonical(review)!==canonical(continuation.amendment))throw new Error('project_supplement_review_binding_changed');
         }
-        const refreshIssue=async()=>{
-          const issue=await this.read(original.issue);
-          if(issue.number!==fixed.request.issue.number||hash(issue.body)!==fixed.request.issue.bodySha256)
-            throw new Error('implementation_issue_source_changed');
-        };
+        const refreshIssue=()=>this.refreshIssue(fixed.request.issue);
         const refresh=async()=>{
           if(this.retired.has(id))throw new Error('implementation_stopped');
           if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify();await refreshIssue();
@@ -363,7 +370,19 @@ export class IssueImplementationControls{
         for(const resource of fixed.resourceRequests as string[])await resourceAction(entry.store,resource,'record-result','implementer');
         return state;
       });
-    }catch(error){q.issueImplementations().problem(id,requestId,error instanceof Error?error.message:'implementation_unknown');throw error;}finally{handoff?.close();q.close();}
+    }catch(error){
+      q.issueImplementations().problem(id,requestId,error instanceof Error?error.message:'implementation_unknown',
+        error instanceof ImplementationIssueSourceError?error.originalFailureSha256:undefined);
+      throw error;
+    }finally{handoff?.close();q.close();}
+  }
+  private async refreshIssue(expected:ImplementationRequest['issue']){
+    const issue=await this.read(expected.number).catch(error=>{
+      if(error instanceof Error&&error.message==='github_connection_unavailable')throw new ImplementationIssueSourceError(error.message);
+      throw error;
+    });
+    if(issue.number!==expected.number||hash(issue.body)!==expected.bodySha256)
+      throw new ImplementationIssueSourceError('implementation_issue_source_changed');
   }
   private async persistValidationFailure(q:QueueStore,id:string,requestId:string,p:ValidationFailureProof){
     const path=join(p.record.operationRoot,'validation-failure.json'),bytes=canonical(p.record);try{await writeFile(path,bytes,{flag:'wx',mode:0o600});}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(path,32*1024*1024)).toString()!==bytes)throw e;}q.issueImplementations().recordValidationFailure(id,requestId,p);
@@ -453,14 +472,18 @@ export class IssueImplementationControls{
       return {...await workValidationDefinition(entry,original),supplement:{...amendment.validation,requirementSha256:amendment.inputSha256,readOnly:true}};
     }finally{q.close();}
   }
-  private async readableDefinition(entry:Entry,state:Row,observations:OwnerObservation[],required:boolean){
+  private async readableDefinition(entry:Entry,state:Row,observations:OwnerObservation[]|undefined,required:boolean){
     if(!entry.workRequestId){if(required)throw new Error('work_validation_definition_not_product_work');return undefined;}
     const d=await this.validationDefinition(entry,state);
     if(definitionScopeAllows(state.plan.request,d))return d;
     const q=await QueueStore.open(entry.store);try{
       const root=state.plan.request.continuation?q.issueImplementations().state(entry.id,entry.workRequestId!):state,ref=root.definitionConsent;if(!ref){if(required)throw new Error('work_validation_material_consent_required');return undefined;}
       const contents=q.authority().baselineContents(ref.baseline),expected=definitionConsentContents(d);if(contents.adoption!==d.adoption||contents.material.some(m=>m.text!==expected[m.role as keyof typeof expected]))throw new Error('work_validation_material_consent_changed');
-      q.authority().adoptionBaseline(d.adoption,observations);q.authority().acceptedBaseline(ref.baseline,contents.material.map(({name,sha256})=>({name,sha256})),observations);return {...d,materialConsent:ref.baseline};
+      if(observations){
+        q.authority().adoptionBaseline(d.adoption,observations);
+        q.authority().acceptedBaseline(ref.baseline,contents.material.map(({name,sha256})=>({name,sha256})),observations);
+      }else q.authority().inspectRecordedDecision(ref.baseline);
+      return {...d,materialConsent:ref.baseline};
     }finally{q.close();}
   }
   async validationRequest(id:string,rootId:string,expected?:string){
@@ -551,7 +574,8 @@ export class IssueImplementationControls{
       const request=current.plan.request as ImplementationRequest,continuation=request.continuation;
       handoff=await this.openPublishedHandoff(q,request);
       if(continuation?.amendment&&canonical(await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair))!==canonical(continuation.amendment))throw new Error('project_supplement_review_binding_changed');
-      const refresh=async()=>{if(!this.accepting)throw new Error('implementation_controller_closing');await this.catalog();if(current.plan.catalogSha256!==this.catalogHash(id))throw new Error('implementation_original_catalog_changed');await this.verify();if(hash((await this.read(current.issue)).body)!==request.issue.bodySha256)throw new Error('implementation_issue_source_changed');
+      const refreshIssue=()=>this.refreshIssue(request.issue);
+      const refresh=async()=>{if(!this.accepting)throw new Error('implementation_controller_closing');await this.catalog();if(current.plan.catalogSha256!==this.catalogHash(id))throw new Error('implementation_original_catalog_changed');await this.verify();await refreshIssue();
         if(continuation)await this.checkSupplementPredecessor(entry,request);
         const a=q.authority(),profile=a.configuration().profile,refs=new Map<string,ReturnType<typeof a.sourceRequests>[number]>(),s=q.issueImplementations().state(id,requestId);for(const auth of [...Object.values(current.plan.authorization),...(s.definitionConsent?[s.definitionConsent.baseline]:[])] as string[])for(const r of a.sourceRequests(auth))refs.set(r.proposalSha256,r);
         const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];for(const r of refs.values())observations.push(await readOwnerSource(profile,r.proposalSha256,r.commentId,join(root,r.proposalSha256)));q.issueImplementations().check(id,requestId,observations);
@@ -562,7 +586,7 @@ export class IssueImplementationControls{
       const nativeDirectory=join(directory,retry?'native-retry-'+randomUUID():'native');
       const ref={failureSha256:hash(canonical(p.record)),inputSha256:hash(input),definition:definition!,nativeDirectory};
       q.issueImplementations().problem(id,requestId,'');
-      const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{refresh,dispatchGate:handoff?.dispatch,unsent:()=>{},check:(effect,shared)=>{if(!this.accepting)throw new Error('implementation_controller_closing');this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{
+      const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{refresh,refreshIssue,dispatchGate:handoff?.dispatch,unsent:()=>{},check:(effect,shared)=>{if(!this.accepting)throw new Error('implementation_controller_closing');this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{
         q.issueImplementations().reserveValidationCorrection(id,requestId,p,input,definition!,nativeDirectory,observations);
       }},async()=>{
         await checkValidationWorkspace(p,true);await refresh();

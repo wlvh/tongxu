@@ -26,8 +26,15 @@ import {boundedConfigWarning} from './project-work-current.js';
 import type {RepairPlan} from './repair.js';
 type Row=Record<string,any>;
 export type FirstSendProof={record:Row;input:string;baseline:Row|null;manifest:Row;lease:Lease;currentLease:Lease|null;released:boolean;retired:Record<string,string>};
-export type FirstSendOrigin={dispatchEvent:number}|{ownerSourceFailureEvent:number}|{issueSourceFailureEvent:number};
-type FirstSendSourceFailure='owner_original_source_unavailable'|'implementation_issue_source_changed';
+const issueReadUnavailable='github_connection_unavailable';
+type IssueSourceFailure='implementation_issue_source_changed'|typeof issueReadUnavailable;
+type FirstSendSourceFailure='owner_original_source_unavailable'|IssueSourceFailure;
+export type FirstSendOrigin={dispatchEvent:number}|{ownerSourceFailureEvent:number}|
+  {issueSourceFailureEvent:number;issueReadUnavailable?:true;issueFailureSha256?:string};
+export class ImplementationIssueSourceError extends Error {
+  originalFailureSha256?:string;
+  constructor(readonly reason:IssueSourceFailure){super(reason);}
+}
 const issued=new WeakMap<object,string>();
 const intentSnapshots=new WeakMap<FirstSendProof,{plan:RepairPlan;initial:Tree;index:string;nativePid:number;ownController:boolean;allowed:string[];nativeNames:string[];cleanupFiles:Record<string,string>;pending?:{path:string;archive:string};retiredRoot:string}>();
 const exec=promisify(execFile),readGit=async(workspace:string,args:string[])=>(await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:8*1024*1024})).stdout.trim();
@@ -156,10 +163,8 @@ async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:
   if(hasIntent||sourceFailure&&hasHandoff)
     await checkFirstSendHandoff(handoffPath,binding.sessionId,grant,lease,initial);
   if(sourceFailure){
-    // The final Issue check follows both handoff and the per-turn usage read.
-    // An earlier source error alone cannot prove a late, unsent refusal.
-    if(sourceFailure==='implementation_issue_source_changed'&&(!hasHandoff||!freshUsage)||
-       canonical(await json(failurePath))!==canonical({reason:sourceFailure,originalFilesPreserved:true,automaticRetry:false})||
+    if(canonical(await json(failurePath))!==canonical({reason:sourceFailure,originalFilesPreserved:true,automaticRetry:false,
+       ...(sourceFailure===issueReadUnavailable?{issueReadUnavailable:true}:{})})||
        (hasHandoff?canonical(await read('native-boundary-failure.json'))!==canonical({reason:sourceFailure,stage:'turn_rejected',turnIds:[]})
          :freshUsage||nativeNames.includes('native-boundary-failure.json')))
       throw new Error('implementation_first_send_operation_not_metadata');
@@ -205,11 +210,11 @@ async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:
 }
 
 async function readUnsentReplacement(fixed:Row,plan:RepairPlan,initial:Tree,manifest:Row,grant:Row,
-  lease:Lease,directory:string,definition:unknown,allowLegacy:boolean,ownController:boolean){
+  lease:Lease,directory:string,definition:unknown,ownController:boolean){
   const native=join(directory,'native'),cwd=join(fixed.operationRoot,'first-input/native/workspace');
   const failure=join(directory,'failure.json'),handoff=join(fixed.operationRoot,'handoff-'+lease.generation+'-1.json');
   const reason=(await json(failure)).reason;
-  if(!controllerEnded(lease,reason==='implementation_issue_source_changed'&&ownController)||
+  if(!controllerEnded(lease,(reason==='implementation_issue_source_changed'||reason===issueReadUnavailable)&&ownController)||
      canonical((await readdir(directory)).sort())!==canonical(['failure.json','native']))
     throw new Error('implementation_first_send_checkpoint_changed');
   const files:Record<string,string>={};
@@ -220,11 +225,11 @@ async function readUnsentReplacement(fixed:Row,plan:RepairPlan,initial:Tree,mani
     if((bytes+=file.length)>8*1024*1024)throw new Error('implementation_first_send_evidence_limit');
     files['native/'+name]=hash(file);
   }
-  if(reason==='implementation_issue_source_changed'||allowLegacy&&reason==='owner_original_source_unavailable'){
+  if(reason==='implementation_issue_source_changed'||reason===issueReadUnavailable||reason==='owner_original_source_unavailable'){
     await readUnsentThread(fixed,plan,initial,manifest,grant,lease,native,cwd,handoff,failure,false,reason,null,null,definition);
   }else{
     const required=['capture-status.json','executable.json','exit.json','expected-requests.json','launch.json','process.json','stderr.txt','stdin.ndjson','stdout.ndjson'];
-    if(!allowLegacy||reason!=='executor_rpc_error'||await exists(handoff)||
+    if(reason!=='executor_rpc_error'||await exists(handoff)||
        Object.keys(files).some(name=>!required.includes(name.slice('native/'.length))&&name!=='native/tool-host.json')||
        required.some(name=>!Object.hasOwn(files,'native/'+name))||
        canonical(await json(failure))!==canonical({reason,originalFilesPreserved:true,automaticRetry:false}))
@@ -305,7 +310,8 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   const hasIntent=await exists(join(native,'turn-1-intent.json'));
   const ownerFailure='ownerSourceFailureEvent' in origin;
   const issueFailure='issueSourceFailureEvent' in origin;
-  const sourceFailure=ownerFailure?'owner_original_source_unavailable':issueFailure?'implementation_issue_source_changed':undefined;
+  const sourceFailure=ownerFailure?'owner_original_source_unavailable':
+    'issueSourceFailureEvent' in origin?(origin.issueReadUnavailable?issueReadUnavailable:'implementation_issue_source_changed'):undefined;
   if(sourceFailure&&hasIntent||ownerFailure&&(!fixed.request.workspaceRequest.projectFiles||fixed.request.continuation))
     throw new Error('implementation_first_send_operation_not_metadata');
   const fenced=hasIntent||!!sourceFailure,ownsOriginal=(hasIntent||issueFailure)&&ownController;
@@ -372,7 +378,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   const observeAttempt=async(name:string,directory:string)=>{
     const next=successors.get(name);
     if(!next)throw new Error('implementation_first_send_checkpoint_changed');
-    const files=await readUnsentReplacement(fixed,plan,initial,manifest,grant,next,directory,validationDefinition,ownerFailure,ownController);
+    const files=await readUnsentReplacement(fixed,plan,initial,manifest,grant,next,directory,validationDefinition,ownController);
     for(const [file,sha] of Object.entries(files))retired['operation/first-input-history/'+name+'/'+file]=sha;
     const handoff='handoff-'+name+'-1.json',path=join(op,handoff);
     if(await exists(path)){retainedHandoffs.push(handoff);retired['operation/'+handoff]=hash(await regular(path));}
@@ -397,6 +403,8 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
   const seal=async(dir:string)=>{for(const e of await readdir(dir,{withFileTypes:true})){if(dir===root&&e.name==='workspace')continue;const path=join(dir,e.name);if(e.isSymbolicLink())throw new Error('implementation_first_send_unsafe_evidence');if(checkpoint&&(path===history||path===followup||path===retiredRoot||Object.hasOwn(retired,path.slice(root.length+1))))continue;if(e.isDirectory())await seal(path);else{const b=await regular(path,24*1024*1024);total+=b.length;if(total>48*1024*1024)throw new Error('implementation_first_send_evidence_limit');files[path.slice(root.length+1)]=hash(b);}}};await seal(root);
   const cwd=join(native,'workspace'),{input,nativeNames,nativePid}=await readUnsentThread(fixed,plan,initial,manifest,grant,lease,
     native,cwd,join(op,handoffName),join(op,'failure.json'),hasIntent,sourceFailure,data.baseline,data.input,validationDefinition);
+  if('issueSourceFailureEvent' in origin&&origin.issueFailureSha256&&
+     origin.issueFailureSha256!==files['operation/failure.json'])throw new Error('implementation_first_send_original_changed');
   if(await readGit(plan.workspace,['rev-parse','HEAD'])!==plan.candidate.H||await readGit(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored'])||treeHash(await tree(plan.workspace,true))!==treeHash(initial))throw new Error('implementation_first_send_source_changed');
   const view=plan.project!.materialView;
   await checkRepairIndex(plan.workspace,op,[],initial,view?{materialView:view,materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]}:undefined,true);

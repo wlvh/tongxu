@@ -123,18 +123,22 @@ export class IssueImplementations {
     const ownerFailure=allowOwnerFailure&&!dispatches.length&&f.request.workspaceRequest.projectFiles&&!f.request.continuation&&
       f.events.findLast(e=>e.kind==='issue_implementation_problem'&&e.data.reason==='owner_original_source_unavailable'&&
         (!checkpoint||checkpoint.proof.ownerSourceFailureEvent===e.id));
-    const issueFailure=!dispatches.length&&f.events.findLast(e=>e.kind==='issue_implementation_problem'&&
-      e.data.reason==='implementation_issue_source_changed'&&(!checkpoint||checkpoint.proof.issueSourceFailureEvent===e.id));
+    const issueFailures=dispatches.length?[]:f.events.filter(e=>e.kind==='issue_implementation_problem'&&
+      (e.data.reason==='implementation_issue_source_changed'||e.data.reason==='github_connection_unavailable'&&e.data.issueFailureSha256)&&
+      (!checkpoint||checkpoint.proof.issueSourceFailureEvent===e.id));
+    const issueFailure=issueFailures.find(e=>e.data.issueFailureSha256)??issueFailures.at(-1);
     if(f.terminal||f.events.some(e=>['issue_implementation_stopped','issue_implementation_first_input_dispatch'].includes(e.kind))||
        !f.selected||dispatches.length!==1&&!ownerFailure&&!issueFailure)throw new Error('implementation_first_send_not_available');
     const origin:FirstSendOrigin=ownerFailure?{ownerSourceFailureEvent:ownerFailure.id}:
-      issueFailure?{issueSourceFailureEvent:issueFailure.id}:{dispatchEvent:dispatches[0]!.id};
+      issueFailure?{issueSourceFailureEvent:issueFailure.id,
+        ...(issueFailure.data.reason==='github_connection_unavailable'?{issueReadUnavailable:true as const}:{}),
+        ...(issueFailure.data.issueFailureSha256?{issueFailureSha256:issueFailure.data.issueFailureSha256}:{})}:{dispatchEvent:dispatches[0]!.id};
     return {origin,operation:f.selected.operation,plan:f.selected.plan,checkpoint,retired:this.retiredFirstInput(f.events,checkpoint)};
   }
   firstInput(source:string,id:string,proof:FirstSendProof,observations:OwnerObservation[]){return this.transaction(()=>{
     const record=requireFirstSendProof(proof),candidate=this.firstSendCandidate(source,id,!!record.ownerSourceFailureEvent),f=this.fixed(source,id);
-    const origin=['ownerSourceFailureEvent','issueSourceFailureEvent','dispatchEvent'].every(key=>
-      record[key]===(candidate.origin as Record<string,number>)[key]);
+    const origin=['ownerSourceFailureEvent','issueSourceFailureEvent','dispatchEvent','issueReadUnavailable','issueFailureSha256'].every(key=>
+      record[key]===(candidate.origin as Record<string,unknown>)[key]);
     if(!origin||f.registered.requestSha256!==record.requestSha256||candidate.plan.sha256!==record.planSha256||candidate.plan.operationRoot!==record.operationRoot)throw new Error('implementation_first_send_binding_changed');
     this.checkValue(source,id,observations);
     const guard=candidate.checkpoint?candidate.checkpoint.replacementDispatchGuard:'v1';
@@ -255,7 +259,11 @@ export class IssueImplementations {
     }
   });}
   stop(source:string,id:string){return this.transaction(()=>{const f=this.fixed(source,id);if(!f.terminal&&!f.events.some(e=>e.kind==='issue_implementation_stopped'))this.event('stopped',this.key(source,id),{operation:f.selected?.operation??null,existingFilesRetained:true,newModelRequests:0});return this.state(source,id);});}
-  problem(source:string,id:string,reason:string){return this.transaction(()=>{this.fixed(source,id);this.event('problem',this.key(source,id),{reason:reason.slice(0,256)});return this.state(source,id);});}
+  problem(source:string,id:string,reason:string,issueFailureSha256?:string){return this.transaction(()=>{
+    this.fixed(source,id);
+    this.event('problem',this.key(source,id),{reason:reason.slice(0,256),...(issueFailureSha256?{issueFailureSha256}:{})});
+    return this.state(source,id);
+  });}
   private operation(id:string){const row=this.db.prepare('SELECT result FROM operations WHERE id=?').get(id) as Row|undefined,value=row&&JSON.parse(row.result??'null')?.implementation;if(!value||this.bytes(value.recordSha256).toString()!==canonical(Object.fromEntries(Object.entries(value).filter(([key])=>key!=='recordSha256'))))throw new Error('implementation_operation_changed');return value;}
   /** A proven no-change result retains its original packet and operation.
    * Admit the original readonly message consumer without changing that result,

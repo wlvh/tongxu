@@ -213,13 +213,25 @@ export async function checkCorrectionBootstraps(operation:string){
   if(file.isFile()&&/^native(?:-retry-[a-f0-9-]{36})?-bootstrap-failure\.json$/.test(file.name))continue;
   if(!file.isDirectory()||!validValidationCorrectionDirectory(operation,path))throw new Error('implementation_validation_bootstrap_unknown');
   const names=await readdir(path);
-  if(names.some(name=>/^(turn-\d+-final\.json$|completed\.json$|tool-host-)/.test(name)))throw new Error('implementation_validation_bootstrap_unknown');
+  if(names.some(name=>/^(turn-\d+-final\.json$|completed\.json$|tool-host-|native-tool-transports\.json$|capture-failure\.json$)/.test(name)))
+   throw new Error('implementation_validation_bootstrap_unknown');
   if(!names.includes('launch.json')){
    if(names.some(name=>['process.json','stdin.ndjson','stdout.ndjson','exit.json'].includes(name)))throw new Error('implementation_validation_bootstrap_unknown');
    continue;
   }
   const process=await json(join(path,'process.json')),exit=await json(join(path,'exit.json')),capture=await json(join(path,'capture-status.json'));
-  if(process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||!Number.isFinite(Date.parse(exit.at)))throw new Error('implementation_validation_bootstrap_unknown');
+  if(process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||!Number.isFinite(Date.parse(exit.at))||
+     capture.status!=='complete'||capture.failure!==null)throw new Error('implementation_validation_bootstrap_unknown');
+  const boundary=names.includes('native-boundary-failure.json')?await json(join(path,'native-boundary-failure.json')):null;
+  const refusalPath=path+'-bootstrap-failure.json',refusal=await exists(refusalPath)?await json(refusalPath):null;
+  const sourceFailure=[boundary?.reason,refusal?.reason].find(reason=>
+   reason==='implementation_issue_source_changed'||reason==='github_connection_unavailable');
+  if(sourceFailure&&(exit.code!==0||exit.signal!==null||
+     canonical(boundary)!==canonical({reason:sourceFailure,stage:'turn_rejected',turnIds:[]})||
+     canonical(refusal)!==canonical({reason:sourceFailure,automaticRetry:false,originalFilesPreserved:true})||
+     names.some(name=>name==='inputs.json'||name.startsWith('turn-')))){
+   throw new Error('implementation_validation_bootstrap_unknown');
+  }
   for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt']){
    const wire=await regular(join(path,name),16*1024*1024);
    if(hash(wire)!==capture.files?.[name]||name!=='stderr.txt'&&wire.toString().split('\n').filter(Boolean).some(line=>{

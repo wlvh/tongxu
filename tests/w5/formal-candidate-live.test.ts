@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {existsSync,readFileSync} from 'node:fs';
 import {ResourceRecords} from '../../src/resource-store.js';
 import {resourceRequestHash} from '../../src/resource-contract.js';
 import {resourceAction} from '../../src/resource-claims.js';
@@ -311,8 +311,8 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       ['not_started','removed',undefined,'formal_candidate_no_longer_current']);
   });
 
-  for(const material of ['PR','Issue'] as const)for(const boundary of ['owner','resource','PR source'] as const)for(const afterProbe of [false,true]){
-  if(material==='PR'&&boundary==='PR source')continue;
+  for(const material of ['PR','Issue'] as const)for(const boundary of ['owner','resource','PR source','Issue source'] as const)for(const afterProbe of [false,true]){
+  if(material==='PR'&&boundary==='PR source'||material==='Issue'&&boundary==='Issue source')continue;
   for(const forceTimeout of material==='PR'&&boundary==='resource'&&afterProbe?[false,true]:[false])
   test('verifier refuses '+material+' edits during late '+boundary+' lookup; afterProbe='+afterProbe+(forceTimeout?' after first capability timeout recovery':''),async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
@@ -350,13 +350,10 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       if(material==='Issue'){
         editIssue();
         const path='repos/fixture/reception/issues/72';
-        const state=JSON.parse(readFileSync(source.statePath,'utf8'));
-        state.related[path].body+='\nEdited Issue only.';
-        writeFileSync(source.statePath,JSON.stringify(state));
+        source.update(state=>{state.related[path].body+='\nEdited Issue only.';});
       }
       else{
-        const state=JSON.parse(readFileSync(source.statePath,'utf8'));
-        writeFileSync(source.statePath,JSON.stringify({...state,body:state.body+'\nEdited during '+boundary+' lookup.'}));
+        source.update(state=>{state.body+='\nEdited during '+boundary+' lookup.';});
       }
       changed=true;
     };
@@ -369,9 +366,17 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     });
     else {
       const request=PublicationHttp.prototype.request;
+      let prCaptured!:()=>void,targetReads=0;
+      const completedPr=new Promise<void>(resolve=>{prCaptured=resolve;});
       t.mock.method(PublicationHttp.prototype,'request',async function(this:PublicationHttp,...args:Parameters<typeof request>){
         const response=await request.apply(this,args);
-        if(args[1]==='repos/fixture/reception/pulls/1'&&response.directory.includes('/before-docker-'))change();
+        if(!response.directory.includes('/before-docker-')||starts()!==baseline+Number(afterProbe))return response;
+        if(boundary==='Issue source'&&args[1].startsWith('repos/fixture/reception/git/ref/heads/')&&++targetReads===2)prCaptured();
+        const endpoint=boundary==='PR source'?'pulls/1':'issues/72';
+        if(args[1]==='repos/fixture/reception/'+endpoint){
+          if(boundary==='Issue source')await completedPr;
+          change();
+        }
         return response;
       });
     }
