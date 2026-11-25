@@ -298,6 +298,7 @@ export class IssueImplementations {
     const reserved=this.fixed(source,id).events.find(e=>e.kind==='issue_implementation_validation_correction');
     if(!reserved||canonical(reserved.data)!==canonical(ref))throw new Error('implementation_validation_binding_changed');
     this.checkCorrectionBootstrapForSend(source,id,proof,ref);
+    assertValidationClosure(proof);
   }
   complete(source:string,id:string,result:Row){return this.transaction(()=>{
     const f=this.fixed(source,id);if(f.terminal){if(f.terminal.resultSha256!==hash(canonical(result)))throw new Error('implementation_terminal_is_fixed');return this.state(source,id);}

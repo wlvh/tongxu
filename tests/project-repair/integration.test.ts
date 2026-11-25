@@ -550,7 +550,8 @@ function readonlyImplementationFixture(code:string,fault:string){
  return code;
 }
 
-async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:'billing-read'|'after-registration'){
+type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration';
+async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary){
  const projectReadonly=fault==='readonly-project-restart';
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
@@ -929,43 +930,73 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
      const boundary=join(refusedNative,'native-boundary-failure.json'),bootstrap=refusedNative+'-bootstrap-failure.json';
      const correctionRoot=dirname(refusedNative),leasePath=join(prior.plan.workspace,'.git/tongxu-writer.json');
      const lease=await readFile(leasePath),originalAttempts=(await readdir(correctionRoot)).sort();
-     if(correctionBoundary==='after-registration'){
+     if(correctionBoundary==='after-registration'||correctionBoundary==='failure-after-registration'||correctionBoundary==='workspace-after-registration'){
        const reserve=IssueImplementations.prototype.reserveValidationCorrection,held=join(f.root,'held-after-registration');
+       const failurePath=join(prior.plan.operationRoot,'failure.json');
+       const refusal=await readFile(boundary),failure=await readFile(failurePath);
+       assert.equal(hash(failure),prior.validationFailure.files[failurePath]);
+       const workspaceChanged=correctionBoundary==='workspace-after-registration';
+       const target=workspaceChanged?join(prior.plan.workspace,'src/normalize.mjs'):
+         correctionBoundary==='failure-after-registration'?failurePath:boundary;
+       const original=await readFile(target);
+       const changed=Buffer.concat([original,Buffer.from('\n// workspace changed after registration\n')]);
+       const expectedReason=workspaceChanged?/^implementation_validation_tree_changed$/:
+         correctionBoundary==='failure-after-registration'?/ENOENT.*failure\.json/:/^implementation_validation_bootstrap_unknown$/;
        const trace=await readFile(f.trace);
        let reserved:ReturnType<typeof reserve>|undefined;
        const invalidate=t.mock.method(IssueImplementations.prototype,'reserveValidationCorrection',
          function(this:IssueImplementations,...args:Parameters<typeof reserve>){
            reserved=reserve.apply(this,args);
-           fsSync.renameSync(boundary,held);
+           if(workspaceChanged)fsSync.writeFileSync(target,changed);
+           else fsSync.renameSync(target,held);
            return reserved;
          });
-       let refused;
+       let refused,wire:string,intent:Buffer;
        try{
          await correct();
          await until(v=>reserved&&v.execution?.requests[0]?.controllerActive===false);
          assert.ok(reserved);
-         assert.equal(await exists(boundary),false);
-         const wire=await readFile(join(reserved.nativeDirectory,'stdin.ndjson'),'utf8');
-         assert.equal(wire.trim().split('\n').map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start').length,0);
-         assert.equal(JSON.parse(await readFile(join(reserved.nativeDirectory,'turn-1-intent.json'),'utf8')).status,'send_registered');
+         if(workspaceChanged)assert.deepEqual(await readFile(target),changed);
+         else assert.equal(await exists(target),false);
+         if(target!==boundary)assert.deepEqual(await readFile(boundary),refusal);
+         if(target!==failurePath)assert.deepEqual(await readFile(failurePath),failure);
+         wire=await readFile(join(reserved.nativeDirectory,'stdin.ndjson'),'utf8');
+         const turns=wire.trim().split('\n').map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start').length;
+         const delta=(await readFile(f.trace)).subarray(trace.length).toString().trim().split('\n').filter(Boolean);
+         const inputs=delta.filter(line=>JSON.parse(line).kind==='model-input').length;
+         t.diagnostic(`After send registration (${correctionBoundary}): ${turns} turn/start, ${inputs} fixture inputs`);
+         assert.equal(turns,0);
+         assert.equal(inputs,0);
+         intent=await readFile(join(reserved.nativeDirectory,'turn-1-intent.json'));
+         assert.equal(JSON.parse(intent.toString()).status,'send_registered');
          refused=await readState();
-         assert.equal(refused.reason,'implementation_validation_bootstrap_unknown');
+         assert.match(refused.reason,expectedReason);
          assert.deepEqual(refused.validationCorrection,reserved);
+         assert.deepEqual(refused.validationFailure,prior.validationFailure);
          assert.equal(refused.result,null);
          assert.equal(refused.operation,prior.operation);
+         assert.equal(refused.requestSha256,prior.requestSha256);
          assert.deepEqual(refused.plan.resourceRequests,prior.plan.resourceRequests);
          assert.deepEqual(await readFile(leasePath),lease);
        }finally{
          invalidate.mock.restore();
-         if(await exists(held))await rename(held,boundary);
+         if(reserved&&workspaceChanged)await writeFile(target,original);
+         if(await exists(held))await rename(held,target);
        }
-       // Restoring a previous original alone cannot reopen a committed send intent.
+       assert.deepEqual(await readFile(target),original);
+       // Exact restoration cannot reopen a committed send intent.
        const retained=(await readdir(correctionRoot)).sort();
        await correct();
        await until(v=>v.execution?.requests[0]?.controllerActive===false&&v.execution.requests[0]?.reason==='implementation_validation_correction_consumed');
-       assert.deepEqual((await readState()).validationCorrection,refused.validationCorrection);
+       const retried=await readState();
+       assert.deepEqual(retried.validationCorrection,refused.validationCorrection);
+       assert.deepEqual(retried.validationFailure,prior.validationFailure);
+       assert.equal(retried.result,null);
        assert.deepEqual((await readdir(correctionRoot)).sort(),retained);
+       assert.deepEqual(await readFile(join(reserved.nativeDirectory,'turn-1-intent.json')),intent);
+       assert.equal(await readFile(join(reserved.nativeDirectory,'stdin.ndjson'),'utf8'),wire);
        assert.deepEqual(await readFile(join(refusedNative,'stdin.ndjson')),refusedWire);
+       assert.deepEqual(await readFile(leasePath),lease);
        const delta=(await readFile(f.trace)).subarray(trace.length).toString().trim().split('\n').filter(Boolean);
        assert.ok(delta.every(line=>JSON.parse(line).kind!=='model-input'));
        return;
@@ -2863,6 +2894,8 @@ test('first use normal HTTP prepares two unconfigured works, preserves a missing
 test('ordinary project work cold-corrects an actual failure in the same checkout without discarding its edits',t=>firstUseProjectWork(t,'project-development-failure'));
 test('validation correction refuses a late Issue edit and continues the original request after restoration',t=>firstUseProjectWork(t,'project-development-failure',true));
 test('validation correction rechecks the old refusal after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'after-registration'));
+test('validation correction rechecks the original failure after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'failure-after-registration'));
+test('validation correction rechecks the workspace after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'workspace-after-registration'));
 test('validation correction resumes after a pre-launch billing read failure',t=>firstUseProjectWork(t,'project-development-failure',true,'billing-read'));
 test('ordinary project work reuses one Owner grant across independent A and B, stops only A, and implements a reviewed supplement after reopening',t=>firstUseProjectWork(t,'project-development'));
 test('fresh adopted unassociated Issue requires review before ordinary HTTP implementation',t=>firstUseProjectWork(t,'project-new-file-unreviewed'));
