@@ -550,7 +550,7 @@ function readonlyImplementationFixture(code:string,fault:string){
  return code;
 }
 
-async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
+async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:'billing-read'|'after-registration'){
  const projectReadonly=fault==='readonly-project-restart';
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
@@ -846,6 +846,71 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
      const prior=await readState();
      const correct=()=>work.correctValidation(scope,failed.draft.id,id);
      const start=BoundedCodexSession.start,initialNative=join(prior.plan.operationRoot,'validation-correction/native');
+     if(correctionBoundary==='billing-read'){
+       const {billing}=JSON.parse(await readFile(prior.plan.path,'utf8'));
+       const original=await readFile(billing.evidence),trace=await readFile(f.trace);
+       const leasePath=join(prior.plan.workspace,'.git/tongxu-writer.json'),lease=await readFile(leasePath);
+       const held=join(f.root,'held-correction-billing'),register=IssueImplementations.prototype.startCorrectionBootstrap;
+       const attempts=async()=>{
+         const q=await QueueStore.open(entry.store);
+         try{return q.issueImplementations().correctionBootstraps(entry.id,id);}finally{q.close();}
+       };
+       const unavailable=t.mock.method(IssueImplementations.prototype,'startCorrectionBootstrap',
+         function(this:IssueImplementations,...args:Parameters<typeof register>){
+           register.apply(this,args);
+           fsSync.renameSync(billing.evidence,held);
+         });
+       try{
+         await correct();
+         await until(v=>v.execution?.requests[0]?.controllerActive===false&&v.execution.requests[0]?.reason?.includes('ENOENT'));
+         assert.equal(await exists(initialNative),false);
+         assert.deepEqual(await readFile(f.trace),trace);
+         assert.equal((await readState()).validationCorrection,null);
+       }finally{
+         unavailable.mock.restore();
+         if(await exists(held))await rename(held,billing.evidence);
+       }
+       assert.deepEqual(await readFile(billing.evidence),original);
+       assert.equal((await controls!.validationState(entry.id,id))?.eligible,true,'exact billing restoration must allow continuation');
+       const [ended]=await attempts();
+       assert.equal(ended!.binding.nativeDirectory,initialNative);
+       assert.equal(ended!.binding.requestSha256,prior.requestSha256);
+       assert.equal(ended!.evidence?.phase,'before_launch');
+       assert.equal(ended!.evidence?.files,null);
+       assert.equal(ended!.evidence?.pid,null);
+       assert.deepEqual(await readFile(leasePath),lease);
+       const changed=Buffer.concat([original,Buffer.from(' ')]);
+       let changedAfterRegistration=false;
+       const corrupt=t.mock.method(IssueImplementations.prototype,'startCorrectionBootstrap',
+         function(this:IssueImplementations,...args:Parameters<typeof register>){
+           register.apply(this,args);
+           fsSync.writeFileSync(billing.evidence,changed);
+           changedAfterRegistration=true;
+         });
+       try{
+         await correct();
+         await until(v=>changedAfterRegistration&&v.execution?.requests[0]?.controllerActive===false);
+         assert.equal((await readState()).reason,'implementation_billing_unavailable');
+         assert.deepEqual(await readFile(f.trace),trace);
+         assert.equal((await readState()).validationCorrection,null);
+       }finally{
+         corrupt.mock.restore();
+         await writeFile(billing.evidence,original);
+       }
+       await correct();
+       await until(v=>v.draft.stage==='delivered');
+       const result=await readState();
+       assert.equal(result.operation,prior.operation);
+       assert.equal(result.requestSha256,prior.requestSha256);
+       assert.deepEqual(result.plan.resourceRequests,prior.plan.resourceRequests);
+       assert.equal(result.result.status,'completed');
+       const wire=(await readFile(join(result.validationCorrection.nativeDirectory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+       assert.equal(wire.filter(frame=>frame.method==='turn/start').length,1);
+       const newInputs=(await readFile(f.trace)).subarray(trace.length).toString().trim().split('\n').filter(Boolean)
+         .filter(line=>JSON.parse(line).kind==='model-input');
+       assert.equal(newInputs.length,1);
+       return;
+     }
      const failBeforeLaunch=t.mock.method(BoundedCodexSession,'start',async(options:Parameters<typeof start>[0])=>{
        if(options.directory===initialNative)throw new Error('version_failed');
        return start.call(BoundedCodexSession,options);
@@ -864,6 +929,47 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
      const boundary=join(refusedNative,'native-boundary-failure.json'),bootstrap=refusedNative+'-bootstrap-failure.json';
      const correctionRoot=dirname(refusedNative),leasePath=join(prior.plan.workspace,'.git/tongxu-writer.json');
      const lease=await readFile(leasePath),originalAttempts=(await readdir(correctionRoot)).sort();
+     if(correctionBoundary==='after-registration'){
+       const reserve=IssueImplementations.prototype.reserveValidationCorrection,held=join(f.root,'held-after-registration');
+       const trace=await readFile(f.trace);
+       let reserved:ReturnType<typeof reserve>|undefined;
+       const invalidate=t.mock.method(IssueImplementations.prototype,'reserveValidationCorrection',
+         function(this:IssueImplementations,...args:Parameters<typeof reserve>){
+           reserved=reserve.apply(this,args);
+           fsSync.renameSync(boundary,held);
+           return reserved;
+         });
+       let refused;
+       try{
+         await correct();
+         await until(v=>reserved&&v.execution?.requests[0]?.controllerActive===false);
+         assert.ok(reserved);
+         assert.equal(await exists(boundary),false);
+         const wire=await readFile(join(reserved.nativeDirectory,'stdin.ndjson'),'utf8');
+         assert.equal(wire.trim().split('\n').map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start').length,0);
+         assert.equal(JSON.parse(await readFile(join(reserved.nativeDirectory,'turn-1-intent.json'),'utf8')).status,'send_registered');
+         refused=await readState();
+         assert.equal(refused.reason,'implementation_validation_bootstrap_unknown');
+         assert.deepEqual(refused.validationCorrection,reserved);
+         assert.equal(refused.result,null);
+         assert.equal(refused.operation,prior.operation);
+         assert.deepEqual(refused.plan.resourceRequests,prior.plan.resourceRequests);
+         assert.deepEqual(await readFile(leasePath),lease);
+       }finally{
+         invalidate.mock.restore();
+         if(await exists(held))await rename(held,boundary);
+       }
+       // Restoring a previous original alone cannot reopen a committed send intent.
+       const retained=(await readdir(correctionRoot)).sort();
+       await correct();
+       await until(v=>v.execution?.requests[0]?.controllerActive===false&&v.execution.requests[0]?.reason==='implementation_validation_correction_consumed');
+       assert.deepEqual((await readState()).validationCorrection,refused.validationCorrection);
+       assert.deepEqual((await readdir(correctionRoot)).sort(),retained);
+       assert.deepEqual(await readFile(join(refusedNative,'stdin.ndjson')),refusedWire);
+       const delta=(await readFile(f.trace)).subarray(trace.length).toString().trim().split('\n').filter(Boolean);
+       assert.ok(delta.every(line=>JSON.parse(line).kind!=='model-input'));
+       return;
+     }
      const refuseDamaged=async(paths:string[],possibleSend=false)=>{
        const moved=paths.map((path,i)=>[path,join(f.root,'held-correction-original-'+i)] as const);
        for(const [path,retained] of moved)await rename(path,retained);
@@ -2567,7 +2673,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false){
        if(projectReadonly){assert.equal(nextStart.status,202);assert.equal(ownerURLs.length,1);assert.equal(nextStart.value.waitingForOwner,undefined);}
        else{assert.equal(nextStart.value.waitingForOwner,true);const token=new URL(ownerURLs.at(-1)!).hash.slice(1);assert.equal((await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:{Authorization:'Owner '+token,Origin:url.origin,'Content-Type':'application/json'},body:'{}'})).status,202);}
        let done:any,zeroClosing=false;for(let i=0;i<3000;i++){const v=(await get('/api/project-work/'+id)).value;if(fault==='readonly-zero-failed'&&!zeroClosing&&v.execution?.requests[0]?.reason==='executor_wait_timeout'&&!v.execution.requests[0].controllerActive){zeroClosing=true;await post('/api/project-work/'+id+'/restart-failure',{});}if(v.execution?.requests[0]?.phase==='returned'&&!v.execution.requests[0].controllerActive&&(['validation-restart-failed','readonly-zero-failed'].includes(fault!)||v.draft.delivery?.status==='received')){done=v;break;}if(fault!=='readonly-zero-failed'&&v.execution?.requests[0]?.reason&&!v.execution.requests[0].controllerActive&&v.execution.requests[0].phase!=='returned')throw Error(v.execution.requests[0].reason);await new Promise(r=>setTimeout(r,25));}assert.ok(done,'new zero-round initial must settle');
-       const catalog=JSON.parse(await readFile(done.draft.catalog.path,'utf8')),entry=catalog.entries[0],nextQueue=await QueueStore.open(entry.store);try{const state=nextQueue.issueImplementations().state(entry.id,done.draft.requestId),grant=JSON.parse(await readFile(join(state.plan.request.workspaceRequest.executionRoot,'grant.json'),'utf8'));assert.equal(state.plan.request.workspaceRequest.authorization.maxRepairRounds,0);assert.equal(grant.maxRepairRounds,0);if(projectReadonly){assert.equal(entry.store,store);assert.deepEqual(state.plan.authorization,old.plan.authorization);assert.equal(state.plan.request.workspaceRequest.projectFiles,true);assert.equal(state.result.H0,H);assert.equal(ownerURLs.length,1);assert.equal(JSON.parse(await readFile(originals,'utf8')).length,2);}const rejectedRoot=join(f.root,'general-zero'),rejectedRequest=join(f.root,'general-zero.json');await writeFile(rejectedRequest,canonical({...state.plan.request.workspaceRequest,executionRoot:rejectedRoot}));await assert.rejects(prepareProjectRepair(entry.config.path,rejectedRequest,rejectedRoot),projectReadonly?{message:'project_file_scope_requires_issue_implementation'}:/project_authorization_required/);assert.throws(()=>nextQueue.issueImplementations().requireValidationBudget(entry.id,state.id),/empty_budget/);assert.equal(state.result.status,['validation-restart-failed','readonly-zero-failed'].includes(fault!)?'failed':'completed');if(fault==='readonly-zero-failed'){assert.equal(state.result.H1,null);assert.equal(state.result.failureKind,'ended_readonly_timeout');assert.equal(state.result.hostEvidenceComplete,true);assert.equal(await exists(join(state.plan.workspace,'.git/tongxu-writer.json')),false);}if(fault==='validation-restart-failed'){assert.equal(state.result.H1,null);assert.equal(await exists(join(state.plan.workspace,'.git/tongxu-writer.json')),false);const p=await observeValidationFailure(state),input='no dispatch';await assert.rejects(runValidationCorrection(p,state.plan.request,{failureSha256:hash(canonical(p.record)),inputSha256:hash(input),nativeDirectory:join(state.plan.operationRoot,'validation-correction/native')},input,state.firstInputContinuation,{refresh:async()=>{},unsent:()=>{},check:()=>{},dispatch:()=>{throw Error('must_not_dispatch');}}),/implementation_validation_binding_changed/);}}
+       const catalog=JSON.parse(await readFile(done.draft.catalog.path,'utf8')),entry=catalog.entries[0],nextQueue=await QueueStore.open(entry.store);try{const state=nextQueue.issueImplementations().state(entry.id,done.draft.requestId),grant=JSON.parse(await readFile(join(state.plan.request.workspaceRequest.executionRoot,'grant.json'),'utf8'));assert.equal(state.plan.request.workspaceRequest.authorization.maxRepairRounds,0);assert.equal(grant.maxRepairRounds,0);if(projectReadonly){assert.equal(entry.store,store);assert.deepEqual(state.plan.authorization,old.plan.authorization);assert.equal(state.plan.request.workspaceRequest.projectFiles,true);assert.equal(state.result.H0,H);assert.equal(ownerURLs.length,1);assert.equal(JSON.parse(await readFile(originals,'utf8')).length,2);}const rejectedRoot=join(f.root,'general-zero'),rejectedRequest=join(f.root,'general-zero.json');await writeFile(rejectedRequest,canonical({...state.plan.request.workspaceRequest,executionRoot:rejectedRoot}));await assert.rejects(prepareProjectRepair(entry.config.path,rejectedRequest,rejectedRoot),projectReadonly?{message:'project_file_scope_requires_issue_implementation'}:/project_authorization_required/);assert.throws(()=>nextQueue.issueImplementations().requireValidationBudget(entry.id,state.id),/empty_budget/);assert.equal(state.result.status,['validation-restart-failed','readonly-zero-failed'].includes(fault!)?'failed':'completed');if(fault==='readonly-zero-failed'){assert.equal(state.result.H1,null);assert.equal(state.result.failureKind,'ended_readonly_timeout');assert.equal(state.result.hostEvidenceComplete,true);assert.equal(await exists(join(state.plan.workspace,'.git/tongxu-writer.json')),false);}if(fault==='validation-restart-failed'){assert.equal(state.result.H1,null);assert.equal(await exists(join(state.plan.workspace,'.git/tongxu-writer.json')),false);const p=await observeValidationFailure(state),input='no dispatch';await assert.rejects(runValidationCorrection(p,state.plan.request,{failureSha256:hash(canonical(p.record)),inputSha256:hash(input),nativeDirectory:join(state.plan.operationRoot,'validation-correction/native')},input,state.firstInputContinuation,{refresh:async()=>{},unsent:()=>{},check:()=>{},dispatch:()=>{throw Error('must_not_dispatch');},beforeFirstInput:()=>{},correctionBootstrapEnded:()=>{}}),/implementation_validation_binding_changed/);}}
        finally{nextQueue.close();}
        if(projectApproval){
          const successor=q.issueImplementations().state(entry.id,done.draft.requestId);
@@ -2756,6 +2862,8 @@ test('first use normal HTTP receives the pending original result before its comp
 test('first use normal HTTP prepares two unconfigured works, preserves a missing-location draft, returns real branches and cold reads without duplicate inputs',t=>firstUseProjectWork(t));
 test('ordinary project work cold-corrects an actual failure in the same checkout without discarding its edits',t=>firstUseProjectWork(t,'project-development-failure'));
 test('validation correction refuses a late Issue edit and continues the original request after restoration',t=>firstUseProjectWork(t,'project-development-failure',true));
+test('validation correction rechecks the old refusal after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'after-registration'));
+test('validation correction resumes after a pre-launch billing read failure',t=>firstUseProjectWork(t,'project-development-failure',true,'billing-read'));
 test('ordinary project work reuses one Owner grant across independent A and B, stops only A, and implements a reviewed supplement after reopening',t=>firstUseProjectWork(t,'project-development'));
 test('fresh adopted unassociated Issue requires review before ordinary HTTP implementation',t=>firstUseProjectWork(t,'project-new-file-unreviewed'));
 test('normal sourced project preparation implements and tests a new-file-only proposal',t=>firstUseProjectWork(t,'project-new-file'));

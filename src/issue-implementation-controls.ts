@@ -585,11 +585,18 @@ export class IssueImplementationControls{
       const ref={failureSha256:hash(canonical(p.record)),inputSha256:hash(input),definition:definition!,nativeDirectory};
       const bootstrap={nativeDirectory,operation:p.record.operationRoot as string,requestSha256:current.requestSha256 as string,
         failureSha256:ref.failureSha256,inputSha256:ref.inputSha256,definitionSha256:hash(canonical(definition)),lease:p.lease!};
-      q.issueImplementations().startCorrectionBootstrap(id,requestId,p,bootstrap);
-      q.issueImplementations().problem(id,requestId,'');
-      const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{refresh,refreshIssue,correctionBootstrapEnded:evidence=>q.issueImplementations().endCorrectionBootstrap(id,requestId,bootstrap,evidence),dispatchGate:handoff?.dispatch,unsent:()=>{},check:(effect,shared)=>{if(!this.accepting)throw new Error('implementation_controller_closing');this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{
-        q.issueImplementations().reserveValidationCorrection(id,requestId,p,input,definition!,nativeDirectory,observations);
-      }},async()=>{
+      const records=q.issueImplementations();
+      records.startCorrectionBootstrap(id,requestId,p,bootstrap);
+      const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{
+        refresh,refreshIssue,dispatchGate:handoff?.dispatch,unsent:()=>{},
+        correctionBootstrapEnded:evidence=>records.endCorrectionBootstrap(id,requestId,bootstrap,evidence),
+        check:(effect,shared)=>{
+          if(!this.accepting)throw new Error('implementation_controller_closing');
+          this.checkImplementation(q,id,requestId,observations,effect,shared);
+        },
+        dispatch:()=>{records.reserveValidationCorrection(id,requestId,p,input,definition!,nativeDirectory,observations);},
+        beforeFirstInput:()=>records.checkReservedValidationCorrection(id,requestId,p,ref)
+      },async()=>{
         await checkValidationWorkspace(p,true);await refresh();
         await releaseWorkspace(current.plan.workspace,p.lease as any,'verified_known_validation_failure');
       });

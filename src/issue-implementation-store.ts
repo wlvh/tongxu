@@ -16,6 +16,7 @@ import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ImplementationRequest} from './issue-implementation.js';
 import type {ImplementationOwnerTarget} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
+type ValidationCorrectionReference={failureSha256:string;inputSha256:string;definition:Row;nativeDirectory:string};
 
 // Older shadow evaluators must not finish an active implementation or release
 // its claim. Completion is admitted only by this consumer's exact terminal
@@ -261,6 +262,7 @@ export class IssueImplementations {
          }))throw new Error('implementation_validation_bootstrap_unknown');
       checkCorrectionBootstraps(record.operationRoot,attempts);
       this.event('correction_bootstrap_started',this.key(source,id),binding);
+      this.event('problem',this.key(source,id),{reason:''});
     });
   }
   endCorrectionBootstrap(source:string,id:string,binding:CorrectionBootstrapBinding,evidence:CorrectionBootstrapEvidence){
@@ -273,18 +275,30 @@ export class IssueImplementations {
       this.event('correction_bootstrap_ended',this.key(source,id),{binding,evidence});
     });
   }
+  private checkCorrectionBootstrapForSend(source:string,id:string,proof:ValidationFailureProof,ref:ValidationCorrectionReference){
+    const record=requireValidationFailure(proof),{nativeDirectory,failureSha256,inputSha256,definition}=ref;
+    const attempts=this.correctionBootstraps(source,id),attempt=attempts.at(-1);
+    if(failureSha256!==hash(canonical(record))||!attempt||attempt.evidence||
+      canonical(attempt.binding)!==canonical({nativeDirectory,operation:record.operationRoot,
+      requestSha256:record.requestSha256,failureSha256,inputSha256,
+      definitionSha256:hash(canonical(definition)),lease:proof.lease}))throw new Error('implementation_validation_bootstrap_unknown');
+    checkCorrectionBootstraps(record.operationRoot,attempts,nativeDirectory);
+  }
   reserveValidationCorrection(source:string,id:string,proof:ValidationFailureProof,input:string,definition:Row,nativeDirectory:string,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.fixed(source,id),record=requireValidationFailure(proof);if(f.events.some(e=>e.kind==='issue_implementation_validation_correction')||!f.events.some(e=>e.kind==='issue_implementation_validation_failed'&&canonical(e.data)===canonical(record)))throw new Error('implementation_validation_correction_consumed');
     if(f.request.workspaceRequest.authorization.maxRepairRounds!==1||f.selected?.plan.resourceRequests.length||this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');
     if(!validValidationCorrectionDirectory(record.operationRoot,nativeDirectory))throw new Error('implementation_validation_binding_changed');
     this.checkValue(source,id,observations);assertValidationClosure(proof);
-    const attempts=this.correctionBootstraps(source,id),attempt=attempts.at(-1);
-    if(!attempt||attempt.evidence||canonical(attempt.binding)!==canonical({nativeDirectory,operation:record.operationRoot,
-      requestSha256:record.requestSha256,failureSha256:hash(canonical(record)),inputSha256:hash(input),
-      definitionSha256:hash(canonical(definition)),lease:proof.lease}))throw new Error('implementation_validation_bootstrap_unknown');
-    checkCorrectionBootstraps(record.operationRoot,attempts,nativeDirectory);
-    const ref={failureSha256:hash(canonical(record)),inputSha256:hash(input),definition,nativeDirectory};this.event('validation_correction',this.key(source,id),ref);return ref;
+    const ref={failureSha256:hash(canonical(record)),inputSha256:hash(input),definition,nativeDirectory};
+    this.checkCorrectionBootstrapForSend(source,id,proof,ref);
+    this.event('validation_correction',this.key(source,id),ref);return ref;
   });}
+  checkReservedValidationCorrection(source:string,id:string,proof:ValidationFailureProof,ref:ValidationCorrectionReference){
+    if(!this.db.isTransaction)throw new Error('implementation_dispatch_transaction_required');
+    const reserved=this.fixed(source,id).events.find(e=>e.kind==='issue_implementation_validation_correction');
+    if(!reserved||canonical(reserved.data)!==canonical(ref))throw new Error('implementation_validation_binding_changed');
+    this.checkCorrectionBootstrapForSend(source,id,proof,ref);
+  }
   complete(source:string,id:string,result:Row){return this.transaction(()=>{
     const f=this.fixed(source,id);if(f.terminal){if(f.terminal.resultSha256!==hash(canonical(result)))throw new Error('implementation_terminal_is_fixed');return this.state(source,id);}
     if(!f.dispatched||!result.completeCapture||result.task!==f.request.task||result.requestId!==id||!['completed','no_change','owner_decision_required','failed'].includes(result.status))throw new Error('implementation_complete_capture_required');
