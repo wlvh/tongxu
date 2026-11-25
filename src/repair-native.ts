@@ -225,9 +225,9 @@ export class BoundedCodexSession {
   }
   private get preparationLookup() {return this.o.projectPreparation==='file-search'?'search':this.o.projectPreparation==='file-slices';}
   private get toolSpecs() { return this.o.projectPreparation?preparationToolsFor(this.preparationLookup):this.o.projectSecretary?projectChatToolsFor(!!this.o.projectSecretaryWork):this.o.role === 'secretary' ? selectedSecretaryTools(!!this.o.secretaryContacts,!!this.o.secretaryDeliveries,!!this.o.secretaryDeliveryReports,!!this.o.secretaryWorkbench,!!this.o.secretaryScopeFollowupReports,!!this.o.secretaryQueueActions,!!this.o.secretaryReceptionReports,!!this.o.secretaryTaskSources) : this.o.projectRepair ? projectRepairToolsFor(this.o.editProfile,this.o.projectFiles,this.o.projectFileToolsVersion) : repairToolSpecs; }
-  private async request(method: string, params: any) {
+  private request(method: string, params: any, beforeSendSync?:()=>void) {
     this.contract.push({ id: ++this.requestId, method, params }); save(join(this.o.directory, 'expected-requests.json'), this.contract);
-    return this.rpc.request(method, params);
+    return this.rpc.request(method, params, undefined, beforeSendSync);
   }
   private async initialize() {
     const o = this.o;
@@ -384,15 +384,11 @@ export class BoundedCodexSession {
     await this.o.gate?.check();
     const usage = await this.request('account/rateLimits/read', {}); if (usage.ordinaryUsageAllowed !== true) throw new Error('ordinary_usage_unavailable');
     await this.o.beforeTurn?.();
-    try {
-      lstatSync(join(this.o.operation,'revoked.json'));
-      throw new Error('repair_revoked');
-    } catch(error) {
-      if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
-    }
+    assertRepairNotRevoked(this.o.operation);
     this.o.beforeSendSync?.();
     assertExternalExecutable(this.selectedExecutable);
-    // From this final synchronous gate through intent and send there is no await.
+    // Keep the intent before dispatch. A different process can revoke even
+    // while the caller's synchronous registration and effect are running.
     const params=this.turnParams(input,schema),entry={input,subjectCandidate:candidate,schema};
     if(captureBudget){
       // Either an empty or a populated pretty-printed array grows by the single
@@ -415,7 +411,7 @@ export class BoundedCodexSession {
     save(join(this.o.directory, 'inputs.json'), this.inputs);
     this.binding.promptSha256 = hash(JSON.stringify({ system: this.o.system, inputs: this.inputs }));
     save(join(this.o.directory, `turn-${index}-intent.json`), { subjectCandidate: candidate, inputSha256: hash(input), status: 'send_registered' });
-    const send=()=>this.request('turn/start',params);
+    const send=()=>this.request('turn/start',params,()=>assertRepairNotRevoked(this.o.operation));
     this.pendingTurn=this.o.dispatchGate?this.o.dispatchGate(send):send();
     let response;
     try { response = await this.pendingTurn; } finally { this.pendingTurn = null; }
@@ -465,6 +461,12 @@ export class BoundedCodexSession {
     }finally{if(this.controller){this.controller.exec('ROLLBACK');this.controller.close();this.controller=undefined;}}
   }
 }
+export function assertRepairNotRevoked(operation:string){
+  try{lstatSync(join(operation,'revoked.json'));}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+  throw new Error('repair_revoked');
+}
+
 export { BoundedCodexSession as RepairSession };
 
 export type OwnedCodexCapture={directory:string;sourceSha256:string;depth:number;raw:Buffer;binding:ResultBinding;parsed:ReturnType<typeof parseCodexResult>;inputs:any[];start:any;thread:any;identity:any;pid:number;aiModel?:AIModelChoice;turnChoice?:AIModelChoice};

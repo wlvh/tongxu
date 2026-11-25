@@ -38,7 +38,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, writeFile, readFile, chmod, readdir, rm, cp, symlink, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve, basename, dirname } from 'node:path';
-import { fixture } from '../w5/repair-fixture.js';
+import { fixture, revokeInOtherProcess } from '../w5/repair-fixture.js';
 import { type ProjectRequest,prepareProjectRepair, testProject, projectModelTestResult, reconcileProjectTests, bindProjectTestToCandidate, needsProjectReviewBindingSupplement } from '../../src/project-repair.js';
 import { runRepair } from '../../src/repair.js';
 import {prepareIssueImplementation,runIssueImplementation,type ImplementationRequest} from '../../src/issue-implementation.js';
@@ -550,7 +550,15 @@ function readonlyImplementationFixture(code:string,fault:string){
  return code;
 }
 
-type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration';
+function implementationClaim(store:string,operation:string){
+ const db=new DatabaseSync(join(store,'queue.sqlite'),{readOnly:true});
+ try{
+   const claim=db.prepare('SELECT * FROM claims WHERE operation=?').get(operation);
+   assert.ok(claim);
+   return claim;
+ }finally{db.close();}
+}
+type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration';
 async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary){
  const projectReadonly=fault==='readonly-project-restart';
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
@@ -930,24 +938,28 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
      const boundary=join(refusedNative,'native-boundary-failure.json'),bootstrap=refusedNative+'-bootstrap-failure.json';
      const correctionRoot=dirname(refusedNative),leasePath=join(prior.plan.workspace,'.git/tongxu-writer.json');
      const lease=await readFile(leasePath),originalAttempts=(await readdir(correctionRoot)).sort();
-     if(correctionBoundary==='after-registration'||correctionBoundary==='failure-after-registration'||correctionBoundary==='workspace-after-registration'){
+     if(correctionBoundary==='after-registration'||correctionBoundary==='failure-after-registration'||
+        correctionBoundary==='workspace-after-registration'||correctionBoundary==='revoke-after-registration'){
        const reserve=IssueImplementations.prototype.reserveValidationCorrection,held=join(f.root,'held-after-registration');
        const failurePath=join(prior.plan.operationRoot,'failure.json');
-       const refusal=await readFile(boundary),failure=await readFile(failurePath);
+       const refusal=await readFile(boundary),failure=await readFile(failurePath),bootstrapBytes=await readFile(bootstrap);
        assert.equal(hash(failure),prior.validationFailure.files[failurePath]);
        const workspaceChanged=correctionBoundary==='workspace-after-registration';
+       const revoked=correctionBoundary==='revoke-after-registration';
        const target=workspaceChanged?join(prior.plan.workspace,'src/normalize.mjs'):
          correctionBoundary==='failure-after-registration'?failurePath:boundary;
        const original=await readFile(target);
        const changed=Buffer.concat([original,Buffer.from('\n// workspace changed after registration\n')]);
-       const expectedReason=workspaceChanged?/^implementation_validation_tree_changed$/:
+       const expectedReason=revoked?/^repair_revoked$/:workspaceChanged?/^implementation_validation_tree_changed$/:
          correctionBoundary==='failure-after-registration'?/ENOENT.*failure\.json/:/^implementation_validation_bootstrap_unknown$/;
        const trace=await readFile(f.trace);
+       const claim=implementationClaim(entry.store,prior.operation);
        let reserved:ReturnType<typeof reserve>|undefined;
        const invalidate=t.mock.method(IssueImplementations.prototype,'reserveValidationCorrection',
          function(this:IssueImplementations,...args:Parameters<typeof reserve>){
            reserved=reserve.apply(this,args);
-           if(workspaceChanged)fsSync.writeFileSync(target,changed);
+           if(revoked)revokeInOtherProcess(prior.plan.operationRoot);
+           else if(workspaceChanged)fsSync.writeFileSync(target,changed);
            else fsSync.renameSync(target,held);
            return reserved;
          });
@@ -956,7 +968,13 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
          await correct();
          await until(v=>reserved&&v.execution?.requests[0]?.controllerActive===false);
          assert.ok(reserved);
-         if(workspaceChanged)assert.deepEqual(await readFile(target),changed);
+         if(revoked){
+           assert.ok(await exists(join(prior.plan.operationRoot,'revoked.json')));
+           for(const [path,sha] of Object.entries(prior.validationFailure.files))
+             assert.equal(hash(await readFile(path)),sha,path);
+           assert.deepEqual(await readFile(boundary),refusal);
+           assert.deepEqual(await readFile(bootstrap),bootstrapBytes);
+         }else if(workspaceChanged)assert.deepEqual(await readFile(target),changed);
          else assert.equal(await exists(target),false);
          if(target!==boundary)assert.deepEqual(await readFile(boundary),refusal);
          if(target!==failurePath)assert.deepEqual(await readFile(failurePath),failure);
@@ -974,6 +992,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
          assert.deepEqual(refused.validationCorrection,reserved);
          assert.deepEqual(refused.validationFailure,prior.validationFailure);
          assert.equal(refused.result,null);
+         assert.deepEqual(implementationClaim(entry.store,prior.operation),claim);
          assert.equal(refused.operation,prior.operation);
          assert.equal(refused.requestSha256,prior.requestSha256);
          assert.deepEqual(refused.plan.resourceRequests,prior.plan.resourceRequests);
@@ -992,6 +1011,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
        assert.deepEqual(retried.validationCorrection,refused.validationCorrection);
        assert.deepEqual(retried.validationFailure,prior.validationFailure);
        assert.equal(retried.result,null);
+       assert.deepEqual(implementationClaim(entry.store,prior.operation),claim);
        assert.deepEqual((await readdir(correctionRoot)).sort(),retained);
        assert.deepEqual(await readFile(join(reserved.nativeDirectory,'turn-1-intent.json')),intent);
        assert.equal(await readFile(join(reserved.nativeDirectory,'stdin.ndjson'),'utf8'),wire);
@@ -2896,6 +2916,7 @@ test('validation correction refuses a late Issue edit and continues the original
 test('validation correction rechecks the old refusal after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'after-registration'));
 test('validation correction rechecks the original failure after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'failure-after-registration'));
 test('validation correction rechecks the workspace after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'workspace-after-registration'));
+test('local revocation after validation correction registration prevents transport',t=>firstUseProjectWork(t,'project-development-failure',true,'revoke-after-registration'));
 test('validation correction resumes after a pre-launch billing read failure',t=>firstUseProjectWork(t,'project-development-failure',true,'billing-read'));
 test('ordinary project work reuses one Owner grant across independent A and B, stops only A, and implements a reviewed supplement after reopening',t=>firstUseProjectWork(t,'project-development'));
 test('fresh adopted unassociated Issue requires review before ordinary HTTP implementation',t=>firstUseProjectWork(t,'project-new-file-unreviewed'));
@@ -5027,7 +5048,7 @@ for(const boundary of ['stop','PR material rebind'] as const)for(const shared of
  assert.equal(await readFile(join(native,'stdin.ndjson'),'utf8'),wire);
 });
 
-for(const scenario of ['before-handoff','after-usage','replacement','owner-contact-readback','late-evidence','cross-process-stop','cross-process-stop-original'] as const)
+for(const scenario of ['before-handoff','after-usage','replacement','owner-contact-readback','late-evidence','cross-process-stop','cross-process-stop-original','local-revoke-continuation','local-revoke-original'] as const)
 test('ordinary Owner first input recovery '+scenario,async t=>{
  const f=await implementationEntry(t,false,'normal',false,true),id='owner-first-input-'+scenario;
  const executable=f.project.config.codexExecutable,early=join(f.project.root,'early-account-failure');
@@ -5035,7 +5056,9 @@ test('ordinary Owner first input recovery '+scenario,async t=>{
  const account="if(m.method==='account/read')result={account:{type:'chatgpt'}};";
  assert.ok(program.includes(account));
  program=program.replace(account,`if(m.method==='account/read'&&fs.existsSync(${JSON.stringify(early)})){emit({method:'configWarning',params:{summary:'Fixture warning',details:null}});emit({id:m.id,error:{code:-32603,message:'workspace routing discovery timed out'}});return;}\n`+account);
- if(['before-handoff','after-usage','owner-contact-readback','cross-process-stop-original'].includes(scenario)){
+ const originalSend=scenario==='cross-process-stop-original'||scenario==='local-revoke-original';
+ const localRevoke=scenario==='local-revoke-original'||scenario==='local-revoke-continuation';
+ if(originalSend||['before-handoff','after-usage','owner-contact-readback'].includes(scenario)){
    const read="tool('tongxu_read_file',{path:'src/index.mjs'});";
    assert.ok(program.includes(read));
    program=program.replace(read,"finish({candidateH:context.candidate.H,decision:'no_change',report:'Observed the first recovered input.'});");
@@ -5094,7 +5117,7 @@ try{
 `;
    await exec(process.execPath,['--input-type=module','--eval',program],{timeout:30000});
  };
- if(scenario!=='cross-process-stop-original'){
+ if(!originalSend){
    await child(scenario==='before-handoff'||scenario==='after-usage'?scenario:'after-handoff','owner_original_source_unavailable');
    assert.equal(await turnCount(native),0);
    assert.equal(count('issue_implementation_dispatched'),0);
@@ -5205,13 +5228,21 @@ try{
    assert.equal(await turnCount(replacement),0);
    assert.equal(count('issue_implementation_dispatched'),0);
    return;
- }else if(scenario==='cross-process-stop'||scenario==='cross-process-stop-original'){
-   const ordinary=scenario==='cross-process-stop-original',directory=ordinary?native:replacement;
+ }else if(scenario==='cross-process-stop'||originalSend||localRevoke){
+   const directory=originalSend?native:replacement;
+   const claim=implementationClaim(f.messages.store,initial.operation);
+   const trace=await readFile(f.project.trace);
+   const leasePath=join(initial.plan.workspace,'.git/tongxu-writer.json');
+   let lease:Buffer|undefined,intent:Buffer|undefined;
    const stopBeforeTransport=()=>{
      assert.ok(!fsSync.readFileSync(join(directory,'stdin.ndjson'),'utf8').includes('turn/start'));
-     stopImplementationInOtherProcess(f.messages.store,'implementation',id);
+     if(localRevoke){
+       lease=fsSync.readFileSync(leasePath);
+       intent=fsSync.readFileSync(join(directory,'turn-1-intent.json'));
+       revokeInOtherProcess(op);
+     }else stopImplementationInOtherProcess(f.messages.store,'implementation',id);
    };
-   if(ordinary){
+   if(originalSend){
      const dispatch=IssueImplementations.prototype.dispatch;
      t.mock.method(IssueImplementations.prototype,'dispatch',function(this:IssueImplementations,...args:Parameters<IssueImplementations['dispatch']>){
        dispatch.apply(this,args);
@@ -5225,12 +5256,40 @@ try{
      });
    }
    const stopped=await retry();
-   assert.equal(stopped.stopped,true);
-   assert.equal(stopped.reason,'implementation_stopped');
+   if(localRevoke){
+     const delta=(await readFile(f.project.trace)).subarray(trace.length).toString();
+     const inputs=delta.split('\n').filter(line=>line&&JSON.parse(line).kind==='model-input').length;
+     t.diagnostic(`After ${scenario} registration: ${await turnCount(directory)} turn/start, ${inputs} fixture inputs`);
+     assert.equal(inputs,0);
+     assert.equal(stopped.reason,'repair_revoked');
+     assert.ok(lease&&intent);
+     const checkpoint=state().firstInputContinuation;
+     if(!originalSend){
+       assert.ok(checkpoint);
+       for(const [path,sha] of Object.entries(checkpoint.proof.files))
+         assert.equal(hash(await readFile(join(initial.plan.request.workspaceRequest.executionRoot,path))),sha,path);
+       assert.equal(count('issue_implementation_first_input_dispatch'),1);
+     }
+     assert.deepEqual(await readFile(leasePath),lease);
+     assert.deepEqual(await readFile(join(directory,'turn-1-intent.json')),intent);
+     assert.equal(state().result,null);
+   }else{
+     assert.equal(stopped.stopped,true);
+     assert.equal(stopped.reason,'implementation_stopped');
+   }
    assert.equal(count('issue_implementation_dispatched'),1,'durable intent is retained');
+   assert.deepEqual(implementationClaim(f.messages.store,initial.operation),claim);
    assert.equal(await turnCount(directory),0);
    assert.equal(await turnCount(native),0);
    await retry();
+   if(localRevoke){
+     assert.deepEqual(await readFile(leasePath),lease);
+     assert.deepEqual(await readFile(join(directory,'turn-1-intent.json')),intent);
+     assert.equal(state().result,null);
+     const delta=(await readFile(f.project.trace)).subarray(trace.length).toString();
+     assert.ok(delta.split('\n').filter(Boolean).every(line=>JSON.parse(line).kind!=='model-input'));
+   }
+   assert.deepEqual(implementationClaim(f.messages.store,initial.operation),claim);
    assert.equal(await turnCount(directory),0);
    assert.equal(count('issue_implementation_dispatched'),1);
    return;

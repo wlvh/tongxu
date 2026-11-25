@@ -1,9 +1,19 @@
 import type test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, writeFile, readFile, rm, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { hash } from '../../src/snapshot.js';
 import { prepareRepairFixture, type RepairConfig } from '../../src/repair.js';
+
+export function revokeInOtherProcess(operation: string) {
+  const cli = fileURLToPath(new URL('../../src/repair-cli.js', import.meta.url));
+  const reply = execFileSync(process.execPath, [cli, 'revoke', '--output', operation,
+    '--source', 'fixture: separate process revoked before input'], {encoding:'utf8',timeout:10000});
+  assert.deepEqual(JSON.parse(reply), {status:'revoked'});
+}
 
 export async function fixture(t: test.TestContext, mode = '', cleanup = true) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'tongxu-controlled-fixture-')); if (cleanup) t.after(() => rm(root, { recursive: true, force: true }));

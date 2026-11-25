@@ -1,11 +1,53 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {formalFixture,ended} from './formal-round-fixture.js';
+import {readFileSync} from 'node:fs';
 import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
+import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
+import type {FormalStage} from '../../src/formal-review-store.js';
+import {revokeInOtherProcess} from './repair-fixture.js';
+
+test('local revocation inside formal native registration prevents transport',async t=>{
+ const f=await formalFixture(t),prepared=await f.controls.prepare(f.entry.id,'local-revoke');
+ const records=f.q.formalReviews(),original=records.state(prepared.operation).request;
+ const submit=QueueFormalRoundHost.prototype.submit;
+ let intent:Buffer|undefined,directory:string|undefined;
+ t.mock.method(QueueFormalRoundHost.prototype,'submit',function<T>(this:QueueFormalRoundHost,stage:FormalStage,effect:()=>T):T{
+   return submit.call(this,stage,()=>{
+     assert.equal(this.operation,prepared.operation);
+     assert.equal(this.q.formalReviews().stage(this.operation,stage.key).dispatched,true);
+     directory=stage.directory;
+     intent=readFileSync(join(directory,'turn-1-intent.json'));
+     revokeInOtherProcess(this.directory);
+     return effect();
+   }) as T;
+ });
+ await f.controls.begin(f.entry.id,prepared.operation);
+ const refused=await ended(f,prepared.operation);
+ assert.ok(directory&&intent);
+ const wire=await readFile(join(directory,'stdin.ndjson'),'utf8');
+ const calls=await f.calls();
+ t.diagnostic(`Formal native registration: ${wire.split('\n').filter(line=>line&&JSON.parse(line).method==='turn/start').length} turn/start, ${calls.length} fixture inputs`);
+ assert.doesNotMatch(wire,/"method":"turn\/start"/);
+ assert.equal(calls.length,0);
+ assert.equal(refused.phase,'waiting');
+ assert.equal(refused.detail.reason,'repair_revoked');
+ assert.equal(refused.result,null);
+ assert.equal(refused.holdsTarget,true);
+ assert.equal(JSON.parse(intent.toString()).status,'send_registered');
+ assert.deepEqual(await readFile(join(directory,'turn-1-intent.json')),intent);
+ await f.controls.begin(f.entry.id,prepared.operation);
+ assert.equal((await ended(f,prepared.operation)).result,null);
+ assert.deepEqual(records.state(prepared.operation).request,original);
+ assert.deepEqual(await readFile(join(directory,'turn-1-intent.json')),intent);
+ assert.equal(await readFile(join(directory,'stdin.ndjson'),'utf8'),wire);
+ assert.equal((await f.calls()).length,0);
+});
+
 for(const mode of ['pass','p2','incomplete','owner','refuted','refuted-owner','refuted-incomplete','fix-owner','fix-no-change','disagree'])test('formal original normal controller: '+mode,async t=>{
  const f=await formalFixture(t,mode),prepared=await f.controls.prepare(f.entry.id,'one-request');await f.controls.begin(f.entry.id,prepared.operation);const report=await ended(f,prepared.operation),calls=await f.calls();
  if(['pass','p2'].includes(mode)){assert.equal(report.phase,'pass',JSON.stringify(report.detail));assert.equal(calls.length,1);assert.equal(report.fullStages.length,1);assert.equal(report.result.review.findings.length,mode==='p2'?1:0);}

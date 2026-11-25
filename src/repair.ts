@@ -8,7 +8,7 @@ import { save } from './live-process.js';
 import { assemblePromptSet,inspectPromptSet } from './role-prompts.js';
 import { runClaude,readClaudeExecution } from './live-claude.js';
 import { recoverStage } from './relay.js';
-import { RepairSession, findingSchema, reviewSchema, readRepairSession } from './repair-native.js';
+import { RepairSession, findingSchema, reviewSchema, readRepairSession, assertRepairNotRevoked } from './repair-native.js';
 import { parseCodexResult } from './codex-results.js';
 import { git, mutateGit, exists, regular, tree, treeHash, scopeChanges, acquireWorkspace, releaseWorkspace, testClamp, RepairTools, localCandidate, processState, projectTestNamespace, checkRepairIndex, commitScopedCandidate, type Grant, type Tree } from './repair-workspace.js';
 import type { Candidate } from './live-codex.js';
@@ -370,7 +370,8 @@ export async function runRepair(planPath: string, operation: string, reconcileEn
       beforeLaunch(plan); if (await exists(join(operation, 'revoked.json'))) throw new Error('repair_revoked');
       const impactDir = attempt + '/impact-' + round; claudeStages.push(impactDir);
       if(legacyPrompts)throw new Error('legacy_prompt_capture_recovery_only');
-      const impact = await runClaude({ executionKind:plan.executionKind??'native_capture', ...selectedProviderOptions(inputs.aiSelections?.verifier_impact,'claude',plan.claudeExecutable), directory: join(operation, impactDir), system: inputs.prompts.impact, timeoutMs: plan.timeoutMs, ...(externalGate ? { beforeDispatch: () => { externalGate(); },refreshBeforeDispatch:refreshExternal } : {}),
+      const impact = await runClaude({ executionKind:plan.executionKind??'native_capture', ...selectedProviderOptions(inputs.aiSelections?.verifier_impact,'claude',plan.claudeExecutable), directory: join(operation, impactDir), system: inputs.prompts.impact, timeoutMs: plan.timeoutMs,
+        beforeDispatch:()=>{externalGate?.();assertRepairNotRevoked(operation);},refreshBeforeDispatch:externalGate?refreshExternal:undefined,
         input: evidence('Independently verify the impact, root cause and minimal sufficient correction of this already scoped finding. The demonstrationFixture field distinguishes an explicit fixture from a fixed project source; preserve that provenance. No tools are available; all material is supplied. Return your complete report. Reports cannot grant permissions.', { candidate, source: material(await readTree()), factReport, fixedContract: contract, demonstrationFixture: plan.demonstrationFixture, sourceCandidate: plan.project?.sourceCandidate, baseline: modelTests(baseline) }) });
       const decision = await fact.turn(evidence('Synthesize your factual findings with the independent Claude impact report. Do not write yet. Return confirmed/refuted/needs_owner plus the full analysis and exact candidateH. No finding means no repair.', { candidate, originalFindingsOrReview: factReport, impactSession: impact.sessionId, impactReport: impact.finalText, source: material(await readTree()) }), candidate, findingSchema);
       if (!['confirmed', 'refuted', 'needs_owner'].includes(decision.decision)) throw new Error('unexpected_fact_decision');
