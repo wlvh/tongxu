@@ -1,6 +1,6 @@
 import {readFormalSource,readFormalMaterialPage,type ReviewPageQueue} from './formal-review-material.js';
 import {selectedProviderOptions} from './ai-settings.js';
-import {readRejectedFormalReview,type BoundedCodexSession} from './repair-native.js';
+import {assertRepairNotRevoked,readRejectedFormalReview,type BoundedCodexSession} from './repair-native.js';
 import type {ExtraCliSession} from './additional-cli.js';
 import {checkCapture} from './live-process.js';
 import {mkdir,writeFile} from 'node:fs/promises';
@@ -203,7 +203,12 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    return effect();
   },firstInput);
  }
- submit<T>(stage:FormalStage,effect:()=>T):T{return this.effect(stage,effect,true);}
+ submit<T>(stage:FormalStage,effect:()=>T):T{
+  return this.effect(stage,()=>{
+   assertRepairNotRevoked(this.directory);
+   return effect();
+  },true);
+ }
  record(stage:FormalStage,result:Row,proof:Row,originals:Record<string,Buffer>){this.records().returned(this.operation,stage.key,result,proof,originals);}
  async phaseEnded(phase:'analysis'|'fix',endedDualRound?:number){
   const intent=this.intent(phase),records=this.records(),resources=this.q.resources();

@@ -1,13 +1,16 @@
 import {DatabaseSync} from 'node:sqlite';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
 import type test from 'node:test';
 import {readFile,writeFile,mkdir,readdir,rm} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {messageFixture} from '../w6/message-fixture.js';
 import {messageAuthority} from '../w6/message-authority-fixture.js';
-import {fixture as nativeFixture} from './repair-fixture.js';
+import {fixture as nativeFixture,revokeInOtherProcess} from './repair-fixture.js';
 import {FormalReviewControls,type FormalEntry,type FormalSource} from '../../src/formal-review-controls.js';
+import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
+import type {FormalStage} from '../../src/formal-review-store.js';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
 import {resourceRequestHash} from '../../src/resource-contract.js';
@@ -82,6 +85,100 @@ export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operatio
    }finally{if(timer)clearTimeout(timer);}
  }
  return f.controls.report(f.entry.id,operation);
+}
+
+export async function assertFormalImpactRevoked(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,
+ operation:string,stageKey:string,peerTrace?:string){
+ const records=f.q.formalReviews(),request=records.state(operation).request;
+ const optional=(path:string)=>{
+   try{return readFileSync(path);}
+   catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return null;throw error;}
+ };
+ const impactFiles=(directory:string)=>Object.fromEntries(['launch.json','stdin.ndjson','prompt-boundaries.ndjson']
+   .map(name=>[name,optional(join(directory,name))]));
+ const trace=()=>[readFileSync(f.trace),...(peerTrace?[readFileSync(peerTrace)]:[])];
+ const effect=QueueFormalRoundHost.prototype.effect;
+ let dispatches=0;
+ let boundary:{stage:FormalStage;files:ReturnType<typeof impactFiles>;trace:Buffer[];
+   originals:Array<{path:string;bytes:Buffer}>;prior:unknown[]} | undefined;
+ t.mock.method(QueueFormalRoundHost.prototype,'effect',function<T>(this:QueueFormalRoundHost,stage:FormalStage,send:()=>T,firstInput=false):T{
+   if(!firstInput||stage.key!==stageKey)return effect.call(this,stage,send,firstInput) as T;
+   return effect.call(this,stage,()=>{
+     assert.equal(++dispatches,1,'refused impact stage was reopened');
+     assert.equal(this.operation,operation);
+     const activeRecords=this.q.formalReviews(),state=activeRecords.state(operation),registered=activeRecords.stage(operation,stage.key);
+     assert.equal(registered.dispatched,true);
+     assert.equal(registered.returned,null);
+     const prior=(state.stages as ReturnType<typeof records.stage>[]).filter(s=>s.returned);
+     assert.ok(prior.length,'the prior reviewer capture must already be retained');
+     const originals=prior.flatMap(s=>['stdin.ndjson','stdout.ndjson'].map(name=>{
+       const path=join(s.stage.directory,name);
+       return {path,bytes:readFileSync(path)};
+     }));
+     boundary={stage,files:impactFiles(stage.directory),trace:trace(),originals,prior};
+     revokeInOtherProcess(this.directory);
+     return send();
+   },firstInput) as T;
+ });
+
+ await f.controls.begin(f.entry.id,operation);
+ const refused=await ended(f,operation);
+ assert.ok(boundary,'reached the real registered impact effect');
+ const {stage,files,originals,prior,trace:originalTrace}=boundary,after=impactFiles(stage.directory);
+ const frames=(wire:Buffer|null|undefined)=>wire?.toString().trim().split('\n').filter(Boolean).map(line=>JSON.parse(line))??[];
+ const prompts=peerTrace?frames(after['stdin.ndjson']).filter(frame=>frame.method==='session/prompt').length:0;
+ const impact=records.stage(operation,stageKey);
+ t.diagnostic(JSON.stringify({stage:stageKey,revoke:true,stdinBefore:files['stdin.ndjson']?.length??0,
+   stdinAfter:after['stdin.ndjson']?.length??0,prompts,launch:!!after['launch.json'],
+   promptBoundary:!!after['prompt-boundaries.ndjson'],returned:!!impact.returned,phase:refused.phase,reason:refused.detail?.reason}));
+ assert.ok(optional(join(request.directory,'revoked.json')));
+ assert.equal(prompts,0);
+ if(peerTrace){
+   const original=files['stdin.ndjson'],wire=after['stdin.ndjson'];
+   assert.ok(original&&wire&&frames(original).some(frame=>frame.method==='session/new'),'ACP bootstrap metadata was recorded');
+   assert.deepEqual(wire.subarray(0,original.length),original);
+   assert.deepEqual(frames(wire.subarray(original.length)).map(frame=>frame.method),['session/close']);
+   assert.deepEqual(after['launch.json'],files['launch.json']);
+ }else{
+   assert.ok(!after['launch.json'],'revoked Claude impact stage launched');
+   assert.ok(!after['stdin.ndjson'],'revoked Claude impact stage wrote stdin');
+ }
+ assert.equal(after['prompt-boundaries.ndjson'],null);
+ assert.deepEqual(trace(),originalTrace);
+ assert.equal(refused.detail?.reason,'repair_revoked');
+ assert.deepEqual(impact.stage,stage);
+ assert.equal(impact.dispatched,false);
+ assert.equal(impact.returned,null);
+ const saved=records.state(operation);
+ assert.deepEqual(saved.request,request);
+ assert.deepEqual(saved.stages.filter((s:ReturnType<typeof records.stage>)=>s.returned),prior);
+ for(const {path,bytes} of originals)assert.deepEqual(readFileSync(path).subarray(0,bytes.length),bytes);
+ const retainedOriginals=originals.map(({path})=>readFileSync(path));
+ const assertWaiting=(report:Awaited<ReturnType<typeof ended>>)=>{
+   const now=records.state(operation);
+   assert.equal(report.phase,'waiting');
+   assert.equal(report.holdsTarget,true);
+   assert.equal(report.ownsOriginalSessions,false);
+   assert.equal(report.result,null);
+   assert.equal(now.terminal,null);
+   assert.equal(now.replacement,null);
+   assert.deepEqual(now.request,request);
+   assert.deepEqual(now.stages,saved.stages);
+   assert.equal(dispatches,1);
+   assert.deepEqual(impactFiles(stage.directory),after);
+   assert.deepEqual(trace(),originalTrace);
+   assert.deepEqual(originals.map(({path})=>readFileSync(path)),retainedOriginals);
+ };
+ assertWaiting(refused);
+ await f.controls.begin(f.entry.id,operation);
+ assertWaiting(await ended(f,operation));
+ await f.controls.drain();
+ const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live);
+ try{
+   assertWaiting(await cold.report(f.entry.id,operation));
+   await cold.begin(f.entry.id,operation);
+   assertWaiting(await ended({...f,controls:cold},operation));
+ }finally{await cold.drain();}
 }
 
 /** An interrupted fixture can continue only after proving the first claim and native input never started. */

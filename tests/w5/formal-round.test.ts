@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {formalFixture,ended} from './formal-round-fixture.js';
+import {formalFixture,ended,assertFormalImpactRevoked} from './formal-round-fixture.js';
 import {readFileSync} from 'node:fs';
 import {readFile,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -46,6 +46,11 @@ test('local revocation inside formal native registration prevents transport',asy
  assert.deepEqual(await readFile(join(directory,'turn-1-intent.json')),intent);
  assert.equal(await readFile(join(directory,'stdin.ndjson'),'utf8'),wire);
  assert.equal((await f.calls()).length,0);
+});
+
+test('formal impact revocation after dispatch registration blocks single-review Claude',async t=>{
+ const f=await formalFixture(t,'refuted'),prepared=await f.controls.prepare(f.entry.id,'revoked-impact');
+ await assertFormalImpactRevoked(t,f,prepared.operation,'round-1/impact-0');
 });
 
 for(const mode of ['pass','p2','incomplete','owner','refuted','refuted-owner','refuted-incomplete','fix-owner','fix-no-change','disagree'])test('formal original normal controller: '+mode,async t=>{

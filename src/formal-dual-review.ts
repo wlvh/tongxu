@@ -427,7 +427,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       return await host.finish({status:'needs_evidence',candidate:source,reason,
         ...(error instanceof FormalCaptureBudgetExceeded?{unsentStage:attemptedStage}:{}),originalClosure});
     }
-    retain=!closingPeerForFix&&host.retainDual();throw error;
+    retain=!(error instanceof Error&&error.message==='repair_revoked')&&!closingPeerForFix&&host.retainDual();
+    throw error;
   }
   finally{if(!retain)await host.closeDual();}
 }

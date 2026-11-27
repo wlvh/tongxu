@@ -128,6 +128,8 @@ W2 需真实隔离设施；macOS 显式输出路径应使用真实规范路径�
 
 本地撤销回归复用仓库 `repair-cli revoke`，等独立进程成功退出再继续实际发送。普通首发、确证未发送后的接替和验证修正在 SQLite 派发登记提交后注入撤销，核零 `turn/start`、零新增协议输入、保留已提交意图和同一队列占用与写入锁，重复入口不重发或补造终态。修正另核原失败字节及旧拒绝原件，接替另核原证明文件。正式单席用例在真实阶段事务登记后注入，核零输入和原占用。独立本机修复用例分别在原生传输入口和 Claude 最后一次异步刷新注入。Claude 路径须保留此前原生输入，且没有影响进程启动或 stdin。聚焦用例沿 `tests/project-repair/integration.test.ts`、`tests/w5/formal-round.test.ts` 与 `tests/w5/repair.test.ts`，分别保留 Docker 协议样例和本机受限验证的证据范围。
 
+正式影响阶段另在真实事务登记派发后，由独立进程撤销单席 Claude、兼容 Kimi 和双审 Moonshot。用例分别在 `formal-round.test.ts`、`formal-kimi.test.ts` 与 `formal-workbench.test.ts`，核 Claude 未启动且无 stdin，ACP 保留原握手字节、只追加正常关闭帧、无新 `session/prompt` 或提示边界。拒绝保留原请求、阶段、捕获和目标占用。热重试、冷读和冷重试均无新输入、影响结果或审核终态。
+
 `formal-kimi.test.ts` 复用实际项目设置/正式控制器及已有 ACP fixture，检查能力检测零模型输入、角色保存与请求冻结、完整同批原文回同一 fact、旧请求不改绑、原资源领取与结算，以及最后异步边界的来源/配置/停止/资源变化。错误会话/模型、工具、部分回复、缺 finding 和损坏捕获不能完成或冷重发；首次实际 profile 延迟仅有界等待。该文件的整轮正例仍需要下述 Docker 配置。样例 CLI 均明确为样例；真实 Kimi 影响消费者捕获、整轮其他真实角色和本人接受分别记录，不把 ACP 样例或外部工程审定当作真实软件调用。
 
 构建后可单独运行 `node --test dist/tests/w5/formal-*.test.js dist/tests/w7/formal-workbench.test.js`。包含同会话写入、发布后新候选自动验证的场景需要已有 `TONGXU_TEST_DOCKER_CONFIG` 和可用 Docker；模型是明确的协议样例。验证内容包括完整 PR/额外调用方、直接 PASS 与仅 P2 的零额外输入、空 finding 缺证据、整批双验证、三轮分歧、未变候选反证回流、同 fact session/thread 修复、实际 Git/测试树、准确发布记录、祖先/分叉 B 下的自动新候选采集及已有材料完整再审、项目查询失效时本地停止、离线冷重开与错误账号/项目/入口拒绝、旧无绑定原请求的明确退化和零新增输入、停止与冷读不重发、在途 H/B/target 变化及原容器结束证据。新候选材料沿原 collect/verify/readPacket/import，不伪造 W2。

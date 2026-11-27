@@ -138,14 +138,19 @@ export class LiveProcess {
       boundary=JSON.stringify({schemaVersion:1,requestId:id,requestSha256:hash(request),stdoutBytes:output.length,stdoutSha256:hash(output),stdoutEvents:this.events.length,stdinBytes:input.length,stdinSha256:hash(input)})+'\n';
       growth={'stdin.ndjson':Buffer.byteLength(request),'prompt-boundaries.ndjson':Buffer.byteLength(boundary)};
     }
-    // From the final gate to the original input there is no await. A refusal
-    // leaves neither a prompt frame nor an ACP prompt-boundary record.
     beforeSendSync?.(growth);
-    if(boundary!==undefined)appendFileSync(join(this.directory,'prompt-boundaries.ndjson'),boundary,{mode:0o600});
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('executor_rpc_timeout')); }, timeoutMs);
       this.pending.set(id, { resolve, reject, timer });if(this.protocol==='acp')this.acpRequests.add(id);
-      try{const send=()=>{if(this.protocol==='acp'&&method==='session/prompt')this.acpPrompt=id;this.send({id,method,params});};if(dispatchGate)dispatchGate(send);else send();}
+      const send=()=>{
+        // Record the prompt boundary only once the synchronous dispatch gate admits the write.
+        if(boundary!==undefined){
+          appendFileSync(join(this.directory,'prompt-boundaries.ndjson'),boundary,{mode:0o600});
+          this.acpPrompt=id;
+        }
+        this.send({id,method,params});
+      };
+      try{if(dispatchGate)dispatchGate(send);else send();}
       catch(error){clearTimeout(timer);this.pending.delete(id);reject(error);}
     });
   }

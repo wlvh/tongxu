@@ -7,7 +7,7 @@ import {runInNewContext} from 'node:vm';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
-import {formalFixture,assertUnclaimedCapabilityTimeout} from '../w5/formal-round-fixture.js';
+import {formalFixture,assertUnclaimedCapabilityTimeout,assertFormalImpactRevoked} from '../w5/formal-round-fixture.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {hash} from '../../src/snapshot.js';
 import type {AIProvider} from '../../src/ai-catalog.js';
@@ -205,6 +205,17 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
  await writeFile(f.catalog,canonical(catalog));
  return {f,peer};
 }
+
+test('formal impact revocation after dispatch registration blocks dual-review Moonshot',async t=>{
+ const {f,peer}=await dualPrograms(t,'pass');
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ const prepared=await f.controls.prepare(f.entry.id,'revoked-impact');
+ await assertFormalImpactRevoked(t,f,prepared.operation,'round-1/impact-initial',peer.trace);
+});
 
 test('normal formal controller registers both original reviewers on the full PR 137 Git objects',async t=>{
  const workspace=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
