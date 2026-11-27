@@ -94,13 +94,15 @@ export async function checkWorkMaterial(source:FixedRepository,proposal:WorkProp
   if(editable>384*1024||Buffer.byteLength(canonical(material))>768*1024)throw new Error('project_work_material_limit');
   return total;
 }
-export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknown;goal:string;directory:string;config:RepairConfig;verification:DockerConfig;check:()=>Promise<void>;stopped:()=>boolean;onSession:(s:BoundedCodexSession)=>void;previous?:PreviousPreparation;workflowPrompt?:CodingWorkflowPrompt}){
+export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknown;goal:string;directory:string;config:RepairConfig;verification:DockerConfig;check:(boundary?:'source')=>Promise<void>;stopped:()=>boolean;onSession:(s:BoundedCodexSession)=>void;previous?:PreviousPreparation;workflowPrompt?:CodingWorkflowPrompt}){
   const workflowPrompt=o.workflowPrompt;
   if(workflowPrompt)await checkPreparationWorkflow(workflowPrompt);
   const system=workflowPrompt?sourcedPreparationInstructions(workflowPrompt):workPreparationInstructions;
   await privateDirectory(o.directory,true);const files=await repositoryFiles(o.source);
   if(files.length>8192)throw new Error('project_work_repository_listing_limit');
-  const check=async()=>{if(o.stopped())throw new Error('project_work_preparation_stopped');await o.check();if(o.stopped())throw new Error('project_work_preparation_stopped');};
+  const assertRunning=()=>{if(o.stopped())throw new Error('project_work_preparation_stopped');};
+  const checkCurrent=async(boundary?:'source')=>{assertRunning();await o.check(boundary);assertRunning();};
+  const check=()=>checkCurrent(),checkSource=()=>checkCurrent('source');
   const T=(await fixedGit(o.source,['rev-parse',o.source.H+'^{tree}'])).toString().trim();
   const validationEnvironment=await prepareWorkEnvironment(o.verification,join(o.directory,'environment'),o.source.H,T,{refresh:check,start:effect=>{if(o.stopped())throw new Error('project_work_preparation_stopped');effect();}});
   await check();
@@ -119,7 +121,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
     // Exact retransmissions keep the original reply but still consume wire bytes.
     charge((result as {contentItems:[{text:string}]}).contentItems[0].text);
   },call:async(p:{tool:string;arguments:any;callId:string},before?:()=>void)=>{
-    await check();before?.();if(++calls>32)throw new Error('project_work_preparation_tool_limit');let data:unknown;
+    assertRunning();before?.();if(++calls>32)throw new Error('project_work_preparation_tool_limit');let data:unknown;
     if(p.tool==='tongxu_repository_files'&&exactKeys(p.arguments,[]))data=files.map(({path,mode,bytes})=>({path,mode,bytes}));
     else if(p.tool==='tongxu_repository_file'&&p.arguments&&typeof p.arguments.path==='string'&&
       exactKeys(p.arguments,['path',...['startByte','byteCount','contains'].filter(key=>Object.hasOwn(p.arguments,key))]))
@@ -155,7 +157,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   const choice=currentAIChoice('secretary');if(choice&&choice.tool!=='codex')throw new Error('project_work_preparation_codex_required');
   let session:BoundedCodexSession|undefined;
   try{
-    session=await BoundedCodexSession.start({executable:choice?.executable??o.config.codexExecutable,...(choice?{aiModel:modelChoice(choice)}:{}),directory:join(o.directory,'native'),operation:o.directory,candidate,role:'verifier_fact',projectPreparation:'file-search',system,inputManifestSha256:hash(bytes),scopeSource:'User requested engineering preparation for '+o.source.repository,arrangementSource:'Read-only work preparation; no implementation, approval or dispatch',disabledMcpServers:o.config.disabledMcpServers,allowedInstructionSources:o.config.allowedInstructionSources,timeoutMs:o.config.timeoutMs,executionKind:o.config.executionKind??'native_capture',beforeTurn:check,afterTurnStarted:()=>{turnStarted=performance.now();},beforeSendSync:()=>{if(o.stopped())throw new Error('project_work_preparation_stopped');previous.assertCurrent();},gate});o.onSession(session);
+    session=await BoundedCodexSession.start({executable:choice?.executable??o.config.codexExecutable,...(choice?{aiModel:modelChoice(choice)}:{}),directory:join(o.directory,'native'),operation:o.directory,candidate,role:'verifier_fact',projectPreparation:'file-search',system,inputManifestSha256:hash(bytes),scopeSource:'User requested engineering preparation for '+o.source.repository,arrangementSource:'Read-only work preparation; no implementation, approval or dispatch',disabledMcpServers:o.config.disabledMcpServers,allowedInstructionSources:o.config.allowedInstructionSources,timeoutMs:o.config.timeoutMs,executionKind:o.config.executionKind??'native_capture',beforeTurn:checkSource,beforePreparationComplete:checkSource,afterTurnStarted:()=>{turnStarted=performance.now();},beforeSendSync:()=>{assertRunning();previous.assertCurrent();},gate});o.onSession(session);
     await session.turn(bytes,candidate,workPreparationSchema(candidate.H));await session.close();session=undefined;
     return await readWorkProposal(o.directory,o.source);
   }finally{await session?.close();}

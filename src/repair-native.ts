@@ -54,6 +54,7 @@ export type NativeOptions = {
   resumeFrom?: string;
   allowedInstructionSources: Array<{ path: string; sha256: string }>;
   timeoutMs: number; executionKind: 'fixture' | 'native_capture'; projectRepair?: boolean; projectFiles?:true; secretaryContacts?:boolean; secretaryDeliveries?:boolean; secretaryDeliveryReports?:boolean; secretaryWorkbench?:boolean; secretaryScopeFollowupReports?:boolean; secretaryQueueActions?:boolean;secretaryReceptionReports?:boolean;secretaryTaskSources?:boolean; beforeTurn?: () => Promise<void>; beforeSendSync?:()=>void;control?:NativeControlPolicy;gate?: { editProfile?:EditProfile; beforeToolReplay?:(result:unknown)=>void; check(): Promise<unknown>; call(p: { tool: string; arguments: any; callId: string },beforeRegistration?:()=>void): Promise<unknown> };
+  beforePreparationComplete?: () => Promise<void>;
 };
 export const findingSchema = {
   type: 'object', properties: { candidateH: { type: 'string' }, decision: { type: 'string', enum: ['confirmed', 'refuted', 'needs_owner', 'repaired', 'no_change'] }, report: { type: 'string' } }, required: ['candidateH', 'decision', 'report'], additionalProperties: false
@@ -455,6 +456,15 @@ export class BoundedCodexSession {
       } catch (error) {
         this.boundaryFailure = error instanceof Error ? error.message : String(error);
         save(join(this.o.directory, 'native-boundary-failure.json'), { reason: this.boundaryFailure, stage: 'final_capture_rejected' }); return;
+      }
+      // A rejected live source check must also leave cold readback without a completion receipt.
+      if(this.o.projectPreparation&&this.o.beforePreparationComplete){
+        try{await this.o.beforePreparationComplete();}
+        catch(error){
+          this.boundaryFailure=error instanceof Error?error.message:String(error);
+          save(join(this.o.directory,'native-boundary-failure.json'),{reason:this.boundaryFailure,stage:'final_source_rejected'});
+          throw error;
+        }
       }
     }
     if (!this.previous&&parsed.status === 'final_observed') save(join(this.o.directory, 'completed.json'), { kind: 'controlled-codex-execution', binding: this.binding, rawSha256: hash(raw), inputSha256: hash(await readFile(join(this.o.directory, 'stdin.ndjson'))), contractSha256: hash(await readFile(join(this.o.directory, 'expected-requests.json'))), reconciledSha256: hash(await readFile(join(this.o.directory, 'reconciled-tools.json'))), ...(this.toolTransports.length ? { toolTransportsSha256: hash(await readFile(join(this.o.directory, 'native-tool-transports.json'))) } : {}), finalAnswers: parsed.turns.map(t => t.final), processExit: this.rpc.exit });

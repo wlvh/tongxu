@@ -846,7 +846,16 @@ export class ProjectWork{
       d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},...(issueReviewRequired?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification:this.config.verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started','Explicit read-only engineering preparation');
       if(useSourcedWorkflow&&!workflowPrompt)throw new Error(workflowProblem??'coding_workflow_source_unavailable');
       const result=await prepareWorkProposal({source,issue:d.issue,goal:d.goal,directory,config:await this.executor(true),verification:this.config.verification,previous,
-        ...(workflowPrompt?{workflowPrompt}:{}),check:()=>this.verify(scope),stopped:()=>job.stop||!this.accepting,onSession:s=>{job.session=s;}});
+        ...(workflowPrompt?{workflowPrompt}:{}),check:async boundary=>{
+          await this.verify(scope);
+          if(boundary==='source'){
+            const current=await this.readIssue(scope,issue.number);
+            const head=current.defaultHead===undefined?scope.repository.defaultHead:current.defaultHead;
+            if(current.number!==issue.number||current.url!==issue.url||current.githubIssue?.id!==issue.githubIssue?.id||
+               hash(current.body)!==bodySha256||head!==H||current.defaultBranch!==issue.defaultBranch)
+              throw new Error('project_work_source_changed_prepare_again');
+          }
+        },stopped:()=>job.stop||!this.accepting,onSession:s=>{job.session=s;}});
       if(job.stop||!this.accepting)throw new Error('project_work_preparation_stopped');d=this.store.get(scope,id);
       this.save(scope,{...d,preparation:{...d.preparation!,...result},stage:result.ready?'prepared':'needs_input',problem:result.ready?null:result.validationProblem??'project_work_requirements_need_clarification'},'preparation_completed','Proposal only; no implementation or authority granted');
     });

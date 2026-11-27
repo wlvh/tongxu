@@ -183,6 +183,8 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 准备输出V4由`project-work-contract`定义专用proposal对象schema；`repair-native`对live与cold按明确preparation profile及准确prompt/input/schema元组双向隔离，旧V1—V3保持各自字符串解析路径。`project-work`只从ScopedStore取得紧邻版本和固定工作目录，`project-work-preparation`核完整原capture与同source／Issue／goal，追加有界未接受报告数据并在发送前同步核原件。固定 Git 文件搜索／分段观察累计最多 768 KiB，按实际发送的完整响应文本计入参数、预算信息和回退。原生协议重发原回复也计入同一预算。超长非法参数留在原始请求捕获中，剩余预算不足以返回回退时记录失败。它不改原版本或提供执行／材料批准；新proposal仍走原所有验证和Owner门。相关测试沿原project-work／implementation-native-profile及first-use HTTP fixture。
 
+首次输入前和写入准备完成回执前，宿主核当前项目身份、Issue 正文与固定主干。每次新材料工具读取固定 Git 对象后，在发送回复前核一次当前项目和停止状态，包含最后一份回复；调用开始仍有本机停止与轮次检查。最后核对失败保留原捕获，冷读只能按已保存证据判断完成状态，不重做当时的项目核对。材料整文件、分段、累计响应与准备时限沿原上限。
+
 `project-work-current`只采集真实当前官方元数据／环境并封存不可变有限currentCheck，所有新批准与最后派发继续走原Authority／billing消费者。失败接续先以CAS固定唯一前后继，原终态、claim释放及准确lease-history完成后才推进原work版本，不覆盖旧Grant或授权。`implementation-readonly-failure`用运行时签发proof核完整唯一原wire／回执、零禁止效果、结束证明及完整H0/index/flags；独立host失败保留无模型报告含义，普通complete／健康验证失败不放宽。原check的raw变化拒绝与新显式观察分开保存，GET不签proof。
 
 `implementation-ai`复用既有AISettings的独立implementer角色，只有新计划冻结项目选择；Native和报告链核实际原模型，不重绑旧计划。`repair-edits`按独立新editProfile合成有界字面替换，仍由RepairTools原完整hash／Grant／handoff／租约／最后同步门写一次；`implementation-edits`从原beforeText核冷回放。新工具spec／首次输入、验证修正、补充和报告按原request/plan/manifest精确分派；旧缺字段走旧字节。受影响回归沿原repair/native/Owner/Implementation/ProjectWork/Docker，无第二套授权或配额平台。
