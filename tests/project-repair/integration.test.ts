@@ -541,7 +541,7 @@ test('ordinary project implementation reads and preserves an unrelated large exe
  assert.equal(result.testCandidateBinding.candidateTree,result.tests.T);
 });
 
-function readonlyImplementationFixture(code:string,fault:string,partialFinal=false){
+function readonlyImplementationFixture(code:string,fault:string,partialFinal=false,firstVersionOnly=false){
   code=code.replace("import fs from 'node:fs';", "import fs from 'node:fs';import{createHash}from'node:crypto';import{dirname}from'node:path';");
   const toolStart=code.indexOf('const tool=(name,args)=>'),toolEnd=code.indexOf("\nrl.on('line'",toolStart);assert.ok(toolStart>=0&&toolEnd>toolStart);
   const replacement=`let fixtureDynamic=null;const tool=(name,args)=>{if(name==='tongxu_replace_file'&&context.request?.continuation)args.text+='\\n// scoped supplement after original result\\n';stage=name;const serial=++implementationToolSerial,callId='call-'+process.pid+'-'+turn+'-'+name+'-'+serial,id='tool-'+current+'-'+name+'-'+serial,time=Date.now();fixtureDynamic={id:callId,type:'dynamicToolCall',tool:name,namespace:null,arguments:args,status:'inProgress',contentItems:null,success:null,startedAtMs:time,completedAtMs:null};const started={method:'item/started',params:{threadId:thread.id,turnId:current,startedAtMs:time,item:fixtureDynamic}},request={id,method:'item/tool/call',params:{threadId:thread.id,turnId:current,callId,tool:name,namespace:null,arguments:args}};emit(started);const directory=dirname(process.cwd()),file=directory+'/native-tool-transports.json',rows=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[],sha=x=>createHash('sha256').update(x).digest('hex');rows.push({requestSha256:sha(JSON.stringify(request)),startSha256:sha(JSON.stringify(started)),callId,threadId:thread.id,turnId:current,transport:'owned-app-server-dynamic-rpc',appServerPid:process.pid,appServerExecutableSha256:sha(fs.readFileSync(process.argv[1])),observedHelperPids:[],helperObservation:'no_helper_observed_not_required_for_direct_rpc'});fs.writeFileSync(file,JSON.stringify(rows),{mode:0o600});log({kind:'tool-request',name});emit(request)};`;
@@ -556,6 +556,7 @@ function readonlyImplementationFixture(code:string,fault:string,partialFinal=fal
       emit({method:'item/agentMessage/delta',params:{...identity,itemId:id,delta:'Fixture partial answer, never a model final.'},emittedAtMs:Date.now()});
     }`+boundary);
   }
+  if(firstVersionOnly)code=code.replace('if(!context.request?.continuation&&',"if(process.cwd().includes('/version-1/')&&!context.request?.continuation&&");
  return code;
 }
 
@@ -574,7 +575,9 @@ function implementationClaim(store:string,operation:string){
 }
 type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration';
 async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary){
- const readonlyTests=fault==='readonly-project-test',projectReadonly=fault==='readonly-project-restart'||readonlyTests;
+ const expiresAfterClose=fault==='readonly-project-grant-expires-after-close';
+ const expiredRestart=fault==='readonly-project-expired-grant'||expiresAfterClose;
+ const readonlyTests=fault==='readonly-project-test'||expiredRestart,projectReadonly=fault==='readonly-project-restart'||readonlyTests;
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
  const issueRevisionCase=fault==='issue-revision'||fault==='issue-revision-legacy'||stopBeforePatch;
@@ -719,8 +722,12 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
  if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){", "const initialB=context.request?.issue?.number===202&&context.request.continuation?.supplement.text==='Also add a retention deadline for the download.'&&!context.originalReport;if(initialB&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(initialB&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The unchanged candidate failed the new download requirement.'});return;}if(stage==='tongxu_read_file'){");
  if(fault==='literal-large'||fault==='validation-literal'){code=code.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){globalThis.literalBefore=v.text;");code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'){args.edits=[{oldText:globalThis.literalBefore.split('\\n// padding\\n')[0],newText:args.text.trimEnd()}];globalThis.literalBefore=args.text.trimEnd()+globalThis.literalBefore.slice(args.edits[0].oldText.length);delete args.text;}stage=name;const serial=");}
  if(readonlyFault){
-  code=readonlyImplementationFixture(code,fault!);
-  const wait=LiveProcess.prototype.waitFor;t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:any,budget:number){if(this.directory.startsWith(f.root+'/project-work/')&&(this.directory.includes('/version-1/')||fault==='readonly-zero-failed')&&this.directory.endsWith('/implementer'))return readonlyTests?waitForTestThenTimeout(this,wait,predicate):wait.call(this,predicate,1200);return wait.call(this,predicate,budget);});
+  code=readonlyImplementationFixture(code,expiredRestart?'readonly-project-test':fault!,false,expiredRestart);
+  if(expiredRestart){
+    const account="if(m.method==='account/read')";assert.ok(code.includes(account));
+    code=code.replace(account,`if(m.method==='account/read'&&fs.existsSync(${JSON.stringify(join(f.root,'refuse-account-read'))})){emit({id:m.id,error:{code:-32603,message:'fixture account read failed'}});return;}\n`+account);
+  }
+  const wait=LiveProcess.prototype.waitFor;t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:any,budget:number){if(this.directory.startsWith(f.root+'/project-work/')&&(this.directory.includes('/version-1/')||fault==='readonly-zero-failed')&&(this.directory.endsWith('/implementer')||expiredRestart&&this.directory.endsWith('/first-input/native')))return readonlyTests?waitForTestThenTimeout(this,wait,predicate):wait.call(this,predicate,1200);return wait.call(this,predicate,budget);});
  }
  if(adoptedReview&&fault!=='project-development')code=code.replace("if(mode==='host-unavailable'&&turn===1)",
    "if(context.material?.issue&&context.reviewedInputSha256){finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:'PASS',report:'Explicit fixture review of the exact Issue and plan.',findings:[],coverageGaps:[],ownerQuestions:[]});return;}if(mode==='host-unavailable'&&turn===1)");
@@ -730,14 +737,14 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
  await writeFile(f.config.codexExecutable,code);
  const originals=join(f.root,'work-owner-comments.json'),gh=join(f.root,'work-owner.mjs');await writeFile(originals,'[]');
  const ghCode=`#!${process.execPath}\nimport fs from 'node:fs';const a=process.argv.slice(2),file=${JSON.stringify(originals)},rows=JSON.parse(fs.readFileSync(file,'utf8')),out=x=>console.log(JSON.stringify(x));const fault=fs.existsSync(file+'.fault')?JSON.parse(fs.readFileSync(file+'.fault','utf8')):null,p=a.find(x=>x.startsWith('repos/')),point=a.at(-1)==='user'?'adopt-user':p?.includes('/comments?')?(rows.length?'delegate-comments':'adopt-comments'):null;if(fault?.hold===point&&fs.existsSync(file+'.hold')){fs.writeFileSync(file+'.waiting','1');while(fs.existsSync(file+'.hold'))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}if(a.includes('graphql')){const id=a.find(x=>x.startsWith('id=')).slice(3);out(rows.find(x=>x.comment.node_id===id).graph);}else if(a.at(-1)==='user')out({id:101});else{const p=a.find(x=>x.startsWith('repos/'));if(p.includes('/issues/comments/'))out(rows.find(x=>String(x.comment.id)===p.split('/').at(-1)).comment);else if(a.includes('POST')){const n=Number(p.split('/')[4]),id=7000000001+rows.length,node='IC_'+id,time=new Date().toISOString(),body=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1],'utf8')).body,url='https://github.com/fixture/reception/issues/'+n+'#issuecomment-'+id,comment={id,node_id:node,body,user:{id:101,type:'User'},created_at:time,updated_at:time,issue_url:'https://api.github.com/repos/fixture/reception/issues/'+n,html_url:url},graph={data:{viewer:{databaseId:101},node:{__typename:'IssueComment',id:node,fullDatabaseId:String(id),author:{__typename:'User',databaseId:101},editor:null,lastEditedAt:null,body,createdAt:time,updatedAt:time,url,issue:{number:n,repository:{nameWithOwner:'fixture/reception'}}}}};if(fault?.unknown){process.exit(17);}rows.push({comment,graph});fs.writeFileSync(file,JSON.stringify(rows));if(rows.length===fault?.lose){fs.unlinkSync(file+'.fault');process.exit(17);}out(comment);}else out(rows.filter(x=>x.comment.issue_url.endsWith('/'+Number(p.split('/')[4]))).map(x=>x.comment));}`;
- const publisher=issueRevisionCase?ghCode.replace("if(a.includes('graphql'))",`if(a.includes('PATCH')){
+ const publisher=expiredRestart?ghCode.replace('time=new Date().toISOString()',"time=new Date(Date.now()+Number(fs.existsSync(file+'.clock')?fs.readFileSync(file+'.clock','utf8'):0)).toISOString()"):issueRevisionCase?ghCode.replace("if(a.includes('graphql'))",`if(a.includes('PATCH')){
    if(p!=='repos/fixture/reception/issues/204')throw Error('fixture_wrong_issue');
    const body=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1],'utf8')).body;
    fs.appendFileSync(file+'.patches','1\\n');fs.writeFileSync(file+'.issue204',body);process.exit(17);
  }if(a.includes('graphql'))`):ghCode;
  await writeFile(gh,publisher,{mode:0o700});
  const verification=direct?(await (await import('../w2/docker-protocol-fixture.js')).dockerProtocolFixture(t,docker.endpoint)).config:docker;
- const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(publisher),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
+ const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(publisher),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:expiredRestart?120000:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
  const issuePeer=adoptedReview||issueRevisionCase?await additionalFixture(t,'kimi'):null;
  if(issuePeer){
    const source=await readFile(issuePeer.binary,'utf8');
@@ -2772,7 +2779,34 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
        const fresh=await post('/api/project-work/create',{...first,requestId:randomUUID(),conversationId:randomUUID(),newWork:true});
        assert.equal(fresh.status,200);assert.notEqual(fresh.value.id,id);return;
    };
+   const handoff=RepairTools.prototype.handoff;
+   const refuseInitialIssue=expiredRestart?t.mock.method(RepairTools.prototype,'handoff',async function(this:RepairTools,...args:Parameters<typeof handoff>){
+     await handoff.apply(this,args);
+     correctionIssueEdit='\nSynthetic Issue edit after the original handoff and before send.';
+   }):null;
    const approval=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:ownerHeaders,body:'{}'});assert.equal(approval.status,202);
+   if(expiredRestart){
+     const route='/api/project-work/'+id;
+     const awaitRefusal=async(reason:string)=>{
+       for(let i=0;i<1500;i++){
+         const v=(await get(route)).value,r=v.execution?.requests[0];
+         if(r&&!r.controllerActive&&r.reason){assert.equal(r.reason,reason);return v.draft.requestId;}
+         await new Promise(resolve=>setTimeout(resolve,20));
+       }
+       return assert.fail('original first input did not settle: '+reason);
+     };
+     const requestId=await awaitRefusal('implementation_issue_source_changed');
+     refuseInitialIssue!.mock.restore();correctionIssueEdit='';
+     const beforeReplacement=await modelInputs(),marker=join(f.root,'refuse-account-read');
+     const continueFirstInput=()=>post(route+'/continue-first-input',{requestId});
+     await writeFile(marker,'refuse metadata read before replacement send');
+     try{
+       assert.equal((await continueFirstInput()).status,202);
+       assert.equal(await awaitRefusal('executor_rpc_error'),requestId);
+     }finally{await rm(marker);}
+     assert.deepEqual(await modelInputs(),beforeReplacement);
+     assert.equal((await continueFirstInput()).status,202);
+   }
    if(readonlyFault){
      let ended:any;for(let i=0;i<(readonlyTests?6500:2000);i++){const v=(await get('/api/project-work/'+id)).value;if(v.execution?.requests[0]?.reason==='executor_wait_timeout'&&!v.execution.requests[0].controllerActive){ended=v;break;}await new Promise(r=>setTimeout(r,20));}assert.ok(ended);assert.equal(ended.execution.requests[0].completeCapture,false);assert.equal(ended.execution.requests[0].phase,'active_or_unknown');
      const versionRoot=join(config.root,'works',id,'version-1'),store=projectReadonly?JSON.parse(await readFile(ended.draft.catalog.path,'utf8')).entries[0].store:join(versionRoot,'queue'),q=await QueueStore.open(store);t.after(()=>q.close());const old=q.issueImplementations().state(ended.draft.source,ended.draft.requestId),audit=()=>{const db=new DatabaseSync(join(store,'queue.sqlite'),{readOnly:true});try{return (db.prepare("SELECT * FROM events WHERE kind LIKE 'issue_implementation_readonly_%' ORDER BY id").all() as any[]).map(e=>({...e,data:JSON.parse(e.data).value}));}finally{db.close();}};
@@ -2791,6 +2825,121 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
        assert.equal(changed,true);const refused=q.issueImplementations().state(old.source,old.id),reject=audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_rejected').at(-1);assert.equal(reject.data.permanent,false);assert.equal(refused.readonlyFailure,null);const checks=audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_started').length;await get('/api/project-work/'+id);await get('/api/project-work/'+id);assert.equal(audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_started').length,checks);
      }
      const priorTest=readonlyTests?await endedTimeoutTest(old,t):null;
+     if(expiredRestart){
+       const route='/api/project-work/'+id,request=old.firstInputContinuation,op=old.plan.operationRoot;
+       assert.ok(request);
+       const ledger=join(op,'ownership-history'),released=(await readdir(ledger)).filter(name=>name.endsWith('-released.json'));
+       assert.equal(released.length,2);
+       assert.equal((await readdir(join(op,'first-input-history'))).length,1);
+       const leasePath=join(old.plan.workspace,'.git/tongxu-writer.json'),lease=JSON.parse(await readFile(leasePath,'utf8'));
+       const handoffPaths=(await readdir(op)).filter(name=>name.startsWith('handoff-')).map(name=>join(op,name));
+       assert.equal(handoffPaths.length,2);
+       const captures=await Promise.all([...handoffPaths,...released.map(name=>join(ledger,name)),
+         join(request.nativeDirectory,'stdin.ndjson'),join(request.nativeDirectory,'stdout.ndjson'),join(op,'first-input/failure.json')]
+         .map(async path=>({path,bytes:await readFile(path)})));
+       assert.equal(nativeInputs(captures.at(-3)!.bytes,'turn/start').length,1);
+       assert.ok(projectApproval);
+       const oldInputs=await modelInputs();assert.equal(oldInputs.length,projectApproval.reviewed.length+1);
+       const qdb=new DatabaseSync(join(store,'queue.sqlite'),{readOnly:true});t.after(()=>qdb.close());
+       const terminals=()=>qdb.prepare("SELECT id FROM events WHERE kind='issue_implementation_terminal' AND json_extract(data,'$.value.operation')=?").all(old.operation);
+       const claim=()=>qdb.prepare('SELECT * FROM claims WHERE operation=?').get(old.operation);
+       const oldClaim=claim();assert.ok(oldClaim);assert.deepEqual(terminals(),[]);
+       const scoped={account,repository:{id:1,nodeId:'R_FIRST',fullName:'fixture/reception',defaultHead:H},generation:1} as ProjectChatScope;
+       const workStore=await ProjectWorkStore.open(config.root);t.after(()=>workStore.close());
+       const oldGrant=workStore.development(scoped);assert.ok(oldGrant?.approval);assert.ok(Date.parse(oldGrant.expiresAt)>Date.now());
+       const expireOriginalGrant=async()=>{
+         const Clock=Date,offset=Date.parse(oldGrant.expiresAt)-Clock.now()+1;
+         assert.ok(offset>0);
+         await writeFile(originals+'.clock',String(offset));
+         globalThis.Date=new Proxy(Clock,{
+           get(target,key,receiver){return key==='now'?()=>Clock.now()+offset:Reflect.get(target,key,receiver);},
+           construct(target,args){return Reflect.construct(target,args.length?args:[Clock.now()+offset]);}
+         });
+         t.after(()=>{globalThis.Date=Clock;});
+         assert.ok(Date.parse(oldGrant.expiresAt)<=Date.now());
+       };
+       const restart=()=>post(route+'/restart-failure',{});
+       const settled=async()=>{
+         for(let i=0;i<1500;i++){
+           const summary=(await get('/api/project-work')).value.works.find((work:any)=>work.id===id);
+           if(!summary.active)return (await get(route)).value;
+           await new Promise(resolve=>setTimeout(resolve,20));
+         }
+         return assert.fail('old failure close did not settle');
+       };
+       if(!expiresAfterClose){
+         await expireOriginalGrant();
+         assert.equal((await post(route+'/prepare',{goal:first.goal})).status,202);
+         assert.equal((await settled()).draft.problem,'project_work_original_active_or_unknown');
+         const originalOwnerSource=await readFile(originals);
+         await writeFile(originals,'[]');
+         try{
+           assert.equal((await restart()).status,202);
+           const refused=await settled();
+           assert.equal(refused.execution.requests[0].phase,'active_or_unknown');
+           assert.equal(refused.draft.problem,'owner_original_source_unavailable');
+           assert.deepEqual(claim(),oldClaim);
+           assert.deepEqual(terminals(),[]);assert.equal(await exists(leasePath),true);
+           assert.deepEqual(await modelInputs(),oldInputs);
+         }finally{await writeFile(originals,originalOwnerSource);}
+       }
+       assert.equal((await restart()).status,202);
+       const closed=await settled();
+       const originalExecution=(page:any)=>expiresAfterClose?page.history[0]?.execution:page.execution;
+       assert.equal(originalExecution(closed)?.requests[0].phase,'returned',closed.draft.problem);
+       assert.equal(closed.resultStatus.current,false);
+       if(expiresAfterClose){
+         assert.equal(closed.draft.version,2);assert.ok(closed.draft.currentCheck);assert.equal(closed.draft.catalog,null);
+         await expireOriginalGrant();
+         const blocked=await post(route+'/start',{version:2,proposalSha256:closed.draft.preparation.proposalDigest,projectDevelopment:true});
+         assert.equal(blocked.value.error,'project_work_restart_project_authorization_changed');
+       }else{
+         assert.equal(closed.resultStatus.latest.phase,'returned');
+         assert.equal(closed.draft.version,1);assert.equal(closed.draft.requestId,old.id);assert.equal(closed.draft.restart,null);
+       }
+       const failedReports=originalExecution(closed).reports;
+       assert.equal(failedReports[0].failureKind,'ended_readonly_timeout');
+       assert.equal(failedReports[0].H1,null);assert.equal(failedReports[0].report,null);
+       assert.equal(failedReports[0].testToolCalls,1);assert.equal(failedReports[0].testToolResults[0].passed,false);
+       assert.equal(claim(),undefined);assert.equal(await exists(leasePath),false);assert.equal(terminals().length,1);
+       const closeFiles=[join(op,'failure-close/result.json'),join(ledger,lease.generation+'-released.json')];
+       const closeBytes=await Promise.all(closeFiles.map(path=>readFile(path)));
+       await restart();await settled();
+       await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
+       assert.deepEqual(originalExecution((await get(route)).value).reports,failedReports);
+       await restart();await settled();
+       assert.equal(terminals().length,1);assert.equal(claim(),undefined);
+       assert.deepEqual(await Promise.all(closeFiles.map(path=>readFile(path))),closeBytes);
+       assert.deepEqual(await modelInputs(),oldInputs);
+       assert.deepEqual(workStore.development(scoped),oldGrant);
+       assert.equal(ownerURLs.length,1);assert.equal(JSON.parse(await readFile(originals,'utf8')).length,2);
+
+       assert.equal((await post(route+'/prepare',{goal:first.goal})).status,202);
+       await wait(id,'prepared');const prepared=(await get(route)).value;
+       const nextVersion=expiresAfterClose?3:2;
+       assert.equal(prepared.draft.id,id);assert.equal(prepared.draft.version,nextVersion);assert.notEqual(prepared.draft.requestId,old.id);
+       assert.equal(prepared.draft.preparation.H,H);assert.deepEqual(prepared.history.find((v:any)=>v.version===1).execution.reports,failedReports);
+       const preparedInputs=await modelInputs();assert.deepEqual(preparedInputs.slice(0,-1),oldInputs);
+       const preparationWire=await readFile(join(prepared.draft.preparation.directory,'native','stdin.ndjson'));
+       assert.equal(nativeInputs(preparationWire,'turn/start').length,1);
+       assert.equal(ownerURLs.length,1);
+       const next=await post(route+'/start',{version:nextVersion,proposalSha256:prepared.draft.preparation.proposalDigest,projectDevelopment:true});
+       assert.equal(next.status,202,JSON.stringify(next));assert.equal(next.value.waitingForOwner,true);assert.equal(ownerURLs.length,2);
+       assert.deepEqual(await modelInputs(),preparedInputs);
+       const newOwner=new URL(ownerURLs[1]!).hash.slice(1);
+       assert.notEqual(newOwner,capability);
+       assert.equal((await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:{...ownerHeaders,Origin:url.origin,Authorization:'Owner '+newOwner},body:'{}'})).status,202);
+       await wait(id,'delivered');const done=(await get(route)).value,report=done.execution.reports[0];
+       assert.equal(report.H0,H);assert.ok(report.H1);assert.equal(report.report.decision,'implemented');assert.equal(report.tests.passed,true);
+       assert.notEqual(report.tests.candidateTreeSha256,priorTest!.result.candidateTreeSha256);
+       const newGrant=workStore.development(scoped);assert.ok(newGrant?.approval);
+       assert.equal(newGrant.version,nextVersion);assert.notEqual(newGrant.approval.delegation,oldGrant.approval.delegation);
+       assert.equal(JSON.parse(await readFile(originals,'utf8')).length,4);
+       assert.deepEqual(done.history.find((v:any)=>v.version===1).execution.reports,failedReports);
+       for(const {path,bytes} of captures)assert.deepEqual(await readFile(path),bytes);
+       await priorTest!.assertOriginal();
+       return;
+     }
      if(priorTest){
        await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
        const cold=(await get('/api/project-work/'+id)).value;
@@ -2930,6 +3079,8 @@ test('first use literal edits preserve the frozen profile across validation corr
 test('first use explicit implementer settings freeze new plans while owner and later settings cannot rebind them',t=>firstUseProjectWork(t,'implementation-ai'));
 for(const mode of ['readonly-restart','readonly-index','readonly-flags','readonly-wire','readonly-nonread','readonly-terminal','readonly-release','readonly-check','readonly-zero-failed','readonly-project-restart'])test('first use ended readonly timeout strict host evidence '+mode,t=>firstUseProjectWork(t,mode));
 test('ordinary project restarts after an ended timeout with a healthy failed registered test',t=>firstUseProjectWork(t,'readonly-project-test'));
+test('ordinary project closes an ended tested timeout after grant expiry and requires fresh preparation and Owner approval',t=>firstUseProjectWork(t,'readonly-project-expired-grant'));
+test('ordinary project can prepare again when the grant expires after timeout closure before successor registration',t=>firstUseProjectWork(t,'readonly-project-grant-expires-after-close'));
 for(const mode of ['validation-restart','validation-restart-failed','validation-restart-current','validation-restart-intent','validation-restart-terminal','validation-restart-release','validation-restart-version','validation-restart-check'])test('first use expired failure same-work zero-round restart '+mode,t=>firstUseProjectWork(t,mode));
 test('first use expired complete preparation host recheck without model',t=>firstUseProjectWork(t,'expiry-a'));
 

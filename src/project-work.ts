@@ -102,18 +102,39 @@ export class ProjectWork{
     const grant=this.store.development(scope);
     return grant?.approval&&Date.parse(grant.expiresAt)>Date.now()?grant:null;
   }
-  private checkRestartMode(scope:ProjectChatScope,draft:ProjectWorkDraft,project:boolean,starting=false){
-    if(!draft.restart)return;
+  private restartDevelopment(scope:ProjectChatScope,draft:ProjectWorkDraft,project:boolean){
+    if(!draft.restart)return null;
     const original=draft.restart.predecessor.project;
     if(Boolean(original)!==project||Boolean(draft.projectDevelopment)!==project)throw new Error('project_development_restart_requires_original_scope');
-    if(original){
-      const grant=this.activeDevelopment(scope);
-      if(draft.restart.predecessor.failureKind!=='ended_readonly_timeout'||!grant?.approval||grant.approval.adoption!==original.adoption||
-         grant.approval.delegation!==original.delegation||join(this.config.root,'works',grant.work,'version-'+grant.version,'development','queue')!==original.store)
-        throw new Error('project_work_restart_project_authorization_changed');
-      if(starting&&(draft.version!==draft.restart.successor.version||draft.requestId!==draft.restart.successor.requestId||!draft.currentCheck))
-        throw new Error('project_work_current_check_incomplete');
-    }
+    if(!original)return null;
+    const grant=this.store.development(scope);
+    if(draft.restart.predecessor.failureKind!=='ended_readonly_timeout'||!grant?.approval||grant.approval.adoption!==original.adoption||
+       grant.approval.delegation!==original.delegation||!Number.isFinite(Date.parse(grant.expiresAt))||
+       join(this.config.root,'works',grant.work,'version-'+grant.version,'development','queue')!==original.store)
+      throw new Error('project_work_restart_project_authorization_changed');
+    return grant;
+  }
+  private checkRestartMode(scope:ProjectChatScope,draft:ProjectWorkDraft,project:boolean,starting=false){
+    const grant=this.restartDevelopment(scope,draft,project);
+    if(!grant)return;
+    if(Date.parse(grant.expiresAt)<=Date.now())throw new Error('project_work_restart_project_authorization_changed');
+    const successor=draft.restart!.successor;
+    if(starting&&(draft.version!==successor.version||draft.requestId!==successor.requestId||!draft.currentCheck))
+      throw new Error('project_work_current_check_incomplete');
+  }
+  private checkRestartIdentity(d:ProjectWorkDraft){
+    if(!d.restart)return;
+    const {predecessor:p,successor:s}=d.restart,last=d.prior?.at(-1);
+    if(!chatId(s.requestId)||s.version!==p.version+1||p.source!=='work-'+d.id+'-v'+p.version||
+       !(d.version===p.version&&d.source===p.source&&d.requestId===p.requestId||
+         d.version===s.version&&d.requestId===s.requestId&&last?.version===p.version&&last.source===p.source&&last.requestId===p.requestId))
+      throw new Error('project_work_restart_predecessor_changed');
+  }
+  private expiredPreparedRestart(scope:ProjectChatScope,d:ProjectWorkDraft){
+    if(!d.restart||d.catalog||d.version!==d.restart.successor.version)return null;
+    this.checkRestartIdentity(d);
+    const grant=this.restartDevelopment(scope,d,!!d.projectDevelopment);
+    return grant&&Date.parse(grant.expiresAt)<=Date.now()?d.restart.predecessor:null;
   }
   private developmentScope(grant:ProjectDevelopment){return 'development-'+grant.work+'-v'+grant.version;}
   private async executor(preparation=false){const b=await regular(this.config.executor.path);if(hash(b)!==this.config.executor.sha256)throw new Error('project_work_executor_changed');const config=JSON.parse(b.toString()) as RepairConfig;return preparation&&this.config.preparationTimeoutMs!==undefined?{...config,timeoutMs:this.config.preparationTimeoutMs}:config;}
@@ -781,10 +802,17 @@ export class ProjectWork{
   }
   async prepare(scope:ProjectChatScope,id:string,b:Row){
     if(!exactKeys(b,['goal'])||typeof b.goal!=='string'||b.goal.length>2048||b.goal.includes('\0'))throw new Error('project_work_goal_invalid');const current=await this.recover(scope,this.store.get(scope,id));
-    if(current.stage==='authorizing'&&!current.stopRequested)throw new Error('project_work_owner_source_unknown');if(current.restart)throw new Error('project_work_restart_requires_current_check');
+    if(current.stage==='authorizing'&&!current.stopRequested)throw new Error('project_work_owner_source_unknown');if(current.restart&&!this.expiredPreparedRestart(scope,current))throw new Error('project_work_restart_requires_current_check');
     if(current.stage==='preparing')return {id,active:!!this.active.get(id),originalRetained:true};
     return this.job(scope,id,async job=>{
-      let d=this.store.get(scope,id);d=this.save(scope,{...d,...(d.version===0&&!d.preparation&&!d.catalog?{goal:b.goal}:{draftGoal:b.goal})},'preparation_goal_saved','Explicit draft input retained before checking conditions; fixed version goal stays unchanged');const setting=this.store.settings(scope);if(!setting)throw new Error('project_work_repository_location_required');await this.verify(scope);
+      let d=this.store.get(scope,id);
+      if(d.restart){
+        const predecessor=this.expiredPreparedRestart(scope,d);
+        if(!predecessor)throw new Error('project_work_restart_requires_current_check');
+        await(await this.controls(scope)).failureRestartFiles(predecessor.source,predecessor.requestId,predecessor);
+        if(d.checking)await assertCurrentAttemptEnded(d.checking.directory,this.config.verification);
+      }
+      d=this.save(scope,{...d,...(d.version===0&&!d.preparation&&!d.catalog?{goal:b.goal}:{draftGoal:b.goal})},'preparation_goal_saved','Explicit draft input retained before checking conditions; fixed version goal stays unchanged');const setting=this.store.settings(scope);if(!setting)throw new Error('project_work_repository_location_required');await this.verify(scope);
       if(setting.verified===false)throw new Error(setting.problem??'project_work_repository_location_required');
       if(d.catalog){
         const controls=await this.controls(scope),entry=(await controls.state()).find(x=>x.id===d.source);
@@ -815,7 +843,7 @@ export class ProjectWork{
         try{workflowPrompt=(await readCodingWorkflowSource()).prompt('engineering_owner');}
         catch(error){workflowProblem=problem(error);}
       }
-      d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},...(issueReviewRequired?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification:this.config.verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started','Explicit read-only engineering preparation');
+      d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},...(issueReviewRequired?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification:this.config.verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started','Explicit read-only engineering preparation');
       if(useSourcedWorkflow&&!workflowPrompt)throw new Error(workflowProblem??'coding_workflow_source_unavailable');
       const result=await prepareWorkProposal({source,issue:d.issue,goal:d.goal,directory,config:await this.executor(true),verification:this.config.verification,previous,
         ...(workflowPrompt?{workflowPrompt}:{}),check:()=>this.verify(scope),stopped:()=>job.stop||!this.accepting,onSession:s=>{job.session=s;}});
@@ -871,12 +899,19 @@ export class ProjectWork{
   async restartFailure(scope:ProjectChatScope,id:string){
     return this.job(scope,id,async()=>{
       let d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');
-      if(d.restart){const {predecessor:p,successor:s}=d.restart,last=d.prior?.at(-1);if(!chatId(s.requestId)||s.version!==p.version+1||p.source!=='work-'+d.id+'-v'+p.version||!(d.version===p.version&&d.source===p.source&&d.requestId===p.requestId||d.version===s.version&&d.requestId===s.requestId&&last?.version===p.version&&last.source===p.source&&last.requestId===p.requestId))throw new Error('project_work_restart_predecessor_changed');}
-      this.checkRestartMode(scope,d,!!d.projectDevelopment);
-      if(d.restart&&d.version===d.restart.successor.version){if(d.catalog){await(await this.controls(scope)).settleClosedFailure(d.source!,d.requestId);return;}await this.buildCurrent(scope,id);return;}
+      this.checkRestartIdentity(d);
+      if(d.events.some(e=>e.kind==='expired_grant_failure_closed'&&e.detail===d.requestId))return;
+      if(d.restart&&d.version===d.restart.successor.version){this.checkRestartMode(scope,d,!!d.projectDevelopment);if(d.catalog){await(await this.controls(scope)).settleClosedFailure(d.source!,d.requestId);return;}await this.buildCurrent(scope,id);return;}
       if(!d.catalog||!d.source||!d.preparation?.proposal)throw new Error('project_work_original_not_registered');await this.unchanged(scope,d,true);const controls=await this.controls(scope);
-      if(!d.restart){const info=await controls.failureRestartInfo(d.source,d.requestId);const restart={predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}};this.checkRestartMode(scope,{...d,restart},!!d.projectDevelopment);d=this.save(scope,{...d,restart},'failure_restart_requested','Explicitly settle strictly proved ended failure and redo once from original H0; original WIP retained, not transferred');}
-      const intent=d.restart!,guard=()=>{this.currentGate(scope,d,true);this.checkRestartMode(scope,d,!!d.projectDevelopment);};await controls.closeKnownFailure(intent.predecessor.source,intent.predecessor.requestId,intent.predecessor,guard);guard();
+      if(!d.restart){const info=await controls.failureRestartInfo(d.source,d.requestId);const restart={predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}};this.restartDevelopment(scope,{...d,restart},!!d.projectDevelopment);d=this.save(scope,{...d,restart},'failure_restart_requested','Explicitly settle strictly proved ended failure and redo once from original H0 if authorized; original WIP retained, not transferred');}
+      const intent=d.restart!,guard=()=>{this.currentGate(scope,d,true);return this.restartDevelopment(scope,d,!!d.projectDevelopment);};
+      // Closing the old claim requires its original authority binding. Only the successor needs an unexpired grant.
+      guard();await controls.closeKnownFailure(intent.predecessor.source,intent.predecessor.requestId,intent.predecessor,guard);
+      const grant=guard();
+      if(grant&&Date.parse(grant.expiresAt)<=Date.now()){
+        this.save(scope,{...d,restart:undefined,stage:'execution',problem:null},'expired_grant_failure_closed',d.requestId);
+        return;
+      }
       const prior=[...(d.prior??[]),{version:d.version,requestId:d.requestId,source:d.source,catalog:d.catalog,preparation:d.preparation,delivery:d.delivery}];if(prior.length>32)throw new Error('project_work_history_limit');
       d=this.save(scope,{...d,prior,version:intent.successor.version,requestId:intent.successor.requestId,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,stage:'prepared',problem:null},'failed_work_successor_prepared','Original failed/H1=null and own release verified; same work new version starts clean H0, one initial context and zero further corrections');
       await this.buildCurrent(scope,id);
