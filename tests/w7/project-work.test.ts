@@ -484,7 +484,7 @@ test('a created request survives a lost response and later explicit new work whi
 });
 test('ordinary opening retains a failed zero-round successor and cannot reset it through prepare',async t=>{
   const f=await openingFixture(t),d=openingDraft('execution');d.version=2;d.restart={predecessor:{version:1,source:'original',requestId:randomUUID(),operation:randomUUID(),requestSha256:'a'.repeat(64),planSha256:'b'.repeat(64),failureSha256:'c'.repeat(64)},successor:{version:2,requestId:d.requestId}};f.store.create(scope,d);
-  assert.deepEqual(await f.work.create(scope,openingRequest(d)),d);await assert.rejects(f.work.prepare(scope,d.id,{goal:'do not replenish the correction budget'}),/restart_requires_current_check/);assert.deepEqual(f.store.get(scope,d.id),d);assert.equal(f.work.active.size,0);
+  assert.deepEqual(await f.work.create(scope,openingRequest(d)),d);await assert.rejects(f.work.prepare(scope,d.id,{goal:'do not replenish the correction budget'}),{message:'project_work_restart_predecessor_changed'});assert.deepEqual(f.store.get(scope,d.id),d);assert.equal(f.work.active.size,0);
 });
 test('fixed material reads preserve exact Git bytes and omit unrelated large/binary files',async t=>{
   const f=await repository(t),source={path:f.source,H:f.H,repository:'fixture/project'},files=await repositoryFiles(source);
