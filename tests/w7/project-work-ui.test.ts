@@ -472,10 +472,12 @@ test('project timeout offers proof checking, retains a test blocker, and starts 
  await start;
 });
 
-test('readonly host failure is visibly incomplete and has no success or supplement action',async()=>{
- const p=await workPage(),item={...detail.draft,version:1,stage:'execution',catalog:{path:'fixture'},source:'fixture'},report={requestId:summary.id,status:'failed',H0:'a'.repeat(40),H1:null,completeCapture:false,hostEvidenceComplete:true,failureKind:'ended_readonly_timeout',report:null,hostReport:'本次实施超时，只有完整读取证据，没有完整模型报告。'};
+for(const testToolCalls of [0,1])test('readonly host failure is visibly incomplete and has no success or supplement action; registered tests='+testToolCalls,async()=>{
+ const p=await workPage(),item={...detail.draft,version:1,stage:'execution',catalog:{path:'fixture'},source:'fixture'},report={requestId:summary.id,status:'failed',H0:'a'.repeat(40),H1:null,completeCapture:false,hostEvidenceComplete:true,failureKind:'ended_readonly_timeout',report:null,testToolCalls,hostReport:testToolCalls?'本次实施已超时结束。登记测试 1 次，其中 1 次未通过。没有完整模型报告。':'本次实施已超时结束。没有在本次实施中调用测试。没有完整模型报告。'};
  p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().detail='+JSON.stringify({draft:item,execution:{reports:[report]},history:[{version:0,execution:{reports:[report]}}]})+';projectWorkData().works='+JSON.stringify([{...summary,stage:'execution',execution:{phase:'returned',status:'failed',failureKind:'ended_readonly_timeout',controllerActive:false}}])+";view='project-work';renderProjectWork();render=()=>{};");
  const texts=(n:any):string=>[n.textContent,...(n.children??[]).map(texts)].join('\n'),shown=texts(p.nodes.get('content'));assert.match(shown,/宿主失败证据（无完整模型报告）/);assert.match(shown,/原结果没有成功提交/);assert.equal(find(p.nodes.get('content'),'对原任务补充说明'),undefined);assert.equal(find(p.nodes.get('content'),'接收本次改动'),undefined);assert.equal(p.fetchCalls.length,0);
+ assert.match(shown,testToolCalls?/登记测试 1 次，其中 1 次未通过/:/没有在本次实施中调用测试/);
+ assert.doesNotMatch(shown,/受控本机仅发生读取|实际注册测试：通过/);
 });
 
 test('newer unfinished execution leaves the old result as history and an exact ended result can be received after reopening',async()=>{

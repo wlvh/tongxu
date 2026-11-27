@@ -6,6 +6,7 @@ import {exactKeys} from './authority-contract.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular,exists,processState,treeHash} from './repair-workspace.js';
 import {assertFixedWorkspaceSnapshot} from './implementation-validation.js';
+import {assertRetainedReadonlyTests} from './implementation-readonly-failure.js';
 import {executable,LiveProcess,checkCapture} from './live-process.js';
 import {codexDiscoveryArgs} from './ai-catalog.js';
 import {checkConfig} from './live-codex.js';
@@ -34,7 +35,8 @@ function predecessor(value:Row){
        result.failureKind!=='ended_readonly_timeout'||result.H0!==value.binding.H||!proof?.record.projectFiles||
        proof.proofSha256!==result.proofSha256||hash(canonical({record:proof.record,observation:proof.observation}))!==result.proofSha256||
        hash(canonical(proof.record))!==p.failureSha256||proof.record.operationRoot!==fixed.plan.operationRoot||
-       existsSync(join(fixed.plan.operationRoot,'tests')))throw new Error('project_work_restart_predecessor_changed');
+       Object.entries(proof.record.files).some(([path,sha])=>value.files[path]!==sha))throw new Error('project_work_restart_predecessor_changed');
+    assertRetainedReadonlyTests(proof.record);
     const initial=JSON.parse(read(join(fixed.plan.operationRoot,'initial-tree.json')).toString());
     if(treeHash(initial)!==proof.record.initialTreeSha256)throw new Error('project_work_restart_predecessor_changed');
     assertFixedWorkspaceSnapshot(fixed.plan.workspace,result.H0,initial,proof.observation.indexSha256,null);

@@ -541,13 +541,27 @@ test('ordinary project implementation reads and preserves an unrelated large exe
  assert.equal(result.testCandidateBinding.candidateTree,result.tests.T);
 });
 
-function readonlyImplementationFixture(code:string,fault:string){
+function readonlyImplementationFixture(code:string,fault:string,partialFinal=false){
   code=code.replace("import fs from 'node:fs';", "import fs from 'node:fs';import{createHash}from'node:crypto';import{dirname}from'node:path';");
   const toolStart=code.indexOf('const tool=(name,args)=>'),toolEnd=code.indexOf("\nrl.on('line'",toolStart);assert.ok(toolStart>=0&&toolEnd>toolStart);
   const replacement=`let fixtureDynamic=null;const tool=(name,args)=>{if(name==='tongxu_replace_file'&&context.request?.continuation)args.text+='\\n// scoped supplement after original result\\n';stage=name;const serial=++implementationToolSerial,callId='call-'+process.pid+'-'+turn+'-'+name+'-'+serial,id='tool-'+current+'-'+name+'-'+serial,time=Date.now();fixtureDynamic={id:callId,type:'dynamicToolCall',tool:name,namespace:null,arguments:args,status:'inProgress',contentItems:null,success:null,startedAtMs:time,completedAtMs:null};const started={method:'item/started',params:{threadId:thread.id,turnId:current,startedAtMs:time,item:fixtureDynamic}},request={id,method:'item/tool/call',params:{threadId:thread.id,turnId:current,callId,tool:name,namespace:null,arguments:args}};emit(started);const directory=dirname(process.cwd()),file=directory+'/native-tool-transports.json',rows=fs.existsSync(file)?JSON.parse(fs.readFileSync(file,'utf8')):[],sha=x=>createHash('sha256').update(x).digest('hex');rows.push({requestSha256:sha(JSON.stringify(request)),startSha256:sha(JSON.stringify(started)),callId,threadId:thread.id,turnId:current,transport:'owned-app-server-dynamic-rpc',appServerPid:process.pid,appServerExecutableSha256:sha(fs.readFileSync(process.argv[1])),observedHelperPids:[],helperObservation:'no_helper_observed_not_required_for_direct_rpc'});fs.writeFileSync(file,JSON.stringify(rows),{mode:0o600});log({kind:'tool-request',name});emit(request)};`;
   code=code.slice(0,toolStart)+replacement+code.slice(toolEnd);
-  code=code.replace("if(m.error)return;const v=JSON.parse", `if(m.error)return;if(fixtureDynamic){const time=Date.now();emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:time,item:{...fixtureDynamic,status:'completed',contentItems:m.result.contentItems,success:m.result.success,completedAtMs:time}}});fixtureDynamic=null;}if(!context.request?.continuation&&(context.request?.workspaceRequest?.authorization?.maxRepairRounds===1||${JSON.stringify(fault==='readonly-zero-failed')})){if(stage==='tongxu_read_file'){${fault==='readonly-project-write'?"tool('tongxu_create_file',{path:'src/readonly-counterexample.mjs',mode:'100644',text:'export const retained=true;'});":fault==='readonly-nonread'?"tool('tongxu_replace_file',{path:'src/normalize.mjs',expectedSha256:JSON.parse(m.result.contentItems[0].text).sha256,text:JSON.parse(m.result.contentItems[0].text).text});":''}return;}if(stage==='tongxu_replace_file'||stage==='tongxu_create_file')return;}const v=JSON.parse`);
+  const firstEffect=fault==='readonly-project-test'?"tool('tongxu_run_tests',{});":fault==='readonly-project-write'?"tool('tongxu_create_file',{path:'src/readonly-counterexample.mjs',mode:'100644',text:'export const retained=true;'});":fault==='readonly-nonread'?"tool('tongxu_replace_file',{path:'src/normalize.mjs',expectedSha256:JSON.parse(m.result.contentItems[0].text).sha256,text:JSON.parse(m.result.contentItems[0].text).text});":'';
+  code=code.replace("if(m.error)return;const v=JSON.parse", `if(m.error)return;if(fixtureDynamic){const time=Date.now();emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:time,item:{...fixtureDynamic,status:'completed',contentItems:m.result.contentItems,success:m.result.success,completedAtMs:time}}});fixtureDynamic=null;}if(!context.request?.continuation&&(context.request?.workspaceRequest?.authorization?.maxRepairRounds===1||${JSON.stringify(fault==='readonly-zero-failed')})){if(stage==='tongxu_read_file'){${firstEffect}return;}if(stage==='tongxu_replace_file'||stage==='tongxu_create_file'||${fault==='readonly-project-test'}&&stage==='tongxu_run_tests')return;}const v=JSON.parse`);
+  if(partialFinal){
+    const boundary='if(!context.request?.continuation&&';assert.ok(code.includes(boundary));
+    code=code.replace(boundary,`if(stage==='tongxu_run_tests'){
+      const startedAtMs=Date.now(),id=current+'-partial-final',identity={threadId:thread.id,turnId:current};
+      emit({method:'item/started',params:{...identity,startedAtMs,item:{id,type:'agentMessage',phase:'final_answer',text:'',delivery:null,questions:null,moderation:null,memoryCitation:null,startedAtMs,completedAtMs:null}},emittedAtMs:startedAtMs});
+      emit({method:'item/agentMessage/delta',params:{...identity,itemId:id,delta:'Fixture partial answer, never a model final.'},emittedAtMs:Date.now()});
+    }`+boundary);
+  }
  return code;
+}
+
+async function waitForTestThenTimeout(rpc:LiveProcess,wait:LiveProcess['waitFor'],predicate:Parameters<LiveProcess['waitFor']>[0]){
+ await wait.call(rpc,m=>m.method==='item/completed'&&m.params.item.tool==='tongxu_run_tests',120000);
+ return wait.call(rpc,predicate,50);
 }
 
 function implementationClaim(store:string,operation:string){
@@ -560,7 +574,7 @@ function implementationClaim(store:string,operation:string){
 }
 type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration';
 async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary){
- const projectReadonly=fault==='readonly-project-restart';
+ const readonlyTests=fault==='readonly-project-test',projectReadonly=fault==='readonly-project-restart'||readonlyTests;
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
  const issueRevisionCase=fault==='issue-revision'||fault==='issue-revision-legacy'||stopBeforePatch;
@@ -706,7 +720,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
  if(fault==='literal-large'||fault==='validation-literal'){code=code.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){globalThis.literalBefore=v.text;");code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'){args.edits=[{oldText:globalThis.literalBefore.split('\\n// padding\\n')[0],newText:args.text.trimEnd()}];globalThis.literalBefore=args.text.trimEnd()+globalThis.literalBefore.slice(args.edits[0].oldText.length);delete args.text;}stage=name;const serial=");}
  if(readonlyFault){
   code=readonlyImplementationFixture(code,fault!);
-  const wait=LiveProcess.prototype.waitFor;t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:any,budget:number){if(this.directory.startsWith(f.root+'/project-work/')&&(this.directory.includes('/version-1/')||fault==='readonly-zero-failed')&&this.directory.endsWith('/implementer'))return wait.call(this,predicate,1200);return wait.call(this,predicate,budget);});
+  const wait=LiveProcess.prototype.waitFor;t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:any,budget:number){if(this.directory.startsWith(f.root+'/project-work/')&&(this.directory.includes('/version-1/')||fault==='readonly-zero-failed')&&this.directory.endsWith('/implementer'))return readonlyTests?waitForTestThenTimeout(this,wait,predicate):wait.call(this,predicate,1200);return wait.call(this,predicate,budget);});
  }
  if(adoptedReview&&fault!=='project-development')code=code.replace("if(mode==='host-unavailable'&&turn===1)",
    "if(context.material?.issue&&context.reviewedInputSha256){finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:'PASS',report:'Explicit fixture review of the exact Issue and plan.',findings:[],coverageGaps:[],ownerQuestions:[]});return;}if(mode==='host-unavailable'&&turn===1)");
@@ -2760,7 +2774,7 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
    };
    const approval=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:ownerHeaders,body:'{}'});assert.equal(approval.status,202);
    if(readonlyFault){
-     let ended:any;for(let i=0;i<2000;i++){const v=(await get('/api/project-work/'+id)).value;if(v.execution?.requests[0]?.reason==='executor_wait_timeout'&&!v.execution.requests[0].controllerActive){ended=v;break;}await new Promise(r=>setTimeout(r,20));}assert.ok(ended);assert.equal(ended.execution.requests[0].completeCapture,false);assert.equal(ended.execution.requests[0].phase,'active_or_unknown');
+     let ended:any;for(let i=0;i<(readonlyTests?6500:2000);i++){const v=(await get('/api/project-work/'+id)).value;if(v.execution?.requests[0]?.reason==='executor_wait_timeout'&&!v.execution.requests[0].controllerActive){ended=v;break;}await new Promise(r=>setTimeout(r,20));}assert.ok(ended);assert.equal(ended.execution.requests[0].completeCapture,false);assert.equal(ended.execution.requests[0].phase,'active_or_unknown');
      const versionRoot=join(config.root,'works',id,'version-1'),store=projectReadonly?JSON.parse(await readFile(ended.draft.catalog.path,'utf8')).entries[0].store:join(versionRoot,'queue'),q=await QueueStore.open(store);t.after(()=>q.close());const old=q.issueImplementations().state(ended.draft.source,ended.draft.requestId),audit=()=>{const db=new DatabaseSync(join(store,'queue.sqlite'),{readOnly:true});try{return (db.prepare("SELECT * FROM events WHERE kind LIKE 'issue_implementation_readonly_%' ORDER BY id").all() as any[]).map(e=>({...e,data:JSON.parse(e.data).value}));}finally{db.close();}};
      const idle=async()=>{for(let i=0;i<1000;i++){const w=(await get('/api/project-work')).value.works.find((w:any)=>w.id===id);if(!w.active&&w.problem)return;await new Promise(r=>setTimeout(r,10));}throw Error('readonly_refusal_timeout');};
      if(['readonly-flags','readonly-wire','readonly-nonread'].includes(fault!)){
@@ -2776,7 +2790,24 @@ async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,corr
        try{await post('/api/project-work/'+id+'/restart-failure',{});await idle();}finally{fsPromises.readFile=raw;syncBuiltinESMExports();}
        assert.equal(changed,true);const refused=q.issueImplementations().state(old.source,old.id),reject=audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_rejected').at(-1);assert.equal(reject.data.permanent,false);assert.equal(refused.readonlyFailure,null);const checks=audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_started').length;await get('/api/project-work/'+id);await get('/api/project-work/'+id);assert.equal(audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_started').length,checks);
      }
-     await restartAndAssert(ended,old,q,store);const result=q.issueImplementations().state(old.source,old.id);assert.equal(result.result.failureKind,'ended_readonly_timeout');assert.equal(result.result.hostEvidenceComplete,true);assert.equal(result.result.completeCapture,false);assert.equal(result.result.report,null);assert.equal(result.validationFailure,null);return;
+     const priorTest=readonlyTests?await endedTimeoutTest(old,t):null;
+     if(priorTest){
+       await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
+       const cold=(await get('/api/project-work/'+id)).value;
+       assert.equal(cold.execution.requests[0].reason,'executor_wait_timeout');
+       assert.deepEqual(cold.execution.reports,[]);
+     }
+     await restartAndAssert(ended,old,q,store);const result=q.issueImplementations().state(old.source,old.id);assert.equal(result.result.failureKind,'ended_readonly_timeout');assert.equal(result.result.hostEvidenceComplete,true);assert.equal(result.result.completeCapture,false);assert.equal(result.result.report,null);assert.equal(result.validationFailure,null);
+     if(priorTest){
+       const delivered=(await get('/api/project-work/'+id)).value,history=delivered.history[0].execution.reports[0];
+       assert.equal(history.testToolCalls,1);assert.equal(history.testToolResults[0].passed,false);
+       assert.equal(history.report,null);assert.equal(history.H1,null);assert.match(history.hostReport,/未通过/);
+       const successor=delivered.execution.reports[0];
+       assert.equal(successor.report.decision,'implemented');assert.equal(successor.tests.passed,true);
+       assert.notEqual(successor.tests.candidateTreeSha256,priorTest.result.candidateTreeSha256);
+       await priorTest.assertOriginal();
+     }
+     return;
    }
    if(validationFault){
      let failed:any;for(let i=0;i<1000;i++){const v=(await get('/api/project-work/'+id)).value;if(v.execution?.requests[0]?.reason&&!v.execution.requests[0].controllerActive&&!v.validationFailure)throw Error(v.execution.requests[0].reason);if(v.validationFailure?.eligible&&!v.execution.requests[0].controllerActive){failed=v;break;}await new Promise(r=>setTimeout(r,20));}assert.ok(failed,'complete healthy failure must have a bounded continuation');AuthorityRecords.prototype.prepare=prepareOwner;
@@ -2898,6 +2929,7 @@ test('first use literal edits preserve large UTF8 source through H1, cold read a
 test('first use literal edits preserve the frozen profile across validation correction',t=>firstUseProjectWork(t,'validation-literal'));
 test('first use explicit implementer settings freeze new plans while owner and later settings cannot rebind them',t=>firstUseProjectWork(t,'implementation-ai'));
 for(const mode of ['readonly-restart','readonly-index','readonly-flags','readonly-wire','readonly-nonread','readonly-terminal','readonly-release','readonly-check','readonly-zero-failed','readonly-project-restart'])test('first use ended readonly timeout strict host evidence '+mode,t=>firstUseProjectWork(t,mode));
+test('ordinary project restarts after an ended timeout with a healthy failed registered test',t=>firstUseProjectWork(t,'readonly-project-test'));
 for(const mode of ['validation-restart','validation-restart-failed','validation-restart-current','validation-restart-intent','validation-restart-terminal','validation-restart-release','validation-restart-version','validation-restart-check'])test('first use expired failure same-work zero-round restart '+mode,t=>firstUseProjectWork(t,mode));
 test('first use expired complete preparation host recheck without model',t=>firstUseProjectWork(t,'expiry-a'));
 
@@ -3006,15 +3038,42 @@ process.exitCode=child.status??2;`];
  const catalogPath=join(project.root,'implementation-catalog.json');await writeFile(catalogPath,JSON.stringify({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[entry]}));
  return {project,messages,owner,scope,grant,body,ledger,entry,catalogPath,github,readIssue:async()=>({...issue,body:sourceBody,url:'https://github.com/fixture/reception/issues/74'}),changeIssue:(value:string)=>{sourceBody=value;}};
 }
-for(const writes of [false,true])test('project-scoped ended timeout checks real tool originals and SQLite closure; writes='+writes,async t=>{
+const multiAgentDeprecation='`[features].multi_agent` is deprecated. It still controls the V1 fallback. `[agents].enabled = false` disables subagent tools even when the model selects a subagent version, unless `[features].multi_agent_v2` is enabled.';
+
+async function endedTimeoutTest(original:any,t:TestContext){
+ const root=join(original.plan.operationRoot,'tests'),names=await readdir(root);assert.equal(names.length,1);
+ const directory=join(root,names[0]!),path=join(directory,'result.json'),bytes=await readFile(path),result=JSON.parse(bytes.toString());
+ assert.equal(result.passed,false);assert.equal(result.executionHealthy,true);assert.equal(result.failure,null);
+ const execution=join(directory,'tool-0','execution.json'),executionBytes=await readFile(execution),tool=JSON.parse(executionBytes.toString());
+ assert.equal(tool.phase,'finished');assert.equal(tool.capture.complete,true);assert.equal(tool.status,'failed');assert.equal(tool.cleanup,'removed');assert.equal(tool.exitCode,1);
+ t.diagnostic(`First-turn timeout has a healthy completed failed test (exit ${tool.exitCode}), ${names[0]}`);
+ return {directory,path,bytes,result,execution,assertOriginal:async()=>{
+   assert.deepEqual(await readFile(path),bytes);assert.deepEqual(await readFile(execution),executionBytes);
+ }};
+}
+
+for(const effect of ['read','write','test','multi-generation-test'] as const)test(effect==='multi-generation-test'?'project-scoped ended timeout reconciles a failed registered test after multiple unsent generations':effect==='test'?'project-scoped ended timeout reconciles a healthy failed registered test through SQLite closure':'project-scoped ended timeout checks real tool originals and SQLite closure; writes='+(effect==='write'),async t=>{
+ const writes=effect==='write',multiple=effect==='multi-generation-test',tests=effect==='test'||multiple;
  const f=await implementationEntry(t,false,'normal',false,true),id=f.entry.id,requestId='project-readonly-timeout';
  const fixtureCapacity=new DatabaseSync(join(f.entry.store,'queue.sqlite'));
  try{fixtureCapacity.prepare("UPDATE meta SET value='2' WHERE key='seats'").run();}finally{fixtureCapacity.close();}
  const script=await readFile(f.project.config.codexExecutable,'utf8');
- await writeFile(f.project.config.codexExecutable,readonlyImplementationFixture(script,writes?'readonly-project-write':'readonly-project-restart'));
+ const account="if(m.method==='account/read')result={account:{type:'chatgpt'}};",earlyAccountFailure=join(f.project.root,'early-account-failure');
+ if(multiple)assert.ok(script.includes(account));
+ let program=script;
+ if(multiple){
+   const threadStarted="emit({method:'thread/started',params:{thread}});";
+   assert.ok(script.includes(threadStarted));
+   const finalReplacement="process.cwd().endsWith('/first-input/native/workspace')&&!fs.existsSync("+JSON.stringify(earlyAccountFailure)+')';
+   const message=JSON.stringify(multiAgentDeprecation);
+   program=script.replace(account,`if(m.method==='account/read'&&fs.existsSync(${JSON.stringify(earlyAccountFailure)})){emit({id:m.id,error:{code:-32603,message:'fixture account read failed'}});return;}
+if(m.method==='initialize'&&${finalReplacement})emit({method:'configWarning',params:{summary:${message},details:null},emittedAtMs:Date.now()});\n`+account)
+     .replace(threadStarted,threadStarted+`if(${finalReplacement})emit({method:'warning',params:{threadId:thread.id,message:${message}},emittedAtMs:Date.now()});`);
+ }
+ await writeFile(f.project.config.codexExecutable,readonlyImplementationFixture(program,tests?'readonly-project-test':writes?'readonly-project-write':'readonly-project-restart',multiple));
  const wait=LiveProcess.prototype.waitFor;
  t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:(value:any)=>boolean,ms:number){
-   return wait.call(this,predicate,this.directory.startsWith(f.entry.root+'/')?1200:ms);
+   return this.directory.startsWith(f.entry.root+'/')&&tests?waitForTestThenTimeout(this,wait,predicate):wait.call(this,predicate,this.directory.startsWith(f.entry.root+'/')?1200:ms);
  });
  const catalog=join(f.project.root,'empty-generated-catalog.json'),raw=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[]});
  await writeFile(catalog,raw);
@@ -3028,18 +3087,58 @@ for(const writes of [false,true])test('project-scoped ended timeout checks real 
  await controls.includeGenerated([{path:other,sha256:hash(otherRaw)}]);
  await controls.prepare(otherEntry.id,{requestId:'other-project-work',issueNumber:74});
  await controls.stop(otherEntry.id,'other-project-work');
- await controls.begin(id,requestId);
- for(let i=0;i<300;i++){
-   const running=(await controls.state())[0]!.requests.find(r=>r.id===requestId);
-   if(!running?.controllerActive)break;
+ const rows=f.messages.q.issueImplementations();
+ const settle=async()=>{
+   for(let i=0;i<(tests?6500:300);i++){
+     const running=(await controls.state())[0]!.requests.find(r=>r.id===requestId);
+     if(!running?.controllerActive)return;
+     await new Promise(resolve=>setTimeout(resolve,20));
+   }
+   assert.fail('implementation fixture did not settle');
+ };
+ if(multiple){
+   const generated={path:f.catalogPath,sha256:hash(await readFile(f.catalogPath))},issue=await f.readIssue();
+   // The first Owner refusal ends in a separate controller, after an actual handoff and before any input.
+   await exec(process.execPath,['--input-type=module','--eval',`
+import {readFile,writeFile} from 'node:fs/promises';
+import {IssueImplementationControls} from ${JSON.stringify(new URL('../../src/issue-implementation-controls.js',import.meta.url).href)};
+import {RepairTools} from ${JSON.stringify(new URL('../../src/repair-workspace.js',import.meta.url).href)};
+const source=${JSON.stringify(f.owner.sourcePath)},bytes=await readFile(source),handoff=RepairTools.prototype.handoff;
+RepairTools.prototype.handoff=async function(...args){await handoff.apply(this,args);await writeFile(source,'');};
+const controls=await IssueImplementationControls.load(${JSON.stringify(catalog)},${JSON.stringify(hash(raw))},${JSON.stringify(f.entry.repository)},async()=>(${JSON.stringify(issue)}),async()=>{});
+try{
+ await controls.includeGenerated([${JSON.stringify(generated)}]);
+ await controls.begin(${JSON.stringify(id)},${JSON.stringify(requestId)});
+ for(let i=0;i<1000;i++){
+   if(!(await controls.state())[0]?.requests.find(r=>r.id===${JSON.stringify(requestId)})?.controllerActive)break;
    await new Promise(resolve=>setTimeout(resolve,20));
  }
- const rows=f.messages.q.issueImplementations(),original=rows.state(id,requestId);
+}finally{await controls.drain();await writeFile(source,bytes);}
+`],{timeout:30000});
+   assert.equal(rows.state(id,requestId).reason,'owner_original_source_unavailable');
+   await writeFile(earlyAccountFailure,'refuse account/read before the replacement creates a thread');
+   try{await controls.begin(id,requestId);await settle();}
+   finally{await rm(earlyAccountFailure);}
+   assert.equal(rows.state(id,requestId).reason,'executor_rpc_error');
+   assert.doesNotMatch(await readFile(f.project.trace,'utf8'),/"kind":"model-input"/);
+   await controls.begin(id,requestId);
+ }else await controls.begin(id,requestId);
+ await settle();
+ const original=rows.state(id,requestId);
  assert.equal(original.phase,'active_or_unknown',original.reason??undefined);
  assert.equal(original.reason,'executor_wait_timeout');
  const op=original.plan!.operationRoot,workspace=original.plan!.workspace,lease=join(workspace,'.git/tongxu-writer.json');
- const native=join(op,'implementer'),stdout=join(native,'stdout.ndjson'),wire=await readFile(stdout),leaseBytes=await readFile(lease);
+ const native=original.firstInputContinuation?.nativeDirectory??join(op,'implementer'),stdout=join(native,'stdout.ndjson'),wire=await readFile(stdout),leaseBytes=await readFile(lease);
  const prove=()=>readEndedReadonlyImplementationFailure(original,{checkId:randomUUID(),generation:1,controllerReturned:true});
+ const successorCheck=async(info:any)=>{
+   const metadataDirectory=join(f.project.root,'restart-billing');
+   const billing=await captureWorkBilling(f.project.config,metadataDirectory,()=>{});
+   const files=await controls.failureRestartFiles(id,requestId,info);
+   return sealWorkCurrent(join(f.project.root,'restart-check.json'),{
+     H:original.H0,metadataDirectory,queueDirectory:f.entry.store,
+     predecessor:{...info,store:f.entry.store,source:id,requestId}
+   },billing.observedAt,60000,[metadataDirectory],files);
+ };
  if(writes){
    const added=join(workspace,'src/readonly-counterexample.mjs');
    assert.equal(await readFile(added,'utf8'),'export const retained=true;');
@@ -3050,6 +3149,170 @@ for(const writes of [false,true])test('project-scoped ended timeout checks real 
    await assert.rejects(controls.failureRestartInfo(id,requestId),/prior_substantive_rejection/);
    assert.equal(rows.state(id,requestId).result,null);
    assert.deepEqual(await readFile(lease),leaseBytes);
+ }else if(tests){
+   const testRun=await endedTimeoutTest(original,t);
+   const inputs=async()=>(await readFile(f.project.trace,'utf8')).trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.kind==='model-input');
+   const originalInputs=await inputs(),claim=implementationClaim(f.entry.store,original.operation);
+   const assertHeld=async()=>{
+     assert.deepEqual(implementationClaim(f.entry.store,original.operation),claim);
+     assert.deepEqual(await readFile(lease),leaseBytes);
+     assert.equal(rows.state(id,requestId).result,null);
+     assert.deepEqual(await inputs(),originalInputs);
+   };
+   let historical:{path:string;unregistered:string;bytes:Buffer}|undefined;
+   if(multiple){
+     const checkpoint=original.firstInputContinuation.proof,earlier=checkpoint.lease.generation;
+     const [retired]=await readdir(join(op,'first-input-history'));
+     assert.ok(retired);assert.notEqual(retired,earlier);assert.notEqual(retired,JSON.parse(leaseBytes.toString()).generation);
+     assert.deepEqual(await readdir(join(op,'first-input-history',retired)),['failure.json','native']);
+     const name='handoff-'+earlier+'-1.json',path=join(op,name),bytes=await readFile(path),unregistered=join(op,'handoff-'+retired+'-1.json');
+     assert.equal(checkpoint.files['operation/'+name],hash(bytes));assert.equal(await exists(unregistered),false);
+     for(const [generation,outcome] of [[earlier,'verified_unstarted_metadata'],[retired,'verified_unstarted_replacement']]){
+       const release=JSON.parse(await readFile(join(op,'ownership-history',generation+'-released.json'),'utf8'));
+       assert.equal(release.outcome,outcome);
+     }
+     assert.equal(originalInputs.length,1);
+     historical={path,unregistered,bytes};
+     t.diagnostic('Original handoff is proof-bound; the archived unsent replacement has no handoff');
+     const events=wire.toString().trimEnd().split('\n').map(line=>JSON.parse(line));
+     const configIndex=events.findIndex(row=>row.method==='configWarning'),warningIndex=events.findIndex(row=>row.method==='warning');
+     const binding=JSON.parse(await readFile(join(native,'binding.json'),'utf8'));
+     assert.deepEqual(events[configIndex]?.params,{summary:multiAgentDeprecation,details:null});
+     assert.deepEqual(events[warningIndex]?.params,{threadId:binding.threadId,message:multiAgentDeprecation});
+     t.diagnostic('Final timeout capture contains the known config and thread deprecation notifications');
+     const partialIndex=events.findIndex(row=>row.method==='item/started'&&row.params?.item?.phase==='final_answer');
+     assert.ok(partialIndex>=0);assert.equal(partialIndex,events.length-2);
+     const partialStart=events[partialIndex],delta=events[partialIndex+1],partialId=partialStart.params.item.id;
+     assert.equal(delta.method,'item/agentMessage/delta');assert.equal(delta.params.itemId,partialId);
+     t.diagnostic('Final timeout capture ends with one bound final_answer start and its text delta');
+     const partialProof=await prove();
+     assert.deepEqual(partialProof.record.partialFinalAnswer,{itemId:partialId,deltaCount:1});
+     const statusPath=join(native,'capture-status.json'),statusBytes=await readFile(statusPath),status=JSON.parse(statusBytes.toString());
+     const configWarning=events[configIndex],threadWarning=events[warningIndex];
+     const rejected=[
+       [configIndex,{...configWarning,method:'fixture/unknown'}],
+       [configIndex,{...configWarning,params:{...configWarning.params,summary:'Unrecognized configuration warning'}}],
+       [configIndex,{...configWarning,params:{...configWarning.params,details:'Unexpected effects'}}],
+       [configIndex,{...configWarning,emittedAtMs:-1}],
+       [warningIndex,{...threadWarning,params:{...threadWarning.params,message:'Unrecognized thread warning'}}],
+       [warningIndex,{...threadWarning,params:{...threadWarning.params,threadId:'foreign-thread'}}],
+       [warningIndex,{...threadWarning,params:{...threadWarning.params,turnId:binding.turnIds[0]}}],
+       [warningIndex,{...threadWarning,result:{success:true}}],
+     ] as const;
+     const rejectWire=async(alteredEvents:any[],reason:RegExp)=>{
+       const altered=alteredEvents.map(event=>JSON.stringify(event)).join('\n')+'\n';
+       await writeFile(stdout,altered);
+       // Only reseal the closed fixture so the reader must reject the semantics after verifying the checksum.
+       await writeFile(statusPath,canonical({...status,files:{...status.files,'stdout.ndjson':hash(altered)}}));
+       await assert.rejects(prove(),reason);
+       await assertHeld();
+     };
+     const completed={method:'item/completed',params:{threadId:binding.threadId,turnId:binding.turnIds[0],
+       completedAtMs:partialStart.params.startedAtMs,item:{...partialStart.params.item,text:'{"decision":"implemented"}',completedAtMs:partialStart.params.startedAtMs}}};
+     const previousPending={...partialStart,params:{...partialStart.params,item:{...partialStart.params.item,id:'another-pending-item',phase:'commentary'}}};
+     try{
+       for(const [index,row] of rejected){
+         await rejectWire(events.map((event,i)=>i===index?row:event),/implementation_readonly_unknown_event/);
+       }
+       await rejectWire([...events,completed],/implementation_readonly_pending_event/);
+       await rejectWire([...events,completed,{...completed,params:{...completed.params,item:{...completed.params.item,text:'Contradictory completion'}}}],/implementation_readonly_pending_event/);
+       await rejectWire([...events.slice(0,partialIndex),completed],/implementation_readonly_unknown_event/);
+       await rejectWire([...events,{method:'turn/completed',params:{threadId:binding.threadId,turn:{id:binding.turnIds[0],status:'completed',items:[completed.params.item]}}}],/implementation_readonly_pending_event/);
+       await rejectWire([...events,{method:'item/tool/call',id:'late-tool',params:{threadId:binding.threadId,turnId:binding.turnIds[0],callId:'late',tool:'tongxu_run_tests',arguments:{}}}],/implementation_readonly_pending_event/);
+       await rejectWire([...events.slice(0,partialIndex),previousPending,...events.slice(partialIndex)],/implementation_readonly_pending_event/);
+       await rejectWire([...events,previousPending,{...completed,params:{...completed.params,item:{...completed.params.item,id:'another-pending-item',phase:'commentary'}}}],/implementation_readonly_pending_event/);
+       for(const field of ['threadId','turnId','itemId'])
+         await rejectWire([...events.slice(0,-1),{...delta,params:{...delta.params,[field]:'misbound'}}],/implementation_readonly_pending_event/);
+       for(const field of ['threadId','turnId'])
+         await rejectWire(events.map((event,i)=>i===partialIndex?{...partialStart,params:{...partialStart.params,[field]:'misbound'}}:event),/implementation_readonly_unknown_event/);
+     }finally{await writeFile(stdout,wire);await writeFile(statusPath,statusBytes);}
+     const receipt=join(native,'completed.json');
+     await writeFile(receipt,'{}',{flag:'wx'});
+     try{await assert.rejects(prove(),/implementation_readonly_capture_mismatch/);await assertHeld();}
+     finally{await rm(receipt);}
+     const held=join(f.project.root,'held-historical-handoff');
+     await rename(path,held);
+     try{await assert.rejects(prove(),/ENOENT/);await assertHeld();}
+     finally{await rename(held,path);}
+     try{await writeFile(path,Buffer.concat([bytes,Buffer.from(' ')]));await assert.rejects(prove(),/implementation_first_send_original_changed/);await assertHeld();}
+     finally{await writeFile(path,bytes);}
+     const archiveLease=JSON.parse(await readFile(join(op,'ownership-history',retired+'-lock.json'),'utf8'));
+     try{await writeFile(unregistered,canonical({...JSON.parse(bytes.toString()),lease:archiveLease}));await assert.rejects(prove(),/implementation_readonly_forbidden_effect/);await assertHeld();}
+     finally{await rm(unregistered);}
+     const released=join(op,'ownership-history',retired+'-released.json'),releaseBytes=await readFile(released);
+     try{
+       await writeFile(released,canonical({...JSON.parse(releaseBytes.toString()),outcome:'verified_unstarted_metadata'}));
+       await assert.rejects(prove(),/implementation_readonly_handoff_changed/);await assertHeld();
+     }finally{await writeFile(released,releaseBytes);}
+   }
+   await rename(testRun.path,testRun.path+'.missing');
+   try{await assert.rejects(prove(),/implementation_readonly_test_original_unverified/);await assertHeld();}
+   finally{await rename(testRun.path+'.missing',testRun.path);}
+   const exportRecord=join(testRun.directory,'git-setup-5'),heldExport=join(f.project.root,'held-test-export');
+   await rename(exportRecord,heldExport);
+   try{await assert.rejects(prove(),/implementation_readonly_test_original_unverified/);await assertHeld();}
+   finally{await rename(heldExport,exportRecord);}
+   for(const [path,change] of [
+     [join(testRun.directory,'test-progress.json'),(x:any)=>({...x,phase:'tool_requested'})],
+     [testRun.path,(x:any)=>({...x,testPlanSha256:'a'.repeat(64)})],
+     [testRun.execution,(x:any)=>({...x,capture:{...x.capture,complete:false}})],
+     [join(testRun.directory,'git-setup-0','process.json'),(x:any)=>({...x,pid:process.pid})],
+     [join(testRun.directory,'git-setup-0','process.json'),(x:any)=>({...x,pid:null})],
+   ] as const){
+     const bytes=await readFile(path);
+     try{await writeFile(path,canonical(change(JSON.parse(bytes.toString()))));await assert.rejects(prove(),/test_original_unverified|child_active_or_unknown/);await assertHeld();}
+     finally{await writeFile(path,bytes);}
+   }
+   const proof=await prove();
+   assert.equal(proof.record.testToolCalls,1);assert.equal(proof.record.readToolCalls,1);
+   const oldCheck=rows.readonlyCheck(id,requestId);
+   rows.readonlyCheckRejected(id,requestId,oldCheck.checkId,'implementation_readonly_project_test_effect_unreconciled',null);
+   assert.equal(rows.state(id,requestId).readonlyFailureBlocked,null);
+   const info=await controls.failureRestartInfo(id,requestId);
+   f.changeIssue(f.body+' The source changed.');
+   try{await assert.rejects(controls.closeKnownFailure(id,requestId,info,()=>{}),/implementation_issue_source_changed/);await assertHeld();}
+   finally{f.changeIssue(f.body);}
+   try{
+     await assert.rejects(controls.closeKnownFailure(id,requestId,info,()=>fsSync.appendFileSync(testRun.path,' ')),/implementation_readonly_original_changed/);
+     await assertHeld();
+   }finally{await writeFile(testRun.path,testRun.bytes);}
+   if(historical){
+     const {path,unregistered,bytes}=historical;
+     try{
+       await assert.rejects(controls.closeKnownFailure(id,requestId,info,()=>fsSync.appendFileSync(path,' ')),/implementation_readonly_original_changed/);
+       await assertHeld();
+     }finally{await writeFile(path,bytes);}
+     try{
+       await assert.rejects(controls.closeKnownFailure(id,requestId,info,()=>fsSync.writeFileSync(unregistered,bytes)),/implementation_readonly_original_changed/);
+       await assertHeld();
+     }finally{await rm(unregistered);}
+   }
+   await controls.closeKnownFailure(id,requestId,info,()=>{});
+   const state=rows.state(id,requestId),report=await controls.report(id,requestId);
+   assert.equal(state.result.H1,null);assert.equal(state.result.report,null);assert.equal(state.validationFailure,null);
+   assert.equal(report.testToolCalls,1);assert.equal(report.testToolResults[0].passed,false);
+   assert.equal(report.reason,'executor_wait_timeout');assert.match(report.hostReport,/登记测试 1 次，其中 1 次未通过/);
+   if(multiple){
+     assert.deepEqual(report.partialFinalAnswer,proof.record.partialFinalAnswer);
+     assert.match(report.hostReport,/不完整的模型输出/);
+     assert.doesNotMatch(JSON.stringify(report),/Fixture partial answer/);
+   }
+   assert.equal(await exists(lease),false);
+   await controls.closeKnownFailure(id,requestId,info,()=>assert.fail('already closed'));
+   await controls.drain();
+   const cold=await IssueImplementationControls.load(catalog,hash(raw),f.entry.repository,f.readIssue,async()=>{});
+   t.after(()=>cold.drain());
+   await cold.includeGenerated([{path:f.catalogPath,sha256:hash(await readFile(f.catalogPath))}]);
+   assert.deepEqual(await cold.report(id,requestId),report);
+   await cold.closeKnownFailure(id,requestId,info,()=>assert.fail('already closed'));
+   const ref=await successorCheck(info);
+   assert.equal(assertWorkCurrent(ref).binding.predecessor.project.delegation,f.grant.sha);
+   await mkdir(join(dirname(testRun.directory),'tool-unpaired'));
+   try{assert.throws(()=>assertWorkCurrent(ref),/test_original_unverified/);}
+   finally{await rm(join(dirname(testRun.directory),'tool-unpaired'),{recursive:true});}
+   assert.deepEqual(await inputs(),originalInputs);
+   await testRun.assertOriginal();
+   if(historical){assert.deepEqual(await readFile(historical.path),historical.bytes);assert.equal(await exists(historical.unregistered),false);}
  }else{
    const processPath=join(native,'process.json'),processBytes=await readFile(processPath);
    for(const pid of [process.pid,null]){
@@ -3069,7 +3332,7 @@ for(const writes of [false,true])test('project-scoped ended timeout checks real 
    await assert.rejects(prove(),/implementation_readonly_workspace_changed/);
    await writeFile(changed,bytes);
    await mkdir(join(op,'tests'));
-   await assert.rejects(prove(),/implementation_readonly_project_test_effect_unreconciled/);
+   await assert.rejects(prove(),/implementation_readonly_test_original_unverified/);
    await rm(join(op,'tests'),{recursive:true});
    const info=await controls.failureRestartInfo(id,requestId);
    assert.deepEqual(info.project,{store:f.entry.store,adoption:f.scope.sha,delegation:f.grant.sha});
@@ -3083,13 +3346,7 @@ for(const writes of [false,true])test('project-scoped ended timeout checks real 
    assert.equal(await exists(lease),false);
    // Exercise the shared-queue predecessor consumer independently of the
    // HTTP and Docker checks that the ordinary successor preparation also runs.
-   const metadataDirectory=join(f.project.root,'restart-billing');
-   const billing=await captureWorkBilling(f.project.config,metadataDirectory,()=>{});
-   const files=await controls.failureRestartFiles(id,requestId,info);
-   const ref=await sealWorkCurrent(join(f.project.root,'restart-check.json'),{
-     H:original.H0,metadataDirectory,queueDirectory:f.entry.store,
-     predecessor:{...info,store:f.entry.store,source:id,requestId}
-   },billing.observedAt,60000,[metadataDirectory],files);
+   const ref=await successorCheck(info);
    assert.equal(assertWorkCurrent(ref).binding.predecessor.project.delegation,f.grant.sha);
    await writeFile(join(workspace,'foreign-new-file.txt'),'unexpected predecessor change');
    assert.throws(()=>assertWorkCurrent(ref),/implementation_validation_tree_changed/);
