@@ -10,7 +10,8 @@ import {readFailedValidationTests} from './implementation-validation.js';
 import {projectModelTestResult,testProject,type ProjectContract} from './project-repair.js';
 import type {DockerStartGate} from './docker-sandbox.js';
 
-export type WorkIntegrationPreviewInput={repository:string;target:string;H0:string;H:string;B:string};
+export type WorkIntegrationCriteria={requestId:string;testPlanSha256:string;requirements:{goal:string;acceptance:string[];requirementSha256:string}};
+export type WorkIntegrationPreviewInput={repository:string;target:string;H0:string;H:string;B:string;criteria?:WorkIntegrationCriteria};
 type IntegrationPlan={workspace:string;candidate:ProjectContract['sourceCandidate'];project:ProjectContract};
 
 const candidateStep=(directory:string,input:WorkIntegrationPreviewInput,tree:string):GitStep=>({
@@ -59,6 +60,7 @@ export async function readWorkIntegrationValidation(directory:string,input:WorkI
     const plan=JSON.parse((await regular(join(verification,'plan.json'))).toString()) as IntegrationPlan;
     if(plan.workspace!==join(verification,'worktree')||plan.candidate.H!==H||plan.candidate.B!==input.B||plan.candidate.target!==input.target||
        canonical(plan.candidate)!==canonical(plan.project.sourceCandidate)||
+       input.criteria&&plan.project.testPlanSha256!==input.criteria.testPlanSha256||
        await gitReadOnly(plan.workspace,['rev-parse','HEAD'])!==H||
        await gitReadOnly(plan.workspace,['rev-parse','HEAD^{tree}'])!==preview.tree)
       throw new Error('project_work_integration_commit_unverified');
@@ -75,6 +77,7 @@ export async function readWorkIntegrationValidation(directory:string,input:WorkI
 export async function validateWorkIntegration(directory:string,input:WorkIntegrationPreviewInput,
   project:ProjectContract,check:()=>Promise<void>,authorize:(workspace:string,H:string)=>Promise<DockerStartGate>){
   const preview=await readWorkIntegrationPreview(directory,input);
+  if(input.criteria&&project.testPlanSha256!==input.criteria.testPlanSha256)throw new Error('project_work_integration_test_candidate_changed');
   if(preview?.state!=='clean'||!project.projectFiles)throw new Error('project_work_integration_clean_preview_required');
   const verification=join(directory,'validation');
   const step=candidateStep(directory,input,preview.tree),H=commitIdentity(step.stdin);

@@ -264,6 +264,16 @@ function renderProjectWork(){
     const integration=d.detail.integrationSource,preview=d.detail.integrationPreview,validation=d.detail.integrationValidation;
     if(currentDelivery&&integration){
       section.append(el('h3','与当前默认分支整合'),el('p','原工作起点 '+integration.H0+' · 当前 '+integration.target+' '+integration.B,'small'));
+      if(integration.criteria)section.append(el('p','当前要求 '+integration.criteria.requirements.requirementSha256+' · 登记计划 '+integration.criteria.testPlanSha256,'small'));
+      for(const historical of d.detail.integrationHistory||[]){
+        const old=historical.validation,panel=append(el('details'),el('summary','查看旧组合验证 '+(old.H||historical.source.H)),
+          el('p',old.state==='tested'?'原登记计划通过':old.state==='failed'?'原登记计划失败':'原结果待核','small'));
+        if(old.tests?.testPlanSha256)panel.append(el('p','登记计划 '+old.tests.testPlanSha256,'small'));
+        if(historical.review?.state==='returned')for(const [company,seat] of [['OpenAI',historical.review.correctness],['Moonshot',historical.review.minimality]])
+          panel.append(projectWorkReviewReport(company,seat,historical.review.recordedApproved));
+        if(historical.explanation?.state==='returned')panel.append(el('div',historical.explanation.report,'chat-text'));
+        section.append(panel);
+      }
       if(preview?.state==='clean'){
         section.append(el('p','Git 已在隔离目录生成组合文件树 '+preview.tree,'small'));
         if(validation?.state==='tested'){

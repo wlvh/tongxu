@@ -25,7 +25,7 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
   if(entry.problem){panel.append(el('p',formalReason(entry.problem),'github-error'));continue;}
   panel.append(el('p',entry.workflowContract==='coding-loop-v2'?'OpenAI 和 Moonshot 分别完整审核同一候选，随后在各自原会话交换。确证需要修复时由原 OpenAI 会话继续。':'沿原 Codex 审核和事实、影响核实流程处理本配置。','small'));
   const sameTarget=r=>!work||(r.candidate.repository?.toLowerCase()===work.candidate.repository?.toLowerCase()&&r.candidate.target===work.candidate.target);
-  const matches=r=>!work||sameTarget(r)&&['H','B','pr'].every(key=>r.candidate[key]===work.candidate[key]);
+  const matches=r=>!work||sameTarget(r)&&r.criteriaSha256===work.criteriaSha256&&['H','B','pr'].every(key=>r.candidate[key]===work.candidate[key]);
   const holdsCurrentTarget=r=>r.holdsTarget&&sameTarget(r);
   const open=r=>!r.candidateMaterialOnly&&!r.stopped&&!['pass','needs_evidence','owner_decision','closed_unstarted'].includes(r.phase);
   const requests=entry.requests.filter(r=>matches(r)||r.holdsTarget||r.phase==='closed_unstarted').map(r=>({r,owner:entry}));

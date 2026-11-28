@@ -14,7 +14,7 @@ import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
 import type {DockerConfig} from './docker-sandbox.js';
 import type {BoundedCodexSession} from './repair-native.js';
-import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
+import {firstCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 
 export type SupplementPlanningSource={
   previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt:CodingWorkflowPrompt;
@@ -62,6 +62,7 @@ const reviewedMaterial=async(directory:string,source:SupplementPlanningSource,pr
   const revision={input:source.input,...(source.previousValidations?{previousValidations:source.previousValidations}:{}),requirement:proposal.goal,acceptance:proposal.acceptance,validation:proposal.validation};
   const body=source.issue.body+'\n\n## 追加要求和验收版本\n\n'+canonical(revision);
   return {revision,material:{work:source.input.target.source,repository:source.input.repository,head:source.input.H1,goal:source.input.text,
+    ...(source.workflowPrompt.revision!==firstCodingWorkflowRevision?{workflowRevision:source.workflowPrompt.revision}:{}),
     issue:{number:source.issue.number,body,bodySha256:hash(body),url:source.issue.url}}};
 };
 async function readPlanning(root:string,input:SupplementReviewInput,verification?:DockerConfig){

@@ -1,7 +1,7 @@
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {shaPattern,validBranchRef} from './contract.js';
-import {readCodingWorkflowSource} from './coding-workflow-source.js';
+import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {BoundedCodexSession,deliveryExplanationSchema,deliveryExplanationOutputSchema,readRepairSession} from './repair-native.js';
 import {exists,projectRepairRepository,regular} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
@@ -9,11 +9,13 @@ import {writeFixed} from './project-work-runtime.js';
 import type {RepairConfig} from './repair.js';
 import type {Candidate} from './live-codex.js';
 
+import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
+
 type Material={
   work:string;issue:{number:number;title:string;url:string;body:string;bodySha256:string};
   candidate:Candidate;goal:string;workflowRevision:string;technicalEvidence:unknown;
 };
-type ExplanationTarget=Pick<Candidate,'B'|'target'>&{issue:Pick<Material['issue'],'number'|'url'|'bodySha256'>};
+type ExplanationTarget=Pick<Candidate,'B'|'target'>&{issue:Pick<Material['issue'],'number'|'url'|'bodySha256'>;criteria?:WorkIntegrationCriteria};
 
 function explanationRequest(material:Material,boundOutput?:true){
   return {input:canonical(boundOutput?{...material,candidateH:material.candidate.H}:material),
@@ -33,6 +35,12 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
       if(evidence?.validationRequest!==clarification||evidence.H1!==null||evidence.coveringCandidate!==H||
           tested?.passed!==true||binding?.candidate?.H!==H||!(/^[a-f0-9]{64}$/).test(tested.testPlanSha256)||
           tested.testPlanSha256!==binding.testPlanSha256)
+        throw new Error('project_delivery_explanation_capture_changed');
+    }
+    if(expected?.criteria){
+      const evidence=material.technicalEvidence;
+      if(canonical(evidence?.combination?.criteria??null)!==canonical(expected.criteria)||
+         evidence?.tested?.testPlanSha256!==expected.criteria.testPlanSha256||evidence.tested.passed!==true)
         throw new Error('project_delivery_explanation_capture_changed');
     }
     // The local capture uses the implementation's candidate label. The
@@ -69,7 +77,7 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
 }
 
 export async function runProjectExplanation(directory:string,material:Material,config:RepairConfig,check:()=>Promise<void>,allowed:()=>void,onSession:(s:BoundedCodexSession)=>void){
-  const source=await readCodingWorkflowSource(),prompt=source.prompt('delivery_explanation'),candidate=material.candidate;
+  const source=await readCodingWorkflowRevision(material.workflowRevision),prompt=source.prompt('delivery_explanation'),candidate=material.candidate;
   if(prompt.revision!==material.workflowRevision)throw new Error('project_delivery_explanation_workflow_unavailable');
   const request={material,prompt,boundOutput:true as const},{input,schema}=explanationRequest(material,request.boundOutput);
   if(Buffer.byteLength(canonical(request))>512*1024)throw new Error('project_delivery_explanation_material_limit');

@@ -13,7 +13,7 @@ import {selectExternalExecutable} from './external-executable.js';
 import {externalExecutableFamily} from './external-executable.js';
 import type {MessageParticipant} from './message-contract.js';
 import {assembleRolePrompt, upstreamRevision} from './role-prompts.js';
-import {firstCodingWorkflowRevision,readCodingWorkflowSource,readCodingWorkflowUpstream} from './coding-workflow-source.js';
+import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowUpstream} from './coding-workflow-source.js';
 
 export const aiRoles=[
   {id:'secretary',name:'工作秘书',need:'scopedTools',description:'读取项目原报告，或协调用户明确选定的已审定工作'},
@@ -85,8 +85,8 @@ const scopeKey=(s:AISettingsScope)=>{if(!Number.isSafeInteger(s.account.id)||s.a
 export class AISettings{
   private scanning:Promise<AIProvider[]>|undefined;
   private workflowRequests=new Map<string,{mode:string;result:Promise<unknown>}>();
-  private constructor(private config:AISettingsConfig,private db:DatabaseSync,private probe:typeof inspectAIProvider,private secretaryExecutable?:string){}
-  static async open(config:AISettingsConfig,probe=inspectAIProvider,secretaryExecutable?:string){validateAISettingsConfig(config);await mkdir(config.root,{recursive:true,mode:0o700});await privateDirectory(config.root,false);const file=join(config.root,'settings.sqlite');try{await writeFile(file,'',{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST')throw e;}const db=new DatabaseSync(file);db.exec('PRAGMA busy_timeout=1000; CREATE TABLE IF NOT EXISTS catalogs(id INTEGER PRIMARY KEY AUTOINCREMENT,observed TEXT NOT NULL,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS preferences(scope TEXT PRIMARY KEY,revision INTEGER NOT NULL,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL,at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS workflow_checks(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request)); CREATE TABLE IF NOT EXISTS workflow_observations(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request)); CREATE TABLE IF NOT EXISTS workflow_adoption(scope TEXT PRIMARY KEY,body TEXT NOT NULL)');return new AISettings(config,db,probe,secretaryExecutable);}
+  private constructor(private config:AISettingsConfig,private db:DatabaseSync,private probe:typeof inspectAIProvider,private secretaryExecutable?:string,private workflowPackage=readCodingWorkflowRevision){}
+  static async open(config:AISettingsConfig,probe=inspectAIProvider,secretaryExecutable?:string,workflowPackage=readCodingWorkflowRevision){validateAISettingsConfig(config);await mkdir(config.root,{recursive:true,mode:0o700});await privateDirectory(config.root,false);const file=join(config.root,'settings.sqlite');try{await writeFile(file,'',{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST')throw e;}const db=new DatabaseSync(file);db.exec('PRAGMA busy_timeout=1000; CREATE TABLE IF NOT EXISTS catalogs(id INTEGER PRIMARY KEY AUTOINCREMENT,observed TEXT NOT NULL,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS preferences(scope TEXT PRIMARY KEY,revision INTEGER NOT NULL,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL,at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS workflow_checks(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request)); CREATE TABLE IF NOT EXISTS workflow_observations(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request)); CREATE TABLE IF NOT EXISTS workflow_adoption(scope TEXT PRIMARY KEY,body TEXT NOT NULL)');return new AISettings(config,db,probe,secretaryExecutable,workflowPackage);}
   private catalog(){const row=this.db.prepare('SELECT body FROM catalogs ORDER BY id DESC LIMIT 1').get() as {body:string}|undefined;return row?JSON.parse(row.body) as AIProvider[]:[];}
   private prefs(scope:AISettingsScope){const row=this.db.prepare('SELECT revision,body FROM preferences WHERE scope=?').get(scopeKey(scope)) as {revision:number;body:string}|undefined;return row?{revision:row.revision,choices:JSON.parse(row.body) as Partial<Record<AIRole,AISettingChoice>>}:{revision:0,choices:{}};}
   defaultSecretary(){
@@ -140,9 +140,9 @@ export class AISettings{
     const selected=b.mode==='first-adoption'?firstCodingWorkflowRevision:observed.main;
     let packageSha256:string|null=null,reason:string;
     if(b.mode==='first-adoption'&&!observed.firstMerged)reason='coding_workflow_first_revision_not_merged';
-    else if(selected!==firstCodingWorkflowRevision)reason='coding_workflow_candidate_package_unavailable';
     else try{
-      const {identity}=await readCodingWorkflowSource();
+      const {identity}=await this.workflowPackage(selected);
+      if(identity.revision!==selected)throw new Error('coding_workflow_checked_candidate_required');
       packageSha256=identity.packageSha256;reason='coding_workflow_controls_pending';
     }catch(error){reason=error instanceof Error?error.message:'coding_workflow_source_unavailable';}
     await verify();
@@ -157,38 +157,54 @@ export class AISettings{
   }
   workflowRevision(scope:AISettingsScope){return (this.adoptedWorkflow(scope)?.revision??upstreamRevision) as string;}
   async activateWorkflow(scope:AISettingsScope,input:unknown,verify:()=>Promise<void>,
-    proof:(revision:string)=>Promise<WorkflowActivationEvidence|null>){
+    proof:(revision:string,packageSha256:string)=>Promise<WorkflowActivationEvidence|null>){
     const b=input as {checkRequestId:string;revision:string};
-    if(!exactKeys(b,['checkRequestId','revision'])||!chatId(b.checkRequestId)||b.revision!==firstCodingWorkflowRevision)
+    if(!exactKeys(b,['checkRequestId','revision'])||!chatId(b.checkRequestId)||typeof b.revision!=='string'||!/^[a-f0-9]{40}$/.test(b.revision))
       throw new Error('coding_workflow_request_invalid');
     const check=this.workflowCheck(scope,b.checkRequestId);
-    const {identity}=await readCodingWorkflowSource();
-    if(!check||check.selectedRevision!==b.revision||check.packageSha256!==identity.packageSha256)
+    if(!check||check.selectedRevision!==b.revision||!check.packageSha256)throw new Error('coding_workflow_checked_candidate_required');
+    const {identity}=await this.workflowPackage(b.revision);
+    if(identity.revision!==b.revision||check.packageSha256!==identity.packageSha256)
       throw new Error('coding_workflow_checked_candidate_required');
     const original=this.adoptedWorkflow(scope);
-    if(original?.revision===b.revision)return original;
+    if(original?.revision===b.revision&&original.packageSha256===identity.packageSha256)return original;
+    const priorRevision=original?.revision??upstreamRevision;
+    if(check.activeRevision!==priorRevision||
+       (priorRevision===upstreamRevision?(check.mode!=='first-adoption'||b.revision!==firstCodingWorkflowRevision):check.mode!=='upstream-main'))
+      throw new Error('coding_workflow_checked_candidate_required');
     await verify();
-    const evidence=await proof(b.revision);
+    const evidence=await proof(b.revision,identity.packageSha256);
     if(!evidence||!/^[a-f0-9]{40}$/.test(evidence.runtimeHead)||!/^[a-f0-9]{64}$/.test(evidence.runtimeFilesSha256)||!chatId(evidence.operation)||
        !/^[a-f0-9]{64}$/.test(evidence.materialSha256)||typeof evidence.testReport!=='string'||!evidence.testReport)
       throw new Error('coding_workflow_activation_evidence_required');
     await verify();
-    const adoption={revision:b.revision,previousRevision:upstreamRevision,packageSha256:identity.packageSha256,
+    if((await this.workflowPackage(b.revision)).identity.packageSha256!==identity.packageSha256)
+      throw new Error('coding_workflow_checked_candidate_required');
+    const adoption={revision:b.revision,previousRevision:priorRevision,packageSha256:identity.packageSha256,
       checkRequestId:b.checkRequestId,evidence,activatedAt:new Date().toISOString()};
-    this.db.prepare('INSERT OR IGNORE INTO workflow_adoption VALUES (?,?)').run(scopeKey(scope),canonical(adoption));
-    return this.adoptedWorkflow(scope);
+    const key=scopeKey(scope);
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const current=this.adoptedWorkflow(scope);
+      if(current?.revision===b.revision&&current.packageSha256===identity.packageSha256){this.db.exec('COMMIT');return current;}
+      if(canonical(current)!==canonical(original))throw new Error('coding_workflow_checked_candidate_required');
+      this.db.exec('CREATE TABLE IF NOT EXISTS workflow_adoption_history(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request))');
+      if(current)this.db.prepare('INSERT OR IGNORE INTO workflow_adoption_history VALUES (?,?,?)').run(key,current.checkRequestId,canonical(current));
+      this.db.prepare('INSERT INTO workflow_adoption VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET body=excluded.body').run(key,canonical(adoption));
+      this.db.exec('COMMIT');
+      return adoption;
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
   }
   async workflow(use?: string,scope?:AISettingsScope) {
-    const {prompt,entrypointSource:_,...source} = await readCodingWorkflowSource();
     const adopted=scope?this.adoptedWorkflow(scope):null;
+    const check=scope?this.workflowCheck(scope):null;
+    const activeRevision=adopted?.revision??upstreamRevision;
+    const selected=check?.packageSha256?check.selectedRevision:adopted?.revision??firstCodingWorkflowRevision;
+    const {prompt,entrypointSource:_,...source}=await this.workflowPackage(selected);
     return {
-      activeRevision: adopted?.revision??upstreamRevision,
-      candidate: source,
-      status: adopted?'active':'controls_pending',
-      ...(adopted?{adopted}:{}),
-      ...(scope?{check:this.workflowCheck(scope)}:{}),
-      ...(use ? {assembly: prompt(use)} : {}),
-      modelInputs: 0,
+      activeRevision,candidate:source,status:adopted?'active':'controls_pending',
+      ...(adopted?{adopted}:{}),...(scope?{check}:{}),
+      ...(use?{assembly:prompt(use)}:{}),modelInputs:0,
     };
   }
   async scan(scope:AISettingsScope){if(!this.scanning){this.scanning=(async()=>{const entries=await discoverAIEntries(this.config.configured),out:AIProvider[]=[];for(const entry of entries){const directory=join(this.config.root,'discovery',randomUUID());await mkdir(join(this.config.root,'discovery'),{recursive:true,mode:0o700});out.push(await this.probe(entry.tool,entry.path,directory,this.config.disabledMcpServers));}for(const tool of additionalPrograms)if(!entries.some(e=>e.tool===tool))out.push({id:'missing-'+tool,tool,path:'',installed:false,version:null,available:false,reason:'ai_program_not_installed',authentication:'unknown',models:[],observedAt:new Date().toISOString(),capabilities:{readonlyMessages:false,scopedTools:false,ownedControl:false,controlledReports:false,impactReports:false},evidence:''});this.db.prepare('INSERT INTO catalogs(observed,body) VALUES (?,?)').run(new Date().toISOString(),canonical(out));return out;})().finally(()=>{this.scanning=undefined;});}await this.scanning;return this.state(scope);}

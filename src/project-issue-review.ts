@@ -3,13 +3,14 @@ import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular,exists} from './repair-workspace.js';
-import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
+import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {BoundedCodexSession,projectIssueDraftSchema,readRepairSession} from './repair-native.js';
 import {checkAcpSessionEvents,ExtraCliSession,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
 import {checkCapture} from './live-process.js';
 import {formalMaterialPageTurns,formalReviewSchema,validateFormalReview,type FormalReview} from './formal-review-contract.js';
 import {writeFixed} from './project-work-runtime.js';
 import {safeRelativePath} from './authority-contract.js';
+import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {continueReviewPages,currentReviewPageQueue,readFormalSource,reviewPageProtocol,type ReviewPageQueue,type ReviewPages} from './formal-review-material.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
@@ -17,10 +18,11 @@ import type {IssueProposalAssociation} from './project-work-store.js';
 
 export type IssueRevisionContext={previousBody:string;previousBodySha256:string;proposalSha256:string;correctness:FormalReview;minimality:FormalReview};
 export type ReviewMaterial={work:string;repository:string;issue:{number:number;body:string;bodySha256:string;url:string};goal:string;head:string;
+  workflowRevision?:string;
   association?:IssueProposalAssociation;
   revision?:IssueRevisionContext;
   integration?:{previousWorkHead:string;originalBase:string;base:string;tree:string;target:string;diff:string;baseChanges:string;
-    registeredTests:unknown;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>;reviewPages?:ReviewPages};
+    registeredTests:unknown;criteria?:WorkIntegrationCriteria;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>;reviewPages?:ReviewPages};
   additionalSources?:Awaited<ReturnType<typeof readFormalSource>>[]};
 type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:AIRuntimeChoice;executionKind:'fixture'|'native_capture';verdictProtocol?:1;pageQueue?:ReviewPageQueue;integrationObjects?:string};
 export type IssueReviewApproval={sha256:string;assertCurrent:()=>void};
@@ -64,7 +66,7 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
   if(!await exists(directory))return null;
   try{
     const request=JSON.parse((await read(directory,'request.json')).toString());
-    const author=(await readCodingWorkflowSource()).prompt('issue_author');
+    const author=(await readCodingWorkflowRevision(input.material.workflowRevision)).prompt('issue_author');
     if(canonical(request)!==canonical({input,author}))throw new Error('project_issue_revision_original_changed');
     const native=join(directory,'author'),capture=await readRepairSession(native),text=canonical(input);
     const sent=rows(await read(native,'stdin.ndjson')),starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
@@ -84,7 +86,7 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
 
 export async function runProjectIssueRevision(directory:string,input:RevisionInput,config:RepairConfig,
   verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void){
-  const author=(await readCodingWorkflowSource()).prompt('issue_author'),request={input,author},candidate=subject(input.material);
+  const author=(await readCodingWorkflowRevision(input.material.workflowRevision)).prompt('issue_author'),request={input,author},candidate=subject(input.material);
   await verify();await privateDirectory(directory,true);await writeFixed(join(directory,'request.json'),canonical(request));
   const session=await BoundedCodexSession.start({
     executable:config.codexExecutable,directory:join(directory,'author'),operation:directory,candidate,role:'reviewer',
@@ -257,7 +259,7 @@ export async function readCombinationReview(parent:string,material:ReviewMateria
 
 export async function runProjectIssueReview(directory:string,material:ReviewMaterial,peer:AIRuntimeChoice,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,integrationObjects?:string){
   if(peer.tool!=='kimi')throw new Error('project_issue_review_second_company_required');
-  const source=await readCodingWorkflowSource(),correctness=source.prompt(material.integration?'pr_review_correctness':'issue_review_completion'),
+  const source=await readCodingWorkflowRevision(material.workflowRevision),correctness=source.prompt(material.integration?'pr_review_correctness':'issue_review_completion'),
     minimality=source.prompt(material.integration?'pr_review_impact':'issue_review_minimality');
   const request:ReviewRequest={material,correctness,minimality,peer,executionKind:config.executionKind??'native_capture',verdictProtocol:1,
     ...(material.integration?.reviewPages?{pageQueue:currentReviewPageQueue}:{}),

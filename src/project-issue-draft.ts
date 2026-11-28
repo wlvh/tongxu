@@ -1,6 +1,6 @@
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
-import {readCodingWorkflowSource} from './coding-workflow-source.js';
+import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {BoundedCodexSession,projectIssueDraftSchema,deliveryExplanationSchema,deliveryExplanationOutputSchema,readRepairSession} from './repair-native.js';
 import {exists,regular} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
@@ -9,8 +9,8 @@ import type {RepairConfig} from './repair.js';
 
 type Draft={requestId:string;repository:string;head:string;goal:string};
 const candidate=(d:Draft)=>({kind:'local-git' as const,repository:'local/project-issue-draft',pr:null,H:d.head,B:d.head,target:'issue-draft'});
-async function sourceParts(){
-  const source=await readCodingWorkflowSource(),author=source.prompt('issue_author');
+async function sourceParts(revision?:string){
+  const source=await readCodingWorkflowRevision(revision),author=source.prompt('issue_author');
   const readme=source.entrypointSource;
   const plan=readme.text.match(/\*\*另一个 LLM 对话制定用户视角验收计划[^\n]*\n\n *```text\n([\s\S]*?)\n *```/)?.[1]?.split('\n').map(line=>line.trim()).join('\n');
   if(!plan)throw new Error('coding_workflow_acceptance_plan_prompt_missing');
@@ -59,8 +59,8 @@ export async function readProjectIssueDraft(directory:string,requestId:string,re
   }catch{return {requestId,state:'pending_or_unknown' as const};}
 }
 
-export async function runProjectIssueDraft(directory:string,draft:Draft,config:RepairConfig,check:()=>Promise<void>,beforeSend:()=>void,onSession:(s:BoundedCodexSession)=>void){
-  const workflow=await sourceParts(),manifest:Manifest={draft,workflow,acceptanceCandidateInInput:true};
+export async function runProjectIssueDraft(directory:string,draft:Draft,config:RepairConfig,check:()=>Promise<void>,beforeSend:()=>void,onSession:(s:BoundedCodexSession)=>void,revision?:string){
+  const workflow=await sourceParts(revision),manifest:Manifest={draft,workflow,acceptanceCandidateInInput:true};
   await check();await privateDirectory(directory,true);await writeFixed(join(directory,'manifest.json'),canonical(manifest));
   const turn=async(stage:'author'|'plan',system:string,input:string,schema:unknown)=>{
     await check();

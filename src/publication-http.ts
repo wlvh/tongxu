@@ -84,13 +84,13 @@ export class PublicationHttp {
       assertGhExecutableUnchanged(selected);
       hooks?.intent(dir);
       spawnAttempted=true;
-      const child=spawn(selected.realpath,args,{cwd:dir,env,detached:true,stdio:['pipe','pipe','pipe']});
+      const child=spawn(selected.realpath,args,{cwd:dir,env,detached:true,stdio:[payload?'pipe':'ignore','pipe','pipe']});
       stop=()=>{if(child.pid)try{process.kill(-child.pid,'SIGKILL');}catch{}};
       let size=0;
       const capture=(name:string,b:Buffer)=>{size+=b.length;if(size>8*1024*1024){failure='publication_http_output_limit';stop();return;}appendFileSync(join(dir,name),b);};
       result=new Promise<void>(resolve=>{
-        child.once('error',()=>{failure='publication_gh_spawn_failed';});child.stdin.on('error',()=>{failure??='publication_gh_input_failed';});
-        child.stdout.on('data',b=>capture('stdout.http',b));child.stderr.on('data',b=>capture('stderr.txt',b));
+        child.once('error',()=>{failure='publication_gh_spawn_failed';});child.stdin?.on('error',()=>{failure??='publication_gh_input_failed';});
+        child.stdout!.on('data',b=>capture('stdout.http',b));child.stderr!.on('data',b=>capture('stderr.txt',b));
         child.once('close',(code,signal)=>{clearTimeout(timer);save(join(dir,'exit.json'),{code,signal,failure,finishedAt:new Date().toISOString()});resolve();});
       });
       const timer=setTimeout(()=>{failure='publication_http_timeout';stop();},30000);
@@ -99,9 +99,9 @@ export class PublicationHttp {
       if(child.pid)hooks?.started(child.pid,identity);else failure='publication_gh_spawn_failed';
       if(!failure){
         save(join(dir,'submission-intent.json'),{bodySha256:hash(input),bytes:input.length,at:new Date().toISOString()});
-        inputMayHaveBeenSubmitted=true;child.stdin.end(input);
+        inputMayHaveBeenSubmitted=!!child.stdin;child.stdin?.end(input);
         save(join(dir,'submitted.json'),{bodySha256:hash(input),bytes:input.length,at:new Date().toISOString(),remoteAcceptanceVerified:false});
-      }else child.stdin.end();
+      }else child.stdin?.end();
     };
     try{
       const returned:unknown=hooks?.dispatch?hooks.dispatch(dir,send):send();
