@@ -100,7 +100,10 @@ export async function collect(snapshot: Snapshot, transport: Transport, gitReade
         const next = link && /<([^>]+)>;\s*rel="next"/.exec(link)?.[1];
         if (next) {
           const url = new URL(next);
-          if (url.origin !== 'https://api.github.com' || url.pathname !== `/${endpoint}` || url.searchParams.get('per_page') !== '100' || url.searchParams.get('page') !== String(page + 1) || [...url.searchParams.keys()].some(k => !['per_page', 'page'].includes(k))) throw new Gap('invalid_next_page_link');
+          const numericPath = repositoryId === undefined ? null : `/repositories/${repositoryId}${endpoint.slice(prefix.length)}`;
+          if (url.origin !== 'https://api.github.com' || url.username || url.password || url.hash ||
+              (url.pathname !== `/${endpoint}` && url.pathname !== numericPath) || url.searchParams.size !== 2 ||
+              url.searchParams.get('per_page') !== '100' || url.searchParams.get('page') !== String(page + 1)) throw new Gap('invalid_next_page_link');
         }
         // A missing Link is not enough on relay; explicitly traverse until a short/empty page.
         const ended = !next && result.data.length < 100;
@@ -137,6 +140,7 @@ export async function collect(snapshot: Snapshot, transport: Transport, gitReade
   let observed: Candidate;
   try { observed = candidate(pr, m.repository, m.pr); }
   catch (e) { gap(errorCode(e)); return finish(); }
+  const repositoryId = Number.isSafeInteger(pr.base.repo.id) && pr.base.repo.id > 0 ? pr.base.repo.id : undefined;
   round.targetObservation = { ref: observed.targetRef, reportedBase: observed.B };
   const initialTarget = await target(observed.targetRef, 'target_ref');
   if (!initialTarget) return finish();

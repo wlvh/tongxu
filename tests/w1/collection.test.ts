@@ -144,6 +144,21 @@ test('long Retry-After leaves a recovery point without repeated calls', async t 
   assert.equal(f.calls.filter(p => p.includes('/reviews?')).length, 1);
 });
 
+for (const [label, linkId, result] of [['matching', 71, 0], ['different', 72, 2]] as const) test(`numeric repository pagination with a ${label} ID`, async t => {
+  const snapshot = await setup(t), fixture = new Fixture();
+  fixture.override = endpoint => {
+    if (endpoint.endsWith('/pulls/12')) return reply({ ...fixture.pr, base: { ...fixture.pr.base, repo: { full_name: repository, id: 71 } } });
+    if (endpoint.endsWith('/issues/12/comments?per_page=100&page=1')) return reply(fixture.rows.slice(0, 100), 200, {
+      link: `<https://api.github.com/repositories/${linkId}/issues/12/comments?per_page=100&page=2>; rel="next"`
+    });
+  };
+  assert.equal(await collect(snapshot, fixture, git), result);
+  const coverage = snapshot.manifest.rounds[0]!.coverage.pr_comments!;
+  assert.deepEqual(coverage.errors, result === 0 ? [] : ['invalid_next_page_link']);
+  assert.equal(coverage.records, result === 0 ? 101 : 100);
+  assert.ok(fixture.calls.every(endpoint => endpoint.startsWith('repos/example/project/')));
+});
+
 for (const failure of ['overlap', 'count', 'next-host', 'json', 'cap']) test(`${failure} pagination evidence cannot claim complete`, async t => {
   const s = await setup(t); const f = new Fixture();
   if (failure === 'count') f.pr.comments = 102;
