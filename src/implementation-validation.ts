@@ -135,7 +135,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
   const turns=sent.filter(item=>item.method==='turn/start'),input=inputs[0].input;
   if(turns.length!==1||canonical(turns[0].params.input)!==canonical([{type:'text',text:input}])||canonical(turns[0].params.outputSchema)!==canonical(inputs[0].schema)||
      capture.binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs}))||
-     input!==implementationFirstInput(fixed.request,plan as RepairPlan,initial,null,JSON.parse(input).validationDefinition))throw new Error('implementation_validation_capture_unknown');
+     input!==implementationFirstInput(fixed.request,plan as RepairPlan,initial,null,JSON.parse(input).validationDefinition,manifest.writeHandoffVersion))throw new Error('implementation_validation_capture_unknown');
  }
  if(await exists(join(native,'native-tool-transports.json'))){for(const t of await json(join(native,'native-tool-transports.json'))){if(t.appServerPid!==nativeProcess.pid||!Array.isArray(t.observedHelperPids))throw new Error('implementation_validation_child_active_or_unknown');for(const pid of t.observedHelperPids){if(!Number.isSafeInteger(pid)||pid<=0||(await json(join(native,'tool-host-'+pid,'process.json'))).pid!==pid||processState(pid)!=='ended')throw new Error('implementation_validation_child_active_or_unknown');}}}
  await registeredChildrenEnded(native,op,plan.workspace,plan.project.testPlanSha256);
