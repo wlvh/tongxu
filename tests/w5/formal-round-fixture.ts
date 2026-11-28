@@ -64,7 +64,7 @@ export async function formalFixture(t:test.TestContext,mode='pass',withLedger=fa
  };
  return fixture;
 }
-export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operation:string){
+export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operation:string,timeoutMs=60000){
  const active=f.controls['active'].get(operation);
  if(active){
    // Join the actual execution instead of reopening and hashing the whole queue while it runs.
@@ -72,7 +72,7 @@ export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operatio
    try{
      const completed=await Promise.race([
        active.then(()=>true,()=>true),
-       new Promise<false>(resolve=>{timer=setTimeout(()=>resolve(false),60000);})
+       new Promise<false>(resolve=>{timer=setTimeout(()=>resolve(false),timeoutMs);})
      ]);
      if(!completed){
        const records=f.q.formalReviews(),state=records.state(operation);

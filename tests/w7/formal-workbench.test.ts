@@ -277,7 +277,8 @@ for(const mode of ['authorized','file-scope','revoked','stopped'] as const)test(
  }
  const prepared=await f.controls.prepare(entry.id,'project-fix');
  await f.controls.begin(entry.id,prepared.operation);
- const report=await ended(f,prepared.operation),state=f.q.formalReviews().state(prepared.operation);
+ // The authorized route also performs the file operations and registered Docker tests.
+ const report=await ended(f,prepared.operation,mode==='authorized'?120000:undefined),state=f.q.formalReviews().state(prepared.operation);
  const stage=state.stages.find((s:any)=>s.stage.key==='round-1/correctness-initial')!;
  const wire=(await readFile(join(stage.stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
  const declared=wire.find(s=>s.method==='thread/start').params.dynamicTools.map((s:any)=>s.name);
