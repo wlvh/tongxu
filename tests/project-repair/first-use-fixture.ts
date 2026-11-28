@@ -203,8 +203,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }
      if(!globalThis.checkedNewFile){globalThis.checkedNewFile=true;tool('tongxu_read_file',{path:'src/standalone.mjs'});return;}
      if(m.result.success!==false||v.path!=='src/standalone.mjs'||v.unavailable!=='not_regular_project_file')throw Error('expected missing project file');
+     tool('tongxu_replace_file',{path:'src/normalize.mjs',text:'unapplied replacement without digest'});return;
    `:'';
-   code=code.replace("if(stage==='tongxu_read_file'){readHash", `if(stage==='tongxu_read_file'&&context.request?.workspaceRequest?.projectFiles){${lookup}tool('tongxu_create_file',{path:'src/standalone.mjs',mode:'100644',text:'export const value=1;'});return;}if(stage==='tongxu_create_file'){tool('tongxu_run_tests',{});return;}if(stage==='tongxu_read_file'){readHash`);
+   const recover=fault==='project-new-file'?`if(stage==='tongxu_replace_file'&&globalThis.checkedNewFile){
+     if(m.result.success!==false||v.problem!=='expected_sha256_required')throw Error('expected rejected edit');
+     tool('tongxu_create_file',{path:'src/standalone.mjs',mode:'100644',text:'export const value=1;'});return;
+   }`:'';
+   code=code.replace("if(stage==='tongxu_read_file'){readHash", `${recover}if(stage==='tongxu_read_file'&&context.request?.workspaceRequest?.projectFiles){${lookup}tool('tongxu_create_file',{path:'src/standalone.mjs',mode:'100644',text:'export const value=1;'});return;}if(stage==='tongxu_create_file'){tool('tongxu_run_tests',{});return;}if(stage==='tongxu_read_file'){readHash`);
  }
  await writeFile(f.config.codexExecutable,code);
  const originals=join(f.root,'work-owner-comments.json'),gh=join(f.root,'work-owner.mjs');await writeFile(originals,'[]');

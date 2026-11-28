@@ -1,4 +1,4 @@
-import {replacementText,parseEditProfile,type EditProfile} from './repair-edits.js';
+import {replacementText,projectReplacement,rejectedProjectEditReply,parseEditProfile,type EditProfile} from './repair-edits.js';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID,createHash } from 'node:crypto';
@@ -345,8 +345,16 @@ export class RepairTools {
       success = present;
       output = present ? current[a.path] : missingProjectFile(a.path);
     } else if (p.tool === 'tongxu_replace_file') {
-      if (this.phase !== 'write' || !this.grant.allowRepair || !Object.hasOwn(current,a.path) || !(this.grant.projectFiles?projectPathWritable(this.grant.projectFiles,a.path):this.grant.allowedPaths.includes(a.path)) || a.expectedSha256 !== current[a.path]?.sha256) throw new Error('write_outside_grant_or_stale_input');
-      const target = join(this.workspace, a.path), before = readFileSync(target), text=replacementText(a,before,this.editProfile), after = Buffer.from(text), temporary = join(calls, p.callId + '.pending');
+      if (this.phase !== 'write' || !this.grant.allowRepair || !Object.hasOwn(current,a.path) || !(this.grant.projectFiles?projectPathWritable(this.grant.projectFiles,a.path):this.grant.allowedPaths.includes(a.path)) || !this.grant.projectFiles && a.expectedSha256 !== current[a.path]?.sha256) throw new Error('write_outside_grant_or_stale_input');
+      const target=join(this.workspace,a.path),before=readFileSync(target),beforeSha256=hash(before);
+      if(beforeSha256!==current[a.path]!.sha256)throw new Error('write_boundary_changed');
+      const proposed=this.grant.projectFiles?projectReplacement(a,before,beforeSha256,this.editProfile):{text:replacementText(a,before,this.editProfile)};
+      if('problem' in proposed){
+        const response=rejectedProjectEditReply(a.path,proposed.problem);
+        save(path,{request:p,status:'rejected_before_write',problem:proposed.problem,beforeSha256,beforeText:before.toString(),response,afterTreeSha256:treeHash(current)});
+        return response;
+      }
+      const text=proposed.text,after=Buffer.from(text),temporary=join(calls,p.callId+'.pending');
       const receipt = { request: p, ...writeSequence, beforeSha256: hash(before), afterSha256: hash(after), beforeText: before.toString(), afterText: text, ...(current[a.path]!.executable !== undefined ? { beforeExecutable: current[a.path]!.executable, afterExecutable: current[a.path]!.executable } : {}), status: 'write_registered' };
       save(path, receipt); writeFileSync(temporary, after, { flag: 'wx', mode: lstatSync(target).mode & 0o777 });
       // No await between the last revocation/identity check and atomic replace.

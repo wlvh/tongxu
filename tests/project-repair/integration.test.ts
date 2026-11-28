@@ -173,6 +173,12 @@ test('the project file gate reads another caller, creates one new file and commi
   assert.deepEqual(await invoke('tongxu_read_file',{path:missingPath},'missing-source'),missing);
   await assert.rejects(invoke('tongxu_read_file',{path:'../outside.mjs'},'invalid-read'),/read_path_outside_material/);
   const caller=JSON.parse((await invoke('tongxu_read_file',{path:'src/index.mjs'},'caller')).contentItems[0]!.text);
+  const incomplete={path:'src/index.mjs',text:'this replacement must not be applied'};
+  const refused=await invoke('tongxu_replace_file',incomplete,'missing-digest');
+  assert.equal(refused.success,false);
+  assert.equal(JSON.parse(refused.contentItems[0]!.text).problem,'expected_sha256_required');
+  assert.deepEqual(await invoke('tongxu_replace_file',incomplete,'missing-digest'),refused);
+  assert.equal(hash(await readFile(join(f.workspace,'src/index.mjs'))),caller.sha256);
   const added={path:'src/fallbacks/default-label.mjs',text:"export const label='Untitled';\n",mode:'100755'};
   await assert.rejects(invoke('tongxu_create_file',{...added,path:'../escape.mjs'},'escape'),/create_denied/);
   await assert.rejects(invoke('tongxu_create_file',{...added,path:'test/normalize.test.mjs'},'protected'),/create_denied/);

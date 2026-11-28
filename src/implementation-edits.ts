@@ -5,13 +5,22 @@ import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {regular,treeHash,safeEnv,projectPathWritable,orderedProjectTree,projectWorkspaceFileLimit,type Tree,type ProjectFiles} from './repair-workspace.js';
-import {replacementText,implementationEditProfile,type EditProfile} from './repair-edits.js';
+import {replacementText,projectReplacement,rejectedProjectEditReply,implementationEditProfile,type EditProfile} from './repair-edits.js';
 import {implementationTools} from './implementation-ai.js';
 const exec=promisify(execFile);
 
 export function replayImplementationWrite(expected:Tree,p:any,c:any,allowedPaths:string[],profile:EditProfile|undefined,projectFiles?:ProjectFiles){
  if(p.tool==='tongxu_replace_file'){
-  const file=p.arguments.path,before=expected[file];if(!(projectFiles?projectPathWritable(projectFiles,file):allowedPaths.includes(file))||!before||c.status!=='applied'||hash(c.beforeText)!==c.beforeSha256||c.beforeSha256!==before.sha256||p.arguments.expectedSha256!==before.sha256||c.beforeExecutable!==before.executable||c.afterExecutable!==before.executable||replacementText(p.arguments,Buffer.from(c.beforeText),profile)!==c.afterText||hash(c.afterText)!==c.afterSha256)throw new Error('implementation_edit_receipt_changed');
+  const file=p.arguments.path,before=expected[file];
+  if(c.status==='rejected_before_write'){
+   if(!projectFiles||!projectPathWritable(projectFiles,file)||!before||typeof c.beforeText!=='string'||
+      hash(c.beforeText)!==before.sha256||c.beforeSha256!==before.sha256||
+      Object.keys(c).sort().join()!=='afterTreeSha256,beforeSha256,beforeText,problem,request,response,status')throw new Error('implementation_edit_receipt_changed');
+   const result=projectReplacement(p.arguments,Buffer.from(c.beforeText),before.sha256,profile);
+   if(!('problem' in result)||result.problem!==c.problem||canonical(c.response)!==canonical(rejectedProjectEditReply(file,result.problem)))throw new Error('implementation_edit_receipt_changed');
+   return expected;
+  }
+  if(!(projectFiles?projectPathWritable(projectFiles,file):allowedPaths.includes(file))||!before||c.status!=='applied'||hash(c.beforeText)!==c.beforeSha256||c.beforeSha256!==before.sha256||p.arguments.expectedSha256!==before.sha256||c.beforeExecutable!==before.executable||c.afterExecutable!==before.executable||replacementText(p.arguments,Buffer.from(c.beforeText),profile)!==c.afterText||hash(c.afterText)!==c.afterSha256)throw new Error('implementation_edit_receipt_changed');
   expected[file]={...before,text:new TextDecoder('utf8',{fatal:true}).decode(Buffer.from(c.afterText)),sha256:c.afterSha256,bytes:Buffer.byteLength(c.afterText)};
  }
  if(p.tool==='tongxu_create_file'){

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile,writeFile,mkdir,mkdtemp,realpath,rename,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {replacementText,implementationEditProfile} from '../../src/repair-edits.js';
+import {replacementText,projectReplacement,rejectedProjectEditReply,implementationEditProfile} from '../../src/repair-edits.js';
 import {verifyImplementationModel} from '../../src/implementation-ai.js';
 import {verifyImplementationEdits,replayImplementationWrite,retainedProjectAdditions} from '../../src/implementation-edits.js';
 import {canonical} from '../../src/comparison.js';
@@ -11,6 +11,27 @@ import {RepairTools,acquireWorkspace,releaseWorkspace,tree,treeHash,git,projectR
 import {fixture} from './repair-fixture.js';
 import {hash} from '../../src/snapshot.js';
 const profile='literal-edits-v1',args=(edits:unknown)=>({path:'source.txt',expectedSha256:'a'.repeat(64),edits});
+test('rejected project replacements retain the source and cannot be replayed as an applied edit',()=>{
+ const path='source.txt',source='one two',sha=hash(source),file={text:source,bytes:7,sha256:sha,executable:0};
+ const scope={protectedPaths:[]},initial={[path]:file};
+ const cases=[
+  [{path,text:'new'},'expected_sha256_required'],
+  [{path,expectedSha256:'0'.repeat(64),text:'new'},'expected_sha256_changed'],
+  [{path,expectedSha256:sha,edits:[{oldText:'absent',newText:'new'}]},'literal_edit_anchor_not_unique'],
+  [{path,expectedSha256:sha,edits:[{oldText:'one',newText:'1'},{oldText:'ne',newText:'2'}]},'literal_edit_ranges_overlap']
+ ] as const;
+ for(const [input,problem] of cases){
+  const p={tool:'tongxu_replace_file',arguments:input,callId:'edit'};
+  assert.deepEqual(projectReplacement(input,Buffer.from(source),sha,profile),{problem});
+  const response=rejectedProjectEditReply(path,problem);
+  const receipt={request:p,status:'rejected_before_write',problem,beforeSha256:sha,beforeText:source,response,afterTreeSha256:treeHash(initial)};
+  assert.deepEqual(replayImplementationWrite(initial,p,receipt,[],profile,scope),initial);
+  for(const changed of [{...receipt,status:'applied'},{...receipt,beforeText:'different'},{...receipt,response:{...response,success:true}}])
+   assert.throws(()=>replayImplementationWrite(initial,p,changed,[],profile,scope));
+  assert.throws(()=>replayImplementationWrite(initial,p,receipt,[],profile,{protectedPaths:[path]}));
+ }
+ assert.deepEqual(projectReplacement({path,expectedSha256:sha,text:'new'},Buffer.from(source),sha,profile),{text:'new'});
+});
 test('both implementation readers enforce the original project-file tool version and exact declarations',async t=>{
  const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-project-tool-profile-'));
  t.after(()=>rm(root,{recursive:true,force:true}));
