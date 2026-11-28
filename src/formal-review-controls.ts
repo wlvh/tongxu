@@ -355,7 +355,6 @@ export class FormalReviewControls{
    const {repository,pr,H,B,target}=successor.request.candidate,fix=s.terminal.result.fix;
    if(successor.terminal?.result.status!=='pass'||successor.stages.some((stage:Row)=>stage.stage.role==='fix'&&stage.dispatched))
      throw new Error('formal_repair_supplement_review_current_required');
-   records.requireCurrentHandoffReview(successor);
    const handoff=await this.publishedRepairStep(q,s,successor,entry,source),published=handoff.published!;
    const ancestors:PublishedRepairStep[]=[];
    let next=s;
@@ -376,6 +375,8 @@ export class FormalReviewControls{
    }
    if(ancestors.length)published.ancestors=ancestors;
    await this.catalog();
+   // The registered live reader refreshes the local source observation. An
+   // expired observation must reach that reader before testing currentness.
    const live=await this.read(entry,source);
    if(canonical(live.candidate)!==canonical({repository,pr,H,B,target})||canonical(live.issue)!==canonical(material.issue)||
       (live.evidence as Row)?.materialSha256!==material.sourceEvidence?.materialSha256||!live.observation?.result.complete||
