@@ -1,3 +1,4 @@
+import {DatabaseSync} from 'node:sqlite';
 import {rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 import {ordinaryValidationId} from './project-work-contract.js';
 import type {SupplementPlanningSource} from './project-supplement-planning.js';
@@ -710,13 +711,33 @@ export class IssueImplementationControls{
       return await run(project,authorize);
     }finally{q.close();}
   }
+  formalCriteriaCheckpoint(id:string){
+    const entry=this.entry(id);
+    const read=()=>{
+      const db=new DatabaseSync(join(entry.store,'queue.sqlite'),{readOnly:true});
+      try{return (db.prepare(`SELECT MAX(e.id) AS last FROM events e
+        WHERE e.kind IN ('issue_implementation_registered','issue_implementation_terminal','issue_implementation_stopped')
+        AND e.object IN (SELECT object FROM events WHERE kind='issue_implementation_registered' AND json_extract(data,'$.value.source')=?)`)
+        .get(id) as Row).last;}
+      finally{db.close();}
+    };
+    const before=read();
+    return ()=>{if(read()!==before)throw new Error('formal_original_project_work_changed');};
+  }
   async report(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const state=q.issueImplementations().state(id,requestId);
     if(state.result){
-      const report=await readImplementationResult(state),amendment=state.plan?.request.continuation?.amendment;
-      if(!amendment)return report;
-      const {goal,acceptance}=q.tasks().definition(state.task);
-      return {...report,effectiveRequirements:{goal,acceptance,requirementSha256:amendment.inputSha256}};
+      const report=await readImplementationResult(state),request=state.plan?.request as ImplementationRequest|undefined;
+      const H=provenHead(report);
+      if(!request||!H||report.tests?.passed!==true)return report;
+      const {goal,acceptance}=q.tasks().definition(state.task),amendment=request.continuation?.amendment;
+      const requirements={goal,acceptance,requirementSha256:amendment?.inputSha256??request.issue.bodySha256};
+      const testPlanSha256=report.tests.testPlanSha256;
+      const formalCriteria=report.completeCapture===true&&isAuthorityDigest(testPlanSha256)&&
+        testPlanSha256===request.workspaceRequest.testPlanSha256&&report.testCandidateBinding?.candidate?.H===H&&
+        report.testCandidateBinding.testPlanSha256===testPlanSha256
+        ?{requestId:state.id,testPlanSha256,requirements}:undefined;
+      return {...report,...(amendment?{effectiveRequirements:requirements}:{}),...(formalCriteria?{formalCriteria}:{})};
     }
     const projectFiles=state.plan?.request.workspaceRequest.projectFiles===true;
     try{

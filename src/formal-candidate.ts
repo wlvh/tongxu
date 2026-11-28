@@ -136,6 +136,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     const identity=hash(canonical([previous.operation,c.H,...(replacement?[replacement]:[])])).slice(0,60);
     const request={...previous.request,id:'candidate-'+(replacement?identity:previous.operation),entry:verificationEntry,item,
       previousOperation:previous.operation,candidate,workSha256,directory:root,round:previous.request.round+1,
+      project:{...previous.request.project,testPlan:entry.repair.testPlan,testPlanSha256:planSha256},
       candidateMaterialOnly:true,candidateVerificationDirectory:output,...(replacement?{candidateReplacement:replacement}:{})};
     operation=records.register('cv-'+identity,item,request).operation;
    }

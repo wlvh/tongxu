@@ -4,7 +4,7 @@ import test from 'node:test';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,readFile,rm,readdir,symlink} from 'node:fs/promises';
+import {cp,mkdtemp,mkdir,writeFile,readFile,rm,readdir,symlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
@@ -15,9 +15,9 @@ import {QueueStore} from '../../src/queue-store.js';
 import {hash} from '../../src/snapshot.js';
 import {canonical} from '../../src/comparison.js';
 import {ProjectWorkStore,type ProjectWorkDraft} from '../../src/project-work-store.js';
-import {ProjectWork} from '../../src/project-work.js';
+import {FormalWorkCriteriaChanged,ProjectWork} from '../../src/project-work.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
-import {firstCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
+import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {previewWorkIntegration,readWorkIntegrationValidation,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
 import {ProjectWorkOwner} from '../../src/project-work-owner.js';
 import {parseWorkProposal} from '../../src/project-work-contract.js';
@@ -885,4 +885,75 @@ test('the project default upgrade leaves prepared and already saved work pinned'
  assert.equal(f.work.workWorkflow(scope,f.store.get(scope,prepared.id)),frozen.revision);
  assert.deepEqual(f.store.get(scope,prepared.id).preparation?.workflowPrompt,frozen);
  assert.equal(f.work.workWorkflow(scope,next),active);
+});
+
+test('direct formal currentness rejects old criteria only when both original and adopted receipts are proved',async t=>{
+ const f=await openingFixture(t),draft=openingDraft('delivered'),H='a'.repeat(40),B='b'.repeat(40),H0='c'.repeat(40);
+ const source='A',saved:ProjectWorkDraft={...draft,source,preparation:{directory:f.root,repositoryPath:f.root,H:H0,inputSha256:hash('preparation')},
+   delivery:{H,previous:null,branch:'result',workspace:f.root,status:'received',problem:null}};
+ f.store.create(scope,saved);
+ const candidate={repository:scope.repository.fullName,H,B,target:'selected-release',pr:1,requirementsSha256:hash('scope')};
+ const requirements={goal:'Prior requirements',acceptance:['Original test'],requirementSha256:draft.issue.bodySha256};
+ const criteria={requestId:draft.requestId,requirements,testPlanSha256:hash('P0')};
+ const original={id:draft.requestId,status:'completed',H1:H,tests:{passed:true},formalCriteria:criteria};
+ const next={id:'supplement-'+randomUUID(),status:'no_change',H0:H,H1:null,coveringCandidate:H,tests:{passed:true},
+   formalCriteria:{requestId:'next',requirements:{...requirements,requirementSha256:hash('new requirement')},testPlanSha256:hash('P1')}};
+ const adopted={...next,formalCriteria:{...next.formalCriteria,requestId:next.id}};
+ let requests:Array<typeof original|typeof adopted>=[original],reports=requests,revision=0;
+ const target={source,requestId:draft.requestId,task:randomUUID(),operation:randomUUID()};
+ f.work.controls=async()=>({supplementTargets:async()=>[{...target,title:'fixture original'}],formalCriteriaCheckpoint:()=>{
+   const at=revision;
+   return ()=>{if(at!==revision)throw new Error('formal_original_project_work_changed');};
+ }});
+ f.work.implementationState=async()=>({requests,reports});
+ const work={id:draft.id,account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target};
+ const binding=f.work.formalReviewBinding({draft:saved,resultStatus:{current:true},formalCriteria:criteria},candidate);
+ assert.equal(binding.kind,'direct');
+ assert.deepEqual(await f.work.recoverFormalCombination(scope,work,candidate,draft.issue,criteria.testPlanSha256),binding);
+ const effect=await f.work.checkFormalCombination(scope,binding);effect();
+ requests=[original,adopted];
+ reports=requests;revision++;
+ assert.throws(effect,/formal_original_project_work_changed/);
+ await assert.rejects(f.work.checkFormalCombination(scope,binding),(err:unknown)=>{
+   assert.ok(err instanceof FormalWorkCriteriaChanged);assert.deepEqual(err.evidence.currentCriteria,adopted.formalCriteria);return true;
+ });
+ const fresh=f.work.formalReviewBinding({draft:saved,resultStatus:{current:true},formalCriteria:adopted.formalCriteria},candidate);
+ (await f.work.checkFormalCombination(scope,fresh))();
+ assert.equal(f.work.formalReviewBinding({draft:saved,resultStatus:{current:true}},candidate),null);
+ reports=[adopted];
+ await assert.rejects(f.work.checkFormalCombination(scope,binding),{message:'formal_original_project_work_changed'});
+});
+
+test('explicit new work on a published old Issue prepares with the currently adopted compatible package',async t=>{
+ const gitFixture=await repository(t),issueBase=openingDraft().issue,issueId=777,at=new Date().toISOString();
+ const live={...issueBase,defaultHead:gitFixture.H,defaultBranch:'main',githubIssue:{id:issueId,createdAt:at,authorId:1}};
+ const f=await openingFixture(t,async()=>live);
+ const first=firstCodingWorkflowRevision,next='2'.repeat(40),oldPackage=await readCodingWorkflowRevision(first);
+ const packages=join(f.root,'packages'),file='zh/prompts/engineering_owner.md';
+ await cp(new URL('../../../workflow-candidates/'+first,import.meta.url),join(packages,next),{recursive:true});
+ await writeFile(join(packages,next,file),oldPackage.prompt('engineering_owner').parts[0]!.text+'\nCompatible next project rules.\n');
+ const hashes=await Promise.all(oldPackage.sources.map(async item=>[item.path,hash(await readFile(join(packages,next,item.path)))]));
+ await writeFile(join(packages,'releases.json'),canonical({[next]:hash(canonical(hashes))}));
+ const nextPrompt=(await readCodingWorkflowRevision(next,packages)).prompt('engineering_owner');
+ const owner={ownerId:1,executorId:1,ghExecutable:'/usr/bin/unused-gh',ghSha256:'a'.repeat(64),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'a'.repeat(64)}}};
+ Object.assign(f.work,{workflowRevision:()=>next,readWorkflow:(revision:string)=>readCodingWorkflowRevision(revision,packages),config:{root:f.root,owner},
+   executor:async()=>{throw new Error('fixture_stop_before_model_input');}});
+ f.store.setSettings(scope,{repositoryPath:gitFixture.source,verified:true,problem:null});
+ const association={proposalId:randomUUID(),issueId,number:live.number,url:live.url,authorId:1,createdAt:at,observedBodySha256:hash(live.body),
+   proposalHead:gitFixture.H,proposalBodySha256:hash(live.body),originalGoalSha256:hash('old goal'),
+   workflowRevision:first,authorSession:'old-author',plannerSession:'old-planner'};
+ f.store.associateIssueProposal(scope,association,false);
+ const old={...openingDraft('prepared'),issue:live,workflowRevision:first,preparation:{directory:f.root,repositoryPath:gitFixture.source,H:gitFixture.H,
+   inputSha256:hash('old capture'),workflowPrompt:oldPackage.prompt('engineering_owner')}};
+ f.store.create(scope,old);
+ assert.equal((await f.work.create(scope,openingRequest(old))).id,old.id);
+ const fresh=await f.work.create(scope,{...openingRequest(old),newWork:true});
+ assert.equal(fresh.workflowRevision,next);assert.notEqual(fresh.id,old.id);
+ await f.work.prepare(scope,fresh.id,{goal:fresh.goal});
+ await f.work.active.get(fresh.id)?.promise;
+ const prepared=f.store.get(scope,fresh.id);
+ assert.equal(prepared.problem,'fixture_stop_before_model_input');
+ assert.deepEqual(prepared.preparation?.workflowPrompt,nextPrompt);
+ assert.deepEqual(f.store.get(scope,old.id).preparation?.workflowPrompt,old.preparation.workflowPrompt);
+ assert.deepEqual(f.store.issueProposalAssociation(scope,live.number),association);
 });

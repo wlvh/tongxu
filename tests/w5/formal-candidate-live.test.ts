@@ -24,7 +24,7 @@ import {PublicationHttp} from '../../src/publication-http.js';
 import {prepareFormalCandidate} from '../../src/formal-candidate.js';
 import {readCandidateStartSource} from '../../src/formal-candidate-source.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
-import type {FormalCombinationBinding} from '../../src/project-work.js';
+import {FormalWorkCriteriaChanged,type FormalCombinationBinding,type FormalCriteriaStaleness} from '../../src/project-work.js';
 
 function foregroundClock(t:test.TestContext,controls:FormalReviewControls){
   let scheduled:{handle:ReturnType<typeof setTimeout>;check:()=>void}|undefined;
@@ -681,14 +681,18 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     assert.deepEqual(await readFile(path),proof);
   });
 
-  for(const boundary of ['registration','start','retry-link','attempt-missing','stage-registration','stale-closeout','stale-closeout-ledger'] as const)test('published formal combination fences candidate '+boundary,async t=>{
+  for(const boundary of ['registration','start','retry-link','attempt-missing','stage-registration','stale-closeout','stale-closeout-ledger','criteria-closeout'] as const)test('published formal combination fences candidate '+boundary,async t=>{
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
     const docker=await dockerProtocolFixture(t,host.endpoint,true);
-    let observed='';
-    let binding:FormalCombinationBinding;
+    let observed='',criteriaState='unchanged';
+    let binding:FormalCombinationBinding,staleCriteria:FormalCriteriaStaleness|undefined;
     const checkCombination=async(actual:FormalCombinationBinding)=>{
       assert.deepEqual(actual,binding);
-      const check=()=>{if(observed!==actual.source.B)throw new Error('project_work_integration_preview_changed');};
+      const check=()=>{
+        if(criteriaState==='unknown')throw new Error('formal_original_project_work_changed');
+        if(criteriaState==='changed')throw new FormalWorkCriteriaChanged(staleCriteria!);
+        if(observed!==actual.source.B)throw new Error('project_work_integration_preview_changed');
+      };
       check();return check;
     };
     const withLedger=boundary==='stale-closeout-ledger';
@@ -705,8 +709,13 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       f.controls=await FormalReviewControls.load(f.catalog,hash(catalog),f.sources,undefined,async()=>f.live,undefined,undefined,undefined,undefined,checkCombination);
       t.after(()=>f.controls.drain());
       const {repository,target,B,H}=f.live.candidate;observed=B;
-      return binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H,
-        source:{repository,target,B,H0:'a'.repeat(40),H:'b'.repeat(40)}};
+      const criteria={requestId:'original',testPlanSha256:f.entry.repair.testPlanSha256,
+        requirements:{goal:'Original',acceptance:['Original'],requirementSha256:hash(f.live.issue.body)}};
+      binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H,
+        source:{repository,target,B,H0:'a'.repeat(40),H:'b'.repeat(40)},...(boundary==='criteria-closeout'?{criteria}:{})};
+      staleCriteria={reason:'formal_project_work_criteria_changed',originalCombination:binding,originalCriteria:criteria,
+        currentCriteria:{...criteria,requestId:'no-change supplement',requirements:{...criteria.requirements,requirementSha256:hash('changed')}}};
+      return binding;
     },withLedger);
     const B=first.candidate.B,nextBase=await git(f.entry.objects,['rev-parse',first.candidate.H+'^']);assert.notEqual(nextBase,B);
     const starts=async()=>(await docker.read()).calls.filter((args:string[])=>args[0]==='start').length;
@@ -734,10 +743,10 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       let injected=false;
       const check=t.mock.method(FormalReviews.prototype,'checkStage',function(this:FormalReviews,id:string,key:string,observations:Parameters<FormalReviews['checkStage']>[2]){
         const result=checkStage.call(this,id,key,observations);
-        if(!injected&&key==='round-2/test-1'){injected=true;queueMicrotask(()=>{observed=nextBase;});}
+        if(!injected&&key==='round-2/test-1'){injected=true;queueMicrotask(()=>{if(boundary==='criteria-closeout')criteriaState='changed';else observed=nextBase;});}
         return result;
       });
-      await assert.rejects(f.controls.advance(),/project_work_integration_preview_changed/);
+      await assert.rejects(f.controls.advance(),boundary==='criteria-closeout'?/formal_project_work_criteria_changed/:/project_work_integration_preview_changed/);
       assert.equal(injected,true);check.mock.restore();
     }
     assert.equal(await starts(),before);
@@ -750,7 +759,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     assert.equal(capture.phase,'not_started');assert.equal(capture.cleanup,'removed');assert.equal(capture.clientPid,undefined);
     const projected=(await f.controls.state())[0]!.requests.find(row=>row.operation===old.operation)!;
     assert.equal(projected.candidateMaterialOnly,true);assert.equal(projected.canCloseUnstarted,true);
-    const closeStale=boundary.startsWith('stale-closeout');
+    const closeStale=boundary.startsWith('stale-closeout')||boundary==='criteria-closeout';
     if(boundary==='stale-closeout')await f.controls.stop(f.entry.id,first.operation);
     if(!closeStale)observed=B;
     await f.controls.drain();
@@ -767,6 +776,15 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
         t.after(()=>replacement.drain());
         await assert.rejects(replacement.prepare(other.id,'after-stale-verifier'),/target_occupied_or_unknown/);
         assert.equal((await cold.report(f.entry.id,old.operation)).candidateMaterialOnly,true);
+        if(boundary==='criteria-closeout'){
+          criteriaState='unknown';
+          await assert.rejects(cold.closeUnstarted(f.entry.id,old.operation),/formal_original_project_work_changed/);
+          assert.equal(records.state(old.operation).holdsTarget,true);
+          criteriaState='changed';
+          cold['active'].set(old.operation,Promise.resolve());
+          await assert.rejects(cold.closeUnstarted(f.entry.id,old.operation),/formal_closeout_original_effect_unverified/);
+          cold['active'].delete(old.operation);
+        }
         await writeFile(path,canonical({...capture,phase:'running_or_unknown'}));
         await assert.rejects(cold.closeUnstarted(f.entry.id,old.operation),/formal_original_next_verifier_unknown/);
         assert.equal(records.state(old.operation).holdsTarget,true);
@@ -775,7 +793,8 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
         assert.equal(closed.phase,'closed_unstarted');assert.equal(closed.holdsTarget,false);
         const report=await cold.report(f.entry.id,old.operation);
         assert.equal(report.result.proof.originals.includes(hash(proof)),true);
-        assert.equal(report.result.stale.reason,'project_work_integration_preview_changed');
+        if(boundary==='criteria-closeout')assert.deepEqual(report.result.stale,staleCriteria);
+        else assert.equal(report.result.stale.reason,'project_work_integration_preview_changed');
         if(withLedger){
           const [resource]=report.result.resources;
           assert.equal(resource.state,'consumed');assert.ok(resource.outcomeSha256);
