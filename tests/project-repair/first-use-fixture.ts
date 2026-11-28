@@ -220,6 +220,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    fs.appendFileSync(file+'.patches','1\\n');fs.writeFileSync(file+'.issue204',body);process.exit(17);
  }if(a.includes('graphql'))`):ghCode;
  await writeFile(gh,publisher,{mode:0o700});
+ // This scenario deliberately keeps B's native turn open while A handles the
+ // shared supplement. Its four registered commands and that wait share one budget.
+ if(fault==='project-development'){
+   const executor=JSON.parse(await readFile(f.configPath,'utf8'));
+   await writeFile(f.configPath,JSON.stringify({...executor,timeoutMs:600000}));
+ }
  const verification=direct?(await (await import('../w2/docker-protocol-fixture.js')).dockerProtocolFixture(t,docker.endpoint)).config:docker;
  const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(publisher),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:expiredRestart?120000:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
  const issuePeer=adoptedReview||issueRevisionCase?await additionalFixture(t,'kimi'):null;
