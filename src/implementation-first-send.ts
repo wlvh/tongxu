@@ -189,7 +189,7 @@ async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:
        (hasHandoff?canonical(await read('native-boundary-failure.json'))!==canonical({reason:sourceFailure,stage:'turn_rejected',turnIds:[]})
          :freshUsage||nativeNames.includes('native-boundary-failure.json')))
       throw new Error('implementation_first_send_operation_not_metadata');
-    input=implementationFirstInput(fixed.request,plan,initial,baseline,validationDefinition);
+    input=implementationFirstInput(fixed.request,plan,initial,baseline,validationDefinition,manifest.writeHandoffVersion);
   }
   if(hasIntent){
     const [saved,...other]=await read('inputs.json'),schema=implementationOutputSchema(plan.candidate.H);
@@ -198,7 +198,7 @@ async function readUnsentThread(fixed:Row,plan:RepairPlan,initial:Tree,manifest:
        canonical(saved.schema)!==canonical(schema)||canonical(intent)!==canonical({subjectCandidate:plan.candidate,inputSha256:hash(saved.input),status:'send_registered'}))
       throw new Error('implementation_first_send_intent_changed');
     const {validationDefinition}=JSON.parse(saved.input.slice(saved.input.lastIndexOf('\n')+1));
-    if(saved.input!==implementationFirstInput(fixed.request,plan,initial,baseline,validationDefinition))
+    if(saved.input!==implementationFirstInput(fixed.request,plan,initial,baseline,validationDefinition,manifest.writeHandoffVersion))
       throw new Error('implementation_first_send_intent_changed');
     input=saved.input;
     const attempted={id:id+1,method:'turn/start',params:{threadId:binding.threadId,input:[{type:'text',text:input}],approvalPolicy:'never',sandboxPolicy:{type:'readOnly',networkAccess:false},...codexTurnChoice(model),outputSchema:schema}};
@@ -490,7 +490,7 @@ export function assertFirstSendCurrent(proof:FirstSendProof,root:string,expected
   const {plan,initial,index,nativePid,ownController,replacementOwnEnded,allowed,nativeNames,cleanupFiles}=snapshot;
   if(!controllerEnded(proof.lease,ownController)||processState(nativePid)!=='ended')
     throw new Error('implementation_original_controller_active_or_unknown');
-  if((record.dispatchIntentSha256||record.ownerSourceFailureEvent||record.issueSourceFailureEvent)&&expectedInput&&proof.input!==implementationFirstInput(proof.manifest.request,plan,initial,proof.baseline,expectedInput.validationDefinition))
+  if((record.dispatchIntentSha256||record.ownerSourceFailureEvent||record.issueSourceFailureEvent)&&expectedInput&&proof.input!==implementationFirstInput(proof.manifest.request,plan,initial,proof.baseline,expectedInput.validationDefinition,proof.manifest.writeHandoffVersion))
     throw new Error('implementation_first_send_intent_changed');
   const op=record.operationRoot,native=join(op,'implementer');
   if(canonical(readdirSync(op).sort())!==canonical(allowed)||readdirSync(join(op,'attempt-1')).length||

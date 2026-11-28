@@ -198,6 +198,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    "if(context.material?.issue&&context.reviewedInputSha256){finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:'PASS',report:'Explicit fixture review of the exact Issue and plan.',findings:[],coverageGaps:[],ownerQuestions:[]});return;}if(mode==='host-unavailable'&&turn===1)");
  if(fault?.startsWith('project-new-file')){
    const lookup=fault==='project-new-file'?`
+     if(context.protocol?.writeHandoff?.state!=='completed'||context.protocol.writeHandoff.requestId!==context.request.id){
+       finish({candidateH:context.candidate.H,decision:'needs_owner',report:'No host write handoff in this input.'});return;
+     }
      if(!globalThis.checkedNewFile){globalThis.checkedNewFile=true;tool('tongxu_read_file',{path:'src/standalone.mjs'});return;}
      if(m.result.success!==false||v.path!=='src/standalone.mjs'||v.unavailable!=='not_regular_project_file')throw Error('expected missing project file');
    `:'';

@@ -159,6 +159,12 @@ test('the project file gate reads another caller, creates one new file and commi
   const gate=new RepairTools(f.workspace,f.operation,grant,lease,docker.node,await tree(f.workspace,true),candidate.H,
     directory=>testProject(f.workspace,directory,f.projectPlan.project),effect=>{if(stopped)throw new Error('fixture_stopped');effect?.();});
   await gate.handoff('fixture-engineer','new_implementer_context');
+  gate.assertInitialImplementationHandoff('fixture-engineer');
+  assert.throws(()=>gate.assertInitialImplementationHandoff('other-session'),/implementation_write_handoff_changed/);
+  const handoffFile=join(f.operation,'handoff-'+lease.generation+'-1.json'),handoffBytes=await readFile(handoffFile);
+  await writeFile(handoffFile,'{}');
+  assert.throws(()=>gate.assertInitialImplementationHandoff('fixture-engineer'),/implementation_write_handoff_changed/);
+  await writeFile(handoffFile,handoffBytes);
   const invoke=(tool:string,args:object,callId:string)=>gate.call({tool,arguments:args,callId});
   const missingPath='src/fallbacks/default-label.mjs';
   const missing=await invoke('tongxu_read_file',{path:missingPath},'missing-source');
@@ -1087,6 +1093,16 @@ for(const legacy of [false,true])test('normal registered workbench starts one pr
  assert.equal(await exists(join(state.plan.operationRoot,'attempt-1/post-repair-1')),false);
  const manifest=JSON.parse(await readFile(manifestPath,'utf8'));
  assert.equal(manifest.projectFileToolsVersion,legacy?undefined:projectFileMovesVersion);
+ const inputs=JSON.parse(await readFile(join(state.plan.operationRoot,'implementer/inputs.json'),'utf8'));
+ const notice=JSON.parse(inputs[0].input).protocol.writeHandoff;
+ assert.equal(manifest.writeHandoffVersion,legacy?undefined:1);
+ if(legacy)assert.equal(notice,undefined);
+ else{
+   assert.equal(notice.state,'completed');assert.equal(notice.recipient,'this_implementer_session');assert.equal(notice.requestId,id);
+   const receiptName=(await readdir(state.plan.operationRoot)).find(name=>name.startsWith('handoff-'))!;
+   const receipt=JSON.parse(await readFile(join(state.plan.operationRoot,receiptName),'utf8'));
+   assert.equal(receipt.to,state.result.sessionId);assert.equal(receipt.grant.allowRepair,true);
+ }
  assert.equal(manifest.request.workflowPrompt.use,'engineering_owner');
  assert.equal(manifest.request.workflowPrompt.revision,'11cf57b34698e6f7b38ee73468e84103cde8f963');
  assert.deepEqual(prepared.value.workflow,{revision:manifest.request.workflowPrompt.revision,executionContract:manifest.request.workflowPrompt.executionContract,promptSha256:manifest.request.workflowPrompt.sha256});

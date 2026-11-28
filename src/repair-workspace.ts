@@ -291,10 +291,23 @@ export class RepairTools {
     if (treeHash(current) !== treeHash(this.expected)) throw new Error('workspace_changed_outside_registered_tool');
     await checkRepairIndex(this.workspace,this.operation,this.grant.projectFiles?this.writableChanges(current):this.grant.allowedPaths,current,this.indexView,false,!!this.grant.projectFiles);return current;
   }
+  private handoffContents(to:string,sessionContinuity:'same_fact_verifier_session'|'new_implementer_context',verifiedTreeSha256:string){
+    return JSON.stringify({from:'trusted-preparer',to,sessionContinuity,grant:this.grant,lease:this.lease,verifiedTreeSha256,backgroundCommands:'none-active-in-managed-workspace'});
+  }
   async handoff(sessionId: string, sessionContinuity:'same_fact_verifier_session'|'new_implementer_context'='same_fact_verifier_session', beforeHandoff?:()=>void) {
     await this.check(); if (!this.grant.allowRepair) throw new Error('repair_not_authorized');
     beforeHandoff?.();
-    await writeFile(join(this.operation, 'handoff-' + this.lease.generation + '-' + (++this.handoffSerial) + '.json'), JSON.stringify({ from: 'trusted-preparer', to: sessionId, sessionContinuity, grant: this.grant, lease: this.lease, verifiedTreeSha256: treeHash(this.expected), backgroundCommands: 'none-active-in-managed-workspace' }), { flag: 'wx', mode: 0o600 }); this.phase = 'write';
+    const path=join(this.operation,'handoff-'+this.lease.generation+'-'+(++this.handoffSerial)+'.json');
+    await writeFile(path,this.handoffContents(sessionId,sessionContinuity,treeHash(this.expected)),{flag:'wx',mode:0o600});this.phase='write';
+  }
+  assertInitialImplementationHandoff(sessionId:string|undefined){
+    if(!sessionId||this.phase!=='write'||this.handoffSerial!==1)throw new Error('implementation_write_handoff_changed');
+    const receipt=join(this.operation,'handoff-'+this.lease.generation+'-1.json');
+    const lock=join(this.workspace,'.git','tongxu-writer.json');
+    for(const [file,bytes] of [[receipt,this.handoffContents(sessionId,'new_implementer_context',this.grant.treeSha256)],[lock,JSON.stringify(this.lease)]] as const){
+      const stat=lstatSync(file,{throwIfNoEntry:false});
+      if(!stat?.isFile()||stat.nlink!==1||realpathSync(file)!==file||readFileSync(file,'utf8')!==bytes)throw new Error('implementation_write_handoff_changed');
+    }
   }
   commitStart(effect:()=>void){
     if(this.phase==='closed'||!this.grant.allowRepair||readFileSync(join(this.workspace,'.git','tongxu-writer.json'),'utf8')!==JSON.stringify(this.lease))throw new Error('writer_lease_changed');

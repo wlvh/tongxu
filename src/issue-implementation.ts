@@ -84,14 +84,15 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   const recoveryIndex=firstSend?.proof.record.indexSha256;
   const initial=await tree(plan.workspace,true);if(treeHash(initial)!==grant.treeSha256||await git(plan.workspace,['rev-parse','HEAD'])!==grant.H||await (recoveryIndex?gitReadOnly:git)(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('implementation_initial_tree_changed');
   const alreadyPrepared=await exists(operation),manifestPath=join(operation,'input-manifest.json');
-  let projectFileToolsVersion:typeof projectFileMovesVersion|undefined;
+  let projectFileToolsVersion:typeof projectFileMovesVersion|undefined,writeHandoffVersion:1|undefined;
   if(plan.project.projectFiles){
-    projectFileToolsVersion=alreadyPrepared
-      ?implementationProjectFileToolsVersion(request,JSON.parse((await regular(manifestPath)).toString()))
-      :projectFileMovesVersion;
+    const saved=alreadyPrepared?JSON.parse((await regular(manifestPath)).toString()):undefined;
+    projectFileToolsVersion=saved?implementationProjectFileToolsVersion(request,saved):projectFileMovesVersion;
+    writeHandoffVersion=saved?saved.writeHandoffVersion:1;
+    if(writeHandoffVersion!==undefined&&writeHandoffVersion!==1)throw new Error('implementation_write_handoff_profile_changed');
   }
   const prompt=firstSend?firstSend.proof.manifest.prompt:request.workflowPrompt??await assembleRolePrompt('implementer');
-  const original={request,planSha256:expectedPlanSha256,prompt,...(request.implementationAI?{implementationAI:request.implementationAI}:{}),...(editProfile?{editProfile}:{}),...(projectFileToolsVersion?{projectFileToolsVersion}:{})};
+  const original={request,planSha256:expectedPlanSha256,prompt,...(request.implementationAI?{implementationAI:request.implementationAI}:{}),...(editProfile?{editProfile}:{}),...(projectFileToolsVersion?{projectFileToolsVersion}:{}),...(writeHandoffVersion?{writeHandoffVersion}:{})};
   const inputManifestSha256=hash(canonical(original)),manifest={...original,inputManifestSha256};
   const readPreparation=async()=>{
     await privateDirectory(operation,false);await privateDirectory(join(operation,'attempt-1'),false);
@@ -122,19 +123,20 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     effect=>external.check(effect),()=>external.refresh(),plan.project.materialView?{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]}:undefined,editProfile);
   try{
     const nativeDirectory=firstSend?.reference.nativeDirectory??join(operation,'implementer');
+    const checkWriteHandoff=()=>{if(writeHandoffVersion)gate.assertInitialImplementationHandoff(session?.sessionId);};
     const verifyFirstSend=()=>{
       if(!firstSend)return;
       if(recoveryIndex)assertFixedWorkspaceSnapshot(plan.workspace,plan.candidate.H,initial,recoveryIndex,lease);
       assertFirstSendFilesSync(firstSend.proof,request.workspaceRequest.executionRoot);
     };
-    const beforeSend=()=>{verifyFirstSend();external.check();};
+    const beforeSend=()=>{verifyFirstSend();external.check();checkWriteHandoff();};
     // Ordinary first sends also need the final transaction, even with no recovery proof.
-    session=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate,beforeTurn:async()=>{await external.refresh();await external.refreshIssue?.();},beforeSendSync:beforeSend,dispatchGate:send=>dispatchImplementation(external,send,()=>{verifyFirstSend();external.beforeFirstInput?.();})});
+    session=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate,beforeTurn:async()=>{await external.refresh();await external.refreshIssue?.();},beforeSendSync:beforeSend,dispatchGate:send=>dispatchImplementation(external,send,()=>{verifyFirstSend();external.beforeFirstInput?.();checkWriteHandoff();})});
     await gate.handoff(session.sessionId,'new_implementer_context');
     // This report belongs to its original H0. A test tool may also identify a
     // temporary tested commit; only the host can form the final H1 afterwards.
     const outputSchema=implementationOutputSchema(plan.candidate.H);
-    const input=firstSend?firstSend.proof.input:implementationFirstInput(request,plan,initial,baseline,external.validationDefinition);
+    const input=firstSend?firstSend.proof.input:implementationFirstInput(request,plan,initial,baseline,external.validationDefinition,writeHandoffVersion);
     const report=await session.turn(input,plan.candidate,outputSchema);
     const sessionId=session.sessionId,exercised=session.exercisedTools;await session.close();session=undefined;
     const capture=await readRepairSession(nativeDirectory);await verifyImplementationModel(request,plan,manifest,nativeDirectory);
