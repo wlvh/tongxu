@@ -63,6 +63,7 @@ export async function tree(workspace: string, project = false): Promise<Tree> {
   await walk(''); if (Buffer.byteLength(JSON.stringify(result)) > limit) throw new Error('repair_workspace_limit'); return result;
 }
 export const treeHash = (t: Tree) => hash(JSON.stringify(t));
+export const missingProjectFile = (path:string) => ({path,unavailable:'not_regular_project_file'});
 export type ProjectFiles = {protectedPaths: string[]};
 export function projectFilePath(path:unknown):path is string {
   return typeof path==='string'&&path.length<=512&&/^[A-Za-z0-9_.\/-]+$/.test(path)&&
@@ -323,9 +324,13 @@ export class RepairTools {
     const writeSequence=this.grant.projectFiles?{writeSequence:this.serial}:{};
     const a = p.arguments;
     if (!a || typeof a !== 'object' || Array.isArray(a)) throw new Error('invalid_tool_arguments');
-    let output: unknown;
+    let output: unknown, success = true;
     if (p.tool === 'tongxu_read_file') {
-      if (Object.keys(a).join() !== 'path' || !projectFilePath(a.path) || !Object.hasOwn(current, a.path) || this.grant.profile && !this.grant.projectFiles && !this.grant.materialPaths?.includes(a.path)) throw new Error('read_path_outside_material'); output = current[a.path];
+      if (Object.keys(a).join() !== 'path' || !projectFilePath(a.path)) throw new Error('read_path_outside_material');
+      const present = Object.hasOwn(current,a.path);
+      if (!this.grant.projectFiles && (!present || this.grant.profile && !this.grant.materialPaths?.includes(a.path))) throw new Error('read_path_outside_material');
+      success = present;
+      output = present ? current[a.path] : missingProjectFile(a.path);
     } else if (p.tool === 'tongxu_replace_file') {
       if (this.phase !== 'write' || !this.grant.allowRepair || !Object.hasOwn(current,a.path) || !(this.grant.projectFiles?projectPathWritable(this.grant.projectFiles,a.path):this.grant.allowedPaths.includes(a.path)) || a.expectedSha256 !== current[a.path]?.sha256) throw new Error('write_outside_grant_or_stale_input');
       const target = join(this.workspace, a.path), before = readFileSync(target), text=replacementText(a,before,this.editProfile), after = Buffer.from(text), temporary = join(calls, p.callId + '.pending');
@@ -392,7 +397,7 @@ export class RepairTools {
       const directory = join(this.operation, 'tests', 'tool-' + p.callId);
       output = this.grant.profile === 'project-v1' ? await this.projectTest!(directory,beforeRegistration) : await testClamp(this.workspace, directory, this.node);
     } else throw new Error('unregistered_repair_tool');
-    const response = { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(output) }] };
+    const response = { success, contentItems: [{ type: 'inputText', text: JSON.stringify(output) }] };
     save(path, { request: p, response, afterTreeSha256: treeHash(this.expected) }); return response;
   }
 }

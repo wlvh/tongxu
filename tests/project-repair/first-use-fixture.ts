@@ -196,7 +196,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  if(adoptedReview&&fault!=='project-development')code=code.replace("if(mode==='host-unavailable'&&turn===1)",
    "if(context.material?.issue&&context.reviewedInputSha256){finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:'PASS',report:'Explicit fixture review of the exact Issue and plan.',findings:[],coverageGaps:[],ownerQuestions:[]});return;}if(mode==='host-unavailable'&&turn===1)");
  if(fault?.startsWith('project-new-file')){
-   code=code.replace("if(stage==='tongxu_read_file'){readHash", "if(stage==='tongxu_read_file'&&context.request?.workspaceRequest?.projectFiles){tool('tongxu_create_file',{path:'src/standalone.mjs',mode:'100644',text:'export const value=1;'});return;}if(stage==='tongxu_create_file'){tool('tongxu_run_tests',{});return;}if(stage==='tongxu_read_file'){readHash");
+   const lookup=fault==='project-new-file'?`
+     if(!globalThis.checkedNewFile){globalThis.checkedNewFile=true;tool('tongxu_read_file',{path:'src/standalone.mjs'});return;}
+     if(m.result.success!==false||v.path!=='src/standalone.mjs'||v.unavailable!=='not_regular_project_file')throw Error('expected missing project file');
+   `:'';
+   code=code.replace("if(stage==='tongxu_read_file'){readHash", `if(stage==='tongxu_read_file'&&context.request?.workspaceRequest?.projectFiles){${lookup}tool('tongxu_create_file',{path:'src/standalone.mjs',mode:'100644',text:'export const value=1;'});return;}if(stage==='tongxu_create_file'){tool('tongxu_run_tests',{});return;}if(stage==='tongxu_read_file'){readHash`);
  }
  await writeFile(f.config.codexExecutable,code);
  const originals=join(f.root,'work-owner-comments.json'),gh=join(f.root,'work-owner.mjs');await writeFile(originals,'[]');

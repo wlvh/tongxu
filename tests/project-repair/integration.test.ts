@@ -160,6 +160,12 @@ test('the project file gate reads another caller, creates one new file and commi
     directory=>testProject(f.workspace,directory,f.projectPlan.project),effect=>{if(stopped)throw new Error('fixture_stopped');effect?.();});
   await gate.handoff('fixture-engineer','new_implementer_context');
   const invoke=(tool:string,args:object,callId:string)=>gate.call({tool,arguments:args,callId});
+  const missingPath='src/fallbacks/default-label.mjs';
+  const missing=await invoke('tongxu_read_file',{path:missingPath},'missing-source');
+  assert.equal(missing.success,false);
+  assert.deepEqual(JSON.parse(missing.contentItems[0]!.text),{path:missingPath,unavailable:'not_regular_project_file'});
+  assert.deepEqual(await invoke('tongxu_read_file',{path:missingPath},'missing-source'),missing);
+  await assert.rejects(invoke('tongxu_read_file',{path:'../outside.mjs'},'invalid-read'),/read_path_outside_material/);
   const caller=JSON.parse((await invoke('tongxu_read_file',{path:'src/index.mjs'},'caller')).contentItems[0]!.text);
   const added={path:'src/fallbacks/default-label.mjs',text:"export const label='Untitled';\n",mode:'100755'};
   await assert.rejects(invoke('tongxu_create_file',{...added,path:'../escape.mjs'},'escape'),/create_denied/);

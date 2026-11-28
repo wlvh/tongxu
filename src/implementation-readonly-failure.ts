@@ -4,7 +4,7 @@ import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,exists,tree,treeHash,checkRepairIndex,gitReadOnly,processState,projectFilePath,type Tree,type Lease} from './repair-workspace.js';
+import {regular,exists,tree,treeHash,checkRepairIndex,gitReadOnly,processState,projectFilePath,missingProjectFile,type Tree,type Lease} from './repair-workspace.js';
 import {checkCapture} from './live-process.js';
 import {checkConfig,disabledFeatures} from './live-codex.js';
 import {parseCodexResult,resultCliVersion} from './codex-results.js';
@@ -236,12 +236,18 @@ export async function readEndedReadonlyImplementationFailure(s:Row,options:{chec
   if(request.method!=='item/tool/call'||p?.namespace!=null||p?.threadId!==binding.threadId||p?.turnId!==binding.turnIds[0])fail('forbidden_effect');
   if(isTest){
    if(typeof p.callId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(p.callId)||canonical(p.arguments)!=='{}'||testToolResults.some(t=>t.callId===p.callId))fail('test_original_unverified');
-  }else if(p.tool!=='tongxu_read_file'||!Object.hasOwn(initial,p.arguments?.path)||project&&(!projectFilePath(p.arguments?.path)||Object.keys(p.arguments).join()!=='path'))fail('forbidden_effect');
+  }else if(p.tool!=='tongxu_read_file'||(project
+    ? !projectFilePath(p.arguments?.path)||Object.keys(p.arguments).join()!=='path'
+    : !Object.hasOwn(initial,p.arguments?.path)))fail('forbidden_effect');
+  const missing=project&&!isTest&&!Object.hasOwn(initial,p.arguments.path);
   const matches=pairs.filter((x:Row)=>canonical(x.request)===canonical(request)),responses=sent.filter(x=>!x.method&&x.id===request.id),call=calls.filter(x=>x.request?.callId===p.callId),item=items.get(p.callId);
-  if(matches.length!==1||responses.length!==1||call.length!==1||canonical(responses[0])!==canonical(matches[0].response)||canonical(call[0].response)!==canonical(matches[0].response.result)||call[0].request.tool!==p.tool||canonical(call[0].request.arguments)!==canonical(p.arguments)||call[0].afterTreeSha256!==initialHash||call[0].response?.success!==true||Object.keys(call[0]).sort().join()!=='afterTreeSha256,request,response'||!item?.start||!item.end||item.start.params.item.type!=='dynamicToolCall'||item.end.params.item.type!=='dynamicToolCall'||canonical(item.start.params.item.arguments)!==canonical(p.arguments)||canonical(item.end.params.item.arguments)!==canonical(p.arguments)||item.start.params.item.namespace!=null||item.end.params.item.namespace!=null||item.start.params.item.status!=='inProgress'||item.start.params.item.tool!==p.tool||item.end.params.item.tool!==p.tool||item.end.params.item.status!=='completed'||item.end.params.item.success!==true||canonical(item.end.params.item.contentItems)!==canonical(call[0].response.contentItems))fail('reply_unknown');
+  if(matches.length!==1||responses.length!==1||call.length!==1||canonical(responses[0])!==canonical(matches[0].response)||canonical(call[0].response)!==canonical(matches[0].response.result)||call[0].request.tool!==p.tool||canonical(call[0].request.arguments)!==canonical(p.arguments)||call[0].afterTreeSha256!==initialHash||call[0].response?.success!==!missing||Object.keys(call[0]).sort().join()!=='afterTreeSha256,request,response'||!item?.start||!item.end||item.start.params.item.type!=='dynamicToolCall'||item.end.params.item.type!=='dynamicToolCall'||canonical(item.start.params.item.arguments)!==canonical(p.arguments)||canonical(item.end.params.item.arguments)!==canonical(p.arguments)||item.start.params.item.namespace!=null||item.end.params.item.namespace!=null||item.start.params.item.status!=='inProgress'||item.start.params.item.tool!==p.tool||item.end.params.item.tool!==p.tool||!(item.end.params.item.status==='completed'||missing&&item.end.params.item.status==='failed')||item.end.params.item.success!==!missing||canonical(item.end.params.item.contentItems)!==canonical(call[0].response.contentItems))fail('reply_unknown');
   if(isTest){
    const {summary,clients}=await readOriginalTest(join(testRoot,testName(p.callId)),plan,lease,initialHash,call[0]);
    testToolResults.push(summary);testClients.push(...clients);
+  }else if(missing){
+   const expected={success:false,contentItems:[{type:'inputText',text:JSON.stringify(missingProjectFile(p.arguments.path))}]};
+   if(canonical(call[0].response)!==canonical(expected))fail('original_changed');
   }else{
    const actual=JSON.parse(call[0].response.contentItems[0]?.text??'null');if(canonical(actual)!==canonical(initial[p.arguments.path]))fail('original_changed');
   }
