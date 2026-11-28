@@ -905,6 +905,15 @@ export class ProjectWork{
     this.currentGate(scope,d);d=this.store.get(scope,id);return this.save(scope,{...d,currentCheck:ref,stage:'prepared',problem:null},'current_check_completed','Exact old proposal rechecked against current source/environment and official metadata; no preparation model input');
   }
   async recheck(scope:ProjectChatScope,id:string){return this.job(scope,id,async()=>{let d=this.store.get(scope,id);if(d.catalog||!d.preparation?.proposal||d.stopRequested)throw new Error('project_work_recheck_unavailable');if(d.stage==='authorizing')throw new Error('project_work_authorizing_current_check_fixed');if(!d.currentCheck&&d.checking&&await exists(join(d.checking.directory,'check.json'))){const ref={path:join(d.checking.directory,'check.json'),sha256:hash(await regular(join(d.checking.directory,'check.json')))};assertWorkCurrent(ref,this.currentBinding(d),true);d=this.save(scope,{...d,currentCheck:ref},'current_check_recovered','Recover exact finished check before explicit recheck');}if(d.currentCheck){const value=assertWorkCurrent(d.currentCheck,this.currentBinding(d),true);let fresh=Date.parse(value.expiresAt)<=Date.now()||canonical(d.checking?.implementationAI??null)!==canonical(captureImplementationAI(scope.repository.fullName)??null);if(!fresh){try{assertWorkCurrent(d.currentCheck,this.currentBinding(d));}catch(e){if((e as Error).message!=='external_executable_changed_during_operation')throw e;fresh=true;}}if(fresh)d=this.save(scope,{...d,currentCheck:undefined,checking:undefined},'current_check_expired','Explicit fresh check; prior immutable evidence '+d.currentCheck.sha256+' retained');}else if(d.checking&&!await exists(join(d.checking.directory,'check.json'))){await assertCurrentAttemptEnded(d.checking.directory,this.config.verification);d=this.save(scope,{...d,checking:undefined},'current_check_ended','Previous read-only attempt known ended; retained at '+d.checking.directory);}await this.buildCurrent(scope,id);});}
+  async closeRejectedRead(scope:ProjectChatScope,id:string,requestId:string){
+    return this.job(scope,id,async()=>{
+      await this.verify(scope);
+      const d=this.store.get(scope,id);
+      if(d.stopRequested||d.requestId!==requestId||!d.projectDevelopment||!d.catalog||!d.source)throw new Error('project_work_rejected_read_required');
+      this.checkRestartIdentity(d);
+      await (await this.controls(scope)).settleClosedFailure(d.source,requestId,true);
+    });
+  }
   async restartFailure(scope:ProjectChatScope,id:string){
     return this.job(scope,id,async()=>{
       let d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');

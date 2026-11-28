@@ -1,6 +1,6 @@
 import {verifyImplementationEdits} from './implementation-edits.js';
 import {verifyImplementationModel} from './implementation-ai.js';
-import {readHostReadonlyFailure} from './implementation-readonly-failure.js';
+import {readHostReadonlyFailure,isHostReadonlyFailure} from './implementation-readonly-failure.js';
 import {assertFirstInputHistory} from './implementation-first-send.js';
 import {validationResultCapture,readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import {assertUnselectedGitUnchanged} from './repair-workspace.js';
@@ -39,7 +39,7 @@ export async function readImplementationResult(state:Row){
  if(validationCallId!==undefined&&(!state.result.completeCapture||state.result.status!=='completed'||
     state.plan.request.workspaceRequest.projectFiles!==true||typeof validationCallId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(validationCallId)))
   throw new Error('implementation_validation_capture_changed');
- if(state.result.failureKind==='ended_readonly_timeout')return readHostReadonlyFailure(state);
+ if(isHostReadonlyFailure(state.result.failureKind))return readHostReadonlyFailure(state);
  if(state.result.completeCapture){
   const root=state.plan.operationRoot,native=await validationResultCapture(state),capture=await readRepairSession(native);
   const manifest=JSON.parse((await regular(join(root,'input-manifest.json'))).toString()),{inputManifestSha256,...original}=manifest;

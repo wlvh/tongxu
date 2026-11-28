@@ -450,6 +450,21 @@ test('expired preparation and known failure recovery use explicit separate actio
  const restart={predecessor:{version:1},successor:{version:2}},next={...item,version:2,restart};p.run('projectWorkData().detail='+JSON.stringify({draft:next})+';renderProjectWork();');const texts=(n:any):string=>[n.textContent,...(n.children??[]).map(texts)].join('\n');assert.match(texts(p.nodes.get('content')),/原代码起点（H0）/);assert.match(texts(p.nodes.get('content')),/不迁移旧改动/);assert.equal(find(p.nodes.get('content'),'按原范围修正验证'),undefined);
 });
 
+test('a rejected project lookup offers settlement for the original request',async()=>{
+ const p=await workPage(),title='核对并结清项目读取失败';
+ p.run('const implementationReason=reason=>reason');
+ const draft={...detail.draft,requestId:summary.id,version:2,stage:'execution',projectDevelopment:true,catalog:{path:'fixture'}};
+ const execution={reason:'read_path_outside_material',phase:'active_or_unknown',controllerActive:false};
+ p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().detail='+JSON.stringify({draft})+';projectWorkData().works='+JSON.stringify([{...summary,execution}])+";view='project-work';renderProjectWork();render=()=>{};");
+ assert.equal(p.fetchCalls.length,0);
+ const action=find(p.nodes.get('content'),title).onclick();
+ assert.ok(p.fetchCalls[0]!.path.endsWith('/close-rejected-read'));
+ assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{requestId:draft.requestId});
+ p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'project_work_rejected_read_required'})});await action;
+ p.run("projectWorkData().works[0].execution.phase='returned';renderProjectWork();");
+ assert.equal(find(p.nodes.get('content'),title),undefined);
+});
+
 test('project timeout offers proof checking, retains a test blocker, and starts only with the original project mode',async()=>{
  const p=await workPage(),title='核对只读超时，结清后从原起点重做一次';
  p.run('const implementationReason=reason=>reason');
