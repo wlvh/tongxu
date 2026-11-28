@@ -85,6 +85,47 @@ emit({id:m.id,result});});
   return {...current,root,path,plan,logs,wait,waitForInput,launch,setOffline:(v:boolean)=>{offline=v;},offlineOnProjectRead:(number:number)=>{projectReadsUntilOffline=number;},offlineChecks:()=>offlineChecks,pauseNextProjectRead,setAccount:(v:number)=>{account=v;}};
 }
 const question=(text='当前项目有哪些待办？',parent:string|null=null,conversationId=randomUUID())=>({requestId:randomUUID(),conversationId,parent,question:text});
+test('automatic supplement admission and duplicate Continue share the same saved request',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-supplement-admission-')));
+  const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];
+  const target={source:'A',requestId:randomUUID(),task:'task-A',operation:randomUUID()};
+  const first=randomUUID(),second=randomUUID(),conversationId=randomUUID(),coveringCandidate='a'.repeat(40);
+  let reading!:()=>void,allowRead!:()=>void,preparing!:()=>void,allowRegistration!:()=>void;
+  const readStarted=new Promise<void>(resolve=>{reading=resolve;});
+  const readAllowed=new Promise<void>(resolve=>{allowRead=resolve;});
+  const preparingStarted=new Promise<void>(resolve=>{preparing=resolve;});
+  const registrationAllowed=new Promise<void>(resolve=>{allowRegistration=resolve;});
+  const sent:string[]=[];
+  const chat=await ProjectChat.open({root,codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'},
+    async()=>{},async()=>{},{
+      targets:async()=>[{...target,title:'A'}],
+      read:async(_scope,_target,compiled,_text,id)=>{
+        if(id===first)return compiled?{successful:true,H1:null,coveringCandidate}:{ready:true};
+        if(!compiled){reading();await readAllowed;return {ready:true};}
+        return {resumable:!sent.includes(compiled)};
+      },
+      work:async(_scope,_target,id,_text,check)=>{
+        check();
+        if(id==='supplement-'+second){preparing();await registrationAllowed;check();}
+        sent.push(id);return id;
+      },
+      cancel:async()=>assert.fail('no receipt was cancelled')
+    });
+  t.after(async()=>{allowRead();allowRegistration();await chat.drain();await rm(root,{recursive:true,force:true});});
+  await chat.receiveSupplement(scope,{requestId:first,text:'First clarification',conversationId,target});
+  await chat.receiveSupplement(scope,{requestId:second,text:'Second clarification',conversationId,target});
+  await chat.processSupplements(scope,target);
+  const automatic=chat.processSupplements(scope,target);
+  await readStarted;
+  const firstClick=chat.processSupplements(scope,target,true);
+  allowRead();
+  await preparingStarted;
+  const secondClick=chat.processSupplements(scope,target,true);
+  allowRegistration();
+  const replies=await Promise.all([automatic,firstClick,secondClick]);
+  assert.ok(replies.every(reply=>reply.originalRequestsRetained));
+  assert.deepEqual(sent,['supplement-'+first,'supplement-'+second]);
+});
 test('late formal supplement handoff fences concurrent formal repair and fails closed after proof loss',async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-late-chat-')));
   const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];

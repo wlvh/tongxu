@@ -5,6 +5,7 @@ import {hasIssueAcceptancePlan,recordedIssueReviewMaterial,readCombinationReview
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
 import {readProjectExplanation,runProjectExplanation} from './project-delivery-explanation.js';
+import {projectModelTestResult} from './project-repair.js';
 import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,validateWorkIntegration,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
 import {readReviewedSupplement,type SupplementReviewInput} from './project-supplement-review.js';
 import {currentAIChoice,selectedProviderOptions} from './ai-settings.js';
@@ -666,14 +667,15 @@ export class ProjectWork{
       await this.integrationReviewState(draft,preview,integrationValidation):null;
     const explanationTarget=integrationValidation?.state==='tested'?preview:null;
     const explanationHead=integrationValidation?.state==='tested'?integrationValidation.H:draft.delivery?.H;
+    const clarification=!explanationTarget&&resultStatus.latest?.status==='no_change'?resultStatus.latest.requestId:undefined;
     return {draft:{...draft,issueReviewRequired:this.requiresIssueReview(scope,draft)?true as const:undefined},execution:result,history,validationProblem,fileScopedProblem,preparationModes,issueAcceptancePlan:hasIssueAcceptancePlan(draft.issue.body),issueReview:review,issueRevision,issueRevisionCloseout,canReviseIssue:!!revisionSource,issueProposalChoices,
       resultStatus,
       ...(draft.preparation&&scope.repository.defaultHead?{startingCommit:{H0:draft.preparation.H,current:scope.repository.defaultHead,target:scope.repository.defaultBranch}}:{}),
       ...(preview?{integrationSource:preview,integrationPreview:await readWorkIntegrationPreview(this.integrationDirectory(draft,preview),preview),
         integrationValidation,integrationReview}:{}),
-      ...(explanationHead?{explanationHead,explanation:this.explanations.has(this.explanationDirectory(draft,explanationHead,explanationTarget))
+      ...(explanationHead?{explanationHead,explanation:this.explanations.has(this.explanationDirectory(draft,explanationHead,explanationTarget,clarification))
         ?{state:'running',H:explanationHead}
-        :await this.readExplanation(draft,explanationHead,explanationTarget)}:{}),
+        :await this.readExplanation(draft,explanationHead,explanationTarget,clarification)}:{}),
       preparationDiagnostic:await diagnostic(draft),validationFailure,validationRecovery,
       firstInputContinuation:draft.source&&resultStatus.latest?{requestId:resultStatus.latest.requestId,
         ...await(await this.controls(scope)).firstInputContinuation(draft.source,resultStatus.latest.requestId)}:null,newModelInputs:0};
@@ -1101,12 +1103,13 @@ export class ProjectWork{
     const receipt=H&&producer&&!current&&(delivery?.status!=='pending'||delivery.H===H)?{H,requestId:producer}:null;
     return {current,receipt,latest:latest?{requestId:latest.id,phase:latest.phase,status:latest.status,H:latest.H1??H}:null};
   }
-  private explanationDirectory(d:ProjectWorkDraft,H:string,integration:WorkIntegrationPreviewInput|null){
-    return integration?join(this.integrationDirectory(d,integration),'explanation-'+H):join(this.directory(d),'explanation-'+H);
+  private explanationDirectory(d:ProjectWorkDraft,H:string,integration:WorkIntegrationPreviewInput|null,clarification?:string){
+    const name='explanation-'+H+(clarification?'-'+hash(clarification).slice(0,32):'');
+    return join(integration?this.integrationDirectory(d,integration):this.directory(d),name);
   }
-  private async readExplanation(d:ProjectWorkDraft,H:string,integration:WorkIntegrationPreviewInput|null){
+  private async readExplanation(d:ProjectWorkDraft,H:string,integration:WorkIntegrationPreviewInput|null,clarification?:string){
     const expected=integration?{B:integration.B,target:integration.target,issue:d.issue}:undefined;
-    const current=await readProjectExplanation(this.explanationDirectory(d,H,integration),d.id,H,expected);
+    const current=await readProjectExplanation(this.explanationDirectory(d,H,integration,clarification),d.id,H,expected,false,clarification);
     if(current||!integration)return current;
     return readProjectExplanation(this.explanationDirectory(d,H,null),d.id,H,expected,true);
   }
@@ -1116,17 +1119,24 @@ export class ProjectWork{
     const integration=H!==workHead?this.integrationInput(scope,d):null;
     if(H!==workHead&&(!integration||integration.B!==body.B||integration.target!==body.target))
       throw new Error('project_delivery_explanation_candidate_changed');
-    const path=this.explanationDirectory(d,H,integration);
-    if(this.explanations.has(path))return {state:'running',H};
-    const original=await this.readExplanation(d,H,integration);
-    if(original)return original;
+    if(integration){
+      if(this.explanations.has(this.explanationDirectory(d,H,integration)))return {state:'running',H};
+      const original=await this.readExplanation(d,H,integration);
+      if(original)return original;
+    }
     const actual=await this.implementationState(scope,d);
-    if(!this.resultStatus(d,actual).current)throw new Error('project_delivery_explanation_candidate_changed');
+    const status=this.resultStatus(d,actual);
+    if(!status.current)throw new Error('project_delivery_explanation_candidate_changed');
+    const clarification=!integration&&status.latest?.status==='no_change'?status.latest.requestId:undefined;
+    const path=this.explanationDirectory(d,H,integration,clarification);
+    if(this.explanations.has(path))return {state:'running',H};
+    const original=integration?null:await this.readExplanation(d,H,null,clarification);
+    if(original)return original;
     const integrationDirectory=integration?this.integrationDirectory(d,integration):null;
     const combined=integration?await readWorkIntegrationValidation(integrationDirectory!,integration):null;
     if(H!==workHead&&(combined?.state!=='tested'||combined.H!==H))
       throw new Error('project_delivery_explanation_candidate_changed');
-    const report=actual.reports.findLast(r=>r.tests?.passed===true&&(r.status==='completed'&&r.H1===workHead||r.status==='no_change'&&r.coveringCandidate===workHead));
+    const report=actual.reports.find(r=>r.id===status.latest?.requestId&&implementationResultHead(r)===workHead);
     const observed=report?.candidate??report?.testCandidateBinding?.candidate;
     const workflow=actual.requests.find((r:Row)=>r.id===report?.requestId)?.workflow;
     if(!report||!observed||!workflow)throw new Error('project_delivery_explanation_workflow_unavailable');
@@ -1138,7 +1148,8 @@ export class ProjectWork{
     };
     const check=async()=>{
       allowed();await this.verify(scope);
-      if(!this.resultStatus(d,await this.implementationState(scope,d)).current)throw new Error('project_delivery_explanation_candidate_changed');
+      const current=this.resultStatus(d,await this.implementationState(scope,d));
+      if(!current.current||current.latest?.requestId!==report.id)throw new Error('project_delivery_explanation_candidate_changed');
       if(integration){
         const proof=await readWorkIntegrationValidation(integrationDirectory!,integration);
         if(proof?.state!=='tested'||proof.H!==H||canonical(proof)!==canonical(combined))throw new Error('project_delivery_explanation_candidate_changed');
@@ -1147,14 +1158,17 @@ export class ProjectWork{
       allowed();
     };
     const candidate=integration?{...observed,H,B:integration.B,target:integration.target}:observed;
-    const diff=integration?await gitReadOnly(join(integrationDirectory!,'validation','worktree'),['diff','--no-ext-diff','--no-textconv',integration.B,H,'--']):report.diff;
+    const producer=clarification?actual.reports.find(r=>r.status==='completed'&&r.H1===workHead):undefined;
+    const diff=integration?await gitReadOnly(join(integrationDirectory!,'validation','worktree'),['diff','--no-ext-diff','--no-textconv',integration.B,H,'--']):producer?.diff??report.diff;
     const material={work:d.id,issue:{number:d.issue.number,title:d.issue.title,url:d.issue.url,body:d.issue.body,bodySha256:d.issue.bodySha256},
       candidate,goal:d.goal,workflowRevision:workflow.revision,
-      technicalEvidence:{H0:report.H0,H1:H,diff,implementation:report.report,tested:combined?.state==='tested'?combined.tests:report.modelTests,
+      technicalEvidence:{H0:report.H0,H1:clarification?null:H,diff,implementation:report.report,
+        tested:combined?.state==='tested'?combined.tests:clarification?projectModelTestResult(report.tests):report.modelTests,
+        ...(clarification?{validationRequest:clarification,coveringCandidate:workHead,...(producer?{codeChange:{H0:producer.H0,H1:producer.H1,requestId:producer.id}}:{})}:{}),
         ...(combined?.state==='tested'?{combination:{implementation:workHead,base:combined.B,tree:combined.T}}:{testCandidateBinding:report.testCandidateBinding}),
         adoptedRequirements:report.originalValidationFailure?{originalFailedTests:report.originalValidationFailure.tests}:null,
         recordedActions:d.events,formalReview:'no formal review evidence in this explanation input',publication:'no publication evidence in this explanation input',userAcceptance:'no user acceptance evidence in this explanation input'}};
-    if(integration)await check();
+    if(integration||clarification)await check();
     if(this.explanations.has(path))return {state:'running',H};
     allowed();this.explanations.set(path,job);
     job.promise=(async()=>runProjectExplanation(path,material,await this.executor(),check,allowed,session=>{job.session=session;}))()

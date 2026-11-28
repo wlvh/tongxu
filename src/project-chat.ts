@@ -49,6 +49,7 @@ type ProjectChatIdentity={account:{id:number};repository:{id:number;nodeId:strin
  * contracts remain authoritative; opening or replaying a chat never sends. */
 export class ProjectChat{
   private active=new Map<string,Active>();private accepting=true;private owner=randomUUID();
+  private supplementAdmissions=new Map<string,Promise<{newModelInputs:null;originalRequestsRetained:boolean}>>();
   // Only admissions made in this process can start automatically. The row,
   // not this map, is authoritative for whether anything has been sent.
   private waiting=new Map<string,{scope:ProjectChatScope;preferences:AIPreferenceSnapshot|null;checking?:boolean}>();
@@ -411,6 +412,20 @@ export class ProjectChat{
   }
   async processSupplements(scope:ProjectChatScope,target:SupplementTarget,explicit=false){
     if(!this.accepting||!this.supplements)throw new Error('project_supplement_consumer_unavailable');
+    const key=canonical([scope.account.id,scope.repository.id,scope.repository.nodeId,target]);
+    // A completion callback and a user's Continue can both wake the same target.
+    // Read after the previous admission so a saved receipt is never prepared twice.
+    const previous=this.supplementAdmissions.get(key);
+    const admission=(async()=>{
+      await previous?.catch(()=>{});
+      return this.admitNextSupplement(scope,target,explicit);
+    })();
+    this.supplementAdmissions.set(key,admission);
+    try{return await admission;}
+    finally{if(this.supplementAdmissions.get(key)===admission)this.supplementAdmissions.delete(key);}
+  }
+  private async admitNextSupplement(scope:ProjectChatScope,target:SupplementTarget,explicit:boolean){
+    if(!this.accepting||!this.supplements)throw new Error('project_supplement_consumer_unavailable');
     for(const row of this.targetSupplements(scope,target)){
       if(row.cancelled)continue;
       const state=await this.supplements.read(scope,target,row.compiled,this.supplementText(row),row.id);
@@ -419,8 +434,10 @@ export class ProjectChat{
       const endedRepair=state.endedRepair as EndedRepairSupplement|undefined;
       if((endedRepair||row.compiled&&this.inRepairInbox(row.id))&&(!endedRepair||!explicit))break;
       const compiled=row.compiled??'supplement-'+row.id;
-      if(!row.compiled)this.transaction(()=>{
+      if(!row.compiled&&!this.transaction(()=>{
         const current=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(row.id) as Row;
+        // A second controller may have claimed this exact persisted receipt.
+        if(!current.cancelled&&current.compiled===compiled)return false;
         if(current.cancelled||current.compiled)throw new Error('project_supplement_original_changed');
         if(this.inRepairInbox(row.id)){
           const binding=canonical({account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target});
@@ -437,7 +454,8 @@ export class ProjectChat{
           if(!reserved)throw new Error('formal_repair_inbox_binding_changed');
         }else if(endedRepair&&!endedRepair.published)throw new Error('formal_repair_inbox_binding_changed');
         this.db.prepare('UPDATE task_supplements SET compiled=? WHERE id=?').run(compiled,row.id);
-      });
+        return true;
+      }))break;
       const beforeRegistration=()=>{const current=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(row.id) as Row;if(!this.accepting||current.cancelled||current.compiled!==compiled)throw new Error('project_supplement_cancelled_or_changed');};
       await this.supplements.work(scope,target,compiled,this.supplementText(row),beforeRegistration,endedRepair);break;
     }
@@ -574,6 +592,6 @@ export class ProjectChat{
     finally{await this.stopNative(id,active).catch(()=>{});}
     return {requestId:id,stopRequested:true,stopRecordSaved,newModelInputs:0};
   }
-  async drain(){this.accepting=false;for(const a of this.active.values())a.stop=true;await Promise.allSettled([...this.active].map(([id,a])=>this.stopNative(id,a)));await Promise.allSettled([...this.active.values()].map(a=>a.promise));this.db.close();}
+  async drain(){this.accepting=false;for(const a of this.active.values())a.stop=true;await Promise.allSettled([...this.active].map(([id,a])=>this.stopNative(id,a)));await Promise.allSettled([...this.active.values()].map(a=>a.promise));await Promise.allSettled(this.supplementAdmissions.values());this.db.close();}
 
 }

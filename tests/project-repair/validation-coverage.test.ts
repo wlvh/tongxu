@@ -59,9 +59,9 @@ for(const tested of [true,false])test('a no-change clarification binds only its 
    assert.equal(outcome.coveringCandidate,tested?H:null);assert.equal(outcome.successful,tested);
    const visits:string[]=[];
    const rows=[{id:'first',compiled:requestId,text:requirement},{id:'next',compiled:null,text:'next'}];
-   const chat={accepting:true,targetSupplements:()=>rows,supplementText:(r:typeof rows[number])=>r.text,
-     supplements:{read:async(_scope:unknown,_target:unknown,compiled:string|null)=>{visits.push(compiled??'next');return compiled?outcome:{ready:false};}}};
-   await ProjectChat.prototype.processSupplements.call(chat as any,{} as ProjectChatScope,target,true);
+   const chat=Object.assign(Object.create(ProjectChat.prototype),{accepting:true,supplementAdmissions:new Map(),targetSupplements:()=>rows,supplementText:(r:typeof rows[number])=>r.text,
+     supplements:{read:async(_scope:unknown,_target:unknown,compiled:string|null)=>{visits.push(compiled??'next');return compiled?outcome:{ready:false};}}});
+   await chat.processSupplements({account:{id:1},repository:{id:2,nodeId:'fixture'}} as ProjectChatScope,target,true);
    assert.deepEqual(visits,tested?[requestId,'next']:[requestId]);
  }finally{stored.mock.restore();}
  if(tested){
