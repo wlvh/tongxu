@@ -243,6 +243,51 @@ test('an unfinished old-target explanation stays pending for its own target and 
   assert.equal(validations,1);
 });
 
+test('ordinary explanations follow the latest tested clarification on the same commit',async t=>{
+  const f=await openingFixture(t),native=await repairFixture(t),draft=openingDraft('delivered');
+  const H='a'.repeat(40),H0='b'.repeat(40),candidate={kind:'local-git',repository:'local/project-repair',pr:null,H,B:H0,target:'project-base'};
+  f.store.create(scope,{...draft,delivery:{H,previous:null,branch:'fixture-result',workspace:f.root,status:'received',problem:null}});
+  const executable=native.config.codexExecutable,source=await readFile(executable,'utf8'),marker="if(mode==='host-unavailable'&&turn===1)";
+  assert.ok(source.includes(marker));
+  await writeFile(executable,source.replace(marker,"if(context.technicalEvidence){finish({candidateH:context.candidate.H,report:'Captured clarification explanation'});return;}"+marker));
+  const workflow={revision:(await readCodingWorkflowSource()).identity.revision};
+  const producer={id:draft.requestId,requestId:draft.requestId,status:'completed',candidate,H0,H1:H,diff:'Retained code change',tests:{passed:true}};
+  let reports:Record<string,any>[]=[producer];
+  Object.assign(f.work,{explanations:new Map(),executor:async()=>native.config,
+    implementationState:async()=>({reports,requests:reports.map(({id,status,H1})=>({id,status,H1,workflow,phase:'returned'}))})});
+  t.after(async()=>{await Promise.allSettled([...f.work.explanations.values()].map((j:any)=>j.promise));});
+  const old=f.work.explanationDirectory(draft,H,null);
+  await mkdir(old,{recursive:true,mode:0o700});
+  const oldPath=join(old,'request.json'),legacy=canonical({material:{work:draft.id,candidate,technicalEvidence:{tested:null}},prompt:{use:'delivery_explanation'}});
+  await writeFile(oldPath,legacy);
+  for(const index of [1,2]){
+    const id='supplement-'+randomUUID(),planSha256=hash('plan-'+index);
+    const tests={passed:true,executionHealthy:true,testPlanSha256:planSha256,tools:[
+      {id:'work-acceptance',exitCode:0,status:'completed',stdout:'private test output'},
+      ...Array.from({length:index},(_,i)=>({id:'clarification-'+(i+1),exitCode:0,status:'completed'}))
+    ]};
+    const testCandidateBinding={candidate:{...candidate,B:H},testPlanSha256:planSha256};
+    reports=[...reports,{id,requestId:id,status:'no_change',H0:H,H1:null,coveringCandidate:H,tests,testCandidateBinding,report:{decision:'no_change'}}];
+    assert.equal((await f.work.explain(scope,draft.id,{H})).state,'registered');
+    await Promise.all([...f.work.explanations.values()].map((j:any)=>j.promise));
+    const path=f.work.explanationDirectory(draft,H,null,id);
+    const evidence=JSON.parse(await readFile(join(path,'request.json'),'utf8')).material.technicalEvidence;
+    assert.equal(evidence.validationRequest,id);
+    assert.equal(evidence.H1,null);
+    assert.equal(evidence.coveringCandidate,H);
+    assert.equal(evidence.tested.testPlanSha256,planSha256);
+    assert.deepEqual(evidence.tested.tools.map((tool:any)=>[tool.id,tool.successfulExit]),tests.tools.map(tool=>[tool.id,true]));
+    assert.equal(JSON.stringify(evidence).includes('private test output'),false);
+    assert.deepEqual(evidence.codeChange,{H0,H1:H,requestId:producer.id});
+    assert.equal(evidence.diff,producer.diff);
+    const saved=await f.work.readExplanation(draft,H,null,id);
+    assert.equal(saved?.state,'returned');
+    assert.deepEqual(await f.work.explain(scope,draft.id,{H}),saved);
+    assert.equal((await readProjectExplanation(path,draft.id,H,undefined,false,'a different request'))?.state,'pending_or_unknown');
+  }
+  assert.equal(await readFile(oldPath,'utf8'),legacy);
+});
+
 test('a captured combination explanation keeps its local candidate and reads back under the scoped project Issue',async t=>{
   const f=await repairFixture(t),draft=openingDraft('delivered'),H='a'.repeat(40),B='b'.repeat(40);
   const directory=join(f.root,'combination-explanation'),executable=f.config.codexExecutable;

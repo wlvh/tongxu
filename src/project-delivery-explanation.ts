@@ -20,7 +20,7 @@ function explanationRequest(material:Material,boundOutput?:true){
     schema:boundOutput?deliveryExplanationOutputSchema(material.candidate.H):deliveryExplanationSchema};
 }
 
-export async function readProjectExplanation(directory:string,work:string,H:string,expected?:ExplanationTarget,legacy=false){
+export async function readProjectExplanation(directory:string,work:string,H:string,expected?:ExplanationTarget,legacy=false,clarification?:string){
   if(!await exists(directory))return null;
   try{
     const bytes=await regular(join(directory,'request.json'),1024*1024);
@@ -28,6 +28,13 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
     const {material,prompt}=request,candidate=material.candidate;
     if(material.work!==work||candidate.H!==H||prompt.use!=='delivery_explanation')
       throw new Error('project_delivery_explanation_capture_changed');
+    if(clarification){
+      const evidence=material.technicalEvidence,tested=evidence?.tested,binding=evidence?.testCandidateBinding;
+      if(evidence?.validationRequest!==clarification||evidence.H1!==null||evidence.coveringCandidate!==H||
+          tested?.passed!==true||binding?.candidate?.H!==H||!(/^[a-f0-9]{64}$/).test(tested.testPlanSha256)||
+          tested.testPlanSha256!==binding.testPlanSha256)
+        throw new Error('project_delivery_explanation_capture_changed');
+    }
     // The local capture uses the implementation's candidate label. The
     // scoped work and its fixed Issue identify the project repository.
     if(expected&&(candidate.kind!=='local-git'||candidate.repository!==projectRepairRepository||candidate.pr!==null||
