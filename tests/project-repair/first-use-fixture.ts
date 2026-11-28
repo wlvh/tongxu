@@ -1443,14 +1443,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal((await post('/api/project-secretary/continue-supplements',{target})).status,202);
      assert.deepEqual(await readFile(f.trace),before);
      const laterId=randomUUID(),laterCompiled='supplement-'+laterId,laterText='Also mark corrected downloads.';
+     const markerScript="import assert from 'node:assert/strict';import {correctedDownload} from './src/normalize.mjs';assert.equal(correctedDownload,true);";
      const supplementReview=ProjectWork.prototype.supplementReview,begin=IssueImplementationControls.prototype.begin;
      t.mock.method(ProjectWork.prototype,'supplementReview',async function(this:ProjectWork,...args:Parameters<ProjectWork['supplementReview']>){
        if(args[0].text.startsWith('Confirm the existing marker'))return {inputSha256:hash(args[0].text),reviewRun:reviewed.run,requirement:args[0].text,
-         acceptance:['Existing corrected marker is true'],validation:{description:'Check the existing export',script:"import assert from 'node:assert/strict';import {correctedDownload} from './src/normalize.mjs';assert.equal(correctedDownload,true);"},replies:[]};
+         acceptance:['Existing corrected marker is true'],validation:{description:'Check the existing export',script:markerScript},replies:[]};
        if(args[0].requestId!==laterCompiled)return supplementReview.apply(this,args);
        assert.deepEqual([args[0].H1,args[0].text,args[0].target],[result.H1,laterText,target]);
        return {inputSha256:hash(laterText),reviewRun:reviewed.run,requirement:laterText,acceptance:['The marker is exported.'],
-         validation:{description:'Check the marker',script:"import assert from 'node:assert/strict';import {correctedDownload} from './src/normalize.mjs';assert.equal(correctedDownload,true);"},replies:[]};
+         validation:{description:'Check the marker',script:markerScript},replies:[]};
      });
      let pause=true;
      t.mock.method(IssueImplementationControls.prototype,'begin',async function(this:IssueImplementationControls,...args:Parameters<IssueImplementationControls['begin']>){
@@ -1466,27 +1467,32 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(saved.find((row:any)=>row.id===requestId).original.successful,true);
      assert.equal(saved.find((row:any)=>row.id===laterId).original.resumable,true);
      assert.equal((await post('/api/project-secretary/continue-supplements',{target})).status,202);
-     const latest=await until(()=>detail(b),r=>r.resultStatus.current&&r.execution.reports.some((report:any)=>report.id===laterCompiled&&report.status==='completed'&&report.H1===r.draft.delivery?.H));
-     const latestReport=latest.execution.reports.find((report:any)=>report.id===laterCompiled);
-     assert.equal(latestReport.H0,result.H1);
+     const marked=await until(()=>detail(b),r=>r.resultStatus.current&&r.execution.reports.some((report:any)=>report.id===laterCompiled&&report.status==='completed'&&report.H1===r.draft.delivery?.H));
+     const markerReport=marked.execution.reports.find((report:any)=>report.id===laterCompiled),workHead=markerReport.H1;
+     assert.equal(markerReport.H0,result.H1);
      assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,priorInputs+3);
      assert.equal(JSON.parse(await readFile(originals,'utf8')).length,2);
      assert.equal(await readFile(join(resultState.plan.operationRoot,'implementer','stdin.ndjson'),'utf8'),originalWire);
      assert.equal((await post('/api/project-work/'+b+'/explain',{H:finished.draft.delivery.H})).status,503);
-     const notes=[randomUUID(),randomUUID()];
-     for(const [index,note] of notes.entries())assert.equal((await post('/api/project-secretary/supplement',{conversationId,requestId:note,target,text:'Confirm the existing marker '+index})).status,202);
+     const notes=[0,1].map(index=>({id:randomUUID(),text:'Confirm the existing marker '+index}));
+     for(const note of notes)assert.equal((await post('/api/project-secretary/supplement',{conversationId,requestId:note.id,target,text:note.text})).status,202);
      const progress=async()=>(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements;
-     await until(progress,rows=>rows.find((row:any)=>row.id===notes[0])?.original.successful);
-     await post('/api/project-secretary/continue-supplements',{target});
-     const settledNotes=await until(progress,rows=>rows.find((row:any)=>row.id===notes[1])?.original.successful);
-     for(const note of notes){const outcome=settledNotes.find((row:any)=>row.id===note).original;assert.equal(outcome.H1,null);assert.equal(outcome.coveringCandidate,latestReport.H1);}
-     const explanation=await post('/api/project-work/'+b+'/explain',{H:latestReport.H1});assert.equal(explanation.status,202,JSON.stringify(explanation.value));
+     await until(progress,rows=>rows.find((row:any)=>row.id===notes[0]!.id)?.original.successful);
+     assert.equal((await post('/api/project-secretary/continue-supplements',{target})).status,202);
+     const settledNotes=await until(progress,rows=>rows.find((row:any)=>row.id===notes[1]!.id)?.original.successful);
+     for(const note of notes){
+       const row=settledNotes.find((row:any)=>row.id===note.id),outcome=row.original;
+       assert.equal(row.compiledRequest,'supplement-'+note.id);
+       assert.deepEqual([outcome.recipient.work,outcome.delivered,outcome.adopted,outcome.requirementSha256],[cb.id,true,true,hash(note.text)]);
+       assert.deepEqual([outcome.report.decision,outcome.H0,outcome.H1,outcome.coveringCandidate],['no_change',workHead,null,workHead]);
+     }
+     const explanation=await post('/api/project-work/'+b+'/explain',{H:workHead});assert.equal(explanation.status,202,JSON.stringify(explanation.value));
      const described=await until(()=>detail(b),value=>value.explanation?.state==='returned');
      assert.match(described.explanation.report,/tested download retention/);
-     assert.equal(described.explanation.H,latestReport.H1);
+     assert.equal(described.explanation.H,workHead);
      assert.equal(described.explanation.workflowRevision,successor.plan.request.workflowPrompt.revision);
      const afterExplanation=await readFile(f.trace);
-     assert.equal((await post('/api/project-work/'+b+'/explain',{H:latestReport.H1})).value.sessionId,described.explanation.sessionId);
+     assert.equal((await post('/api/project-work/'+b+'/explain',{H:workHead})).value.sessionId,described.explanation.sessionId);
      assert.deepEqual(await readFile(f.trace),afterExplanation);
      const proposalRequest={requestId:randomUUID(),goal:'Show users when retained downloads expire.'};
      assert.equal((await post('/api/project-work/draft-issue',proposalRequest)).status,202);
@@ -1581,8 +1587,36 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      };
      const previewRoute='/api/project-work/'+b+'/integration-preview';
      const nextBase=await advanceBase('upstream.md','Unrelated upstream change.\n'),withNewBase=await detail(b);
-     const workCandidate={H:latestReport.H1,B:nextBase,target:'main'};
-     assert.deepEqual([withNewBase.integrationSource.H0,withNewBase.integrationSource.H,withNewBase.integrationSource.B],[H,latestReport.H1,nextBase]);
+     const workCandidate={H:workHead,B:nextBase,target:'main'};
+     assert.deepEqual([withNewBase.integrationSource.H0,withNewBase.integrationSource.H,withNewBase.integrationSource.B],[H,workHead,nextBase]);
+     // Each accepted input extends the frozen plan. The last two clarify the same commit.
+     const steps=[
+       {requestId:finished.draft.requestId,id:'work-acceptance',script:proposal.validation.script,head:finished.draft.delivery.H},
+       {requestId:compiled,id:'supplement-'+hash(amendment).slice(0,20),script:validation.script,head:result.H1},
+       {requestId:laterCompiled,id:'supplement-'+hash(laterText).slice(0,20),script:markerScript,head:workHead},
+       ...notes.map(note=>({requestId:'supplement-'+note.id,id:'supplement-'+hash(note.text).slice(0,20),script:markerScript,head:workHead}))
+     ];
+     const baseBytes=await readFile(cb.testPlan);assert.equal(hash(baseBytes),cb.testPlanSha256);
+     const basePlan=JSON.parse(baseBytes.toString()),expectedTools=steps.map(step=>({
+       id:step.id,argv:[basePlan.executor.node,'--input-type=module','--eval',step.script],timeoutMs:30000
+     }));
+     for(const [index,step] of steps.entries()){
+       const report=withNewBase.execution.reports.find((r:any)=>r.id===step.requestId);
+       assert.ok(report,step.requestId);
+       const tools=expectedTools.slice(0,index+1),frozen=await readFile(join(cb.root,step.requestId,'test-plan.json'));
+       assert.deepEqual(JSON.parse(frozen.toString()),{...basePlan,tools},step.requestId);
+       const planSha256=hash(frozen);
+       assert.deepEqual([report.tests.testPlanSha256,report.testCandidateBinding.testPlanSha256,report.testCandidateBinding.candidate.H],
+         [planSha256,planSha256,step.head],step.requestId);
+       assert.equal(report.tests.T,report.testCandidateBinding.candidateTree,step.requestId);
+       assert.deepEqual(report.tests.tools.map((tool:any)=>[tool.id,tool.argv,tool.exitCode]),tools.map(tool=>[tool.id,tool.argv,0]),step.requestId);
+     }
+     const lastNoteId='supplement-'+notes[1]!.id;
+     const latestValidation=withNewBase.resultStatus.latest;
+     assert.deepEqual([latestValidation.requestId,latestValidation.status,latestValidation.H],[lastNoteId,'no_change',workHead]);
+     const lastClarification=withNewBase.execution.reports.find((r:any)=>r.id===lastNoteId);
+     assert.equal(lastClarification.H1,null);assert.equal(lastClarification.coveringCandidate,workHead);
+     assert.equal(lastClarification.testCandidateBinding.candidateTree,markerReport.testCandidateBinding.candidateTree);
      assert.equal((await post(previewRoute,{...workCandidate,B:H})).status,503);
      const clean=await post(previewRoute,workCandidate);
      assert.equal(clean.value.state,'clean',JSON.stringify(clean.value));
@@ -1633,9 +1667,16 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(combined.value.state,'tested',JSON.stringify(combined.value));
      assert.deepEqual(await readFile(join(originalAttempt,'not-started.json')),refusal);
      assert.equal(combined.value.target,'main');
-     assert.notEqual(combined.value.H,latestReport.H1);
+     assert.notEqual(combined.value.H,workHead);
+     assert.equal(combined.value.B,nextBase);
      assert.equal(combined.value.T,clean.value.tree);
-     assert.deepEqual(combined.value.tests.tools.map((tool:any)=>tool.id),latestReport.tests.tools.map((tool:any)=>tool.id));
+     assert.notEqual(combined.value.T,lastClarification.testCandidateBinding.candidateTree);
+     assert.notEqual(combined.value.tests.testPlanSha256,markerReport.tests.testPlanSha256);
+     assert.equal(combined.value.tests.testPlanSha256,lastClarification.testCandidateBinding.testPlanSha256);
+     assert.equal(combined.value.tests.sourceInput.sourceHead,combined.value.H);
+     assert.equal(combined.value.tests.T,combined.value.T);
+     assert.deepEqual(combined.value.tests.tools.map((tool:any)=>[tool.id,tool.status,tool.successfulExit]),
+       expectedTools.map(tool=>[tool.id,'completed',true]));
      assert.equal(combined.value.formalReview,'not_run');
      let recoveredLegacy=false;
      const workDetail=ProjectWork.prototype.detail;
@@ -1670,11 +1711,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const {readCodingWorkflowSource}=await import('../../src/coding-workflow-source.js');
      const explanationPrompt=(await readCodingWorkflowSource()).prompt('delivery_explanation');
      assert.equal(withNewBase.integrationSource.repository,repository.full_name);
-     assert.equal(latestReport.candidate.repository,'local/project-repair');
+     assert.equal(markerReport.candidate.repository,'local/project-repair');
      const legacyRequest=canonical({material:{work:b,issue:withNewBase.draft.issue,goal:withNewBase.draft.goal,
-       candidate:{...latestReport.candidate,H:combined.value.H,B:nextBase,target:'release'},
+       candidate:{...markerReport.candidate,H:combined.value.H,B:nextBase,target:'release'},
        workflowRevision:explanationPrompt.revision,technicalEvidence:{H1:combined.value.H,tested:combined.value.tests,
-         combination:{implementation:latestReport.H1,base:nextBase,tree:combined.value.T}}},prompt:explanationPrompt,boundOutput:true});
+         combination:{implementation:workHead,base:nextBase,tree:combined.value.T}}},prompt:explanationPrompt,boundOutput:true});
      await mkdir(legacyExplanation,{mode:0o700});await writeFile(join(legacyExplanation,'request.json'),legacyRequest);
      assert.equal((await detail(b)).explanation,null);
      const renameDuringCheck=async(route:string,body:unknown,ready:()=>Promise<boolean>=async()=>true)=>{
@@ -1707,10 +1748,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(combinedExplanation.explanation.H,combined.value.H);
      assert.equal((await readFile(join(legacyExplanation,'request.json'))).toString(),legacyRequest);
      const combinedInput=JSON.parse(await readFile(join(combinationDirectory,'explanation-'+combined.value.H,'request.json'),'utf8')).material;
-     assert.equal(combinedInput.candidate.repository,latestReport.candidate.repository);
+     assert.equal(combinedInput.candidate.repository,markerReport.candidate.repository);
      assert.equal(combinedInput.candidate.B,nextBase);
      assert.equal(combinedInput.candidate.target,'main');
-     assert.equal(combinedInput.technicalEvidence.combination.implementation,latestReport.H1);
+     assert.equal(combinedInput.technicalEvidence.combination.implementation,workHead);
      assert.deepEqual(combinedInput.technicalEvidence.tested.tools,combined.value.tests.tools);
      assert.equal((await post(reviewCombination,workCandidate)).status,503);
      assert.equal((await post(reviewCombination,combinedCandidate)).status,202);
@@ -1764,9 +1805,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.ok(conflict.value.paths.includes('src/normalize.mjs'));
      assert.deepEqual((await detail(b)).integrationPreview,conflict.value);
      assert.equal(await git(f.objects,['rev-parse','HEAD']),conflictingBase);
-     assert.equal(await git(f.objects,['rev-parse',updated.draft.delivery.branch]),latestReport.H1);
+     assert.equal(await git(f.objects,['rev-parse',updated.draft.delivery.branch]),workHead);
      assert.equal((await readFile(f.trace,'utf8')).split('model-input').length,beforePreview.toString().split('model-input').length+3);
-     t.diagnostic(JSON.stringify({integrationTested:combined.value.H,base:nextBase,tree:combined.value.T,
+     t.diagnostic(JSON.stringify({integrationTested:combined.value.H,base:nextBase,tree:combined.value.T,validationRequest:lastNoteId,testPlanSha256:combined.value.tests.testPlanSha256,
        testTools:combined.value.tests.tools.map((tool:any)=>tool.id),integrationFailed:failedCombination.value.H,failedBase:badBase}));
      const cCatalog=receiptC.draft.catalog,entryC=JSON.parse(await readFile(cCatalog.path,'utf8')).entries[0],cQueue=await QueueStore.open(entryC.store);
      let currentC;
@@ -1918,7 +1959,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      t.diagnostic(JSON.stringify({sharedRequest:joined.requestId,formalHistory:[beforeC,firstRepair.H1,repair.H1],repairSessions:[firstRepair.sessionId,repair.sessionId],
        formalMember:joinedMember,downloadMember,downloadRecipient:fixedDownload.original.recipient,downloadAdopted:fixedDownload.original.requirementSha256,
        downloadCovered:fixedDownload.original.coveringCandidate,recipient:finishedJoined.original.recipient,adopted:finishedJoined.original.requirementSha256,covered:cFinal.draft.delivery.H}));
-     t.diagnostic(JSON.stringify({approvedOnce:ownerURLs.length,A:{work:a,issue:201,stopped:true},B:{work:b,issue:202,originalH1:finished.draft.delivery.H,revisedH1:result.H1,requestId,recipient:delivered.original.recipient,adoptedRequirement:hash(amendment),reviewRun:reviewed.run},C:{work:c,issue:203,H1:unrelated.draft.delivery.H},shared:{requestId:shared.requestId,savedTargets:linked.map((row:any)=>row.target.source)},bothRegisteredTests:result.tests.tools.map((tool:any)=>tool.id),integration:{original:H,candidate:latestReport.H1,cleanBase:nextBase,tree:clean.value.tree,conflictingBase,conflictPaths:conflict.value.paths}}));
+     t.diagnostic(JSON.stringify({approvedOnce:ownerURLs.length,A:{work:a,issue:201,stopped:true},B:{work:b,issue:202,originalH1:finished.draft.delivery.H,revisedH1:result.H1,requestId,recipient:delivered.original.recipient,adoptedRequirement:hash(amendment),reviewRun:reviewed.run},C:{work:c,issue:203,H1:unrelated.draft.delivery.H},shared:{requestId:shared.requestId,savedTargets:linked.map((row:any)=>row.target.source)},bothRegisteredTests:result.tests.tools.map((tool:any)=>tool.id),integration:{original:H,candidate:workHead,cleanBase:nextBase,tree:clean.value.tree,conflictingBase,conflictPaths:conflict.value.paths}}));
    }finally{for(const open of release.values())open();releaseSupplement();releaseSharedDownload();}
    return;
  }
