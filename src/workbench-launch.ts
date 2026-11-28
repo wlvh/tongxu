@@ -1,4 +1,4 @@
-import {readdir,realpath,open,mkdtemp,rm,mkdir,symlink,writeFile} from 'node:fs/promises';
+import {lstat,readdir,realpath,open,mkdtemp,rm,mkdir,symlink,writeFile} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {createHash} from 'node:crypto';
 import {join,isAbsolute,resolve} from 'node:path';
@@ -38,7 +38,13 @@ async function listedFiles(root:string,relative:string,suffix:string):Promise<st
 }
 async function runtimeFiles(root:string){
   const [modules,prompts]=await Promise.all([listedFiles(root,'dist/src','.js'),listedFiles(root,'prompts','.md')]);
-  return [...modules,...prompts,'package.json','web/workbench/index.html','web/workbench/app.js','web/workbench/project-chat.js','web/workbench/project-work.js','web/workbench/project-owner.js','web/workbench/ai-settings.js','web/workbench/implementation.js','web/workbench/reception.js','web/workbench/formal-review.js','web/workbench/app.css','web/workbench/favicon.svg'].sort();
+  const workflowRegistry='workflow-candidates/releases.json';
+  let workflowFiles:string[]=[];
+  try{
+    await lstat(join(root,workflowRegistry));
+    workflowFiles=(await listedFiles(root,'workflow-candidates','')).sort();
+  }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
+  return [...modules,...prompts,...workflowFiles,'package.json','web/workbench/index.html','web/workbench/app.js','web/workbench/project-chat.js','web/workbench/project-work.js','web/workbench/project-owner.js','web/workbench/ai-settings.js','web/workbench/implementation.js','web/workbench/reception.js','web/workbench/formal-review.js','web/workbench/app.css','web/workbench/favicon.svg'].sort();
 }
 /** One explicit local composition, not an updater or a parallel store. */
 export async function inspectWorkbenchRuntime(raw:Buffer){

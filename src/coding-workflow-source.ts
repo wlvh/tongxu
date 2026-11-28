@@ -1,8 +1,8 @@
 import { fileURLToPath } from 'node:url';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { exactKeys } from './authority-contract.js';
 import { canonical } from './comparison.js';
-import { regular } from './repair-workspace.js';
 import { hash } from './snapshot.js';
 
 const repository = 'wlvh/coding-workflow';
@@ -20,7 +20,8 @@ const uses = [
   'finding_verification_impact', 'integration_acceptance', 'delivery_explanation',
 ] as const;
 export type CodingWorkflowUse = typeof uses[number];
-const includedSource = fileURLToPath(new URL(`../../workflow-candidates/${revision}`, import.meta.url));
+const includedPackages = fileURLToPath(new URL('../../workflow-candidates', import.meta.url));
+const includedSource = join(includedPackages,revision);
 
 function parseIndex(text: string) {
   let index;
@@ -50,10 +51,16 @@ function parseIndex(text: string) {
   return roles;
 }
 
-async function readSource(root: string, path: string) {
-  const raw = await regular(join(root, path), 128 * 1024).catch(() => {
-    throw new Error('coding_workflow_source_unavailable');
-  });
+function sourceBytes(path:string){
+  const file=lstatSync(path);
+  if(!file.isFile()||file.nlink!==1||file.size>128*1024||realpathSync(path)!==path)throw new Error('coding_workflow_source_unavailable');
+  const raw=readFileSync(path);
+  if(raw.length!==file.size)throw new Error('coding_workflow_source_unavailable');
+  return raw;
+}
+function readSource(root: string, path: string) {
+  let raw:Buffer;
+  try{raw=sourceBytes(join(root,path));}catch{throw new Error('coding_workflow_source_unavailable');}
   let text;
   try {
     text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw);
@@ -66,10 +73,33 @@ async function readSource(root: string, path: string) {
 
 /** The packaged source can be inspected without declaring that the runtime supports its controls. */
 export async function readCodingWorkflowSource(root = includedSource) {
-  const index = await readSource(root, indexPath);
+  return readPackage(root,revision,packageSha256);
+}
+
+/** Future releases are registered in the installed, reviewed source package. */
+function installedPackage(selected:string,root= includedPackages){
+  if(!/^[a-f0-9]{40}$/.test(selected))throw new Error('coding_workflow_request_invalid');
+  let digest=packageSha256;
+  if(selected!==revision){
+    let registered;
+    try{registered=JSON.parse(sourceBytes(join(root,'releases.json')).toString());}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')throw new Error('coding_workflow_candidate_package_unavailable');throw error;}
+    if(!registered||typeof registered!=='object'||Array.isArray(registered)||
+       Object.entries(registered).some(([sha,digest])=>!/^[a-f0-9]{40}$/.test(sha)||typeof digest!=='string'||!/^[a-f0-9]{64}$/.test(digest)))
+      throw new Error('coding_workflow_release_registry_invalid');
+    digest=registered[selected];
+    if(!digest)throw new Error('coding_workflow_candidate_package_unavailable');
+  }
+  return readPackage(join(root,selected),selected,digest);
+}
+export async function readCodingWorkflowRevision(selected=revision,root=includedPackages){
+  return installedPackage(selected,root);
+}
+function readPackage(root:string,revision:string,packageSha256:string){
+  const index = readSource(root, indexPath);
   const roles = parseIndex(index.text);
   const paths = [...new Set([entrypoint, adoption, promptReadme, ...Array.from(roles.values()).flat()])];
-  const files = new Map((await Promise.all(paths.map(path => readSource(root, path)))).map(source => [source.path, source]));
+  const files = new Map(paths.map(path => readSource(root, path)).map(source => [source.path, source]));
   files.set(indexPath, index);
   const ordered = [...files.keys()].sort().map(path => files.get(path)!);
   if (hash(canonical(ordered.map(({path, sha256}) => [path, sha256]))) !== packageSha256) {
@@ -96,8 +126,12 @@ export async function readCodingWorkflowSource(root = includedSource) {
 
 export type CodingWorkflowPrompt=ReturnType<Awaited<ReturnType<typeof readCodingWorkflowSource>>['prompt']>;
 
-// This single-part role is also read synchronously inside the queue transaction.
+// This role is also checked synchronously inside the queue transaction.
 export function inspectIntegrationAcceptance(value:CodingWorkflowPrompt){
+  if(value?.revision!==revision){
+    if(canonical(value)!==canonical(installedPackage(value?.revision).prompt('integration_acceptance')))throw new Error('receiver_workflow_prompt_changed');
+    return;
+  }
   const path='zh/prompts/integration_acceptance.md',sha256='210ec5957b5e198567e2fe8477e53c01b4e0b4d3e135c4f921ebb9750e2243b1';
   const system=value?.system;
   if(typeof system!=='string'||hash(system)!==sha256||canonical(value)!==canonical({

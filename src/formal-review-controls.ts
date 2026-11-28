@@ -1,3 +1,4 @@
+import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import type {FormalCombinationBinding} from './project-work.js';
 import {sourceTick} from './event-tick.js';
 import {prepareFormalCandidate,readFormalIssue} from './formal-candidate.js';
@@ -19,7 +20,7 @@ import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {assemblePromptSet} from './role-prompts.js';
 import {captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationEvidence} from './ai-settings.js';
 import {currentReviewPageQueue,formalReviewMaterial} from './formal-review-material.js';
-import {readCodingWorkflowSource} from './coding-workflow-source.js';
+import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {runDualFormalReviewRound} from './formal-dual-review.js';
 import {runFormalReviewRound} from './formal-review.js';
 import {QueueFormalRoundHost,type FormalFrozenRequest} from './formal-review-host.js';
@@ -34,7 +35,7 @@ type Row=Record<string,any>;
 type Source={id:string;store:string;item:string};
 export type PublishedHandoffLocation={store:string;entry:string};
 export type FormalWorkbenchProject={account:number;repository:number;fullName:string};
-export type FormalEntry={id:string;source:string;root:string;objects:string;config:{path:string;sha256:string};issue:{number:number;bodySha256:string;adjudication:string};requiredPaths:string[];contextPaths:string[];repair:Pick<ProjectRequest,'allowedPaths'|'materialPaths'|'protectedPaths'|'contract'|'testPlan'|'testPlanSha256'|'generatedDirectories'|'demonstrationFixture'>;authorization:FormalFrozenRequest['authorization'];budgets:FormalFrozenRequest['budgets'];workflowContract?:'coding-loop-v2'};
+export type FormalEntry={id:string;source:string;root:string;objects:string;config:{path:string;sha256:string};issue:{number:number;bodySha256:string;adjudication:string};requiredPaths:string[];contextPaths:string[];repair:Pick<ProjectRequest,'allowedPaths'|'materialPaths'|'protectedPaths'|'contract'|'testPlan'|'testPlanSha256'|'generatedDirectories'|'demonstrationFixture'>;authorization:FormalFrozenRequest['authorization'];budgets:FormalFrozenRequest['budgets'];workflowContract?:'coding-loop-v2';workflowRevision?:string};
 export type FormalSource={candidate:{repository:string;pr:number;H:string;B:string;target:string};issue:{number:number;body:string;url:string};evidence:unknown;observation?:EventSourceObservation};
 export type FormalSourceReader=(entry:FormalEntry,source:Source)=>Promise<FormalSource>;
 type VerifyCombination=(binding:FormalCombinationBinding)=>Promise<()=>void>;
@@ -97,12 +98,12 @@ export class FormalReviewControls{
  }
  static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,read:FormalSourceReader=readSource,verify:()=>Promise<void>=async()=>{},workbenchProject?:FormalWorkbenchProject,readPreferences?:()=>AIPreferenceSnapshot,readWorkInbox?:ReadRepairInbox,verifyCombination?:VerifyCombination,recoverCombination?:RecoverCombination){
   const bytes=await regular(path,128*1024),p=JSON.parse(bytes.toString());if(hash(bytes)!==sha256||!exactKeys(p,['schemaVersion','kind','entries'])||p.schemaVersion!==1||p.kind!=='tongxu-formal-review-catalog'||!Array.isArray(p.entries)||p.entries.length>8)throw new Error('formal_catalog_invalid');
-  const entries:Array<{entry:FormalEntry;source:Source}>=[];for(const e of p.entries as FormalEntry[]){if(selected&&!selected.has(e.source))continue;const source=sources.find(s=>s.id===e.source);if(!source||!exactKeys(e,['id','source','root','objects','config','issue','requiredPaths','contextPaths','repair','authorization','budgets',...(e.workflowContract!==undefined?['workflowContract']:[])])||e.workflowContract!==undefined&&e.workflowContract!=='coding-loop-v2'||!messageId(e.id)||![e.root,e.objects,e.config?.path,e.repair?.testPlan].every(p=>typeof p==='string'&&resolve(p)===p)||!exactKeys(e.config,['path','sha256'])||!isAuthorityDigest(e.config.sha256)||!exactKeys(e.issue,['number','bodySha256','adjudication'])||!Number.isSafeInteger(e.issue.number)||e.issue.number<1||!isAuthorityDigest(e.issue.bodySha256)||!e.issue.adjudication?.trim()||!paths(e.requiredPaths,32)||!paths(e.contextPaths,64)||!exactKeys(e.repair,['allowedPaths','materialPaths','protectedPaths','contract','testPlan','testPlanSha256','generatedDirectories','demonstrationFixture'])||!paths(e.repair.allowedPaths,32)||!paths(e.repair.materialPaths,64)||!paths(e.repair.protectedPaths,128)||!paths(e.repair.generatedDirectories,16)||!isAuthorityDigest(e.repair.testPlanSha256)||typeof e.repair.demonstrationFixture!=='boolean'||!e.repair.contract?.trim()||!exactKeys(e.authorization,['receive','implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['phase','ledgerId','resourceRef','unit','quantity'])||!['analysis','fix','candidate'].includes(b.phase)||!Number.isSafeInteger(b.quantity)||b.quantity<1))throw new Error('formal_entry_invalid');entries.push({entry:e,source});}
+  const entries:Array<{entry:FormalEntry;source:Source}>=[];for(const e of p.entries as FormalEntry[]){if(selected&&!selected.has(e.source))continue;const source=sources.find(s=>s.id===e.source);if(!source||!exactKeys(e,['id','source','root','objects','config','issue','requiredPaths','contextPaths','repair','authorization','budgets',...(e.workflowContract!==undefined?['workflowContract']:[]),...(e.workflowRevision!==undefined?['workflowRevision']:[])])||e.workflowContract!==undefined&&e.workflowContract!=='coding-loop-v2'||e.workflowRevision!==undefined&&(e.workflowContract!=='coding-loop-v2'||!(/^[a-f0-9]{40}$/).test(e.workflowRevision))||!messageId(e.id)||![e.root,e.objects,e.config?.path,e.repair?.testPlan].every(p=>typeof p==='string'&&resolve(p)===p)||!exactKeys(e.config,['path','sha256'])||!isAuthorityDigest(e.config.sha256)||!exactKeys(e.issue,['number','bodySha256','adjudication'])||!Number.isSafeInteger(e.issue.number)||e.issue.number<1||!isAuthorityDigest(e.issue.bodySha256)||!e.issue.adjudication?.trim()||!paths(e.requiredPaths,32)||!paths(e.contextPaths,64)||!exactKeys(e.repair,['allowedPaths','materialPaths','protectedPaths','contract','testPlan','testPlanSha256','generatedDirectories','demonstrationFixture'])||!paths(e.repair.allowedPaths,32)||!paths(e.repair.materialPaths,64)||!paths(e.repair.protectedPaths,128)||!paths(e.repair.generatedDirectories,16)||!isAuthorityDigest(e.repair.testPlanSha256)||typeof e.repair.demonstrationFixture!=='boolean'||!e.repair.contract?.trim()||!exactKeys(e.authorization,['receive','implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['phase','ledgerId','resourceRef','unit','quantity'])||!['analysis','fix','candidate'].includes(b.phase)||!Number.isSafeInteger(b.quantity)||b.quantity<1))throw new Error('formal_entry_invalid');entries.push({entry:e,source});}
   if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('formal_duplicate_entry');return new FormalReviewControls(path,sha256,entries,read,verify,workbenchProject,readPreferences,readWorkInbox,verifyCombination,recoverCombination);
  }
  private entry(id:string){const f=this.entries.find(f=>f.entry.id===id);if(!f)throw new Error('formal_entry_not_selected');return f;}
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
- private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0;return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,phase:r?.status??s.phase,detail:s.detail,stopped:s.stopped,controllerActive:this.active.has(s.operation),ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,canCloseUnstarted:s.canCheckUnstarted&&!this.active.has(s.operation)&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId}:{})})),newModelInputs:0};}
+ private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0;return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(s.request.projectCombination?.source.criteria?{criteriaSha256:hash(canonical(s.request.projectCombination.source.criteria))}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,phase:r?.status??s.phase,detail:s.detail,stopped:s.stopped,controllerActive:this.active.has(s.operation),ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,canCloseUnstarted:s.canCheckUnstarted&&!this.active.has(s.operation)&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId}:{})})),newModelInputs:0};}
  private async currentView(s:Row){
   if(s.terminal?.result.status==='pass'&&s.request.material?.sourceEvidence?.adoptedProjectSupplements?.length){
    try{
@@ -130,7 +131,7 @@ export class FormalReviewControls{
    return {...base,requests:[],problem:error instanceof Error?error.message:'formal_original_state_unavailable'};
   }finally{q?.close();}
  }));}
- async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string):Promise<WorkflowActivationEvidence|null>{
+ async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string,packageSha256?:string):Promise<WorkflowActivationEvidence|null>{
   await this.catalog();
   for(const {entry,source} of this.entries){
    const q=await QueueStore.open(source.store);
@@ -138,7 +139,8 @@ export class FormalReviewControls{
     const records=q.formalReviews(),all=records.forEntry(entry.id);
     const selected=all.findLast(s=>s.request.candidate.repository.toLowerCase()==='wlvh/tongxu'&&s.request.candidate.H===runtimeHead);
     if(!selected||selected.stopped||selected.request.executionKind!=='native_capture'||selected.request.project.demonstrationFixture||
-       selected.request.workflowReview?.correctness.revision!==revision||!selected.resourcesSettled||
+       selected.request.workflowReview?.correctness.revision!==revision||
+       packageSha256!==undefined&&selected.request.workflowReview?.correctness.packageSha256!==packageSha256||!selected.resourcesSettled||
        (await this.currentView(selected)).terminal?.result.status!=='pass')continue;
     const report=q.status().items.find((item:Row)=>item.id===selected.item);
     if(!report?.summary.evidenceComplete||!report.summary.reportId)continue;
@@ -158,10 +160,10 @@ export class FormalReviewControls{
   }
   return null;
  }
- async forWork(issue:{number:number;bodySha256:string},H:string){
-  const matched:Array<{entry:string;source:string;candidate:FormalSource['candidate']}>=[];
+ async forWork(issue:{number:number;bodySha256:string},H:string,criteria?:WorkIntegrationCriteria){
+  const matched:Array<{entry:string;source:string;candidate:FormalSource['candidate'];criteriaSha256?:string}>=[];
   for(const {entry,source} of this.entries){
-   if(entry.issue.number!==issue.number||entry.issue.bodySha256!==issue.bodySha256)continue;
+   if(entry.issue.number!==issue.number||entry.issue.bodySha256!==issue.bodySha256||criteria&&entry.repair.testPlanSha256!==criteria.testPlanSha256)continue;
    const q=await QueueStore.open(source.store);
    try{
     const records=q.formalReviews(),configured=records.currentSource(source.item);
@@ -172,7 +174,7 @@ export class FormalReviewControls{
      const {repository,pr,B,targetRef}=item.candidate;
      const observation=records.currentSource(item.id);
      if(observation.current&&!observation.prerequisites.length)
-      matched.push({entry:entry.id,source:source.id,candidate:{repository,pr,H,B,target:targetRef}});
+      matched.push({entry:entry.id,source:source.id,candidate:{repository,pr,H,B,target:targetRef},...(criteria?{criteriaSha256:hash(canonical(criteria))}:{})});
     }
    }finally{q.close();}
   }
@@ -513,7 +515,7 @@ export class FormalReviewControls{
   if(retain)records.recoverProjectCombination(state.operation,original.operation,binding);
   return binding;
  }
- async prepare(id:string,requestId:string,previous?:Row,explicit=true,expected?:FormalSource['candidate'],requestedWork?:FormalProjectWork,requestedCombination?:FormalCombinationBinding|null){
+ async prepare(id:string,requestId:string,previous?:Row,explicit=true,expected?:FormalSource['candidate'],requestedWork?:FormalProjectWork,requestedCombination?:FormalCombinationBinding|null,workflowRevision?:string){
   if(!this.accepting||!messageId(requestId))throw new Error('formal_request_invalid');await this.catalog();const {entry,source}=this.entry(id),q=await QueueStore.open(source.store);
   const checkCandidate=(candidate:FormalFrozenRequest['candidate']|FormalSource['candidate'])=>{
    if(expected&&canonical({repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target})!==canonical(expected))throw new Error('formal_candidate_or_requirements_changed');
@@ -522,6 +524,7 @@ export class FormalReviewControls{
    const records=q.formalReviews(),prior=records.forEntry(id).find(s=>s.request.id===requestId&&(!previous||s.request.round===previous.request.round+1));
    if(prior){
     checkCandidate(prior.request.candidate);
+    if(workflowRevision&&prior.request.workflowReview&&workflowRevision!==prior.request.workflowReview.correctness.revision)throw new Error('formal_original_project_work_changed');
     if(requestedWork&&canonical(prior.request.projectWork)!==canonical(requestedWork))throw new Error('formal_original_project_work_changed');
     if(!prior.terminal){
      const binding=await this.combination(q,prior);
@@ -545,6 +548,8 @@ export class FormalReviewControls{
    const inherited=published?await this.combination(q,published):undefined;
    if(inherited!==undefined&&requestedCombination!==undefined&&canonical(inherited)!==canonical(requestedCombination))throw new Error('formal_original_project_work_changed');
    const projectCombination=inherited!==undefined?inherited:requestedCombination;
+   if(projectCombination?.source.criteria&&projectCombination.source.criteria.testPlanSha256!==entry.repair.testPlanSha256)
+     throw new Error('formal_original_project_work_changed');
    if(projectCombination){
     const {source,H}=projectCombination;
     if(source.repository!==live.candidate.repository||source.B!==live.candidate.B||source.target!==live.candidate.target||
@@ -607,13 +612,13 @@ export class FormalReviewControls{
     sourceEvidence={...(live.evidence as Row),adoptedProjectSupplements:adopted,
       supplementTests:{candidate:fixed.H1,tests:supplementVerification.tests,binding:supplementVerification.binding}};
    }
-   const policies={reviewer:(await regular(config.prompts.reviewer)).toString(),fact:(await regular(config.prompts.fact)).toString(),impact:(await regular(config.prompts.impact)).toString()},prompts=await assemblePromptSet(policies,{reviewer:'reviewer',fact:'verifier_fact',impact:'verifier_impact'}),objects=fixed?.workspace??entry.objects,material=await formalReviewMaterial({objects,candidate,issue:live.issue,adoptedScope,requiredPaths:entry.requiredPaths,contextPaths:[...new Set([...entry.contextPaths,...entry.repair.materialPaths])],sourceEvidence}),round=published?published.request.round+1:1;
+   const policies={reviewer:(await regular(config.prompts.reviewer)).toString(),fact:(await regular(config.prompts.fact)).toString(),impact:(await regular(config.prompts.impact)).toString()},prompts=await assemblePromptSet(policies,{reviewer:'reviewer',fact:'verifier_fact',impact:'verifier_impact'}),objects=fixed?.workspace??entry.objects,material=await formalReviewMaterial({objects,candidate,issue:live.issue,adoptedScope,requiredPaths:entry.requiredPaths,contextPaths:[...new Set([...entry.contextPaths,...entry.repair.materialPaths])],sourceEvidence:projectCombination?.source.criteria?{...(sourceEvidence as Row),combinationCriteria:projectCombination.source.criteria}:sourceEvidence}),round=published?published.request.round+1:1;
    if(!dual&&material.reviewPages)throw new Error('formal_legacy_paged_material_unsupported');
    if(round>32)throw new Error('formal_foreground_round_bound');await mkdir(entry.root,{recursive:true,mode:0o700});await privateDirectory(entry.root,false);const directory=join(entry.root,hash(canonical([id,requestId,round])).slice(0,48));if(await exists(directory)){await privateDirectory(directory,false);if((await readdir(directory)).length)throw new Error('formal_unregistered_original_directory_not_empty');}else await mkdir(directory,{mode:0o700});
    const aiSelections=dualSelections??preferences();
    let workflowReview=published?.request.workflowReview as FormalFrozenRequest['workflowReview'];
    if(!published&&entry.workflowContract==='coding-loop-v2'){
-    const workflow=await readCodingWorkflowSource();
+    const workflow=await readCodingWorkflowRevision(workflowRevision??entry.workflowRevision);
     workflowReview={correctness:workflow.prompt('pr_review_correctness'),impact:workflow.prompt('pr_review_impact'),
       fact:workflow.prompt('finding_verification_fact'),verificationImpact:workflow.prompt('finding_verification_impact')};
    }

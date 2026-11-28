@@ -1,6 +1,6 @@
 import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
-import {firstCodingWorkflowRevision,readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
+import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {planAndReviewSupplement,readPlannedSupplement,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningSource} from './project-supplement-planning.js';
 import {hasIssueAcceptancePlan,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
@@ -32,6 +32,7 @@ import type {ProjectChatScope,SupplementTarget} from './project-chat.js';
 import type {IssueImplementationControls,ImplementationEntry} from './issue-implementation-controls.js';
 import type {ImplementationRequest} from './issue-implementation.js';
 import type {BoundedCodexSession} from './repair-native.js';
+import {upstreamRevision} from './role-prompts.js';
 import {implementationResultHead} from './implementation-owner-feedback.js';
 import type {FormalProjectWork} from './formal-repair-inbox.js';
 import type {FormalCandidate} from './formal-review-contract.js';
@@ -235,6 +236,7 @@ export class ProjectWork{
     }
     await this.verify(scope);
     const config=await this.executor(true);
+    const workflowRevision=this.selectedWorkflow(scope);
     const head=this.store.registerIssueProposal(scope,b.requestId,b.goal,H);
     if(this.issueProposals.has(directory))return {requestId:b.requestId,state:'running'};
     const job:Job={stop:false,promise:Promise.resolve()};
@@ -243,12 +245,19 @@ export class ProjectWork{
     allowed();this.issueProposals.set(directory,job);
     job.promise=(async()=>{
       await mkdir(root,{recursive:true,mode:0o700});
-      await runProjectIssueDraft(directory,{requestId:b.requestId,repository:scope.repository.fullName,head,goal:b.goal},config,check,allowed,session=>{job.session=session;});
+      await runProjectIssueDraft(directory,{requestId:b.requestId,repository:scope.repository.fullName,head,goal:b.goal},config,check,allowed,session=>{job.session=session;},workflowRevision);
       const draft=await readProjectIssueDraft(directory,b.requestId,scope.repository.fullName);
       if(draft?.state!=='ready')throw new Error('project_issue_draft_original_changed');
       this.store.sealIssueProposal(scope,b.requestId,draft.bodySha256);
     })().catch(()=>{/* Keep the exact prior draft attempt in place. */}).finally(()=>this.issueProposals.delete(directory));
     return {requestId:b.requestId,state:'running'};
+  }
+  private selectedWorkflow(scope:ProjectChatScope){
+    const revision=this.workflowRevision?.(scope);
+    return revision&&revision!==upstreamRevision?revision:undefined;
+  }
+  private workWorkflow(scope:ProjectChatScope,d:ProjectWorkDraft){
+    return d.preparation?.workflowPrompt?.revision??d.workflowRevision??(!d.version?this.selectedWorkflow(scope):undefined);
   }
   private requiresIssueReview(scope:ProjectChatScope,d:ProjectWorkDraft){
     if(d.issueRevisions?.some(revision=>revision.proposalSha256===d.issue.bodySha256))return true;
@@ -269,7 +278,9 @@ export class ProjectWork{
     const origin=work===d.id?d:this.store.get(scope,work);
     const originalGoal=proposal?.goal??origin.issueReviewGoal??origin.goal;
     const ownGoal=!!d.issueReviewSourceWork&&!association&&d.goal!==originalGoal;
-    return {work:ownGoal?d.id:work,repository:scope.repository.fullName,head,goal:ownGoal?d.goal:originalGoal,...(association?{association}:{}),...(revision?{revision}:{}),
+    const workflowRevision=this.workWorkflow(scope,d);
+    return {work:ownGoal?d.id:work,repository:scope.repository.fullName,head,goal:ownGoal?d.goal:originalGoal,
+      ...(workflowRevision&&workflowRevision!==firstCodingWorkflowRevision?{workflowRevision}:{}),...(association?{association}:{}),...(revision?{revision}:{}),
       issue:{number:d.issue.number,body:d.issue.body,bodySha256:d.issue.bodySha256,url:d.issue.url}};
   }
   private issueReviewPath(material:ReviewMaterial,kind?:ReviewExecutionKind){
@@ -609,7 +620,9 @@ export class ProjectWork{
     const linked=!failure&&await this.associateIssue(scope,issue,b.issueProposalId,legacy);
     if(previous)return this.store.get(scope,previous.id);
     const at=now(),bodySha256=hash(issue.body);
+    const workflowRevision=this.store.issueProposalAssociation(scope,issue.number)?.workflowRevision??this.selectedWorkflow(scope);
     return this.store.create(scope,{id:b.requestId,conversationId:b.conversationId,issue:{...issue,bodySha256},goal:b.goal,
+      ...(workflowRevision?{workflowRevision}:{}),
       ...(linked?{issueReviewRequired:true as const}:{}),createdAt:at,updatedAt:at,revision:0,version:0,requestId:randomUUID(),stage:failure?'needs_input':'draft',problem:failure,events:[{at,kind:'draft_saved',detail:'Saved without model input or implementation'}]},!b.newWork);
   }
   private async recover(scope:ProjectChatScope,d:ProjectWorkDraft){
@@ -671,10 +684,24 @@ export class ProjectWork{
       validationFailure=await controls.validationState(draft.source,request);
       if(!validationFailure)validationRecovery=await controls.validationRecovery(draft.source,request);
     }
-    const resultStatus=this.resultStatus(draft,result),preview=resultStatus.current?this.integrationInput(scope,draft):null;
+    const resultStatus=this.resultStatus(draft,result),preview=resultStatus.current?this.integrationInput(scope,draft,result):null;
     const integrationValidation=preview?await readWorkIntegrationValidation(this.integrationDirectory(draft,preview),preview):null;
     const integrationReview=preview&&integrationValidation?.state==='tested'?
       await this.integrationReviewState(draft,preview,integrationValidation):null;
+    const integrationHistory=[];
+    if(preview?.criteria){
+      for(const old of result?.reports??[]){
+        if(old.id===preview.criteria.requestId||implementationResultHead(old)!==preview.H)continue;
+        const {criteria:_,...gitInput}=preview,criteria=this.integrationCriteria(result,old.id);
+        const source={...gitInput,...(criteria?{criteria}:{})};
+        const validation=await readWorkIntegrationValidation(this.integrationDirectory(draft,source),source);
+        if(!validation)continue;
+        const tested=validation.state==='tested';
+        integrationHistory.push({source,validation,
+          ...(tested?{review:await this.integrationReviewState(draft,source,validation),
+            explanation:await this.readExplanation(draft,validation.H,source)}:{})});
+      }
+    }
     const explanationTarget=integrationValidation?.state==='tested'?preview:null;
     const explanationHead=integrationValidation?.state==='tested'?integrationValidation.H:draft.delivery?.H;
     const clarification=!explanationTarget&&resultStatus.latest?.status==='no_change'?resultStatus.latest.requestId:undefined;
@@ -682,7 +709,7 @@ export class ProjectWork{
       resultStatus,
       ...(draft.preparation&&scope.repository.defaultHead?{startingCommit:{H0:draft.preparation.H,current:scope.repository.defaultHead,target:scope.repository.defaultBranch}}:{}),
       ...(preview?{integrationSource:preview,integrationPreview:await readWorkIntegrationPreview(this.integrationDirectory(draft,preview),preview),
-        integrationValidation,integrationReview}:{}),
+        integrationValidation,integrationReview,integrationHistory}:{}),
       ...(explanationHead?{explanationHead,explanation:this.explanations.has(this.explanationDirectory(draft,explanationHead,explanationTarget,clarification))
         ?{state:'running',H:explanationHead}
         :await this.readExplanation(draft,explanationHead,explanationTarget,clarification)}:{}),
@@ -690,10 +717,17 @@ export class ProjectWork{
       firstInputContinuation:draft.source&&resultStatus.latest?{requestId:resultStatus.latest.requestId,
         ...await(await this.controls(scope)).firstInputContinuation(draft.source,resultStatus.latest.requestId)}:null,newModelInputs:0};
   }
-  private integrationInput(scope:ProjectChatScope,d:ProjectWorkDraft):WorkIntegrationPreviewInput|null{
+  private integrationCriteria(result:Awaited<ReturnType<ProjectWork['implementationState']>>|null,requestId?:string){
+    const report=result?.reports.find(row=>row.id===requestId);
+    return report?.effectiveRequirements&&report.tests?.passed===true?{
+      requestId:report.id,testPlanSha256:report.tests.testPlanSha256,requirements:report.effectiveRequirements
+    }:undefined;
+  }
+  private integrationInput(scope:ProjectChatScope,d:ProjectWorkDraft,result?:Awaited<ReturnType<ProjectWork['implementationState']>>|null):WorkIntegrationPreviewInput|null{
     const H0=d.preparation?.H,H=d.delivery?.H,B=scope.repository.defaultHead,target=scope.repository.defaultBranch;
     if(!H0||!H||!B||!target||B===H0||d.delivery?.status!=='received')return null;
-    return {repository:scope.repository.fullName,target,H0,H,B};
+    const criteria=result?this.integrationCriteria(result,this.resultStatus(d,result).latest?.requestId):undefined;
+    return {repository:scope.repository.fullName,target,H0,H,B,...(criteria?{criteria}:{})};
   }
   private integrationDirectory(d:ProjectWorkDraft,input:WorkIntegrationPreviewInput){
     return join(this.directory(d),'integration-preview-'+hash(canonical(input)).slice(0,32));
@@ -710,12 +744,15 @@ export class ProjectWork{
        d.issue.bodySha256!==hash(issue.body)||d.source!==work.target.source||d.requestId!==work.target.requestId||
        delivery?.status!=='received'||!H0)throw new Error('formal_original_project_work_changed');
     const controls=await this.controls(scope);
-    if(!(await controls.supplementTargets()).some(({title:_,...target})=>canonical(target)===canonical(work.target))||
-       !this.resultStatus(d,await this.implementationState(scope,d)).current)
+    const results=await this.implementationState(scope,d),status=this.resultStatus(d,results);
+    if(!(await controls.supplementTargets()).some(({title:_,...target})=>canonical(target)===canonical(work.target))||!status.current)
       throw new Error('formal_original_project_work_changed');
     if(delivery.H===candidate.H)return null;
     // Use the saved PR base and branch to locate the original evidence even
     // if the current default target has since advanced or changed names.
+    const criteria=this.integrationCriteria(results,status.latest?.requestId);
+    // Recovery of an old formal request can only bind its original material.
+    if(criteria)throw new Error('formal_original_project_work_changed');
     const source={repository:candidate.repository,H0,H:delivery.H,B:candidate.B,target:candidate.target};
     const proof=await readWorkIntegrationValidation(this.integrationDirectory(d,source),source);
     if(proof?.state!=='tested'||proof.H!==candidate.H)throw new Error('formal_original_project_work_changed');
@@ -732,10 +769,14 @@ export class ProjectWork{
     };
     const d=work();
     const proof=await readWorkIntegrationValidation(this.integrationDirectory(d,source),source);
-    if(proof?.state!=='tested'||proof.H!==H||!this.resultStatus(d,await this.implementationState(scope,d)).current)
+    if(proof?.state!=='tested'||proof.H!==H||!this.combinationIsCurrent(d,await this.implementationState(scope,d),source))
       throw new Error('formal_original_project_work_changed');
     await this.checkIntegrationSource(scope,d,source);
     return ()=>{work();this.assertIntegrationTarget?.(scope,source);};
+  }
+  private combinationIsCurrent(d:ProjectWorkDraft,result:Awaited<ReturnType<ProjectWork['implementationState']>>,input:WorkIntegrationPreviewInput){
+    const status=this.resultStatus(d,result);
+    return status.current&&canonical(this.integrationCriteria(result,status.latest?.requestId)??null)===canonical(input.criteria??null);
   }
   private async integrationReviewMaterial(d:ProjectWorkDraft,input:WorkIntegrationPreviewInput,
     tested:NonNullable<Awaited<ReturnType<typeof readWorkIntegrationValidation>>>){
@@ -743,8 +784,10 @@ export class ProjectWork{
     const directory=this.integrationDirectory(d,input),workspace=join(directory,'validation','worktree');
     const {inline,paged}=await formalCombinationEvidence(workspace,input.H0,input.B,tested.H);
     const base={work:d.id,repository:input.repository,issue:{number:d.issue.number,body:d.issue.body,
-      bodySha256:d.issue.bodySha256,url:d.issue.url},goal:d.goal,head:tested.H};
-    const integration={previousWorkHead:input.H,originalBase:input.H0,base:input.B,tree:tested.T,target:input.target,registeredTests:tested.tests};
+      bodySha256:d.issue.bodySha256,url:d.issue.url},goal:input.criteria?.requirements.goal??d.goal,head:tested.H,
+      ...(d.preparation?.workflowPrompt&&d.preparation.workflowPrompt.revision!==firstCodingWorkflowRevision?
+        {workflowRevision:d.preparation.workflowPrompt.revision}:{})};
+    const integration={previousWorkHead:input.H,originalBase:input.H0,base:input.B,tree:tested.T,target:input.target,registeredTests:tested.tests,...(input.criteria?{criteria:input.criteria}:{})};
     const complete={...base,integration:{...integration,...inline}};
     if(!paged.reviewPages.sources.some(file=>file.bytes>256*1024)&&Buffer.byteLength(canonical(complete))<=2*1024*1024)return complete;
     const material={...base,integration:{...integration,...paged}};
@@ -760,8 +803,8 @@ export class ProjectWork{
     return slot.canStartFresh?{...slot.review,canStartFresh:true}:slot.review;
   }
   async reviewIntegration(scope:ProjectChatScope,id:string,b:unknown){
-    const d=this.store.get(scope,id),input=this.integrationInput(scope,d),body=b as Row;
-    if(!exactKeys(body,body?.fresh===true?['H','B','target','fresh']:['H','B','target'])||!input||input.B!==body.B||input.target!==body.target||d.stopRequested)
+    const d=this.store.get(scope,id),results=await this.implementationState(scope,d),input=this.integrationInput(scope,d,results),body=b as Row;
+    if(!exactKeys(body,body?.fresh===true?['H','B','target','fresh']:['H','B','target'])||!input||input.B!==body.B||input.target!==body.target||d.stopRequested||!this.combinationIsCurrent(d,results,input))
       throw new Error('project_work_integration_preview_changed');
     const parent=this.integrationDirectory(d,input);
     const tested=await readWorkIntegrationValidation(parent,input);
@@ -785,7 +828,7 @@ export class ProjectWork{
     };
     const check=async()=>{
       admit();await this.verify(scope);
-      if(!this.resultStatus(d,await this.implementationState(scope,d)).current||
+      if(!this.combinationIsCurrent(d,await this.implementationState(scope,d),input)||
          canonical(await readWorkIntegrationValidation(parent,input))!==canonical(tested))
         throw new Error('project_work_integration_review_evidence_required');
       await this.checkIntegrationSource(scope,d,input);
@@ -800,11 +843,10 @@ export class ProjectWork{
     return {state:'running',H:tested.H};
   }
   async integrationPreview(scope:ProjectChatScope,id:string,b:unknown,validate=false){
-    const d=this.store.get(scope,id),input=this.integrationInput(scope,d),body=b as Row;
+    const d=this.store.get(scope,id),results=await this.implementationState(scope,d),input=this.integrationInput(scope,d,results),body=b as Row;
     if(!exactKeys(b,['H','B','target'])||!input||body.H!==input.H||body.B!==input.B||body.target!==input.target||!d.catalog||d.stopRequested)
       throw new Error('project_work_integration_preview_changed');
-    const results=await this.implementationState(scope,d);
-    if(!this.resultStatus(d,results).current)
+    if(!this.combinationIsCurrent(d,results,input))
       throw new Error('project_work_integration_preview_evidence_required');
     const stillCurrent=()=>{
       const current=this.store.get(scope,id);
@@ -814,7 +856,7 @@ export class ProjectWork{
     const check=async()=>{
       stillCurrent();
       await this.verify(scope);
-      if(!this.resultStatus(d,await this.implementationState(scope,d)).current)throw new Error('project_work_integration_preview_evidence_required');
+      if(!this.combinationIsCurrent(d,await this.implementationState(scope,d),input))throw new Error('project_work_integration_preview_evidence_required');
       await this.checkIntegrationSource(scope,d,input);
       stillCurrent();
     };
@@ -871,13 +913,14 @@ export class ProjectWork{
       // store may contribute data. Never search older works or caller paths.
       const previous=!d.catalog&&d.preparation?.directory===join(this.directory(d),'preparation')?{directory:d.preparation.directory,source:{path:d.preparation.repositoryPath,H:d.preparation.H,repository:scope.repository.fullName},issue:{number:d.issue.number,bodySha256:d.issue.bodySha256},goal:d.goal}:undefined;
       let workflowPrompt:CodingWorkflowPrompt|undefined,workflowProblem:string|undefined;
-      const workflowActive=d.preparation?.workflowActive||(!d.version&&this.workflowRevision?.(scope)===firstCodingWorkflowRevision);
+      const workflowRevision=this.workWorkflow(scope,d);
+      const workflowActive=d.preparation?.workflowActive||!!workflowRevision;
       const bodySha256=hash(issue.body);
       const issueReviewRequired=linked||this.requiresIssueReview(scope,d);
       const preparedVersion=d.preparation?.preparationVersion;
       const useSourcedWorkflow=preparedVersion===undefined?!!(issueReviewRequired||workflowActive):preparedVersion===5;
       if(useSourcedWorkflow){
-        try{workflowPrompt=(await readCodingWorkflowSource()).prompt('engineering_owner');}
+        try{workflowPrompt=(await readCodingWorkflowRevision(workflowRevision)).prompt('engineering_owner');}
         catch(error){workflowProblem=problem(error);}
       }
       d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},...(issueReviewRequired?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification:this.config.verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started','Explicit read-only engineering preparation');
@@ -1127,33 +1170,36 @@ export class ProjectWork{
     return join(integration?this.integrationDirectory(d,integration):this.directory(d),name);
   }
   private async readExplanation(d:ProjectWorkDraft,H:string,integration:WorkIntegrationPreviewInput|null,clarification?:string){
-    const expected=integration?{B:integration.B,target:integration.target,issue:d.issue}:undefined;
+    const expected=integration?{B:integration.B,target:integration.target,issue:d.issue,criteria:integration.criteria}:undefined;
     const current=await readProjectExplanation(this.explanationDirectory(d,H,integration,clarification),d.id,H,expected,false,clarification);
-    if(current||!integration)return current;
+    if(current||!integration||integration.criteria)return current;
     return readProjectExplanation(this.explanationDirectory(d,H,null),d.id,H,expected,true);
   }
   async explain(scope:ProjectChatScope,id:string,b:unknown){
     const d=this.store.get(scope,id),body=b as Row,H=body?.H as string,workHead=d.delivery?.H;
     if(!exactKeys(b,H===workHead?['H']:['H','B','target'])||typeof H!=='string'||!/^[a-f0-9]{40}$/.test(H)||!workHead||d.delivery?.status!=='received')throw new Error('project_delivery_explanation_candidate_required');
-    const integration=H!==workHead?this.integrationInput(scope,d):null;
+    const actual=await this.implementationState(scope,d);
+    const status=this.resultStatus(d,actual);
+    if(!status.current)throw new Error('project_delivery_explanation_candidate_changed');
+    const integration=H!==workHead?this.integrationInput(scope,d,actual):null;
     if(H!==workHead&&(!integration||integration.B!==body.B||integration.target!==body.target))
       throw new Error('project_delivery_explanation_candidate_changed');
+    const integrationDirectory=integration?this.integrationDirectory(d,integration):null;
+    const combined=integration?await readWorkIntegrationValidation(integrationDirectory!,integration):null;
+    const combinationTested=combined?.state==='tested'&&combined.H===H;
     if(integration){
+      if((integration.criteria||combined?.state==='tested')&&!combinationTested)
+        throw new Error('project_delivery_explanation_candidate_changed');
       if(this.explanations.has(this.explanationDirectory(d,H,integration)))return {state:'running',H};
       const original=await this.readExplanation(d,H,integration);
       if(original)return original;
     }
-    const actual=await this.implementationState(scope,d);
-    const status=this.resultStatus(d,actual);
-    if(!status.current)throw new Error('project_delivery_explanation_candidate_changed');
     const clarification=!integration&&status.latest?.status==='no_change'?status.latest.requestId:undefined;
     const path=this.explanationDirectory(d,H,integration,clarification);
     if(this.explanations.has(path))return {state:'running',H};
     const original=integration?null:await this.readExplanation(d,H,null,clarification);
     if(original)return original;
-    const integrationDirectory=integration?this.integrationDirectory(d,integration):null;
-    const combined=integration?await readWorkIntegrationValidation(integrationDirectory!,integration):null;
-    if(H!==workHead&&(combined?.state!=='tested'||combined.H!==H))
+    if(H!==workHead&&!combinationTested)
       throw new Error('project_delivery_explanation_candidate_changed');
     const report=actual.reports.find(r=>r.id===status.latest?.requestId&&implementationResultHead(r)===workHead);
     const observed=report?.candidate??report?.testCandidateBinding?.candidate;
@@ -1180,11 +1226,11 @@ export class ProjectWork{
     const producer=clarification?actual.reports.find(r=>r.status==='completed'&&r.H1===workHead):undefined;
     const diff=integration?await gitReadOnly(join(integrationDirectory!,'validation','worktree'),['diff','--no-ext-diff','--no-textconv',integration.B,H,'--']):producer?.diff??report.diff;
     const material={work:d.id,issue:{number:d.issue.number,title:d.issue.title,url:d.issue.url,body:d.issue.body,bodySha256:d.issue.bodySha256},
-      candidate,goal:d.goal,workflowRevision:workflow.revision,
+      candidate,goal:integration?.criteria?.requirements.goal??d.goal,workflowRevision:workflow.revision,
       technicalEvidence:{H0:report.H0,H1:clarification?null:H,diff,implementation:report.report,
         tested:combined?.state==='tested'?combined.tests:clarification?projectModelTestResult(report.tests):report.modelTests,
         ...(clarification?{validationRequest:clarification,coveringCandidate:workHead,...(producer?{codeChange:{H0:producer.H0,H1:producer.H1,requestId:producer.id}}:{})}:{}),
-        ...(combined?.state==='tested'?{combination:{implementation:workHead,base:combined.B,tree:combined.T}}:{testCandidateBinding:report.testCandidateBinding}),
+        ...(combined?.state==='tested'?{combination:{implementation:workHead,base:combined.B,tree:combined.T,...(integration?.criteria?{criteria:integration.criteria}: {})}}:{testCandidateBinding:report.testCandidateBinding}),
         adoptedRequirements:report.originalValidationFailure?{originalFailedTests:report.originalValidationFailure.tests}:null,
         recordedActions:d.events,formalReview:'no formal review evidence in this explanation input',publication:'no publication evidence in this explanation input',userAcceptance:'no user acceptance evidence in this explanation input'}};
     if(integration||clarification)await check();

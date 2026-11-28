@@ -11,7 +11,7 @@ import {hash,privateDirectory} from './snapshot.js';
 import {regular,safeEnv,exists,projectWorkspaceFileLimit} from './repair-workspace.js';
 import {exactKeys} from './authority-contract.js';
 import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,type WorkProposal,type PreviousValidations} from './project-work-contract.js';
-import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
+import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import type {RepairConfig} from './repair.js';
 import {checkConfig,type Candidate} from './live-codex.js';
 import {prepareWorkEnvironment,readWorkEnvironment} from './project-work-environment.js';
@@ -164,7 +164,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
 }
 
 async function checkPreparationWorkflow(workflow:CodingWorkflowPrompt){
-  const shipped=(await readCodingWorkflowSource()).prompt('engineering_owner');
+  const shipped=(await readCodingWorkflowRevision(workflow.revision)).prompt('engineering_owner');
   if(canonical(shipped)!==canonical(workflow))throw new Error('project_work_preparation_workflow_changed');
 }
 async function readPreparationFinal(directory:string,source:FixedRepository){

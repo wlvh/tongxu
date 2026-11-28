@@ -160,11 +160,11 @@ export async function workbenchMessageReport(p:WorkbenchPlan,source:string,run:s
   const selected=p.sources.find(s=>s.id===source);if(!selected||!/^[a-f0-9]{64}$/.test(run)||!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(messageId))throw new Error('report_not_found');
   return QueueStore.observeMessageReport(selected.store,selected.item,run,messageId);
 }
-export async function startWorkbench(planPath: string,runtimeIdentity?:WorkbenchRuntimeIdentity,dependencies?:{githubReader?:GitHubReaderFactory;aiProbe?:typeof inspectAIProvider;formalSourceReader?:FormalSourceReader;ownerWindowOpen?:(url:string)=>Promise<void>;workflowUpstream?:typeof import('./coding-workflow-source.js').readCodingWorkflowUpstream}) {
+export async function startWorkbench(planPath: string,runtimeIdentity?:WorkbenchRuntimeIdentity,dependencies?:{githubReader?:GitHubReaderFactory;aiProbe?:typeof inspectAIProvider;formalSourceReader?:FormalSourceReader;ownerWindowOpen?:(url:string)=>Promise<void>;workflowUpstream?:typeof import('./coding-workflow-source.js').readCodingWorkflowUpstream;workflowPackage?:typeof import('./coding-workflow-source.js').readCodingWorkflowRevision}) {
   const planBytes=await regular(planPath);if(runtimeIdentity&&hash(planBytes)!==runtimeIdentity.planSha256)throw new Error('workbench_runtime_plan_changed');
   const p = parseWorkbenchPlan(planBytes), token = randomBytes(32).toString('hex');
   const github=p.githubProjects?new GitHubProjects(dependencies?.githubReader):null;
-  const ai=p.aiSettings?await AISettings.open(p.aiSettings,dependencies?.aiProbe,p.projectSecretary?.codexExecutable):null;
+  const ai=p.aiSettings?await AISettings.open(p.aiSettings,dependencies?.aiProbe,p.projectSecretary?.codexExecutable,dependencies?.workflowPackage):null;
   let closing=false,host='';
   const workOwner=new ProjectWorkOwner(()=>host,dependencies?.ownerWindowOpen);
   type ContactContext={sources:WorkbenchPlan['sources'];originalImplementation?:OriginalImplementationContactHost;scope?:ReturnType<GitHubProjects['selection']>};
@@ -487,7 +487,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
               const [work,combined]=await Promise.all([
                 formal.forWork(result.draft.issue,delivery!.H),
-                combination?.state==='tested'?formal.forWork(result.draft.issue,combination.H):null
+                combination?.state==='tested'?formal.forWork(result.draft.issue,combination.H,result.integrationSource?.criteria):null
               ]);
               return {work,combined:combination?.state==='tested'&&combined?.candidate.B===combination.B&&combined.candidate.target===combination.target?combined:null};
             };
@@ -537,7 +537,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const result=await work.detail(selection,action[1]!),context=await projectPlan(selection),ref=context.plan.formalReview;
             if(ref&&result.integrationValidation?.state==='tested'){
               const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
-              const original=await formal.forWork(result.draft.issue,result.integrationValidation.H);
+              const original=await formal.forWork(result.draft.issue,result.integrationValidation.H,result.integrationSource?.criteria);
               if(original?.candidate.B===result.integrationValidation.B&&original.candidate.target===result.integrationValidation.target)
                 throw new Error('project_work_integration_use_original_review');
             }
@@ -593,14 +593,14 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));await verifyProject(selection);
         if(url.pathname.endsWith('/workflow/check')){json(res,200,await ai.checkWorkflow(selection,body,()=>verifyProject(selection),dependencies?.workflowUpstream));return;}
         if(url.pathname.endsWith('/workflow/activate')){
-          const activation=await ai.activateWorkflow(selection,body,()=>verifyProject(selection),async revision=>{
+          const activation=await ai.activateWorkflow(selection,body,()=>verifyProject(selection),async (revision,packageSha256)=>{
             if(runtimeIdentity?.buildProofKind!=='tsc-complete-modules-v2'||!runtimeIdentity.emittedModulesSha256||
                runtimeIdentity.reproducedRuntimeFilesSha256!==runtimeIdentity.runtimeFilesSha256||
                !p.projectWork||!p.projectSecretary||!p.formalReview)return null;
             // Proof belongs to the installed Tongxu build. Keep the business project's
             // selection and adoption separate from the catalog that attests that build.
             const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(selection));
-            const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256);
+            const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256,packageSha256);
             return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
           });
           json(res,200,activation);return;
@@ -656,7 +656,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           const expected=body?.expectedCandidate;
           const workId=body?.projectWorkId;
           let projectWork:FormalProjectWork|undefined;
-          let projectCombination:FormalCombinationBinding|null|undefined;
+          let projectCombination:FormalCombinationBinding|null|undefined,workflowRevision:string|undefined;
           if(!exactKeys(body,['requestId',...(Object.hasOwn(body??{},'expectedCandidate')?['expectedCandidate']:[]),...(Object.hasOwn(body??{},'projectWorkId')?['projectWorkId']:[])])||
              Object.hasOwn(body,'expectedCandidate')&&(!exactKeys(expected,['repository','pr','H','B','target'])||
                 !Number.isSafeInteger(expected.pr)||expected.pr<1||!['repository','H','B','target'].every(key=>typeof expected[key]==='string')))
@@ -664,9 +664,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           if(Object.hasOwn(body,'projectWorkId')){
             if(!selection||!expected||typeof workId!=='string'||!p.projectWork)throw new Error('formal_request_invalid');
             const work=await(await openProjectWork()).detail(selection,workId);
+            workflowRevision=work.draft.preparation?.workflowPrompt?.revision;
             const combination=work.integrationValidation;
             const matchesCombined=combination?.state==='tested'&&combination.H===expected.H&&combination.B===expected.B&&combination.target===expected.target;
-            const binding=work.resultStatus.current&&(work.draft.delivery?.H===expected.H||matchesCombined)?await formal.forWork(work.draft.issue,expected.H):null;
+            const binding=work.resultStatus.current&&(work.draft.delivery?.H===expected.H||matchesCombined)?await formal.forWork(work.draft.issue,expected.H,matchesCombined?work.integrationSource?.criteria:undefined):null;
             if(!binding||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(expected))throw new Error('formal_candidate_or_requirements_changed');
             if(matchesCombined){
               if(!work.integrationSource)throw new Error('formal_original_project_work_changed');
@@ -681,7 +682,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               if(!matchesCombined)projectCombination=null;
             }
           }
-          json(res,200,await withAI(()=>formal.prepare(action[1]!,body.requestId,undefined,true,expected,projectWork,projectCombination)));return;
+          json(res,200,await withAI(()=>formal.prepare(action[1]!,body.requestId,undefined,true,expected,projectWork,projectCombination,workflowRevision)));return;
         }
         if(action[2]==='check'){if(!exactKeys(body,[]))throw new Error('formal_request_invalid');await withAI(()=>formal.advance(true,action[1]!));json(res,200,{entries:await formal.state(action[1]!),remotePublicationNotInferred:true});return;}
         if(action[2]==='replace-ended'){if(!exactKeys(body,['operation','round']))throw new Error('formal_request_invalid');json(res,200,await formal.replaceEndedDual(action[1]!,body.operation,body.round));return;}

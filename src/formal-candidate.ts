@@ -1,5 +1,5 @@
 import {retainW2TerminalCapture} from './w2-terminal-capture.js';
-import {writeFile} from 'node:fs/promises';
+import {readdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {Snapshot,hash,privateDirectory} from './snapshot.js';
@@ -47,19 +47,48 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
   const root=join(previous.request.directory,'next-candidate'),snapshot=join(root,'snapshot'),contextPath=join(root,'context.json'),profile=q.events().configuration(),records=q.formalReviews(),parentSource=records.currentSource(previous.item),context=parentSource.context;
   if(!await exists(root))await privateDirectory(root,true);else await privateDirectory(root,false);
   if(!await exists(contextPath))await writeFile(contextPath,canonical(context),{flag:'wx',mode:0o600});else if((await regular(contextPath)).toString()!==canonical(context))throw new Error('formal_next_candidate_context_changed');
-  if(!await exists(snapshot)){
-   const s=await Snapshot.create(snapshot,c.repository,c.pr,[entry.issue.number],[]),httpRoot=join(root,'collection-http');await privateDirectory(httpRoot,true);const http=new PublicationHttp(httpRoot,profile.ghExecutable,profile.ghSha256,c.repository,c.pr,c.H,c.target,true,profile.executionKind==='github',{issues:[entry.issue.number],collection:true});
-   try{const exit=await collect(s,{get:async endpoint=>{await checkLive();const r=await http.request('GET',endpoint);return {status:r.status,body:r.body.toString(),headers:r.headers,provenance:'gh-http-body'};}},candidate=>readFixedObjects(candidate,fix.workspace));if(exit!==0)throw new Error('formal_next_collection_incomplete');}finally{await s.close();}
-  }
-  const bundle=await loadBundle(snapshot);if(bundle.sourceGaps.length||bundle.candidate.H!==c.H||bundle.candidate.B!==c.B||bundle.candidate.targetRef!==c.target)throw new Error('formal_original_next_collection_incomplete_or_changed');
   const verificationEntry=entry.id+':candidate-material';
   const latest=records.forEntry(verificationEntry).findLast(s=>s.request.previousOperation===previous.operation);
+  const planBytes=await regular(entry.repair.testPlan),planSha256=hash(planBytes);
+  if(planSha256!==entry.repair.testPlanSha256)throw new Error('formal_next_test_plan_changed');
+  const snapshotExists=await exists(snapshot);
+  const planBinding=join(root,'collection-plan.sha256');
+  if(!snapshotExists){
+   if(!await exists(planBinding))await writeFile(planBinding,planSha256,{flag:'wx',mode:0o600});
+   else if((await regular(planBinding)).toString()!==planSha256)throw new Error('formal_next_test_plan_changed');
+  }
+  const sameCandidate=(candidate:Row)=>candidate.repository===c.repository&&candidate.pr===c.pr&&candidate.H===c.H&&candidate.B===c.B&&candidate.targetRef===c.target;
+  const manifest=snapshotExists?JSON.parse((await regular(join(snapshot,'manifest.json'),64*1024*1024)).toString()):null;
+  const round=manifest?.rounds?.at(-1);
+  const retry=explicit&&round?.finishedAt&&round.gaps?.length>0;
+  if(retry&&canonical(live.issue)!==canonical(previous.request.material.issue))
+    throw new Error('formal_candidate_or_requirements_changed');
+  if(!snapshotExists||retry){
+   if(retry&&(latest||records.progressHistory(previous.operation,'candidate_preparation_attempt').length||
+      (await readdir(root)).some(name=>/^verification(?:-|$)/.test(name))||
+      (await exists(planBinding)?(await regular(planBinding)).toString():previous.request.project.testPlanSha256)!==planSha256))
+     throw new Error('formal_original_next_collection_incomplete_or_changed');
+   (await checkLive()).assertCurrent();
+   const s=snapshotExists?await Snapshot.resume(snapshot):await Snapshot.create(snapshot,c.repository,c.pr,[entry.issue.number],[]);
+   try{
+    const last=s.manifest.rounds.at(-1);
+    if(snapshotExists&&(canonical(last)!==canonical(round)||s.manifest.repository!==c.repository||s.manifest.pr!==c.pr||
+       canonical(s.manifest.issues)!==canonical([entry.issue.number])||s.manifest.candidate&&!sameCandidate(s.manifest.candidate)))
+      throw new Error('formal_original_next_collection_incomplete_or_changed');
+    const httpRoot=join(root,'collection-http');
+    await privateDirectory(httpRoot,!await exists(httpRoot));
+    const http=new PublicationHttp(httpRoot,profile.ghExecutable,profile.ghSha256,c.repository,c.pr,c.H,c.target,true,profile.executionKind==='github',{issues:[entry.issue.number],collection:true});
+    const exit=await collect(s,{get:async endpoint=>{(await checkLive()).assertCurrent();const r=await http.request('GET',endpoint);return {status:r.status,body:r.body.toString(),headers:r.headers,provenance:'gh-http-body'};}},candidate=>readFixedObjects(candidate,fix.workspace));
+    if(exit!==0)throw new Error('formal_next_collection_incomplete');
+   }finally{await s.close();}
+  }
+  const bundle=await loadBundle(snapshot);
+  if(bundle.sourceGaps.length||!sameCandidate(bundle.candidate))throw new Error('formal_original_next_collection_incomplete_or_changed');
   const closed=latest?.terminal?.result.status==='closed_unstarted'?latest:undefined;
   const prior=closed?undefined:latest;
   if(prior?.candidateCancelling||closed&&(!explicit||closed.terminal.result.superseded||closed.terminal.result.stale?.materialPacket!==closed.packet))
    throw new Error('formal_original_next_verifier_closed_or_cancelling');
-  const planBytes=await regular(entry.repair.testPlan),planSha256=hash(planBytes),manifestSha256=hash(bundle.bytes);
-  if(planSha256!==entry.repair.testPlanSha256)throw new Error('formal_next_test_plan_changed');
+  const manifestSha256=hash(bundle.bytes);
   const candidate={...c,requirementsSha256:previous.request.candidate.requirementsSha256},workSha256=hash(canonical({previous:previous.operation,candidate,snapshotSha256:manifestSha256,planSha256,scope:context.scope}));
   const initialDirectory=join(root,closed?'verification-after-closeout-'+hash(closed.operation).slice(0,24):'verification');
   const registered=prior?records.candidateVerification(prior.operation,planBytes):undefined;

@@ -85,7 +85,7 @@ async function openCodingWorkflowSource(){
     first.onclick=()=>checkCodingWorkflow('first-adoption',nonce,first,latest);
     latest.onclick=()=>checkCodingWorkflow('upstream-main',nonce,latest,first);
     $('report-meta').append(first,latest);
-    if(!adopted&&check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256){
+    if(check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&check.activeRevision===activeRevision&&activeRevision!==identity.revision&&check.mode===(adopted?'upstream-main':'first-adoption')){
       const activate=el('button','启用这个固定版本','outline');
       activate.type='button';activate.onclick=()=>activateCodingWorkflow(check,nonce,activate);
       $('report-meta').append(activate);

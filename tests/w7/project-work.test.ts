@@ -17,7 +17,7 @@ import {canonical} from '../../src/comparison.js';
 import {ProjectWorkStore,type ProjectWorkDraft} from '../../src/project-work-store.js';
 import {ProjectWork} from '../../src/project-work.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
-import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
+import {firstCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {previewWorkIntegration,readWorkIntegrationValidation,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
 import {ProjectWorkOwner} from '../../src/project-work-owner.js';
 import {parseWorkProposal} from '../../src/project-work-contract.js';
@@ -238,9 +238,9 @@ test('an unfinished old-target explanation stays pending for its own target and 
   ]){
     await writeFile(path,canonical({material:{...material,...change},prompt,boundOutput:true}));
     assert.deepEqual(await f.work.readExplanation(draft,H,integration),pending);
-    assert.deepEqual(await f.work.explain(selection,draft.id,{H,B,target:'release'}),pending);
+    await assert.rejects(f.work.explain(selection,draft.id,{H,B,target:'release'}),/fixture_reached_current_validation/);
   }
-  assert.equal(validations,1);
+  assert.equal(validations,5);
 });
 
 test('ordinary explanations follow the latest tested clarification on the same commit',async t=>{
@@ -823,4 +823,66 @@ test('ordinary Issue review recognizes authored acceptance plan headings and rej
     assert.equal(hash(issue.body),'87f69d165746c30336a842803af8cc3706f01d2cc21473df57a34bc7087e0917');
     assert.equal(hasIssueAcceptancePlan(issue.body),true);
   }
+});
+
+test('same Git combination switches to the latest proved supplemental criteria and rejects stale active use',async t=>{
+ const f=await openingFixture(t),draft=openingDraft('delivered'),H='a'.repeat(40),B='b'.repeat(40),H0='c'.repeat(40);
+ const selection={...scope,repository:{...scope.repository,defaultBranch:'main',defaultHead:B}};
+ const saved={...draft,preparation:{directory:f.root,repositoryPath:f.root,H:H0,inputSha256:hash('preparation')},
+   delivery:{H,previous:null,branch:'fixture-result',workspace:f.root,status:'received' as const,problem:null}};
+ f.store.create(selection,saved);
+ const producer={id:draft.requestId,status:'completed',H1:H,tests:{passed:true,testPlanSha256:hash('old')}};
+ const clarification={id:'supplement-'+randomUUID(),status:'no_change',H0:H,H1:null,coveringCandidate:H,tests:{passed:true,testPlanSha256:hash('new')},
+   effectiveRequirements:{goal:'New limit applies',acceptance:['Check the actual limit'],requirementSha256:hash('updated criterion')}};
+ const old={requests:[producer],reports:[producer]},current={requests:[producer,clarification],reports:[producer,clarification]};
+ const oldInput=f.work.integrationInput(selection,saved,old),input=f.work.integrationInput(selection,saved,current);
+ assert.equal(oldInput.H,input.H);
+ assert.notEqual(f.work.integrationDirectory(saved,oldInput),f.work.integrationDirectory(saved,input));
+ assert.deepEqual(input.criteria,{requestId:clarification.id,testPlanSha256:clarification.tests.testPlanSha256,requirements:clarification.effectiveRequirements});
+ assert.equal(f.work.combinationIsCurrent(saved,current,oldInput),false);
+ assert.equal(f.work.combinationIsCurrent(saved,current,input),true);
+ assert.equal(f.work.integrationDirectory(saved,input),f.work.integrationDirectory(saved,f.work.integrationInput(selection,saved,structuredClone(current))));
+ const oldDirectory=f.work.explanationDirectory(saved,'d'.repeat(40),oldInput);
+ await mkdir(oldDirectory,{recursive:true,mode:0o700});
+ await writeFile(join(oldDirectory,'request.json'),'old contents');
+ Object.assign(f.work,{explanations:new Map(),implementationState:async()=>current});
+ await assert.rejects(f.work.explain(selection,saved.id,{H:'d'.repeat(40),B,target:'main'}),/project_delivery_explanation_candidate_changed/);
+ assert.equal(await readFile(join(oldDirectory,'request.json'),'utf8'),'old contents');
+});
+
+for(const operation of ['delete','rename'] as const)test('a proved '+operation+' of a project seed is usable in the next supplement',async t=>{
+ const repo=await mkdtemp(join(tmpdir(),'tongxu-supplement-seeds-'));t.after(()=>rm(repo,{recursive:true,force:true}));
+ await git(repo,['init']);
+ const commit=async()=>{await git(repo,['add','-A']);await git(repo,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m',operation]);return git(repo,['rev-parse','HEAD']);};
+ await writeFile(join(repo,'old.mjs'),'original');await writeFile(join(repo,'entry.mjs'),'surviving');
+ const before=await commit();
+ if(operation==='rename')await git(repo,['mv','old.mjs','renamed.mjs']);
+ else await git(repo,['rm','old.mjs']);
+ const after=await commit();
+ const controls=Object.create(IssueImplementationControls.prototype);
+ const entry={repository:'fixture/project',materialPaths:['old.mjs','entry.mjs']};
+ const source={path:repo,H:after};
+ assert.deepEqual(await controls.supplementMaterial(entry,source,[{before,after}]),['entry.mjs']);
+ await assert.rejects(controls.supplementMaterial(entry,source,[]),/project_material_missing/);
+ await assert.rejects(controls.supplementMaterial({...entry,materialPaths:[...entry.materialPaths,'never-tracked']},source,[{before,after}]),/project_material_missing/);
+ assert.deepEqual(entry.materialPaths,['old.mjs','entry.mjs']);
+});
+
+test('the project default upgrade leaves prepared and already saved work pinned',async t=>{
+ const f=await openingFixture(t),template=openingDraft();
+ let active=firstCodingWorkflowRevision;
+ f.work.workflowRevision=()=>active;
+ const first=await f.work.create(scope,{...openingRequest(template),newWork:true});
+ assert.equal(first.workflowRevision,firstCodingWorkflowRevision);
+ const frozen=(await readCodingWorkflowSource()).prompt('engineering_owner');
+ const prepared={...openingDraft('prepared'),workflowRevision:firstCodingWorkflowRevision,preparation:{
+   directory:f.root,H:'a'.repeat(40),repositoryPath:f.root,inputSha256:hash('fixed original'),workflowPrompt:frozen}};
+ f.store.create(scope,prepared);
+ active='2'.repeat(40);
+ const next=await f.work.create(scope,{...openingRequest(template),newWork:true});
+ assert.equal(next.workflowRevision,active);
+ assert.equal(f.work.workWorkflow(scope,f.store.get(scope,first.id)),firstCodingWorkflowRevision);
+ assert.equal(f.work.workWorkflow(scope,f.store.get(scope,prepared.id)),frozen.revision);
+ assert.deepEqual(f.store.get(scope,prepared.id).preparation?.workflowPrompt,frozen);
+ assert.equal(f.work.workWorkflow(scope,next),active);
 });

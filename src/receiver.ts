@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import {lstatSync,realpathSync,readFileSync} from 'node:fs';
 import { QueueStore } from './queue-store.js';
-import {firstCodingWorkflowRevision,inspectIntegrationAcceptance,readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
+import {inspectIntegrationAcceptance,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import { assembleRolePrompt,inspectRolePrompt,requireIssuedRolePrompt } from './role-prompts.js';
 import { hash, privateDirectory } from './snapshot.js';
 import { canonical } from './comparison.js';
@@ -50,7 +50,7 @@ export function parseReceiverPlan(bytes: Buffer): ReceiverPlan {
   const b = p.billing;
   if (b?.mode !== 'existing_subscription_only' || b.usageCreditsEnabled !== false || !digest.test(b.evidenceSha256) || !Number.isFinite(Date.parse(b.observedAt))) throw new Error('receiver_billing_boundary_missing');
   if(b.providers!==undefined&&(!Array.isArray(b.providers)||b.providers.length<1||b.providers.length>2||new Set(b.providers).size!==b.providers.length||b.providers.some(t=>!['claude','kimi'].includes(t))))throw new Error('receiver_billing_providers_invalid');
-  if(p.workflowRevision!==undefined&&p.workflowRevision!==firstCodingWorkflowRevision)throw new Error('receiver_workflow_revision_unsupported');
+  if(p.workflowRevision!==undefined&&!(/^[a-f0-9]{40}$/).test(p.workflowRevision))throw new Error('receiver_workflow_revision_unsupported');
   if(p.workflowPrompt!==undefined){inspectIntegrationAcceptance(p.workflowPrompt);if(p.workflowRevision!==p.workflowPrompt.revision)throw new Error('receiver_workflow_prompt_changed');}
   if(p.ai!==undefined){p.ai=parseAIPreferences(p.ai);if(Object.keys(p.ai.roles).join()!=='receiver'||Object.keys(p.ai.errors??{}).length||!['claude','kimi'].includes(p.ai.roles.receiver!.tool))throw new Error('receiver_ai_selection_invalid');}
   if(p.governance!==undefined){const g=p.governance;if(!g||Object.keys(g).sort().join()!=='authorityIntent,resourceRequests'||typeof g.authorityIntent!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(g.authorityIntent)||!Array.isArray(g.resourceRequests)||g.resourceRequests.length>32||new Set(g.resourceRequests).size!==g.resourceRequests.length||g.resourceRequests.some(r=>typeof r!=='string'||!digest.test(r)))throw new Error('receiver_governance_invalid');}
@@ -74,7 +74,7 @@ export async function freezeReceiverWorkflow(p:ReceiverPlan,q:QueueStore,packet:
     throw new Error('receiver_workflow_revision_mismatch');
   const revision=workflow?.revision??p.workflowRevision;
   if(revision===undefined)return p;
-  const prompt=(await readCodingWorkflowSource()).prompt('integration_acceptance');
+  const prompt=(await readCodingWorkflowRevision(revision)).prompt('integration_acceptance');
   if(revision!==prompt.revision||workflow&&workflow.packageSha256!==prompt.packageSha256||
      p.workflowPrompt&&canonical(p.workflowPrompt)!==canonical(prompt))throw new Error('receiver_workflow_prompt_changed');
   return {...p,workflowRevision:revision,workflowPrompt:prompt};

@@ -4,7 +4,7 @@ import {existsSync,readFileSync} from 'node:fs';
 import {ResourceRecords} from '../../src/resource-store.js';
 import {resourceRequestHash} from '../../src/resource-contract.js';
 import {resourceAction} from '../../src/resource-claims.js';
-import {readFile,readdir,rename,writeFile} from 'node:fs/promises';
+import {mkdir,readFile,readdir,rename,rm,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {formalFixture,ended,assertUnclaimedCapabilityTimeout} from './formal-round-fixture.js';
@@ -21,6 +21,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {EventRecords} from '../../src/event-store.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {PublicationHttp} from '../../src/publication-http.js';
+import {prepareFormalCandidate} from '../../src/formal-candidate.js';
 import {readCandidateStartSource} from '../../src/formal-candidate-source.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
 import type {FormalCombinationBinding} from '../../src/project-work.js';
@@ -1033,3 +1034,74 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     });
   }
 }
+
+test('explicit formal W1 retry preserves the failed round and admits only the same unstarted candidate',async t=>{
+ const f=await sourceFixture(t),repository=f.profile.repository,pr=1;
+ const workspace=join(f.root,'objects');await mkdir(workspace);
+ await git(workspace,['init']);
+ const commit=async(value:string)=>{
+   await writeFile(join(workspace,'change.txt'),value);await git(workspace,['add','change.txt']);
+   await git(workspace,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m',value]);
+   return git(workspace,['rev-parse','HEAD']);
+ };
+ const B=await commit('base'),H=await commit('fix'),target='main',candidate={repository,H,B,pr,target};
+ const recorded=join(f.root,'previous');await mkdir(recorded,{mode:0o700});
+ const plan=join(f.root,'plan.json'),planBytes='already fixed fixture plan';
+ await writeFile(plan,planBytes);
+ const testPlanSha256=hash(planBytes);
+ const issue={number:72,body:'original requirements',url:`https://github.com/${repository}/issues/72`};
+ const previous={operation:randomUUID(),item:'parent',terminal:{result:{fix:{H1:H,workspace}}},
+   request:{directory:recorded,candidate:{B,target},project:{testPlanSha256},material:{issue}}};
+ const entry={id:'entry',issue:{number:72},repair:{testPlan:plan,testPlanSha256}};
+ const live={candidate,issue,observation:{}};
+ let verifiers:any[]=[],attempts=0;
+ const records={admitPublication(){},currentSource:()=>({context:{}}),forEntry:()=>verifiers,progressHistory:()=>[],candidateRecovery:(_id:string,_root:string,directory:string)=>({directory,directories:[directory]}),
+   progress(){attempts++;throw new Error('fixture_before_w2_preparation');}};
+ const q={directory:f.root,events:()=>({configuration:()=>f.profile}),formalReviews:()=>records,
+   reviewRecords:()=>({publishedFormalRepair(){}})};
+ const url=`https://github.com/${repository}/issues/72`;
+ let targetReads=0,gets=0;
+ t.mock.method(PublicationHttp.prototype,'request',async (method:string,path:string)=>{
+   assert.equal(method,'GET');gets++;
+   let value:unknown=[];
+   if(path.endsWith('/git/ref/heads/main')){
+     if(++targetReads===2)throw new Error('fixture_read_unavailable');
+     value={ref:'refs/heads/main',object:{type:'commit',sha:B}};
+   }else if(path.endsWith('/pulls/1')){
+     value={number:1,id:101,updated_at:'2026-11-29',body:'published fix',comments:0,review_comments:0,commits:1,changed_files:1,
+       head:{sha:H},base:{sha:B,ref:target,repo:{id:12,full_name:repository}}};
+   }else if(path.endsWith('/issues/72'))value={id:172,number:72,body:'original requirements',html_url:url,updated_at:'2026-11-29',comments:0};
+   else if(path.includes('/files?'))value=[{filename:'change.txt',status:'modified'}];
+   else if(path.includes('/commits?'))value=[{sha:H,commit:{message:'fix'}}];
+   return {status:200,body:Buffer.from(JSON.stringify(value)),headers:{}};
+ });
+ const run=(explicit:boolean,source=live)=>prepareFormalCandidate(q as any,entry as any,previous,source as any,async()=>({assertCurrent(){}}),explicit);
+ await assert.rejects(run(true),/formal_next_collection_incomplete/);
+ const root=join(recorded,'next-candidate'),snapshot=join(root,'snapshot'),manifest=join(snapshot,'manifest.json');
+ const first=JSON.parse(await readFile(manifest,'utf8')).rounds;
+ assert.equal(first.length,1);assert.ok(first[0].finishedAt);assert.ok(first[0].gaps.includes('target_ref_verify_incomplete'));
+ const reads=gets;
+ await assert.rejects(run(false),/formal_original_next_collection_incomplete_or_changed/);
+ await assert.rejects(run(true,{...live,candidate:{...candidate,B:'0'.repeat(40)}}),/formal_exact_published_fix_required/);
+ await assert.rejects(run(true,{...live,issue:{...issue,body:'different requirements'}}),/formal_candidate_or_requirements_changed/);
+ const lock=join(snapshot,'lock.json');
+ await writeFile(lock,JSON.stringify({pid:process.pid,host:(await import('node:os')).hostname()}));
+ await assert.rejects(run(true),/writer_active_or_unknown/);
+ await rm(lock);
+ verifiers=[{request:{previousOperation:previous.operation}}];
+ await assert.rejects(run(true),/formal_original_next_collection_incomplete_or_changed/);
+ verifiers=[];
+ const originalPath=join(snapshot,JSON.parse(await readFile(manifest,'utf8')).artifacts[0].path);
+ const original=await readFile(originalPath);
+ await writeFile(originalPath,Buffer.concat([original,Buffer.from('changed')]));
+ await assert.rejects(run(true),/artifact_integrity_failed/);
+ await writeFile(originalPath,original);
+ assert.equal(gets,reads);assert.equal(attempts,0);
+ await assert.rejects(run(true),/fixture_before_w2_preparation/);
+ const complete=JSON.parse(await readFile(manifest,'utf8')).rounds;
+ assert.deepEqual(complete[0],first[0]);assert.equal(complete.length,2);
+ assert.deepEqual(complete[1].gaps,[]);assert.equal(complete[1].current,true);
+ const allGets=gets;
+ await assert.rejects(run(true),/fixture_before_w2_preparation/);
+ assert.equal(gets,allGets);
+});
