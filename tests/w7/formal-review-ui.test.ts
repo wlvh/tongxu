@@ -114,3 +114,26 @@ for(const materialChanged of [false,true])test('a stale verifier closes through 
    f.calls[1].resolve({ok:true,json:async()=>({})});await replacement;
  }
 });
+
+test('same PR and Git coordinates render an old-criteria PASS as history while a new formal preparation remains available',async()=>{
+ const candidate={repository:'fixture/project',pr:7,H:'a'.repeat(40),B:'b'.repeat(40),target:'main'};
+ type Element={text:string;children:Element[];append:(...nodes:Element[])=>void};
+ const el=(_tag:string,text:string|null)=>{const children:Element[]=[];return {text:text??'',children,append:(...nodes:Element[])=>children.push(...nodes)};};
+ const report={candidate,phase:'pass',projectCriteriaStatus:'historical',material:{issue:{url:'https://github.com/fixture/project/issues/72'}},
+   fullStages:[{role:'reviewer',key:'round-1/correctness-exchange',result:{report:'Original accepted report'}}],result:{status:'pass'}};
+ const elements:Record<string,any>={},element=(id:string)=>elements[id]??={textContent:'',hidden:true};
+ const f=await ui({el,append:(node:Element,...children:Element[])=>{node.append(...children);return node;},
+   reportNonce:0,$:element,showWorkbenchReport:()=>{},document:{querySelector:()=>element('summary')},api:async()=>report});
+ const work={entry:'entry',criteriaSha256:'current-criteria',candidate};
+ const old={operation:'old',round:1,candidate,phase:'pass',stages:[],executionKind:'fixture'};
+ f.run(`Object.assign(formalData(),${JSON.stringify({loaded:true,available:true,entries:[{id:'entry',source:'project',requests:[old]}]})})`);
+ const panel=f.run(`formalReviewPanel('project',${JSON.stringify(work)})`) as Element;
+ const flatten=(node:Element):string[]=>[node.text,...node.children.flatMap(flatten)];
+ const lines=flatten(panel);
+ assert.ok(lines.includes('历史候选 · 第 1 轮 · 正式 PASS'));
+ assert.ok(!lines.includes('第 1 轮 · 正式 PASS'));
+ assert.equal((panel.children.find(node=>node.text==='启动正式审核') as any)?.disabled,false);
+ await f.run("formalReport('entry','old')");
+ assert.match(element('report-meta').textContent,/历史判据 · 原结论 pass/);
+ assert.match(element('report-body').textContent,/Original accepted report/);
+});

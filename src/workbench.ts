@@ -486,8 +486,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               if(!ref||context.selectedSourcesUnknown)return null;
               const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
               const [work,combined]=await Promise.all([
-                formal.forWork(result.draft.issue,delivery!.H),
-                combination?.state==='tested'?formal.forWork(result.draft.issue,combination.H,result.integrationSource?.criteria):null
+                result.formalCriteria?formal.forWork(result.draft.issue,delivery!.H,result.formalCriteria):null,
+                combination?.state==='tested'&&result.formalCriteria?formal.forWork(result.draft.issue,combination.H,result.formalCriteria):null
               ]);
               return {work,combined:combination?.state==='tested'&&combined?.candidate.B===combination.B&&combined.candidate.target===combination.target?combined:null};
             };
@@ -537,8 +537,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const result=await work.detail(selection,action[1]!),context=await projectPlan(selection),ref=context.plan.formalReview;
             if(ref&&result.integrationValidation?.state==='tested'){
               const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
-              const original=await formal.forWork(result.draft.issue,result.integrationValidation.H,result.integrationSource?.criteria);
-              if(original?.candidate.B===result.integrationValidation.B&&original.candidate.target===result.integrationValidation.target)
+              const original=result.formalCriteria?await formal.forWork(result.draft.issue,result.integrationValidation.H,result.formalCriteria):null;
+              if(original?.canPrepare!==false&&original?.candidate.B===result.integrationValidation.B&&original.candidate.target===result.integrationValidation.target)
                 throw new Error('project_work_integration_use_original_review');
             }
           }
@@ -663,23 +663,18 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             throw new Error('formal_request_invalid');
           if(Object.hasOwn(body,'projectWorkId')){
             if(!selection||!expected||typeof workId!=='string'||!p.projectWork)throw new Error('formal_request_invalid');
-            const work=await(await openProjectWork()).detail(selection,workId);
+            const project=await openProjectWork(),work=await project.detail(selection,workId);
             workflowRevision=work.draft.preparation?.workflowPrompt?.revision;
-            const combination=work.integrationValidation;
-            const matchesCombined=combination?.state==='tested'&&combination.H===expected.H&&combination.B===expected.B&&combination.target===expected.target;
-            const binding=work.resultStatus.current&&(work.draft.delivery?.H===expected.H||matchesCombined)?await formal.forWork(work.draft.issue,expected.H,matchesCombined?work.integrationSource?.criteria:undefined):null;
-            if(!binding||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(expected))throw new Error('formal_candidate_or_requirements_changed');
-            if(matchesCombined){
-              if(!work.integrationSource)throw new Error('formal_original_project_work_changed');
-              projectCombination={workId,version:work.draft.version,issueBodySha256:work.draft.issue.bodySha256,source:work.integrationSource,H:expected.H};
-            }
+            projectCombination=project.formalReviewBinding(work,expected);
+            const binding=projectCombination?await formal.forWork(work.draft.issue,expected.H,projectCombination.criteria):null;
+            if(!binding||binding.canPrepare===false||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(expected))
+              throw new Error('formal_candidate_or_requirements_changed');
             if(p.projectSecretary){
               const targets=await(await openImplementation(selection)).supplementTargets();
               const original=targets.find(t=>t.source===work.draft.source&&t.requestId===work.draft.requestId);
               if(!original)throw new Error('formal_original_project_work_changed');
               const {title:_,...target}=original;
               projectWork={id:workId,account:selection.account.id,repository:selection.repository.id,nodeId:selection.repository.nodeId,target};
-              if(!matchesCombined)projectCombination=null;
             }
           }
           json(res,200,await withAI(()=>formal.prepare(action[1]!,body.requestId,undefined,true,expected,projectWork,projectCombination,workflowRevision)));return;

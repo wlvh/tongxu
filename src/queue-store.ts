@@ -390,7 +390,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return closed;
     });
   }
-  private formalReviewRecords(transaction:<T>(f:()=>T)=>T){return new FormalReviews(this.db,transaction,new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)),()=>this.resourceRecords(fn=>fn()),item=>this.authorityItem(item),(item,run)=>this.beginCurrent(item,run),id=>this.evaluateCurrent(id));}
+  private formalReviewRecords(transaction:<T>(f:()=>T)=>T){return new FormalReviews(this.db,transaction,new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)),()=>this.resourceRecords(fn=>fn()),item=>this.authorityItem(item),(item,run)=>this.beginCurrent(item,run),id=>this.evaluateCurrent(id),item=>this.rebindUnchangedSource(item));}
   issueImplementations(){return this.issueImplementationRecords(fn=>this.transaction(fn));}
   implementationOwnerSnapshot(target:import('./implementation-owner-feedback.js').ImplementationOwnerTarget):import('./implementation-owner-feedback.js').ImplementationOwnerSnapshot{
     const records=this.issueImplementationRecords(fn=>fn()),state=records.state(target.source,target.requestId),request=records.original(target.source,target.requestId),definition=this.taskRecords().definition(state.task);

@@ -1,3 +1,4 @@
+import {FormalWorkCriteriaChanged,type FormalCombinationBinding} from '../../src/project-work.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm,writeFile,readFile,rename,readdir,realpath} from 'node:fs/promises';
@@ -22,7 +23,6 @@ import {FormalReviews,type FormalCaptureGap} from '../../src/formal-review-store
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
-import type {FormalCombinationBinding} from '../../src/project-work.js';
 import {formalCombinationEvidence,readFormalMaterialPage,reviewPageProtocol} from '../../src/formal-review-material.js';
 import {readCombinationReview,readProjectIssueReview,runProjectIssueReview} from '../../src/project-issue-review.js';
 import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
@@ -1704,12 +1704,15 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    t.mock.method(ProjectWork.prototype,'detail',async(_scope:unknown,id:string)=>{
      assert.equal(id,workId);
      const {H,B,target,repository}=f.live.candidate,workHead=combined?'a'.repeat(40):H;
-     return {draft:{id,version:1,source:a.source,requestId:a.requestId,issue:f.entry.issue,delivery:{H:workHead}},resultStatus:{current:true},
+     const formalCriteria={requestId:a.requestId,testPlanSha256:f.entry.repair.testPlanSha256,
+       requirements:{goal:'Fixture adopted task',acceptance:['Registered test'],requirementSha256:f.entry.issue.bodySha256}};
+     return {draft:{id,version:1,source:a.source,requestId:a.requestId,issue:f.entry.issue,delivery:{H:workHead},preparation:{H:B}},
+       resultStatus:{current:true},formalCriteria,
        ...(combined?{integrationSource:{H:workHead,H0:'b'.repeat(40),B,target,repository},integrationValidation:{state:'tested',H,B,target}}:{})};
    });
-   if(combined)t.mock.method(ProjectWork.prototype,'checkFormalCombination',async function(this:ProjectWork,scope:Parameters<ProjectWork['checkFormalCombination']>[0],binding:FormalCombinationBinding){
+   t.mock.method(ProjectWork.prototype,'checkFormalCombination',async function(this:ProjectWork,scope:Parameters<ProjectWork['checkFormalCombination']>[0],binding:FormalCombinationBinding){
      assert.equal(binding.workId,workId);assert.equal(binding.H,f.live.candidate.H);
-     const check=()=>this['assertIntegrationTarget']!(scope,binding.source);check();return check;
+     const check=()=>{if(combined)this['assertIntegrationTarget']!(scope,binding.source);};check();return check;
    });
    t.mock.method(IssueImplementationControls.prototype,'supplementTargets',async()=>[{...a,title:'A'},{...b,title:'B'}]);
    if(late){
@@ -2176,4 +2179,108 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  await until(async()=>(await state()).some((s:any)=>s.round===2&&!s.controllerActive&&s.phase!=='prepared'));const child=(await state()).find((s:any)=>s.round===2),stored=f.q.formalReviews().state(child.operation),result=await(await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation)).json() as any;assert.equal(result.phase,'pass',JSON.stringify(result.detail));
  const choices=stored.request.aiSelections;if(mode==='default')assert.deepEqual(choices,{});else for(const role of ['reviewer','verifier_fact','verifier_impact']){assert.ok(choices[role],JSON.stringify(choices));assert.equal(choices[role].model,role==='verifier_impact'?'fixture':'fixture-astra');assert.equal(choices[role].effort,'max');assert.equal(choices[role].settingsRevision,revision);assert.deepEqual(choices[role].project,{account:7,repository:1,nodeId:'R_1'});}
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
+});
+
+test('direct PR preserves the dual result on its original criteria and freezes the next effective plan',async t=>{
+ const {f,peer}=await dualPrograms(t,'pass'),candidate=f.live.candidate;
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:candidate.repository}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ const original={requestId:'original-work',testPlanSha256:f.entry.repair.testPlanSha256,
+   requirements:{goal:'Original goal',acceptance:['Original test'],requirementSha256:hash(f.live.issue.body)}};
+ const originalPlan=JSON.parse(await readFile(f.entry.repair.testPlan,'utf8'));
+ originalPlan.tools[0].timeoutMs+=1;
+ const nextPlan=join(f.root,'next-plan.json'),nextBytes=canonical(originalPlan);
+ await writeFile(nextPlan,nextBytes);
+ const revised={requestId:'supplement-no-change',testPlanSha256:hash(nextBytes),
+   requirements:{goal:'Changed requirement',acceptance:['New test'],requirementSha256:hash('approved supplement')}};
+ const binding={workId:randomUUID(),version:1,H:candidate.H,issueBodySha256:hash(f.live.issue.body),kind:'direct' as const,
+   source:{repository:candidate.repository,H0:candidate.B,H:candidate.H,B:candidate.B,target:candidate.target},criteria:original};
+ let current=original;
+ const open=async()=>FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,
+   async()=>f.live,async()=>{},undefined,()=>snapshot,undefined,async actual=>{
+     if(canonical(actual.criteria)!==canonical(current))
+       throw new FormalWorkCriteriaChanged({reason:'formal_project_work_criteria_changed',originalCombination:actual,
+         originalCriteria:actual.criteria!,currentCriteria:current});
+     return ()=>{};
+   });
+ f.controls=await open();
+ try{
+   const old=await f.controls.prepare(f.entry.id,'direct-p0',undefined,true,candidate,undefined,binding);
+   await f.controls.begin(f.entry.id,old.operation);
+   assert.equal((await ended(f,old.operation)).phase,'pass');
+   const before=await f.controls.report(f.entry.id,old.operation);
+   assert.equal(before.projectCriteriaStatus,'current');
+   assert.equal(before.result.status,'pass');
+   assert.ok(before.fullStages.some((stage:any)=>stage.key.endsWith('/impact-exchange')));
+   const oldRequest=f.q.formalReviews().state(old.operation).request;
+   current=revised;
+   const history=await f.controls.report(f.entry.id,old.operation);
+   assert.equal(history.projectCriteriaStatus,'historical');
+   assert.deepEqual(history.result,before.result);
+   assert.equal((await f.controls.forWork({number:f.live.issue.number,bodySha256:hash(f.live.issue.body)},candidate.H,revised))?.canPrepare,false);
+   await assert.rejects(f.controls.prepare(f.entry.id,'direct-p1',undefined,true,candidate,undefined,{...binding,criteria:revised}),/formal_original_project_work_changed/);
+   await f.controls.drain();
+   const catalog=JSON.parse(await readFile(f.catalog,'utf8'));
+   catalog.entries[0].repair={...catalog.entries[0].repair,testPlan:nextPlan,testPlanSha256:revised.testPlanSha256};
+   await writeFile(f.catalog,canonical(catalog));
+   f.controls=await open();
+   const fresh=await f.controls.prepare(f.entry.id,'direct-p1',undefined,true,candidate,undefined,{...binding,criteria:revised});
+   assert.notEqual(old.criteriaSha256,fresh.criteriaSha256);
+   assert.equal((await f.controls.forWork({number:f.live.issue.number,bodySha256:hash(f.live.issue.body)},candidate.H,revised))?.criteriaSha256,fresh.criteriaSha256);
+   const saved=f.q.formalReviews().state(fresh.operation).request;
+   assert.deepEqual(saved.projectCombination.criteria,revised);
+   assert.deepEqual(saved.material.sourceEvidence.projectWorkCriteria,revised);
+   assert.equal(saved.project.testPlanSha256,revised.testPlanSha256);
+   assert.deepEqual(f.q.formalReviews().state(old.operation).request,oldRequest);
+ }finally{await f.controls.drain();}
+});
+
+test('same-head formal closeout accepts only proved criteria staleness and leaves other claims alone',async t=>{
+ const f=await formalFixture(t),candidate=f.live.candidate;
+ const original={requestId:'prior',testPlanSha256:f.entry.repair.testPlanSha256,
+   requirements:{goal:'Original',acceptance:['Original'],requirementSha256:hash('old requirements')}};
+ const current={...original,requestId:'supplement',requirements:{...original.requirements,requirementSha256:hash('new requirements')}};
+ const binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H:candidate.H,
+   source:{repository:candidate.repository,target:candidate.target,H0:candidate.B,H:candidate.H,B:candidate.B},criteria:original};
+ let mode='unchanged';
+ const open=async()=>FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,
+   async()=>f.live,undefined,undefined,undefined,undefined,async actual=>{
+     if(mode==='unknown')throw new Error('formal_original_project_work_changed');
+     if(mode==='changed')throw new FormalWorkCriteriaChanged({reason:'formal_project_work_criteria_changed',
+       originalCombination:actual,originalCriteria:original,currentCriteria:current});
+     return ()=>{};
+   });
+ const first=await open(),op=(await first.prepare(f.entry.id,'criteria-older',undefined,true,candidate,undefined,binding)).operation;
+ const records=f.q.formalReviews(),request=records.state(op).request;
+ await assert.rejects(first.closeUnstarted(f.entry.id,op),/formal_closeout_stale_candidate_unverified/);
+ await first.drain();
+ const cold=await open();t.after(()=>cold.drain());
+ mode='unknown';
+ await assert.rejects(cold.closeUnstarted(f.entry.id,op),/formal_original_project_work_changed/);
+ assert.equal(records.state(op).holdsTarget,true);
+ mode='changed';
+ cold['active'].set(op,Promise.resolve());
+ await assert.rejects(cold.closeUnstarted(f.entry.id,op),/formal_closeout_original_effect_unverified/);
+ cold['active'].delete(op);
+ const displaced=request.directory+'-damaged';
+ await rename(request.directory,displaced);
+ try{await assert.rejects(cold.closeUnstarted(f.entry.id,op),/formal_closeout_original_effect_unverified/);}
+ finally{await rename(displaced,request.directory);}
+ const uncertain=join(request.directory,'turn-1-intent.json');
+ await writeFile(uncertain,'{}');
+ await assert.rejects(cold.closeUnstarted(f.entry.id,op),/formal_closeout_original_effect_unverified/);
+ assert.equal(records.state(op).holdsTarget,true);
+ await rm(uncertain);
+ const closed=await cold.closeUnstarted(f.entry.id,op);
+ assert.equal(closed.holdsTarget,false);
+ const report=await cold.report(f.entry.id,op);
+ assert.deepEqual(report.result.stale,{reason:'formal_project_work_criteria_changed',originalCombination:binding,originalCriteria:original,currentCriteria:current});
+ mode='unchanged';
+ const next=await cold.prepare(f.entry.id,'criteria-newer',undefined,true,candidate,undefined,{...binding,criteria:current});
+ assert.equal((await cold.closeUnstarted(f.entry.id,op)).phase,'closed_unstarted');
+ assert.equal(records.state(next.operation).holdsTarget,true);
+ assert.deepEqual(records.state(op).request,request);
+ assert.deepEqual(await f.calls(),[]);
 });
