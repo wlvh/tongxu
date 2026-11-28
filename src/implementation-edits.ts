@@ -34,6 +34,14 @@ export function replayImplementationWrite(expected:Tree,p:any,c:any,allowedPaths
  return expected;
 }
 
+export function replayToolReceipt(before:Tree,p:any,receipt:any,reply:unknown,allowed:string[],profile?:EditProfile,scope?:ProjectFiles){
+ if(receipt.request.tool!==p.tool||receipt.request.callId!==p.callId||canonical(receipt.request.arguments)!==canonical(p.arguments)||
+    canonical(receipt.response)!==canonical(reply))throw new Error('implementation_edit_receipt_changed');
+ const after=replayImplementationWrite(before,p,receipt,allowed,profile,scope);
+ if(receipt.afterTreeSha256!==treeHash(after))throw new Error('implementation_edit_receipt_changed');
+ return after;
+}
+
 /** Historical new-profile receipts are replayed from their original before
  * bytes. Old profiles retain their existing consumers and wire contract. */
 export async function verifyImplementationEdits(state:any,plan:any,manifest:any,native:string){
@@ -53,10 +61,8 @@ export async function verifyImplementationEdits(state:any,plan:any,manifest:any,
   }
   const pairs=await json(join(capture,'reconciled-tools.json'));
   for(const pair of pairs){const p=pair.request.params,c=await json(join(directory,'calls',p.callId+'.json'));
-   if(c.request.tool!==p.tool||c.request.callId!==p.callId||canonical(c.request.arguments)!==canonical(p.arguments)||canonical(c.response)!==canonical(pair.response.result))throw new Error('implementation_edit_receipt_changed');
    if(tools&&!tools.some(tool=>tool.name===p.tool))throw new Error('implementation_edit_receipt_changed');
-   expected=replayImplementationWrite(expected,p,c,request.workspaceRequest.allowedPaths,profile,projectFiles);
-   if(c.afterTreeSha256!==treeHash(expected))throw new Error('implementation_edit_receipt_changed');
+   expected=replayToolReceipt(expected,p,c,pair.response.result,request.workspaceRequest.allowedPaths,profile,projectFiles);
   }
  };
  if(state.result?.validationCorrection){await replay(state.plan.operationRoot,state.validationFailure.nativeDirectory);await replay(join(state.plan.operationRoot,'validation-correction'),native);}

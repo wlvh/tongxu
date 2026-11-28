@@ -2,27 +2,37 @@ import {exactKeys,safeRelativePath} from './authority-contract.js';
 import {isDeepStrictEqual} from 'node:util';
 import {hash} from './snapshot.js';
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
-export type WorkProposal={goal:string;acceptance:string[];allowedPaths:string[];materialPaths:string[];protectedPaths:string[];validation:{description:string;script:string};questions:string[];report:string};
+export type ValidationReplacement={ref:string;retired:string;retained:string[]};
+export type WorkValidation={description:string;script:string;replaces?:ValidationReplacement[]};
+export type PreviousValidations={goal:string;acceptance:string[];definitions:{ref:string;requirement:string;acceptance:string[]}[]};
+export const ordinaryValidationId=(id:string)=>/^(?:work-acceptance|supplement-[0-9a-f]{20})$/.test(id);
+export type WorkProposal={goal:string;acceptance:string[];allowedPaths:string[];materialPaths:string[];protectedPaths:string[];validation:WorkValidation;questions:string[];report:string};
 const text=(x:unknown,n:number):x is string=>typeof x==='string'&&!!x.trim()&&x.length<=n&&!x.includes('\0');
 const paths=(x:unknown,n:number):x is string[]=>Array.isArray(x)&&x.length>0&&x.length<=n&&new Set(x).size===x.length&&x.every(p=>safeRelativePath(p)&&/^[A-Za-z0-9_.\/-]+$/.test(p));
 /** Preparation is a proposal, never an execution or authority document. */
-export function parseWorkProposal(x:any,projectOnly=false):WorkProposal{
+export function parseWorkProposal(x:any,projectOnly=false,revision=false):WorkProposal{
   if(!exactKeys(x,['goal','acceptance','allowedPaths','materialPaths','protectedPaths','validation','questions','report'])||!Array.isArray(x.questions)||x.questions.length>8||x.questions.some((s:unknown)=>!text(s,2048)))throw new Error('project_work_proposal_invalid');
   const unresolved=x.questions.length>0,selected=(v:unknown,n:number)=>Array.isArray(v)&&(!v.length?unresolved:paths(v,n));
   if(!text(x.goal,2048)||!Array.isArray(x.acceptance)||!x.acceptance.length||x.acceptance.length>12||x.acceptance.some((s:unknown)=>!text(s,2048))||!(projectOnly&&Array.isArray(x.allowedPaths)&&x.allowedPaths.length===0||selected(x.allowedPaths,16))||!selected(x.materialPaths,32)||!Array.isArray(x.protectedPaths)||x.protectedPaths.length>32||x.protectedPaths.length&&!paths(x.protectedPaths,32))throw new Error('project_work_proposal_invalid');
-  if(x.allowedPaths.some((p:string)=>!x.materialPaths.includes(p)||x.protectedPaths.includes(p))||x.protectedPaths.some((p:string)=>!x.materialPaths.includes(p))||!exactKeys(x.validation,['description','script'])||!text(x.validation.description,2048)||!(unresolved&&x.validation.script===''||text(x.validation.script,16384))||!text(x.report,16000))throw new Error('project_work_proposal_invalid');
+  if(x.allowedPaths.some((p:string)=>!x.materialPaths.includes(p)||x.protectedPaths.includes(p))||x.protectedPaths.some((p:string)=>!x.materialPaths.includes(p))||!exactKeys(x.validation,['description','script',...(revision?['replaces']:[])])||!text(x.validation.description,2048)||!(unresolved&&x.validation.script===''||text(x.validation.script,16384))||!text(x.report,16000))throw new Error('project_work_proposal_invalid');
+  if(revision){
+    const changes=x.validation.replaces;
+    if(!Array.isArray(changes)||changes.length>16||new Set(changes.map(c=>c?.ref)).size!==changes.length||
+       changes.some(c=>!exactKeys(c,['ref','retired','retained'])||typeof c.ref!=='string'||!/^(?:work-acceptance|supplement-[a-f0-9]{20})@[a-f0-9]{64}$/.test(c.ref)||
+         !text(c.retired,2048)||!Array.isArray(c.retained)||c.retained.length>12||c.retained.some((s:unknown)=>!text(s,2048))))throw new Error('project_supplement_validation_replacement_invalid');
+  }
   return structuredClone(x);
 }
 
 const boundedText=(maxLength:number)=>({type:'string',minLength:1,maxLength});
 const pathList=(maxItems:number)=>({type:'array',maxItems,items:{type:'string',minLength:1}});
 /** One JSON object, not a second JSON document inside a report string. */
-export const workPreparationSchema=(H:string)=>({title:'tongxu-work-preparation-v4',type:'object',properties:{candidateH:{type:'string',enum:[H]},decision:{type:'string',enum:['confirmed','needs_owner']},proposal:{type:'object',properties:{goal:boundedText(2048),acceptance:{type:'array',minItems:1,maxItems:12,items:boundedText(2048)},allowedPaths:pathList(16),materialPaths:pathList(32),protectedPaths:pathList(32),validation:{type:'object',properties:{description:boundedText(2048),script:{type:'string',maxLength:16384}},required:['description','script'],additionalProperties:false},questions:{type:'array',maxItems:8,items:boundedText(2048)},report:boundedText(16000)},required:['goal','acceptance','allowedPaths','materialPaths','protectedPaths','validation','questions','report'],additionalProperties:false}},required:['candidateH','decision','proposal'],additionalProperties:false});
-export const preparationSchemaFamily=(schema:any)=>schema?.title==='tongxu-work-preparation-v4';
-export const isWorkPreparationSchema=(schema:unknown,H:string)=>isDeepStrictEqual(schema,workPreparationSchema(H));
-export function parseWorkPreparationOutput(x:any,H:string,sourced=false){
+export const workPreparationSchema=(H:string,revision=false)=>({title:revision?'tongxu-work-supplement-v1':'tongxu-work-preparation-v4',type:'object',properties:{candidateH:{type:'string',enum:[H]},decision:{type:'string',enum:['confirmed','needs_owner']},proposal:{type:'object',properties:{goal:boundedText(2048),acceptance:{type:'array',minItems:1,maxItems:12,items:boundedText(2048)},allowedPaths:pathList(16),materialPaths:pathList(32),protectedPaths:pathList(32),validation:{type:'object',properties:{description:boundedText(2048),script:{type:'string',maxLength:16384},...(revision?{replaces:{type:'array',maxItems:16,items:{type:'object',properties:{ref:boundedText(128),retired:boundedText(2048),retained:{type:'array',maxItems:12,items:boundedText(2048)}},required:['ref','retired','retained'],additionalProperties:false}}}:{})},required:['description','script',...(revision?['replaces']:[])],additionalProperties:false},questions:{type:'array',maxItems:8,items:boundedText(2048)},report:boundedText(16000)},required:['goal','acceptance','allowedPaths','materialPaths','protectedPaths','validation','questions','report'],additionalProperties:false}},required:['candidateH','decision','proposal'],additionalProperties:false});
+export const preparationSchemaFamily=(schema:any)=>['tongxu-work-preparation-v4','tongxu-work-supplement-v1'].includes(schema?.title);
+export const isWorkPreparationSchema=(schema:unknown,H:string)=>isDeepStrictEqual(schema,workPreparationSchema(H,(schema as {title?:string})?.title==='tongxu-work-supplement-v1'));
+export function parseWorkPreparationOutput(x:any,H:string,sourced=false,revision=false){
  if(!exactKeys(x,['candidateH','decision','proposal'])||x.candidateH!==H||!['confirmed','needs_owner'].includes(x.decision))throw new Error('project_work_preparation_invalid_result');
- const proposal=parseWorkProposal(x.proposal,sourced&&x.decision==='confirmed');if(x.decision==='confirmed'&&proposal.questions.length)throw new Error('project_work_preparation_invalid_result');return proposal;
+ const proposal=parseWorkProposal(x.proposal,sourced&&x.decision==='confirmed',revision);if(x.decision==='confirmed'&&proposal.questions.length)throw new Error('project_work_preparation_invalid_result');return proposal;
 }
 
 export const preparationToolSpecs=[

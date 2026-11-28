@@ -1,7 +1,7 @@
 import test from 'node:test';
 import type {AIProgram} from '../../src/ai-programs.js';
 import assert from 'node:assert/strict';
-import {mkdtemp,realpath,writeFile,rm} from 'node:fs/promises';
+import {readFile,mkdtemp,realpath,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hash} from '../../src/snapshot.js';
@@ -9,11 +9,67 @@ import {parseAIModels,requireModelChoice,codexModelList,type AIProvider} from '.
 import {AISettings,withAIPreferences,currentAIChoice,participantWithAI} from '../../src/ai-settings.js';
 import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice,recordedCodexTurnChoice,claudeChoiceArgs} from '../../src/ai-execution.js';
 import {captureImplementationAI,parseImplementationAI,implementationChoice} from '../../src/implementation-ai.js';
+import {setup as receiverFixture} from '../w3/receiver-fixture.js';
+import {formalFixture} from '../w5/formal-round-fixture.js';
+import {FormalReviewControls} from '../../src/formal-review-controls.js';
+import {FormalReviews} from '../../src/formal-review-store.js';
+import {canonical} from '../../src/comparison.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
 
 const scope=(id=1)=>({account:{id:7},repository:{id,nodeId:'R_'+id,fullName:'fixture/project-'+id}});
+for(const http of [false,true])test('installed Tongxu proof is looked up across repositories '+(http?'over HTTP':'in the activation controller'),async t=>{
+ const business=await formalFixture(t),release=await receiverFixture(t,'complete',1,true,'wlvh/tongxu');
+ const item=release.q.status().items.find((row:any)=>row.id===release.item)!,c=item.candidate;
+ const candidate={repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},issue=business.live.issue,revision=firstCodingWorkflowRevision;
+ const entry={...business.entry,id:'installed',source:'installed',objects:release.plan.objects,
+   issue:{...business.entry.issue,bodySha256:hash(issue.body)}},material={sha256:hash('material'),sourceEvidence:{materialSha256:hash('live'),candidateMaterial:[{item:release.item,summary:item.summary}]}};
+ const path=join(business.root,'install-catalog.json'),sources=[...business.sources,{id:'installed',store:release.store,item:release.item}];
+ await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[business.entry,entry]}));
+ const ref={path,sha256:hash(await readFile(path))},live={candidate,issue,evidence:{materialSha256:hash('live')}};
+ // The external review is a synthetic upstream record. Repo lookup, Git tree, packet, live-source and activation checks run normally.
+ const operation=randomUUID();let kind='fixture',checked=0;
+ t.mock.method(FormalReviews.prototype,'forEntry',(id:string)=>{
+   assert.equal(id,'installed');checked++;
+   return [{operation,item:release.item,resourcesSettled:true,terminal:{result:{status:'pass'}},
+     request:{candidate,project:{objects:release.plan.objects,demonstrationFixture:false},executionKind:kind,workflowReview:{correctness:{revision}},material}}];
+ });
+ const catalog=await FormalReviewControls.installedWorkflowCatalog(ref,sources,async()=>live);
+ const proof=()=>catalog.workflowReleaseProof(revision,c.H,hash('runtime'));
+ assert.equal(await proof(),null);kind='native_capture';
+ assert.equal(await catalog.workflowReleaseProof(revision,c.B,hash('runtime')),null);
+ if(!http){
+   const settings=await AISettings.open({root:join(business.root,'scoped-default'),configured:[],disabledMcpServers:[]});
+   t.after(()=>settings.close());
+   const requestId=randomUUID(),businessScope=scope(2);
+   await settings.checkWorkflow(businessScope,{requestId,mode:'first-adoption'},async()=>{},async()=>({main:revision,firstMerged:true}));
+   const result=await settings.activateWorkflow(businessScope,{checkRequestId:requestId,revision},async()=>{},proof);
+   assert.equal(result.evidence.operation,operation);
+   assert.notEqual(settings.workflowRevision(scope(1)),settings.workflowRevision(businessScope));return;
+ }
+ const workbenchPath=join(business.root,'install-workbench.json'),settingsRoot=join(business.root,'settings');
+ const plan=canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Two registered repositories',goal:'Test installed-source activation',sources:sources.map(s=>({...s,title:s.id})),
+   githubProjects:true,aiSettings:{root:settingsRoot,configured:[],disabledMcpServers:[]},formalReview:ref,projectWork:business.entry.config,
+   projectSecretary:{root:join(business.root,'chats'),codexExecutable:business.n.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:30000,billing:'existing_subscription_only',executionKind:'fixture'}});
+ await writeFile(workbenchPath,plan);
+ const runtime={sourceHead:c.H,nodeVersion:process.version,nodeExecutable:process.execPath,minimumNodeVersion:'24.0.0',buildNodeVersion:process.version,planSha256:hash(plan),
+   runtimeFilesSha256:hash('runtime'),buildProofKind:'tsc-complete-modules-v2' as const,emittedModulesSha256:hash('modules'),reproducedRuntimeFilesSha256:hash('runtime'),verifiedAt:new Date().toISOString()};
+ const account={id:7,login:'fixture'},repo={id:2,nodeId:'R_2',full_name:business.live.candidate.repository,private:true,archived:false,description:'Business project',
+   defaultBranchRef:{name:'main',target:{oid:business.live.candidate.H}},updated_at:runtime.verifiedAt};
+ const app=await startWorkbench(workbenchPath,runtime,{formalSourceReader:async()=>live,workflowUpstream:async()=>({main:revision,firstMerged:true}),
+   githubReader:async()=>({query:async op=>({status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repo],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:repo}})})})});
+ t.after(()=>app.close());
+ const url=new URL(app.url),request=async(route:string,body?:object)=>{
+   const res=await fetch(url.origin+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'2',
+     ...(body?{Origin:url.origin,'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});
+   const data=await res.json() as any;assert.equal(res.status,200,JSON.stringify(data));return data;
+ };
+ await request('/api/github/projects');const requestId=randomUUID();
+ await request('/api/ai-settings/workflow/check',{requestId,mode:'first-adoption'});
+ const result=await request('/api/ai-settings/workflow/activate',{checkRequestId:requestId,revision});
+ assert.equal(result.evidence.runtimeHead,c.H);assert.equal(result.evidence.operation,operation);assert.ok(checked>=3);
+});
 test('overlapping workflow checks and cold retries keep the first observed main',async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-workflow-race-')));
   const config={root,configured:[],disabledMcpServers:[]};

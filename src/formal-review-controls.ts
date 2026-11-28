@@ -7,7 +7,8 @@ import {randomUUID} from 'node:crypto';
 import {QueueStore} from './queue-store.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {canonical} from './comparison.js';
-import {regular,exists,processState,tree,treeHash,git,checkRepairIndex} from './repair-workspace.js';
+import {replayToolReceipt} from './implementation-edits.js';
+import {regular,exists,processState,tree,treeHash,git,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
 import {readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {exactKeys,isAuthorityDigest,safeRelativePath} from './authority-contract.js';
@@ -86,6 +87,14 @@ export class FormalReviewControls{
  private async foregroundCheck(){try{await this.advance(false);}catch{/* The original waiting record is updated by advance; no resend or inferred publication. */}}
 
  private constructor(private path:string,private sha256:string,private entries:Array<{entry:FormalEntry;source:Source}>,private read:FormalSourceReader,private verify:()=>Promise<void>,private workbenchProject?:FormalWorkbenchProject,private readPreferences?:()=>AIPreferenceSnapshot,private readWorkInbox?:ReadRepairInbox,private verifyCombination?:VerifyCombination,private recoverCombination?:RecoverCombination){}
+ static async installedWorkflowCatalog(ref:{path:string;sha256:string},sources:Source[],read?:FormalSourceReader,verify?:()=>Promise<void>){
+  const selected=new Set<string>();
+  for(const source of sources){
+   const repository=await QueueStore.observeWorkbenchRepository(source.store,[source.item]).catch(()=>null);
+   if(repository==='wlvh/tongxu')selected.add(source.id);
+  }
+  return this.load(ref.path,ref.sha256,sources,selected,read,verify);
+ }
  static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,read:FormalSourceReader=readSource,verify:()=>Promise<void>=async()=>{},workbenchProject?:FormalWorkbenchProject,readPreferences?:()=>AIPreferenceSnapshot,readWorkInbox?:ReadRepairInbox,verifyCombination?:VerifyCombination,recoverCombination?:RecoverCombination){
   const bytes=await regular(path,128*1024),p=JSON.parse(bytes.toString());if(hash(bytes)!==sha256||!exactKeys(p,['schemaVersion','kind','entries'])||p.schemaVersion!==1||p.kind!=='tongxu-formal-review-catalog'||!Array.isArray(p.entries)||p.entries.length>8)throw new Error('formal_catalog_invalid');
   const entries:Array<{entry:FormalEntry;source:Source}>=[];for(const e of p.entries as FormalEntry[]){if(selected&&!selected.has(e.source))continue;const source=sources.find(s=>s.id===e.source);if(!source||!exactKeys(e,['id','source','root','objects','config','issue','requiredPaths','contextPaths','repair','authorization','budgets',...(e.workflowContract!==undefined?['workflowContract']:[])])||e.workflowContract!==undefined&&e.workflowContract!=='coding-loop-v2'||!messageId(e.id)||![e.root,e.objects,e.config?.path,e.repair?.testPlan].every(p=>typeof p==='string'&&resolve(p)===p)||!exactKeys(e.config,['path','sha256'])||!isAuthorityDigest(e.config.sha256)||!exactKeys(e.issue,['number','bodySha256','adjudication'])||!Number.isSafeInteger(e.issue.number)||e.issue.number<1||!isAuthorityDigest(e.issue.bodySha256)||!e.issue.adjudication?.trim()||!paths(e.requiredPaths,32)||!paths(e.contextPaths,64)||!exactKeys(e.repair,['allowedPaths','materialPaths','protectedPaths','contract','testPlan','testPlanSha256','generatedDirectories','demonstrationFixture'])||!paths(e.repair.allowedPaths,32)||!paths(e.repair.materialPaths,64)||!paths(e.repair.protectedPaths,128)||!paths(e.repair.generatedDirectories,16)||!isAuthorityDigest(e.repair.testPlanSha256)||typeof e.repair.demonstrationFixture!=='boolean'||!e.repair.contract?.trim()||!exactKeys(e.authorization,['receive','implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['phase','ledgerId','resourceRef','unit','quantity'])||!['analysis','fix','candidate'].includes(b.phase)||!Number.isSafeInteger(b.quantity)||b.quantity<1))throw new Error('formal_entry_invalid');entries.push({entry:e,source});}
@@ -127,7 +136,7 @@ export class FormalReviewControls{
    const q=await QueueStore.open(source.store);
    try{
     const records=q.formalReviews(),all=records.forEntry(entry.id);
-    const selected=all.findLast(s=>s.request.candidate.H===runtimeHead);
+    const selected=all.findLast(s=>s.request.candidate.repository.toLowerCase()==='wlvh/tongxu'&&s.request.candidate.H===runtimeHead);
     if(!selected||selected.stopped||selected.request.executionKind!=='native_capture'||selected.request.project.demonstrationFixture||
        selected.request.workflowReview?.correctness.revision!==revision||!selected.resourcesSettled||
        (await this.currentView(selected)).terminal?.result.status!=='pass')continue;
@@ -195,7 +204,7 @@ export class FormalReviewControls{
       capture.binding.threadId!==native.threadId||capture.binding.run!==s.request.directory||final?.id!==native.turnId||
       capture.binding.candidate.H!==originalH||capture.binding.inputManifestSha256!==s.request.material.sha256||
       canonical(JSON.parse(final?.final?.text??'null'))!==canonical(report)||
-      pairs.some(pair=>!['tongxu_read_file','tongxu_run_tests',...(changed?['tongxu_replace_file']:[])].includes(pair.request?.params?.tool)))
+      pairs.some(pair=>!['tongxu_read_file','tongxu_run_tests',...(changed?['tongxu_replace_file',...(s.request.project.formalProjectFileTools===projectFileMovesVersion?['tongxu_create_file','tongxu_delete_file','tongxu_rename_file']:[])]:[])].includes(pair.request?.params?.tool)))
      throw new Error('formal_repair_supplement_writer_unresolved');
    if(await exists(join(directory,'native-tool-transports.json'))){
      const transports=await json(join(directory,'native-tool-transports.json'));
@@ -230,6 +239,29 @@ export class FormalReviewControls{
      throw new Error('formal_repair_supplement_writer_unresolved');
    const current=await tree(workspace,true);
    await checkRepairIndex(workspace,operation,[],current,undefined,true);
+   if(s.request.project.formalProjectFileTools===projectFileMovesVersion){
+     const scope={protectedPaths:s.request.project.protectedPaths};
+     if(!s.request.project.projectFiles||canonical(grant.projectFiles)!==canonical(scope)||grant.allowedPaths.length)
+       throw new Error('formal_repair_supplement_writer_unresolved');
+     const wire=(await regular(join(directory,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
+     const starts=wire.filter(row=>row.method==='thread/start');
+     if(starts.length!==1||canonical(starts[0].params.dynamicTools)!==canonical(projectRepairToolsFor(undefined,true,projectFileMovesVersion)))
+       throw new Error('formal_repair_supplement_writer_unresolved');
+     const fixTurns=new Set(s.stages.filter((row:Row)=>row.stage.role==='fix'&&row.stage.key.startsWith('round-'+round+'/'))
+       .map((row:Row)=>row.returned?.proof.native?.turnId));
+     let replay=await json(join(root,'initial-tree.json'));
+     if(treeHash(replay)!==grant.treeSha256)throw new Error('formal_repair_supplement_writer_unresolved');
+     for(const pair of pairs){
+       const p=pair.request.params;
+       if(!fixTurns.has(p.turnId)){
+         if(!['tongxu_read_file','tongxu_run_tests'].includes(p.tool))throw new Error('formal_repair_supplement_writer_unresolved');
+         continue;
+       }
+       if(typeof p.callId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(p.callId))throw new Error('formal_repair_supplement_writer_unresolved');
+       replay=replayToolReceipt(replay,p,await json(join(operation,'calls',p.callId+'.json')),pair.response.result,[],undefined,scope);
+     }
+     if(treeHash(replay)!==treeHash(current))throw new Error('formal_repair_supplement_writer_unresolved');
+   }
    if(changed){
      const peer=join(s.request.directory,'round-'+round+'-impact-initial');
      await checkCapture(peer);
@@ -553,7 +585,7 @@ export class FormalReviewControls{
     const fixed=published.terminal?.result?.fix;
     if(!fixed||published.stopped||fixed.H1!==live.candidate.H||published.request.candidate.B!==live.candidate.B||published.request.candidate.target!==live.candidate.target)throw new Error('formal_new_candidate_requires_new_admission');
    }
-   const adoption=q.authority().forScope(current.context.scope.id,{item:selected.id,target:live.candidate.target}).currentAdoption;if(!adoption)throw new Error('formal_adopted_scope_required');const adopted=q.authority().inspectRecordedDecision(adoption),adoptedScope={adoption,proposal:adopted.proposal,source:adopted.source.sourceUrl},candidate={...live.candidate,requirementsSha256:hash(canonical({issue:live.issue,adoptedScope}))},configBytes=await regular(entry.config.path),config=JSON.parse(configBytes.toString());if(hash(configBytes)!==entry.config.sha256||!['fixture','native_capture',undefined].includes(config.executionKind)||!Number.isSafeInteger(config.timeoutMs)||config.timeoutMs<1000||config.timeoutMs>900000)throw new Error('formal_executor_configuration_invalid');
+   const scopeAuthority=q.authority().forScope(current.context.scope.id,{item:selected.id,target:live.candidate.target}),adoption=scopeAuthority.currentAdoption;if(!adoption)throw new Error('formal_adopted_scope_required');const adopted=q.authority().inspectRecordedDecision(adoption),adoptedScope={adoption,proposal:adopted.proposal,source:adopted.source.sourceUrl},candidate={...live.candidate,requirementsSha256:hash(canonical({issue:live.issue,adoptedScope}))},configBytes=await regular(entry.config.path),config=JSON.parse(configBytes.toString());if(hash(configBytes)!==entry.config.sha256||!['fixture','native_capture',undefined].includes(config.executionKind)||!Number.isSafeInteger(config.timeoutMs)||config.timeoutMs<1000||config.timeoutMs>900000)throw new Error('formal_executor_configuration_invalid');
    const fixed=published?.terminal?.result.fix,previousWork=published?.request.projectWork;
    const supplementVerification=fixed?.reviewFixRecord?.supplementVerification;
    let sourceEvidence=live.evidence;
@@ -584,7 +616,15 @@ export class FormalReviewControls{
     workflowReview={correctness:workflow.prompt('pr_review_correctness'),impact:workflow.prompt('pr_review_impact'),
       fact:workflow.prompt('finding_verification_fact'),verificationImpact:workflow.prompt('finding_verification_impact')};
    }
-   const project:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:join(directory,'project'),objects,candidate:{kind:'github-pr',repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target},...entry.repair,findings:[],authorization:{source:entry.issue.adjudication,allowRepair:true,allowReconcileEnded:false,maxRepairRounds:1}},workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{})}));
+   // Only the trusted catalog and the recorded project delegates can select this tool profile.
+   // Every subsequent effect still checks the live grants, adoption, stops, and exact candidate.
+   const projectFiles=!!workflowReview&&entry.repair.allowedPaths.length===0&&!scopeAuthority.controls.some(s=>['investment','implementation'].includes(s.control)&&s.state==='stopped')&&(['implement','test'] as const).every(action=>{
+     const recorded=scopeAuthority.requests.find(r=>r.proposalSha256===entry.authorization[action]);
+     if(!recorded?.applied||recorded.revoked)return false;
+     const p=q.authority().inspectRecordedDecision(entry.authorization[action]).proposal;
+     return p.kind==='delegate'&&p.projectFiles===true&&p.adoption===adoption&&p.actions.includes(action)&&Date.parse(p.expiresAt)>Date.now();
+   });
+   const project:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:join(directory,'project'),objects,candidate:{kind:'github-pr',repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target},...entry.repair,...(projectFiles?{projectFiles:true as const,formalProjectFileTools:projectFileMovesVersion}:{}),findings:[],authorization:{source:entry.issue.adjudication,allowRepair:true,allowReconcileEnded:false,maxRepairRounds:1}},workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{})}));
    const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{})};
    if(projectCombination)(await this.checkCombination(projectCombination))();
    const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined);return this.public(registered);
@@ -656,9 +696,9 @@ export class FormalReviewControls{
   for(const resource of (pending.stages[0]?.stage.resources??[]) as ResourceRequest[]){
    const id=resourceRequestHash(resource),resourceState=q.resources().preparedStatus(id);
    if(!resourceState||q.resources().settledOutcome(id))continue;
-   await resourceAction(q.directory,id,'lookup','background');
+   await resourceAction(q.directory,id,'lookup',resource.role);
    if(q.resources().currentHeldForCancellation(id,state.operation,resource.authorityIntent))
-    await resourceAction(q.directory,id,'record-result','background');
+    await resourceAction(q.directory,id,'record-result',resource.role);
   }
   if(pending.candidateMaterialCancelling){
    const {pr}=request.candidate,events=q.events(),source=events.source(pr);

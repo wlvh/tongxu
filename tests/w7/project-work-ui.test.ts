@@ -81,6 +81,22 @@ test('a stopped work offers only its exact unsent Issue revision closeout',async
   p.run('projectWorkData().detail.issueRevisionCloseout=null;renderProjectWork();');
   assert.equal(find(p.nodes.get('content'),'结清已停止的未发送修订'),undefined);
 });
+test('Issue review displays the execution kind and offers a new review after a mode switch',async()=>{
+ const p=await workPage(),item={...detail.draft,issueReviewRequired:true,issue:{...summary.issue,bodySha256:'a'.repeat(64),url:'https://github.com/fixture/repo1/issues/201'}};
+ const texts=(n:any):string=>[n.textContent,...(n.children??[]).map(texts)].join(' ');
+ const render=(issueReview:object)=>{
+   p.run('projectWorkData().selected='+JSON.stringify(item.id)+';projectWorkData().detail='+JSON.stringify({draft:item,issueAcceptancePlan:true,issueReview})+';projectWorkData().works='+JSON.stringify([summary])+";view='project-work';renderProjectWork();");
+   return p.nodes.get('content');
+ };
+ for(const executionKind of ['native_capture','fixture']){
+   const content=render({executionKind,state:'returned',approved:true});
+   assert.match(texts(content),executionKind==='fixture'?/协议样例已交换并通过/:/两家公司已对本版需求交换并通过/);
+   if(executionKind==='fixture')assert.doesNotMatch(texts(content),/两家公司已对本版需求交换并通过/);
+ }
+ const mismatch=render({executionKind:'fixture',state:'returned',approved:false,historicalApproval:true,requiredExecutionKind:'native_capture'});
+ assert.match(texts(mismatch),/协议样例已交换并通过/);assert.ok(find(mismatch,'对这版 Issue 发起双公司审查'));assert.equal(p.fetchCalls.length,0);
+});
+
 test('a historical combination review offers an explicit fresh review for the same tested candidate',async()=>{
   const p=await workPage();
   const H='a'.repeat(40),B='b'.repeat(40);

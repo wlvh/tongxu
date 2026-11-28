@@ -141,9 +141,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    }if(stage==='tongxu_repository_file'){const rejected=`);
  }
  if(fault==='project-development'){
-   const nativeSuppl={...proposal,goal:'Retain downloads for strictly less than 24 hours',acceptance:['No download at the exact boundary'],validation:{description:'Retention boundary',script:"import assert from 'node:assert/strict';import {downloadAvailableAt} from './src/normalize.mjs';assert.equal(downloadAvailableAt(0,86399999),true);assert.equal(downloadAvailableAt(0,86400000),false);"}};
+   const nativeSuppl={...proposal,goal:'Retain downloads for strictly less than 24 hours',acceptance:['No download at the exact boundary'],validation:{description:'Retention boundary',replaces:[],script:"import assert from 'node:assert/strict';import {downloadAvailableAt} from './src/normalize.mjs';assert.equal(downloadAvailableAt(0,86399999),true);assert.equal(downloadAvailableAt(0,86400000),false);"}};
    const reportQueue={...proposal,goal:'Expose whether a report was queued before download',acceptance:['The report queue marker is true'],validation:{
-     description:'Queued report marker',script:"import assert from 'node:assert/strict';import{reportQueued}from'./src/normalize.mjs';assert.equal(reportQueued,true);"}};
+     description:'Queued report marker',replaces:[],script:"import assert from 'node:assert/strict';import{reportQueued}from'./src/normalize.mjs';assert.equal(reportQueued,true);"}};
    const stage="if(stage==='tongxu_repository_file'&&context.issue.number===203&&context.userGoal==='Also add a retention deadline for the download.')";
    const shared="if(stage==='tongxu_repository_file'&&[202,203].includes(context.issue.number)&&context.userGoal==='Expose whether the report was queued before download.')";
    code=code.replace("if(stage==='tongxu_repository_file'){const rejected=",stage+'{finish({candidateH:context.source.H,decision:"confirmed",proposal:'+JSON.stringify(nativeSuppl)+'});return;}'+
@@ -184,6 +184,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  if(fault==='project-development')code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.material?.issue&&context.reviewedInputSha256){const lookup=context.material.integration&&context.peer===null;finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:lookup?'REWORK_REQUIRED':'PASS',report:'Explicit fixture review of the exact acceptance material.',findings:[],coverageGaps:lookup?['source:src/caller.mjs']:[],ownerQuestions:[]});return;}if(m.params.outputSchema.properties.title){finish({candidateH:context.head,title:'Add download expiry',report:'Track the specified availability deadline for completed downloads.'});return;}if(context.draft&&context.issue){finish({candidateH:context.draft.head,report:'From Downloads, open a result before the deadline, at the deadline and afterward. Check that expired results are refused.'});return;}if(mode==='host-unavailable'&&turn===1)");
  if(fault==='project-development')code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'&&context.request?.continuation?.amendment){if(!context.validationDefinition?.supplement)throw Error('fixture_original_supplement_required');const amend=context.request.continuation.supplement.text,repaired=amend==='Also mark corrected downloads.',shared=amend==='Expose whether the report was queued before download.';if(!repaired&&!shared&&amend!=='Also add a retention deadline for the download.')throw Error('fixture_original_supplement_required');args.text+='\\nexport function downloadAvailableAt(createdAt,now){return now>=createdAt && now-createdAt'+(repaired||shared||context.request.issue.number!==202||context.originalReport?'<':'<=')+'86400000;}\\n';if(repaired||shared)args.text+='export const correctedDownload=true;\\n';if(shared)args.text+='export const reportQueued=true;\\n';}stage=name;const serial=");
  if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){", "const initialB=context.request?.issue?.number===202&&context.request.continuation?.supplement.text==='Also add a retention deadline for the download.'&&!context.originalReport;if(initialB&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(initialB&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The unchanged candidate failed the new download requirement.'});return;}if(stage==='tongxu_read_file'){");
+ if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){readHash","if(context.request?.continuation?.supplement.text.startsWith('Confirm the existing marker')&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(context.request?.continuation?.supplement.text.startsWith('Confirm the existing marker')&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The existing export passed the new registered check.'});return;}if(stage==='tongxu_read_file'){readHash");
  if(fault==='literal-large'||fault==='validation-literal'){code=code.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){globalThis.literalBefore=v.text;");code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'){args.edits=[{oldText:globalThis.literalBefore.split('\\n// padding\\n')[0],newText:args.text.trimEnd()}];globalThis.literalBefore=args.text.trimEnd()+globalThis.literalBefore.slice(args.edits[0].oldText.length);delete args.text;}stage=name;const serial=");}
  if(readonlyFault){
   code=readonlyImplementationFixture(code,expiredRestart?'readonly-project-test':fault!,false,expiredRestart);
@@ -300,7 +301,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      if(!controls){
        const empty=await work.emptyCatalog();
        controls=await IssueImplementationControls.load(empty.path,empty.sha256,repo.fullName,readIssue,async()=>{});
-       controls.setIssueApproval((source,request)=>work.implementationIssueApproval(scope,source,request));
+       controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
        controls.onFinished(target=>work.onFinished(scope,target));
      }
      await controls.includeGenerated(work.catalogs(scope));
@@ -1444,6 +1445,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const laterId=randomUUID(),laterCompiled='supplement-'+laterId,laterText='Also mark corrected downloads.';
      const supplementReview=ProjectWork.prototype.supplementReview,begin=IssueImplementationControls.prototype.begin;
      t.mock.method(ProjectWork.prototype,'supplementReview',async function(this:ProjectWork,...args:Parameters<ProjectWork['supplementReview']>){
+       if(args[0].text.startsWith('Confirm the existing marker'))return {inputSha256:hash(args[0].text),reviewRun:reviewed.run,requirement:args[0].text,
+         acceptance:['Existing corrected marker is true'],validation:{description:'Check the existing export',script:"import assert from 'node:assert/strict';import {correctedDownload} from './src/normalize.mjs';assert.equal(correctedDownload,true);"},replies:[]};
        if(args[0].requestId!==laterCompiled)return supplementReview.apply(this,args);
        assert.deepEqual([args[0].H1,args[0].text,args[0].target],[result.H1,laterText,target]);
        return {inputSha256:hash(laterText),reviewRun:reviewed.run,requirement:laterText,acceptance:['The marker is exported.'],
@@ -1470,6 +1473,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(JSON.parse(await readFile(originals,'utf8')).length,2);
      assert.equal(await readFile(join(resultState.plan.operationRoot,'implementer','stdin.ndjson'),'utf8'),originalWire);
      assert.equal((await post('/api/project-work/'+b+'/explain',{H:finished.draft.delivery.H})).status,503);
+     const notes=[randomUUID(),randomUUID()];
+     for(const [index,note] of notes.entries())assert.equal((await post('/api/project-secretary/supplement',{conversationId,requestId:note,target,text:'Confirm the existing marker '+index})).status,202);
+     const progress=async()=>(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements;
+     await until(progress,rows=>rows.find((row:any)=>row.id===notes[0])?.original.successful);
+     await post('/api/project-secretary/continue-supplements',{target});
+     const settledNotes=await until(progress,rows=>rows.find((row:any)=>row.id===notes[1])?.original.successful);
+     for(const note of notes){const outcome=settledNotes.find((row:any)=>row.id===note).original;assert.equal(outcome.H1,null);assert.equal(outcome.coveringCandidate,latestReport.H1);}
      const explanation=await post('/api/project-work/'+b+'/explain',{H:latestReport.H1});assert.equal(explanation.status,202,JSON.stringify(explanation.value));
      const described=await until(()=>detail(b),value=>value.explanation?.state==='returned');
      assert.match(described.explanation.report,/tested download retention/);
@@ -2298,6 +2308,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        assert.equal(changed,true);const refused=q.issueImplementations().state(old.source,old.id),reject=audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_rejected').at(-1);assert.equal(reject.data.permanent,false);assert.equal(refused.readonlyFailure,null);const checks=audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_started').length;await get('/api/project-work/'+id);await get('/api/project-work/'+id);assert.equal(audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_started').length,checks);
      }
      const priorTest=readonlyTests?await endedTimeoutTest(old,t):null;
+     if(fault==='readonly-project-test'){
+       await git(f.objects,['-c','user.name=Fixture','-c','user.email=f@local','commit','--allow-empty','-m','default advances while old failure is retained']);
+       repository.defaultBranchRef.target.oid=await git(f.objects,['rev-parse','HEAD']);assert.notEqual(repository.defaultBranchRef.target.oid,H);
+     }
      if(expiredRestart){
        const route='/api/project-work/'+id,request=old.firstInputContinuation,op=old.plan.operationRoot;
        assert.ok(request);

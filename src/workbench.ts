@@ -262,7 +262,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const controls=await selected;
     if(p.projectWork){
       const work=await openProjectWork();
-      controls.setIssueApproval((source,request)=>work.implementationIssueApproval(scope,source,request));
+      controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
       controls.setSupplementReview((input,kind)=>work.supplementReview(input,kind),input=>work.supplementReviewState(input));
       controls.setEndedRepair(async(target,id,text,operation,onPublished)=>(await formalForSupplement(scope,target,id,text,operation,onPublished))?.endedRepair);
       await controls.includeGenerated(work.catalogs(scope));
@@ -596,10 +596,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             if(runtimeIdentity?.buildProofKind!=='tsc-complete-modules-v2'||!runtimeIdentity.emittedModulesSha256||
                runtimeIdentity.reproducedRuntimeFilesSha256!==runtimeIdentity.runtimeFilesSha256||
                !p.projectWork||!p.projectSecretary||!p.formalReview)return null;
-            const context=await projectPlan(selection);
-            if(context.selectedSourcesUnknown)return null;
-            const ref=context.plan.formalReview;if(!ref)return null;
-            const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed,dependencies?.formalSourceReader,()=>verifyProject(selection));
+            // Proof belongs to the installed Tongxu build. Keep the business project's
+            // selection and adoption separate from the catalog that attests that build.
+            const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(selection));
             const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256);
             return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
           });

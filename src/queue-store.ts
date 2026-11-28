@@ -65,6 +65,7 @@ import {LocalScopeControls} from './scope-controls.js';
 import {DeliveryRecords} from './delivery-store.js';
 import {DeliveryValidationRecords} from './delivery-validation-store.js';
 import {DeliveryAssessmentRecords} from './delivery-assessment-store.js';
+import {inspectIntegrationAcceptance} from './coding-workflow-source.js';
 import { inspectRolePrompt } from './role-prompts.js';
 import { currentEventSource,effectiveEventCandidate,storedEventMaterial } from './event-gates.js';
 import {DeliveryWorkbenchRecords} from './delivery-workbench-store.js';
@@ -1885,7 +1886,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if ((this.db.prepare('SELECT COUNT(*) AS n FROM claims').get() as Row).n >= seats) throw new Error('reception_seats_full');
       const generation = (this.db.prepare('SELECT COALESCE(MAX(generation),0) AS n FROM operations WHERE target=?').get(op.target) as Row).n + 1;
       for (const bytes of [fixed.plan, fixed.input, fixed.system]) this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(bytes), bytes);
-      if(fixed.promptAssembly){const assembly=JSON.parse(fixed.promptAssembly.toString());inspectRolePrompt(assembly,'receiver');if(assembly.system!==fixed.system.toString()||JSON.parse(fixed.input.toString()).binding.promptAssemblySha256!==hash(fixed.promptAssembly))throw new Error('receiver_prompt_assembly_binding_mismatch');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(fixed.promptAssembly),fixed.promptAssembly);}
+      const receiverPlan=JSON.parse(fixed.plan.toString());
+      if(receiverPlan.workflowRevision&&!fixed.promptAssembly)throw new Error('receiver_frozen_workflow_required');
+      if(fixed.promptAssembly){const assembly=JSON.parse(fixed.promptAssembly.toString());
+        if(receiverPlan.workflowRevision!==undefined||receiverPlan.workflowPrompt!==undefined){
+          inspectIntegrationAcceptance(assembly);
+          if(receiverPlan.workflowRevision!==assembly.revision||canonical(receiverPlan.workflowPrompt)!==canonical(assembly))throw new Error('receiver_workflow_prompt_changed');
+        }else inspectRolePrompt(assembly,'receiver');
+        if(assembly.system!==fixed.system.toString()||JSON.parse(fixed.input.toString()).binding.promptAssemblySha256!==hash(fixed.promptAssembly))throw new Error('receiver_prompt_assembly_binding_mismatch');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(fixed.promptAssembly),fixed.promptAssembly);}
       const composition=parse(this.packet(op.packet),'summary').composition as Composition|undefined;
       if(composition){this.requireCompositionMode();const input=JSON.parse(fixed.input.toString());if(input.binding.subjectSha256!==composition.sha256||canonical(input.binding.subject)!==canonical(composition.subject)||canonical(input.data.evidence.composition)!==canonical(composition))throw new Error('receiver_composition_input_mismatch');}
       const correction=parse(this.packet(op.packet),'summary').correction;

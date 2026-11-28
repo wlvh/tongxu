@@ -948,13 +948,13 @@ test('generated V5 implementation preserves an unsent request when approval disa
  const readReview=async (_scope:ProjectChatScope,_draft:unknown,bind?:(approval:IssueReviewApproval)=>void)=>{
    assertApprovalOriginal();
    bind?.({sha256:entry.issueReviewSha256,assertCurrent:assertApprovalOriginal});
-   return {state:'returned',approved:true,issueBodySha256:bodySha256};
+   return {state:'returned',approved:true,executionKind:'fixture',issueBodySha256:bodySha256};
  };
  t.mock.method(product as unknown as {issueReviewState:typeof readReview},'issueReviewState',readReview);
  controls.onFinished(target=>product.onFinished(projectScope,target));
- controls.setIssueApproval(async (actual,request)=>{
+ controls.setIssueApproval(async (actual,request,kind)=>{
    assert.equal(request.issueReviewSha256,entry.issueReviewSha256);
-   const check=await product.implementationIssueApproval(projectScope,actual,request);
+   const check=await product.implementationIssueApproval(projectScope,actual,request,kind);
    if(withdrawAfterApproval)withdrawDuringRefresh=true;
    return check;
  });

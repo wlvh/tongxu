@@ -60,16 +60,6 @@ test('published repair planning reads the tested Git successor and retains the o
    publicationSha256:'c'.repeat(64),fixSha256:'d'.repeat(64),testPlans:[],protectedPaths:[],image:'sha256:'+'e'.repeat(64),
    contract:'Verified repair contract',revisions:[{requirement:'Keep A working',acceptance:['A test remains applicable']}]};
  const ended={operation:'formal-original',round:1,H:H1,sessionId:'original-writer',report:{decision:'repaired'},published};
- const controls={supplementSource:async()=>({ready:true,root:{issue:issue.number},rootRequest:{issue:{bodySha256:hash(issue.body)}},
-   entry:{id:'A',repository:'fixture/project',projectFiles:true,workRequestId:target.requestId},latest:{result:{H1:H0},plan:{workspace:repo}},request:{workflowPrompt:{}}}),
-   generated:new Map([['A',{}]]),read:async()=>issue,checkEndedRepair:async(_target:unknown,_id:string,_text:string,H:string)=>assert.equal(H,H1)};
- const plan=await IssueImplementationControls.prototype.supplementPlanningInput.call(controls as any,target,id,'late change',ended);
- assert.equal(plan.input.requestId,'supplement-'+id);assert.equal(plan.input.H1,H1);
- assert.equal(plan.input.formalBase,hash(canonical(published)));
- assert.equal(await git(plan.source.path,['show',plan.source.H+':sample.txt']),'actual formal repair');
- assert.match(plan.issue.body,/Original adopted issue[\s\S]*Verified repair contract[\s\S]*A test remains applicable/);
- await assert.rejects(IssueImplementationControls.prototype.supplementPlanningInput.call(controls as any,target,id,'late change',
-   {...ended,published:{...published,previousH:'0'.repeat(40)}}),/formal_repair_supplement_current_base_required/);
  const ordinary=join(repo,'ordinary-plan.json'),formal=join(repo,'formal-plan.json');
  const executor={kind:'docker',image:'fixture/current',node:'/usr/bin/node',client:'/fixture/docker',endpoint:'unix:///fixture/docker.sock'};
  const oldTest={id:'work-acceptance',argv:[executor.node,'--test','old.mjs'],timeoutMs:30000};
@@ -78,10 +68,31 @@ test('published repair planning reads the tested Git successor and retains the o
  const original={testPlan:ordinary,testPlanSha256:hash(oldBytes)},writePlan=async(config:unknown)=>{
    const bytes=canonical(config);await writeFile(formal,bytes);return {...published,testPlans:[{path:formal,sha256:hash(bytes)}]};
  };
+ const criteria={goal:issue.body,acceptance:['A works'],tools:new Map([['work-acceptance',{requirement:issue.body,acceptance:['A works']}]])};
+ const controls={supplementSource:async()=>({ready:true,criteria,root:{issue:issue.number},rootRequest:{issue:{bodySha256:hash(issue.body)}},
+   entry:{id:'A',repository:'fixture/project',projectFiles:true,workRequestId:target.requestId},latest:{result:{status:'completed',H1:H0},plan:{workspace:repo}},request:{workflowPrompt:{},workspaceRequest:original}}),
+   generated:new Map([['A',{}]]),read:async()=>issue,checkEndedRepair:async(_target:unknown,_id:string,_text:string,H:string)=>assert.equal(H,H1)};
+ const plan=await IssueImplementationControls.prototype.supplementPlanningInput.call(controls as any,target,id,'late change',ended);
+ assert.equal(plan.input.requestId,'supplement-'+id);assert.equal(plan.input.H1,H1);
+ assert.equal(plan.input.formalBase,hash(canonical(published)));
+ assert.deepEqual(plan.previousValidations?.definitions,[{ref:'work-acceptance@'+hash(canonical(oldTest)),requirement:issue.body,acceptance:['A works']}]);
+ assert.equal(await git(plan.source.path,['show',plan.source.H+':sample.txt']),'actual formal repair');
+ assert.match(plan.issue.body,/Original adopted issue[\s\S]*Verified repair contract[\s\S]*A test remains applicable/);
+ await assert.rejects(IssueImplementationControls.prototype.supplementPlanningInput.call(controls as any,target,id,'late change',
+   {...ended,published:{...published,previousH:'0'.repeat(40)}}),/formal_repair_supplement_current_base_required/);
  const proof=await writePlan({schemaVersion:2,executor,tools:[fixedTest]});
  const amendment={inputSha256:'f'.repeat(64),reviewRun:'a'.repeat(64),validation:{description:'late check',script:'0'},requirement:'late change',acceptance:['late check runs'],replies:[]};
  const merged=JSON.parse(await supplementTestPlan(original,amendment,proof));
  assert.deepEqual(merged.tools.slice(0,2),[oldTest,fixedTest]);assert.equal(merged.executor.image,published.image);assert.equal(merged.tools.length,3);
+ const replaces=[{ref:'work-acceptance@'+hash(canonical(oldTest)),retired:'The deadline is 24 hours',retained:['A works']}];
+ const revision={...amendment,validation:{...amendment.validation,replaces}};
+ const replacement=JSON.parse(await supplementTestPlan(original,revision,proof));
+ assert.deepEqual(replacement.tools.map((t:any)=>t.id),[fixedTest.id,'supplement-'+amendment.inputSha256.slice(0,20)]);
+ assert.equal(await readFile(ordinary,'utf8'),oldBytes);
+ await assert.rejects(supplementTestPlan(original,{...revision,validation:{...revision.validation,replaces:[{...replaces[0]!,ref:'work-acceptance@'+'0'.repeat(64)}]}}),/replacement_changed/);
+ const stillRequired=await writePlan({schemaVersion:2,executor,tools:[oldTest]});
+ await assert.rejects(supplementTestPlan(original,revision,stillRequired),/test_still_required/);
+ await assert.rejects(supplementTestPlan(original,revision,undefined,stillRequired.testPlans),/test_still_required/);
  const changed=await writePlan({schemaVersion:2,executor:{...executor,endpoint:'unix:///different.sock'},tools:[fixedTest]});
  await assert.rejects(supplementTestPlan(original,amendment,changed),/formal_repair_supplement_test_config_changed/);
  await assert.rejects(supplementTestPlan(original,amendment,proof),/formal_repair_supplement_evidence_missing/);

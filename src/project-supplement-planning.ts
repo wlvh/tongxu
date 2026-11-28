@@ -1,3 +1,4 @@
+import type {WorkValidation,PreviousValidations} from './project-work-contract.js';
 import {join} from 'node:path';
 import {readdir} from 'node:fs/promises';
 import {canonical} from './comparison.js';
@@ -16,7 +17,7 @@ import type {BoundedCodexSession} from './repair-native.js';
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
 
 export type SupplementPlanningSource={
-  input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt:CodingWorkflowPrompt;
+  previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt:CodingWorkflowPrompt;
 };
 export function supplementPlanningDirectory(root:string,input:SupplementReviewInput){
   if(!/^supplement-[a-f0-9-]{36}$/.test(input.requestId)||input.formalBase!==undefined&&!/^[a-f0-9]{64}$/.test(input.formalBase))
@@ -51,8 +52,14 @@ async function unsentPreparation(path:string,verification:DockerConfig){
       processState(process.pid)==='ended'&&await exists(stdin)&&(Number.isInteger(exit.code)||typeof exit.signal==='string');
   }catch{return false;}
 }
-const reviewedMaterial=(source:SupplementPlanningSource,proposal:{goal:string;acceptance:string[];validation:{description:string;script:string}})=>{
-  const revision={input:source.input,requirement:proposal.goal,acceptance:proposal.acceptance,validation:proposal.validation};
+const reviewedMaterial=async(directory:string,source:SupplementPlanningSource,proposal:{goal:string;acceptance:string[];validation:WorkValidation})=>{
+  if(source.previousValidations){
+    const actual=JSON.parse((await regular(join(directory,'input.json'),512*1024)).toString());
+    if(canonical(actual.previousValidations)!==canonical(source.previousValidations)||canonical(actual.issue)!==canonical(source.issue)||
+       actual.userGoal!==source.input.text||canonical(actual.workflowPrompt)!==canonical(source.workflowPrompt))throw new Error('project_supplement_review_binding_changed');
+  }
+  if(proposal.validation.replaces?.some(change=>!source.previousValidations?.definitions.some(def=>def.ref===change.ref)))throw new Error('project_supplement_validation_replacement_changed');
+  const revision={input:source.input,...(source.previousValidations?{previousValidations:source.previousValidations}:{}),requirement:proposal.goal,acceptance:proposal.acceptance,validation:proposal.validation};
   const body=source.issue.body+'\n\n## 追加要求和验收版本\n\n'+canonical(revision);
   return {revision,material:{work:source.input.target.source,repository:source.input.repository,head:source.input.H1,goal:source.input.text,
     issue:{number:source.issue.number,body,bodySha256:hash(body),url:source.issue.url}}};
@@ -68,7 +75,7 @@ async function readPlanning(root:string,input:SupplementReviewInput,verification
     return {state:retry?'ready_to_retry' as const:'pending_or_unknown' as const};
   }
   if(!proposal.ready||proposal.validationProblem)return {state:'awaiting_requirements' as const};
-  const {revision,material}=reviewedMaterial(request,proposal.proposal);
+  const {revision,material}=await reviewedMaterial(preparation.path,request,proposal.proposal);
   const review=await readProjectIssueReview(join(directory,'review'),material);
   if(review?.state!=='returned')return {state:await exists(join(directory,'review'))?'pending_or_unknown' as const:'ready_to_retry' as const};
   return {state:'returned' as const,revision,material,review};
@@ -95,18 +102,25 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
   const directory=supplementPlanningDirectory(root,source.input);
   return withQueueRepairLock(join(root,'supplement-planning'),source.input.requestId.slice('supplement-'.length),async()=>{
     await check();await privateDirectory(directory,!await exists(directory));
-    await writeFixed(join(directory,'request.json'),canonical(source));
+    const path=join(directory,'request.json');
+    if(await exists(path)){
+      const saved=JSON.parse((await regular(path,1024*1024)).toString());
+      if(!Object.hasOwn(saved,'previousValidations')){const {previousValidations:_,...legacy}=source;source=legacy;}
+    }
+    await writeFixed(path,canonical(source));
     if(await exists(join(directory,'review')))return {state:'pending_or_unknown'};
     const previous=await preparationAttempt(directory);
-    let prepared=await readWorkProposal(previous.path,source.source).catch(()=>null);
+    let preparedDirectory=previous.path;
+    let prepared=await readWorkProposal(preparedDirectory,source.source).catch(()=>null);
     if(!prepared){
       if(!await unsentPreparation(previous.path,verification))throw new Error('project_supplement_original_preparation_unknown');
       const attempt=previous.attempt?join(directory,'preparation-'+(previous.attempt+1)):previous.path;
+      preparedDirectory=attempt;
       prepared=await prepareWorkProposal({source:source.source,issue:source.issue,goal:source.input.text,directory:attempt,
-        config,verification,check,stopped,onSession,workflowPrompt:source.workflowPrompt});
+        config,verification,check,stopped,onSession,workflowPrompt:source.workflowPrompt,previousValidations:source.previousValidations});
     }
     if(!prepared.ready||prepared.validationProblem)return {state:'awaiting_requirements'};
-    const {material}=reviewedMaterial(source,prepared.proposal);
+    const {material}=await reviewedMaterial(preparedDirectory,source,prepared.proposal);
     await runProjectIssueReview(join(directory,'review'),material,peer,config,check,admit,onSession,onPeer);
     return {state:'returned'};
   });

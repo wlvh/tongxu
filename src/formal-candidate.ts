@@ -110,18 +110,18 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
       candidateMaterialOnly:true,candidateVerificationDirectory:output,...(replacement?{candidateReplacement:replacement}:{})};
     operation=records.register('cv-'+identity,item,request).operation;
    }
-   const source=records.currentSource(records.state(operation!).item),adoption=q.authority().forScope(source.context.scope.id,{item:source.item,target:c.target}).currentAdoption;if(adoption!==previous.request.material.adoptedScope.adoption)throw new Error('formal_next_adopted_scope_changed');const scopeBody=(q.authority().inspectRecordedDecision(adoption).proposal as Row).body,intent='fc-'+hash(operation!).slice(0,48),action={schemaVersion:1 as const,scopeId:context.scope.id,scopeVersion:context.scope.version,scopeBodySha256:hash(canonical(scopeBody)),repository:c.repository,target:c.target,action:'test' as const,item:source.item,candidate:{H:c.H,B:c.B,subjectSha256:null},paths:entry.repair.materialPaths,resourceRefs:entry.budgets.filter(b=>b.phase==='candidate').map(b=>b.resourceRef),payloadSha256:hash(planBytes),formalWorkSha256:workSha256};
+   const source=records.currentSource(records.state(operation!).item),adoption=q.authority().forScope(source.context.scope.id,{item:source.item,target:c.target}).currentAdoption;if(adoption!==previous.request.material.adoptedScope.adoption)throw new Error('formal_next_adopted_scope_changed');const scopeBody=(q.authority().inspectRecordedDecision(adoption).proposal as Row).body,intent='fc-'+hash(operation!).slice(0,48),action={schemaVersion:1 as const,scopeId:context.scope.id,scopeVersion:context.scope.version,scopeBodySha256:hash(canonical(scopeBody)),repository:c.repository,target:c.target,action:'test' as const,item:source.item,candidate:{H:c.H,B:c.B,subjectSha256:null},paths:previous.request.project.projectFiles?[]:entry.repair.materialPaths,...(previous.request.project.projectFiles?{projectFiles:true as const}:{}),resourceRefs:entry.budgets.filter(b=>b.phase==='candidate').map(b=>b.resourceRef),payloadSha256:hash(planBytes),formalWorkSha256:workSha256};
    assertCurrent();
-   q.authority().reserveAction(intent,action,'background',entry.authorization.test,observations);const resources:ResourceRequest[]=entry.budgets.filter(b=>b.phase==='candidate').map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:c.repository,operation:operation!,authorityIntent:intent,role:'background',actionSha256:hash(canonical(action))}));
-   stage={key:'round-'+(previous.request.round+1)+'/test-1',role:'test',candidate,inputSha256:hash(bundle.bytes),systemSha256:hash('existing fixed W2 verifier; no model'),materialSha256:hash(bundle.bytes),actorRole:'background',directory:output,authorityIntent:intent,budgetIntent:intent,action,authorization:entry.authorization.test,resources};records.prepareStage(operation!,stage);
+   const actorRole=action.projectFiles?'implementer':'background';q.authority().reserveAction(intent,action,actorRole,entry.authorization.test,observations);const resources:ResourceRequest[]=entry.budgets.filter(b=>b.phase==='candidate').map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:c.repository,operation:operation!,authorityIntent:intent,role:actorRole,actionSha256:hash(canonical(action))}));
+   stage={key:'round-'+(previous.request.round+1)+'/test-1',role:'test',candidate,inputSha256:hash(bundle.bytes),systemSha256:hash('existing fixed W2 verifier; no model'),materialSha256:hash(bundle.bytes),actorRole,directory:output,authorityIntent:intent,budgetIntent:intent,action,authorization:entry.authorization.test,resources};records.prepareStage(operation!,stage);
    await checkResources(stage);
   };
   const checkResources=async(stage:FormalStage)=>{
    for(const r of stage.resources){
-    const s=q.resources().preparedStatus(resourceRequestHash(r))??await prepareResourceRequest(q.directory,Buffer.from(canonical(r)),'background');
+    const s=q.resources().preparedStatus(resourceRequestHash(r))??await prepareResourceRequest(q.directory,Buffer.from(canonical(r)),r.role);
     assertCurrent();
-    if(s.state==='prepared_not_sent')await resourceAction(q.directory,s.id,'claim','background');
-    else await resourceAction(q.directory,s.id,'lookup','background');
+    if(s.state==='prepared_not_sent')await resourceAction(q.directory,s.id,'claim',r.role);
+    else await resourceAction(q.directory,s.id,'lookup',r.role);
    }
    records.checkStage(operation!,stage.key,observations);
   };
@@ -139,7 +139,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
      completeCapture:true,executionKind:previous.request.executionKind},{'verification.json':reportBytes,'manifest.json':bundle.bytes});
    records.completeResourcePhase(operation,stage.budgetIntent);
    for(const r of stage.resources)if(!q.resources().settledOutcome(resourceRequestHash(r)))
-    await resourceAction(q.directory,resourceRequestHash(r),'record-result','background');
+    await resourceAction(q.directory,resourceRequestHash(r),'record-result',r.role);
    const imported=q.importFormalCandidate(packet,operation,{status:'candidate_material_recorded',candidate,...reportResult});
    return {item:imported.item,operation,reportSha256:packet.reportHash};
   };

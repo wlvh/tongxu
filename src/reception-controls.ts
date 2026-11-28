@@ -7,7 +7,7 @@ import {hash} from './snapshot.js';
 import {regular} from './repair-workspace.js';
 import {exactKeys,isAuthorityDigest,scopeBodyHash,type ActionRequest} from './authority-contract.js';
 import {messageId,messagePath} from './message-contract.js';
-import {parseReceiverPlan,runReception,reconcileReception,type ReceiverPlan} from './receiver.js';
+import {freezeReceiverWorkflow,parseReceiverPlan,runReception,reconcileReception,type ReceiverPlan} from './receiver.js';
 import {sourceTick} from './event-tick.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest} from './resource-claims.js';
@@ -70,14 +70,14 @@ export class ReceptionControls{
       const current=q.receiverState(begun.operation);if(current.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');if(current.receiver)return await reconcileReception(f.source.store,begun.operation);q.evaluate(begun.operation);
       const requests:ResourceRequest[]=f.entry.budgets.map(b=>({schemaVersion:1,ledgerId:b.ledgerId,repository:candidate.repository,operation:begun.operation,authorityIntent:intent,resourceRef:b.resourceRef,unit:b.unit,quantity:b.quantity,role:'receiver',actionSha256:hash(canonical(action))}));
       const base:ReceiverPlan={...f.plan,governance:{authorityIntent:intent,resourceRequests:requests.map(resourceRequestHash)}},planPath=join(f.source.store,'normal-reception-'+begun.operation+'.json');
-      const validateFixed=(bytes:Buffer)=>{const saved=parseReceiverPlan(bytes),{ai:oldAI,...oldBase}=saved,{ai:templateAI,...expected}=base;if(canonical(oldBase)!==canonical(expected))throw new Error('reception_original_plan_changed');};
+      const validateFixed=(bytes:Buffer)=>{const saved=parseReceiverPlan(bytes),{ai:oldAI,workflowRevision:oldRevision,workflowPrompt:oldPrompt,...oldBase}=saved,{ai:templateAI,workflowRevision:templateRevision,workflowPrompt:templatePrompt,...expected}=base;if(canonical(oldBase)!==canonical(expected)||oldRevision&&!oldPrompt)throw new Error('reception_original_plan_changed');};
       let bytes=q.receiverPreparedPlan(begun.operation),file:Buffer|undefined;
       try{file=await regular(planPath);}catch(error:any){if(error.code!=='ENOENT')throw error;}
       if(bytes){validateFixed(bytes);if(file&&hash(file)!==hash(bytes))throw new Error('reception_original_plan_changed');}
       else{
         if(file)throw new Error('reception_original_plan_binding_missing');
         const capture=()=>{const selected=captureRoleAI(['receiver'],candidate.repository);if(!selected.receiver)return undefined;const snapshot=currentAIPreferences(['receiver'])!,scope=snapshot.scope;return {revision:snapshot.revision,scope:{account:{id:scope.account.id},repository:{id:scope.repository.id,nodeId:scope.repository.nodeId,fullName:scope.repository.fullName}},roles:{receiver:selected.receiver}};};
-        const ai=this.readPreferences?withAIPreferences(this.readPreferences(),capture):capture(),plan={...base,...(ai?{ai}:{})};bytes=Buffer.from(canonical(plan));parseReceiverPlan(bytes);
+        const ai=this.readPreferences?withAIPreferences(this.readPreferences(),capture):capture(),plan=await freezeReceiverWorkflow({...base,...(ai?{ai}:{})},q,expectedPacket);bytes=Buffer.from(canonical(plan));parseReceiverPlan(bytes);
       }
       a.enableGovernedReceiver();
       for(const request of requests)await prepareResourceRequest(f.source.store,Buffer.from(canonical(request)),'receiver');

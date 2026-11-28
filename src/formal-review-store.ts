@@ -519,6 +519,12 @@ export class FormalReviews{
   prepareStage(id:string,stage:FormalStage){return this.transaction(()=>{
     this.mode();validateFormalCandidate(stage.candidate);if(!exactKeys(stage,['key','role','candidate','inputSha256','systemSha256','materialSha256','actorRole','directory','authorityIntent','budgetIntent','action','authorization','resources'])||!/^round-[1-9]\d*\/(?:review|refutation-review|fact|(?:synthesis|fact|impact)-[0-3]|(?:correctness|impact)-(?:initial|exchange|final|material-[1-9]\d*)|test-[1-9]\d*|fix(?:-supplement)?)$/.test(stage.key)||!isAuthorityDigest(stage.inputSha256)||!isAuthorityDigest(stage.systemSha256)||!isAuthorityDigest(stage.materialSha256)||!['background','receiver','implementer'].includes(stage.actorRole)||!isAuthorityDigest(stage.action.formalWorkSha256)||!['reviewer','verifier_fact','verifier_impact','test','fix'].includes(stage.role)||!Array.isArray(stage.resources)||stage.resources.length>16||stage.resources.some(r=>r.operation!==id||r.authorityIntent!==stage.budgetIntent||r.actionSha256!==hash(canonical(stage.action))))throw new Error('formal_stage_binding_invalid');
     const f=this.fixed(id);
+    if(stage.action.projectFiles&&(!f.request.workflowReview||!f.request.project.projectFiles||stage.actorRole!=='implementer'||
+       !sameFormalCandidate(stage.candidate,f.request.candidate)||stage.action.item!==f.request.item||stage.action.repository!==stage.candidate.repository||
+       stage.action.target!==stage.candidate.target||stage.action.candidate?.H!==stage.candidate.H||stage.action.candidate.B!==stage.candidate.B||
+       stage.resources.some(r=>r.role!==stage.actorRole)||
+       !(stage.role==='fix'&&stage.action.action==='implement'&&stage.authorization===f.request.authorization.implement||
+         f.request.candidateMaterialOnly&&stage.role==='test'&&stage.action.action==='test'&&stage.authorization===f.request.authorization.test)))throw new Error('formal_project_delegation_required');
     if(!f.request.workflowReview&&/\/(?:fix-supplement|fact-[0-3]|(?:correctness|impact)-(?:initial|exchange|final|material-[1-9]\d*))$/.test(stage.key))throw new Error('formal_stage_binding_invalid');
     if(f.request.workflowReview&&!stage.key.startsWith('round-'+this.executionRound(f)+'/'))throw new Error('formal_original_round_replaced');
     const old=f.events.find(e=>e.kind==='formal_review_stage_prepared'&&e.data.stage.key===stage.key);if(old){if(canonical(old.data.stage)!==canonical(stage))throw new Error('formal_stage_input_is_fixed');return this.stage(id,stage.key);}

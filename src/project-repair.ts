@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { hash, privateDirectory } from './snapshot.js';
 import { save } from './live-process.js';
-import { git, gitReadOnly, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, projectWorkspaceFileLimit, type Grant, type Tree } from './repair-workspace.js';
+import { git, gitReadOnly, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, projectFileMovesVersion, projectWorkspaceFileLimit, type Grant, type Tree } from './repair-workspace.js';
 import { parsePlan, fingerprint } from './verification.js';
 import { validateDependencies, dependencyDigest } from './sandbox.js';
 import { DockerRuntime, reconcileDocker,type DockerStartGate } from './docker-sandbox.js';
@@ -33,6 +33,7 @@ export type ProjectRequest = {
   queueOperation?: ProjectContract['queueOperation'];
   materialView?: 'selected_files';
   projectFiles?:true;
+  formalProjectFileTools?:typeof projectFileMovesVersion;
 };
 export function validateProjectContract(p: ProjectContract, grant: Grant) {
   if(p.materialView!==undefined&&p.materialView!=='selected_files')throw new Error('invalid_project_material_view');
@@ -41,7 +42,8 @@ export function validateProjectContract(p: ProjectContract, grant: Grant) {
   if(p.projectFiles!==undefined&&(p.projectFiles!==true||p.materialView||p.priorReview||p.queueOperation||
     !grant.projectFiles||!Array.isArray(grant.allowedPaths)||grant.allowedPaths.length||canonical(grant.projectFiles.protectedPaths)!==canonical(p.protectedPaths)))throw new Error('invalid_project_file_scope');
   if(!p.projectFiles&&grant.projectFiles)throw new Error('invalid_project_file_scope');
-  if (!paths(p.materialPaths, 64) || !paths(p.protectedPaths, 128) || (!p.projectFiles&&!paths(grant.allowedPaths, 32)) || grant.profile !== 'project-v1' || JSON.stringify(grant.materialPaths) !== JSON.stringify(p.materialPaths) || grant.allowedPaths.some(x => !p.materialPaths.includes(x) || p.protectedPaths.includes(x)) || typeof p.contract !== 'string' || !p.contract.trim() || p.contract.length > 16000 || !digest.test(p.testPlanSha256) || p.dependencyHash !== null && !digest.test(p.dependencyHash)) throw new Error('invalid_project_repair_scope');
+  const validProtection=Array.isArray(p.protectedPaths)&&(p.protectedPaths.length===0||paths(p.protectedPaths,128));
+  if (!paths(p.materialPaths, 64) || !validProtection || (!p.projectFiles&&!paths(grant.allowedPaths, 32)) || grant.profile !== 'project-v1' || JSON.stringify(grant.materialPaths) !== JSON.stringify(p.materialPaths) || grant.allowedPaths.some(x => !p.materialPaths.includes(x) || p.protectedPaths.includes(x)) || typeof p.contract !== 'string' || !p.contract.trim() || p.contract.length > 16000 || !digest.test(p.testPlanSha256) || p.dependencyHash !== null && !digest.test(p.dependencyHash)) throw new Error('invalid_project_repair_scope');
   if (!Array.isArray(p.generatedDirectories) || p.generatedDirectories.length > 16 || p.generatedDirectories.some(x => !relative(x) || p.generatedDirectories.some(y => y !== x && (x.startsWith(y + '/') || y.startsWith(x + '/')))) || new Set(p.generatedDirectories).size !== p.generatedDirectories.length) throw new Error('invalid_project_output_directories');
   if (p.priorReview && (!digest.test(p.priorReview.bindingHash) || !digest.test(p.priorReview.inputSha256) || typeof p.priorReview.report !== 'string' || Buffer.byteLength(JSON.stringify(p.priorReview)) > 192 * 1024)) throw new Error('invalid_project_prior_review');
   if (p.queueOperation && (resolve(p.queueOperation.store) !== p.queueOperation.store || (p.queueOperation.sourceReviewOperation??p.queueOperation.operation) !== p.priorReview?.operation || (p.queueOperation.sourceReviewOperation!==undefined||p.queueOperation.memberReturnSha256!==undefined||p.priorReview?.integrationMember!==undefined)&&(!/^[a-f0-9-]{36}$/.test(p.queueOperation.sourceReviewOperation??'')||!digest.test(p.queueOperation.memberReturnSha256??'')||!p.priorReview?.integrationMember))) throw new Error('invalid_project_queue_binding');
@@ -128,10 +130,14 @@ export function needsProjectReviewBindingSupplement(previousInput: string, candi
   if (!b || b.kind !== 'host-observed-candidate-test-binding' || b.schemaVersion !== 1 || !isDeepStrictEqual(b.candidate, candidate) || !commit.test(b.candidateTree) || b.candidateTree !== b.testedTree) throw new Error('previous_review_test_binding_invalid');
   return false;
 }
-export async function prepareProjectRepair(configPath: string, requestPath: string, root: string, implementationOnlyZeroRounds = false) {
+export async function prepareProjectRepair(configPath: string, requestPath: string, root: string, purpose:boolean|'formal-project-fix' = false) {
   const configBytes = await regular(configPath), config = JSON.parse(configBytes.toString()) as RepairConfig;
   const requestBytes = await regular(requestPath), r = JSON.parse(requestBytes.toString()) as ProjectRequest;
   if (r.executionRoot !== root || resolve(root) !== root) throw new Error('project_execution_root_changed');
+  const formalProject=purpose==='formal-project-fix'&&r.formalProjectFileTools===projectFileMovesVersion&&r.candidate?.kind==='github-pr'&&r.authorization?.maxRepairRounds===1;
+  if(r.formalProjectFileTools!==undefined&&(!formalProject||r.projectFiles!==true))throw new Error('invalid_formal_project_file_scope');
+  if(r.projectFiles!==undefined&&(r.projectFiles!==true||purpose!==true&&!formalProject||r.findings?.length!==0))throw new Error('project_file_scope_requires_issue_implementation');
+  if(purpose===false&&r.protectedPaths?.length===0)throw new Error('invalid_project_repair_scope');
   if (await exists(root)) {
     await privateDirectory(root, false);
     if (hash(await regular(join(root, 'config.json'))) !== hash(configBytes) || hash(await regular(join(root, 'request.json'))) !== hash(requestBytes)) throw new Error('project_preparation_input_changed');
@@ -140,9 +146,8 @@ export async function prepareProjectRepair(configPath: string, requestPath: stri
     return { plan: join(root, 'plan.json'), operation: join(root, 'operation'), candidate: plan.candidate, sourceCandidate: plan.project!.sourceCandidate };
   }
   if (r.schemaVersion !== 1 || r.kind !== 'tongxu-project-repair-request' || !r.candidate || typeof r.objects !== 'string' || resolve(r.objects) !== r.objects || await realpath(r.objects) !== r.objects || typeof r.demonstrationFixture !== 'boolean' || !Array.isArray(r.findings) || r.findings.length > 10 || r.findings.some(x => typeof x.id !== 'string' || !x.id || typeof x.description !== 'string' || !x.description.trim())) throw new Error('invalid_project_repair_request');
-  if(r.projectFiles!==undefined&&(r.projectFiles!==true||!implementationOnlyZeroRounds||r.findings.length))throw new Error('project_file_scope_requires_issue_implementation');
   const a = r.authorization;
-  if (!a || typeof a.source !== 'string' || !a.source.trim() || typeof a.allowRepair !== 'boolean' || typeof a.allowReconcileEnded !== 'boolean' || !Number.isInteger(a.maxRepairRounds) || a.maxRepairRounds < (implementationOnlyZeroRounds&&r.findings.length===0?0:1) || a.maxRepairRounds > 3) throw new Error('project_authorization_required');
+  if (!a || typeof a.source !== 'string' || !a.source.trim() || typeof a.allowRepair !== 'boolean' || typeof a.allowReconcileEnded !== 'boolean' || !Number.isInteger(a.maxRepairRounds) || a.maxRepairRounds < (purpose===true&&r.findings.length===0?0:1) || a.maxRepairRounds > 3) throw new Error('project_authorization_required');
   const testBytes = await regular(r.testPlan); if (hash(testBytes) !== r.testPlanSha256) throw new Error('project_test_plan_changed');
   const test = parsePlan(JSON.parse(testBytes.toString()));
   if (test.schemaVersion !== 2 || !test.executor) throw new Error('project_test_requires_registered_docker');

@@ -7,7 +7,7 @@ import {runInNewContext} from 'node:vm';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
-import {formalFixture,assertUnclaimedCapabilityTimeout,assertFormalImpactRevoked} from '../w5/formal-round-fixture.js';
+import {ended,formalFixture,assertUnclaimedCapabilityTimeout,assertFormalImpactRevoked} from '../w5/formal-round-fixture.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {hash} from '../../src/snapshot.js';
 import type {AIProvider} from '../../src/ai-catalog.js';
@@ -205,6 +205,114 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
  await writeFile(f.catalog,canonical(catalog));
  return {f,peer};
 }
+
+for(const mode of ['authorized','file-scope','revoked','stopped'] as const)test('dual original project repair checks the declared files and current delegation '+mode,async t=>{
+ const permitted=mode!=='file-scope';
+ const config=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+ const docker=await dockerProtocolFixture(t,config.endpoint);
+ const {f,peer}=await dualPrograms(t,'fix',docker.config,undefined,mode==='authorized');
+ if(f.ledger){
+   // Three original claims: first analysis, authorized repair and independent second analysis.
+   const db=new DatabaseSync(join(f.ledger.root,'original-fixture.sqlite'));
+   try{db.prepare('UPDATE capacity SET n=3').run();}finally{db.close();}
+ }
+ const catalog=JSON.parse(await readFile(f.catalog,'utf8')),entry=catalog.entries[0];
+ entry.repair.allowedPaths=[];
+ entry.repair.protectedPaths=['test.mjs','AGENTS.md','SOP.md'];
+ if(permitted){
+   const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],actions:['implement','test'],
+     projectFiles:true,paths:[],targets:[],resourceRefs:f.ledger?[f.ledger.profile.resources[0]!.ref]:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
+   entry.authorization.implement=entry.authorization.test=grant.sha;
+ }
+ await writeFile(f.catalog,canonical(catalog));
+ const script=await readFile(f.n.config.codexExecutable,'utf8'),marker="else if(stage==='tongxu_replace_file'){";
+ assert.ok(script.includes(marker));
+ const program=script.replace(marker,`else if(stage==='tongxu_replace_file'){
+     tool('tongxu_create_file',{path:'temporary-test.mjs',text:'temporary',mode:'100644'});return;
+   }else if(stage==='tongxu_create_file'&&v.path==='temporary-test.mjs'){
+     tool('tongxu_rename_file',{path:v.path,destination:'renamed-test.mjs',expectedSha256:v.afterSha256});return;
+   }else if(stage==='tongxu_rename_file'){
+     tool('tongxu_delete_file',{path:v.destination,expectedSha256:v.beforeSha256});return;
+   }else if(stage==='tongxu_delete_file'){
+     tool('tongxu_create_file',{path:'final.test.mjs',text:"import assert from 'node:assert/strict';import {value} from './sample.js';assert.equal(value,4);",mode:'100644'});return;
+   }else if(stage==='tongxu_create_file'){tool('tongxu_run_tests',{});return;}`+marker)
+   .replace("stage=name;log({kind:'tool-request'","stage=name;const serial=globalThis.serial=(globalThis.serial??0)+1;log({kind:'tool-request'")
+   .replace("id:'tool-'+current+'-'+name","id:'tool-'+current+'-'+name+'-'+serial")
+   .replace("callId:'call-'+process.pid+'-'+turn+'-'+name","callId:'call-'+process.pid+'-'+turn+'-'+name+'-'+serial");
+ await writeFile(f.n.config.codexExecutable,program);
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+   role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ let checkedProtectedAndCollision=false;
+ if(mode==='authorized'){
+   const call=RepairTools.prototype.call;
+   t.mock.method(RepairTools.prototype,'call',async function(this:RepairTools,...args:Parameters<typeof call>){
+     const result=await call.apply(this,args),input=args[0];
+     if(input.tool==='tongxu_create_file'&&input.arguments.path==='temporary-test.mjs'){
+       const before=await this.check();
+       await assert.rejects(call.call(this,{tool:'tongxu_delete_file',arguments:{path:'test.mjs',expectedSha256:before['test.mjs']!.sha256},callId:'protected-check'}),/project_file_change_denied/);
+       await assert.rejects(call.call(this,{tool:'tongxu_rename_file',arguments:{path:'temporary-test.mjs',destination:'sample.js',expectedSha256:before['temporary-test.mjs']!.sha256},callId:'collision-check'}),/project_file_change_denied/);
+       assert.deepEqual(await this.check(),before);
+       checkedProtectedAndCollision=true;
+     }
+     return result;
+   });
+ }
+ const readGate=QueueFormalRoundHost.prototype.reviewGate;
+ let checkedReadOnly=false;
+ t.mock.method(QueueFormalRoundHost.prototype,'reviewGate',async function(this:QueueFormalRoundHost){
+   const gate=await readGate.call(this);
+   await assert.rejects(gate.call({tool:'tongxu_create_file',arguments:{path:'pre-handoff.txt',mode:'100644',text:'fixture'},callId:'readonly-check'}),/formal_readonly_review_tool_required/);
+   checkedReadOnly=true;return gate;
+ });
+ if(mode==='revoked'||mode==='stopped'){
+   const check=QueueFormalRoundHost.prototype.fixAvailable;
+   t.mock.method(QueueFormalRoundHost.prototype,'fixAvailable',async function(this:QueueFormalRoundHost){
+     if(mode==='revoked')await f.owner.adopt({kind:'revoke',decision:entry.authorization.implement});
+     else f.q.control('scope','implementation','stopped','Fixture stopped before repair');
+     return check.call(this);
+   });
+ }
+ const prepared=await f.controls.prepare(entry.id,'project-fix');
+ await f.controls.begin(entry.id,prepared.operation);
+ const report=await ended(f,prepared.operation),state=f.q.formalReviews().state(prepared.operation);
+ const stage=state.stages.find((s:any)=>s.stage.key==='round-1/correctness-initial')!;
+ const wire=(await readFile(join(stage.stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));
+ const declared=wire.find(s=>s.method==='thread/start').params.dynamicTools.map((s:any)=>s.name);
+ assert.equal(checkedReadOnly,true);assert.equal(declared.includes('tongxu_rename_file'),permitted);
+ const {freezeReceiverWorkflow}=await import('../../src/receiver.js');
+ const receiver=await freezeReceiverWorkflow({...JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')),item:f.item},f.q,state.packet);
+ assert.equal(receiver.workflowPrompt?.use,'integration_acceptance');
+ assert.equal(receiver.workflowRevision,state.request.workflowReview.correctness.revision);
+ if(mode!=='authorized'){
+   assert.equal(report.phase,'waiting',JSON.stringify(report.detail));assert.equal(state.stages.some((s:any)=>s.stage.role==='fix'&&s.dispatched),false);return;
+ }
+ assert.equal(report.phase,'awaiting_publication',JSON.stringify(report.detail));
+ assert.equal(checkedProtectedAndCollision,true);
+ const fix=state.terminal!.result.fix;
+ const sentRepair=wire.filter(row=>row.method==='turn/start').map(row=>JSON.parse(row.params.input[0].text)).find(input=>input.stage==='authorized-repair');
+ assert.deepEqual(sentRepair.authorizedFiles.protectedPaths,entry.repair.protectedPaths);
+ assert.equal(sentRepair.authorizedFiles.candidate.H,fix.H0);assert.equal(sentRepair.authorizedFiles.toolVersion,state.request.project.formalProjectFileTools);
+ assert.equal(fix.sessionId,stage.returned!.proof.native.sessionId);assert.equal(fix.threadId,stage.returned!.proof.native.threadId);
+ assert.deepEqual([...fix.changedPaths].sort(),['final.test.mjs','sample.js']);
+ assert.equal(fix.testCandidateBinding.candidate.H,fix.H1);assert.equal(fix.actualPublished,false);
+ assert.equal(await git(f.entry.objects,['rev-parse','HEAD']),fix.H0);
+ // Advance only the fixture's GitHub source and temporary queue.
+ await publishFixtureRepair(t,f,fix);
+ await f.controls.advance(true,entry.id);
+ const next=f.q.formalReviews().forEntry(entry.id).find(row=>row.request.previousOperation===state.operation);
+ assert.ok(next,JSON.stringify(f.q.formalReviews().state(state.operation).detail));
+ const fresh=await ended(f,next.operation);
+ assert.equal(fresh.phase,'pass',JSON.stringify(fresh.detail));assert.equal(fresh.candidate.H,fix.H1);
+ const nextSeats=f.q.formalReviews().state(next.operation).stages;
+ for(const name of ['correctness','impact']){
+   const seat=(rows:any[],round:number)=>rows.find(r=>r.stage.key==='round-'+round+'/'+name+'-initial').returned.proof.native;
+   const previous=seat(state.stages,1),newSeat=seat(nextSeats,2);
+   assert.equal(newSeat.company,previous.company);assert.notEqual(newSeat.sessionId,previous.sessionId);
+ }
+});
 
 test('formal impact revocation after dispatch registration blocks dual-review Moonshot',async t=>{
  const {f,peer}=await dualPrograms(t,'pass');
@@ -1257,7 +1365,16 @@ test('Issue approval seals both original exchanges until the first-input check',
    issue:{...issue,body,bodySha256:hash(body)}};
  const choice={tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,
    settingsRevision:0,role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()} as const;
- const directory=join(f.root,'issue-review');
+ const {repository:_,issue:_issue,kind:_kind,schemaVersion:_schema,...owner}=f.owner.a.configuration().profile;
+ const configPath=join(f.root,'ordinary-work.json'),config=canonical({root:join(f.root,'ordinary'),executor:f.entry.config,verification:unusedDockerFixture,owner});
+ await writeFile(configPath,config);
+ const scope={account:{id:7,login:'fixture'},repository:{id:1,nodeId:'R_1',fullName:material.repository,defaultHead:material.head},generation:1} as Parameters<ProjectWork['detail']>[0];
+ const currentIssue={...material.issue,title:'Issue review',defaultHead:material.head};
+ const work=await ProjectWork.open({path:configPath,sha256:hash(config)},async()=>currentIssue,async()=>{},async()=>assert.fail('no implementation dispatch'));
+ t.after(()=>work.drain());
+ const draft=work['store'].create(scope,{id:material.work,requestId:randomUUID(),conversationId:randomUUID(),issue:currentIssue,goal:material.goal,
+   issueReviewRequired:true,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:0,stage:'draft',problem:null,events:[]});
+ const directory=work['issueReviewPath'](material);await mkdir(dirname(directory),{recursive:true});
  await runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{});
  let approval:import('../../src/project-issue-review.js').IssueReviewApproval|undefined;
  const read=async()=>{
@@ -1267,6 +1384,20 @@ test('Issue approval seals both original exchanges until the first-input check',
  assert.equal((await read())?.state,'returned');
  const original=approval!;
  assert.ok(original.sha256);
+ const fixture=await work['requireIssueReview'](scope,draft,true,'fixture');assert.equal(fixture?.sha256,original.sha256);
+ const native=await work['issueReviewState'](scope,draft,()=>assert.fail('a fixture cannot issue native approval'),false,'native_capture');
+ assert.ok(native?.state==='returned'&&native.executionKind==='fixture'&&!native.approved&&'requiredExecutionKind' in native);
+ await assert.rejects(work['requireIssueReview'](scope,draft,true,'native_capture'),/approval_pending/);
+ assert.equal((await work['requireIssueReview'](scope,draft,true,'fixture'))?.sha256,original.sha256);
+ // Exercise both mode transitions at the consuming gate. The native result here is a typed stand-in.
+ const originalState=work['issueReviewState'].bind(work),fixtureState=await originalState(scope,draft,undefined,false,'fixture');
+ const resolved=t.mock.method(work as any,'issueReviewState',async(_scope:unknown,_draft:unknown,bind?:(proof:typeof original)=>void)=>{
+   bind?.(original);return {...fixtureState,executionKind:'native_capture'};
+ });
+ try{
+   await assert.rejects(work['requireIssueReview'](scope,draft,true,'fixture'),/approval_pending/);
+   assert.equal((await work['requireIssueReview'](scope,draft,true,'native_capture'))?.sha256,original.sha256);
+ }finally{resolved.mock.restore();}
  const wire=join(directory,'minimality','stdout.ndjson'),hidden=wire+'.missing';
  await rename(wire,hidden);
  try{
@@ -1279,6 +1410,44 @@ test('Issue approval seals both original exchanges until the first-input check',
  original.assertCurrent();
 });
 
+test('planning and both Issue reviewers bind an ordinary supersession to the exact prior definition',async t=>{
+ const endpoint=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')).endpoint;
+ const docker=await dockerProtocolFixture(t,endpoint),{f,peer}=await dualPrograms(t,'pass',docker.config);
+ const {planAndReviewSupplement,readPlannedSupplement,supplementPlanningDirectory}=await import('../../src/project-supplement-planning.js');
+ const workflow=await readCodingWorkflowSource(),id='supplement-'+randomUUID(),H=f.live.candidate.H;
+ const ref='work-acceptance@'+hash('exact previous 24-hour validation'),text='Keep downloads for 48 hours and retain the lower time boundary.';
+ const source={input:{repository:f.live.candidate.repository,target:{source:'work-A',task:'task-A',operation:randomUUID(),requestId:randomUUID()},H1:H,requestId:id,text},
+   source:{path:f.entry.objects,H,repository:f.live.candidate.repository},issue:{...f.live.issue,bodySha256:hash(f.live.issue.body)},workflowPrompt:workflow.prompt('engineering_owner'),
+   previousValidations:{goal:'Downloads expire after 24 hours',acceptance:['Reject earlier than creation','Reject at 24 hours'],
+     definitions:[{ref,requirement:'Downloads expire after 24 hours',acceptance:['Reject earlier than creation','Reject at 24 hours']}]}};
+ const change={ref,retired:'Reject at 24 hours',retained:['Reject earlier than creation']};
+ const proposal={goal:text,acceptance:['Reject earlier than creation','Reject at 48 hours'],allowedPaths:['sample.js'],materialPaths:['sample.js','AGENTS.md'],protectedPaths:['AGENTS.md'],
+   questions:[],report:'The previous upper-bound assertion is explicitly superseded.',validation:{description:'Both time boundaries',replaces:[change],
+    script:"import assert from 'node:assert/strict';import {available} from './sample.js';assert.equal(available(-1),false);assert.equal(available(48),false);assert.equal(available(24),true);"}};
+ const codex=await readFile(f.n.config.codexExecutable,'utf8');
+ await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;','context.candidate??={H:context.source?.H??context.material.head};')
+   .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:')
+   .replace("if(mode==='host-unavailable'&&turn===1)","if(context.kind==='project_work_engineering_preparation'){tool('tongxu_repository_file',{path:'sample.js'});return;}if(mode==='host-unavailable'&&turn===1)")
+   .replace('if(m.error)return;const v=',"if(context.kind==='project_work_engineering_preparation'){finish({candidateH:context.source.H,decision:'confirmed',proposal:"+JSON.stringify(proposal)+"});return;}if(m.error)return;const v="));
+ const impact=await readFile(peer.binary,'utf8');
+ await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
+   .replace('reviewedInputSha256:envelope.material.sha256,','reviewedInputSha256:envelope.reviewedInputSha256,'));
+ const choice={tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,
+   settingsRevision:0,role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()} as const;
+ const root=join(f.root,'ordinary-supplements');await mkdir(join(root,'supplement-planning'),{recursive:true,mode:0o700});
+ const result=await planAndReviewSupplement(root,source,choice,f.n.config,docker.config,async()=>{},()=>{},()=>false,()=>{},()=>{});
+ assert.equal(result.state,'returned');
+ const review=await readPlannedSupplement(root,source.input,'fixture');
+ assert.deepEqual(review?.validation.replaces,[change]);assert.equal(review?.replies.length,4);
+ assert.equal(await readPlannedSupplement(root,source.input,'native_capture'),null);
+ const directory=supplementPlanningDirectory(root,source.input),bytes=await readFile(join(directory,'review','request.json'),'utf8');
+ const material=JSON.parse(bytes).material.issue.body;
+ assert.ok(material.includes(ref)&&material.includes(change.retired)&&material.includes(proposal.validation.script));
+ const wire=await readFile(join(directory,'preparation','native','stdin.ndjson'),'utf8');
+ const sent=wire.trim().split('\n').map(line=>JSON.parse(line)).find(m=>m.method==='turn/start');
+ assert.equal(sent.params.outputSchema.title,'tongxu-work-supplement-v1');
+ assert.deepEqual(JSON.parse(sent.params.input[0].text).previousValidations,source.previousValidations);
+});
 for(const mode of ['current','legacy-partial','legacy-complete'])test(
  mode==='current'?'both original combination reviewers read the full PR 137 diff and requested large source':
  'historical combination exchange preserves the original '+mode+' source capture',async t=>{
@@ -1669,7 +1838,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
          return id===f.entry.id?[...rows.filter(row=>row.operation!==reviewed.operation),secondFix,finalReview]:rows;
        });
        const ordinary=t.mock.method(IssueImplementationControls.prototype as any,'supplementSource',async()=>({
-         ready:true,latest:{result:{H1:old},plan:{workspace:f.entry.objects}}
+         ready:true,latest:{result:{status:'completed',H1:old},plan:{workspace:f.entry.objects}}
        }));
        const requestId=randomUUID(),conversationId=randomUUID();
        const load=async()=>(await http(projectChat+'/conversations/'+conversationId)).data.supplements[0];

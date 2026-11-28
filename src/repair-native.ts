@@ -17,7 +17,7 @@ import { hash } from './snapshot.js';
 import { parseCodexResult, currentCodexProtocol, resultCliVersion, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
 import { disabledFeatures, checkConfig, type Candidate } from './live-codex.js';
-import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,type projectFileMovesVersion } from './repair-workspace.js';
+import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,projectFileMovesVersion } from './repair-workspace.js';
 import {selectedSecretaryTools} from './secretary-tools.js';
 import {isMessageReplySchema} from './message-contract.js';
 import {formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerificationReport} from './formal-review-contract.js';
@@ -37,6 +37,7 @@ export type NativeOptions = {
   aiModel?:AIModelChoice;
   editProfile?:EditProfile;
   projectFileToolsVersion?:typeof projectFileMovesVersion;
+  formalProjectFileTools?:typeof projectFileMovesVersion;
   executable: string; directory: string; operation: string; candidate: Candidate;
   role: 'implementer' | 'verifier_fact' | 'reviewer' | 'secretary' | 'issue_owner' | 'acceptance'; system: string; inputManifestSha256: string;
   formalMaterialPaging?: true;
@@ -116,7 +117,7 @@ function validateNativeReport(report: any, candidate: Candidate, schema: unknown
   // The caller subsequently checks the reference against its fixed original
   // manifest/batch. Here the common native transport checks the actual schema
   // and candidate before recording this turn as a complete structured result.
-  if(preparationSchemaFamily(schema)){if(!isWorkPreparationSchema(schema,candidate.H))throw new Error('native_project_preparation_output_required');parseWorkPreparationOutput(report,candidate.H,sourcedPreparation);return;}
+  if(preparationSchemaFamily(schema)){if(!isWorkPreparationSchema(schema,candidate.H))throw new Error('native_project_preparation_output_required');parseWorkPreparationOutput(report,candidate.H,sourcedPreparation,(schema as {title?:string}).title==='tongxu-work-supplement-v1');return;}
   if(isDeepStrictEqual(schema,projectIssueDraftSchema)){
     if(!report||Object.keys(report).sort().join()!=='candidateH,report,title'||report.candidateH!==candidate.H||
       typeof report.title!=='string'||!report.title.trim()||report.title.length>4096||typeof report.report!=='string'||!report.report.trim())throw new Error('project_issue_draft_invalid');
@@ -171,6 +172,7 @@ export class BoundedCodexSession {
     if(o.projectPreparation&&(o.role!=='verifier_fact'||!o.gate||o.projectRepair||o.projectSecretary||o.persistent||!o.beforeTurn||!o.arrangementSource))throw new Error('native_project_preparation_boundary_required');
     if(o.projectSecretary&&(o.role!=='secretary'||o.candidate.kind!=='project-conversation'||!o.gate)||o.candidate.kind==='project-conversation'&&!o.projectSecretary)throw new Error('native_project_secretary_boundary_required');
     if(o.editProfile!==undefined){parseEditProfile(o.editProfile);if(o.role!=='implementer'||!o.projectRepair||o.gate?.editProfile!==o.editProfile)throw new Error('native_edit_profile_invalid');}
+    if(o.formalProjectFileTools!==undefined&&(o.formalProjectFileTools!==projectFileMovesVersion||o.role!=='reviewer'||o.candidate.kind!=='github-pr'||!o.projectRepair||!o.gate||!o.dispatchGate||o.projectFiles))throw new Error('native_formal_file_scope_invalid');
     if(o.projectFiles&&(o.role!=='implementer'||!o.projectRepair))throw new Error('native_project_file_scope_invalid');
     if(o.role==='implementer'&&(!o.gate||!o.projectRepair||o.persistent||o.readonlyMessage||!o.arrangementSource))throw new Error('native_implementation_profile_required');
     const session = new BoundedCodexSession(o);try{await session.initialize();return session;}catch(e){await session.close();throw e;}
@@ -225,7 +227,7 @@ export class BoundedCodexSession {
     }catch(e){pending?.catch(()=>{});const reason=e instanceof Error?e.message:'native_control_unknown';entry.problem=reason;if(entry.phase!=='sent')entry.phase='held';save(join(this.o.directory,prefix+'-problem.json'),{requestSha256,reason,phase:entry.phase,automaticResend:false});throw e;}
   }
   private get preparationLookup() {return this.o.projectPreparation==='file-search'?'search':this.o.projectPreparation==='file-slices';}
-  private get toolSpecs() { return this.o.projectPreparation?preparationToolsFor(this.preparationLookup):this.o.projectSecretary?projectChatToolsFor(!!this.o.projectSecretaryWork):this.o.role === 'secretary' ? selectedSecretaryTools(!!this.o.secretaryContacts,!!this.o.secretaryDeliveries,!!this.o.secretaryDeliveryReports,!!this.o.secretaryWorkbench,!!this.o.secretaryScopeFollowupReports,!!this.o.secretaryQueueActions,!!this.o.secretaryReceptionReports,!!this.o.secretaryTaskSources) : this.o.projectRepair ? projectRepairToolsFor(this.o.editProfile,this.o.projectFiles,this.o.projectFileToolsVersion) : repairToolSpecs; }
+  private get toolSpecs() { return this.o.projectPreparation?preparationToolsFor(this.preparationLookup):this.o.projectSecretary?projectChatToolsFor(!!this.o.projectSecretaryWork):this.o.role === 'secretary' ? selectedSecretaryTools(!!this.o.secretaryContacts,!!this.o.secretaryDeliveries,!!this.o.secretaryDeliveryReports,!!this.o.secretaryWorkbench,!!this.o.secretaryScopeFollowupReports,!!this.o.secretaryQueueActions,!!this.o.secretaryReceptionReports,!!this.o.secretaryTaskSources) : this.o.projectRepair ? projectRepairToolsFor(this.o.editProfile,this.o.formalProjectFileTools?true:this.o.projectFiles,this.o.formalProjectFileTools??this.o.projectFileToolsVersion) : repairToolSpecs; }
   private request(method: string, params: any, beforeSendSync?:()=>void) {
     this.contract.push({ id: ++this.requestId, method, params }); save(join(this.o.directory, 'expected-requests.json'), this.contract);
     return this.rpc.request(method, params, undefined, beforeSendSync);
@@ -369,7 +371,7 @@ export class BoundedCodexSession {
     let sourcedPreparation=false;
     if(typed&&!this.o.projectPreparation)throw new Error('native_project_preparation_output_profile_mismatch');
     if(this.o.projectPreparation){
-      const original=JSON.parse(input),version=workPreparationVersion(this.o.system,original,candidate.H),expected=version>=4?workPreparationSchema(candidate.H):findingSchema;
+      const original=JSON.parse(input),version=workPreparationVersion(this.o.system,original,candidate.H),expected=version>=4?workPreparationSchema(candidate.H,version===5&&!!original.previousValidations):findingSchema;
       sourcedPreparation=version===5;
       if((original.repositoryFileSlices??false)!==this.preparationLookup)throw new Error('native_project_preparation_output_profile_mismatch');
       if(!isDeepStrictEqual(schema,expected)||version<4&&this.o.executionKind!=='fixture')throw new Error('native_project_preparation_output_required');
@@ -555,7 +557,7 @@ export async function readRepairSession(directory: string) {
   if(binding.candidate?.repository==='local/project-work-preparation'||starts.some(m=>m.params?.baseInstructions===workPreparationInstructions)||turns.some(m=>preparationSchemaFamily(m.params?.outputSchema))){
     const inputs=await read('inputs.json'),c=binding.candidate,start=starts[0],turn=turns[0];
     if(binding.role!=='verifier_fact'||c.kind!=='local-git'||c.repository!=='local/project-work-preparation'||c.pr!==null||c.B!==c.H||c.target!=='preparation'||starts.length!==1||turns.length!==1||parsed.turns.length!==1||inputs.length!==1||binding.run!==dirname(directory)||binding.workspace!==join(directory,'workspace')||turn.params.input?.length!==1||turn.params.input[0].type!=='text')throw new Error('native_project_preparation_capture_changed');
-    const text=turn.params.input[0].text,original=JSON.parse(text),version=workPreparationVersion(start.params.baseInstructions,original,c.H),schema=version>=4?workPreparationSchema(c.H):findingSchema;
+    const text=turn.params.input[0].text,original=JSON.parse(text),version=workPreparationVersion(start.params.baseInstructions,original,c.H),schema=version>=4?workPreparationSchema(c.H,version===5&&!!original.previousValidations):findingSchema;
     if(!isDeepStrictEqual(start.params.dynamicTools,preparationToolsFor(original.repositoryFileSlices??false))||!isDeepStrictEqual(turn.params.outputSchema,schema)||!isDeepStrictEqual(inputs,[{input:text,subjectCandidate:c,schema}])||binding.inputManifestSha256!==hash(text)||binding.promptSha256!==hash(JSON.stringify({system:start.params.baseInstructions,inputs})))throw new Error('native_project_preparation_capture_changed');
     validateNativeReport(JSON.parse(parsed.turns[0]!.final!.text),c,schema,version===5);
   }

@@ -241,6 +241,7 @@ export class AuthorityRecords {
     if(Date.parse(p.expiresAt)<=Date.now())throw new Error('owner_authorization_expired');
     const a=this.adoption(p.adoption),scope=a.proposal;this.freshDecision(p.adoption,observations);
     if(request.scopeId!==scope.scopeId||request.scopeVersion!==scope.scopeVersion||request.scopeBodySha256!==scopeBodyHash(scope.body))throw new Error('owner_request_scope_mismatch');
+    if(request.projectFiles&&request.formalWorkSha256&&(role!=='implementer'||p.kind!=='delegate'||!p.projectFiles))throw new Error('formal_project_delegation_required');
     if(p.kind==='confirm_action'&&(role!==p.performerRole||actionHash(request)!==actionHash(p.request)))throw new Error('owner_confirmation_exact_action_mismatch');
     if(p.kind==='delegate'&&(!p.roles.includes(role)||!p.actions.includes(request.action)||p.projectFiles!==request.projectFiles||!p.projectFiles&&(!p.targets.includes(request.target)||request.paths.some(x=>!p.paths.includes(x)))||request.resourceRefs.some(x=>!p.resourceRefs.includes(x))))throw new Error('owner_delegation_boundary_mismatch');
     if(request.action==='implement'&&!request.projectFiles&&!request.paths.length)throw new Error('implementation_paths_required');

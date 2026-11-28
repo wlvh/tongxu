@@ -1,3 +1,4 @@
+import type {WorkValidation} from './project-work-contract.js';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
@@ -15,7 +16,7 @@ export type SupplementReviewInput={
 };
 export type ReviewedSupplement={
   inputSha256:string; reviewRun:string; requirement:string; acceptance:string[];
-  validation:{description:string;script:string}; replies:Array<{seat:string;sessionId:string;sha256:string}>;
+  validation:WorkValidation; replies:Array<{seat:string;sessionId:string;sha256:string}>;
 };
 const materialName='project-supplement-requirement.json';
 const text=(value:unknown,limit:number):value is string=>typeof value==='string'&&!!value.trim()&&!value.includes('\0')&&Buffer.byteLength(value)<=limit;
