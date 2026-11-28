@@ -5,6 +5,8 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {parseDockerConfig} from '../../src/docker-sandbox.js';
 import type {ProjectChatScope} from '../../src/project-chat.js';
+import {prepareProjectRepair} from '../../src/project-repair.js';
+import {firstCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {ProjectWork} from '../../src/project-work.js';
 import {readWorkProposal} from '../../src/project-work-preparation.js';
 import {ProjectWorkStore} from '../../src/project-work-store.js';
@@ -29,7 +31,7 @@ for(const mode of ['current','selection-at-last-tool','issue-before-input','head
     const H=await git(repositoryPath,['rev-parse','HEAD']);
     const scope={account:{id:1,login:'fixture'},repository:{id:2,nodeId:'R_FIXTURE',fullName:'fixture/current',defaultHead:H},generation:1} as ProjectChatScope;
     const id=randomUUID(),directory=join(root,'works',id,'version-1','preparation');
-    const body='Original fixed Issue body',issue={number:1,title:'Fixed Issue',body,url:'https://github.com/fixture/current/issues/1',defaultHead:H};
+    const body='Original fixed Issue body',issue={number:1,title:'Fixed Issue',body,url:'https://github.com/fixture/current/issues/1',defaultHead:H,defaultBranch:'main'};
     const proposal={goal:'Keep the value visible',acceptance:['The value is visible'],allowedPaths:['code.mjs'],materialPaths:['code.mjs'],protectedPaths:[],
       validation:{description:'Check fixed value',script:"import assert from 'node:assert/strict';import {value} from './code.mjs';assert.equal(value,1);"},questions:[],report:'Explicit preparation fixture'};
     const script=await readFile(native.config.codexExecutable,'utf8');
@@ -68,7 +70,7 @@ for(const mode of ['current','selection-at-last-tool','issue-before-input','head
       }
       if(mode==='selection-at-last-tool'&&at==='tongxu_repository_file')throw new Error('github_project_selection_changed');
       if(mode==='stop-at-final'&&at==='final')stopping=work.stop(scope,id);
-    },async()=>assert.fail('implementation controls must not be opened during preparation'));
+    },async()=>assert.fail('implementation controls must not be opened during preparation'),mode==='current'?()=>firstCodingWorkflowRevision:undefined);
     t.after(()=>work.drain());
     const store=await ProjectWorkStore.open(root);t.after(()=>store.close());
     store.create(scope,{id,conversationId:randomUUID(),goal:proposal.goal,issue:{...issue,bodySha256:hash(body)},createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:0,requestId:randomUUID(),stage:'draft',problem:null,events:[]});
@@ -94,6 +96,33 @@ for(const mode of ['current','selection-at-last-tool','issue-before-input','head
       assert.equal((await readWorkProposal(directory,source)).ready,true);
       assert.equal((await work.detail(scope,id)).draft.stage,'prepared');
       assert.deepEqual([checks.length,issueReads],counts);
+      assert.deepEqual(await Promise.all(names.map(name=>readFile(join(directory,name)))),captures);
+      // Main moved forward; the old objects and the untouched Issue still admit this preparation.
+      const commit=(args:string[])=>git(repositoryPath,['-c','user.name=Fixture','-c','user.email=f@local',...args]);
+      await commit(['commit','--allow-empty','-m','new main']);
+      issue.defaultHead=await git(repositoryPath,['rev-parse','HEAD']);
+      await work['unchanged'](scope,saved);
+      await assert.rejects(work['checkIntegrationSource'](scope,saved,{target:'main',B:H}),/integration_preview_changed/);
+      await work['checkIntegrationSource'](scope,saved,{target:'main',B:issue.defaultHead});
+      const other=await commit(['commit-tree',H+'^{tree}','-m','unrelated root with the same tree']);
+      await assert.rejects(work['checkPreparedSource'](scope,saved,issue,other),/source_changed_prepare_again/);
+      await assert.rejects(work['checkPreparedSource'](scope,saved,{...issue,body:'Changed'},issue.defaultHead),/source_changed_prepare_again/);
+      // Both ordinary scopes have zero additional protected files. Build each real Git workspace.
+      const testPlan=join(root,'checked-tests.json'),testBytes=JSON.stringify({schemaVersion:2,executor:docker.config,
+        tools:[{id:'work-acceptance',argv:[docker.config.node,'--input-type=module','--eval',proposal.validation.script],timeoutMs:30000}]});
+      await writeFile(testPlan,testBytes);
+      for(const projectFiles of [false,true]){
+        const target=join(root,projectFiles?'project-workspace':'files-workspace'),path=target+'.json';
+        const request={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:target,objects:repositoryPath,
+          candidate:{kind:'local-git',repository:'local/issue-implementation-source',pr:null,H,B:H,target:'main'},
+          allowedPaths:projectFiles?[]:proposal.allowedPaths,materialPaths:proposal.materialPaths,protectedPaths:proposal.protectedPaths,
+          ...(projectFiles?{projectFiles:true}:{materialView:'selected_files'}),contract:proposal.goal,testPlan,testPlanSha256:hash(testBytes),
+          findings:[],generatedDirectories:[],demonstrationFixture:true,authorization:{allowRepair:true,allowReconcileEnded:false,maxRepairRounds:1,source:'Fixture Owner scope'}};
+        await writeFile(path,JSON.stringify(request));
+        const fixed=await prepareProjectRepair(native.configPath,path,target,true),workspace=JSON.parse(await readFile(fixed.plan,'utf8')).workspace;
+        assert.equal(await git(workspace,['rev-parse','HEAD']),H);
+        assert.equal(await readFile(join(workspace,'code.mjs'),'utf8'),'export const value=1;\n');
+      }
       assert.deepEqual(await Promise.all(names.map(name=>readFile(join(directory,name)))),captures);
       return;
     }

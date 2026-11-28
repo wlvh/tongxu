@@ -96,6 +96,16 @@ export async function readCodingWorkflowSource(root = includedSource) {
 
 export type CodingWorkflowPrompt=ReturnType<Awaited<ReturnType<typeof readCodingWorkflowSource>>['prompt']>;
 
+// This single-part role is also read synchronously inside the queue transaction.
+export function inspectIntegrationAcceptance(value:CodingWorkflowPrompt){
+  const path='zh/prompts/integration_acceptance.md',sha256='210ec5957b5e198567e2fe8477e53c01b4e0b4d3e135c4f921ebb9750e2243b1';
+  const system=value?.system;
+  if(typeof system!=='string'||hash(system)!==sha256||canonical(value)!==canonical({
+    repository,revision,workflowId:'coding-loop',workflowVersion:2,executionContract,packageSha256,
+    use:'integration_acceptance',parts:[{path,sha256,bytes:Buffer.byteLength(system),text:system}],system,sha256
+  }))throw new Error('receiver_workflow_prompt_changed');
+}
+
 export async function readCodingWorkflowUpstream():Promise<{main:string;firstMerged:boolean}>{
   const root='https://api.github.com/repos/'+repository;
   const read=async(path:string)=>{

@@ -179,12 +179,12 @@ function issueApprovalOriginals(directory:string,request:ReviewRequest){
   })));
 }
 
-export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void){
+export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind']){
   if(!await exists(directory))return null;
   try{
     const requestBytes=await read(directory,'request.json'),request=JSON.parse(requestBytes.toString()) as ReviewRequest;
-    if(canonical(request.material)!==canonical(material)||request.peer.tool!=='kimi')throw new Error('project_issue_review_binding_changed');
-    const approvalSha256=bindApproval?issueApprovalOriginals(directory,request):undefined;
+    if(!['fixture','native_capture'].includes(request.executionKind)||canonical(request.material)!==canonical(material)||request.peer.tool!=='kimi')throw new Error('project_issue_review_binding_changed');
+    const approvalSha256=bindApproval&&(!expectedKind||expectedKind===request.executionKind)?issueApprovalOriginals(directory,request):undefined;
     if(bindApproval&&!(await read(directory,'request.json')).equals(requestBytes))throw new Error('project_issue_review_binding_changed');
     const [gpt,kimi]=await Promise.all([readRepairSession(join(directory,'correctness')),peerCapture(join(directory,'minimality'),request)]);
     const inputs=JSON.parse((await read(join(directory,'correctness'),'inputs.json')).toString());

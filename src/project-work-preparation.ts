@@ -10,7 +10,7 @@ import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular,safeEnv,exists,projectWorkspaceFileLimit} from './repair-workspace.js';
 import {exactKeys} from './authority-contract.js';
-import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,type WorkProposal} from './project-work-contract.js';
+import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,type WorkProposal,type PreviousValidations} from './project-work-contract.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import type {RepairConfig} from './repair.js';
 import {checkConfig,type Candidate} from './live-codex.js';
@@ -94,7 +94,7 @@ export async function checkWorkMaterial(source:FixedRepository,proposal:WorkProp
   if(editable>384*1024||Buffer.byteLength(canonical(material))>768*1024)throw new Error('project_work_material_limit');
   return total;
 }
-export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknown;goal:string;directory:string;config:RepairConfig;verification:DockerConfig;check:(boundary?:'source')=>Promise<void>;stopped:()=>boolean;onSession:(s:BoundedCodexSession)=>void;previous?:PreviousPreparation;workflowPrompt?:CodingWorkflowPrompt}){
+export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknown;goal:string;directory:string;config:RepairConfig;verification:DockerConfig;check:(boundary?:'source')=>Promise<void>;stopped:()=>boolean;onSession:(s:BoundedCodexSession)=>void;previous?:PreviousPreparation;workflowPrompt?:CodingWorkflowPrompt;previousValidations?:PreviousValidations}){
   const workflowPrompt=o.workflowPrompt;
   if(workflowPrompt)await checkPreparationWorkflow(workflowPrompt);
   const system=workflowPrompt?sourcedPreparationInstructions(workflowPrompt):workPreparationInstructions;
@@ -107,7 +107,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   const validationEnvironment=await prepareWorkEnvironment(o.verification,join(o.directory,'environment'),o.source.H,T,{refresh:check,start:effect=>{if(o.stopped())throw new Error('project_work_preparation_stopped');effect();}});
   await check();
   const previous=await previousPreparationContext(o.previous,o.source,o.issue,o.goal);
-  const input={preparationVersion:workflowPrompt?5:4,repositoryFileSlices:'search',...(workflowPrompt?{workflowPrompt}:{}),...(previous.context?{previousPreparation:previous.context}:{}),...preparationValidationFacts(o.verification.node,!!workflowPrompt),validationEnvironment,kind:'project_work_engineering_preparation',source:o.source,issue:o.issue,userGoal:o.goal,files:files.map(({path,mode,bytes})=>({path,mode,bytes})),supportedValidation:'Registered Docker Node validation with the observed optional in-container capabilities below; no installation,network or host shell',toolLimit:32,timeLimitMs:o.config.timeoutMs};
+  const input={preparationVersion:workflowPrompt?5:4,repositoryFileSlices:'search',...(workflowPrompt?{workflowPrompt}:{}),...(previous.context?{previousPreparation:previous.context}:{}),...(o.previousValidations?{previousValidations:o.previousValidations,revisionInstructions:'An additive change has validation.replaces=[]. Only an explicitly superseded requirement can retire an exact prior definition. Identify its ref, the retired assertion and all retained assertions. In that case return the complete revised goal, acceptance and a script covering every still-applicable assertion from the retired definition. The two independent reviewers must be able to verify this against the prior requirements. If evidence is insufficient, keep the old definition or report a question.'}:{}),...preparationValidationFacts(o.verification.node,!!workflowPrompt),validationEnvironment,kind:'project_work_engineering_preparation',source:o.source,issue:o.issue,userGoal:o.goal,files:files.map(({path,mode,bytes})=>({path,mode,bytes})),supportedValidation:'Registered Docker Node validation with the observed optional in-container capabilities below; no installation,network or host shell',toolLimit:32,timeLimitMs:o.config.timeoutMs};
   const bytes=preparationInputBytes(input);
   await writeFile(join(o.directory,'input.json'),bytes,{flag:'wx',mode:0o600});
   const candidate:Candidate={kind:'local-git',repository:'local/project-work-preparation',pr:null,H:o.source.H,B:o.source.H,target:'preparation'},observations:unknown[]=[];let calls=0,total=0,turnStarted:number|null=null;
@@ -158,7 +158,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   let session:BoundedCodexSession|undefined;
   try{
     session=await BoundedCodexSession.start({executable:choice?.executable??o.config.codexExecutable,...(choice?{aiModel:modelChoice(choice)}:{}),directory:join(o.directory,'native'),operation:o.directory,candidate,role:'verifier_fact',projectPreparation:'file-search',system,inputManifestSha256:hash(bytes),scopeSource:'User requested engineering preparation for '+o.source.repository,arrangementSource:'Read-only work preparation; no implementation, approval or dispatch',disabledMcpServers:o.config.disabledMcpServers,allowedInstructionSources:o.config.allowedInstructionSources,timeoutMs:o.config.timeoutMs,executionKind:o.config.executionKind??'native_capture',beforeTurn:checkSource,beforePreparationComplete:checkSource,afterTurnStarted:()=>{turnStarted=performance.now();},beforeSendSync:()=>{assertRunning();previous.assertCurrent();},gate});o.onSession(session);
-    await session.turn(bytes,candidate,workPreparationSchema(candidate.H));await session.close();session=undefined;
+    await session.turn(bytes,candidate,workPreparationSchema(candidate.H,!!o.previousValidations));await session.close();session=undefined;
     return await readWorkProposal(o.directory,o.source);
   }finally{await session?.close();}
 }
@@ -178,7 +178,7 @@ async function readPreparationFinal(directory:string,source:FixedRepository){
 export async function readWorkProposal(directory:string,source:FixedRepository,scope:'project'|'files'='project'){
   const {bytes,input,version,capture,result}=await readPreparationFinal(directory,source);
   let value;if(version>=4)value=result.proposal;else try{value=JSON.parse(result.report);}catch{throw new Error('project_work_proposal_json_invalid');}
-  const proposal=version>=4?parseWorkPreparationOutput(result,source.H,version===5):parseWorkProposal(value);if(result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}
+  const proposal=version>=4?parseWorkPreparationOutput(result,source.H,version===5,version===5&&!!input.previousValidations):parseWorkProposal(value);if(result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths.length?proposal.allowedPaths:proposal.materialPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}
   await checkWorkMaterial(source,proposal,version===5&&scope==='project');
   const fileList=await repositoryFiles(source);
   const observationFits=(paths:string[])=>paths.some(path=>fileList.some(f=>f.path===path&&f.bytes<=64*1024));
@@ -196,7 +196,7 @@ async function readPreparationInput(directory:string,source:FixedRepository){
   const sent=(await regular(join(directory,'native','stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(l=>JSON.parse(l)),starts=sent.filter((m:any)=>m.method==='thread/start'),turns=sent.filter((m:any)=>m.method==='turn/start');
   if(starts.length!==1||turns.length!==1)throw new Error('project_work_preparation_capture_changed');
   const instructions=starts[0].params.baseInstructions;
-  const version=workPreparationVersion(instructions,input,source.H),schema=version>=4?workPreparationSchema(source.H):findingSchema;
+  const version=workPreparationVersion(instructions,input,source.H),schema=version>=4?workPreparationSchema(source.H,version===5&&!!input.previousValidations):findingSchema;
   if(version===5)await checkPreparationWorkflow(input.workflowPrompt);
   if(version>=2){
     const T=(await fixedGit(source,['rev-parse',source.H+'^{tree}'])).toString().trim();

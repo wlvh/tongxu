@@ -166,11 +166,14 @@ function renderProjectWork(){
       const source=el('a','打开 GitHub 上的 Issue 和验收计划');
       source.href=item.issue.url;source.target='_blank';source.rel='noopener noreferrer';section.append(source);
     }
-    if(canReviewIssue&&!issueReview){
+    if(canReviewIssue&&(!issueReview||issueReview.requiredExecutionKind)){
       const review=el('button','对这版 Issue 发起双公司审查','outline');review.disabled=d.pending||active;
       review.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/review-issue',{issueBodySha256:item.issue.bodySha256}));section.append(review);
-    }else if(issueReview?.state==='returned'){
-      section.append(el('p',issueReview.approved?'两家公司已对本版需求交换并通过。':'本版需求尚待返工或确认。','small'));
+    }
+    if(issueReview?.state==='returned'){
+      section.append(el('p',issueReview.executionKind==='fixture'?((issueReview.historicalApproval??issueReview.approved)?'协议样例已交换并通过。':'协议样例尚待返工或确认。'):(issueReview.historicalApproval??issueReview.approved)?'两家公司已对本版需求交换并通过。':'本版需求尚待返工或确认。','small'));
+      if(issueReview.requiredExecutionKind)section.append(el('p','历史审查与本次执行方式不同，请发起本次审查。','small'));
+      if(issueReview.historical)section.append(el('p',issueReview.historical.executionKind==='fixture'?'先前的协议样例回执已保留。':'先前的原生双审回执已保留。','small'));
       for(const [company,record] of [['OpenAI',issueReview.correctness],['Moonshot',issueReview.minimality]]){
         if(record)section.append(projectWorkReviewReport(company,record));
       }
@@ -204,6 +207,8 @@ function renderProjectWork(){
     const showDiagnostic=(diagnostic,label)=>{if(!diagnostic)return;const box=append(el('section',null,'note-card'),el('h3',label+' · 未接受的准备问题'),el('p','原准备未通过严格解析；以下仅为原过程提出的问题，不是已接受方案或批准。'));for(const q of diagnostic.questions)box.append(el('p',q,'github-error'));if(diagnostic.source)box.append(append(el('details'),el('summary','查看原问题来源（只读）'),el('p','原输入：'+diagnostic.source.inputSha256),el('p','原输出：'+diagnostic.source.stdoutSha256),el('p','原轮次：'+diagnostic.source.turnId)));box.append(el('p',diagnostic.nextStep,'small'));section.append(box);};
     showDiagnostic(d.detail.preparationDiagnostic,'本版本');for(const old of d.detail.history||[])showDiagnostic(old.preparationDiagnostic,'历史版本 '+old.version);
     if(d.detail.validationProblem)section.append(el('p',projectWorkError(d.detail.validationProblem),'github-error'));
+    const base=d.detail.startingCommit;
+    if(base&&base.H0!==base.current)section.append(el('p','本工作固定起点 '+base.H0+'，当前 '+(base.target||'默认分支')+' 为 '+base.current+'。开工时核对提交历史，交付前另验当前组合。','small'));
     const proposal=item.preparation?.proposal,workflow=item.preparation?.preparationVersion===5?item.preparation.workflowPrompt:null;
     if(workflow){
       const link=el('a','本工作准备时固定的实施提示 '+workflow.revision.slice(0,7));
@@ -265,7 +270,7 @@ function renderProjectWork(){
             const localReview=d.detail.integrationReview;
             if(localReview?.state==='returned'){
               section.append(el('p',localReview.recordedApproved?'旧审查报告已保留，缺少完整的材料请求交付证明。':
-                localReview.approved?'两家公司已交换并通过该组合的变更审查。':'该组合的变更仍待返工或确认。','small'));
+                localReview.executionKind==='fixture'?(localReview.approved?'协议样例已交换并通过该组合的变更审查。':'组合审查样例待核。'):localReview.approved?'两家公司已交换并通过该组合的变更审查。':'该组合的变更仍待返工或确认。','small'));
             }else if(localReview)section.append(el('p',localReview.state==='running'?'正在审查该组合的变更。':'该组合的原审查记录待核。','small'));
             for(const original of [localReview?.historical,localReview].filter(value=>value?.state==='returned')){
               for(const [company,seat] of [['OpenAI',original.correctness],['Moonshot',original.minimality]]){

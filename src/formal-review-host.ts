@@ -19,7 +19,7 @@ import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,adoptedRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
 import type {RepairPlan} from './repair.js';
-import {regular,exists,tree,treeHash,git,checkRepairIndex,scopeChanges,acquireWorkspace,releaseWorkspace,RepairTools,commitScopedCandidate,processState,type Grant,type Tree,type Lease} from './repair-workspace.js';
+import {regular,exists,tree,treeHash,git,checkRepairIndex,acquireWorkspace,releaseWorkspace,RepairTools,commitScopedCandidate,processState,type Grant,type Lease} from './repair-workspace.js';
 import {prepareProjectRepair,testProject,projectModelTestResult,bindProjectTestToCandidate,reconcileProjectTests,type ProjectRequest,type ProjectContract} from './project-repair.js';
 import {readFailedValidationTests} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
@@ -35,7 +35,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  readonly dual:{gpt?:BoundedCodexSession;kimi?:ExtraCliSession}={};
  private dualFixPeerCheck?:()=>void;
  private checkCombination?:()=>void;
- private observations:OwnerObservation[]=[];private active?:FormalStage;private fact:OwnedFormalFact|null=null;private gate?:RepairTools;private plan?:RepairPlan;private initial?:Tree;private readCalls=0;private readBytes=0;private tests=0;private projectPromise?:Promise<RepairTools>;
+ private observations:OwnerObservation[]=[];private active?:FormalStage;private fact:OwnedFormalFact|null=null;private gate?:RepairTools;private plan?:RepairPlan;private readCalls=0;private readBytes=0;private tests=0;private projectPromise?:Promise<RepairTools>;
  constructor(readonly q:QueueStore,readonly operation:string,readonly request:FormalFrozenRequest,private live:()=>Promise<void>,private accepting:()=>void,round=request.round,private refreshCombination?:()=>Promise<()=>void>){this.directory=request.directory;this.round=round;this.material=request.material;this.config=request.config;this.systems=request.prompts.prompts;this.aiSelections=request.aiSelections;}
  private records(){return this.q.formalReviews();}
  ownsDual(){return !!(this.dual.gpt||this.dual.kimi);}
@@ -119,7 +119,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const billing=this.config.billing,age=Date.now()-Date.parse(billing?.observedAt);if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(age)||age < -60000||age>86400000||hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('formal_billing_boundary_unavailable');
   for(const ref of this.config.allowedInstructionSources)if(hash(await regular(ref.path))!==ref.sha256)throw new Error('instruction_source_changed');
   await this.sources();this.accepting();this.records().check(this.operation,this.observations);
-  if(stage){for(const r of stage.resources){const state=this.q.resources().status(resourceRequestHash(r));if(state.state!=='prepared_not_sent'&&state.state!=='refused')await resourceAction(this.q.directory,resourceRequestHash(r),'lookup','background');}this.records().checkStage(this.operation,stage.key,this.observations);}
+  if(stage){for(const r of stage.resources){const state=this.q.resources().status(resourceRequestHash(r));if(state.state!=='prepared_not_sent'&&state.state!=='refused')await resourceAction(this.q.directory,resourceRequestHash(r),'lookup',r.role);}this.records().checkStage(this.operation,stage.key,this.observations);}
   if(this.refreshCombination){
    this.checkCombination=undefined;
    this.checkCombination=await this.refreshCombination();
@@ -128,13 +128,15 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  async original(key:string,input:string,system:string){let s;try{s=this.records().stage(this.operation,key);}catch(error){if((error as Error).message==='formal_original_stage_required')return null;throw error;}if(s.stage.inputSha256!==hash(input)||s.stage.systemSha256!==hash(system)||s.stage.materialSha256!==this.material.sha256)throw new Error('formal_original_input_is_fixed');if(s.returned){if(this.request.workflowReview&&s.stage.role==='verifier_impact'&&s.returned.proof.native?.promptBoundaryVerified!==true)throw new Error('formal_original_impact_capture_unbound');return s.returned.proof.native?{...s.returned.proof.native,...(s.stage.role==='verifier_impact'?s.returned.result:{report:s.returned.result})}:s.returned.result;}if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');return null;}
  private action(phase:'analysis'|'fix',test=false,testPlanSha256=this.request.project.testPlanSha256):ActionRequest{const source=this.records().currentSource(this.request.item),adoption=this.q.authority().forScope(source.context.scope.id,{item:this.request.item,target:this.request.candidate.target}).currentAdoption;if(!adoption)throw new Error('formal_adopted_scope_required');const body=(this.q.authority().inspectRecordedDecision(adoption).proposal as Row).body;
-  return {schemaVersion:1,scopeId:source.context.scope.id,scopeVersion:source.context.scope.version,scopeBodySha256:hash(canonical(body)),repository:this.request.candidate.repository,target:this.request.candidate.target,item:this.request.item,candidate:{H:this.request.candidate.H,B:this.request.candidate.B,subjectSha256:null},action:test?'test':phase==='analysis'?'receive':'implement',paths:phase==='analysis'&&!test?[]:test?this.request.project.materialPaths:this.request.project.allowedPaths,resourceRefs:this.request.budgets.filter(b=>b.phase===phase).map(b=>b.resourceRef),formalWorkSha256:this.records().state(this.operation).workSha256,...(test?{payloadSha256:testPlanSha256}:{})};
+  const projectFiles=this.request.project.projectFiles&&(phase==='fix'||test);
+  const paths=projectFiles||phase==='analysis'&&!test?[]:test?this.request.project.materialPaths:this.request.project.allowedPaths;
+  return {schemaVersion:1,scopeId:source.context.scope.id,scopeVersion:source.context.scope.version,scopeBodySha256:hash(canonical(body)),repository:this.request.candidate.repository,target:this.request.candidate.target,item:this.request.item,candidate:{H:this.request.candidate.H,B:this.request.candidate.B,subjectSha256:null},action:test?'test':phase==='analysis'?'receive':'implement',paths,...(projectFiles?{projectFiles:true as const}:{}),resourceRefs:this.request.budgets.filter(b=>b.phase===phase).map(b=>b.resourceRef),formalWorkSha256:this.records().state(this.operation).workSha256,...(test?{payloadSha256:testPlanSha256}:{})};
  }
  private intent(phase:string){return 'fr-'+hash(canonical(this.round===this.request.round?[this.operation,phase]:[this.operation,this.round,phase])).slice(0,48);}
  private async claimStageResources(resources:ResourceRequest[]){
   for(const request of resources){
-   const state=await prepareResourceRequest(this.q.directory,Buffer.from(canonical(request)),'background');
-   if(state.state==='prepared_not_sent')await resourceAction(this.q.directory,state.id,'claim','background');
+   const state=await prepareResourceRequest(this.q.directory,Buffer.from(canonical(request)),request.role);
+   if(state.state==='prepared_not_sent')await resourceAction(this.q.directory,state.id,'claim',request.role);
   }
  }
  async prepare(key:string,role:FormalStage['role'],input:string,system:string,phase:'analysis'|'fix'){
@@ -158,9 +160,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    }
    return stage;
   }
-  await this.refresh();const action=this.action(phase),intent=this.intent(phase),authorization=this.request.authorization[phase==='analysis'?'receive':'implement'];this.q.authority().reserveAction(intent,action,'background',authorization,this.observations);
-  const resources:ResourceRequest[]=this.request.budgets.filter(b=>b.phase===phase).map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:action.repository,operation:this.operation,authorityIntent:intent,role:'background',actionSha256:hash(canonical(action))}));
-  const stage:FormalStage={key,role,candidate:this.request.candidate,inputSha256:hash(input),systemSha256:hash(system),materialSha256:this.material.sha256,actorRole:'background',directory:join(this.directory,key.replace('/','-')),authorityIntent:intent,budgetIntent:intent,action,authorization,resources};
+  await this.refresh();const action=this.action(phase),intent=this.intent(phase),authorization=this.request.authorization[phase==='analysis'?'receive':'implement'];const actorRole=action.projectFiles?'implementer':'background';this.q.authority().reserveAction(intent,action,actorRole,authorization,this.observations);
+  const resources:ResourceRequest[]=this.request.budgets.filter(b=>b.phase===phase).map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:action.repository,operation:this.operation,authorityIntent:intent,role:actorRole,actionSha256:hash(canonical(action))}));
+  const stage:FormalStage={key,role,candidate:this.request.candidate,inputSha256:hash(input),systemSha256:hash(system),materialSha256:this.material.sha256,actorRole,directory:join(this.directory,key.replace('/','-')),authorityIntent:intent,budgetIntent:intent,action,authorization,resources};
   this.records().prepareStage(this.operation,stage);
   await this.claimStageResources(resources);
   return stage;
@@ -183,7 +185,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const plan=await formalRepairSupplementPlan(this.plan!.project!,join(this.projectRoot(),'supplement-tests-'+hash(canonical(revisions)).slice(0,24)+'.json'),revisions);
   if(!plan)throw new Error('formal_repair_supplement_plan_required');
   this.q.authority().reserveAction(this.intent('supplement-validation-'+plan.testPlanSha256),this.action('fix',true,plan.testPlanSha256),
-    'background',this.request.authorization.test,this.observations);
+    this.request.project.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
   return plan;
  }
  activate(stage:FormalStage){this.active=stage;this.progress(stage.key,{candidate:stage.candidate,role:stage.role});}
@@ -196,7 +198,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   this.accepting();
   return this.records().effect(this.operation,stage.key,this.observations,()=>{
    this.assertCombinationCurrent();
-   if(firstInput&&this.request.workflowReview&&stage.role==='fix'){
+   if((firstInput||stage.action.projectFiles)&&this.request.workflowReview&&stage.role==='fix'){
+    assertRepairNotRevoked(this.directory);
     if(!this.dualFixPeerCheck)throw new Error('formal_dual_terminal_capture_missing');
     this.dualFixPeerCheck();
    }
@@ -218,7 +221,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    const resource=stage.stage.resources.find((r:ResourceRequest)=>r.ledgerId===b.ledgerId&&r.resourceRef===b.resourceRef)!;
    const id=resourceRequestHash(resource);
    if(resources.settledOutcome(id))continue;
-   await resourceAction(this.q.directory,id,'record-result','background');
+   await resourceAction(this.q.directory,id,'record-result',resource.role);
    // An existing result attempt returns without a second write. Its original
    // provider outcome still needs to be read back before advancing the round.
    if(!resources.settledOutcome(id))throw new Error('formal_original_resource_outcome_unknown');
@@ -308,18 +311,23 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   }};
  }
  factGate(){return this.projectPromise??=this.prepareProject();}
- private async prepareProject(){const root=this.projectRoot(),request={...this.request.project,executionRoot:root},path=root+'-request.json';if(!await exists(path))await writeFile(path,canonical(request),{flag:'wx',mode:0o600});else if((await regular(path)).toString()!==canonical(request))throw new Error('formal_project_request_changed');await prepareProjectRepair(this.request.configRef.path,path,root);const plan=JSON.parse((await regular(join(root,'plan.json'))).toString()) as RepairPlan,grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
+ private async prepareProject(){const root=this.projectRoot(),request={...this.request.project,executionRoot:root},path=root+'-request.json';if(!await exists(path))await writeFile(path,canonical(request),{flag:'wx',mode:0o600});else if((await regular(path)).toString()!==canonical(request))throw new Error('formal_project_request_changed');await prepareProjectRepair(this.request.configRef.path,path,root,this.request.workflowReview&&request.formalProjectFileTools?'formal-project-fix':false);const plan=JSON.parse((await regular(join(root,'plan.json'))).toString()) as RepairPlan,grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
   await privateDirectory(join(root,'operation'),true);const lease=await acquireWorkspace(plan.workspace,join(root,'operation'),false,grant);this.plan=plan;
-  const current=await tree(plan.workspace,true);this.initial=structuredClone(current);if(treeHash(current)!==grant.treeSha256||await git(plan.workspace,['rev-parse','HEAD'])!==grant.H)throw new Error('formal_project_initial_tree_changed');
+  const current=await tree(plan.workspace,true);if(treeHash(current)!==grant.treeSha256||await git(plan.workspace,['rev-parse','HEAD'])!==grant.H)throw new Error('formal_project_initial_tree_changed');
+  if(request.formalProjectFileTools){
+   const path=join(root,'initial-tree.json'),bytes=JSON.stringify(current);
+   if(await exists(path)){if((await regular(path,16*1024*1024)).toString()!==bytes)throw new Error('formal_project_initial_tree_changed');}
+   else await writeFile(path,bytes,{flag:'wx',mode:0o600});
+  }
   const refresh=async()=>{if(!this.active)throw new Error('formal_active_stage_required');await this.refresh(this.active);},effect=(run?:()=>void)=>{return this.effect(this.activeStage(),run??(()=>{}));};
   this.gate=new RepairTools(plan.workspace,join(root,'operation'),grant,lease,plan.nodeExecutable,current,grant.H,async(directory,checkNative)=>projectModelTestResult(await this.test(directory,checkNative)),effect,refresh);return this.gate;
  }
- private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');await this.refresh(this.active);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,'background',this.request.authorization.test,this.observations);
+ private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');await this.refresh(this.active);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
   const start={refresh:async()=>{await this.refresh(this.active);this.q.authority().refreshReservedAction(intent,this.observations);beforeRegistration?.();},start:(effect:()=>void)=>{this.accepting();beforeRegistration?.();this.q.authority().refreshReservedAction(intent,this.observations);this.effect(this.activeStage(),effect);}};
   const result=await testProject(this.plan.workspace,directory,supplement??this.plan.project!,start);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');this.progress('registered_test',{stage:this.active.key,testPlanSha256:result.testPlanSha256,passed:result.passed,H:result.H,T:result.T});return result;
  }
- async fixAvailable(){try{await this.refresh();this.q.reviewRecords().formalFixAllowed(this.operation);const action=this.action('fix'),test=this.action('fix',true);this.q.authority().reserveAction(this.intent('fix'),action,'background',this.request.authorization.implement,this.observations);this.q.authority().reserveAction(this.intent('fix-test'),test,'background',this.request.authorization.test,this.observations);return {available:true,reason:null};}catch(error){return {available:false,reason:error instanceof Error?error.message:'formal_fix_authority_unavailable'};}}
- async commitFix(report:Row,fact:OwnedFormalFact,supplement:ProjectContract|null=null){if(!this.plan||this.gate!==fact.gate||!this.active||this.active.role!=='fix')throw new Error('formal_same_fact_fix_required');await mkdir(join(fact.gate.operation,'final'),{mode:0o700});const current=await fact.gate.check(),changed=scopeChanges(this.initial!,current,fact.gate.grant.allowedPaths);
+ async fixAvailable(){try{await this.refresh();this.q.reviewRecords().formalFixAllowed(this.operation);const action=this.action('fix'),test=this.action('fix',true);this.q.authority().reserveAction(this.intent('fix'),action,action.projectFiles?'implementer':'background',this.request.authorization.implement,this.observations);this.q.authority().reserveAction(this.intent('fix-test'),test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);return {available:true,reason:null};}catch(error){return {available:false,reason:error instanceof Error?error.message:'formal_fix_authority_unavailable'};}}
+ async commitFix(report:Row,fact:OwnedFormalFact,supplement:ProjectContract|null=null){if(!this.plan||this.gate!==fact.gate||!this.active||this.active.role!=='fix')throw new Error('formal_same_fact_fix_required');await mkdir(join(fact.gate.operation,'final'),{mode:0o700});const current=await fact.gate.check(),changed=fact.gate.writableChanges(current);
   const tested=await this.test(join(fact.gate.operation,'tests','formal-final'));if(!tested.passed)throw new Error('formal_fixed_candidate_tests_failed');
   const directory=join(this.projectRoot(),'supplement-tests');
   const updated=supplement?await this.test(directory,undefined,supplement):null;

@@ -168,6 +168,8 @@ V5 首次发送的本地控制器用例还核原进程已正常退出、捕获�
 
 正式审核的自动接续沿 `tests/w5/formal-candidate-live.test.ts` 和 `tests/w7/formal-review-ui.test.ts` 核虚拟时钟下空闲360次后新工作、每操作360次上限/手动推进、checking期间重复start、drain不重新设时、停止与单一后继、耗尽提示及等待刷新。该控制器组合复用原真实Git/Docker和明确协议模型，实际模型调用另记。
 
+工作流修订的定向入口包括 `project-repair/preparation-current.test`（分支前进、同树的无关历史及两种范围的空保护清单）、`project-repair/validation-coverage.test`（仍适用的断言、已替代的断言、同一提交的新验证及原件冷读）、`w7/formal-workbench.test`（双审、同会话文件修复、授权与停止）、`w7/ai-settings.test`（安装仓和业务仓）和 `w3/receiver.test`（新旧提示和重复进入）。这些覆盖中使用的协议程序执行真实的子进程与 Git 操作。Docker 协议样例只证明宿主如何处理测试输入和结果，真实引擎与真实两公司调用分别留证。
+
 ## Issue114 首次使用直接验证
 
 `tests/w7/project-work.test.ts` 核设置／草案冷重开、项目隔离、固定Git读取、脏工作目录不覆盖、完整成果分支及接回恢复、本机确认短期能力不泄露和单次消费；`project-work-ui.test.ts` 核三个入口、重复点击、项目切换迟到响应及失败提示。原 `tests/project-repair/integration.test.ts` 的 selected material / first use normal HTTP 场景使用真实 Docker、Git、SQLite 与显式协议模型，完成两条未登记工作及一次原责任补充、Owner窗口批准、完整树与冷读零新增输入。它们不是正常浏览器或真实模型验收；Issue114 AC1—AC5 必须在合并主干正常入口另行记录。

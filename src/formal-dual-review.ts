@@ -114,7 +114,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
         scopeSource:config.scopeSource,arrangementSource:'Formal review with the original reviewer retained through verification and authorized repair',
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
-        timeoutMs:config.timeoutMs,executionKind:kind,projectRepair:true,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
+        timeoutMs:config.timeoutMs,executionKind:kind,projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
         gate:{
           check:async()=>{await host.refresh(host.activeStage());},
           call:async(p,before)=>host.activeStage().role==='fix'?(await host.factGate()).call(p,before):readonly.call(p,before)
@@ -383,7 +383,12 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const original:OwnedFormalFact={session:gpt,gate:await host.factGate(),firstSessionId:first.sessionId,firstThreadId:gpt.executionBinding.threadId};
     let revisions=await host.admitRepairRevisions(inbox);
     const supplements=(items:FormalRepairInboxItem[])=>({policy:'Acknowledge each related request by requestId and explain its impact or dependency. Only entries with a reviewed revision are adopted in this turn. Implement those within the authorized files and preserve the original findings and requirements. If the approved scope cannot cover a revision, report the blocker. The host verifies the registered acceptance against the resulting candidate separately.',items});
-    const input=jsonInput({instructions:prompts.fact.system,stage:'authorized-repair',material,batch,fact,assessed,
+    const project=host.request.project;
+    const fileScope=project.formalProjectFileTools?{authorizedFiles:{
+      repository:source.repository,candidate,range:'private_project_checkout',protectedPaths:project.protectedPaths,
+      toolVersion:project.formalProjectFileTools,registeredTestPlanSha256:project.testPlanSha256,publishing:false
+    }}:{};
+    const input=jsonInput({instructions:prompts.fact.system,stage:'authorized-repair',material,batch,fact,assessed,...fileScope,
       ...(inbox.length?{projectSupplements:supplements(inbox)}:{}),
       responseShape:findingSchema});
     const stage=await host.prepare(key('fix'),'fix',input,prompts.correctness.system,'fix');
@@ -395,7 +400,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const latest=await host.repairInbox(readInbox,'after-repair',inbox);
       if(latest.length){
         revisions=await host.admitRepairRevisions([...inbox,...latest]);
-        const followup=jsonInput({instructions:prompts.fact.system,stage:'authorized-repair',checkpoint:'after-original-repair',
+        const followup=jsonInput({instructions:prompts.fact.system,stage:'authorized-repair',checkpoint:'after-original-repair',...fileScope,
           material,batch,previousRepair:result.report,projectSupplements:supplements(latest),responseShape:findingSchema});
         const next=await capturePrompt('fix-supplement',followup,findingSchema,original);
         if(next.report.decision!=='no_change')result=next;

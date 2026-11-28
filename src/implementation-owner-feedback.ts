@@ -1,3 +1,4 @@
+import {bindProjectTestToCandidate} from './project-repair.js';
 import {verifyImplementationEdits} from './implementation-edits.js';
 import {verifyImplementationModel} from './implementation-ai.js';
 import {readHostReadonlyFailure,isHostReadonlyFailure} from './implementation-readonly-failure.js';
@@ -31,12 +32,22 @@ export function ownerContactReference(value:unknown):value is OwnerContactRefere
  const r=value as Row;return !!r&&exactKeys(r,['task','key'])&&isAuthorityDigest(r.task)&&isAuthorityDigest(r.key);
 }
 
+/** Only the completed request can name its new commit or the existing commit it actually tested. */
+export function implementationResultHead(result:Row|undefined):string|null{
+ if(result?.status==='completed'&&typeof result.H1==='string')return result.H1;
+ return result?.status==='no_change'&&result.H1===null&&typeof result.H0==='string'&&result.coveringCandidate===result.H0?result.H0:null;
+}
+
 /** The original implementation result is checked against its actual ended
  * native capture. Its SQLite result remains authoritative; no new model runs. */
 export async function readImplementationResult(state:Row){
  if(!state.result)throw new Error('implementation_original_report_not_available');
  const validationCallId=state.result.projectValidationCallId;
- if(validationCallId!==undefined&&(!state.result.completeCapture||state.result.status!=='completed'||
+ const covered=state.result.coveringCandidate!==undefined;
+ if(covered&&(!validationCallId||state.result.status!=='no_change'||state.result.H1!==null||
+    state.result.coveringCandidate!==state.H0||!state.plan.request.continuation?.amendment))
+   throw new Error('implementation_validation_capture_changed');
+ if(validationCallId!==undefined&&(!state.result.completeCapture||!covered&&state.result.status!=='completed'||
     state.plan.request.workspaceRequest.projectFiles!==true||typeof validationCallId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(validationCallId)))
   throw new Error('implementation_validation_capture_changed');
  if(isHostReadonlyFailure(state.result.failureKind))return readHostReadonlyFailure(state);
@@ -45,11 +56,13 @@ export async function readImplementationResult(state:Row){
   const manifest=JSON.parse((await regular(join(root,'input-manifest.json'))).toString()),{inputManifestSha256,...original}=manifest;
   const plan=JSON.parse((await regular(state.plan.path)).toString());await verifyImplementationModel(state.plan.request,plan,manifest,native);await verifyImplementationEdits(state,plan,manifest,native);
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');
-  if(state.result.status==='completed'&&manifest.request.workspaceRequest.projectFiles){
+  if((covered||state.result.status==='completed')&&manifest.request.workspaceRequest.projectFiles){
    try{
     const validation=validationCallId===undefined
      ? await readFailedValidationTests(join(root,'attempt-1','post-repair-1'),plan,false)
      : await readLatestProjectToolValidation(state.result.validationCorrection?join(root,'validation-correction'):root,native,plan);
+    if(covered&&(plan.candidate.H!==state.H0||!validation.result.tools.some((tool:Row)=>tool.id==='supplement-'+manifest.request.continuation.amendment.inputSha256.slice(0,20)&&tool.exitCode===0)||
+       canonical(await bindProjectTestToCandidate(plan.workspace,plan.candidate,validation.result))!==canonical(state.result.testCandidateBinding)))throw new Error('implementation_validation_capture_changed');
     if(validationCallId!==undefined&&(!('callId' in validation)||validation.callId!==validationCallId)||
        !validation.result.passed||canonical(validation.result)!==canonical(state.result.tests)||
        hash(canonical(validation.result))!==state.result.testCandidateBinding?.testResultCanonicalSha256)throw new Error('implementation_validation_capture_changed');

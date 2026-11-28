@@ -1,3 +1,4 @@
+import {ordinaryValidationId} from './project-work-contract.js';
 import type {SupplementPlanningSource} from './project-supplement-planning.js';
 import type {ReviewedSupplement,SupplementReviewInput} from './project-supplement-review.js';
 import {retainedProjectAdditions} from './implementation-edits.js';
@@ -32,7 +33,7 @@ import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepair
 import type {PublishedHandoffLocation} from './formal-review-controls.js';
 import {assertFirstSendCurrent,implementationSourceReadError,ImplementationIssueSourceError,readFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
 import {releaseWorkspace} from './repair-workspace.js';
-import {readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
+import {implementationResultHead as provenHead,readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
 export type ImplementationEntry={id:string;repository:string;store:string;root:string;objects:string;H0:string;base:string;target:string;context:QueueContext;config:{path:string;sha256:string};allowedPaths:string[];materialPaths:string[];protectedPaths:string[];testPlan:string;testPlanSha256:string;approvedIssues:Array<{number:number;bodySha256:string;adjudication:string;goal:string;acceptance:string[]}>;authorization:{implement:string;test:string};budgets:Array<{action:'implement'|'test';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;executionKind:'fixture'|'native_capture';demonstrationFixture:boolean;materialView?:'selected_files';projectFiles?:true;workflowPrompt?:CodingWorkflowPrompt;workRequestId?:string;issueReviewSha256?:string;currentCheck?:CurrentCheckRef;initialRepairRounds?:0};
 type Entry=ImplementationEntry;
@@ -41,26 +42,49 @@ type HistorySource={store:string;item:string};
 type Issue={number:number;title:string;body:string;url:string};
 type Reader=(number:number)=>Promise<Issue>;
 const supplementTestId=(amendment:ReviewedSupplement)=>'supplement-'+amendment.inputSha256.slice(0,20);
-const supplementBase=(continuation:NonNullable<ImplementationRequest['continuation']>)=>continuation.endedRepair?.H??continuation.predecessor.H1;
+type Continuation=NonNullable<ImplementationRequest['continuation']>;
+const predecessorHead=(p:Continuation['predecessor'])=>p.H1??p.coveringCandidate;
+const supplementBase=(continuation:Continuation)=>continuation.endedRepair?.H??predecessorHead(continuation.predecessor);
 const formalRequirements=(ended:EndedRepairSupplement)=>[ended.published!.contract,...ended.published!.revisions.flatMap(item=>[item.requirement,...item.acceptance])].join('\n');
 function supplementReviewInput(repository:string,target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement):SupplementReviewInput{
   return {repository,target,H1,requestId,text,...(ended?.published?{formalBase:hash(canonical(ended.published))}:{})};
 }
-export async function supplementTestPlan(original:{testPlan:string;testPlanSha256:string},amendment:ReviewedSupplement,published?:PublishedRepairPredecessor){
+const validationRef=(tool:Row)=>tool.id+'@'+hash(canonical(tool));
+async function ordinaryTestPlan(original:{testPlan:string;testPlanSha256:string}){
   const registered=await regular(original.testPlan).catch(()=>{throw new Error('implementation_original_plan_changed');});
   if(hash(registered)!==original.testPlanSha256)throw new Error('implementation_original_plan_changed');
   const {tools:ordinaryTools,...ordinaryConfig}=JSON.parse(registered.toString());
-  if(!ordinaryTools?.length||ordinaryTools[0].id!=='work-acceptance')throw new Error('project_supplement_validation_not_product_work');
-  const tools=[...ordinaryTools];
+  if(!Array.isArray(ordinaryTools)||!ordinaryTools.some(tool=>ordinaryValidationId(tool.id)))throw new Error('project_supplement_validation_not_product_work');
+  return {ordinaryTools:ordinaryTools as Row[],ordinaryConfig};
+}
+type FormalTestRef=PublishedRepairPredecessor['testPlans'][number];
+async function readFormalPlan(ref:FormalTestRef){
+  const raw=await regular(ref.path).catch(()=>{throw new Error('formal_repair_supplement_evidence_missing');});
+  if(hash(raw)!==ref.sha256)throw new Error('formal_repair_supplement_evidence_missing');
+  return JSON.parse(raw.toString());
+}
+function inheritedFormalPlans(records:ReturnType<QueueStore['issueImplementations']>,source:string,request:ImplementationRequest){
+  const refs=new Map<string,FormalTestRef>();
+  const predecessors=request.continuation?.history.map(row=>records.original(source,row.requestId))??[];
+  for(const original of [...predecessors,request])for(const ref of original.continuation?.endedRepair?.published?.testPlans??[])refs.set(ref.sha256,ref);
+  return [...refs.values()];
+}
+export async function supplementTestPlan(original:{testPlan:string;testPlanSha256:string},amendment:ReviewedSupplement,published?:PublishedRepairPredecessor,inherited:FormalTestRef[]=[]){
+  const {ordinaryTools,ordinaryConfig}=await ordinaryTestPlan(original);
+  const replacements=new Set((amendment.validation.replaces??[]).map(change=>change.ref));
+  for(const ref of replacements)if(!ordinaryTools.some(tool=>ordinaryValidationId(tool.id)&&validationRef(tool)===ref))throw new Error('project_supplement_validation_replacement_changed');
+  if(replacements.size)for(const ref of inherited){
+    if((await readFormalPlan(ref)).tools.some((tool:Row)=>replacements.has(validationRef(tool))))throw new Error('formal_repair_supplement_test_still_required');
+  }
+  const tools=ordinaryTools.filter(tool=>!replacements.has(validationRef(tool)));
   for(const ref of published?.testPlans??[]){
-    const raw=await regular(ref.path).catch(()=>{throw new Error('formal_repair_supplement_evidence_missing');});
-    if(hash(raw)!==ref.sha256)throw new Error('formal_repair_supplement_evidence_missing');
-    const {tools:formalTools,...formalConfig}=JSON.parse(raw.toString());
+    const {tools:formalTools,...formalConfig}=await readFormalPlan(ref);
     const comparable=ordinaryConfig.executor.image===published?.image
       ?{...ordinaryConfig,executor:{...ordinaryConfig.executor,image:formalConfig.executor.image}}:ordinaryConfig;
     if(canonical(formalConfig)!==canonical(comparable))throw new Error('formal_repair_supplement_test_config_changed');
     for(const tool of formalTools){
       const prior=tools.find(item=>item.id===tool.id);
+      if(replacements.has(validationRef(tool)))throw new Error('formal_repair_supplement_test_still_required');
       if(tool.writableOutputs?.length||prior&&canonical(prior)!==canonical(tool))throw new Error('formal_repair_supplement_test_config_changed');
       if(!prior)tools.push(tool);
     }
@@ -77,7 +101,7 @@ export class IssueImplementationControls{
   private retired=new Set<string>();
   private supplementReview?: (input:SupplementReviewInput,executionKind:string)=>Promise<ReviewedSupplement|null>;
   private supplementReviewStatus?: (input:SupplementReviewInput)=>Promise<Row|null>;
-  private issueApproval?: (source:string,request:ImplementationRequest)=>Promise<()=>void>;
+  private issueApproval?: (source:string,request:ImplementationRequest,kind:Entry['executionKind'])=>Promise<()=>void>;
   setIssueApproval(read:NonNullable<IssueImplementationControls['issueApproval']>){this.issueApproval=read;}
   private endedRepair?: (target:SupplementTarget,id:string,text:string,operation:string,onPublished?:(location:PublishedHandoffLocation)=>void)=>Promise<EndedRepairSupplement|undefined>;
   setSupplementReview(read:NonNullable<IssueImplementationControls['supplementReview']>,inspect?:IssueImplementationControls['supplementReviewStatus']){
@@ -165,7 +189,7 @@ export class IssueImplementationControls{
         throw new Error('project_work_restart_predecessor_changed');
     }
     const adopted=entry.approvedIssues.find(i=>i.number===body.issueNumber);if(!adopted)throw new Error('implementation_issue_not_adopted');
-    const previousQueue=await QueueStore.open(entry.store);let original:ImplementationRequest|undefined,originalTitle:string|undefined,originalPaths:string[]|undefined,inheritedAI:ImplementationAI|undefined,inheritedPrompt:ImplementationRequest['workflowPrompt'],inheritedEdit:ImplementationRequest['editProfile'];
+    const previousQueue=await QueueStore.open(entry.store);let original:ImplementationRequest|undefined,savedCriteria:{goal:string;acceptance:string[]}|undefined,priorCriteria:typeof savedCriteria,originalTitle:string|undefined,originalPaths:string[]|undefined,inheritedAI:ImplementationAI|undefined,inheritedPrompt:ImplementationRequest['workflowPrompt'],inheritedEdit:ImplementationRequest['editProfile'];
     try{const previous=previousQueue.issueImplementations().requests(id).find(r=>r.id===body.requestId);if(previous){
       if(previous.issue!==body.issueNumber)throw new Error('implementation_request_id_is_fixed');
       original=previousQueue.issueImplementations().original(id,body.requestId);
@@ -173,7 +197,7 @@ export class IssueImplementationControls{
       if(original.continuation)await this.checkSupplementPredecessor(entry,original,previous.phase==='registered'&&!previous.stopped);
       if(previous.phase!=='registered'||previous.stopped)return this.publicState(previous);
       if(original.continuation)entry={...entry,H0:original.workspaceRequest.candidate.H,objects:original.workspaceRequest.objects};
-      const savedDefinition=previousQueue.tasks().definition(original.task);originalTitle=savedDefinition.title;originalPaths=savedDefinition.paths;
+      const savedDefinition=previousQueue.tasks().definition(original.task);savedCriteria=savedDefinition;originalTitle=savedDefinition.title;originalPaths=savedDefinition.paths;
     }if(!original&&followup){const prior=previousQueue.issueImplementations().original(id,followup.continuation.originalTarget.requestId);inheritedAI=prior.implementationAI;inheritedPrompt=prior.workflowPrompt;inheritedEdit=prior.editProfile;}}finally{previousQueue.close();}
     const issue=await this.read(adopted.number);if(issue.number!==adopted.number||hash(issue.body)!==adopted.bodySha256)throw new Error('implementation_issue_source_changed');
     const continuation=original?.continuation??followup?.continuation;
@@ -183,9 +207,12 @@ export class IssueImplementationControls{
       const checked=await this.reviewAmendment(entry,continuation!.originalTarget,supplementBase(continuation!),continuation!.supplement.id,continuation!.supplement.text,continuation!.endedRepair);
       if(canonical(checked)!==canonical(amendment))throw new Error('project_supplement_review_binding_changed');
       const q=await QueueStore.open(entry.store);
-      let previous:ImplementationRequest;
-      try{previous=q.issueImplementations().original(entry.id,continuation!.predecessor.requestId);}finally{q.close();}
-      const published=continuation!.endedRepair?.published,bytes=await supplementTestPlan(previous.workspaceRequest,amendment,published);
+      let previous:ImplementationRequest,inherited:FormalTestRef[]=[];
+      try{
+        const records=q.issueImplementations();previous=records.original(entry.id,continuation!.predecessor.requestId);priorCriteria=q.tasks().definition(previous.task);
+        if(amendment.validation.replaces?.length)inherited=inheritedFormalPlans(records,entry.id,previous);
+      }finally{q.close();}
+      const published=continuation!.endedRepair?.published,bytes=await supplementTestPlan(previous.workspaceRequest,amendment,published,inherited);
       const path=join(entry.root,body.requestId+'-supplement-tests.json');
       try{await writeFile(path,bytes,{flag:'wx',mode:0o600});}
       catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(path)).toString()!==bytes)throw error;}
@@ -193,8 +220,11 @@ export class IssueImplementationControls{
     }
     const root=join(entry.root,body.requestId),workspace=join(root,'workspace');
     const formal=continuation?.endedRepair?.published?continuation.endedRepair:undefined;
-    const goal=adopted.goal+(formal?'\nRequirements retained from the verified formal repair:\n'+formalRequirements(formal):'')+(amendment?'\nAdopted revision: '+amendment.requirement:'');
-    const acceptance=[...adopted.acceptance,...(formal?.published?.revisions.flatMap(item=>item.acceptance)??[]),...(amendment?.acceptance??[])];
+    const revised=!!amendment?.validation.replaces?.length;
+    const baseCriteria=priorCriteria??adopted;
+    const revisedGoal=revised?amendment!.requirement:baseCriteria.goal+(amendment?'\nAdopted revision: '+amendment.requirement:'');
+    const goal=savedCriteria?.goal??(revisedGoal+(formal?'\nRequirements retained from the verified formal repair:\n'+formalRequirements(formal):''));
+    const acceptance=savedCriteria?.acceptance??[...new Set([...(revised?amendment!.validation.replaces!.flatMap(change=>change.retained):baseCriteria.acceptance),...(formal?.published?.revisions.flatMap(item=>item.acceptance)??[]),...(amendment?.acceptance??[])])];
     let observedPaths=originalPaths??entry.materialPaths;
     if(!originalPaths&&(entry.materialView==='selected_files'||entry.projectFiles&&entry.workRequestId)){
       const seeds=entry.projectFiles?entry.materialPaths:entry.allowedPaths;
@@ -341,7 +371,7 @@ export class IssueImplementationControls{
         await refresh();const authority=q.authority();
         if(requiresIssueApproval){
           if(!this.issueApproval)throw new Error('project_issue_review_approval_pending');
-          assertIssueApproval=await this.issueApproval(id,fixed.request);
+          assertIssueApproval=await this.issueApproval(id,fixed.request,entry.executionKind);
         }
         if(!candidate){
         authority.reserveAction(fixed.implementIntent,fixed.actions.implement,'implementer',fixed.authorization.implement,observations);authority.reserveAction(fixed.testIntent,fixed.actions.test,'implementer',fixed.authorization.test,observations);
@@ -486,7 +516,10 @@ export class IssueImplementationControls{
     const q=await QueueStore.open(entry.store);
     try{
       const original=q.issueImplementations().original(entry.id,entry.workRequestId);
-      return {...await workValidationDefinition(entry,original),supplement:{...amendment.validation,requirementSha256:amendment.inputSha256,readOnly:true}};
+      const definition=await workValidationDefinition(entry,original);
+      const {ordinaryTools}=await ordinaryTestPlan(state.plan.request.workspaceRequest);
+      return {...definition,...(ordinaryTools.some(t=>t.id==='work-acceptance')?{}:{originalDefinitionStatus:'superseded_by_reviewed_revision'}),
+        supplement:{...amendment.validation,requirementSha256:amendment.inputSha256,readOnly:true}};
     }finally{q.close();}
   }
   private async readableDefinition(entry:Entry,state:Row,observations:OwnerObservation[]|undefined,required:boolean){
@@ -642,8 +675,7 @@ export class IssueImplementationControls{
     const entry=this.entry(source),q=await QueueStore.open(entry.store);
     try{
       const records=q.issueImplementations(),state=records.state(source,requestId),fixed=state.plan;
-      if(!this.generated.has(source)||!entry.projectFiles||state.stopped||state.result?.status!=='completed'||
-         state.result.H1!==input.H||fixed.resourceRequests.length)throw new Error('project_work_integration_test_authority_required');
+      if(!this.generated.has(source)||!entry.projectFiles||state.stopped||provenHead(state.result)!==input.H||fixed.resourceRequests.length)throw new Error('project_work_integration_test_authority_required');
       const report=await readImplementationResult(state),bytes=await regular(fixed.path);
       if(report.tests?.passed!==true||hash(bytes)!==fixed.sha256)throw new Error('project_work_integration_preview_evidence_required');
       const project=JSON.parse(bytes.toString()).project as ProjectContract,base=q.tasks().definition(state.task);
@@ -712,20 +744,20 @@ export class IssueImplementationControls{
     const target=continuation.originalTarget,source=entry.id,q=await QueueStore.open(entry.store);try{
       const records=q.issueImplementations(),fixed=records.original(source,request.id),root=records.state(source,target.requestId),rootRequest=records.original(source,target.requestId),parent=records.state(source,continuation.predecessor.requestId),parentRequest=records.original(source,parent.id);
       const ended=continuation.endedRepair,published=ended?.published;
-      if(target.source!==source||canonical(fixed)!==canonical(request)||rootRequest.continuation||root.task!==continuation.logicalOwner||root.task!==target.task||root.operation!==target.operation||request.id!==continuation.supplement.id||request.issue.number!==root.issue||request.workspaceRequest.candidate.H!==supplementBase(continuation)||request.workspaceRequest.objects!==(published?.workspace??parent.plan?.workspace)||parent.operation!==continuation.predecessor.operation||parent.result?.status!=='completed'||!parent.result.completeCapture||parent.result.H1!==continuation.predecessor.H1||hash(canonical(parent.result))!==continuation.predecessor.resultSha256||parent.id!==root.id&&(parentRequest.continuation?.logicalOwner!==root.task||canonical(parentRequest.continuation.originalTarget)!==canonical(target)))throw new Error('project_supplement_predecessor_changed');
-      if(ended&&!repairPredecessorMatches(ended,parent.result.H1))throw new Error('formal_repair_supplement_current_base_required');
+      if(target.source!==source||canonical(fixed)!==canonical(request)||rootRequest.continuation||root.task!==continuation.logicalOwner||root.task!==target.task||root.operation!==target.operation||request.id!==continuation.supplement.id||request.issue.number!==root.issue||request.workspaceRequest.candidate.H!==supplementBase(continuation)||request.workspaceRequest.objects!==(published?.workspace??parent.plan?.workspace)||parent.operation!==continuation.predecessor.operation||!provenHead(parent.result)||!parent.result.completeCapture||parent.result.H1!==continuation.predecessor.H1||parent.result.coveringCandidate!==continuation.predecessor.coveringCandidate||hash(canonical(parent.result))!==continuation.predecessor.resultSha256||parent.id!==root.id&&(parentRequest.continuation?.logicalOwner!==root.task||canonical(parentRequest.continuation.originalTarget)!==canonical(target)))throw new Error('project_supplement_predecessor_changed');
+      if(ended&&!repairPredecessorMatches(ended,predecessorHead(continuation.predecessor)))throw new Error('formal_repair_supplement_current_base_required');
       await readImplementationResult(parent);
       if(current){
         if(ended){
           const family=records.requests(source).filter(row=>row.logicalOwner===root.task&&row.id!==request.id&&row.result?.status!=='cancelled_unstarted');
-          const latest=family.findLast(row=>row.result?.status!=='no_change');
+          const latest=family.findLast(row=>row.result?.status!=='no_change'||provenHead(row.result));
           if(root.stopped||parent.stopped||latest?.id!==parent.id)throw new Error('project_supplement_predecessor_changed');
           await this.checkEndedRepair(target,request.id,continuation.supplement.text,supplementBase(continuation),ended);
           if(!('executionKind' in entry)||!continuation.amendment||canonical(await this.reviewAmendment(entry as Entry,target,supplementBase(continuation),request.id,continuation.supplement.text,ended))!==canonical(continuation.amendment))
             throw new Error('project_supplement_review_binding_changed');
         }
         for(const resource of parent.plan.resourceRequests as string[])if(!q.resources().settledOutcome(resource))throw new Error('implementation_original_resources_unresolved');
-        if(await exists(join(parent.plan.workspace,'.git','tongxu-writer.json'))||await git(parent.plan.workspace,['rev-parse','HEAD'])!==parent.result.H1||treeHash(await tree(parent.plan.workspace,true))!==parent.result.treeSha256||await git(parent.plan.workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('project_supplement_committed_result_changed');
+        if(await exists(join(parent.plan.workspace,'.git','tongxu-writer.json'))||await git(parent.plan.workspace,['rev-parse','HEAD'])!==predecessorHead(continuation.predecessor)||treeHash(await tree(parent.plan.workspace,true))!==parent.result.treeSha256||await git(parent.plan.workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('project_supplement_committed_result_changed');
       }
     }finally{q.close();}
   }
@@ -790,55 +822,79 @@ export class IssueImplementationControls{
   }
   async supplementTargets(){const targets:Array<SupplementTarget&{title:string}>=[];for(const entry of this.entries){if(this.retired.has(entry.id))continue;const q=await QueueStore.open(entry.store);try{for(const s of q.issueImplementations().requests(entry.id)){const request=q.issueImplementations().original(entry.id,s.id);if(!request.continuation&&s.operation)targets.push({source:entry.id,requestId:s.id,task:s.task,operation:s.operation,title:'Issue #'+s.issue+' · '+q.tasks().definition(s.task).title});}}finally{q.close();}}return targets;}
   async supplementPlanningInput(target:SupplementTarget,receivedId:string,text:string,ended?:EndedRepairSupplement):Promise<SupplementPlanningSource>{
-    const source=await this.supplementSource(target);
+    const source=await this.supplementSource(target,true);
     if(!source.ready||!source.entry.projectFiles||!source.entry.workRequestId||!this.generated.has(source.entry.id))
       throw new Error(source.reason??'project_supplement_review_required');
     const issue=await this.read(source.root.issue);
     if(hash(issue.body)!==source.rootRequest.issue.bodySha256)throw new Error('implementation_issue_source_changed');
     const workflowPrompt=source.request.workflowPrompt;
     if(!workflowPrompt)throw new Error('coding_workflow_source_unavailable');
-    const originalH=source.latest.result.H1 as string,published=ended?.published;
+    const originalH=provenHead(source.latest.result)!,published=ended?.published;
     if(ended&&!repairPredecessorMatches(ended,originalH))throw new Error('formal_repair_supplement_current_base_required');
     const H=ended?.H??originalH,requestId='supplement-'+receivedId;
     if(ended)await this.checkEndedRepair(target,requestId,text,H,ended);
     const body=issue.body+(published?'\n\n## Requirements retained on the formally reviewed candidate\n'+formalRequirements(ended!):'');
-    return {input:supplementReviewInput(source.entry.repository,target,H,requestId,text,ended),
+    const criteria=source.criteria;
+    if(!criteria)throw new Error('project_supplement_review_binding_changed');
+    const {ordinaryTools}=await ordinaryTestPlan(source.request.workspaceRequest);
+    const definitions=ordinaryTools.flatMap(tool=>{
+      const prior=criteria.tools.get(tool.id);
+      return prior?[{ref:validationRef(tool),...prior}]:[];
+    });
+    return {previousValidations:{goal:criteria.goal,acceptance:criteria.acceptance,definitions},
+      input:supplementReviewInput(source.entry.repository,target,H,requestId,text,ended),
       source:{path:published?.workspace??source.latest.plan.workspace,H,repository:source.entry.repository},workflowPrompt,
       issue:{number:issue.number,body,bodySha256:hash(body),url:issue.url}};
   }
   private async reviewAmendment(entry:ReadEntry&{executionKind:string},target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement){
     return this.supplementReview?.(supplementReviewInput(entry.repository,target,H1,requestId,text,ended),entry.executionKind)??null;
   }
-  private async supplementSource(target:SupplementTarget){
+  private async supplementSource(target:SupplementTarget,includeCriteria=false){
     await this.catalog();await this.verify();const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
     try{const records=q.issueImplementations(),root=records.state(entry.id,target.requestId),rootRequest=records.original(entry.id,target.requestId);if(root.task!==target.task||root.operation!==target.operation||rootRequest.continuation)throw new Error('project_supplement_original_target_changed');
-      const family=records.requests(entry.id).filter(s=>(s.id===root.id||records.original(entry.id,s.id).continuation?.logicalOwner===root.task)&&s.result?.status!=='cancelled_unstarted'),last=family.at(-1)??root,latest=last.result?.status==='no_change'?[...family].reverse().find(s=>s.result?.status==='completed')??last:last,request=records.original(entry.id,latest.id);
-      if(this.retired.has(entry.id)||root.stopped||latest.stopped||latest.result?.status!=='completed'||!latest.result?.H1||!latest.result.completeCapture)return {entry,root,rootRequest,latest,request,ready:false,reason:latest.reason??(root.stopped||latest.stopped||this.retired.has(entry.id)?'implementation_stopped':latest.result?'project_supplement_requires_successful_commit':'project_supplement_original_pending_or_unknown')};
+      const family=records.requests(entry.id).filter(s=>(s.id===root.id||records.original(entry.id,s.id).continuation?.logicalOwner===root.task)&&s.result?.status!=='cancelled_unstarted'),last=family.at(-1)??root,latest=last.result?.status==='no_change'&&!provenHead(last.result)?family.findLast(s=>provenHead(s.result))??last:last,request=records.original(entry.id,latest.id);
+      if(this.retired.has(entry.id)||root.stopped||latest.stopped||!provenHead(latest.result)||!latest.result?.completeCapture)return {entry,root,rootRequest,latest,request,ready:false,reason:latest.reason??(root.stopped||latest.stopped||this.retired.has(entry.id)?'implementation_stopped':latest.result?'project_supplement_requires_successful_commit':'project_supplement_original_pending_or_unknown')};
       await this.report(entry.id,latest.id);for(const resource of latest.plan.resourceRequests as string[])if(!q.resources().settledOutcome(resource))return {entry,root,rootRequest,latest,request,ready:false,reason:'implementation_original_resources_unresolved'};
-      const workspace=latest.plan.workspace;if(await exists(join(workspace,'.git','tongxu-writer.json'))||await git(workspace,['rev-parse','HEAD'])!==latest.result.H1||treeHash(await tree(workspace,true))!==latest.result.treeSha256||await git(workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('project_supplement_committed_result_changed');
-      return {entry,root,rootRequest,latest,request,ready:true,reason:null};
+      const workspace=latest.plan.workspace;if(await exists(join(workspace,'.git','tongxu-writer.json'))||await git(workspace,['rev-parse','HEAD'])!==provenHead(latest.result)||treeHash(await tree(workspace,true))!==latest.result.treeSha256||await git(workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('project_supplement_committed_result_changed');
+      let criteria;
+      if(includeCriteria){
+        const base=q.tasks().definition(root.task),current=q.tasks().definition(request.task);
+        const tools=new Map([['work-acceptance',{requirement:base.goal,acceptance:base.acceptance}]]);
+        for(const row of family){
+          const amendment=records.original(entry.id,row.id).continuation?.amendment;
+          if(amendment)tools.set(supplementTestId(amendment),{requirement:amendment.requirement,acceptance:amendment.acceptance});
+        }
+        criteria={goal:current.goal,acceptance:current.acceptance,tools};
+      }
+      return {entry,root,rootRequest,latest,request,ready:true,reason:null,criteria};
     }finally{q.close();}
   }
   async ordinarySupplementContainsRepair(target:SupplementTarget,H:string,repairedH:string){
     if(!/^[a-f0-9]{40}$/.test(repairedH))return false;
     const source=await this.supplementSource(target);
-    if(!source.ready||source.latest.result.H1!==H)return false;
+    if(!source.ready||provenHead(source.latest.result)!==H)return false;
     return await git(source.latest.plan.workspace,['merge-base',repairedH,H]).catch(()=>null)===repairedH;
   }
   async readSupplement(target:SupplementTarget,compiled:string|null,text:string,receivedId?:string,ended?:EndedRepairSupplement):Promise<Row>{
     if(!compiled){
       const original=await this.supplementSource(target);
-      const H=original.latest.result?.H1;
+      const H=provenHead(original.latest.result);
       if(ended&&original.ready&&!repairPredecessorMatches(ended,H))
         return {ready:false,H1:H,reason:'formal_repair_supplement_current_base_required'};
-      const input=original.ready&&original.entry.projectFiles&&receivedId&&original.entry.workRequestId
+      const input=original.ready&&H&&original.entry.projectFiles&&receivedId&&original.entry.workRequestId
         ?supplementReviewInput(original.entry.repository,target,ended?.H??H,'supplement-'+receivedId,text,ended):null;
       const review=input?await this.supplementReview?.(input,original.entry.executionKind):null;
       const reviewRequired=original.ready&&original.entry.projectFiles&&!review;
       const planning=input?await this.supplementReviewStatus?.(input):null;
-      if(ended?.published&&review){
-        try{await supplementTestPlan(original.request.workspaceRequest,review,ended.published);}
-        catch(error){return {ready:false,H1:ended.H,planning,reason:(error as Error).message};}
+      if(review&&(ended?.published||review.validation.replaces?.length)){
+        try{
+          let inherited:FormalTestRef[]=[];
+          if(review.validation.replaces?.length){
+            const q=await QueueStore.open(original.entry.store);
+            try{inherited=inheritedFormalPlans(q.issueImplementations(),original.entry.id,original.request);}finally{q.close();}
+          }
+          await supplementTestPlan(original.request.workspaceRequest,review,ended?.published,inherited);
+        }catch(error){return {ready:false,H1:ended?.H??H,planning,reason:(error as Error).message};}
       }
       return {ready:original.ready&&!reviewRequired&&(!ended||!!review),...(reviewRequired&&original.entry.workRequestId&&(!planning||planning.state==='ready_to_retry')?{canRequestReview:true}:{}),
         ...(planning?{planning}:{}),reason:reviewRequired?'project_supplement_review_required':original.reason,issue:original.root.issue,originalOperation:original.root.operation,predecessorOperation:original.latest.operation,H1:ended?.H??H??null,
@@ -875,7 +931,7 @@ export class IssueImplementationControls{
         if(!input||capture.binding.run!==state.plan.operationRoot||canonical(input.request)!==canonical(report?.validationCorrection?request:expected))throw new Error('project_supplement_original_delivery_changed');
         recipient={role:'implementer',work:target.source,sessionId:capture.binding.sessionId};
       }catch(error){if(report)throw error;}
-      const coveringCandidate=amendment&&report?.status==='completed'&&report?.tests?.passed===true&&report.tests.tools?.some((tool:Row)=>tool.id===supplementTestId(amendment)&&tool.exitCode===0)?report.H1:null;
+      const coveringCandidate=amendment&&report?.tests?.passed===true&&report.tests.tools?.some((tool:Row)=>tool.id===supplementTestId(amendment)&&tool.exitCode===0)?provenHead(report):null;
       const resumable=!!amendment&&!historical&&!state.stopped&&!this.active.has(target.source+':'+compiled)&&['registered','prepared'].includes(state.phase);
       const successful=!historical&&(amendment?!!coveringCandidate:['completed','no_change'].includes(state.result?.status)&&!!report);
       const endedRepair=continuation.endedRepair;
@@ -896,7 +952,7 @@ export class IssueImplementationControls{
       await this.prepareSelected(target.source,{requestId:id,issueNumber:existing.issue.number},{entry,continuation:existing.continuation!,beforeRegistration});
     }else{
       const source=await this.supplementSource(target);if(!source.ready)throw new Error(source.reason??'project_supplement_original_pending_or_unknown');
-      const originalH=source.latest.result.H1,published=endedRepair?.published,H=endedRepair?.H??originalH;
+      const originalH=provenHead(source.latest.result)!,published=endedRepair?.published,H=endedRepair?.H??originalH;
       if(endedRepair){
         if(!repairPredecessorMatches(endedRepair,originalH))throw new Error('formal_repair_supplement_current_base_required');
         await this.checkEndedRepair(target,id,text,H,endedRepair);
@@ -906,9 +962,9 @@ export class IssueImplementationControls{
       const queue=await QueueStore.open(entry.store),history:NonNullable<ImplementationRequest['continuation']>['history']=[];
       try{
         // Keep reports flat and supplement strings opaque; never copy request envelopes.
-        for(const s of queue.issueImplementations().requests(target.source)){const request=queue.issueImplementations().original(target.source,s.id);if(s.id!==source.root.id&&request.continuation?.logicalOwner!==target.task)continue;if(s.result?.status==='cancelled_unstarted')continue;if(!['completed','no_change'].includes(s.result?.status))throw new Error('project_supplement_original_pending_or_unknown');const result=await this.report(target.source,s.id);history.push({requestId:s.id,operation:s.operation,H0:s.H0,H1:result.H1??result.H0,sessionId:result.sessionId,report:result.report,...(request.continuation?{supplement:request.continuation.supplement}:{})});}
+        for(const s of queue.issueImplementations().requests(target.source)){const request=queue.issueImplementations().original(target.source,s.id);if(s.id!==source.root.id&&request.continuation?.logicalOwner!==target.task)continue;if(s.result?.status==='cancelled_unstarted')continue;if(!['completed','no_change'].includes(s.result?.status))throw new Error('project_supplement_original_pending_or_unknown');const result=await this.report(target.source,s.id);history.push({requestId:s.id,operation:s.operation,H0:s.H0,H1:result.H1,...(result.coveringCandidate?{coveringCandidate:result.coveringCandidate}:{}),sessionId:result.sessionId,report:result.report,...(request.continuation?{supplement:request.continuation.supplement}:{})});}
       }finally{queue.close();}
-      const continuation:NonNullable<ImplementationRequest['continuation']>={logicalOwner:target.task,originalTarget:target,predecessor:{requestId:source.latest.id,operation:source.latest.operation,H1:source.latest.result.H1,resultSha256:hash(canonical(source.latest.result))},supplement:{id,text},...(amendment?{amendment}:{}),...(endedRepair?{endedRepair}:{}),history};if(Buffer.byteLength(canonical(continuation))>192*1024||history.length>32)throw new Error('project_supplement_context_limit');
+      const continuation:NonNullable<ImplementationRequest['continuation']>={logicalOwner:target.task,originalTarget:target,predecessor:{requestId:source.latest.id,operation:source.latest.operation,...(source.latest.result!.status==='no_change'?{H1:null,coveringCandidate:originalH}:{H1:originalH}),resultSha256:hash(canonical(source.latest.result))},supplement:{id,text},...(amendment?{amendment}:{}),...(endedRepair?{endedRepair}:{}),history};if(Buffer.byteLength(canonical(continuation))>192*1024||history.length>32)throw new Error('project_supplement_context_limit');
       await this.prepareSelected(target.source,{requestId:id,issueNumber:source.root.issue},{entry:{...entry,H0:H,objects:published?.workspace??source.latest.plan.workspace},continuation,beforeRegistration});
     }
     await this.boundSupplement(target,id,text);

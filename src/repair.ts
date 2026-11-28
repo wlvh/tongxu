@@ -174,6 +174,8 @@ async function sealResult(operation: string, result: any) {
 export async function runRepair(planPath: string, operation: string, reconcileEnded = false, externalGate?: (effect?: () => void) => void,refreshExternal?:()=>Promise<void>) {
   const planBytes = await regular(planPath), plan = JSON.parse(planBytes.toString()) as RepairPlan;
   const project = plan.test === 'registered-project-tests-v1';
+  if (plan.project?.projectFiles) throw new Error('project_file_scope_requires_original_controller');
+  if (project && plan.project?.protectedPaths?.length===0) throw new Error('invalid_project_repair_scope');
   if (plan.project?.queueOperation && !externalGate) throw new Error('original_queue_repair_entry_required');
   if (project && operation !== join(resolve(plan.workspace, '..'), 'operation')) throw new Error('project_operation_changed');
   const readTree = () => tree(plan.workspace, project);
