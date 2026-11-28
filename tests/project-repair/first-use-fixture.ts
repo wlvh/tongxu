@@ -1723,7 +1723,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.deepEqual(combined.value.tests.tools.map((tool:any)=>[tool.id,tool.status,tool.successfulExit]),
        expectedTools.map(tool=>[tool.id,'completed',true]));
      assert.equal(combined.value.formalReview,'not_run');
-     let recoveredLegacy=false;
+     let checkedFormalCriteria=false;
      const workDetail=ProjectWork.prototype.detail;
      const checkLegacy=t.mock.method(ProjectWork.prototype,'detail',async function(this:ProjectWork,...args:Parameters<ProjectWork['detail']>){
        const value=await workDetail.apply(this,args);
@@ -1737,18 +1737,24 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          const work={id:b,account:account.id,repository:repository.id,nodeId:repository.nodeId,
            target:{source:draft.source,requestId:draft.requestId,task:root.task,operation:root.operation}};
          const candidate={repository:repository.full_name,pr:1,H:combined.value.H,B:nextBase,target:'main',requirementsSha256:hash(draft.issue.body)};
-         assert.deepEqual(await this.recoverFormalCombination(args[0],work,candidate,draft.issue),{
-           workId:b,version:draft.version,issueBodySha256:draft.issue.bodySha256,source:withNewBase.integrationSource,H:combined.value.H
-         });
-         recoveredLegacy=true;
+         // This legacy request has no evidence of the clarifications adopted after the original work.
+         // It cannot inherit their tested combination. The explicit current request must still work.
+         await assert.rejects(this.recoverFormalCombination(args[0],work,candidate,draft.issue),/formal_original_project_work_changed/);
+         const source=withNewBase.integrationSource;
+         assert.equal(source.criteria.requestId,lastClarification.id);
+         assert.equal(source.criteria.testPlanSha256,lastClarification.testCandidateBinding.testPlanSha256);
+         const check=await this.checkFormalCombination(args[0],{workId:b,version:draft.version,issueBodySha256:draft.issue.bodySha256,source,H:combined.value.H});
+         check();
+         checkedFormalCriteria=true;
        }
        return value;
      });
      try{
-       const tested=await detail(b);
-       assert.deepEqual(tested.integrationValidation,combined.value);
-       assert.equal(tested.explanationHead,combined.value.H);
-       assert.equal(recoveredLegacy,true);
+       const response=await get('/api/project-work/'+b);
+       assert.equal(response.status,200,JSON.stringify(response.value));
+       assert.deepEqual(response.value.integrationValidation,combined.value);
+       assert.equal(response.value.explanationHead,combined.value.H);
+       assert.equal(checkedFormalCriteria,true);
      }finally{checkLegacy.mock.restore();}
      const combinedCandidate={...workCandidate,H:combined.value.H},reviewCombination='/api/project-work/'+b+'/integration-review';
      const explainCombination='/api/project-work/'+b+'/explain';
