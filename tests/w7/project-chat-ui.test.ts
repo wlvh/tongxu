@@ -10,7 +10,7 @@ async function page(){
   const document:any={activeElement:null,body:{classList:{toggle:()=>{}}}},timers=new Map<number,()=>unknown>();let sequence=0,mainRenders=0;const sends:Array<{path:string;options:any;resolve:(v:any)=>void}>=[];
   const context=createContext({crypto:{randomUUID},entryInfo:{githubProjects:true},gh:{account:{id:7},selected:{id:1,fullName:'fixture/project'},epoch:1},view:'github',key:'key',state:null,document,setTimeout:(fn:()=>unknown)=>{timers.set(++sequence,fn);return sequence;},clearTimeout:(id:number)=>timers.delete(id),githubErrors:{},rememberWorkbenchPosition:()=>{},forgetWorkbenchPosition:()=>{},readableReason:(x:any)=>x,date:(x:any)=>x,openSecretaryReport:()=>{},$:get,el:(tag:string,text?:string)=>Object.assign(new Element(tag),{textContent:text??''}),append:(e:Element,...items:Element[])=>{e.append(...items);return e;},intro:()=>new Element('intro'),renderGithub:()=>{mainRenders++;},api:(path:string)=>new Promise((resolve,reject)=>calls.push({path,resolve,reject})),render:()=>{mainRenders++;}});
   (context as any).workspaceFetch=(path:string,options:any)=>new Promise(resolve=>sends.push({path,options,resolve}));
-  runInContext(await readFile(new URL('../../../web/workbench/project-chat.js',import.meta.url),'utf8'),context);return {run:(s:string)=>runInContext(s,context),calls,sends,nodes,document,timers,mainRenders:()=>mainRenders,fireTimer:()=>{const [id,fn]=[...timers][0]!;timers.delete(id);return fn();}};
+  runInContext(await readFile('web/workbench/project-chat.js','utf8'),context);return {run:(s:string)=>runInContext(s,context),calls,sends,nodes,document,timers,mainRenders:()=>mainRenders,fireTimer:()=>{const [id,fn]=[...timers][0]!;timers.delete(id);return fn();}};
 }
 const A='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',B='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const list={available:true,conversations:[{id:A,title:'A'},{id:B,title:'B'}],busy:[],executionKind:'fixture'};
@@ -60,6 +60,69 @@ test('a busy secretary keeps the bounded task supplement composer available and 
  p.run(`chatData().supplements=[${JSON.stringify(receipt)}];renderProjectChat()`);assert.equal(p.nodes.get('project-chat-supplements')!.children[0]!.children[0]!.textContent,'补充已收件');assert.equal(p.mainRenders(),0);
 });
 
+
+
+test('S2 supplement readback preserves full original receipt IDs and cancellation identity', async () => {
+  const p = await page();
+  const legacyId = '12345678-1234-4234-8234-123456789ab1';
+  const sharedOriginalId = '12345678-1234-4234-8234-123456789ab2';
+  const partId = 'abcdef90-1234-4234-8234-123456789ab3';
+  const supplements = [
+    {id: legacyId, text: '旧单项原文', cancelled: false},
+    {id: partId, originalRequestId: sharedOriginalId, text: '共同原件的一条分项', cancelled: false},
+  ];
+  const readConversation = async (call: number) => {
+    assert.equal(p.calls[call]!.path, '/api/project-secretary');
+    p.calls[call]!.resolve(list);
+    await flush();
+    assert.equal(p.calls[call + 1]!.path, '/api/project-secretary/conversations/' + A);
+    p.calls[call + 1]!.resolve({messages: messages(A), supplements});
+  };
+  const cards = () => p.nodes.get('project-chat-supplements')!.children;
+  const text = (node: any): string => node.textContent + node.children.map(text).join('');
+  const checkCards = () => {
+    assert.equal(cards().length, 2);
+    assert.ok(cards()[0]!.children.some(node => node.textContent === '原收件编号：' + legacyId));
+    assert.ok(cards()[1]!.children.some(node => node.textContent === '原收件编号：' + sharedOriginalId));
+    assert.ok(!text(cards()[0]).includes(sharedOriginalId));
+    assert.ok(!text(cards()[1]).includes(legacyId));
+    assert.ok(!text(cards()[1]).includes(partId));
+    for (const card of cards()) assert.match(text(card), /收件不等于送达/);
+  };
+
+  // Open the ordinary conversation from an empty page, then view it again.
+  const before = p.sends.length;
+  let pending = p.run('loadProjectChat()');
+  await readConversation(0);
+  await pending;
+  checkCards();
+  assert.equal(p.sends.length, before);
+
+  pending = p.run('loadProjectChat()');
+  await readConversation(2);
+  await pending;
+  checkCards();
+  assert.equal(p.sends.length, before);
+
+  const cancel = cards()[1]!.children.find(node => node.tag === 'button' && node.textContent === '取消未发送补充');
+  assert.ok(cancel);
+  pending = cancel.onclick();
+  assert.equal(p.sends.length, before + 1);
+  const action = p.sends[before]!;
+  assert.equal(action.path, '/api/project-secretary/cancel-supplement');
+  assert.equal(action.options.method, 'POST');
+  assert.deepEqual(JSON.parse(action.options.body), {requestId: partId});
+
+  supplements[1]!.cancelled = true;
+  action.resolve({ok: true, json: async () => ({requestId: partId, cancelled: true, newModelInputs: 0})});
+  await flush();
+  await readConversation(4);
+  await pending;
+  assert.match(text(cards()[0]), /补充已收件/);
+  assert.match(text(cards()[1]), /补充已取消/);
+  assert.ok(cards()[1]!.children.some(node => node.textContent === '原收件编号：' + sharedOriginalId));
+  assert.equal(p.sends.length, before + 1);
+});
 
 test('selected approved work uses an explicit ask mode with fixed target and keeps busy work separate from saved supplements',async()=>{
  const p=await page(),target={source:'implementation',issueNumber:74};p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:[],workOptions:[{...target,title:'Issue #74'}]})});renderProjectChat()`);const choose=p.nodes.get('project-chat-recipient')!;choose.value=JSON.stringify({kind:'project_work',target});choose.onchange();assert.equal(p.nodes.get('project-chat-send')!.textContent,'交给秘书办理');assert.match(p.nodes.get('project-chat-limit')!.textContent,/额外文字不增加权限/);const input=p.nodes.get('project-chat-input')!;input.value='保留这段完整原话并办理所选工作';input.oninput();p.run('loadProjectChat=async()=>{}');const pending=p.run('sendProjectChat()');assert.equal(p.sends[0]!.path,'/api/project-secretary/ask');const body=JSON.parse(p.sends[0]!.options.body);assert.deepEqual(body.workTarget,target);assert.equal(body.question,input.value);assert.equal(body.conversationId,A);p.sends[0]!.resolve({ok:true,json:async()=>({registered:true})});await pending;p.run("chatData().busy=[{status:'running'}];renderProjectChat()");assert.equal(p.nodes.get('project-chat-send')!.disabled,true);await p.run('sendProjectChat()');assert.equal(p.sends.length,1);
