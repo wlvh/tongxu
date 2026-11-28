@@ -27,7 +27,8 @@ if(!dockerPath) throw new Error('TONGXU_TEST_DOCKER_CONFIG required');
 const docker=JSON.parse(await readFile(dockerPath,'utf8'));
 
 export async function setupRepair(t: test.TestContext, mode='return', modelMode='project') {
-  const f=await setup(t,mode), model=await fixture(t,modelMode);
+  // A queue repair can run registered Docker tests both before and after the edit in one turn.
+  const f=await setup(t,mode), model=await fixture(t,modelMode,true,60000);
   const objects=f.plan.objects;
   await mkdir(join(objects,'src'));await mkdir(join(objects,'test'));
   await writeFile(join(objects,'src/normalize.mjs'),"export function normalizeLabel(value){return value.trim();}\n");
