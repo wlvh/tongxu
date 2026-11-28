@@ -1858,7 +1858,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      combinedPlan.formalReview={path:formal.catalog,sha256:hash(await readFile(formal.catalog))};
      await app.close();
      await writeFile(planPath,canonical(combinedPlan));
-     app=await startWorkbench(planPath,undefined,{...dependencies,formalSourceReader:async()=>formal.live});
+     const formalDependencies={...dependencies,formalSourceReader:async()=>{
+       // The production reader runs a source tick. Refresh the registered fake
+       // remote too when a long host run crosses the observation lifetime.
+       if(formal.live.observation&&Date.parse(formal.q.events().source(formal.live.candidate.pr).validUntilAt)<=Date.now()){
+         await sourceTick(formal.store);
+       }
+       return formal.live;
+     }};
+     app=await startWorkbench(planPath,undefined,formalDependencies);
      url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
      await get('/api/github/projects');
      const currentCWork=await detail(c);
@@ -1950,17 +1958,32 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(needsReview.original.continuationBase,repair.H1);
      assert.equal(needsReview.original.recipient.sessionId,firstRepair.sessionId);
      const beforeEvidence=join(formal.q.formalReviews().state(repairOperation).request.directory,'round-1-correctness-initial','stdout.ndjson');
+     const originalEvidence=await readFile(beforeEvidence);
+     const reviewJoined=()=>post('/api/project-secretary/review-supplement',{requestId:joinedMember});
      await rename(beforeEvidence,beforeEvidence+'.missing');
      try{
        const blocked=await joinedRow();
        assert.equal(blocked.original.reason,'formal_repair_supplement_lineage_pending',JSON.stringify(blocked));
        assert.equal(blocked.original.ready,false);
-       assert.equal((await post('/api/project-secretary/review-supplement',{requestId:joinedMember})).status,503);
+       const withheld=await reviewJoined();
+       assert.equal(withheld.status,503,JSON.stringify(withheld.value));
+       assert.equal(withheld.value.error,'formal_repair_supplement_lineage_pending');
        assert.equal((await post('/api/project-secretary/continue-supplements',{target:lateTarget})).status,202);
        assert.equal((await joinedRow()).compiledRequest,null);
      }finally{await rename(beforeEvidence+'.missing',beforeEvidence);}
-     assert.equal((await post('/api/project-secretary/review-supplement',{requestId:joinedMember})).status,202);
+     assert.deepEqual(await readFile(beforeEvidence),originalEvidence);
+     await app.close();
+     app=await startWorkbench(planPath,undefined,formalDependencies);
+     url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
+     await get('/api/github/projects');
+     const coldFormal=await get('/api/formal-review');
+     assert.equal(coldFormal.status,200,JSON.stringify(coldFormal.value));
+     const admitted=await reviewJoined();
+     assert.equal(admitted.status,202,JSON.stringify(admitted.value));
      const readyJoined=await until(()=>joinedRow(),row=>row?.original?.ready===true);
+     assert.equal(readyJoined.compiledRequest,null);
+     assert.equal(readyJoined.original.continuationBase,repair.H1);
+     assert.equal(readyJoined.original.recipient.sessionId,firstRepair.sessionId);
      assert.equal(readyJoined.original.adopted,false);
      assert.equal((await post('/api/project-secretary/continue-supplements',{target:lateTarget})).status,202);
      const finishedJoined=await until(()=>joinedRow(),row=>!!row?.original?.coveringCandidate);

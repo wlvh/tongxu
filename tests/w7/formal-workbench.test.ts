@@ -86,6 +86,22 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  assert.equal((await controls.workRepairInbox(target,randomUUID(),text))?.endedRepair?.H,candidate.H);
  assert.deepEqual(handoff?.published?.ancestors?.map(step=>[step.previousH,step.H]),[[H0,H1]]);
  assert.ok(original&&'recipient' in original);assert.equal(original.recipient?.sessionId,'fixture-session-1');
+ if(!revoke){
+   // An expired observation lives in the persistent queue across controller
+   // reopen. The reader refreshes it before the actual Owner/currentness gate.
+   let fresh=false,reads=0;
+   const requireCurrent=FormalReviews.prototype.requireCurrentHandoffReview;
+   const expired=t.mock.method(FormalReviews.prototype,'requireCurrentHandoffReview',function(this:FormalReviews,...args:Parameters<typeof requireCurrent>){
+     if(!fresh)throw new Error('formal_repair_supplement_current_base_required');
+     return requireCurrent.apply(this,args);
+   });
+   try{
+     const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>{reads++;fresh=true;return live;});
+     const restored=await cold.workRepairInbox(target,requestId,text);
+     assert.equal(reads,1);
+     assert.deepEqual(restored,original);
+   }finally{expired.mock.restore();}
+ }
  const catalog=join(f.root,'ordinary-catalog.json'),contents=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[]});
  await writeFile(catalog,contents);
  const ordinary=await IssueImplementationControls.load(catalog,hash(contents),candidate.repository,async()=>({...f.live.issue,title:'Fixture Issue'}),async()=>{});
