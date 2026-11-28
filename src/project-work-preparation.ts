@@ -1,4 +1,4 @@
-import {workValidationInvocation,workPreparationBudgets,workValidationProblem} from './work-validation-invocation.js';
+import {preparationValidationFacts,workValidationProblem} from './work-validation-invocation.js';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {readFile,writeFile} from 'node:fs/promises';
@@ -107,7 +107,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   const validationEnvironment=await prepareWorkEnvironment(o.verification,join(o.directory,'environment'),o.source.H,T,{refresh:check,start:effect=>{if(o.stopped())throw new Error('project_work_preparation_stopped');effect();}});
   await check();
   const previous=await previousPreparationContext(o.previous,o.source,o.issue,o.goal);
-  const input={preparationVersion:workflowPrompt?5:4,repositoryFileSlices:'search',...(workflowPrompt?{workflowPrompt}:{}),...(previous.context?{previousPreparation:previous.context}:{}),validationInvocation:workValidationInvocation(o.verification.node),materialBudgets:workPreparationBudgets,validationEnvironment,kind:'project_work_engineering_preparation',source:o.source,issue:o.issue,userGoal:o.goal,files:files.map(({path,mode,bytes})=>({path,mode,bytes})),supportedValidation:'Registered Docker Node validation with the observed optional in-container capabilities below; no installation,network or host shell',toolLimit:32,timeLimitMs:o.config.timeoutMs};
+  const input={preparationVersion:workflowPrompt?5:4,repositoryFileSlices:'search',...(workflowPrompt?{workflowPrompt}:{}),...(previous.context?{previousPreparation:previous.context}:{}),...preparationValidationFacts(o.verification.node,!!workflowPrompt),validationEnvironment,kind:'project_work_engineering_preparation',source:o.source,issue:o.issue,userGoal:o.goal,files:files.map(({path,mode,bytes})=>({path,mode,bytes})),supportedValidation:'Registered Docker Node validation with the observed optional in-container capabilities below; no installation,network or host shell',toolLimit:32,timeLimitMs:o.config.timeoutMs};
   const bytes=preparationInputBytes(input);
   await writeFile(join(o.directory,'input.json'),bytes,{flag:'wx',mode:0o600});
   const candidate:Candidate={kind:'local-git',repository:'local/project-work-preparation',pr:null,H:o.source.H,B:o.source.H,target:'preparation'},observations:unknown[]=[];let calls=0,total=0,turnStarted:number|null=null;
@@ -201,7 +201,14 @@ async function readPreparationInput(directory:string,source:FixedRepository){
   if(version>=2){
     const T=(await fixedGit(source,['rev-parse',source.H+'^{tree}'])).toString().trim();
     if(canonical(input.validationEnvironment)!==canonical(await readWorkEnvironment(join(directory,'environment'),source.H,T)))throw new Error('project_work_environment_binding_changed');
-    if(version>=3){const evidence=JSON.parse((await regular(join(directory,'environment/observation.json'))).toString());if(canonical(input.validationInvocation)!==canonical(workValidationInvocation(evidence.configuration.node))||canonical(input.materialBudgets)!==canonical(workPreparationBudgets))throw new Error('project_work_validation_invocation_changed');}
+    if(version>=3){
+      const evidence=JSON.parse((await regular(join(directory,'environment/observation.json'))).toString());
+      // Older V5 captures used the same file-only description as V3/V4.
+      const scopeAware=version===5&&input.validationInvocation?.kind==='node-esm-eval-cwd-v2';
+      const expected=preparationValidationFacts(evidence.configuration.node,scopeAware);
+      if(canonical(input.validationInvocation)!==canonical(expected.validationInvocation)||canonical(input.materialBudgets)!==canonical(expected.materialBudgets))
+        throw new Error('project_work_validation_invocation_changed');
+    }
   }
   if(!isDeepStrictEqual(starts[0].params.dynamicTools,preparationToolsFor(input.repositoryFileSlices??false))||turns[0].params.input?.[0]?.text!==bytes.toString()||!isDeepStrictEqual(turns[0].params.outputSchema,schema))throw new Error('project_work_preparation_capture_changed');
   return {bytes,input,instructions,version,schema,sent,start:starts[0],turn:turns[0]};

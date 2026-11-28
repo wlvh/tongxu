@@ -1955,6 +1955,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const route='/api/project-work/'+id;
      const prepared=(await get(route)).value;
      assert.equal(prepared.draft.preparation.preparationVersion,5);
+     const preparationInput=JSON.parse(await readFile(join(directory,'input.json'),'utf8'));
+     assert.equal(preparationInput.validationInvocation.kind,'node-esm-eval-cwd-v2');
+     assert.match(preparationInput.validationInvocation.sourceByScope.project,/Full candidate checkout/);
+     assert.match(preparationInput.validationInvocation.sourceByScope.files,/Only selected material/);
+     assert.deepEqual(preparationInput.materialBudgets.selectedFileBytes,{project:512*1024,files:256*1024});
      assert.ok(prepared.draft.preparation.proposal.materialPaths.includes('large-validation.mjs'));
      await approveIssue(id);
      const request={version:prepared.draft.version,proposalSha256:prepared.draft.preparation.proposalDigest};
