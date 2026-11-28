@@ -1070,7 +1070,24 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    let hidden: {path:string;retained:string}|undefined;
    if(sameIssue){
      assert.equal((await start(next.requestId,true)).value.error,'project_issue_review_approval_pending');
-     await approveIssue(next.requestId);
+     const originalReview=await approveIssue(next.requestId);
+     active=false;
+     for(const goal of [next.goal,'Show the full receipt identifier in the ordinary view']){
+       const work={...next,requestId:randomUUID(),conversationId:randomUUID(),goal};
+       assert.equal((await post('/api/project-work/create',work)).status,200);
+       const route='/api/project-work/'+work.requestId,initial=(await get(route)).value;
+       assert.equal(initial.draft.issueReviewRequired,undefined);
+       const requested=await post(route+'/review-issue',{issueBodySha256:initial.draft.issue.bodySha256});
+       assert.equal(requested.status,202);
+       const reviewed=await approveIssue(work.requestId);
+       const same=goal===next.goal;
+       assert.equal(reviewed.correctness.initial.reviewedInputSha256===originalReview.correctness.initial.reviewedInputSha256,same);
+       assert.equal((await get(route)).value.draft.issueReviewSourceWork,next.requestId);
+       assert.equal((await post(route+'/prepare',{goal})).status,202);
+       await wait(work.requestId,'prepared');
+       assert.equal((await get(route)).value.draft.preparation.preparationVersion,5);
+     }
+     active=true;
      const root=join(config.root,'works',next.requestId),review=(await readdir(root)).find(name=>name.startsWith('issue-review-'))!;
      const path=join(root,review,'minimality','stdout.ndjson');
      hidden={path,retained:path+'.fixture-hidden'};

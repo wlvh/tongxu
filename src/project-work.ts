@@ -252,18 +252,20 @@ export class ProjectWork{
       d.preparation.workflowPrompt?.executionContract==='coding-loop-v2'||d.issueReviewRequired===true);
     return d.issueReviewRequired===true||!!this.store.issueProposalAssociation(scope,d.issue.number);
   }
-  private issueReviewMaterial(scope:ProjectChatScope,d:ProjectWorkDraft,work=this.store.issueReviewOwner(scope,d.issue.number)??d.id):ReviewMaterial|null{
+  private issueReviewMaterial(scope:ProjectChatScope,d:ProjectWorkDraft):ReviewMaterial|null{
     const head=(d.issue as Row).defaultHead??d.preparation?.H;
     if(typeof head!=='string'||!/^[a-f0-9]{40}$/.test(head))return null;
     const revision=this.store.issueRevision(scope,d.issue.number,d.issue.bodySha256);
     const association=this.store.issueProposalAssociation(scope,d.issue.number);
+    const work=(!association?d.issueReviewSourceWork:undefined)??this.store.issueReviewOwner(scope,d.issue.number)??d.id;
     const proposal=association&&this.store.issueProposal(scope,association.proposalId);
     if(association&&(!proposal||proposal.head!==association.proposalHead||proposal.body_sha256!==association.proposalBodySha256||
        hash(proposal.goal)!==association.originalGoalSha256))
       throw new Error('project_issue_draft_original_changed');
     const origin=work===d.id?d:this.store.get(scope,work);
-    const goal=proposal?.goal??origin.issueReviewGoal??origin.goal;
-    return {work,repository:scope.repository.fullName,head,goal,...(association?{association}:{}),...(revision?{revision}:{}),
+    const originalGoal=proposal?.goal??origin.issueReviewGoal??origin.goal;
+    const ownGoal=!!d.issueReviewSourceWork&&!association&&d.goal!==originalGoal;
+    return {work:ownGoal?d.id:work,repository:scope.repository.fullName,head,goal:ownGoal?d.goal:originalGoal,...(association?{association}:{}),...(revision?{revision}:{}),
       issue:{number:d.issue.number,body:d.issue.body,bodySha256:d.issue.bodySha256,url:d.issue.url}};
   }
   private issueReviewPath(material:ReviewMaterial){
@@ -308,9 +310,16 @@ export class ProjectWork{
       if(issue.url!==d.issue.url||hash(issue.body)!==d.issue.bodySha256)throw new Error('project_issue_review_binding_changed');
       await this.associateIssue(scope,issue,undefined,this.legacyProposalIssue(scope,d));
     }
+    d=this.store.get(scope,id);
+    if(d.stopRequested||b.issueBodySha256!==d.issue.bodySha256)throw new Error('project_issue_review_binding_changed');
+    if(!hasIssueAcceptancePlan(d.issue.body))throw new Error('project_issue_review_acceptance_plan_required');
+    if(d.version===0&&!d.preparation&&!d.issueReviewRequired&&!this.store.issueProposalAssociation(scope,d.issue.number)){
+      const origin=this.store.issueReviewOwner(scope,d.issue.number);
+      if(origin&&origin!==id)d=this.save(scope,{...d,issueReviewRequired:true,issueReviewSourceWork:origin},'issue_review_requested',
+        'Explicit review for this new work; identical Issue material may reuse the original exchange');
+    }
     const material=this.issueReviewMaterial(scope,d);
     if(b.issueBodySha256!==d.issue.bodySha256||!material||d.stopRequested)throw new Error('project_issue_review_binding_changed');
-    if(!hasIssueAcceptancePlan(d.issue.body))throw new Error('project_issue_review_acceptance_plan_required');
     const path=this.issueReviewPath(material),previous=await this.issueReviewState(scope,d,undefined,true);
     if(previous)return previous;
     const peer=currentAIChoice('verifier_impact');
