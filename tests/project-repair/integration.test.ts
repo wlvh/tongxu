@@ -794,8 +794,8 @@ try{
    }
    const proof=await prove();
    assert.equal(proof.record.testToolCalls,1);assert.equal(proof.record.readToolCalls,1);
-   const oldCheck=rows.readonlyCheck(id,requestId);
-   rows.readonlyCheckRejected(id,requestId,oldCheck.checkId,'implementation_readonly_project_test_effect_unreconciled',null);
+   const oldCheck=rows.hostFailureCheck(id,requestId);
+   rows.hostFailureCheckRejected(id,requestId,oldCheck.checkId,'implementation_readonly_project_test_effect_unreconciled',null);
    assert.equal(rows.state(id,requestId).readonlyFailureBlocked,null);
    const info=await controls.failureRestartInfo(id,requestId);
    f.changeIssue(f.body+' The source changed.');

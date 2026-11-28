@@ -481,6 +481,19 @@ test('a rejected project lookup offers settlement for the original request',asyn
  assert.equal(find(p.nodes.get('content'),title),undefined);
 });
 
+test('a failed replace offers an explicit check on its own work, and rendering never sends it',async()=>{
+ const p=await workPage(),title='核查替换请求，结清后从原起点重做一次';
+ p.run('const implementationReason=reason=>reason');
+ const draft={...detail.draft,requestId:summary.id,version:4,stage:'execution',projectDevelopment:true,catalog:{path:'fixture'}};
+ const execution={reason:'write_outside_grant_or_stale_input',phase:'active_or_unknown',controllerActive:false};
+ p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().detail='+JSON.stringify({draft})+';projectWorkData().works='+JSON.stringify([{...summary,execution}])+";view='project-work';renderProjectWork();render=()=>{};");
+ assert.equal(p.fetchCalls.length,0);assert.equal(find(p.nodes.get('content'),'核对并结清项目读取失败'),undefined);
+ const action=find(p.nodes.get('content'),title).onclick();assert.ok(p.fetchCalls[0]!.path.endsWith('/restart-failure'));
+ p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'implementation_rejected_edit_unproven'})});await action;
+ p.run("projectWorkData().works[0].execution.readonlyFailureBlocked='implementation_rejected_edit_unproven';renderProjectWork();");
+ assert.equal(find(p.nodes.get('content'),title),undefined);
+});
+
 test('project timeout offers proof checking, retains a test blocker, and starts only with the original project mode',async()=>{
  const p=await workPage(),title='核对只读超时，结清后从原起点重做一次';
  p.run('const implementationReason=reason=>reason');

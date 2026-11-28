@@ -17,8 +17,10 @@ import {implementationChoice,implementationTools,verifyImplementationModel} from
 import {codexThreadChoice,codexTurnChoice,modelChoice,checkMetadataModelRequests} from './ai-execution.js';
 import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
 import {exactKeys} from './authority-contract.js';
+import {assertRejectedEditInventory,checkRejectedProjectEdit,rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 type Row=Record<string,any>;
-export type EndedReadonlyProof={record:Row;observation:Row;proofSha256:string;plan:Row;initial:Tree;current:Tree;lease:Lease;testClients:number[]};
+export type EvidenceCheck={checkId:string;generation:number;controllerReturned:boolean;retained?:Row};
+export type EndedHostFailureProof={record:Row;observation:Row;proofSha256:string;plan:Row;initial:Tree;current:Tree;lease:Lease;testClients:number[]};
 type TestResult={callId:string;passed:boolean;exitCode:number;toolsRequested:number};
 const issued=new WeakMap<object,string>(),json=async(path:string)=>JSON.parse((await regular(path,32*1024*1024)).toString());
 const immutable=<T>(value:T):T=>{if(value&&typeof value==='object'&&!Object.isFrozen(value)){for(const v of Object.values(value))immutable(v);Object.freeze(value);}return value;};
@@ -28,10 +30,14 @@ export type ReadonlyFailureKind='ended_readonly_timeout'|'ended_project_read_rej
 export const isHostReadonlyFailure=(kind:unknown):kind is ReadonlyFailureKind=>
  kind==='ended_readonly_timeout'||kind==='ended_project_read_rejection';
 // These originals describe a failed host callback. Do not admit them as a completed capture.
-async function checkRejectedReadCapture(native:string){
+export const isRestartableHostFailure=(kind:unknown):kind is 'ended_readonly_timeout'|typeof rejectedEditKind=>
+ kind==='ended_readonly_timeout'||kind===rejectedEditKind;
+export const isEndedHostFailure=(kind:unknown)=>isHostReadonlyFailure(kind)||kind===rejectedEditKind;
+export const recordedHostFailure=(s:Row)=>s.result?.failureKind===rejectedEditKind?s.rejectedEditFailure:s.readonlyFailure;
+async function checkRejectedCapture(native:string,reason:string){
  const failure=await json(join(native,'capture-failure.json')),status=await json(join(native,'capture-status.json'));
- if(!exactKeys(failure,['reason'])||failure.reason!==rejectedReadReason||!exactKeys(status,['status','failure','files'])||
-    status.status!=='failed'||status.failure!==rejectedReadReason||!exactKeys(status.files,['stdin.ndjson','stdout.ndjson','stderr.txt']))fail('capture_mismatch');
+ if(!exactKeys(failure,['reason'])||failure.reason!==reason||!exactKeys(status,['status','failure','files'])||
+    status.status!=='failed'||status.failure!==reason||!exactKeys(status.files,['stdin.ndjson','stdout.ndjson','stderr.txt']))fail('capture_mismatch');
  for(const file of Object.keys(status.files))
   if(hash(await regular(join(native,file),16*1024*1024))!==status.files[file])fail('capture_mismatch');
 }
@@ -202,7 +208,13 @@ async function historicalHandoffs(s:Row,active:Lease,grant:Row){
  return handoffs;
 }
 /** Strict initial-turn timeout reader. It never accepts a missing model final. */
-export async function readEndedReadonlyImplementationFailure(s:Row,options:{checkId:string;generation:number;controllerReturned:boolean;retained?:Row}):Promise<EndedReadonlyProof>{
+export function readEndedReadonlyImplementationFailure(s:Row,options:EvidenceCheck){
+ return readEndedFailure(s,options,false);
+}
+export function readEndedProjectEditRejection(s:Row,options:EvidenceCheck){
+ return readEndedFailure(s,options,true);
+}
+async function readEndedFailure(s:Row,options:EvidenceCheck,rejectedEdit:boolean):Promise<EndedHostFailureProof>{
  const fixed=s.plan,request=fixed?.request.workspaceRequest,project=request?.projectFiles===true;
  if(!fixed||fixed.request.continuation||s.validationCorrection||s.validationFailure||s.stopped||!s.operation||
     (project?request.materialView!==undefined||request.allowedPaths.length:request.materialView!=='selected_files'))fail('initial_required');
@@ -226,16 +238,21 @@ export async function readEndedReadonlyImplementationFailure(s:Row,options:{chec
  const native=await implementationCaptureDirectory({...s,result:s.firstInputContinuation?{firstInputContinuation:s.firstInputContinuation}:null}),binding=await json(join(native,'binding.json')),exit=await json(join(native,'exit.json')),proc=await json(join(native,'process.json')),boundary=await json(join(native,'native-boundary-failure.json')),thread=await json(join(native,'thread.json')),inputs=await json(join(native,'inputs.json')),identity=await json(join(native,'executable.json')),launch=await json(join(native,'launch.json')),configuration=await json(join(native,'effective-config.json')),pairs=await json(join(native,'reconciled-tools.json')),contract=await json(join(native,'expected-requests.json'));
  const rejectedRead=project&&boundary.reason===rejectedReadReason;
  if(rejectedRead&&s.reason!==rejectedReadReason&&s.result?.failureKind!=='ended_project_read_rejection')fail('capture_mismatch');
- if(rejectedRead)await checkRejectedReadCapture(native);else await checkCapture(native);
+ if(rejectedEdit&&(!project||boundary.reason!==rejectedEditReason||s.reason!==rejectedEditReason||
+    s.firstInputContinuation||manifest.writeHandoffVersion!==1||manifest.editProfile!=='literal-edits-v1'||
+    !grant.allowRepair||grant.profile!=='project-v1'||grant.treeSha256!==treeHash(initial)))fail('forbidden_effect');
+ const failedCallback=rejectedRead||rejectedEdit;
+ if(failedCallback)await checkRejectedCapture(native,boundary.reason);else await checkCapture(native);
  checkConfig(configuration.config,true);
- if(await exists(join(native,'completed.json'))||(!rejectedRead&&boundary.reason!=='executor_wait_timeout')||boundary.stage!=='turn_rejected'||exit.code!==0||exit.signal!==null||processState(proc.pid)!=='ended'||binding.role!=='implementer'||binding.run!==op||binding.workspace!==join(native,'workspace')||binding.scopeSource!==plan.scopeSource||binding.arrangementSource!=='Explicit Issue implementation; one new bounded implementer context; no finding or native resume'||binding.sourceKind!==(plan.executionKind??'native_capture')||binding.turnIds.length!==1||canonical(boundary.turnIds)!==canonical(binding.turnIds)||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256)fail('capture_mismatch');
+ if(await exists(join(native,'completed.json'))||(!failedCallback&&boundary.reason!=='executor_wait_timeout')||boundary.stage!=='turn_rejected'||exit.code!==0||exit.signal!==null||processState(proc.pid)!=='ended'||binding.role!=='implementer'||binding.run!==op||binding.workspace!==join(native,'workspace')||binding.scopeSource!==plan.scopeSource||binding.arrangementSource!=='Explicit Issue implementation; one new bounded implementer context; no finding or native resume'||binding.sourceKind!==(plan.executionKind??'native_capture')||binding.turnIds.length!==1||canonical(boundary.turnIds)!==canonical(binding.turnIds)||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256)fail('capture_mismatch');
  if(inputs.length!==1||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate)||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))fail('input_changed');
  if(project&&inputs[0].input!==implementationFirstInput(fixed.request,plan,initial,null,JSON.parse(inputs[0].input).validationDefinition,manifest.writeHandoffVersion))fail('input_changed');
  const failurePath=s.firstInputContinuation?join(op,'first-input/failure.json'):join(op,'failure.json');if((await json(failurePath)).reason!==boundary.reason||(await readdir(join(op,'attempt-1'))).length)fail('forbidden_effect');
  const retainedHandoffs=await historicalHandoffs(s,lease,grant);
  const names=await readdir(op),handoffName='handoff-'+lease.generation+'-1.json',allowed=new Set(['attempt-1','calls','failure.json','implementer','initial-tree.json','input-manifest.json',handoffName,...retainedHandoffs,...(project?['tests']:[]),...(s.firstInputContinuation?['first-input','ownership-history',...(project?['first-input-history']:[])]:[]),...(isHostReadonlyFailure(s.result?.failureKind)?['failure-close']:[])]);
  if(names.some(n=>!allowed.has(n))||!names.includes(handoffName))fail('forbidden_effect');const handoff=await json(join(op,handoffName));if(handoff.to!==binding.sessionId||handoff.sessionContinuity!=='new_implementer_context'||canonical(handoff.grant)!==canonical(grant)||canonical(handoff.lease)!==canonical(lease)||handoff.verifiedTreeSha256!==treeHash(initial)||handoff.backgroundCommands!=='none-active-in-managed-workspace')fail('handoff_changed');
- const sent=frames(await regular(join(native,'stdin.ndjson'),16*1024*1024)),received=frames(await regular(join(native,'stdout.ndjson'),16*1024*1024));if(canonical(rejectedRead?sent.slice(0,contract.length):sent)!==canonical(contract)||rejectedRead&&contract.some((f:Row)=>!f.method))fail('wire_changed');
+ const sent=frames(await regular(join(native,'stdin.ndjson'),16*1024*1024)),received=frames(await regular(join(native,'stdout.ndjson'),16*1024*1024));if(canonical(failedCallback?sent.slice(0,contract.length):sent)!==canonical(contract)||rejectedRead&&contract.some((f:Row)=>!f.method)||
+    rejectedEdit&&(sent.length!==contract.length+1||contract.filter((f:Row)=>!f.method).length!==pairs.length))fail('wire_changed');
  const requests=sent.filter(x=>x.method&&Object.hasOwn(x,'id')),server=received.filter(x=>x.method&&Object.hasOwn(x,'id')),reply=(request:Row)=>{const r=received.filter(x=>!x.method&&x.id===request?.id);if(r.length!==1||r[0].error||!Object.hasOwn(r[0],'result'))fail('reply_unknown');return r[0].result;};
  if(new Set(requests.map(x=>x.id)).size!==requests.length||received.some(x=>!x.method&&(!requests.some(r=>r.id===x.id)||Object.hasOwn(x,'error'))))fail('reply_unknown');requests.forEach(reply);checkMetadataModelRequests(sent);
  const selected=implementationChoice(fixed.request,plan,manifest),model=selected?modelChoice(selected):undefined,methods=['initialize','initialized','account/read','config/read','account/rateLimits/read',...(model?requests.filter(x=>x.method==='model/list').map(()=> 'model/list'):[]),'thread/start','account/rateLimits/read','turn/start'];
@@ -258,14 +275,16 @@ export async function readEndedReadonlyImplementationFailure(s:Row,options:{chec
   if(m.method==='item/started'||m.method==='item/completed'){const item=p.item;if(!item||typeof item.id!=='string'||!['userMessage','reasoning','agentMessage','dynamicToolCall'].includes(item.type)||item.questions!=null||item.type==='agentMessage'&&item.phase!=='commentary')fail('unknown_event');const value=items.get(item.id)??{},part=m.method==='item/started'?'start':'end';if(value[part])fail('unknown_event');value[part]=m;items.set(item.id,value);}
  }
  if(prefix.filter(x=>x.method==='thread/started').length!==1||prefix.filter(x=>x.method==='turn/started').length!==1)fail('unknown_event');
- if(partial&&(rejectedRead||items.has(partial.evidence.itemId)))fail('unknown_event');
+ if(partial&&(failedCallback||items.has(partial.evidence.itemId)))fail('unknown_event');
  for(const m of prefix.filter(x=>x.method==='item/agentMessage/delta')){const item=items.get(m.params.itemId);if(!item||!['reasoning','agentMessage'].includes(item.start?.params.item.type))fail('unknown_event');}
  for(const item of items.values())if(!item.start||!item.end||item.start.params.item.type!==item.end.params.item.type)fail('pending_event');
- if(!server.length||server.length>30||(rejectedRead?pairs.length!==0:server.length!==pairs.length)||new Set(server.map(x=>canonical(x.id))).size!==server.length)fail('reply_unknown');const callNames=await readdir(join(op,'calls'));if(callNames.length!==pairs.length||callNames.some(n=>!n.endsWith('.json')))fail('reply_unknown');const calls=await Promise.all(callNames.map(n=>json(join(op,'calls',n))));
+ if(!server.length||server.length>30||(rejectedRead?pairs.length!==0:server.length!==pairs.length+(rejectedEdit?1:0))||new Set(server.map(x=>canonical(x.id))).size!==server.length)fail('reply_unknown');const callNames=await readdir(join(op,'calls'));if(callNames.length!==pairs.length||callNames.some(n=>!n.endsWith('.json')))fail('reply_unknown');const calls=await Promise.all(callNames.map(n=>json(join(op,'calls',n))));
  const initialHash=treeHash(initial),testRoot=join(op,'tests'),testToolResults:TestResult[]=[],testClients:number[]=[];
+ const rejectedReplacement=rejectedEdit?checkRejectedProjectEdit(server,sent,items,initial,binding,grant.projectFiles,callNames):null;
+ const reconciled=rejectedEdit?server.slice(0,-1):server;
  let missingReads=0;
  if(rejectedRead)checkRejectedProjectReads(server,sent,items,initial,binding);
- else for(const request of server){
+ else for(const request of reconciled){
   const p=request.params,isTest=project&&p?.tool==='tongxu_run_tests';
   if(request.method!=='item/tool/call'||p?.namespace!=null||p?.threadId!==binding.threadId||p?.turnId!==binding.turnIds[0])fail('forbidden_effect');
   if(isTest){
@@ -293,21 +312,25 @@ export async function readEndedReadonlyImplementationFailure(s:Row,options:{chec
  const admitted=rejectedRead?server.slice(0,1):server;
  const transports=await json(join(native,'native-tool-transports.json'));if(transports.length!==admitted.length)fail('transport_unknown');
  if(rejectedRead&&(transports[0]?.callId!==server[0].params.callId||transports[0].threadId!==binding.threadId||transports[0].turnId!==binding.turnIds[0]))fail('transport_unknown');
- for(const request of admitted){const t=transports.filter((x:Row)=>x.requestSha256===hash(JSON.stringify(request))),start=items.get(request.params.callId)?.start;if(t.length!==1||!start||t[0].startSha256!==hash(JSON.stringify(start))||t[0].appServerPid!==proc.pid||t[0].appServerExecutableSha256!==identity.sha256||t[0].transport!=='owned-app-server-dynamic-rpc'||!Array.isArray(t[0].observedHelperPids))fail('transport_unknown');for(const pid of t[0].observedHelperPids)if((await json(join(native,'tool-host-'+pid,'process.json'))).pid!==pid||processState(pid)!=='ended')fail('child_active_or_unknown');}
+ for(const request of admitted){const t=transports.filter((x:Row)=>x.requestSha256===hash(JSON.stringify(request))),start=items.get(request.params.callId)?.start;if(t.length!==1||!start||t[0].startSha256!==hash(JSON.stringify(start))||(rejectedEdit&&(t[0].callId!==request.params.callId||t[0].threadId!==binding.threadId||t[0].turnId!==binding.turnIds[0]))||t[0].appServerPid!==proc.pid||t[0].appServerExecutableSha256!==identity.sha256||t[0].transport!=='owned-app-server-dynamic-rpc'||!Array.isArray(t[0].observedHelperPids))fail('transport_unknown');for(const pid of t[0].observedHelperPids)if((await json(join(native,'tool-host-'+pid,'process.json'))).pid!==pid||processState(pid)!=='ended')fail('child_active_or_unknown');}
+ const editInventory=rejectedEdit?{helpers:[...new Set<number>(transports.flatMap((t:Row)=>t.observedHelperPids))].sort((a,b)=>a-b),modelSelection:!!model}:null;
+ if(editInventory)assertRejectedEditInventory(op,editInventory.helpers,editInventory.modelSelection);
  if(testClients.some(pid=>processState(pid)!=='ended'))fail('child_active_or_unknown');
- await childrenEnded(op,testDataDirectories(testRoot,testToolResults,plan.project!.generatedDirectories));const parsed=parseCodexResult(await regular(join(native,'stdout.ndjson'),16*1024*1024),binding,pairs);const expectedGaps=rejectedRead?['native_server_request_requires_reconciliation']:[];if(parsed.status!=='unknown'||canonical(parsed.gaps)!==canonical(expectedGaps)||parsed.waiting.length||parsed.turns.length!==1||parsed.turns[0]?.terminal||parsed.turns[0]?.final)fail('unknown_event');
+ await childrenEnded(op,testDataDirectories(testRoot,testToolResults,plan.project!.generatedDirectories));const parsed=parseCodexResult(await regular(join(native,'stdout.ndjson'),16*1024*1024),binding,pairs);const expectedGaps=failedCallback?['native_server_request_requires_reconciliation']:[];if(parsed.status!=='unknown'||canonical(parsed.gaps)!==canonical(expectedGaps)||parsed.waiting.length||parsed.turns.length!==1||parsed.turns[0]?.terminal||parsed.turns[0]?.final)fail('unknown_event');
  const observation=await observeReadonlyWorkspace(plan,initial,op);if(observation.indexSha256!==indexBefore)throw new Error('repair_index_changed_during_observation');rawPromises([grant,fixed.request,plan,manifest,managed],indexBefore);
  const files={...before,[join(executionRoot,'request.json')]:hash(requestBytes),[join(executionRoot,'config.json')]:hash(configBytes),[join(executionRoot,'preparation-intent.json')]:hash(await regular(join(executionRoot,'preparation-intent.json'))),[fixed.path]:hash(await regular(fixed.path)),[plan.grant]:hash(await regular(plan.grant)),[plan.project!.testPlan]:hash(await regular(plan.project!.testPlan)),[join(plan.workspace,'.git/tongxu-managed.json')]:hash(await regular(join(plan.workspace,'.git/tongxu-managed.json'))),[join(plan.workspace,'.git/config')]:hash(await regular(join(plan.workspace,'.git/config'))),...(baseline?{[join(plan.workspace,'.git/info/sparse-checkout')]:hash(await regular(join(plan.workspace,'.git/info/sparse-checkout'))),[join(baseline.directory,'result.json')]:hash(await regular(join(baseline.directory,'result.json')))}:{})};
  if(canonical(before)!==canonical(await digests(op)))fail('original_changed');if(indexBefore!==hash(await regular(join(plan.workspace,'.git/index'),8*1024*1024)))throw new Error('repair_index_changed_during_observation');
- const failureKind:ReadonlyFailureKind=rejectedRead?'ended_project_read_rejection':'ended_readonly_timeout';
- const record={schemaVersion:1,failureKind,operationRoot:op,operation:s.operation,requestSha256:s.requestSha256,planSha256:fixed.sha256,H0:plan.candidate.H,initialTreeSha256:initialHash,inputManifestSha256:manifest.inputManifestSha256,nativeDirectory:native,sessionId:binding.sessionId,readToolCalls:rejectedRead?0:server.length-testToolResults.length-missingReads,...(missingReads?{unavailableReadToolCalls:missingReads}:{}),...(rejectedRead?{rejectedReadToolCalls:server.length}:{}),writeToolCalls:0,testToolCalls:testToolResults.length,...(testToolResults.length?{testToolResults}:{}),...(partial?{partialFinalAnswer:partial.evidence}:{}),baselineDirectory:baseline?.directory??null,...(project?{projectFiles:true}:{}),lease,files};
+ const failureKind:ReadonlyFailureKind|typeof rejectedEditKind=rejectedEdit?rejectedEditKind:rejectedRead?'ended_project_read_rejection':'ended_readonly_timeout';
+ const record={schemaVersion:1,failureKind,operationRoot:op,operation:s.operation,requestSha256:s.requestSha256,planSha256:fixed.sha256,H0:plan.candidate.H,initialTreeSha256:initialHash,inputManifestSha256:manifest.inputManifestSha256,nativeDirectory:native,sessionId:binding.sessionId,readToolCalls:rejectedRead?0:reconciled.length-testToolResults.length-missingReads,...(missingReads?{unavailableReadToolCalls:missingReads}:{}),...(rejectedRead?{rejectedReadToolCalls:server.length}:{}),...(rejectedReplacement?{rejectedReplacement,editInventory,registeredWrites:0,appliedWrites:0}:{}),writeToolCalls:rejectedReplacement?1:0,testToolCalls:testToolResults.length,...(testToolResults.length?{testToolResults}:{}),...(partial?{partialFinalAnswer:partial.evidence}:{}),baselineDirectory:baseline?.directory??null,...(project?{projectFiles:true}:{}),lease,files};
  const observed={...observation,checkId:options.checkId,generation:options.generation};if(options.retained&&canonical(options.retained.record)!==canonical(record))fail('original_changed');if(options.retained&&(options.retained.observation.generation!==options.generation||options.retained.observation.indexSha256!==indexBefore))fail('observation_changed');
  const proof={record,observation:options.retained?.observation??observed,proofSha256:'',plan,initial,current:initial,lease,testClients};proof.proofSha256=hash(canonical({record:proof.record,observation:proof.observation}));immutable(proof);issued.set(proof,proof.proofSha256);return proof;
  }catch(error){const e=error as Error&{indexObservation?:Row};if(['repair_index_changed_during_observation','implementation_readonly_observation_changed'].includes(e.message)){let after:string|null=null;try{after=hash(await regular(join(fixed.workspace,'.git/index'),8*1024*1024));}catch{}e.indexObservation={before:indexBefore,after};}throw error;}
 }
-export function requireEndedReadonlyProof(proof:EndedReadonlyProof){if(issued.get(proof)!==proof.proofSha256||hash(canonical({record:proof.record,observation:proof.observation}))!==proof.proofSha256)fail('proof_required');return proof;}
-export function assertEndedReadonlyCurrent(proof:EndedReadonlyProof){
- requireEndedReadonlyProof(proof);for(const [path,sha] of Object.entries(proof.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)fail('original_changed');}
+export function requireEndedHostProof(proof:EndedHostFailureProof){if(issued.get(proof)!==proof.proofSha256||hash(canonical({record:proof.record,observation:proof.observation}))!==proof.proofSha256)fail('proof_required');return proof;}
+export function assertEndedHostCurrent(proof:EndedHostFailureProof){
+ requireEndedHostProof(proof);
+ if(proof.record.failureKind===rejectedEditKind)assertRejectedEditInventory(proof.record.operationRoot,proof.record.editInventory.helpers,proof.record.editInventory.modelSelection);
+ for(const [path,sha] of Object.entries(proof.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)fail('original_changed');}
  if(proof.record.projectFiles){
   const root=proof.record.operationRoot,testRoot=join(root,'tests'),tests=proof.record.testToolResults??[];
   const dataDirectories=testDataDirectories(testRoot,tests,proof.plan.project.generatedDirectories);
@@ -329,13 +352,23 @@ export function assertEndedReadonlyCurrent(proof:EndedReadonlyProof){
  assertFixedWorkspaceSnapshot(proof.plan.workspace,proof.plan.candidate.H,proof.current,proof.observation.indexSha256,proof.lease);
 }
 /** Historical host evidence remains distinct from a complete model report. */
-export async function readHostReadonlyFailure(s:Row){
- const value=s.readonlyFailure,result=s.result;if(!value||!isHostReadonlyFailure(result?.failureKind)||value.record.failureKind!==result.failureKind||result.completeCapture!==false||result.report!==null||result.H1!==null||!result.hostEvidenceComplete||result.proofSha256!==value.proofSha256||hash(canonical({record:value.record,observation:value.observation}))!==value.proofSha256||value.record.requestSha256!==s.requestSha256||value.record.planSha256!==s.plan.sha256)fail('host_evidence_changed');
+export async function readEndedHostReport(s:Row){
+ const value=recordedHostFailure(s),result=s.result;if(!value||!isEndedHostFailure(result?.failureKind)||value.record.failureKind!==result.failureKind||result.completeCapture!==false||result.report!==null||result.H1!==null||!result.hostEvidenceComplete||result.proofSha256!==value.proofSha256||hash(canonical({record:value.record,observation:value.observation}))!==value.proofSha256||value.record.requestSha256!==s.requestSha256||value.record.planSha256!==s.plan.sha256)fail('host_evidence_changed');
  for(const [path,sha] of Object.entries(value.record.files) as Array<[string,string]>)if(hash(await regular(path,32*1024*1024))!==sha)fail('original_changed');
  const {readToolCalls,testToolCalls,partialFinalAnswer}=value.record,testToolResults:TestResult[]=value.record.testToolResults??[];
  const failures=testToolResults.filter(t=>!t.passed).length;
  const tests=testToolCalls?`登记测试 ${testToolCalls} 次，其中 ${failures} 次未通过。原测试仅作为本次记录保留。`:'没有在本次实施中调用测试。';
  const partial=partialFinalAnswer?'原件中保留了不完整的模型输出。':'';
+ if(result.failureKind===rejectedEditKind){
+  const {writeToolCalls,registeredWrites,appliedWrites,rejectedReplacement,unavailableReadToolCalls=0,editInventory}=value.record;
+  assertRejectedEditInventory(value.record.operationRoot,editInventory.helpers,editInventory.modelSelection,true);
+  const calls=join(value.record.operationRoot,'calls');
+  if(readdirSync(calls).some(name=>!Object.hasOwn(value.record.files,join(calls,name))))fail('host_evidence_changed');
+  if(writeToolCalls!==1||registeredWrites!==0||appliedWrites!==0||testToolCalls!==0||rejectedReplacement?.reason!=='expected_sha256_missing')fail('host_evidence_changed');
+  return {id:s.id,task:s.task,issue:s.issue,operation:s.operation,...result,reason:rejectedEditReason,readToolCalls,unavailableReadToolCalls,
+    writeToolCalls,registeredWrites,appliedWrites,testToolCalls,rejectedReplacement,
+    hostReport:'实施者尝试替换文件时缺少原文件摘要。宿主已核实该请求在登记写入前被拒绝，原文件和提交均已逐项核对。',originalExecutionRetained:true};
+ }
  if(result.failureKind==='ended_project_read_rejection')return {id:s.id,task:s.task,issue:s.issue,operation:s.operation,...result,reason:rejectedReadReason,readToolCalls,writeToolCalls:0,testToolCalls,rejectedReadToolCalls:value.record.rejectedReadToolCalls,hostReport:'项目文件查询被拒绝，本次实施已结束。宿主核实所有读取都被拒绝，工作树保持原提交。',originalExecutionRetained:true};
  return {id:s.id,task:s.task,issue:s.issue,operation:s.operation,...result,reason:'executor_wait_timeout',readToolCalls,...(value.record.unavailableReadToolCalls?{unavailableReadToolCalls:value.record.unavailableReadToolCalls}:{}),writeToolCalls:0,testToolCalls,testToolResults,...(partialFinalAnswer?{partialFinalAnswer}:{}),hostReport:`本次实施已超时结束。${tests}${partial}没有写入、成功提交或完整模型报告。`,originalExecutionRetained:true};
 }

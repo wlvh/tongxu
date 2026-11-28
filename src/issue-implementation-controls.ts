@@ -1,9 +1,10 @@
+import {rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 import {ordinaryValidationId} from './project-work-contract.js';
 import type {SupplementPlanningSource} from './project-supplement-planning.js';
 import type {ReviewedSupplement,SupplementReviewInput} from './project-supplement-review.js';
 import {retainedProjectAdditions} from './implementation-edits.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {readEndedReadonlyImplementationFailure,requireEndedReadonlyProof,readHostReadonlyFailure,isHostReadonlyFailure,observeReadonlyWorkspace,type EndedReadonlyProof} from './implementation-readonly-failure.js';
+import {readEndedReadonlyImplementationFailure,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
 import {captureImplementationAI,parseImplementationAI,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit} from './project-work-preparation.js';
@@ -144,7 +145,7 @@ export class IssueImplementationControls{
         if(!this.entries.some(entry=>entry.store===store)&&!sources.some(source=>source.store===store&&source.item===state.task))continue;
         const request=q.issueImplementations().original(id,requestId),definition=q.tasks().definition(state.task);
         if(definition.repository.toLowerCase()!==this.repository.toLowerCase()||request.task!==state.task||request.workspaceRequest.candidate.target!==definition.target)throw new Error('implementation_history_project_mismatch');
-        if(isHostReadonlyFailure(state.result?.failureKind))await readHostReadonlyFailure(state);if(state.phase!=='returned'||!['completed','no_change','failed'].includes(state.result?.status)||!state.result.completeCapture&&!isHostReadonlyFailure(state.result.failureKind))throw new Error('implementation_history_incomplete');
+        if(isEndedHostFailure(state.result?.failureKind))await readEndedHostReport(state);if(state.phase!=='returned'||!['completed','no_change','failed'].includes(state.result?.status)||!state.result.completeCapture&&!isEndedHostFailure(state.result.failureKind))throw new Error('implementation_history_incomplete');
         if(selected)throw new Error('implementation_history_ambiguous');
         selected={id,store,repository:definition.repository,target:definition.target};
       }finally{q.close();}
@@ -181,7 +182,7 @@ export class IssueImplementationControls{
     await this.catalog();await this.verify();let entry=followup?.entry??this.entry(id);if(this.retired.has(id))throw new Error('implementation_prepared_work_retired');if(entry.workRequestId&&body.requestId!==entry.workRequestId&&!followup)throw new Error('implementation_prepared_work_identity_required');if(entry.initialRepairRounds!==undefined&&!this.generated.has(entry.id))throw new Error('implementation_rounds_host_required');const check=entry.currentCheck?assertWorkCurrent(entry.currentCheck):null;
     if(!followup&&entry.projectFiles&&entry.initialRepairRounds===0){
       const binding=check?.binding,p=binding?.predecessor;
-      if(p?.failureKind!=='ended_readonly_timeout'||!p.project||p.project.store!==entry.store||
+      if(!isRestartableHostFailure(p?.failureKind)||!p.project||p.project.store!==entry.store||
          p.project.delegation!==entry.authorization.implement||p.project.delegation!==entry.authorization.test||
          p.source!=='work-'+binding.work+'-v'+(binding.version-1)||entry.id!=='work-'+binding.work+'-v'+binding.version||
          binding.H!==entry.H0||binding.requestId!==body.requestId||entry.workRequestId!==body.requestId||
@@ -416,10 +417,10 @@ export class IssueImplementationControls{
     const path=join(p.record.operationRoot,'validation-failure.json'),bytes=canonical(p.record);try{await writeFile(path,bytes,{flag:'wx',mode:0o600});}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(path,32*1024*1024)).toString()!==bytes)throw e;}q.issueImplementations().recordValidationFailure(id,requestId,p);
   }
   private async releaseClosedFailure(state:Row){
-    const ref=state.result?.failureClosure;if(!ref||state.result.status!=='failed'||ref.failureSha256!==hash(canonical(isHostReadonlyFailure(state.result?.failureKind)?state.readonlyFailure?.record:state.validationFailure)))throw new Error('implementation_known_failure_close_refused');
+    const ref=state.result?.failureClosure;if(!ref||state.result.status!=='failed'||ref.failureSha256!==hash(canonical(isEndedHostFailure(state.result?.failureKind)?recordedHostFailure(state)?.record:state.validationFailure)))throw new Error('implementation_known_failure_close_refused');
     await readImplementationResult(state);const closed=join(state.plan.operationRoot,'failure-close');await mkdir(closed,{recursive:true,mode:0o700});const bytes=canonical(state.result),path=join(closed,'result.json');
     try{await writeFile(path,bytes,{flag:'wx',mode:0o600});}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(path,32*1024*1024)).toString()!==bytes)throw e;}
-    const outcome=isHostReadonlyFailure(state.result.failureKind)?'known_ended_readonly_failure_closed':'known_validation_failure_closed',lease=ref.lease,lock=join(state.plan.workspace,'.git/tongxu-writer.json'),history=join(lease.operation,'ownership-history');
+    const outcome=state.result.failureKind===rejectedEditKind?'known_pre_registration_edit_failure_closed':isEndedHostFailure(state.result.failureKind)?'known_ended_readonly_failure_closed':'known_validation_failure_closed',lease=ref.lease,lock=join(state.plan.workspace,'.git/tongxu-writer.json'),history=join(lease.operation,'ownership-history');
     if(await exists(lock)){
       const actual=JSON.parse((await regular(lock)).toString());if(canonical(actual)!==canonical(lease))throw new Error('writer_lease_changed');
       await releaseWorkspace(state.plan.workspace,actual,outcome,true);
@@ -439,27 +440,29 @@ export class IssueImplementationControls{
     for(const ref of refs.values()){const o=await readOwnerSource(a.configuration().profile,ref.proposalSha256,ref.commentId,join(directory,ref.proposalSha256));a.apply(ref.proposalSha256,o);observations.push(o);}
     a.adoptionBaseline(s.plan.request.adoptedScope.adoption,observations);
   }
-  private async readonlyProof(q:QueueStore,id:string,requestId:string){
+  private async hostFailureProof(q:QueueStore,id:string,requestId:string,edit=false){
     if(this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');
-    const check=q.issueImplementations().readonlyCheck(id,requestId),s=q.issueImplementations().state(id,requestId);
-    try{const proof=await readEndedReadonlyImplementationFailure(s,{...check,controllerReturned:true});q.issueImplementations().recordReadonlyFailure(id,requestId,proof);return proof;}
-    catch(error){const e=error as Error&{indexObservation?:Row};q.issueImplementations().readonlyCheckRejected(id,requestId,check.checkId,e.message,e.indexObservation??null);throw error;}
+    const kind=edit?'rejected_edit':'readonly',reader=edit?readEndedProjectEditRejection:readEndedReadonlyImplementationFailure;
+    const check=q.issueImplementations().hostFailureCheck(id,requestId,kind),s=q.issueImplementations().state(id,requestId);
+    try{const proof=await reader(s,{...check,controllerReturned:true});q.issueImplementations().recordEndedHostFailure(id,requestId,proof);return proof;}
+    catch(error){const e=error as Error&{indexObservation?:Row};q.issueImplementations().hostFailureCheckRejected(id,requestId,check.checkId,e.message,e.indexObservation??null,kind);throw error;}
   }
-  private async retainedReadonlyWorkspace(s:Row){
-    await readHostReadonlyFailure(s);const data=s.readonlyFailure.record,plan=JSON.parse((await regular(s.plan.path)).toString()),initial=JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString());
+  private async retainedHostFailureWorkspace(s:Row){
+    await readEndedHostReport(s);const data=recordedHostFailure(s).record,plan=JSON.parse((await regular(s.plan.path)).toString()),initial=JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString());
     if(treeHash(initial)!==data.initialTreeSha256)throw new Error('implementation_readonly_original_changed');await observeReadonlyWorkspace(plan,initial,s.plan.operationRoot);
   }
   async failureRestartInfo(id:string,requestId:string){
     if(!this.generated.has(id)||this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');
     const entry=this.entry(id),q=await QueueStore.open(entry.store);try{const s=q.issueImplementations().state(id,requestId);if(s.plan?.request.workspaceRequest.authorization.maxRepairRounds!==1||s.validationCorrection||s.stopped)throw new Error('project_work_restart_limit');
-      const ended=s.result?.failureKind==='ended_readonly_timeout',timeout=!s.result&&!s.validationFailure&&s.reason==='executor_wait_timeout';
-      if(entry.projectFiles&&!ended&&!timeout)throw new Error('project_work_use_retained_validation_correction');
+      const ended=isRestartableHostFailure(s.result?.failureKind),edit=entry.projectFiles&&s.reason===rejectedEditReason;
+      const unresolved=!s.result&&!s.validationFailure&&(s.reason==='executor_wait_timeout'||edit);
+      if(entry.projectFiles&&!ended&&!unresolved)throw new Error('project_work_use_retained_validation_correction');
       const project=entry.projectFiles?{store:entry.store,adoption:s.plan.request.adoptedScope.adoption,delegation:s.plan.authorization.implement}:undefined;
       if(project&&(s.plan.request.workspaceRequest.projectFiles!==true||project.delegation!==s.plan.authorization.test))throw new Error('implementation_readonly_binding_changed');
       const identity={operation:s.operation,requestSha256:s.requestSha256,planSha256:s.plan.sha256,...(project?{project}:{})};
       await this.knownFailureSource(q,s);
-      if(ended){await this.retainedReadonlyWorkspace(s);await this.releaseClosedFailure(s);return {...identity,failureSha256:hash(canonical(s.readonlyFailure.record)),failureKind:'ended_readonly_timeout' as const};}
-      if(timeout){const p=await this.readonlyProof(q,id,requestId);return {...identity,failureSha256:hash(canonical(p.record)),failureKind:'ended_readonly_timeout' as const};}
+      if(ended){await this.retainedHostFailureWorkspace(s);await this.releaseClosedFailure(s);return {...identity,failureSha256:hash(canonical(recordedHostFailure(s).record)),failureKind:s.result.failureKind as 'ended_readonly_timeout'|typeof rejectedEditKind};}
+      if(unresolved){const p=await this.hostFailureProof(q,id,requestId,!!edit);if(!isRestartableHostFailure(p.record.failureKind))throw new Error('implementation_host_failure_kind_changed');return {...identity,failureSha256:hash(canonical(p.record)),failureKind:p.record.failureKind};}
       const p=await observeValidationFailure(s);if(s.result){if(!s.result.failureClosure)throw new Error('project_work_restart_limit');await checkValidationTree(p);await this.releaseClosedFailure(s);}else await checkValidationWorkspace(p,true);
       return {...identity,failureSha256:hash(canonical(p.record))};
     }finally{q.close();}
@@ -467,10 +470,10 @@ export class IssueImplementationControls{
   async closeKnownFailure(id:string,requestId:string,expected:Row,beforeClose:()=>void){
     const entry=this.entry(id),q=await QueueStore.open(entry.store);try{return await withQueueRepairLock(entry.store,q.issueImplementations().state(id,requestId).operation,async()=>{
       let s=q.issueImplementations().state(id,requestId);await this.knownFailureSource(q,s);
-      if(entry.projectFiles&&(expected.failureKind!=='ended_readonly_timeout'||canonical(expected.project)!==canonical({store:entry.store,adoption:s.plan.request.adoptedScope.adoption,delegation:s.plan.authorization.implement})||s.plan.authorization.implement!==s.plan.authorization.test))throw new Error('implementation_readonly_binding_changed');
-      if(expected.failureKind==='ended_readonly_timeout'){
-        if(s.result){await this.retainedReadonlyWorkspace(s);if(hash(canonical(s.readonlyFailure.record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');await this.releaseClosedFailure(s);return;}
-        const proof=await this.readonlyProof(q,id,requestId);requireEndedReadonlyProof(proof);if(s.operation!==expected.operation||s.requestSha256!==expected.requestSha256||s.plan.sha256!==expected.planSha256||hash(canonical(proof.record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');if(this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');beforeClose();s=q.issueImplementations().closeReadonlyFailure(id,requestId,proof);await this.releaseClosedFailure(s);return;
+      if(entry.projectFiles&&(!isRestartableHostFailure(expected.failureKind)||canonical(expected.project)!==canonical({store:entry.store,adoption:s.plan.request.adoptedScope.adoption,delegation:s.plan.authorization.implement})||s.plan.authorization.implement!==s.plan.authorization.test))throw new Error('implementation_readonly_binding_changed');
+      if(isRestartableHostFailure(expected.failureKind)){
+        if(s.result){await this.retainedHostFailureWorkspace(s);if(s.result.failureKind!==expected.failureKind||hash(canonical(recordedHostFailure(s).record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');await this.releaseClosedFailure(s);return;}
+        const proof=await this.hostFailureProof(q,id,requestId,expected.failureKind===rejectedEditKind);requireEndedHostProof(proof);if(proof.record.failureKind!==expected.failureKind||s.operation!==expected.operation||s.requestSha256!==expected.requestSha256||s.plan.sha256!==expected.planSha256||hash(canonical(proof.record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');if(this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');beforeClose();s=q.issueImplementations().closeEndedHostFailure(id,requestId,proof);await this.releaseClosedFailure(s);return;
       }
       const p=await observeValidationFailure(s);
       if(s.operation!==expected.operation||s.requestSha256!==expected.requestSha256||s.plan.sha256!==expected.planSha256||hash(canonical(p.record))!==expected.failureSha256)throw new Error('implementation_validation_original_changed');
@@ -487,14 +490,15 @@ export class IssueImplementationControls{
       const rejected=entry.projectFiles&&(state.result?.failureKind==='ended_project_read_rejection'||state.reason==='read_path_outside_material');
       if(onlyRejectedRead&&!rejected)throw new Error('project_work_rejected_read_required');
       if(!state.result?.failureClosure){
-        if(!rejected&&state.reason!=='executor_wait_timeout')return {originalRetained:true,phase:state.phase};
+        const edit=entry.projectFiles&&state.reason===rejectedEditReason;
+        if(!rejected&&!edit&&state.reason!=='executor_wait_timeout')return {originalRetained:true,phase:state.phase};
         await this.knownFailureSource(q,state);
-        const proof=await this.readonlyProof(q,id,requestId);
+        const proof=await this.hostFailureProof(q,id,requestId,!!edit);
         if(rejected&&proof.record.failureKind!=='ended_project_read_rejection')throw new Error('implementation_readonly_binding_changed');
-        state=records.closeReadonlyFailure(id,requestId,proof);
+        state=records.closeEndedHostFailure(id,requestId,proof);
       }else{
         await this.knownFailureSource(q,state);
-        if(isHostReadonlyFailure(state.result.failureKind))await this.retainedReadonlyWorkspace(state);
+        if(isEndedHostFailure(state.result.failureKind))await this.retainedHostFailureWorkspace(state);
         else await checkValidationTree(await observeValidationFailure(state));
       }
       await this.releaseClosedFailure(state);
@@ -503,7 +507,7 @@ export class IssueImplementationControls{
   }
   async failureRestartFiles(id:string,requestId:string,expected:Row){
     const info=await this.failureRestartInfo(id,requestId);if(canonical(info)!==canonical({operation:expected.operation,requestSha256:expected.requestSha256,planSha256:expected.planSha256,failureSha256:expected.failureSha256,...(expected.failureKind?{failureKind:expected.failureKind}:{}),...(expected.project?{project:expected.project}:{})}))throw new Error('implementation_validation_original_changed');
-    const q=await QueueStore.open(this.entry(id).store);try{const s=q.issueImplementations().state(id,requestId),record=s.result?.failureKind==='ended_readonly_timeout'?(await readHostReadonlyFailure(s),s.readonlyFailure.record):await readRecordedValidationFailure(s),lease=s.result?.failureClosure?.lease;if(!lease)throw new Error('implementation_failure_release_unknown');
+    const q=await QueueStore.open(this.entry(id).store);try{const s=q.issueImplementations().state(id,requestId),record=isRestartableHostFailure(s.result?.failureKind)?(await readEndedHostReport(s),recordedHostFailure(s).record):await readRecordedValidationFailure(s),lease=s.result?.failureClosure?.lease;if(!lease)throw new Error('implementation_failure_release_unknown');
       const paths=info.project?Object.keys(JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString())):s.plan.request.workspaceRequest.materialPaths;
       return [...Object.keys(record.files),...paths.map((p:string)=>join(s.plan.workspace,p)),join(s.plan.workspace,'.git/index'),join(s.plan.operationRoot,'failure-close/result.json'),join(lease.operation,'ownership-history',lease.generation+'-released.json'),join(lease.operation,'ownership-history',lease.generation+'-lock.json')];
     }finally{q.close();}

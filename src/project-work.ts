@@ -1,3 +1,4 @@
+import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {planAndReviewSupplement,readPlannedSupplement,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningSource} from './project-supplement-planning.js';
@@ -110,7 +111,7 @@ export class ProjectWork{
     if(Boolean(original)!==project||Boolean(draft.projectDevelopment)!==project)throw new Error('project_development_restart_requires_original_scope');
     if(!original)return null;
     const grant=this.store.development(scope);
-    if(draft.restart.predecessor.failureKind!=='ended_readonly_timeout'||!grant?.approval||grant.approval.adoption!==original.adoption||
+    if(!isRestartableHostFailure(draft.restart.predecessor.failureKind)||!grant?.approval||grant.approval.adoption!==original.adoption||
        grant.approval.delegation!==original.delegation||!Number.isFinite(Date.parse(grant.expiresAt))||
        join(this.config.root,'works',grant.work,'version-'+grant.version,'development','queue')!==original.store)
       throw new Error('project_work_restart_project_authorization_changed');
