@@ -2207,6 +2207,208 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
+async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture>>){
+ const executable=f.n.config.codexExecutable,model='gpt-6.2-sol';
+ await writeFile(executable,(await readFile(executable,'utf8')).replaceAll('fixture-astra',model));
+ const project={account:7,repository:1,nodeId:'R_1'},catalogObservedAt=new Date().toISOString();
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:f.live.candidate.repository}},roles:{}};
+ (snapshot.roles as Record<string,unknown>).formal_peer={tool:'codex',executable,model,effort:'max',resolvedModel:null,
+   role:'formal_peer',project,settingsRevision:0,catalogObservedAt};
+ return {snapshot,executable,model,project,catalogObservedAt};
+}
+
+test('explicit Codex formal peer freezes a distinct read-only session and can later return to Moonshot',async t=>{
+ const {f,peer}=await dualPrograms(t,'pass');
+ const {snapshot,executable,model,project,catalogObservedAt}=await emergencyReviewSettings(f);
+ const fallback={tool:'kimi' as const,executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,
+   role:'verifier_impact' as const,project,settingsRevision:0,catalogObservedAt};
+ const codex={...fallback,tool:'codex' as const,executable,model,effort:'max'};
+ const roles=snapshot.roles as Record<string,unknown>;
+ const explicit=roles.formal_peer;
+ delete roles.formal_peer;roles.verifier_impact=codex;
+ const open=async()=>FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+   undefined,undefined,()=>snapshot);
+ f.controls=await open();
+ await assert.rejects(f.controls.prepare(f.entry.id,'wrong-role'),/formal_peer_selection_invalid/);
+ roles.verifier_impact=fallback;
+ (snapshot as {errors?:Record<string,string>}).errors={formal_peer:'ai_selected_provider_unavailable'};
+ await assert.rejects(f.controls.prepare(f.entry.id,'unavailable-explicit-peer'),/ai_selected_provider_unavailable/);
+ delete snapshot.errors;
+ assert.deepEqual(f.q.formalReviews().forEntry(f.entry.id),[]);
+ assert.equal((await f.calls()).length,0);
+ roles.formal_peer=explicit;
+ const [option]=await f.controls.state();assert.ok(option&&'nextFormalPeer' in option);
+ assert.equal(option.nextFormalPeer?.model,model);
+ const request=await f.controls.prepare(f.entry.id,'explicit-emergency');
+ assert.deepEqual(request.formalPeer,{mode:'same_company_codex',company:'OpenAI',role:'formal_peer',
+   label:'临时应急 · 同公司不同提示',model,effort:'max',crossCompany:false});
+ // Restore the ordinary setting before start. This operation still consumes its own frozen selection.
+ delete roles.formal_peer;roles.verifier_impact=fallback;
+ await f.controls.begin(f.entry.id,request.operation);
+ const report=await ended(f,request.operation);
+ assert.equal(report.phase,'pass',JSON.stringify(report.detail));
+ assert.deepEqual(report.result.formalPeer,request.formalPeer);
+ assert.ok(report.result.originalClosure.codexPeer);
+ assert.deepEqual(Object.keys(report.result.originalClosure).sort(),['codexPeer','openai']);
+ const state=f.q.formalReviews().state(request.operation);
+ const lane=(seat:string)=>join(state.request.directory,'round-1-'+seat+'-initial');
+ const frames=async(seat:string)=> (await readFile(join(lane(seat),'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ const a=await frames('correctness'),b=await frames('impact'),start=(wire:any[])=>wire.find(frame=>frame.method==='thread/start').params;
+ assert.notEqual(start(a).baseInstructions,start(b).baseInstructions);
+ assert.deepEqual(report.effectiveSystems,{correctness:start(a).baseInstructions,peer:start(b).baseInstructions});
+ for(const wire of [a,b])assert.match(start(wire).baseInstructions,/CONTROLLING MODE.*临时应急 · 同公司不同提示/);
+ assert.equal(start(b).model,model);assert.equal(start(b).config.model_reasoning_effort,'max');
+ assert.deepEqual(start(b).dynamicTools,[]);assert.equal(start(b).sandbox,'read-only');
+ assert.equal(b.filter(frame=>frame.method==='turn/start').length,2);
+ assert.ok(state.stages.filter((stage:any)=>stage.stage.role==='verifier_impact').every((stage:any)=>
+   stage.returned.proof.native.role==='formal_peer'&&stage.returned.proof.native.model===model&&stage.returned.proof.native.company==='OpenAI'));
+ assert.notEqual(report.result.originalClosure.openai.sessionId,report.result.originalClosure.codexPeer.sessionId);
+ assert.notEqual(JSON.parse(await readFile(join(lane('correctness'),'binding.json'),'utf8')).threadId,
+   JSON.parse(await readFile(join(lane('impact'),'binding.json'),'utf8')).threadId);
+ assert.equal((await peer.calls()).length,0);
+ // The release consumer must stop before reading an otherwise qualifying
+ // candidate packet, including when a later child has ordinary seats.
+ const forEntry=FormalReviews.prototype.forEntry;
+ const nativeState={...state,request:{...state.request,executionKind:'native_capture',
+   candidate:{...state.request.candidate,repository:'wlvh/tongxu'},project:{...state.request.project,demonstrationFixture:false}}};
+ let releaseHistory=[nativeState];
+ const fakeHistory=t.mock.method(FormalReviews.prototype,'forEntry',()=>releaseHistory);
+ const status=t.mock.method(QueueStore.prototype,'status',()=>assert.fail('emergency lineage reached the release packet check'));
+ try{
+   const revision=nativeState.request.workflowReview.correctness.revision;
+   assert.equal(await f.controls.workflowReleaseProof(revision,nativeState.request.candidate.H,hash('fixed runtime')),null);
+   releaseHistory=[nativeState,{...nativeState,operation:randomUUID(),
+     request:{...nativeState.request,peerMode:undefined,previousOperation:nativeState.operation}}];
+   assert.equal(await f.controls.workflowReleaseProof(revision,nativeState.request.candidate.H,hash('fixed runtime')),null);
+ }finally{status.mock.restore();fakeHistory.mock.restore();}
+ assert.equal(FormalReviews.prototype.forEntry,forEntry);
+ await f.controls.drain();f.controls=await open();
+ const before=await f.calls();
+ assert.deepEqual((await f.controls.report(f.entry.id,request.operation)).result,report.result);
+ await f.controls.begin(f.entry.id,request.operation);
+ assert.deepEqual(await f.calls(),before);
+ const ordinary=await f.controls.prepare(f.entry.id,'later-cross-company-same-head');
+ assert.equal(ordinary.formalPeer,undefined);
+ await f.controls.begin(f.entry.id,ordinary.operation);
+ const final=await ended(f,ordinary.operation);
+ assert.equal(final.phase,'pass',JSON.stringify(final.detail));
+ assert.ok(final.result.originalClosure.moonshot);
+ assert.equal(final.result.formalPeer,undefined);
+});
+
+test('formal peer Codex cold partial reports require explicit proof of ended sessions',async t=>{
+ const {f}=await dualPrograms(t,'pass'),{snapshot}=await emergencyReviewSettings(f);
+ const controls=async()=>FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+   undefined,undefined,()=>snapshot);
+ f.controls=await controls();
+ const prepared=await f.controls.prepare(f.entry.id,'codex-peer-cold');
+ const beforeExchange=FormalReviews.prototype.prepareStage;
+ const wait=t.mock.method(FormalReviews.prototype,'prepareStage',function(this:FormalReviews,...args:Parameters<typeof beforeExchange>){
+   if(args[1].key==='round-1/correctness-exchange')throw new Error('fixture_wait_before_exchange');
+   return beforeExchange.apply(this,args);
+ });
+ await f.controls.begin(f.entry.id,prepared.operation);
+ assert.equal((await ended(f,prepared.operation)).detail.reason,'fixture_wait_before_exchange');
+ wait.mock.restore();
+ const originals=await f.calls();
+ assert.equal(originals.length,2);
+ await f.controls.drain();f.controls=await controls();
+ await f.controls.begin(f.entry.id,prepared.operation);
+ const waiting=await ended(f,prepared.operation);
+ assert.equal(waiting.phase,'waiting');
+ assert.equal(waiting.detail.reason,'formal_original_reviewer_context_not_owned');
+ assert.deepEqual(await f.calls(),originals);
+ const reopened=await f.controls.replaceEndedDual(f.entry.id,prepared.operation,1);
+ assert.equal(reopened.executionRound,2);
+ assert.deepEqual(reopened.formalPeer,prepared.formalPeer);
+ await f.controls.begin(f.entry.id,prepared.operation);
+ const final=await ended(f,prepared.operation);
+ assert.equal(final.phase,'pass',JSON.stringify(final.detail));
+ const stage=f.q.formalReviews().state(prepared.operation).stages;
+ const identities=['round-1/impact-initial','round-2/impact-initial'].map(key=>
+   stage.find((row:any)=>row.stage.key===key).returned.proof.native);
+ assert.notEqual(identities[0].sessionId,identities[1].sessionId);
+ assert.notEqual(identities[0].threadId,identities[1].threadId);
+});
+
+test('formal peer Codex revocation blocks the registered first input and cold replay',async t=>{
+ const {f,peer}=await dualPrograms(t,'pass'),{snapshot}=await emergencyReviewSettings(f);
+ f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+   undefined,undefined,()=>snapshot);
+ const prepared=await f.controls.prepare(f.entry.id,'codex-peer-revoked');
+ await assertFormalImpactRevoked(t,f,prepared.operation,'round-1/impact-initial',undefined,true);
+ assert.equal((await peer.calls()).length,0);
+});
+
+test('formal peer Codex capture limit closes both owners with zero peer inputs',async t=>{
+ const {f,peer}=await dualPrograms(t,'pass'),{snapshot}=await emergencyReviewSettings(f);
+ f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+   undefined,undefined,()=>snapshot);
+ const turn=BoundedCodexSession.prototype.turn;
+ t.mock.method(BoundedCodexSession.prototype,'turn',function(this:BoundedCodexSession,...args:Parameters<typeof turn>){
+   const budget=args[3];
+   if(this.o.directory.endsWith('-impact-initial')&&budget)
+     args[3]={...budget,accept:growth=>budget.accept({...growth,'stdin.ndjson':16*1024*1024})};
+   return turn.apply(this,args);
+ });
+ const prepared=await f.controls.prepare(f.entry.id,'codex-peer-bounded');
+ await f.controls.begin(f.entry.id,prepared.operation);
+ const result=await ended(f,prepared.operation);
+ assert.equal(result.phase,'needs_evidence',JSON.stringify(result.detail));
+ assert.equal(result.result.reason,'formal_review_capture_budget');
+ assert.equal(result.result.captureGap.peerMode,'same_company_codex');
+ assert.deepEqual(result.result.captureGap.lanes.map((lane:any)=>[lane.role,lane.inputs.length]),[['reviewer',1],['verifier_impact',0]]);
+ assert.equal(result.ownsOriginalSessions,false);
+ assert.equal((await f.calls()).length,1);assert.equal((await peer.calls()).length,0);
+});
+
+for(const tamper of [false,true])test('formal peer Codex repair checks the original closed peer '+(tamper?'at write admission':'and reviews the published successor'),async t=>{
+ const endpoint=process.env.TONGXU_TEST_DOCKER_CONFIG?
+   JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')).endpoint:undefined;
+ const docker=await dockerProtocolFixture(t,endpoint),{f,peer}=await dualPrograms(t,'fix',docker.config),{snapshot}=await emergencyReviewSettings(f);
+ f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+   undefined,undefined,()=>snapshot);
+ const prepared=await f.controls.prepare(f.entry.id,'codex-peer-repair');
+ if(tamper){
+   const handoff=RepairTools.prototype.handoff;
+   t.mock.method(RepairTools.prototype,'handoff',async function(this:RepairTools,...args:Parameters<typeof handoff>){
+     const directory=f.q.formalReviews().state(prepared.operation).request.directory;
+     await writeFile(join(directory,'round-1-impact-initial','thread.json'),'{}');
+     return handoff.apply(this,args);
+   });
+ }
+ await f.controls.begin(f.entry.id,prepared.operation);
+ const report=await ended(f,prepared.operation);
+ const state=f.q.formalReviews().state(prepared.operation);
+ const stages=state.stages as Array<ReturnType<FormalReviews['stage']>>;
+ const impact=stages.filter(s=>s.stage.role==='verifier_impact');
+ assert.ok(impact.some(s=>s.stage.key==='round-1/impact-1'&&s.returned?.proof.native.role==='formal_peer'));
+ assert.equal(new Set(impact.map(s=>s.returned?.proof.native.sessionId)).size,1);
+ assert.equal((await peer.calls()).length,0);
+ if(tamper){
+   assert.equal(report.phase,'waiting');
+   assert.equal(report.detail.reason,'formal_original_impact_capture_unbound');
+   assert.ok(!stages.some(s=>s.stage.role==='fix'&&s.dispatched));
+   return;
+ }
+ assert.equal(report.phase,'awaiting_publication',JSON.stringify(report.detail));
+ const {fix}=report.result;
+ assert.match(fix.publicRecord,/临时应急 · 同公司不同提示/);
+ assert.equal(fix.reviewFixRecord.formalPeer.crossCompany,false);
+ assert.equal(fix.sessionId,stages[0]!.returned?.proof.native.sessionId);
+ await publishFixtureRepair(t,f,fix);
+ await f.controls.advance(true,f.entry.id);
+ const child=f.q.formalReviews().forEntry(f.entry.id).find(row=>row.request.previousOperation===prepared.operation);
+ assert.ok(child);
+ const reviewed=await ended(f,child.operation);
+ assert.equal(reviewed.phase,'pass',JSON.stringify(reviewed.detail));
+ assert.equal(reviewed.candidate.H,fix.H1);
+ assert.deepEqual(reviewed.formalPeer,prepared.formalPeer);
+ assert.deepEqual(reviewed.material.sourceEvidence.previousFormalPeer,prepared.formalPeer);
+ const earlier=new Set([fix.sessionId,impact[0]!.returned?.proof.native.sessionId]);
+ assert.ok(Object.values(reviewed.result.originalClosure).every((seat:any)=>!earlier.has(seat.sessionId)));
+});
+
 test('direct PR preserves the dual result on its original criteria and freezes the next effective plan',async t=>{
  const {f,peer}=await dualPrograms(t,'pass',{...unusedDockerFixture,kind:'docker'}),candidate=f.live.candidate;
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:candidate.repository}},roles:{

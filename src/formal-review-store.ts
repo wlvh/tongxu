@@ -19,6 +19,7 @@ import {sameFormalCandidate,validateFormalCandidate,validateFormalReview,type Fo
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {proveUnsentFormalReviewer,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
+import {formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 type Row=Record<string,any>;
 export function conflictingFormalRepair(requests:Row[],operation:string,target:SupplementTarget,continuing:boolean,active:(id:string)=>boolean){
   return requests.some(other=>{
@@ -35,6 +36,7 @@ export function conflictingFormalRepair(requests:Row[],operation:string,target:S
 export type FormalStage={key:string;role:'reviewer'|'verifier_fact'|'verifier_impact'|'test'|'fix';candidate:FormalCandidate;inputSha256:string;systemSha256:string;materialSha256:string;actorRole:'background'|'receiver'|'implementer';directory:string;authorityIntent:string;budgetIntent:string;action:ActionRequest;authorization:string;resources:ResourceRequest[]};
 export type FormalCaptureGap={
   round:number;
+  peerMode?:FormalPeerMode;
   reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget';
   unsentStage?:string;
   unretainedStage?:string;
@@ -93,37 +95,49 @@ export class FormalReviews{
     if(observations)this.authority.adoptionBaseline(adoption,observations);
   }
   private update(id:string,value:Row,terminal=false){const op=this.operation(id),{recordSha256:_previous,...record}=value,data={...record,recordSha256:this.blob(record)};this.event('operation_admitted',id,{recordSha256:data.recordSha256,status:terminal?'complete':'running'});this.db.prepare('UPDATE operations SET status=?,result=?,finished_at=? WHERE id=?').run(terminal?'complete':'running',canonical({...op.result,formalReview:data}),terminal?now():null,id);if(terminal)this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(id,op.generation);}
-  private bindChangedProjectCriteria(item:string,packetId:number,request:Row){
+  private bindChangedReviewInputs(item:string,packetId:number,request:Row){
     const binding=request.projectCombination as FormalCombinationBinding|undefined;
     const criteria=binding?.criteria;
-    if(!criteria||request.candidateMaterialOnly)return;
-    const needsWorkTest=criteria.requirements.requirementSha256!==hash(request.material.issue.body)&&
-      criteria.testPlanSha256!==request.project.testPlanSha256;
-    if(needsWorkTest&&request.projectWorkTest?.testPlanSha256!==criteria.testPlanSha256||
-       !needsWorkTest&&request.projectWorkTest||
-       canonical(criteria)!==canonical(request.material.sourceEvidence?.projectWorkCriteria))
-      throw new Error('formal_requirements_binding_invalid');
+    if(request.candidateMaterialOnly)return;
+    if(criteria){
+      const needsWorkTest=criteria.requirements.requirementSha256!==hash(request.material.issue.body)&&
+        criteria.testPlanSha256!==request.project.testPlanSha256;
+      if(needsWorkTest&&request.projectWorkTest?.testPlanSha256!==criteria.testPlanSha256||
+         !needsWorkTest&&request.projectWorkTest||
+         canonical(criteria)!==canonical(request.material.sourceEvidence?.projectWorkCriteria))
+        throw new Error('formal_requirements_binding_invalid');
+    }
     const previous=this.db.prepare('SELECT id,status,result,target FROM operations WHERE packet=?').get(packetId) as Row|undefined;
     if(!previous||previous.status!=='complete'||!JSON.parse(previous.result??'null')?.formalReview)return;
     const old=this.state(previous.id),prior=old.request.projectCombination,result=old.terminal?.result;
+    const modeChanged=old.request.peerMode!==request.peerMode&&(!!old.request.peerMode||!!request.peerMode);
     const ended=result?.status==='pass'&&old.resourcesSettled||result?.status==='closed_unstarted'&&result.knownUnsent===true;
     if(old.request.candidateMaterialOnly||!ended||old.stages.some((s:Row)=>s.dispatched&&!s.returned)||
        this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(previous.target)||
-       canonical(prior?.criteria??prior?.source.criteria??null)===canonical(criteria))return;
+       !modeChanged&&(!criteria||canonical(prior?.criteria??prior?.source.criteria??null)===canonical(criteria)))return;
     const packet=this.db.prepare('SELECT * FROM packets WHERE id=? AND item=?').get(packetId,item) as Row;
-    const summary=JSON.parse(packet.summary),criteriaSha256=hash(canonical(criteria));
+    const summary=JSON.parse(packet.summary),criteriaSha256=criteria?hash(canonical(criteria)):null;
     // Preserve the source packet and its W1/W2 bytes. The new formal request
     // carries the changed requirement, so the original operation stays intact.
-    const fingerprint=hash(canonical({previous:packet.fingerprint,formalProjectCriteria:criteriaSha256}));
+    const mode=modeChanged?{formalPeerMode:request.peerMode??null}:{};
+    const fingerprint=hash(canonical({previous:packet.fingerprint,formalProjectCriteria:criteriaSha256,...mode}));
     const next=Number(this.db.prepare(`INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at)
       VALUES(?,?,?,?,?,?,?)`).run(item,fingerprint,packet.manifest_hash,packet.report_hash,packet.context_hash,
       JSON.stringify({...summary,baseFingerprint:summary.baseFingerprint??packet.fingerprint}),now()).lastInsertRowid);
     this.db.prepare('UPDATE items SET current_packet=? WHERE id=? AND current_packet=?').run(next,item,packetId);
-    this.event('project_criteria_packet',previous.id,{item,previousPacket:packetId,packet:next,criteriaSha256});
+    this.event('project_criteria_packet',previous.id,{item,previousPacket:packetId,packet:next,criteriaSha256,...mode});
     this.rebindSources(item);
   }
   register(id:string,item:string,request:Row,expectedPacket?:number){return this.transaction(()=>{
     this.mode();if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)||request.kind!=='tongxu-formal-pr-review'||request.item!==item||!isAuthorityDigest(request.workSha256))throw new Error('formal_request_invalid');
+    if(request.peerMode){
+      formalPeerSummary(request);
+      const systems=request.effectiveSystems;
+      if(!exactKeys(systems,['correctness','peer'])||typeof systems.correctness!=='string'||!systems.correctness||
+         typeof systems.peer!=='string'||!systems.peer||systems.correctness===systems.peer||
+         systems.correctness!==formalSeatPrompt(request.workflowReview.correctness.system,request.peerMode)||
+         systems.peer!==formalSeatPrompt(request.workflowReview.impact.system,request.peerMode))throw new Error('formal_peer_prompt_not_distinct');
+    }else if(request.effectiveSystems!==undefined)throw new Error('formal_peer_selection_invalid');
     const old=this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' AND json_extract(data,'$.value.id')=?").get(id) as Row|undefined;
     if(old){const f=this.fixed(old.object);if(f.registration.requestSha256!==hash(canonical(request))||f.registration.item!==item)throw new Error('formal_request_id_is_fixed');return this.state(old.object);}
     if(this.ancestorsStopped(request))throw new Error('formal_stopped');
@@ -143,7 +157,7 @@ export class FormalReviews{
       this.candidateCancellation(closed.operation,false);
     }
     this.requirements(request,source.context.scope,item);
-    this.bindChangedProjectCriteria(item,source.packet,request);
+    this.bindChangedReviewInputs(item,source.packet,request);
     const begun=this.begin(item,'formal-review:'+id);if(!begun.operation)throw new Error(begun.blocked?.[0]??'formal_original_operation_unavailable');if(!begun.duplicate)this.evaluate(begun.operation);const op=this.operation(begun.operation);
     {if(op.status!=='complete'||op.result?.formalReview||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('formal_original_operation_active_or_unknown');const generation=op.generation+1;this.db.prepare('UPDATE operations SET generation=? WHERE id=?').run(generation,op.id);this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(op.target,op.id,generation);}
     this.event('registered',op.id,{id,item,entry:request.entry,packet:op.packet,scope:source.context.scope,requestSha256:this.blob(request)});this.update(op.id,{id,item,candidate:request.candidate,requestSha256:hash(canonical(request)),phase:'prepared',controllerReturned:false});return this.state(op.id);
@@ -378,7 +392,7 @@ export class FormalReviews{
   }
   publishedHandoffEffect<T>(entry:string,target:SupplementTarget,ended:EndedRepairSupplement,effect:()=>T):T{
     return this.transaction(()=>{
-      const proof=ended.published,requests=this.forEntry(entry);
+      const proof=ended.published as (NonNullable<EndedRepairSupplement['published']>&PublishedFormalPeerEvidence)|undefined,requests=this.forEntry(entry);
       const repair=requests.find(state=>state.operation===ended.operation);
       const reviewed=requests.findLast(state=>state.request.previousOperation===ended.operation);
       if(!proof||!repair||!reviewed||repair.stopped||repair.executionRound!==ended.round||
@@ -391,15 +405,19 @@ export class FormalReviews{
          conflictingFormalRepair(requests,repair.operation,target,true,()=>false)||
          this.sourceForReviewRecords(repair.operation).published?.captureSha256!==proof.publicationSha256)
         throw new Error('formal_repair_supplement_current_base_required');
+      const evidence=publishedFormalPeerEvidence(repair.request,reviewed.request);
+      if(canonical(evidence.repairPeer)!==canonical(proof.repairPeer)||canonical(evidence.reviewPeer)!==canonical(proof.reviewPeer))
+        throw new Error('formal_repair_supplement_current_base_required');
       this.requireCurrentHandoffReview(reviewed);
       return effect();
     });
   }
-  private closedReviewEvidence(result:Row,stages:Row[]){
+  private closedReviewEvidence(result:Row,stages:Row[],request:Row){
     try{
       const closure=result.originalClosure;
-      if(!exactKeys(closure,['openai','moonshot']))return false;
-      for(const [seat,key] of [['openai',result.reviewKey],['moonshot',result.peerReviewKey]] as const){
+      const peerKey=request.peerMode?'codexPeer':'moonshot';
+      if(!exactKeys(closure,['openai',peerKey]))return false;
+      for(const [seat,key] of [['openai',result.reviewKey],[peerKey,result.peerReviewKey]] as const){
         const lane=closure[seat],stage=stages.find(item=>item.stage.key===key)?.returned;
         const streams=['stdin.ndjson','stdout.ndjson','stderr.txt'];
         if(!stage||!exactKeys(lane,['sessionId','files'])||lane.sessionId!==stage.proof.native.sessionId||
@@ -530,7 +548,7 @@ export class FormalReviews{
     if(stored?.result.status==='pass'){
       const reason=f.request.material?.reviewPages&&!f.request.workflowReview?'formal_legacy_paged_material_unsupported'
         :f.request.material?.reviewPages&&stored.result.verifiedPageQueue!==(f.request.pageQueue??2)?'formal_paged_material_coverage_unverified'
-        :f.request.workflowReview&&!this.closedReviewEvidence(stored.result,stages)?'formal_dual_terminal_capture_missing':null;
+        :f.request.workflowReview&&!this.closedReviewEvidence(stored.result,stages,f.request)?'formal_dual_terminal_capture_missing':null;
       if(reason)terminal={result:{...stored.result,status:'needs_evidence',recordedStatus:'pass',reason}};
     }
     const captureGap=f.events.findLast(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
@@ -590,8 +608,18 @@ export class FormalReviews{
   returned(id:string,key:string,result:Row,proof:Row,originals:Record<string,Buffer>){return this.transaction(()=>{const refs:Row={};if(!Object.keys(originals).length||Object.keys(originals).length>20)throw new Error('formal_original_capture_required');for(const [name,bytes] of Object.entries(originals)){const sha256=hash(bytes);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);if(this.bytes(sha256).length!==bytes.length)throw new Error('formal_original_capture_changed');refs[name]={sha256,bytes:bytes.length};}proof={...proof,originals:refs};const s=this.stage(id,key),request=this.fixed(id).request;
     const role=s.stage.role==='fix'?(request.workflowReview?'reviewer':'verifier_fact'):s.stage.role;
     if(!s.dispatched||proof.inputSha256!==s.stage.inputSha256||proof.systemSha256!==s.stage.systemSha256||!sameFormalCandidate(proof.candidate,s.stage.candidate)||proof.completeCapture!==true||proof.role!==role||proof.executionKind!==request.executionKind)throw new Error('formal_complete_original_capture_required');
-    if(request.workflowReview&&s.stage.role==='verifier_impact'&&
-       (proof.native?.company!=='Moonshot'||proof.native.promptBoundaryVerified!==true||!refs['prompt-boundaries.ndjson']))throw new Error('formal_original_impact_capture_unbound');
+    if(request.workflowReview&&s.stage.role==='verifier_impact'){
+      if(!formalPeerNative(request,proof.native)||!request.peerMode&&!refs['prompt-boundaries.ndjson'])
+        throw new Error('formal_original_impact_capture_unbound');
+      if(request.peerMode){
+        verifyFormalCodexPeer(request,s.stage,proof.native,originals);
+        const prefix='round-'+this.executionRound(this.fixed(id))+'/',primary=this.stage(id,prefix+'correctness-initial').returned?.proof.native;
+        const first=key===prefix+'impact-initial'?proof.native:this.stage(id,prefix+'impact-initial').returned?.proof.native;
+        if(!primary||!first||proof.native.sessionId===primary.sessionId||proof.native.threadId===primary.threadId||
+           proof.native.sessionId!==first.sessionId||proof.native.threadId!==first.threadId)
+          throw new Error('formal_peer_session_not_distinct');
+      }
+    }
     if(s.stage.role==='fix'&&request.workflowReview){
       const original=this.stage(id,'round-'+this.executionRound(this.fixed(id))+'/correctness-initial').returned?.proof.native;
       if(!original||proof.native?.company!=='OpenAI'||proof.native.sessionId!==original.sessionId||proof.native.threadId!==original.threadId)throw new Error('formal_original_reviewer_context_changed');
@@ -603,7 +631,7 @@ export class FormalReviews{
       if(canonical(state.captureGap)!==canonical(gap))throw new Error('formal_capture_gap_changed');
       return;
     }
-    if(!f.request.workflowReview||gap.round!==this.executionRound(f)||state.terminal)
+    if(!f.request.workflowReview||gap.peerMode!==f.request.peerMode||gap.round!==this.executionRound(f)||state.terminal)
       throw new Error('formal_capture_gap_unbound');
     const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));
     const dispatched=stages.filter(s=>s.dispatched);
@@ -626,15 +654,20 @@ export class FormalReviews{
     if(f.request.material?.reviewPages&&result.verifiedPageQueue!==(f.request.pageQueue??2))throw new Error('formal_paged_material_coverage_unverified');
     this.check(id);const review=this.stage(id,result.reviewKey);if(review.stage.role!=='reviewer'||!review.returned||!sameFormalCandidate(review.stage.candidate,result.candidate)||validateFormalReview(review.returned.result,review.stage.candidate.H,review.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_its_complete_reviewer');
     if(f.request.workflowReview){
-      if(!this.closedReviewEvidence(result,[this.stage(id,result.reviewKey),this.stage(id,result.peerReviewKey)]))throw new Error('formal_dual_terminal_capture_missing');
+      const marker=formalPeerSummary(f.request);
+      if((marker&&canonical(result.formalPeer)!==canonical(marker))||
+         !this.closedReviewEvidence(result,[this.stage(id,result.reviewKey),this.stage(id,result.peerReviewKey)],f.request))
+        throw new Error('formal_dual_terminal_capture_missing');
       const prefix='round-'+this.executionRound(f)+'/',a=this.stage(id,prefix+'correctness-initial'),b=this.stage(id,prefix+'impact-initial');
       const peer=this.stage(id,result.peerReviewKey),suffix=result.reviewKey===prefix+'correctness-exchange'?'exchange':result.reviewKey===prefix+'correctness-final'?'final':null;
       if(!suffix||result.peerReviewKey!==prefix+'impact-'+suffix||peer.stage.role!=='verifier_impact'||!peer.returned||
         !sameFormalCandidate(peer.stage.candidate,result.candidate)||
-        review.returned.proof.native.company!=='OpenAI'||peer.returned.proof.native.company!=='Moonshot'||peer.returned.proof.native.promptBoundaryVerified!==true||
-        b.returned?.proof.native?.promptBoundaryVerified!==true||
+        review.returned.proof.native.company!=='OpenAI'||!formalPeerNative(f.request,peer.returned.proof.native)||
+        !formalPeerNative(f.request,b.returned?.proof.native)||
         !a.returned||!b.returned||review.returned.proof.native.sessionId!==a.returned.proof.native.sessionId||
         peer.returned.proof.native.sessionId!==b.returned.proof.native.sessionId||a.returned.proof.native.sessionId===b.returned.proof.native.sessionId||
+        marker&&(a.stage.systemSha256===b.stage.systemSha256||review.returned.proof.native.threadId!==a.returned.proof.native.threadId||
+          peer.returned.proof.native.threadId!==b.returned.proof.native.threadId||a.returned.proof.native.threadId===b.returned.proof.native.threadId)||
         validateFormalReview(peer.returned.result.report,peer.stage.candidate.H,peer.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_two_complete_original_reviewers');
     }
   }const old=f.events.find(e=>e.kind==='formal_review_terminal');if(old){if(canonical(old.data.result)!==canonical(result))throw new Error('formal_terminal_is_fixed');return this.state(id);}const gap=f.events.find(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;

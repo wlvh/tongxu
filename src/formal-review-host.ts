@@ -24,30 +24,32 @@ import {prepareProjectRepair,testProject,projectModelTestResult,bindProjectTestT
 import {readFailedValidationTests} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
 import {checkFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
+import {closedFormalCodexPeer,formalPeerNative,formalPeerSummary,type FormalPeerMode,type FormalPeerSystems} from './formal-peer.js';
 type Row=Record<string,any>;
 // An explicit null combination marks a verified direct work delivery. Older
 // work-associated requests omit it and must recover their original binding.
-export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:string;item:string;round:number;previousOperation:string|null;candidate:FormalStage['candidate'];executionKind:'fixture'|'native_capture';workSha256:string;directory:string;material:FormalRoundHost['material'];config:FormalRoundHost['config'];configRef:{path:string;sha256:string};prompts:{prompts:FormalRoundHost['systems'];promptAssemblies:Row};project:ProjectRequest;authorization:{receive:string;implement:string;test:string};budgets:Array<{phase:'analysis'|'fix'|'candidate';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;aiSelections:Row;pageQueue?:ReviewPageQueue;workflowReview?:DualReviewPrompts;workbenchProject?:{account:number;repository:number;fullName:string};projectWork?:FormalProjectWork;projectCombination?:FormalCombinationBinding|null;supplementVerification?:Row;projectWorkTest?:FormalWorkTest;projectWorkVerification?:FormalWorkVerification};
+export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:string;item:string;round:number;previousOperation:string|null;candidate:FormalStage['candidate'];executionKind:'fixture'|'native_capture';workSha256:string;directory:string;material:FormalRoundHost['material'];config:FormalRoundHost['config'];configRef:{path:string;sha256:string};prompts:{prompts:FormalRoundHost['systems'];promptAssemblies:Row};project:ProjectRequest;authorization:{receive:string;implement:string;test:string};budgets:Array<{phase:'analysis'|'fix'|'candidate';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;aiSelections:Row;peerMode?:FormalPeerMode;effectiveSystems?:FormalPeerSystems;pageQueue?:ReviewPageQueue;workflowReview?:DualReviewPrompts;workbenchProject?:{account:number;repository:number;fullName:string};projectWork?:FormalProjectWork;projectCombination?:FormalCombinationBinding|null;supplementVerification?:Row;projectWorkTest?:FormalWorkTest;projectWorkVerification?:FormalWorkVerification};
 
 /** A host for one original operation. Every native turn, registered test and
  * atomic write passes the same authority/claim/source/stop consumers. */
 export class QueueFormalRoundHost implements FormalRoundHost{
  readonly directory:string;readonly round:number;readonly material:FormalRoundHost['material'];readonly config:FormalRoundHost['config'];readonly systems:FormalRoundHost['systems'];readonly aiSelections:Row;
- readonly dual:{gpt?:BoundedCodexSession;kimi?:ExtraCliSession}={};
+ readonly dual:{gpt?:BoundedCodexSession;kimi?:ExtraCliSession;codexPeer?:BoundedCodexSession}={};
  private dualFixPeerCheck?:()=>void;
  private checkCombination?:()=>void;
  private observations:OwnerObservation[]=[];private active?:FormalStage;private fact:OwnedFormalFact|null=null;private gate?:RepairTools;private plan?:RepairPlan;private readCalls=0;private readBytes=0;private tests=0;private projectPromise?:Promise<RepairTools>;
  constructor(readonly q:QueueStore,readonly operation:string,readonly request:FormalFrozenRequest,private live:()=>Promise<void>,private accepting:()=>void,round=request.round,private refreshCombination?:()=>Promise<()=>void>){this.directory=request.directory;this.round=round;this.material=request.material;this.config=request.config;this.systems=request.prompts.prompts;this.aiSelections=request.aiSelections;}
  private records(){return this.q.formalReviews();}
- ownsDual(){return !!(this.dual.gpt||this.dual.kimi);}
+ ownsDual(){return !!(this.dual.gpt||this.dual.kimi||this.dual.codexPeer);}
  async closeDual(){
-  const {gpt,kimi}=this.dual;
-  delete this.dual.gpt;delete this.dual.kimi;
-  const closed=await Promise.allSettled([gpt?.close(),kimi?.close()]);
+  const {gpt,kimi,codexPeer}=this.dual;
+  delete this.dual.gpt;delete this.dual.kimi;delete this.dual.codexPeer;
+  const closed=await Promise.allSettled([gpt?.close(),kimi?.close(),codexPeer?.close()]);
   for(const result of closed)if(result.status==='rejected')throw result.reason;
  }
  retainDual(){
-  if(!this.ownsDual()||this.dual.gpt&&!this.dual.gpt.canContinueTurn()||this.dual.kimi&&(this.dual.kimi.rpc.failure||this.dual.kimi.rpc.exit))return false;
+  if(!this.ownsDual()||this.dual.gpt&&!this.dual.gpt.canContinueTurn()||
+     this.dual.codexPeer&&!this.dual.codexPeer.canContinueTurn()||this.dual.kimi&&(this.dual.kimi.rpc.failure||this.dual.kimi.rpc.exit))return false;
   const state=this.records().state(this.operation);
   return !state.stopped&&!state.terminal&&!this.roundStages(state).some(s=>s.dispatched&&!s.returned||s.stage.role==='fix'&&s.dispatched);
  }
@@ -82,7 +84,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const ended=[];
   for(const [initial,lane,method] of [
     ['correctness-initial','reviewer','turn/start'],
-    ['impact-initial','verifier_impact','session/prompt'],
+    ['impact-initial','verifier_impact',this.request.peerMode?'turn/start':'session/prompt'],
   ] as const){
     const original=stages.find(s=>s.stage.key==='round-'+this.round+'/'+initial);
     const returned=stages.filter(s=>s.stage.role===lane&&s.returned);
@@ -102,6 +104,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
         if(!saved||saved.bytes>wire.length||hash(wire.subarray(0,saved.bytes))!==saved.sha256)throw new Error('formal_dual_replacement_capture_changed');
       }
     }
+    if(lane==='verifier_impact'&&this.request.peerMode&&returned.length)
+      await closedFormalCodexPeer(directory,returned.at(-1)!.returned!,this.request);
     ended.push({directory,processSha256:hash(bytes),exitSha256:hash(exit),captureSha256:hash(capture),stdinSha256:hash(stdin),stdoutSha256:hash(stdout)});
   }
   const workspace=await this.verifyEndedReviewWorkspace();
@@ -127,7 +131,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    this.checkCombination();
   }
  }
- async original(key:string,input:string,system:string){let s;try{s=this.records().stage(this.operation,key);}catch(error){if((error as Error).message==='formal_original_stage_required')return null;throw error;}if(s.stage.inputSha256!==hash(input)||s.stage.systemSha256!==hash(system)||s.stage.materialSha256!==this.material.sha256)throw new Error('formal_original_input_is_fixed');if(s.returned){if(this.request.workflowReview&&s.stage.role==='verifier_impact'&&s.returned.proof.native?.promptBoundaryVerified!==true)throw new Error('formal_original_impact_capture_unbound');return s.returned.proof.native?{...s.returned.proof.native,...(s.stage.role==='verifier_impact'?s.returned.result:{report:s.returned.result})}:s.returned.result;}if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');return null;}
+ async original(key:string,input:string,system:string){let s;try{s=this.records().stage(this.operation,key);}catch(error){if((error as Error).message==='formal_original_stage_required')return null;throw error;}if(s.stage.inputSha256!==hash(input)||s.stage.systemSha256!==hash(system)||s.stage.materialSha256!==this.material.sha256)throw new Error('formal_original_input_is_fixed');if(s.returned){if(this.request.workflowReview&&s.stage.role==='verifier_impact'&&!formalPeerNative(this.request,s.returned.proof.native))throw new Error('formal_original_impact_capture_unbound');return s.returned.proof.native?{...s.returned.proof.native,...(s.stage.role==='verifier_impact'?s.returned.result:{report:s.returned.result})}:s.returned.result;}if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');return null;}
  private action(phase:'analysis'|'fix',test=false,testPlanSha256=this.request.project.testPlanSha256):ActionRequest{const source=this.records().currentSource(this.request.item),adoption=this.q.authority().forScope(source.context.scope.id,{item:this.request.item,target:this.request.candidate.target}).currentAdoption;if(!adoption)throw new Error('formal_adopted_scope_required');const body=(this.q.authority().inspectRecordedDecision(adoption).proposal as Row).body;
   const projectFiles=this.request.project.projectFiles&&(phase==='fix'||test);
   const paths=projectFiles||phase==='analysis'&&!test?[]:test?this.request.project.materialPaths:this.request.project.allowedPaths;
@@ -241,7 +245,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   // Close the review claim. A write handoff, if present, remains bound to
   // the original operation until its workspace effects can be reconciled.
   verifyCaptureGap(this.directory,gap);
-  return this.records().finish(this.operation,{status:'needs_evidence',candidate:this.request.candidate,reason:gap.reason,captureGap:gap,
+  return this.records().finish(this.operation,{status:'needs_evidence',candidate:this.request.candidate,reason:gap.reason,captureGap:gap,...this.peerMarker(),
     ...(gap.unsentStage?{unsentStage:gap.unsentStage}:{})});
  }
  /** Reconcile only the original closed, read-only first reviewer. No native
@@ -359,13 +363,15 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     binding:await bindProjectTestToCandidate(this.plan.workspace,fixed.candidate,updated)}:null;
   const projectWorkVerification:FormalWorkVerification|null=workResult?{directory:workDirectory,plan:workValidationPlan!,
     tests:projectModelTestResult(workResult),binding:await bindProjectTestToCandidate(this.plan.workspace,fixed.candidate,workResult)}:null;
-  const stages=this.records().state(this.operation).stages,reviewFixRecord={candidate:this.request.candidate,H2:fixed.candidate.H,stages:stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,inputSha256:s.stage.inputSha256,systemSha256:s.stage.systemSha256,originals:s.returned?.proof.originals??null})),registeredTests:projectModelTestResult(tested),testCandidateBinding:binding,
+  const stages=this.records().state(this.operation).stages,reviewFixRecord={...this.peerMarker(),candidate:this.request.candidate,H2:fixed.candidate.H,stages:stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,inputSha256:s.stage.inputSha256,systemSha256:s.stage.systemSha256,originals:s.returned?.proof.originals??null})),registeredTests:projectModelTestResult(tested),testCandidateBinding:binding,
     ...(supplementVerification?{supplementVerification}:{}),...(projectWorkVerification?{projectWorkVerification}:{})},recordSha256=hash(canonical(reviewFixRecord));
   const workTestRecord=projectWorkVerification?' Adopted project work test plan: `'+projectWorkVerification.binding.testPlanSha256+'`.':'';
-  const publicRecord='<!-- tongxu-formal-fix:'+recordSha256+' -->\n### Review / Fix Record\n\nFormal review candidate: `'+this.request.candidate.H+'` on `'+this.request.candidate.B+'` → tested fix: `'+fixed.candidate.H+'`.\n\nOriginal review, whole-batch verification and repair in the original authorized context are retained with record SHA-256 `'+recordSha256+'`. Registered test plan: `'+tested.testPlanSha256+'`; tested tree: `'+tested.T+'`.'+workTestRecord+' Full formal review of the published new candidate remains required. No merge or acceptance is granted.\n<!-- /tongxu-formal-fix -->';
+  const peerNotice=this.request.peerMode?'临时应急 · 同公司不同提示. This record carries same-company contingency evidence.\n\n':'';
+  const publicRecord='<!-- tongxu-formal-fix:'+recordSha256+' -->\n### Review / Fix Record\n\n'+peerNotice+'Formal review candidate: `'+this.request.candidate.H+'` on `'+this.request.candidate.B+'` → tested fix: `'+fixed.candidate.H+'`.\n\nOriginal review, whole-batch verification and repair in the original authorized context are retained with record SHA-256 `'+recordSha256+'`. Registered test plan: `'+tested.testPlanSha256+'`; tested tree: `'+tested.T+'`.'+workTestRecord+' Full formal review of the published new candidate remains required. No merge or acceptance is granted.\n<!-- /tongxu-formal-fix -->';
   const source=this.material.sourceEvidence as Row|undefined,prBody=source?.records?.find((r:Row)=>r.kind==='pr')?.body?.body??'',proposedPRBody=prBody+'\n\n'+publicRecord;
   const result={reviewFixRecord,recordSha256,publicRecord,proposedPRBody,H0:this.request.candidate.H,H1:fixed.candidate.H,B:this.request.candidate.B,target:this.request.candidate.target,workspace:this.plan.workspace,changedPaths:changed,diff:fixed.diff,report,tested:projectModelTestResult(tested),testCandidateBinding:binding,sessionId:fact.firstSessionId,threadId:fact.firstThreadId,actualPublished:false,nextStep:'Publish the fixed candidate and Review/Fix Record with the existing authorized project delivery path; then check the PR source to start its new full review.'};this.progress('fix_record',result);return result;
  }
- async finish(result:Row){await this.refresh();const out=this.records().finish(this.operation,result);if(this.gate){this.gate.phase='closed';await releaseWorkspace(this.gate.workspace,this.gate.lease,result.status);}return out;}
- progress(phase:string,detail:Row){this.records().progress(this.operation,phase,detail);}
+ async finish(result:Row){await this.refresh();const out=this.records().finish(this.operation,{...result,...this.peerMarker()});if(this.gate){this.gate.phase='closed';await releaseWorkspace(this.gate.workspace,this.gate.lease,result.status);}return out;}
+ private peerMarker(){const formalPeer=formalPeerSummary(this.request);return formalPeer?{formalPeer}:{};}
+ progress(phase:string,detail:Row){this.records().progress(this.operation,phase,{...detail,...this.peerMarker()});}
 }

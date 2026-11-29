@@ -137,3 +137,32 @@ test('same PR and Git coordinates render an old-criteria PASS as history while a
  assert.match(element('report-meta').textContent,/历史判据 · 原结论 pass/);
  assert.match(element('report-body').textContent,/Original accepted report/);
 });
+
+test('emergency Codex peer is identified in preparation, waiting and the retained report',async()=>{
+ const candidate={repository:'fixture/project',pr:7,H:'a'.repeat(40),B:'b'.repeat(40),target:'main'};
+ const formalPeer={mode:'same_company_codex',label:'临时应急 · 同公司不同提示',company:'OpenAI',role:'formal_peer',
+   model:'gpt-6.2-sol',effort:'max',crossCompany:false};
+ type Element={text:string;children:Element[];append:(...nodes:Element[])=>void};
+ const el=(_tag:string,text:string|null)=>{const children:Element[]=[];return {text:text??'',children,get firstChild(){return children[0];},append:(...nodes:Element[])=>children.push(...nodes)};};
+ const elements:Record<string,any>={},element=(id:string)=>elements[id]??={textContent:'',hidden:true};
+ const report={candidate,phase:'pass',formalPeer,material:{issue:{url:'https://github.com/fixture/project/issues/72'}},
+   fullStages:[{role:'verifier_impact',key:'round-1/impact-exchange',proof:{native:{company:'OpenAI',role:'formal_peer'}},
+     result:{report:'Separate peer review'}}],result:{status:'pass',formalPeer}};
+ const request={operation:'emergency',round:1,candidate,phase:'waiting',formalPeer,workflowRevision:'fixed',
+   stages:[{key:'round-1/impact-initial',dispatched:true,returned:false}],detail:{reason:'repair_revoked'}};
+ const f=await ui({el,append:(node:Element,...children:Element[])=>{node.append(...children);return node;},
+   reportNonce:0,$:element,showWorkbenchReport:()=>{},document:{querySelector:()=>element('summary')},api:async()=>report});
+ f.run(`Object.assign(formalData(),${JSON.stringify({loaded:true,available:true,entries:[{id:'entry',source:'project',
+   workflowContract:'coding-loop-v2',nextFormalPeer:formalPeer,requests:[request]}]})})`);
+ const panel=f.run("formalReviewPanel('project')") as Element;
+ const flatten=(node:Element):string[]=>[node.text,...node.children.flatMap(flatten)];
+ const lines=flatten(panel).join('\n');
+ assert.match(lines,/gpt-6\.2-sol \/ max/);
+ assert.match(lines,/沿原执行核对.*临时应急 · 同公司不同提示/);
+ assert.match(lines,/OpenAI 第二席 · 临时应急 · 同公司不同提示 初审/);
+ assert.doesNotMatch(lines,/Moonshot/);
+ await f.run("formalReport('entry','emergency')");
+ assert.match(element('report-meta').textContent,/临时应急 · 同公司不同提示.*无跨公司发布资格/);
+ assert.match(element('report-body').textContent,/OpenAI 第二席 · 临时应急 · 同公司不同提示/);
+ assert.doesNotMatch(element('report-body').textContent,/Moonshot/);
+});
