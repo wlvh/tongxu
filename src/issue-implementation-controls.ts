@@ -1,6 +1,6 @@
 import {DatabaseSync} from 'node:sqlite';
 import {rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
-import {ordinaryValidationId} from './project-work-contract.js';
+import {ordinaryValidationId,validationRef} from './project-work-contract.js';
 import type {SupplementPlanningSource} from './project-supplement-planning.js';
 import type {ReviewedSupplement,SupplementReviewInput} from './project-supplement-review.js';
 import {retainedProjectAdditions} from './implementation-edits.js';
@@ -9,7 +9,7 @@ import {readEndedReadonlyImplementationFailure,readEndedProjectEditRejection,isR
 import {captureImplementationAI,parseImplementationAI,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles} from './project-work-preparation.js';
-import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
+import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
 import {workValidationDefinition,definitionConsentContents,definitionScopeAllows} from './work-validation-definition.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {readRepairSession} from './repair-native.js';
@@ -33,8 +33,8 @@ import type {ProjectContract,ProjectRequest} from './project-repair.js';
 import type {DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
 import type {PublishedHandoffLocation} from './formal-review-controls.js';
-import type {PublishedSupplementCheck} from './formal-repair-inbox.js';
-import {assertFirstSendCurrent,implementationSourceReadError,ImplementationIssueSourceError,readFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
+import type {PublishedHandoffProgress,PublishedSupplementCheck} from './formal-repair-inbox.js';
+import {assertFirstSendCurrent,implementationSourceReadError,ImplementationIssueSourceError,readFirstSendProof,requireFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
 import {releaseWorkspace} from './repair-workspace.js';
 import {implementationResultHead as provenHead,readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
@@ -52,7 +52,6 @@ const formalRequirements=(ended:EndedRepairSupplement)=>[ended.published!.contra
 function supplementReviewInput(repository:string,target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement):SupplementReviewInput{
   return {repository,target,H1,requestId,text,...(ended?.published?{formalBase:hash(canonical(ended.published))}:{})};
 }
-const validationRef=(tool:Row)=>tool.id+'@'+hash(canonical(tool));
 async function ordinaryTestPlan(original:{testPlan:string;testPlanSha256:string}){
   const registered=await regular(original.testPlan).catch(()=>{throw new Error('implementation_original_plan_changed');});
   if(hash(registered)!==original.testPlanSha256)throw new Error('implementation_original_plan_changed');
@@ -79,7 +78,11 @@ export async function supplementTestPlan(original:{testPlan:string;testPlanSha25
   if(replacements.size)for(const ref of inherited){
     if((await readFormalPlan(ref)).tools.some((tool:Row)=>replacements.has(validationRef(tool))))throw new Error('formal_repair_supplement_test_still_required');
   }
-  const tools=ordinaryTools.filter(tool=>!replacements.has(validationRef(tool)));
+  const formalReplacements=new Set(published?.ordinaryReplacements?.map(change=>change.ref));
+  const tools=ordinaryTools.filter(tool=>{
+    const ref=validationRef(tool);
+    return !replacements.has(ref)&&!formalReplacements.has(ref);
+  });
   for(const ref of published?.testPlans??[]){
     const {tools:formalTools,...formalConfig}=await readFormalPlan(ref);
     const comparable=ordinaryConfig.executor.image===published?.image
@@ -87,7 +90,7 @@ export async function supplementTestPlan(original:{testPlan:string;testPlanSha25
     if(canonical(formalConfig)!==canonical(comparable))throw new Error('formal_repair_supplement_test_config_changed');
     for(const tool of formalTools){
       const prior=tools.find(item=>item.id===tool.id);
-      if(replacements.has(validationRef(tool)))throw new Error('formal_repair_supplement_test_still_required');
+      if(replacements.has(validationRef(tool))||formalReplacements.has(validationRef(tool)))throw new Error('formal_repair_supplement_test_still_required');
       if(tool.writableOutputs?.length||prior&&canonical(prior)!==canonical(tool))throw new Error('formal_repair_supplement_test_config_changed');
       if(!prior)tools.push(tool);
     }
@@ -225,9 +228,10 @@ export class IssueImplementationControls{
     const formal=continuation?.endedRepair?.published?continuation.endedRepair:undefined;
     const revised=!!amendment?.validation.replaces?.length;
     const baseCriteria=priorCriteria??adopted;
+    const retired=new Set(formal?.published?.ordinaryReplacements?.map(change=>change.retired));
     const revisedGoal=revised?amendment!.requirement:baseCriteria.goal+(amendment?'\nAdopted revision: '+amendment.requirement:'');
     const goal=savedCriteria?.goal??(revisedGoal+(formal?'\nRequirements retained from the verified formal repair:\n'+formalRequirements(formal):''));
-    const acceptance=savedCriteria?.acceptance??[...new Set([...(revised?amendment!.validation.replaces!.flatMap(change=>change.retained):baseCriteria.acceptance),...(formal?.published?.revisions.flatMap(item=>item.acceptance)??[]),...(amendment?.acceptance??[])])];
+    const acceptance=savedCriteria?.acceptance??[...new Set([...(revised?amendment!.validation.replaces!.flatMap(change=>change.retained):baseCriteria.acceptance.filter(line=>!retired.has(line))),...(formal?.published?.revisions.flatMap(item=>item.acceptance)??[]),...(amendment?.acceptance??[])])];
     let observedPaths=originalPaths??entry.materialPaths;
     if(!originalPaths&&(entry.materialView==='selected_files'||entry.projectFiles&&entry.workRequestId)){
       const seeds=entry.projectFiles?entry.materialPaths:entry.allowedPaths;
@@ -350,7 +354,7 @@ export class IssueImplementationControls{
         if(!continuation&&entry.issueReviewSha256!==fixed.request.issueReviewSha256)
           throw new Error('implementation_issue_review_binding_invalid');
         let assertIssueApproval:(()=>void)|undefined;
-        handoff=await this.openPublishedHandoff(q,fixed.request);
+        const progress:PublishedHandoffProgress={};
         let liveOperation:string|undefined;
         if(continuation?.amendment){
           const review=await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair);
@@ -359,7 +363,7 @@ export class IssueImplementationControls{
         const refreshIssue=()=>this.refreshIssue(fixed.request.issue);
         const refresh=async()=>{
           if(this.retired.has(id))throw new Error('implementation_stopped');
-          if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request,true,liveOperation);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
+          if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request,true,liveOperation?{liveOperation}:progress);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
           const authority=q.authority(),profile=authority.configuration().profile,refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
           for(const authorization of [...Object.values(fixed.authorization),...(this.definitionConsentBaseline(q,entry,original)?[this.definitionConsentBaseline(q,entry,original)!]:[])] as string[])for(const ref of authority.sourceRequests(authorization))refs.set(ref.proposalSha256,ref);
           const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];
@@ -372,6 +376,8 @@ export class IssueImplementationControls{
         const candidate=firstSend||ownerFailure?q.issueImplementations().firstSendCandidate(id,requestId,ownerFailure):null;
         const sourceFailure=candidate&&!('dispatchEvent' in candidate.origin)?candidate:null;
         const originalProof=candidate&&!sourceFailure?await readFirstSendProof(candidate.plan,candidate.origin,true,candidate.checkpoint,undefined,candidate.retired):null;
+        if(originalProof)progress.recovery={kind:'first_input',proof:originalProof};
+        handoff=await this.openPublishedHandoff(q,fixed.request,progress);
         await refresh();const authority=q.authority();
         if(requiresIssueApproval){
           if(!this.issueApproval)throw new Error('project_issue_review_approval_pending');
@@ -629,11 +635,12 @@ export class IssueImplementationControls{
       const current=q.issueImplementations().state(id,requestId);if(current.result)return current;if(current.validationCorrection)throw new Error('implementation_validation_correction_consumed');q.issueImplementations().requireValidationBudget(id,requestId);
       const p=await observeValidationFailure(current);await checkValidationWorkspace(p,true);await this.persistValidationFailure(q,id,requestId,p);let observations:OwnerObservation[]=[];
       const request=current.plan.request as ImplementationRequest,continuation=request.continuation;
-      handoff=await this.openPublishedHandoff(q,request);
+      let progress:PublishedHandoffProgress={recovery:{kind:'validation',proof:p}};
+      handoff=await this.openPublishedHandoff(q,request,progress);
       if(continuation?.amendment&&canonical(await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair))!==canonical(continuation.amendment))throw new Error('project_supplement_review_binding_changed');
       const refreshIssue=()=>this.refreshIssue(request.issue);
       const refresh=async()=>{if(!this.accepting)throw new Error('implementation_controller_closing');await this.catalog();if(current.plan.catalogSha256!==this.catalogHash(id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
-        if(continuation)await this.checkSupplementPredecessor(entry,request);
+        if(continuation)await this.checkSupplementPredecessor(entry,request,true,progress);
         const a=q.authority(),profile=a.configuration().profile,refs=new Map<string,ReturnType<typeof a.sourceRequests>[number]>(),s=q.issueImplementations().state(id,requestId);for(const auth of [...Object.values(current.plan.authorization),...(s.definitionConsent?[s.definitionConsent.baseline]:[])] as string[])for(const r of a.sourceRequests(auth))refs.set(r.proposalSha256,r);
         const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];for(const r of refs.values())observations.push(await readOwnerSource(profile,r.proposalSha256,r.commentId,join(root,r.proposalSha256)));q.issueImplementations().check(id,requestId,observations);
       };
@@ -648,6 +655,7 @@ export class IssueImplementationControls{
       records.startCorrectionBootstrap(id,requestId,p,bootstrap);
       const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{
         refresh,refreshIssue,dispatchGate:handoff?.dispatch,unsent:()=>{},
+        turnStarted:handoff?()=>{progress={liveOperation:current.operation};}:undefined,
         correctionBootstrapEnded:evidence=>records.endCorrectionBootstrap(id,requestId,bootstrap,evidence),
         check:(effect,shared)=>{
           if(!this.accepting)throw new Error('implementation_controller_closing');
@@ -748,7 +756,7 @@ export class IssueImplementationControls{
     return ()=>{if(read()!==before)throw new Error('formal_original_project_work_changed');};
   }
   async formalHandoffPredecessor(source:string,rootId:string,check:PublishedSupplementCheck){
-    const {target,requestId,text,ended,liveOperation}=check,entry=this.entry(source),q=await QueueStore.open(entry.store);
+    const {target,requestId,text,ended,liveOperation,recovery}=check,entry=this.entry(source),q=await QueueStore.open(entry.store);
     try{
       const records=q.issueImplementations(),root=records.state(source,rootId),request=records.original(source,requestId);
       const pending=records.state(source,requestId),continuation=request.continuation;
@@ -766,8 +774,19 @@ export class IssueImplementationControls{
          provenHead(parent.result)!==predecessorHead(continuation.predecessor)||
          !repairPredecessorMatches(ended,predecessorHead(continuation.predecessor)))
         throw new Error('formal_original_project_work_changed');
-      const allowed=liveOperation===undefined?['registered','prepared'].includes(pending.phase):
+      let allowed=liveOperation===undefined?['registered','prepared'].includes(pending.phase):
         pending.phase==='active_or_unknown'&&pending.operation===liveOperation;
+      if(recovery?.kind==='first_input'&&pending.phase==='active_or_unknown'){
+        const record=requireFirstSendProof(recovery.proof),original=records.firstSendCandidate(source,requestId);
+        allowed='dispatchEvent' in original.origin&&record.dispatchEvent===original.origin.dispatchEvent&&
+          pending.requestSha256===record.requestSha256&&original.operation===pending.operation&&
+          original.plan.sha256===record.planSha256&&original.plan.operationRoot===record.operationRoot;
+      }
+      if(recovery?.kind==='validation'&&pending.phase==='validation_failed'&&!pending.validationCorrection){
+        const record=requireValidationFailure(recovery.proof);
+        allowed=pending.requestSha256===record.requestSha256&&pending.plan?.sha256===record.planSha256&&
+          pending.plan?.operationRoot===record.operationRoot&&canonical(pending.validationFailure)===canonical(record);
+      }
       if(!allowed)throw new Error('formal_original_project_work_changed');
       return parent.id as string;
     }finally{q.close();}
@@ -817,7 +836,7 @@ export class IssueImplementationControls{
       const proof=await readImplementationOwnerProof(snapshot);q.tasks().observe(proof.definition,proof.observation);return proof;
     }finally{q.close();}
   }
-  private async checkSupplementPredecessor(entry:ReadEntry,request:ImplementationRequest,current=true,liveOperation?:string){
+  private async checkSupplementPredecessor(entry:ReadEntry,request:ImplementationRequest,current=true,progress?:PublishedHandoffProgress){
     const continuation=request.continuation!;
     const target=continuation.originalTarget,source=entry.id,q=await QueueStore.open(entry.store);try{
       const records=q.issueImplementations(),fixed=records.original(source,request.id),root=records.state(source,target.requestId),rootRequest=records.original(source,target.requestId),parent=records.state(source,continuation.predecessor.requestId),parentRequest=records.original(source,parent.id);
@@ -830,7 +849,7 @@ export class IssueImplementationControls{
           const family=records.requests(source).filter(row=>row.logicalOwner===root.task&&row.id!==request.id&&row.result?.status!=='cancelled_unstarted');
           const latest=family.findLast(row=>row.result?.status!=='no_change'||provenHead(row.result));
           if(root.stopped||parent.stopped||latest?.id!==parent.id)throw new Error('project_supplement_predecessor_changed');
-          await this.checkEndedRepair(target,request.id,continuation.supplement.text,supplementBase(continuation),ended,undefined,true,liveOperation);
+          await this.checkEndedRepair(target,request.id,continuation.supplement.text,supplementBase(continuation),ended,undefined,true,progress);
           if(!('executionKind' in entry)||!continuation.amendment||canonical(await this.reviewAmendment(entry as Entry,target,supplementBase(continuation),request.id,continuation.supplement.text,ended))!==canonical(continuation.amendment))
             throw new Error('project_supplement_review_binding_changed');
         }
@@ -839,10 +858,10 @@ export class IssueImplementationControls{
       }
     }finally{q.close();}
   }
-  private async checkEndedRepair(target:SupplementTarget,id:string,text:string,H:string,ended:EndedRepairSupplement,onPublished?:(location:PublishedHandoffLocation)=>void,registered=false,liveOperation?:string){
+  private async checkEndedRepair(target:SupplementTarget,id:string,text:string,H:string,ended:EndedRepairSupplement,onPublished?:(location:PublishedHandoffLocation)=>void,registered=false,progress?:PublishedHandoffProgress){
     if(ended.H!==H)throw new Error('formal_repair_supplement_current_base_required');
     const original=await this.endedRepair?.(target,id.slice('supplement-'.length),text,ended.operation,onPublished,
-      registered&&ended.published?{target,requestId:id,text,ended,...(liveOperation?{liveOperation}:{})}:undefined);
+      registered&&ended.published?{target,requestId:id,text,ended,...progress}:undefined);
     if(!original||canonical(original)!==canonical(ended))throw new Error('formal_repair_supplement_writer_unresolved');
   }
   private checkImplementation(q:QueueStore,id:string,requestId:string,observations:OwnerObservation[],effect?:()=>void,sharedWriteTransaction=false){
@@ -853,12 +872,12 @@ export class IssueImplementationControls{
     }
     return records.check(id,requestId,observations,effect);
   }
-  private async openPublishedHandoff(ordinary:QueueStore,request:ImplementationRequest){
+  private async openPublishedHandoff(ordinary:QueueStore,request:ImplementationRequest,progress:PublishedHandoffProgress={}){
     const continuation=request.continuation,ended=continuation?.endedRepair;
     if(!continuation||!ended?.published)return;
     const {originalTarget,supplement}=continuation;
     let location:PublishedHandoffLocation|undefined;
-    await this.checkEndedRepair(originalTarget,supplement.id,supplement.text,supplementBase(continuation),ended,found=>{location=found;},true);
+    await this.checkEndedRepair(originalTarget,supplement.id,supplement.text,supplementBase(continuation),ended,found=>{location=found;},true,progress);
     if(!location)throw new Error('formal_repair_supplement_writer_unresolved');
     const {entry,store}=location;
     let sameQueue=store===ordinary.directory;
@@ -916,9 +935,11 @@ export class IssueImplementationControls{
     const criteria=source.criteria;
     if(!criteria)throw new Error('project_supplement_review_binding_changed');
     const {ordinaryTools}=await ordinaryTestPlan(source.request.workspaceRequest);
+    const replaced=new Set(published?.ordinaryReplacements?.map(change=>change.ref));
     const definitions=ordinaryTools.flatMap(tool=>{
       const prior=criteria.tools.get(tool.id);
-      return prior?[{ref:validationRef(tool),...prior}]:[];
+      const ref=validationRef(tool);
+      return prior&&!replaced.has(ref)?[{ref,...prior}]:[];
     });
     return {previousValidations:{goal:criteria.goal,acceptance:criteria.acceptance,definitions},
       input:supplementReviewInput(source.entry.repository,target,H,requestId,text,ended),

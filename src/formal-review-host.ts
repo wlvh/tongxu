@@ -8,6 +8,8 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
+import {writeFixed} from './project-work-runtime.js';
+import {DockerRuntime} from './docker-sandbox.js';
 import {QueueStore} from './queue-store.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
@@ -20,10 +22,10 @@ import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,adoptedRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
 import type {RepairPlan} from './repair.js';
 import {regular,exists,tree,treeHash,git,checkRepairIndex,acquireWorkspace,releaseWorkspace,RepairTools,commitScopedCandidate,processState,type Grant,type Lease} from './repair-workspace.js';
-import {prepareProjectRepair,testProject,projectModelTestResult,bindProjectTestToCandidate,reconcileProjectTests,type ProjectRequest,type ProjectContract} from './project-repair.js';
-import {readFailedValidationTests} from './implementation-validation.js';
+import {prepareProjectRepair,testProject,projectTestPlan,projectModelTestResult,bindProjectTestToCandidate,reconcileProjectTests,type ProjectRequest,type ProjectContract} from './project-repair.js';
+import {readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
-import {checkFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
+import {checkFormalWorkTests,effectiveFormalWorkTest,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
 import {closedFormalCodexPeer,formalPeerNative,formalPeerSummary,type FormalPeerMode,type FormalPeerSystems} from './formal-peer.js';
 type Row=Record<string,any>;
 // An explicit null combination marks a verified direct work delivery. Older
@@ -185,14 +187,16 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  async admitRepairRevisions(inbox:FormalRepairInboxItem[]){
   const prior=(this.material.sourceEvidence as Row)?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
   const revisions=[...new Map([...(prior??[]),...adoptedRepairRevisions(inbox)].map(item=>[item.requestId,item])).values()];
-  if(!revisions.length)return null;
+  const project=this.plan!.project!,root=this.projectRoot(),work=await effectiveFormalWorkTest(this.request.projectWorkTest,revisions,root);
+  const supplement=revisions.length?await formalRepairSupplementPlan(project,join(root,'supplement-tests-'+hash(canonical(revisions)).slice(0,24)+'.json'),revisions):null;
+  if(work.bytes&&work.test)await writeFixed(work.test.testPlan,work.bytes);
+  if(supplement&&work.test)await checkFormalWorkTests(supplement,work.test);
   await this.refresh();
-  const plan=await formalRepairSupplementPlan(this.plan!.project!,join(this.projectRoot(),'supplement-tests-'+hash(canonical(revisions)).slice(0,24)+'.json'),revisions);
-  if(!plan)throw new Error('formal_repair_supplement_plan_required');
-  if(this.request.projectWorkTest)await checkFormalWorkTests(plan,this.request.projectWorkTest);
-  this.q.authority().reserveAction(this.intent('supplement-validation-'+plan.testPlanSha256),this.action('fix',true,plan.testPlanSha256),
-    this.request.project.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
-  return plan;
+  for(const plan of [work.test,supplement]){
+   if(plan)this.q.authority().reserveAction(this.intent('supplement-validation-'+plan.testPlanSha256),this.action('fix',true,plan.testPlanSha256),
+     this.request.project.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
+  }
+  return {workTest:work.test,supplement};
  }
  activate(stage:FormalStage){this.active=stage;this.progress(stage.key,{candidate:stage.candidate,role:stage.role});}
  bindDualFixPeer(check:()=>void){this.dualFixPeerCheck=check;}
@@ -333,14 +337,28 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const result=await testProject(this.plan.workspace,directory,supplement??this.plan.project!,start);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');this.progress('registered_test',{stage:this.active.key,testPlanSha256:result.testPlanSha256,passed:result.passed,H:result.H,T:result.T});return result;
  }
  async fixAvailable(){try{await this.refresh();this.q.reviewRecords().formalFixAllowed(this.operation);const action=this.action('fix'),test=this.action('fix',true);this.q.authority().reserveAction(this.intent('fix'),action,action.projectFiles?'implementer':'background',this.request.authorization.implement,this.observations);this.q.authority().reserveAction(this.intent('fix-test'),test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
-  const work=this.request.projectWorkTest;
-  if(work)this.q.authority().reserveAction(this.intent('supplement-validation-'+work.testPlanSha256),this.action('fix',true,work.testPlanSha256),
-    test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
   return {available:true,reason:null};}catch(error){return {available:false,reason:error instanceof Error?error.message:'formal_fix_authority_unavailable'};}}
- async commitFix(report:Row,fact:OwnedFormalFact,supplement:ProjectContract|null=null){if(!this.plan||this.gate!==fact.gate||!this.active||this.active.role!=='fix')throw new Error('formal_same_fact_fix_required');await mkdir(join(fact.gate.operation,'final'),{mode:0o700});const current=await fact.gate.check(),changed=fact.gate.writableChanges(current);
-  const finalTest=join(fact.gate.operation,'tests','formal-final');
-  const tested=await this.test(finalTest);if(!tested.passed)throw new Error('formal_fixed_candidate_tests_failed');
-  const workDirectory=join(this.projectRoot(),'project-work-tests'),workTest=this.request.projectWorkTest;
+ private async latestFixTest(fact:OwnedFormalFact,currentTree:string){
+  const plan=this.plan!,project=plan.project!;
+  if(!project.projectFiles||project.generatedDirectories.length)return null;
+  const stages=this.roundStages(this.records().state(this.operation));
+  const turnIds=new Set<string>(stages.filter(stage=>stage.stage.role==='fix'&&stage.returned)
+    .map(stage=>stage.returned!.proof.native.turnId));
+  const capture=await fact.session.snapshotCompletedTurn();
+  const pairs=JSON.parse(capture.originals['reconciled-tools.json']!.toString()) as Row[];
+  if(!pairs.some(pair=>pair.request.params.tool==='tongxu_run_tests'&&turnIds.has(pair.request.params.turnId)))return null;
+  const latest=await readLatestProjectToolValidation(fact.gate.operation,fact.session.controlState().directory,plan,undefined,{pairs,turns:turnIds});
+  if(treeHash(latest.tested)!==currentTree)return null;
+  const {plan:registered}=await projectTestPlan(project);
+  const current=await DockerRuntime.observe(registered.executor,join(this.projectRoot(),'reuse-test-runtime'));
+  const saved=JSON.parse((await regular(join(latest.directory,'runtime','probe','execution.json'))).toString()).connection;
+  return canonical(saved)===canonical(current.connection)?latest:null;
+ }
+ async commitFix(report:Row,fact:OwnedFormalFact,plans?:{workTest:FormalWorkTest|null;supplement:ProjectContract|null}){if(!this.plan||this.gate!==fact.gate||!this.active||this.active.role!=='fix')throw new Error('formal_same_fact_fix_required');await mkdir(join(fact.gate.operation,'final'),{mode:0o700});const current=await fact.gate.check(),changed=fact.gate.writableChanges(current);
+  const reused=await this.latestFixTest(fact,treeHash(current));
+  const finalTest=reused?.directory??join(fact.gate.operation,'tests','formal-final');
+  const tested=reused?.result??await this.test(finalTest);if(!tested.passed)throw new Error('formal_fixed_candidate_tests_failed');
+  const workDirectory=join(this.projectRoot(),'project-work-tests'),workTest=plans?plans.workTest:this.request.projectWorkTest;
   const workValidationPlan=workTest?{workspace:this.plan.workspace,candidate:this.plan.candidate,
     project:{...this.plan.project!,...workTest,projectFiles:true as const,generatedDirectories:[]}}:null;
   const workResult=workValidationPlan?await this.test(workDirectory,undefined,workValidationPlan.project):null;
@@ -353,6 +371,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     throw new Error('formal_project_work_test_environment_incompatible');
   }
   const directory=join(this.projectRoot(),'supplement-tests');
+  const supplement=plans?.supplement;
   const updated=supplement?await this.test(directory,undefined,supplement):null;
   if(updated&&!updated.passed)throw new Error('formal_fixed_supplement_tests_failed');
   const validationPlan=supplement?{workspace:this.plan.workspace,candidate:this.plan.candidate,project:supplement}:null;
@@ -364,7 +383,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const projectWorkVerification:FormalWorkVerification|null=workResult?{directory:workDirectory,plan:workValidationPlan!,
     tests:projectModelTestResult(workResult),binding:await bindProjectTestToCandidate(this.plan.workspace,fixed.candidate,workResult)}:null;
   const stages=this.records().state(this.operation).stages,reviewFixRecord={...this.peerMarker(),candidate:this.request.candidate,H2:fixed.candidate.H,stages:stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,inputSha256:s.stage.inputSha256,systemSha256:s.stage.systemSha256,originals:s.returned?.proof.originals??null})),registeredTests:projectModelTestResult(tested),testCandidateBinding:binding,
-    ...(supplementVerification?{supplementVerification}:{}),...(projectWorkVerification?{projectWorkVerification}:{})},recordSha256=hash(canonical(reviewFixRecord));
+    ...(reused?{independentTestCallId:reused.callId}:{}),...(supplementVerification?{supplementVerification}:{}),...(projectWorkVerification?{projectWorkVerification}:{})},recordSha256=hash(canonical(reviewFixRecord));
   const workTestRecord=projectWorkVerification?' Adopted project work test plan: `'+projectWorkVerification.binding.testPlanSha256+'`.':'';
   const peerNotice=this.request.peerMode?'临时应急 · 同公司不同提示. This record carries same-company contingency evidence.\n\n':'';
   const publicRecord='<!-- tongxu-formal-fix:'+recordSha256+' -->\n### Review / Fix Record\n\n'+peerNotice+'Formal review candidate: `'+this.request.candidate.H+'` on `'+this.request.candidate.B+'` → tested fix: `'+fixed.candidate.H+'`.\n\nOriginal review, whole-batch verification and repair in the original authorized context are retained with record SHA-256 `'+recordSha256+'`. Registered test plan: `'+tested.testPlanSha256+'`; tested tree: `'+tested.T+'`.'+workTestRecord+' Full formal review of the published new candidate remains required. No merge or acceptance is granted.\n<!-- /tongxu-formal-fix -->';

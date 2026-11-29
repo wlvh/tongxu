@@ -65,12 +65,13 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
 
 /** Read after validating the native capture. Its tool order determines which
  * execution is current, even if an earlier execution of the same tree passed. */
-export async function readLatestProjectToolValidation(operation:string,native:string,plan:Row,logSelection?:ValidationLogSelection){
- const pairs:Row[]=await json(join(native,'reconciled-tools.json'));
+export async function readLatestProjectToolValidation(operation:string,native:string,plan:Row,logSelection?:ValidationLogSelection,
+  capture?:{pairs:Row[];turns:ReadonlySet<string>}){
+ const pairs:Row[]=capture?.pairs??await json(join(native,'reconciled-tools.json'));
  const executions=new Map<string,Row>();
  for(const item of pairs){
   const request=item.request.params;
-  if(request.tool!=='tongxu_run_tests')continue;
+  if(request.tool!=='tongxu_run_tests'||capture&&!capture.turns.has(request.turnId))continue;
   if(typeof request.callId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(request.callId))throw new Error('implementation_validation_calls_unknown');
   const prior=executions.get(request.callId);
   if(prior){

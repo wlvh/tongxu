@@ -6,6 +6,7 @@ import {eventMaterialHash,materialProjection,requireEventSource,interpretEventSo
 import {packetSourceMaterial,storedEventMaterial} from './event-gates.js';
 import type {EventProfile} from './event-contract.js';
 import {formalReviewResourceKey} from './formal-review-format.js';
+import {needsFormalWorkTest} from './formal-project-work-tests.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
@@ -100,8 +101,7 @@ export class FormalReviews{
     const criteria=binding?.criteria;
     if(request.candidateMaterialOnly)return;
     if(criteria){
-      const needsWorkTest=criteria.requirements.requirementSha256!==hash(request.material.issue.body)&&
-        criteria.testPlanSha256!==request.project.testPlanSha256;
+      const needsWorkTest=needsFormalWorkTest(criteria,request.project.testPlanSha256);
       if(needsWorkTest&&request.projectWorkTest?.testPlanSha256!==criteria.testPlanSha256||
          !needsWorkTest&&request.projectWorkTest||
          canonical(criteria)!==canonical(request.material.sourceEvidence?.projectWorkCriteria))

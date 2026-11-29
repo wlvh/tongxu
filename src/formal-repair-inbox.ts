@@ -8,10 +8,14 @@ import type {ProjectContract} from './project-repair.js';
 import {projectTestPlan} from './project-repair.js';
 import {hash} from './snapshot.js';
 import {readFailedValidationTests} from './implementation-validation.js';
+import type {ValidationFailureProof} from './implementation-validation.js';
+import type {FirstSendProof} from './implementation-first-send.js';
 
 export type FormalProjectWork={id:string;account:number;repository:number;nodeId:string;target:SupplementTarget};
 // Only the consuming controller may supply liveOperation, after its own turn starts.
-export type PublishedSupplementCheck={target:SupplementTarget;requestId:string;text:string;ended:EndedRepairSupplement;liveOperation?:string};
+export type PublishedHandoffProgress={liveOperation?:string;recovery?:
+  {kind:'first_input';proof:FirstSendProof}|{kind:'validation';proof:ValidationFailureProof}};
+export type PublishedSupplementCheck={target:SupplementTarget;requestId:string;text:string;ended:EndedRepairSupplement}&PublishedHandoffProgress;
 export type FormalRepairInboxItem=RepairInboxItem&{revision?:ReviewedSupplement};
 export type RepairCheckpoint='before-repair'|'after-repair';
 export type ReadRepairInbox=(work:FormalProjectWork,operation:string,round:number,H:string,executionKind:string,recheck?:string[])=>Promise<FormalRepairInboxItem[]>;

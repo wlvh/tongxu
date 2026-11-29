@@ -1,11 +1,13 @@
 import {exactKeys,safeRelativePath} from './authority-contract.js';
 import {isDeepStrictEqual} from 'node:util';
 import {hash} from './snapshot.js';
+import {canonical} from './comparison.js';
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
 export type ValidationReplacement={ref:string;retired:string;retained:string[]};
 export type WorkValidation={description:string;script:string;replaces?:ValidationReplacement[]};
 export type PreviousValidations={goal:string;acceptance:string[];definitions:{ref:string;requirement:string;acceptance:string[]}[]};
 export const ordinaryValidationId=(id:string)=>/^(?:work-acceptance|supplement-[0-9a-f]{20})$/.test(id);
+export const validationRef=(tool:Record<string,unknown>)=>tool.id+'@'+hash(canonical(tool));
 export type WorkProposal={goal:string;acceptance:string[];allowedPaths:string[];materialPaths:string[];protectedPaths:string[];validation:WorkValidation;questions:string[];report:string};
 const text=(x:unknown,n:number):x is string=>typeof x==='string'&&!!x.trim()&&x.length<=n&&!x.includes('\0');
 const paths=(x:unknown,n:number):x is string[]=>Array.isArray(x)&&x.length>0&&x.length<=n&&new Set(x).size===x.length&&x.every(p=>safeRelativePath(p)&&/^[A-Za-z0-9_.\/-]+$/.test(p));

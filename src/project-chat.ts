@@ -32,6 +32,7 @@ export type PublishedRepairPredecessor={
   previousH:string;workspace:string;reviewOperation:string;reviewMaterialSha256:string;requirementsSha256:string;
   publicationSha256:string;fixSha256:string;testPlans:Array<{path:string;sha256:string}>;protectedPaths:string[];image:string;
   contract:string;revisions:Array<{requirement:string;acceptance:string[]}>;ancestors?:PublishedRepairStep[];
+  ordinaryReplacements?:import('./project-work-contract.js').ValidationReplacement[];
 };
 export type EndedRepairSupplement={operation:string;round:number;H:string;sessionId:string;report:Row;published?:PublishedRepairPredecessor};
 export function repairPredecessorMatches(repair:EndedRepairSupplement,H:unknown){

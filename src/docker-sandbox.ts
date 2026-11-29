@@ -116,7 +116,7 @@ async function validateMounts(o: Options) {
 
 export class DockerRuntime {
   constructor(readonly connection: Connection, readonly settings: string) {}
-  static async prepare(value: unknown, directory: string,startGate?:DockerStartGate): Promise<DockerRuntime> {
+  static async observe(value: unknown, directory: string): Promise<DockerRuntime> {
     const config = parseDockerConfig(value),clientSelection=selectExternalExecutable(config.client),resolvedClient=clientSelection.realpath;
     const client = await lstat(resolvedClient), socket = await lstat(config.endpoint.slice(7));
     if (!client.isFile() || !(client.mode & 0o111) || !socket.isSocket() || await realpath(config.endpoint.slice(7)) !== config.endpoint.slice(7)) throw new Error('invalid_local_docker_connection');
@@ -128,7 +128,10 @@ export class DockerRuntime {
     if (engine.OSType !== 'linux' || typeof engine.ID !== 'string' || images.length !== 1 || !imagePattern.test(metadata?.Id??'') || imagePattern.test(config.image)&&metadata.Id!==config.image || metadata.Os !== 'linux' || Object.keys(metadata.Config.Volumes ?? {}).length) throw new Error('unsupported_docker_runtime');
     const connection: Connection = { config, imageId:metadata.Id,clientSelection, clientSha256:clientSelection.sha256, engineId: engine.ID, serverVersion: engine.ServerVersion, imageEnv: metadata.Config.Env ?? [], uid, gid };
     await atomic(directory, 'connection.json', connection);
-    const runtime = new DockerRuntime(connection, settings);
+    return new DockerRuntime(connection, settings);
+  }
+  static async prepare(value: unknown, directory: string,startGate?:DockerStartGate): Promise<DockerRuntime> {
+    const runtime=await DockerRuntime.observe(value,directory),{config,uid}=runtime.connection;
     const probe = `const fs=require('node:fs'),cp=require('node:child_process');const lines=new Map(fs.readFileSync('/proc/self/status','utf8').split(String.fromCharCode(10)).map(l=>{const i=l.indexOf(':');return [l.slice(0,i),l.slice(i+1).trim()]}));console.log(JSON.stringify({node:process.version,sqliteTransactions:(()=>{const d=new(require('node:sqlite').DatabaseSync)(':memory:');try{d.exec('BEGIN');return d.isTransaction===true;}finally{d.close();}})(),git:cp.execFileSync('/usr/bin/git',['--version'],{encoding:'utf8'}).trim(),uid:process.getuid(),seccomp:lines.get('Seccomp')==='2',noNewPrivileges:lines.get('NoNewPrivs')==='1',capabilitiesEmpty:/^0+$/.test(lines.get('CapEff'))}));`;
     const r = await runtime.run({ directory: join(directory, 'probe'), argv: [config.node, '-e', probe], timeoutMs: 10_000, maxBytes: 16_384,startGate });
     let observed: any; try { observed = JSON.parse(r.stdout.toString()); } catch { /* fail closed */ }

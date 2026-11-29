@@ -430,7 +430,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const inbox=await host.repairInbox(readInbox);
     const original:OwnedFormalFact={session:gpt,gate:await host.factGate(),firstSessionId:first.sessionId,firstThreadId:gpt.executionBinding.threadId};
     let revisions=await host.admitRepairRevisions(inbox);
-    const supplements=(items:FormalRepairInboxItem[])=>({policy:'Acknowledge each related request by requestId and explain its impact or dependency. Only entries with a reviewed revision are adopted in this turn. Implement those within the authorized files and preserve the original findings and requirements. If the approved scope cannot cover a revision, report the blocker. The host verifies the registered acceptance against the resulting candidate separately.',items});
+    const supplements=(items:FormalRepairInboxItem[])=>({policy:'Acknowledge each related request by requestId and explain its impact or dependency. Only entries with a reviewed revision are adopted in this turn. Implement those within the authorized files. Preserve the original findings, the independent formal validation, and every ordinary requirement still applicable after an exact approved replacement. If the approved scope cannot cover a revision, report the blocker. The host verifies the registered acceptance against the resulting candidate separately.',items});
     const project=host.request.project;
     const fileScope=project.formalProjectFileTools?{authorizedFiles:{
       repository:source.repository,candidate,range:'private_project_checkout',protectedPaths:project.protectedPaths,

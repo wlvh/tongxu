@@ -5,6 +5,9 @@ import {regular} from './repair-workspace.js';
 import {parsePlan} from './verification.js';
 import {bindProjectTestToCandidate,projectModelTestResult,projectTestPlan,type ProjectContract} from './project-repair.js';
 import {readFailedValidationTests} from './implementation-validation.js';
+import {ordinaryValidationId,validationRef} from './project-work-contract.js';
+import {join,dirname} from 'node:path';
+import type {AdoptedRepairRevision} from './formal-repair-inbox.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 
 export type FormalWorkTest=Pick<ProjectContract,'testPlan'|'testPlanSha256'|'dependencyHash'>;
@@ -16,8 +19,28 @@ export type FormalWorkVerification={
   binding:Awaited<ReturnType<typeof bindProjectTestToCandidate>>;
 };
 
-export function needsFormalWorkTest(criteria:WorkIntegrationCriteria|undefined,issueSha256:string,formalTestSha256:string){
-  return !!criteria&&criteria.requirements.requirementSha256!==issueSha256&&criteria.testPlanSha256!==formalTestSha256;
+export function needsFormalWorkTest(criteria:WorkIntegrationCriteria|undefined,formalTestSha256:string){
+  return !!criteria&&criteria.testPlanSha256!==formalTestSha256;
+}
+
+export function formalWorkReplacements(revisions:AdoptedRepairRevision[]){
+  return [...new Set(revisions.flatMap(({revision})=>revision.validation.replaces?.map(change=>change.ref)??[]))];
+}
+
+export async function effectiveFormalWorkTest(work:FormalWorkTest|null|undefined,revisions:AdoptedRepairRevision[],root:string){
+  const replacements=formalWorkReplacements(revisions);
+  if(!replacements.length)return {test:work??null};
+  if(!work)throw new Error('formal_project_work_test_replacement_unverified');
+  const {bytes,plan}=await projectTestPlan({...work,generatedDirectories:[]});
+  // Filter original definitions before parsing can normalize their shape.
+  const original=JSON.parse(bytes.toString()) as {tools:typeof plan.tools};
+  for(const ref of replacements)
+    if(!original.tools.some(tool=>ordinaryValidationId(tool.id)&&validationRef(tool)===ref))
+      throw new Error('formal_project_work_test_replacement_unverified');
+  const tools=original.tools.filter(tool=>!replacements.includes(validationRef(tool)));
+  if(!tools.length)return {test:null};
+  const effective=canonical({...original,tools}),testPlanSha256=hash(effective);
+  return {bytes:effective,test:{...work,testPlan:join(root,'work-test-plan-'+testPlanSha256+'.json'),testPlanSha256}};
 }
 
 export function assertFormalTestPlan(ref:TestPlanRef,reason:string){
@@ -44,11 +67,16 @@ export async function checkFormalWorkTests(independent:TestPlanRef,work:FormalWo
   }
 }
 
-export async function verifiedFormalWorkTests(work:FormalWorkTest,proof:FormalWorkVerification|undefined,H:string){
+export async function verifiedFormalWorkTests(work:FormalWorkTest,proof:FormalWorkVerification|undefined,H:string,
+  revisions:AdoptedRepairRevision[]=[],workspace?:string){
   try{
-    if(!proof||proof.binding.candidate.H!==H||proof.binding.testPlanSha256!==work.testPlanSha256||
-       proof.plan.project.testPlan!==work.testPlan||proof.plan.project.testPlanSha256!==work.testPlanSha256||
-       proof.plan.project.dependencyHash!==work.dependencyHash||!proof.plan.project.projectFiles)
+    const root=dirname(workspace??proof?.plan.workspace??'.');
+    const {test}=await effectiveFormalWorkTest(work,revisions,root);
+    if(!test&&!proof)return undefined;
+    if(!test||!proof||proof.binding.candidate.H!==H||proof.binding.testPlanSha256!==test.testPlanSha256||
+       proof.plan.project.testPlan!==test.testPlan||proof.plan.project.testPlanSha256!==test.testPlanSha256||
+       proof.plan.project.dependencyHash!==test.dependencyHash||!proof.plan.project.projectFiles||
+       workspace!==undefined&&proof.plan.workspace!==workspace)
       throw new Error('formal_project_work_test_capture_changed');
     const {result}=await readFailedValidationTests(proof.directory,proof.plan,false);
     if(!result.passed||canonical(projectModelTestResult(result))!==canonical(proof.tests)||

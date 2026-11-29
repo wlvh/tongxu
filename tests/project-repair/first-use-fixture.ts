@@ -38,7 +38,8 @@ import {prepareWorkEnvironment} from '../../src/project-work-environment.js';
 import {docker, implementationProject, readonlyImplementationFixture, waitForTestThenTimeout, implementationClaim, endedTimeoutTest, stopImplementationInOtherProcess} from './fixture.js';
 
 type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration';
-export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary){
+type PublishedRecovery='correction'|'first-input'|'revoked';
+export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery){
  const expiresAfterClose=fault==='readonly-project-grant-expires-after-close';
  const expiredRestart=fault==='readonly-project-expired-grant'||expiresAfterClose;
  const readonlyTests=fault==='readonly-project-test'||expiredRestart,projectReadonly=fault==='readonly-project-restart'||readonlyTests;
@@ -185,6 +186,14 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  if(fault==='project-development')code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'&&context.request?.continuation?.amendment){if(!context.validationDefinition?.supplement)throw Error('fixture_original_supplement_required');const amend=context.request.continuation.supplement.text,repaired=amend==='Also mark corrected downloads.',shared=amend==='Expose whether the report was queued before download.';if(!repaired&&!shared&&amend!=='Also add a retention deadline for the download.')throw Error('fixture_original_supplement_required');args.text+='\\nexport function downloadAvailableAt(createdAt,now){return now>=createdAt && now-createdAt'+(repaired||shared||context.request.issue.number!==202||context.originalReport?'<':'<=')+'86400000;}\\n';if(repaired||shared)args.text+='export const correctedDownload=true;\\n';if(shared)args.text+='export const reportQueued=true;\\n';}stage=name;const serial=");
  if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){", "const initialB=context.request?.issue?.number===202&&context.request.continuation?.supplement.text==='Also add a retention deadline for the download.'&&!context.originalReport;if(initialB&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(initialB&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The unchanged candidate failed the new download requirement.'});return;}if(stage==='tongxu_read_file'){");
  if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){readHash","if(context.request?.continuation?.supplement.text.startsWith('Confirm the existing marker')&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(context.request?.continuation?.supplement.text.startsWith('Confirm the existing marker')&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The existing export passed the new registered check.'});return;}if(stage==='tongxu_read_file'){readHash");
+ if(publishedRecovery==='correction'){
+   const before="if(stage==='tongxu_read_file'){readHash";
+   assert.ok(code.includes(before));
+   code=code.replace(before,`if(context.request?.continuation?.endedRepair?.published&&!context.originalReport){
+     if(stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}
+     if(stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The new acceptance fails on the original released tree.'});return;}
+   }`+before);
+ }
  if(fault==='literal-large'||fault==='validation-literal'){code=code.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){globalThis.literalBefore=v.text;");code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'){args.edits=[{oldText:globalThis.literalBefore.split('\\n// padding\\n')[0],newText:args.text.trimEnd()}];globalThis.literalBefore=args.text.trimEnd()+globalThis.literalBefore.slice(args.edits[0].oldText.length);delete args.text;}stage=name;const serial=");}
  if(readonlyFault){
   code=readonlyImplementationFixture(code,expiredRestart?'readonly-project-test':fault!,false,expiredRestart);
@@ -2080,7 +2089,80 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(resumed.compiledRequest,compiledJoined);
      assert.equal(resumed.original.resumable,true,JSON.stringify(resumed.original));
      assert.equal(resumed.original.originalFormalDelivery.recipient.sessionId,firstRepair.sessionId);
-     assert.equal((await post('/api/project-secretary/continue-supplements',{target:lateTarget})).status,202);
+     const continueJoined=()=>post('/api/project-secretary/continue-supplements',{target:lateTarget});
+     const workRoute='/api/project-work/'+c,native=join(pendingRequest.plan.operationRoot,'implementer');
+     const modelTurns=async(directory:string)=>(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n')
+       .map(line=>JSON.parse(line)).filter(line=>line.method==='turn/start');
+     if(publishedRecovery==='first-input'||publishedRecovery==='revoked'){
+       const request=LiveProcess.prototype.request;
+       let usageReads=0;
+       const interrupt=t.mock.method(LiveProcess.prototype,'request',function(this:LiveProcess,...args:Parameters<typeof request>){
+         const response=request.apply(this,args);
+         return this.directory===native&&args[0]==='account/rateLimits/read'&&++usageReads===2?
+           response.then(async value=>{await this.close();return value;}):response;
+       });
+       try{
+         assert.equal((await continueJoined()).status,202);
+         await until(()=>detail(c),view=>view.execution.requests.some((row:any)=>row.id===compiledJoined&&!row.controllerActive&&row.reason==='executor_closed'));
+       }finally{interrupt.mock.restore();}
+       assert.equal((await modelTurns(native)).length,0);
+       assert.equal((await checkOrdinary()).phase,'active_or_unknown');
+       await app.close();app=await startWorkbench(planPath,undefined,formalDependencies);
+       url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
+       await get('/api/github/projects');
+       const resume=()=>post(workRoute+'/continue-first-input',{requestId:compiledJoined});
+       assert.equal((await detail(c)).firstInputContinuation.eligible,true);
+       const wirePath=join(native,'stdin.ndjson'),hidden=wirePath+'.withheld',originalWire=await readFile(wirePath);
+       await rename(wirePath,hidden);
+       try{
+         assert.equal((await detail(c)).firstInputContinuation.eligible,false);
+         await resume();
+         await until(()=>detail(c),view=>!view.execution.requests.find((row:any)=>row.id===compiledJoined)?.controllerActive);
+         assert.equal(await exists(join(pendingRequest.plan.operationRoot,'first-input','native')),false);
+       }finally{await rename(hidden,wirePath);}
+       if(publishedRecovery==='revoked'){
+         const dispatch=IssueImplementations.prototype.firstInputDispatch;
+         const refusal=t.mock.method(IssueImplementations.prototype,'firstInputDispatch',function(this:IssueImplementations,...args:Parameters<typeof dispatch>){
+           const result=dispatch.apply(this,args);
+           if(args[1]===compiledJoined)revokeInOtherProcess(pendingRequest.plan.operationRoot);
+           return result;
+         });
+         try{
+           assert.equal((await resume()).status,202);
+           await until(()=>detail(c),view=>view.execution.requests.some((row:any)=>row.id===compiledJoined&&!row.controllerActive&&row.reason==='repair_revoked'));
+           const replacement=(await checkOrdinary()).firstInputContinuation.nativeDirectory;
+           assert.equal((await modelTurns(replacement)).length,0);
+           assert.deepEqual(await readFile(wirePath),originalWire);
+           await resume();
+           await until(()=>detail(c),view=>!view.execution.requests.find((row:any)=>row.id===compiledJoined)?.controllerActive);
+           assert.equal((await modelTurns(replacement)).length,0);
+         }finally{refusal.mock.restore();}
+         return;
+       }
+       assert.equal((await resume()).status,202);
+     }else{
+       assert.equal((await continueJoined()).status,202);
+     }
+     if(publishedRecovery==='correction'){
+       const failed=await until(()=>detail(c),view=>view.validationFailure?.requestId===compiledJoined&&view.validationFailure.eligible);
+       assert.equal(failed.validationFailure.tests.executionHealthy,true);
+       assert.equal(failed.validationFailure.tests.passed,false);
+       const prior=await checkOrdinary(),failedResult=prior.validationFailure.testsDirectory+'/result.json';
+       const originalFailure=await readFile(failedResult),originalWire=await readFile(join(native,'stdin.ndjson'));
+       assert.equal((await modelTurns(native)).length,1);
+       await app.close();app=await startWorkbench(planPath,undefined,formalDependencies);
+       url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
+       await get('/api/github/projects');
+       assert.equal((await post(workRoute+'/correct-validation',{requestId:compiledJoined})).status,202);
+       await until(checkOrdinary,row=>!!row.result||!!row.reason);
+       const corrected=await checkOrdinary();
+       assert.equal(corrected.result?.status,'completed',JSON.stringify({phase:corrected.phase,reason:corrected.reason}));
+       assert.equal((await modelTurns(corrected.validationCorrection.nativeDirectory)).length,1);
+       assert.deepEqual(await readFile(failedResult),originalFailure);
+       assert.deepEqual(await readFile(join(native,'stdin.ndjson')),originalWire);
+       await post(workRoute+'/correct-validation',{requestId:compiledJoined});
+       assert.equal((await modelTurns(corrected.validationCorrection.nativeDirectory)).length,1);
+     }
      const finishedJoined=await until(()=>joinedRow(),row=>!!row?.original?.coveringCandidate);
      const cFinal=await until(()=>detail(c),value=>value.resultStatus.current&&value.draft.delivery.H===finishedJoined.original.coveringCandidate);
      const joinedReport=cFinal.execution.reports.find((row:any)=>row.H1===cFinal.draft.delivery.H);
@@ -2088,8 +2170,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const completed=await checkOrdinary();
      assert.equal(completed.operation,pendingRequest.operation);
      assert.equal(completed.requestSha256,pendingRequest.requestSha256);
-     const wire=(await readFile(join(completed.plan.operationRoot,'implementer','stdin.ndjson'),'utf8')).trim().split('\n');
-     assert.equal(wire.filter(line=>JSON.parse(line).method==='turn/start').length,1);
+     if(publishedRecovery==='first-input'){
+       assert.equal((await modelTurns(native)).length,0);
+       const replacement=completed.firstInputContinuation.nativeDirectory;
+       assert.equal((await modelTurns(replacement)).length,1);
+       await post(workRoute+'/continue-first-input',{requestId:compiledJoined});
+       assert.equal((await modelTurns(replacement)).length,1);
+     }else assert.equal((await modelTurns(native)).length,1);
      assert.equal(joinedReport.tests.tools.some((tool:any)=>tool.id==='fixture-node-tests'),true);
      for(const id of currentWorkTools)assert.equal(joinedReport.tests.tools.some((tool:any)=>tool.id===id),true);
      assert.equal(finishedJoined.original.originalFormalDelivery.recipient.sessionId,firstRepair.sessionId);
