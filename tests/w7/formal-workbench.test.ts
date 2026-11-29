@@ -31,7 +31,7 @@ import {IssueImplementationControls} from '../../src/issue-implementation-contro
 import {BoundedCodexSession} from '../../src/repair-native.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {OwnerControls} from '../../src/owner-controls.js';
-import {freezeRepairInbox} from '../../src/formal-repair-inbox.js';
+import {freezeRepairInbox,type PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {resourceAction} from '../../src/resource-claims.js';
 import {resourceRequestHash} from '../../src/resource-contract.js';
 import type {ImplementationRequest} from '../../src/issue-implementation.js';
@@ -85,10 +85,10 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
      publicationSha256:publicationSha(repair.operation),fixSha256:repair.terminal.result.fix.recordSha256,testPlans:[],protectedPaths:[],image:'fixture-image',contract:'fixture contract',revisions:[]}
  } satisfies EndedRepairSupplement));
  let beforeRead=async()=>{};
- let knownCriteria=false,checkedCriteria=0;
- const verifyCriteria=async(actual:FormalCombinationBinding)=>{
+ let knownCriteria=false,checkedCriteria=0,registered:PublishedSupplementCheck|undefined;
+ const verifyCriteria=async(actual:FormalCombinationBinding,_readTest?:boolean,supplement?:PublishedSupplementCheck)=>{
    assert.deepEqual(actual,binding);
-   if(!knownCriteria)throw new Error('formal_original_project_work_changed');
+   if(!knownCriteria||canonical(supplement??null)!==canonical(registered??null))throw new Error('formal_original_project_work_changed');
    return ()=>{assert.equal(knownCriteria,true);checkedCriteria++;};
  };
  const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>{await beforeRead();return live;},
@@ -126,7 +126,14 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  const split=await QueueStore.create(join(f.root,'separate-ordinary-queue'),candidate.repository),probe=new DatabaseSync(join(f.store,'queue.sqlite'));
  t.after(()=>{probe.close();split.close();});
  const request={continuation:{originalTarget:target,supplement:{id:'supplement-'+requestId,text},endedRepair:handoff}} as ImplementationRequest;
+ assert.ok(handoff);
+ registered={target,requestId:'supplement-'+requestId,text,ended:handoff};
+ assert.equal((await read())?.endedRepair,undefined);
+ assert.equal((await controls.workRepairInbox(target,randomUUID(),text))?.endedRepair,undefined);
+ await assert.rejects(controls.workRepairInbox(target,requestId,'different receipt text',handoff.operation,undefined,registered),/formal_repair_inbox_binding_changed/);
+ assert.deepEqual((await controls.workRepairInbox(target,requestId,text,handoff.operation,undefined,registered))?.endedRepair,handoff);
  const shared=await ordinary['openPublishedHandoff'](f.q,request),separate=await ordinary['openPublishedHandoff'](split,request);
+ registered=undefined;
  assert.ok(shared&&separate);t.after(()=>{shared.close();separate.close();});
  let recorded=0,sent=0;
  const send=()=>{assert.throws(()=>probe.exec('BEGIN IMMEDIATE'),/database is locked/);return ++sent;};

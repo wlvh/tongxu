@@ -16,6 +16,7 @@ import {hash} from '../../src/snapshot.js';
 import {canonical} from '../../src/comparison.js';
 import {ProjectWorkStore,type ProjectWorkDraft} from '../../src/project-work-store.js';
 import {FormalWorkCriteriaChanged,ProjectWork} from '../../src/project-work.js';
+import type {PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {previewWorkIntegration,readWorkIntegrationValidation,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
@@ -922,6 +923,71 @@ test('direct formal currentness rejects old criteria only when both original and
  assert.equal(f.work.formalReviewBinding({draft:saved,resultStatus:{current:true}},candidate),null);
  reports=[adopted];
  await assert.rejects(f.work.checkFormalCombination(scope,binding),{message:'formal_original_project_work_changed'});
+});
+
+test('only the exact registered published supplement can recheck its received predecessor',async t=>{
+ const draft=openingDraft('delivered'),f=await openingFixture(t,async()=>draft.issue);
+ const source='work-A',H='a'.repeat(40),H0='b'.repeat(40),H2='c'.repeat(40);
+ const target={source,requestId:draft.requestId,task:randomUUID(),operation:randomUUID()};
+ const ended={operation:randomUUID(),round:2,H:H2,sessionId:randomUUID(),report:{},
+   published:{previousH:'d'.repeat(40),workspace:f.root,reviewOperation:randomUUID(),reviewMaterialSha256:hash('review'),
+     requirementsSha256:hash('requirements'),publicationSha256:hash('publication'),fixSha256:hash('fix'),
+     testPlans:[],protectedPaths:[],image:'sha256:'+hash('image'),contract:'fixture',revisions:[],
+     ancestors:[{operation:randomUUID(),round:1,previousH:H,H:'d'.repeat(40),publicationSha256:hash('prior publication'),fixSha256:hash('prior fix')}]}};
+ const saved={...draft,source,preparation:{directory:f.root,repositoryPath:f.root,H:H0,inputSha256:hash('preparation')},
+   delivery:{H,previous:null,branch:'received',workspace:f.root,status:'received' as const,problem:null}};
+ f.store.create(scope,saved);
+ const check:PublishedSupplementCheck={target,requestId:'supplement-'+randomUUID(),text:'exact received supplement',ended};
+ const root={...target,id:target.requestId,stopped:false,logicalOwner:target.task,result:{status:'completed',H1:H0,completeCapture:true}};
+ const parent={...root,id:'supplement-'+randomUUID(),operation:randomUUID(),result:{...root.result,H1:H}};
+ const pending={...parent,id:check.requestId,phase:'prepared',operation:randomUUID(),result:null};
+ const request={continuation:{originalTarget:target,logicalOwner:root.task,supplement:{id:check.requestId,text:check.text},
+     amendment:{},endedRepair:ended,predecessor:{requestId:parent.id,operation:parent.operation,resultSha256:hash(canonical(parent.result)),H1:H}},
+   workspaceRequest:{candidate:{H:H2},objects:ended.published.workspace}};
+ const family=[root,parent,pending];
+ const records={requests:()=>family,state:(_source:string,id:string)=>family.find(row=>row.id===id),original:(_source:string,id:string)=>{
+   if(id!==pending.id)throw new Error('formal_original_project_work_changed');return request;
+ }};
+ t.mock.method(QueueStore,'open',async()=>({issueImplementations:()=>records,close:()=>{}}));
+ let revision=0;
+ const controls=Object.assign(Object.create(IssueImplementationControls.prototype),{entries:[{id:source,store:f.root}],generated:new Map([[source,{}]]),retired:new Set(),
+   formalCriteriaCheckpoint:()=>{const at=revision;return ()=>{if(revision!==at)throw new Error('formal_original_project_work_changed');};}});
+ const criteria={requestId:parent.id,testPlanSha256:hash('current receipt plan'),
+   requirements:{goal:'Current adopted goal',acceptance:['registered test'],requirementSha256:hash('adopted requirement')}};
+ const binding={workId:saved.id,version:saved.version,issueBodySha256:saved.issue.bodySha256,H,kind:'direct' as const,criteria,
+   source:{repository:scope.repository.fullName,H0,H,B:H0,target:'main'}};
+ const report={...parent.result,id:parent.id,tests:{passed:true},formalCriteria:criteria};
+ let reports=[report];
+ f.work.controls=async()=>controls;
+ f.work.implementationState=async()=>({requests:family.map(row=>({id:row.id,H1:row.result?.H1??null,status:row.result?.status??null})),reports});
+ const verify=(input:PublishedSupplementCheck=check)=>f.work.checkFormalCombination(scope,binding,false,input);
+ const denied=/formal_original_project_work_changed/;
+ const stillCurrent=await verify();stillCurrent();
+ assert.equal(f.work.resultStatus(saved,await f.work.implementationState()).current,false);
+ await assert.rejects(f.work.checkFormalCombination(scope,binding),denied);
+ pending.phase='registered';
+ (await verify())();
+ pending.phase='prepared';
+ await assert.rejects(verify({...check,text:'different original'}),denied);
+ await assert.rejects(verify({...check,requestId:'supplement-'+randomUUID()}),denied);
+ await assert.rejects(verify({...check,ended:{...ended,published:{...ended.published,reviewOperation:randomUUID()}}}),denied);
+ pending.phase='active_or_unknown';revision++;
+ assert.throws(stillCurrent,denied);
+ await assert.rejects(verify(),denied);
+ await assert.rejects(verify({...check,liveOperation:randomUUID()}),denied);
+ (await verify({...check,liveOperation:pending.operation}))();
+ pending.phase='prepared';
+ pending.stopped=true;
+ await assert.rejects(verify(),denied);
+ pending.stopped=false;
+ family.push({...pending,id:'different-follow-up'});
+ await assert.rejects(verify(),denied);
+ family.pop();
+ reports=[];
+ await assert.rejects(verify(),denied);
+ reports=[report];
+ parent.result.completeCapture=false;
+ await assert.rejects(verify(),denied);
 });
 
 test('explicit new work on a published old Issue prepares with the currently adopted compatible package',async t=>{

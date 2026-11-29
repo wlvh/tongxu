@@ -34,7 +34,7 @@ import type {ImplementationRequest} from './issue-implementation.js';
 import type {BoundedCodexSession} from './repair-native.js';
 import {upstreamRevision} from './role-prompts.js';
 import {implementationResultHead} from './implementation-owner-feedback.js';
-import type {FormalProjectWork} from './formal-repair-inbox.js';
+import type {FormalProjectWork,PublishedSupplementCheck} from './formal-repair-inbox.js';
 import type {FormalCandidate} from './formal-review-contract.js';
 type Row=Record<string,any>;
 export type ProjectWorkConfiguration={root:string;executor:{path:string;sha256:string};verification:DockerConfig;preparationTimeoutMs?:number;owner:Omit<AuthorityProfile,'repository'|'issue'|'kind'|'schemaVersion'>};
@@ -783,7 +783,7 @@ export class ProjectWork{
     if(proof?.state!=='tested'||proof.H!==candidate.H)throw new Error('formal_original_project_work_changed');
     return {workId:d.id,version:d.version,issueBodySha256:d.issue.bodySha256,source,H:proof.H};
   }
-  async checkFormalCombination(scope:ProjectChatScope,binding:FormalCombinationBinding,readTest=false){
+  async checkFormalCombination(scope:ProjectChatScope,binding:FormalCombinationBinding,readTest=false,supplement?:PublishedSupplementCheck){
     const {workId,version,issueBodySha256,source,H,kind}=binding;
     const work=()=>{
       const d=this.store.get(scope,workId);
@@ -798,7 +798,17 @@ export class ProjectWork{
     const proof=kind==='direct'?null:await readWorkIntegrationValidation(this.integrationDirectory(d,source),source);
     if(kind==='direct'?H!==source.H:proof?.state!=='tested'||proof.H!==H)
       throw new Error('formal_original_project_work_changed');
-    const result=await this.implementationState(scope,d),status=this.resultStatus(d,result);
+    let result=await this.implementationState(scope,d);
+    if(supplement){
+      const predecessor=await controls.formalHandoffPredecessor(d.source,d.requestId,supplement);
+      const requests=result.requests.filter(row=>row.status!=='cancelled_unstarted');
+      if(requests.at(-1)?.id!==supplement.requestId||requests.at(-2)?.id!==predecessor)
+        throw new Error('formal_original_project_work_changed');
+      // Read the receipt that admitted this exact handoff. The normal work
+      // projection continues to show the pending continuation as latest.
+      result={...result,requests:requests.slice(0,-1)};
+    }
+    const status=this.resultStatus(d,result);
     const current=result.reports.find(report=>report.id===status.latest?.requestId)?.formalCriteria as WorkIntegrationCriteria|undefined;
     const frozen=formalWorkCriteria(binding);
     const original=result.reports.find(report=>implementationResultHead(report)===source.H&&report.formalCriteria&&

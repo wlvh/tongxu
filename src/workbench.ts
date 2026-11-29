@@ -205,7 +205,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       }));
     }:undefined;
     const formal=plan.formalReview?await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,p.sources,selectedSources,dependencies?.formalSourceReader,verify,project,readPreferences,readInbox,
-      scope&&p.projectWork?async (binding,readTest)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest):undefined,
+      scope&&p.projectWork?async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement):undefined,
       scope&&p.projectWork?async (...args)=>(await openProjectWork()).recoverFormalCombination(scope,...args):undefined):null;
     return {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions};
   };
@@ -264,7 +264,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       const work=await openProjectWork();
       controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
       controls.setSupplementReview((input,kind)=>work.supplementReview(input,kind),input=>work.supplementReviewState(input));
-      controls.setEndedRepair(async(target,id,text,operation,onPublished)=>(await formalForSupplement(scope,target,id,text,operation,onPublished))?.endedRepair);
+      controls.setEndedRepair(async(target,id,text,operation,onPublished,supplement)=>(await formalForSupplement(scope,target,id,text,operation,onPublished,supplement))?.endedRepair);
       await controls.includeGenerated(work.catalogs(scope));
       controls.markGeneratedCurrent(work.currentSources(scope));
     }
@@ -288,8 +288,13 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const loaded=await locals.get('project:'+scope.repository.id)?.value;
     if(loaded?.formal)return loaded.formal.workRepairInbox(...args);
     const context=await projectPlan(scope);
-    const ref=context.plan.formalReview;if(!ref)return null;
-    const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
+    const ref=context.plan.formalReview;if(!ref||context.selectedSourcesUnknown)return null;
+    // A supplement may be the first page opened after restarting. It needs the
+    // same project-scoped proof readers without starting formal review polling.
+    const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed,dependencies?.formalSourceReader,
+      ()=>verifyProject(scope),undefined,undefined,undefined,
+      async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement),
+      async (...original)=>(await openProjectWork()).recoverFormalCombination(scope,...original));
     return formal.workRepairInbox(...args);
   };
   const openProjectChat=():Promise<ProjectChat>=>{
@@ -326,7 +331,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           compiledProblem=error;return null;
         }):null;
         if(compiledState&&!compiledState.endedRepair&&!compiledState.resumable&&!compiledState.unregistered)return compiledState;
-        const repair=await formalForSupplement(scope,target,receivedId,text,compiledState?.endedRepair?.operation);
+        const ended=compiledState?.endedRepair;
+        const repair=await formalForSupplement(scope,target,receivedId,text,ended?.operation,undefined,
+          compiled&&compiledState?.resumable&&ended?.published?{target,requestId:compiled,text,ended}:undefined);
         if(compiledProblem){
           if(!repair?.delivered)throw compiledProblem;
           return {...repair,ready:false,resumable:false,successful:false,coveringCandidate:null,
@@ -349,9 +356,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           ?await (await openImplementation(scope)).readSupplement(target,compiled,text,receivedId,repair.endedRepair).catch(error=>({reason:(error as Error).message}) as Row)
           :compiledState??await original().catch(()=>null);
         if(compiled&&pending?.endedRepair){
-          return {...pending,resumable:pending.resumable&&!!repair.endedRepair,
+          const sameHandoff=!!repair.endedRepair&&canonical(pending.endedRepair)===canonical(repair.endedRepair);
+          return {...pending,resumable:pending.resumable&&sameHandoff,
             endedRepair:pending.endedRepair,originalFormalDelivery:'recipient' in repair?{recipient:repair.recipient,report:repair.report}:null,
-            reason:pending.resumable&&!repair.endedRepair?repair.reason:pending.reason};
+            reason:pending.resumable&&!sameHandoff?repair.reason:pending.reason};
         }
         if(repair.endedRepair){
           if(pending?.H1!==repair.endedRepair.H)return {...repair,endedRepair:undefined,reason:pending?.reason??'formal_repair_supplement_current_base_required'};

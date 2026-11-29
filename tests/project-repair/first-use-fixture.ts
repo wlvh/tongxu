@@ -2053,11 +2053,43 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(readyJoined.original.continuationBase,repair.H1);
      assert.equal(readyJoined.original.recipient.sessionId,firstRepair.sessionId);
      assert.equal(readyJoined.original.adopted,false);
+     const compiledJoined='supplement-'+joinedMember;
+     const beginJoined=IssueImplementationControls.prototype.begin;
+     const leavePrepared=t.mock.method(IssueImplementationControls.prototype,'begin',async function(this:IssueImplementationControls,source:string,id:string){
+       if(source===lateTarget.source&&id===compiledJoined)return {id,controllerActive:false,registrationIsNotExecution:true};
+       return beginJoined.call(this,source,id);
+     });
+     const checkOrdinary=async()=>{
+       const q=await QueueStore.open(entryC.store);
+       try{return q.issueImplementations().state(lateTarget.source,compiledJoined);}finally{q.close();}
+     };
+     try{
+       assert.equal((await post('/api/project-secretary/continue-supplements',{target:lateTarget})).status,202);
+       const prepared=await until(()=>joinedRow(),row=>row?.compiledRequest===compiledJoined&&row.original?.status==='prepared');
+       assert.deepEqual([prepared.original.delivered,prepared.original.adopted,prepared.original.coveringCandidate],[false,false,null]);
+       assert.equal(await exists(join((await checkOrdinary()).plan.operationRoot,'implementer')),false);
+       assert.equal((await detail(c)).resultStatus.current,false);
+       assert.equal((await formalReport(reviewedRepair.operation)).value.projectCriteriaStatus,'unknown');
+     }finally{leavePrepared.mock.restore();}
+     const pendingRequest=await checkOrdinary();
+     await app.close();
+     app=await startWorkbench(planPath,undefined,formalDependencies);
+     url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
+     await get('/api/github/projects');
+     const resumed=await joinedRow();
+     assert.equal(resumed.compiledRequest,compiledJoined);
+     assert.equal(resumed.original.resumable,true,JSON.stringify(resumed.original));
+     assert.equal(resumed.original.originalFormalDelivery.recipient.sessionId,firstRepair.sessionId);
      assert.equal((await post('/api/project-secretary/continue-supplements',{target:lateTarget})).status,202);
      const finishedJoined=await until(()=>joinedRow(),row=>!!row?.original?.coveringCandidate);
      const cFinal=await until(()=>detail(c),value=>value.resultStatus.current&&value.draft.delivery.H===finishedJoined.original.coveringCandidate);
      const joinedReport=cFinal.execution.reports.find((row:any)=>row.H1===cFinal.draft.delivery.H);
      assert.equal(joinedReport.H0,repair.H1);
+     const completed=await checkOrdinary();
+     assert.equal(completed.operation,pendingRequest.operation);
+     assert.equal(completed.requestSha256,pendingRequest.requestSha256);
+     const wire=(await readFile(join(completed.plan.operationRoot,'implementer','stdin.ndjson'),'utf8')).trim().split('\n');
+     assert.equal(wire.filter(line=>JSON.parse(line).method==='turn/start').length,1);
      assert.equal(joinedReport.tests.tools.some((tool:any)=>tool.id==='fixture-node-tests'),true);
      for(const id of currentWorkTools)assert.equal(joinedReport.tests.tools.some((tool:any)=>tool.id===id),true);
      assert.equal(finishedJoined.original.originalFormalDelivery.recipient.sessionId,firstRepair.sessionId);

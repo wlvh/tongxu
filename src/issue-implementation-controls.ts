@@ -33,6 +33,7 @@ import type {ProjectContract,ProjectRequest} from './project-repair.js';
 import type {DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
 import type {PublishedHandoffLocation} from './formal-review-controls.js';
+import type {PublishedSupplementCheck} from './formal-repair-inbox.js';
 import {assertFirstSendCurrent,implementationSourceReadError,ImplementationIssueSourceError,readFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
 import {releaseWorkspace} from './repair-workspace.js';
 import {implementationResultHead as provenHead,readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
@@ -105,7 +106,7 @@ export class IssueImplementationControls{
   private supplementReviewStatus?: (input:SupplementReviewInput)=>Promise<Row|null>;
   private issueApproval?: (source:string,request:ImplementationRequest,kind:Entry['executionKind'])=>Promise<()=>void>;
   setIssueApproval(read:NonNullable<IssueImplementationControls['issueApproval']>){this.issueApproval=read;}
-  private endedRepair?: (target:SupplementTarget,id:string,text:string,operation:string,onPublished?:(location:PublishedHandoffLocation)=>void)=>Promise<EndedRepairSupplement|undefined>;
+  private endedRepair?: (target:SupplementTarget,id:string,text:string,operation:string,onPublished?:(location:PublishedHandoffLocation)=>void,registered?:PublishedSupplementCheck)=>Promise<EndedRepairSupplement|undefined>;
   setSupplementReview(read:NonNullable<IssueImplementationControls['supplementReview']>,inspect?:IssueImplementationControls['supplementReviewStatus']){
     this.supplementReview=read;this.supplementReviewStatus=inspect;
   }
@@ -249,7 +250,7 @@ export class IssueImplementationControls{
     await mkdir(entry.root,{recursive:true,mode:0o700});await privateDirectory(entry.root,false);const prepared=await prepareIssueImplementation(entry.config.path,request,root),planBytes=await regular(prepared.plan),observation=await observeTaskWorkspace(definition);
     const q=await QueueStore.open(entry.store);
     try{
-      if(formal)await this.checkEndedRepair(continuation!.originalTarget,body.requestId,continuation!.supplement.text,entry.H0,formal);
+      if(formal)await this.checkEndedRepair(continuation!.originalTarget,body.requestId,continuation!.supplement.text,entry.H0,formal,undefined,!!original);
       followup?.beforeRegistration();q.registerIssueImplementation(id,request,definition,observation,work?currentAdoption=>{
         work.beforeRegistration();if(currentAdoption!==request.adoptedScope.adoption)throw new Error('implementation_scope_adoption_changed');if(work.uniqueFirst){const existing=this.projectWorkOriginal(q,id,entry,body.issueNumber,currentAdoption!);if(existing&&existing.id!==body.requestId)throw new Error('implementation_project_work_original_exists');}
       }:undefined);
@@ -350,6 +351,7 @@ export class IssueImplementationControls{
           throw new Error('implementation_issue_review_binding_invalid');
         let assertIssueApproval:(()=>void)|undefined;
         handoff=await this.openPublishedHandoff(q,fixed.request);
+        let liveOperation:string|undefined;
         if(continuation?.amendment){
           const review=await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair);
           if(canonical(review)!==canonical(continuation.amendment))throw new Error('project_supplement_review_binding_changed');
@@ -357,7 +359,7 @@ export class IssueImplementationControls{
         const refreshIssue=()=>this.refreshIssue(fixed.request.issue);
         const refresh=async()=>{
           if(this.retired.has(id))throw new Error('implementation_stopped');
-          if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
+          if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request,true,liveOperation);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
           const authority=q.authority(),profile=authority.configuration().profile,refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
           for(const authorization of [...Object.values(fixed.authorization),...(this.definitionConsentBaseline(q,entry,original)?[this.definitionConsentBaseline(q,entry,original)!]:[])] as string[])for(const ref of authority.sourceRequests(authorization))refs.set(ref.proposalSha256,ref);
           const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];
@@ -396,7 +398,7 @@ export class IssueImplementationControls{
         }
         q.issueImplementations().problem(id,requestId,'');
         const accepting=()=>{if(!this.accepting)throw new Error('implementation_controller_closing');};
-        let result;try{result=await runIssueImplementation(fixed.path,fixed.sha256,fixed.request,fixed.operationRoot,{refresh,refreshIssue,validationDefinition,beforeFirstInput:assertIssueApproval,dispatchGate:handoff?.dispatch,unsent:()=>{accepting();if(firstSend)q.issueImplementations().check(id,requestId,observations);else q.issueImplementations().unsent(id,requestId,observations);},check:(effect,shared)=>{accepting();this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{if(firstInput)q.issueImplementations().firstInputDispatch(id,requestId,firstInput,observations,proof!);else q.issueImplementations().dispatch(id,requestId,observations);} },...(proof?[{proof,reference:firstInput!}]:[]));}catch(e){if((e as Error).message==='implementation_registered_tests_failed'&&(!fixed.request.workspaceRequest.projectFiles||this.generated.has(id))){const failed=await observeValidationFailure(q.issueImplementations().state(id,requestId));await this.persistValidationFailure(q,id,requestId,failed);if(fixed.request.workspaceRequest.authorization.maxRepairRounds===0){await this.knownFailureSource(q,q.issueImplementations().state(id,requestId));await checkValidationWorkspace(failed,true);const closed=q.issueImplementations().closeValidationFailure(id,requestId,failed);await this.releaseClosedFailure(closed);return closed;}return q.issueImplementations().state(id,requestId);}throw e;}
+        let result;try{result=await runIssueImplementation(fixed.path,fixed.sha256,fixed.request,fixed.operationRoot,{refresh,refreshIssue,validationDefinition,beforeFirstInput:assertIssueApproval,dispatchGate:handoff?.dispatch,turnStarted:handoff?()=>{liveOperation=original.operation;}:undefined,unsent:()=>{accepting();if(firstSend)q.issueImplementations().check(id,requestId,observations);else q.issueImplementations().unsent(id,requestId,observations);},check:(effect,shared)=>{accepting();this.checkImplementation(q,id,requestId,observations,effect,shared);},dispatch:()=>{if(firstInput)q.issueImplementations().firstInputDispatch(id,requestId,firstInput,observations,proof!);else q.issueImplementations().dispatch(id,requestId,observations);} },...(proof?[{proof,reference:firstInput!}]:[]));}catch(e){if((e as Error).message==='implementation_registered_tests_failed'&&(!fixed.request.workspaceRequest.projectFiles||this.generated.has(id))){const failed=await observeValidationFailure(q.issueImplementations().state(id,requestId));await this.persistValidationFailure(q,id,requestId,failed);if(fixed.request.workspaceRequest.authorization.maxRepairRounds===0){await this.knownFailureSource(q,q.issueImplementations().state(id,requestId));await checkValidationWorkspace(failed,true);const closed=q.issueImplementations().closeValidationFailure(id,requestId,failed);await this.releaseClosedFailure(closed);return closed;}return q.issueImplementations().state(id,requestId);}throw e;}
         const state=q.issueImplementations().complete(id,requestId,result);
         if(result.status==='completed'){const definition=q.tasks().definition(fixed.request.task);q.tasks().observe(definition,await observeTaskWorkspace(definition));}
         for(const resource of fixed.resourceRequests as string[])await resourceAction(entry.store,resource,'record-result','implementer');
@@ -737,13 +739,38 @@ export class IssueImplementationControls{
     const read=()=>{
       const db=new DatabaseSync(join(entry.store,'queue.sqlite'),{readOnly:true});
       try{return (db.prepare(`SELECT MAX(e.id) AS last FROM events e
-        WHERE e.kind IN ('issue_implementation_registered','issue_implementation_terminal','issue_implementation_stopped')
+        WHERE e.kind IN ('issue_implementation_registered','issue_implementation_dispatched','issue_implementation_terminal','issue_implementation_stopped')
         AND e.object IN (SELECT object FROM events WHERE kind='issue_implementation_registered' AND json_extract(data,'$.value.source')=?)`)
         .get(id) as Row).last;}
       finally{db.close();}
     };
     const before=read();
     return ()=>{if(read()!==before)throw new Error('formal_original_project_work_changed');};
+  }
+  async formalHandoffPredecessor(source:string,rootId:string,check:PublishedSupplementCheck){
+    const {target,requestId,text,ended,liveOperation}=check,entry=this.entry(source),q=await QueueStore.open(entry.store);
+    try{
+      const records=q.issueImplementations(),root=records.state(source,rootId),request=records.original(source,requestId);
+      const pending=records.state(source,requestId),continuation=request.continuation;
+      const family=records.requests(source).filter(row=>row.result?.status!=='cancelled_unstarted');
+      const parent=family.at(-2);
+      if(!ended.published||!this.generated.has(source)||this.retired.has(source)||root.stopped||pending.stopped||pending.result||
+         target.source!==source||target.requestId!==rootId||target.task!==root.task||target.operation!==root.operation||
+         continuation?.logicalOwner!==root.task||canonical(continuation.originalTarget)!==canonical(target)||
+         canonical(continuation.supplement)!==canonical({id:requestId,text})||!continuation.amendment||
+         canonical(continuation.endedRepair)!==canonical(ended)||request.workspaceRequest.candidate.H!==ended.H||
+         request.workspaceRequest.objects!==ended.published.workspace||family.at(-1)?.id!==requestId||
+         !parent||parent.stopped||parent.logicalOwner!==root.task||parent.id!==continuation.predecessor.requestId||
+         parent.operation!==continuation.predecessor.operation||!parent.result?.completeCapture||
+         hash(canonical(parent.result))!==continuation.predecessor.resultSha256||
+         provenHead(parent.result)!==predecessorHead(continuation.predecessor)||
+         !repairPredecessorMatches(ended,predecessorHead(continuation.predecessor)))
+        throw new Error('formal_original_project_work_changed');
+      const allowed=liveOperation===undefined?['registered','prepared'].includes(pending.phase):
+        pending.phase==='active_or_unknown'&&pending.operation===liveOperation;
+      if(!allowed)throw new Error('formal_original_project_work_changed');
+      return parent.id as string;
+    }finally{q.close();}
   }
   async report(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const state=q.issueImplementations().state(id,requestId);
@@ -790,7 +817,7 @@ export class IssueImplementationControls{
       const proof=await readImplementationOwnerProof(snapshot);q.tasks().observe(proof.definition,proof.observation);return proof;
     }finally{q.close();}
   }
-  private async checkSupplementPredecessor(entry:ReadEntry,request:ImplementationRequest,current=true){
+  private async checkSupplementPredecessor(entry:ReadEntry,request:ImplementationRequest,current=true,liveOperation?:string){
     const continuation=request.continuation!;
     const target=continuation.originalTarget,source=entry.id,q=await QueueStore.open(entry.store);try{
       const records=q.issueImplementations(),fixed=records.original(source,request.id),root=records.state(source,target.requestId),rootRequest=records.original(source,target.requestId),parent=records.state(source,continuation.predecessor.requestId),parentRequest=records.original(source,parent.id);
@@ -803,7 +830,7 @@ export class IssueImplementationControls{
           const family=records.requests(source).filter(row=>row.logicalOwner===root.task&&row.id!==request.id&&row.result?.status!=='cancelled_unstarted');
           const latest=family.findLast(row=>row.result?.status!=='no_change'||provenHead(row.result));
           if(root.stopped||parent.stopped||latest?.id!==parent.id)throw new Error('project_supplement_predecessor_changed');
-          await this.checkEndedRepair(target,request.id,continuation.supplement.text,supplementBase(continuation),ended);
+          await this.checkEndedRepair(target,request.id,continuation.supplement.text,supplementBase(continuation),ended,undefined,true,liveOperation);
           if(!('executionKind' in entry)||!continuation.amendment||canonical(await this.reviewAmendment(entry as Entry,target,supplementBase(continuation),request.id,continuation.supplement.text,ended))!==canonical(continuation.amendment))
             throw new Error('project_supplement_review_binding_changed');
         }
@@ -812,9 +839,10 @@ export class IssueImplementationControls{
       }
     }finally{q.close();}
   }
-  private async checkEndedRepair(target:SupplementTarget,id:string,text:string,H:string,ended:EndedRepairSupplement,onPublished?:(location:PublishedHandoffLocation)=>void){
+  private async checkEndedRepair(target:SupplementTarget,id:string,text:string,H:string,ended:EndedRepairSupplement,onPublished?:(location:PublishedHandoffLocation)=>void,registered=false,liveOperation?:string){
     if(ended.H!==H)throw new Error('formal_repair_supplement_current_base_required');
-    const original=await this.endedRepair?.(target,id.slice('supplement-'.length),text,ended.operation,onPublished);
+    const original=await this.endedRepair?.(target,id.slice('supplement-'.length),text,ended.operation,onPublished,
+      registered&&ended.published?{target,requestId:id,text,ended,...(liveOperation?{liveOperation}:{})}:undefined);
     if(!original||canonical(original)!==canonical(ended))throw new Error('formal_repair_supplement_writer_unresolved');
   }
   private checkImplementation(q:QueueStore,id:string,requestId:string,observations:OwnerObservation[],effect?:()=>void,sharedWriteTransaction=false){
@@ -830,7 +858,7 @@ export class IssueImplementationControls{
     if(!continuation||!ended?.published)return;
     const {originalTarget,supplement}=continuation;
     let location:PublishedHandoffLocation|undefined;
-    await this.checkEndedRepair(originalTarget,supplement.id,supplement.text,supplementBase(continuation),ended,found=>{location=found;});
+    await this.checkEndedRepair(originalTarget,supplement.id,supplement.text,supplementBase(continuation),ended,found=>{location=found;},true);
     if(!location)throw new Error('formal_repair_supplement_writer_unresolved');
     const {entry,store}=location;
     let sameQueue=store===ordinary.directory;
