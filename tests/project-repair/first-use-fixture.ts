@@ -1909,8 +1909,23 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const currentCWork=await detail(c);
      assert.equal(currentCWork.resultStatus.current,true);
      assert.equal(currentCWork.draft.delivery.H,beforeC);
+     const registeredWork=currentC.plan.request.workspaceRequest;
+     const currentWorkTools=currentC.result.tests.tools.map((tool:any)=>tool.id);
+     assert.equal(currentWorkTools[0],'work-acceptance');
+     assert.ok(currentWorkTools.some((id:string)=>id.startsWith('supplement-')));
+     assert.notEqual(registeredWork.testPlanSha256,formal.entry.repair.testPlanSha256);
+     assert.equal(currentCWork.formalWork.candidate.H,beforeC);
      const formalRoute='/api/formal-review/'+formal.entry.id;
-     const started=await post(formalRoute+'/prepare',{requestId:'ordinary-project-joined-review',projectWorkId:c,expectedCandidate:formal.live.candidate});
+     const prepareJoined=()=>post(formalRoute+'/prepare',{requestId:'ordinary-project-joined-review',projectWorkId:c,expectedCandidate:formal.live.candidate});
+     const registeredBytes=await readFile(registeredWork.testPlan);
+     await writeFile(registeredWork.testPlan,Buffer.concat([registeredBytes,Buffer.from('\n')]));
+     try{
+       const denied=await prepareJoined();
+       assert.equal(denied.status,503,JSON.stringify(denied.value));
+       assert.equal(denied.value.error,'formal_project_work_test_plan_changed');
+       assert.deepEqual(formal.q.formalReviews().forEntry(formal.entry.id),[]);
+     }finally{await writeFile(registeredWork.testPlan,registeredBytes);}
+     const started=await prepareJoined();
      assert.equal(started.status,200,JSON.stringify(started.value));
      const repairOperation=started.value.operation;
      const formalReport=(operation:string)=>get('/api/formal-review-report/'+formal.entry.id+'/'+operation);
@@ -1957,6 +1972,17 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }finally{resumeFix();pauseFirstFix.mock.restore();}
      const firstRepair=(await until(()=>formalReport(repairOperation),r=>!r.value.controllerActive&&r.value.phase==='awaiting_publication')).value.result.fix;
      assert.equal(firstRepair.H0,beforeC);assert.notEqual(firstRepair.H1,beforeC);assert.equal(firstRepair.tested.passed,true);
+     const assertRepairTests=(fix:any)=>{
+       const work=fix.reviewFixRecord.projectWorkVerification;
+       assert.equal(fix.tested.testPlanSha256,formal.entry.repair.testPlanSha256);
+       assert.deepEqual(fix.tested.tools.map((tool:any)=>tool.id),['fixture-node-tests']);
+       assert.equal(work.tests.passed,true);
+       assert.equal(work.tests.testPlanSha256,registeredWork.testPlanSha256);
+       assert.deepEqual(work.tests.tools.map((tool:any)=>tool.id),currentWorkTools);
+       assert.equal(work.binding.candidate.H,fix.H1);
+       assert.equal(work.binding.testedTree,fix.testCandidateBinding.testedTree);
+     };
+     assertRepairTests(firstRepair);
      const firstFormalDelivery=await joinedRow();
      assert.equal(firstFormalDelivery.original.recipient.sessionId,firstRepair.sessionId);
      assert.deepEqual([firstFormalDelivery.original.delivered,firstFormalDelivery.original.adopted,firstFormalDelivery.original.coveringCandidate],[true,false,null]);
@@ -1982,9 +2008,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const intermediate=await until(()=>formalSuccessor(repairOperation),review=>review?.phase==='awaiting_publication'&&!review.controllerActive);
      const repair=(await formalReport(intermediate.operation)).value.result.fix;
      assert.equal(repair.H0,firstRepair.H1);assert.notEqual(repair.H1,firstRepair.H1);assert.equal(repair.tested.passed,true);
+     assertRepairTests(repair);
      assert.notEqual(firstRepair.sessionId,repair.sessionId);
      await publishRepair(repair);
-     await until(()=>formalSuccessor(intermediate.operation),review=>review?.phase==='pass'&&!review.controllerActive);
+     const reviewedRepair=await until(()=>formalSuccessor(intermediate.operation),review=>review?.phase==='pass'&&!review.controllerActive);
+     const currentProof=(await formalReport(reviewedRepair.operation)).value.material.sourceEvidence.projectWorkTests;
+     assert.equal(currentProof.candidate,repair.H1);
+     assert.equal(currentProof.binding.testPlanSha256,registeredWork.testPlanSha256);
      const fresh={conversationId:joined.conversationId,requestId:randomUUID(),target:lateTarget,text:'Fresh supplement after both repairs.'};
      assert.equal((await post('/api/project-secretary/supplement',fresh)).status,202);
      const freshState=await joinedRow(fresh.requestId);
@@ -2028,6 +2058,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const joinedReport=cFinal.execution.reports.find((row:any)=>row.H1===cFinal.draft.delivery.H);
      assert.equal(joinedReport.H0,repair.H1);
      assert.equal(joinedReport.tests.tools.some((tool:any)=>tool.id==='fixture-node-tests'),true);
+     for(const id of currentWorkTools)assert.equal(joinedReport.tests.tools.some((tool:any)=>tool.id===id),true);
      assert.equal(finishedJoined.original.originalFormalDelivery.recipient.sessionId,firstRepair.sessionId);
      assert.match(await git(repair.workspace,['show',repair.H1+':sample.js']),/reviewedTwice=true/);
      t.diagnostic(JSON.stringify({sharedRequest:joined.requestId,formalHistory:[beforeC,firstRepair.H1,repair.H1],repairSessions:[firstRepair.sessionId,repair.sessionId],

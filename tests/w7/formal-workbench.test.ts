@@ -2182,28 +2182,29 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
 });
 
 test('direct PR preserves the dual result on its original criteria and freezes the next effective plan',async t=>{
- const {f,peer}=await dualPrograms(t,'pass'),candidate=f.live.candidate;
+ const {f,peer}=await dualPrograms(t,'pass',{...unusedDockerFixture,kind:'docker'}),candidate=f.live.candidate;
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:candidate.repository}},roles:{
    verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
      role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
  }};
- const original={requestId:'original-work',testPlanSha256:f.entry.repair.testPlanSha256,
+ const formalBytes=await readFile(f.entry.repair.testPlan);
+ const original={requestId:'original-work',testPlanSha256:hash(formalBytes),
    requirements:{goal:'Original goal',acceptance:['Original test'],requirementSha256:hash(f.live.issue.body)}};
- const originalPlan=JSON.parse(await readFile(f.entry.repair.testPlan,'utf8'));
- originalPlan.tools[0].timeoutMs+=1;
- const nextPlan=join(f.root,'next-plan.json'),nextBytes=canonical(originalPlan);
+ const originalPlan=JSON.parse(formalBytes.toString());
+ const planned={...originalPlan,tools:[{...originalPlan.tools[0],id:'work-acceptance'}]};
+ const nextPlan=join(f.root,'next-plan.json'),nextBytes=canonical(planned);
  await writeFile(nextPlan,nextBytes);
  const revised={requestId:'supplement-no-change',testPlanSha256:hash(nextBytes),
    requirements:{goal:'Changed requirement',acceptance:['New test'],requirementSha256:hash('approved supplement')}};
  const binding={workId:randomUUID(),version:1,H:candidate.H,issueBodySha256:hash(f.live.issue.body),kind:'direct' as const,
    source:{repository:candidate.repository,H0:candidate.B,H:candidate.H,B:candidate.B,target:candidate.target},criteria:original};
- let current=original;
+ let current=original,registered: string|undefined;
  const open=async()=>FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,
-   async()=>f.live,async()=>{},undefined,()=>snapshot,undefined,async actual=>{
+   async()=>f.live,async()=>{},undefined,()=>snapshot,undefined,async (actual,readTest)=>{
      if(canonical(actual.criteria)!==canonical(current))
        throw new FormalWorkCriteriaChanged({reason:'formal_project_work_criteria_changed',originalCombination:actual,
          originalCriteria:actual.criteria!,currentCriteria:current});
-     return ()=>{};
+     return Object.assign(()=>{},readTest&&registered?{test:{testPlan:nextPlan,testPlanSha256:registered,dependencyHash:null}}:{});
    });
  f.controls=await open();
  try{
@@ -2219,22 +2220,102 @@ test('direct PR preserves the dual result on its original criteria and freezes t
    const history=await f.controls.report(f.entry.id,old.operation);
    assert.equal(history.projectCriteriaStatus,'historical');
    assert.deepEqual(history.result,before.result);
-   assert.equal((await f.controls.forWork({number:f.live.issue.number,bodySha256:hash(f.live.issue.body)},candidate.H,revised))?.canPrepare,false);
-   await assert.rejects(f.controls.prepare(f.entry.id,'direct-p1',undefined,true,candidate,undefined,{...binding,criteria:revised}),/formal_original_project_work_changed/);
-   await f.controls.drain();
-   const catalog=JSON.parse(await readFile(f.catalog,'utf8'));
-   catalog.entries[0].repair={...catalog.entries[0].repair,testPlan:nextPlan,testPlanSha256:revised.testPlanSha256};
-   await writeFile(f.catalog,canonical(catalog));
-   f.controls=await open();
-   const fresh=await f.controls.prepare(f.entry.id,'direct-p1',undefined,true,candidate,undefined,{...binding,criteria:revised});
+   const prepareNext=()=>f.controls.prepare(f.entry.id,'direct-p1',undefined,true,candidate,undefined,{...binding,criteria:current});
+   const originalCalls=await f.calls();
+   await assert.rejects(prepareNext(),/formal_project_work_test_source_unverified/);
+   registered=revised.testPlanSha256;
+   await writeFile(nextPlan,nextBytes+'\n');
+   await assert.rejects(prepareNext(),/formal_project_work_test_plan_changed/);
+   const negatives=[
+     [{...planned,executor:{...planned.executor,init:true}},/formal_project_work_test_environment_incompatible/],
+     [{...planned,tools:[{...originalPlan.tools[0],timeoutMs:originalPlan.tools[0].timeoutMs+1}]},/formal_project_work_test_definition_conflict/]
+   ] as const;
+   for(const [plan,error] of negatives){
+     const bytes=canonical(plan);
+     await writeFile(nextPlan,bytes);
+     registered=hash(bytes);current={...revised,testPlanSha256:registered};
+     await assert.rejects(prepareNext(),error);
+   }
+   assert.equal(f.q.formalReviews().forEntry(f.entry.id).length,1);
+   assert.deepEqual(await f.calls(),originalCalls);
+   await writeFile(nextPlan,nextBytes);
+   registered=revised.testPlanSha256;current=revised;
+   const fresh=await prepareNext();
    assert.notEqual(old.criteriaSha256,fresh.criteriaSha256);
    assert.equal((await f.controls.forWork({number:f.live.issue.number,bodySha256:hash(f.live.issue.body)},candidate.H,revised))?.criteriaSha256,fresh.criteriaSha256);
    const saved=f.q.formalReviews().state(fresh.operation).request;
    assert.deepEqual(saved.projectCombination.criteria,revised);
    assert.deepEqual(saved.material.sourceEvidence.projectWorkCriteria,revised);
-   assert.equal(saved.project.testPlanSha256,revised.testPlanSha256);
+   assert.equal(saved.project.testPlanSha256,original.testPlanSha256);
+   assert.equal(saved.projectWorkTest.testPlanSha256,revised.testPlanSha256);
+   assert.equal((await prepareNext()).operation,fresh.operation);
    assert.deepEqual(f.q.formalReviews().state(old.operation).request,oldRequest);
+   await writeFile(nextPlan,nextBytes+'\n');
+   await f.controls.begin(f.entry.id,fresh.operation);
+   const withheld=await ended(f,fresh.operation);
+   assert.equal(withheld.phase,'waiting');
+   assert.equal(withheld.detail.reason,'formal_project_work_test_plan_changed');
+   assert.equal(withheld.stages.some((stage:any)=>stage.dispatched),false);
+   assert.deepEqual(await f.calls(),originalCalls);
  }finally{await f.controls.drain();}
+});
+
+for(const passes of [true,false])test('formal repair runs the independent and adopted work plans on its own tree '+(passes?'and binds both':'before refusing a work regression'),async t=>{
+ const endpoint=process.env.TONGXU_TEST_DOCKER_CONFIG?
+   JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')).endpoint:undefined;
+ const docker=await dockerProtocolFixture(t,endpoint),{f,peer}=await dualPrograms(t,'fix',docker.config);
+ const candidate=f.live.candidate,formalPlan=JSON.parse(await readFile(f.entry.repair.testPlan,'utf8'));
+ const testPlan=join(f.root,'adopted-work.json'),tools=[
+   {id:'work-acceptance',argv:[docker.config.node,'--input-type=module','--eval',"import {value} from './sample.js';if(value!==4)process.exit(9);"],timeoutMs:2000},
+   {id:'supplement-current',argv:[docker.config.node,'--eval',passes?"console.log('current supplement executed')":'process.exit(7)'],timeoutMs:2000}
+ ];
+ const bytes=canonical({...formalPlan,tools}),testPlanSha256=hash(bytes);
+ await writeFile(testPlan,bytes);
+ const criteria={requestId:'adopted-work',testPlanSha256,
+   requirements:{goal:'Adopted work requirement',acceptance:['Current supplement'],requirementSha256:hash('current supplement')}};
+ const binding={workId:randomUUID(),version:1,H:candidate.H,issueBodySha256:hash(f.live.issue.body),kind:'direct' as const,
+   source:{repository:candidate.repository,H0:candidate.B,H:candidate.H,B:candidate.B,target:candidate.target},criteria};
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:candidate.repository}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+     role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,
+   async()=>f.live,async()=>{},undefined,()=>snapshot,undefined,async (actual,readTest)=>{
+     assert.deepEqual(actual,binding);
+     return Object.assign(()=>{},readTest?{test:{testPlan,testPlanSha256,dependencyHash:null}}:{});
+   });
+ const action=await f.controls.prepare(f.entry.id,'joined-formal-fix',undefined,true,candidate,undefined,binding);
+ await f.controls.begin(f.entry.id,action.operation);
+ const final=await ended(f,action.operation);
+ if(!passes){
+   assert.equal(final.phase,'waiting',JSON.stringify(final.detail));
+   assert.equal(final.detail.reason,'formal_fixed_project_work_tests_failed');
+   assert.equal(final.result,null);
+   const state=f.q.formalReviews().state(action.operation),root=join(state.request.directory,'project');
+   const failed=JSON.parse(await readFile(join(root,'project-work-tests','result.json'),'utf8'));
+   const independent=JSON.parse(await readFile(join(root,'operation/tests/formal-final/result.json'),'utf8'));
+   assert.equal(independent.passed,true);
+   assert.equal(failed.passed,false);
+   assert.equal(failed.tools.at(-1).exitCode,7);
+   assert.equal(await git(join(root,'workspace'),['rev-parse','HEAD']),candidate.H);
+   return;
+ }
+ assert.equal(final.phase,'awaiting_publication',JSON.stringify(final.detail));
+ const {fix}=final.result,proof=fix.reviewFixRecord.projectWorkVerification;
+ assert.notEqual(fix.H1,candidate.H);
+ assert.equal(fix.tested.testPlanSha256,hash(canonical(formalPlan)));
+ assert.deepEqual(fix.tested.tools.map((tool:any)=>tool.id),['fixture-node-tests']);
+ assert.equal(proof.tests.testPlanSha256,testPlanSha256);
+ assert.deepEqual(proof.tests.tools.map((tool:any)=>tool.id),tools.map(tool=>tool.id));
+ assert.equal(proof.binding.candidate.H,fix.H1);
+ assert.equal(proof.binding.testedTree,fix.testCandidateBinding.testedTree);
+ const {verifiedFormalWorkTests}=await import('../../src/formal-project-work-tests.js');
+ const saved=f.q.formalReviews().state(action.operation).request.projectWorkTest;
+ await verifiedFormalWorkTests(saved,proof,fix.H1);
+ await assert.rejects(verifiedFormalWorkTests(saved,proof,candidate.H),/formal_project_work_test_capture_changed/);
+ const output=join(proof.directory,'tool-1/stdout');
+ await writeFile(output,'changed after the test');
+ await assert.rejects(verifiedFormalWorkTests(saved,proof,fix.H1),/formal_project_work_test_capture_changed/);
 });
 
 test('same-head formal closeout accepts only proved criteria staleness and leaves other claims alone',async t=>{

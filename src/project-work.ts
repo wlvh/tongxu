@@ -783,7 +783,7 @@ export class ProjectWork{
     if(proof?.state!=='tested'||proof.H!==candidate.H)throw new Error('formal_original_project_work_changed');
     return {workId:d.id,version:d.version,issueBodySha256:d.issue.bodySha256,source,H:proof.H};
   }
-  async checkFormalCombination(scope:ProjectChatScope,binding:FormalCombinationBinding){
+  async checkFormalCombination(scope:ProjectChatScope,binding:FormalCombinationBinding,readTest=false){
     const {workId,version,issueBodySha256,source,H,kind}=binding;
     const work=()=>{
       const d=this.store.get(scope,workId);
@@ -818,7 +818,10 @@ export class ProjectWork{
     if(canonical(current)!==canonical(original.formalCriteria))throw new FormalWorkCriteriaChanged({
       reason:'formal_project_work_criteria_changed',originalCombination:binding,originalCriteria:original.formalCriteria,currentCriteria:current
     });
-    return assertCurrent;
+    if(!readTest)return assertCurrent;
+    const test=await controls.formalWorkTest(d.source,d.requestId,current.requestId,source.H,current.testPlanSha256);
+    assertCurrent();
+    return Object.assign(assertCurrent,{test});
   }
   private combinationIsCurrent(d:ProjectWorkDraft,result:Awaited<ReturnType<ProjectWork['implementationState']>>,input:WorkIntegrationPreviewInput){
     const status=this.resultStatus(d,result);

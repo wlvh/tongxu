@@ -711,6 +711,27 @@ export class IssueImplementationControls{
       return await run(project,authorize);
     }finally{q.close();}
   }
+  async formalWorkTest(source:string,owner:string,requestId:string,H:string,sha256:string){
+    const entry=this.entry(source),q=await QueueStore.open(entry.store);
+    try{
+      const records=q.issueImplementations(),root=records.state(source,owner),state=records.state(source,requestId),fixed=state.plan;
+      if(!this.generated.has(source)||this.retired.has(source)||!entry.projectFiles||root.stopped||state.stopped||state.logicalOwner!==root.task||
+         provenHead(state.result)!==H||state.result?.tests?.testPlanSha256!==sha256||
+         state.result?.testCandidateBinding?.testPlanSha256!==sha256||state.result?.testCandidateBinding?.candidate?.H!==H||
+         fixed?.actions?.test?.payloadSha256!==sha256)
+        throw new Error('formal_project_work_test_source_unverified');
+      const read=async(path:string)=>regular(path).catch(()=>{throw new Error('formal_project_work_test_plan_changed');});
+      const bytes=await read(fixed.path);
+      if(hash(bytes)!==fixed.sha256)throw new Error('formal_project_work_test_plan_changed');
+      const {project}=JSON.parse(bytes.toString()) as {project:ProjectContract};
+      const registered=records.original(source,requestId).workspaceRequest;
+      if(!project.projectFiles||project.generatedDirectories.length||registered.testPlanSha256!==sha256||
+         project.testPlanSha256!==sha256||hash(await read(registered.testPlan))!==sha256||
+         hash(await read(project.testPlan))!==sha256)
+        throw new Error('formal_project_work_test_plan_changed');
+      return {testPlan:project.testPlan,testPlanSha256:sha256,dependencyHash:project.dependencyHash};
+    }finally{q.close();}
+  }
   formalCriteriaCheckpoint(id:string){
     const entry=this.entry(id);
     const read=()=>{
