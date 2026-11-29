@@ -16,6 +16,11 @@ function aiSelect(labelText,items,value,onchange){const label=el('label',labelTe
 const aiProgramName=tool=>({codex:'Codex CLI',claude:'Claude Code CLI',kimi:'Kimi Code CLI',gemini:'Gemini CLI',opencode:'OpenCode'}[tool]||'尚未确定');
 function aiChoiceSummary(role,draft,value){
   if(!draft){
+    if(role==='formal_peer'){
+      const inherited=value.choices?.verifier_impact;
+      if(inherited)return {...aiChoiceSummary('verifier_impact',inherited,value,false),source:'使用本项目影响核实者的选择。常规正式审核需要可用的 Kimi 第二席。'};
+      return {program:'沿用影响核实者',model:'随影响核实者',effort:'随影响核实者',source:'请为影响核实者选择 Kimi，或在此单独指定正式 PR 第二席。'};
+    }
     const fallback=role==='secretary'?value.defaults?.secretary:null;
     if(!fallback)return {program:'由具体任务决定',model:'由具体任务决定',effort:'由具体任务决定',source:role==='secretary'?'尚未配置项目秘书入口。':'来源：启动该任务时使用其已有执行计划。本页尚未选择具体任务，不显示一个推测的统一默认值。'};
     return {program:aiProgramName(fallback.tool),path:fallback.path,model:fallback.observed?.model||'程序未回报，请检测本机 AI',effort:fallback.observed?.effort||'程序未回报，发送前由程序决定',source:'来源：本机项目秘书启动配置；模型与强度'+(fallback.observedAt?'最近检测于 '+date(fallback.observedAt):'尚未检测')+'。默认值可随程序配置改变，每次实际运行另存原记录。'};
@@ -26,6 +31,7 @@ function aiChoiceSummary(role,draft,value){
 function aiChoicePreview(role,draft,value,dirty){
   const summary=aiChoiceSummary(role,draft,value),box=el('div',null,'ai-choice-preview');box.append(el('strong',dirty?'待保存的选择':'新运行的配置'));
   for(const [label,text] of [['调用程序',summary.program],['模型',summary.model],['推理强度',summary.effort]])box.append(el('p',label+'：'+text,'small'));
+  if(role==='formal_peer'&&value.catalog?.find(p=>p.id===draft?.providerId)?.tool==='codex')box.append(el('p','临时应急 · 同公司不同提示。第一席与第二席分别运行，并保留各自的原始报告。','small'));
   if(summary.path)box.append(el('p',summary.path,'small wrap'));box.append(el('p',summary.source,'small'));return box;
 }
 async function openAIRolePrompt(role){
@@ -123,7 +129,7 @@ function renderAISettings(){
   for(const role of page.value.roles){const saved=page.value.choices[role.id]??null;if(!page.drafts.has(role.id))page.drafts.set(role.id,saved?{...saved}:null);let draft=page.drafts.get(role.id);const card=el('article',null,'panel ai-role-card');append(card,el('h3',role.name),el('p',role.description,'small'));
     card.append(el('p',role.entry,'small'),el('p',role.interaction,'small'));const entry=el('button','打开'+role.name+'的使用入口','outline');entry.type='button';entry.onclick=()=>enterView(role.view);const prompt=el('button','查看'+role.name+'的角色提示词','outline');prompt.type='button';prompt.onclick=()=>openAIRolePrompt(role);card.append(entry,prompt);
     const provider=providers.find(p=>p.id===draft?.providerId),models=provider?.models||[],model=models.find(m=>m.id===draft?.model);const change=v=>{if(!page.dirty.has(role.id))page.draftRevisions.set(role.id,page.value.revision);page.dirty.add(role.id);page.drafts.set(role.id,v);render();};
-    const providerOptions=[{value:'',label:'使用默认配置'},...providers.map(p=>({value:p.id,label:aiProgramName(p.tool)+(p.path?' · '+p.path:'')+(p.installed===false?'（未安装）':!p.available?'（尚不可用）':!p.capabilities[role.need]?'（当前未接入所需接口）':''),disabled:!p.available||!p.capabilities[role.need]||role.id==='implementer'&&p.tool!=='codex'}))];if(draft&&!provider)providerOptions.push({value:draft.providerId,label:'原选择已不在当前检测结果中',disabled:true});
+    const providerOptions=[{value:'',label:role.id==='formal_peer'?'沿用影响核实者（常规跨公司）':'使用默认配置'},...providers.map(p=>({value:p.id,label:aiProgramName(p.tool)+(p.path?' · '+p.path:'')+(p.installed===false?'（未安装）':!p.available?'（尚不可用）':!p.capabilities[role.need]?'（当前未接入所需接口）':''),disabled:!p.available||!p.capabilities[role.need]||role.id==='implementer'&&p.tool!=='codex'}))];if(draft&&!provider)providerOptions.push({value:draft.providerId,label:'原选择已不在当前检测结果中',disabled:true});
     const form=el('div',null,'ai-role-fields');form.append(aiSelect(role.name+' · 调用程序',providerOptions,draft?.providerId||'',id=>{const p=providers.find(p=>p.id===id),m=p?.models.find(m=>m.id===p.defaults?.model)||p?.models.find(m=>m.isDefault)||p?.models[0];change(p&&m?{providerId:p.id,model:m.id,effort:null}:null);}));
     if(draft){const options=models.map(m=>({value:m.id,label:m.name+(m.resolvedId?' · '+m.resolvedId:'')}));if(!model)options.unshift({value:draft.model,label:draft.model+'（当前不可用）'});form.append(aiSelect(role.name+' · 模型',options,draft.model,id=>change({...draft,model:id,effort:null})));
       const efforts=[{value:'',label:'使用程序默认'},...(model?.efforts||[]).map(e=>({value:e,label:e}))];if(draft.effort&&!efforts.some(e=>e.value===draft.effort))efforts.push({value:draft.effort,label:draft.effort+'（当前不支持）'});form.append(aiSelect(role.name+' · 推理强度',efforts,draft.effort||'',value=>change({...draft,effort:value||null})));

@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hash} from '../../src/snapshot.js';
 import {parseAIModels,requireModelChoice,codexModelList,type AIProvider} from '../../src/ai-catalog.js';
-import {AISettings,withAIPreferences,currentAIChoice,participantWithAI} from '../../src/ai-settings.js';
+import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,participantWithAI} from '../../src/ai-settings.js';
 import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice,recordedCodexTurnChoice,claudeChoiceArgs} from '../../src/ai-execution.js';
 import {captureImplementationAI,parseImplementationAI,implementationChoice} from '../../src/implementation-ai.js';
 import {setup as receiverFixture} from '../w3/receiver-fixture.js';
@@ -277,4 +277,40 @@ test('implementer is a distinct Codex setting; frozen project selection does not
  assert.throws(()=>parseImplementationAI({...frozen,roles:{implementer:{...frozen.roles.implementer!,tool:'claude'}}}),/implementer_codex/);
  assert.throws(()=>implementationChoice(request,{implementationAI:settings.snapshot(scope())}),/original_model_changed/);
  assert.equal(implementationChoice({},{}),undefined);
+});
+
+test('formal peer has a project-scoped override, explicit revert and an independent impact prompt',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-formal-peer-settings-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const entries=(['codex','kimi','claude'] as const).map(tool=>({tool,path:join(root,tool)}));
+  for(const entry of entries)await writeFile(entry.path,'#!/bin/sh\nexit 0\n',{mode:0o700});
+  const config={root:join(root,'settings'),configured:entries,disabledMcpServers:[]};
+  const probe=async(tool:AIProgram,path:string,directory:string):Promise<AIProvider>=>({
+    id:tool,tool,path,version:'fixture',available:true,reason:null,authentication:'subscription',
+    models:[{id:'catalog-model',resolvedId:null,name:'Catalog model',description:'',efforts:['max'],defaultEffort:null,isDefault:true}],
+    observedAt:new Date().toISOString(),evidence:directory,
+    capabilities:{readonlyMessages:true,scopedTools:tool==='codex',ownedControl:false,controlledReports:tool==='codex',impactReports:tool!=='codex'}
+  });
+  let settings=await AISettings.open(config,probe);t.after(()=>settings.close());
+  await settings.scan(scope());
+  const selection=(providerId:string)=>({providerId,model:'catalog-model',effort:'max'});
+  const current=()=>withAIPreferences(settings.snapshot(scope()),()=>captureFormalReviewAI(scope().repository.fullName));
+  await settings.change(scope(),{revision:0,role:'verifier_impact',choice:selection('kimi')});
+  assert.equal(current().verifier_impact?.tool,'kimi');
+  await assert.rejects(settings.change(scope(),{revision:1,role:'formal_peer',choice:selection('claude')}),/ai_role_tools_not_supported/);
+  await settings.change(scope(),{revision:1,role:'formal_peer',choice:selection('codex')});
+  const original=current();
+  assert.equal(original.verifier_impact?.role,'formal_peer');
+  assert.equal(original.verifier_impact?.effort,'max');
+  assert.equal(settings.snapshot(scope()).roles.verifier_impact?.tool,'kimi');
+  assert.equal(settings.snapshot(scope(2)).roles.formal_peer,undefined);
+  const prompt=await settings.prompt('formal_peer',scope());
+  const workflow=await readCodingWorkflowRevision(firstCodingWorkflowRevision);
+  assert.equal(prompt.assembly.sha256,workflow.prompt('pr_review_impact').sha256);
+  assert.notEqual(prompt.assembly.sha256,workflow.prompt('pr_review_correctness').sha256);
+  await settings.close();settings=await AISettings.open(config,probe);
+  assert.equal(current().verifier_impact?.tool,'codex');
+  await settings.change(scope(),{revision:2,role:'formal_peer',choice:null});
+  assert.equal(current().verifier_impact?.tool,'kimi');
+  assert.equal(original.verifier_impact?.tool,'codex');
 });
