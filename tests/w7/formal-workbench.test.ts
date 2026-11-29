@@ -2,6 +2,7 @@ import {FormalWorkCriteriaChanged,type FormalCombinationBinding} from '../../src
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm,writeFile,readFile,rename,readdir,realpath} from 'node:fs/promises';
+import {writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {runInNewContext} from 'node:vm';
@@ -775,11 +776,15 @@ for(const http of [false,true])test('formal checks isolate an entry-local wait a
    f.q.formalReviews().finish(parent.operation,{status:'awaiting_publication',fix:{H1:f.live.candidate.H}});
  const read=async(entry:{id:string})=>entry.id===other.id?c.live:a.live;
  const visited:string[]=[];
+ let holdAutomatic:Promise<void>|undefined;
  const prepare=t.mock.method(FormalReviewControls.prototype,'prepare',async function(
-   this:FormalReviewControls,id:string,..._args:unknown[]
+   this:FormalReviewControls,id:string,_request:string,_previous:unknown,explicit:boolean
  ){
    visited.push(id);
-   if(id===a.entry.id)throw new Error('formal_next_verifier_preparation_requires_original_inspection');
+   if(id===a.entry.id){
+     if(!explicit)await holdAutomatic;
+     throw new Error(explicit?'formal_current_candidate_material_not_imported':'formal_next_verifier_preparation_requires_original_inspection');
+   }
    return {...cParent,entry:other.id};
  });
  t.mock.method(FormalReviewControls.prototype,'begin',async()=>cParent);
@@ -790,14 +795,20 @@ for(const http of [false,true])test('formal checks isolate an entry-local wait a
  for(let reopen=0;reopen<2;reopen++){
    if(!http){
     const controls=await FormalReviewControls.load(catalog,hash(bytes),sources,undefined,read);
+    let release!:()=>void;holdAutomatic=new Promise<void>(resolve=>{release=resolve;});
     try{
       visited.length=0;
-      await controls.advance(false);
-      assert.deepEqual(visited,[a.entry.id,other.id]);
+      const automatic=controls.advance(false);
+      await waitFor(async()=>visited.includes(a.entry.id)&&visited.includes(other.id));
+      const manual=controls.advance(true,a.entry.id);
+      assert.deepEqual([...visited].sort(),[a.entry.id,other.id].sort());
+      release();
+      await Promise.all([automatic,manual]);
+      assert.equal(visited.filter(id=>id===a.entry.id).length,2);
       const state=a.q.formalReviews().state(aParent.operation);
-      assert.equal(state.detail.reason,'formal_next_verifier_preparation_requires_original_inspection');
+      assert.equal(state.detail.reason,'formal_current_candidate_material_not_imported');
       assert.equal(state.detail.foregroundChecks,1);
-    }finally{await controls.drain();}
+    }finally{release();holdAutomatic=undefined;await controls.drain();}
     continue;
    }
    const app=await startWorkbench(path,undefined,{formalSourceReader:read});
@@ -2548,7 +2559,8 @@ for(const tamper of [false,true])test('formal peer Codex repair checks the origi
  assert.equal(fix.reviewFixRecord.formalPeer.crossCompany,false);
  assert.equal(fix.sessionId,stages[0]!.returned?.proof.native.sessionId);
  await publishFixtureRepair(t,f,fix);
- await f.controls.advance(true,f.entry.id);
+ await Promise.all([f.controls.advance(false,f.entry.id),f.controls.advance(true,f.entry.id)]);
+ assert.equal(f.q.formalReviews().forEntry(f.entry.id).filter(row=>row.request.previousOperation===prepared.operation).length,1);
  const child=f.q.formalReviews().forEntry(f.entry.id).find(row=>row.request.previousOperation===prepared.operation);
  assert.ok(child);
  const reviewed=await ended(f,child.operation);
@@ -2767,7 +2779,8 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
  await assert.rejects(verifiedFormalWorkTests(saved,proof,fix.H1,revisions),/formal_project_work_test_capture_changed/);
 });
 
-for(const outcome of ['unstarted','published','published with old PASS','published cold retry','published switch after test','published second repair','published revoked','published test debit revoked'] as const)test('historical repair missing its ordinary work test: '+outcome,async t=>{
+for(const outcome of ['unstarted','published','published with old PASS','published cold retry','published before mkdir','published Git retry',
+ 'published switch after test','published second repair','published equivalent original','published different view','published revoked','published test debit revoked'] as const)test('historical repair missing its ordinary work test: '+outcome,async t=>{
  const executor=process.env.TONGXU_TEST_DOCKER_CONFIG?
    JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')) as DockerConfig:undefined;
  const docker=outcome==='unstarted'?undefined:await dockerProtocolFixture(t,executor?.endpoint);
@@ -2775,14 +2788,19 @@ for(const outcome of ['unstarted','published','published with old PASS','publish
  const candidate={...f.live.candidate},catalog=JSON.parse(await readFile(f.catalog,'utf8')),entry=catalog.entries[0];
  const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],actions:['implement','test'],
    projectFiles:true,paths:[],targets:[],resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
- entry.authorization.implement=entry.authorization.test=grant.sha;
- entry.repair.allowedPaths=[];
+ const differentView=outcome==='published different view'||outcome==='published second repair';
+ const shared=outcome==='published equivalent original'||differentView;
+ if(!differentView){
+   entry.authorization.implement=entry.authorization.test=grant.sha;
+   entry.repair.allowedPaths=[];
+ }
  await writeFile(f.catalog,canonical(catalog));
  const plan=JSON.parse(await readFile(entry.repair.testPlan,'utf8'));
  const bytes=canonical({...plan,tools:[{id:'work-acceptance',argv:[plan.executor.node,'--input-type=module','--eval',
    "import {value} from './sample.js';if(value!==4)process.exit(7)"],timeoutMs:10000}]});
- const testPlan=join(f.root,'ordinary-original.json'),testPlanSha256=hash(bytes);
- await writeFile(testPlan,bytes);
+ const testPlan=shared?entry.repair.testPlan:join(f.root,'ordinary-original.json');
+ if(!shared)await writeFile(testPlan,bytes);
+ const testPlanSha256=hash(await readFile(testPlan));
  const target={source:'work-legacy',requestId:'original',task:hash('ordinary task'),operation:randomUUID()};
  const work={id:randomUUID(),account:7,repository:1,nodeId:'R_1',target};
  const issueBodySha256=hash(f.live.issue.body);
@@ -2803,11 +2821,15 @@ for(const outcome of ['unstarted','published','published with old PASS','publish
  f.controls=await open();
  // Build a real old request and its native/SQL records using the old
  // same-Issue plan selection rule. Restore the current gates before reading it.
- const legacyCheck=t.mock.method(FormalReviewControls.prototype as any,'checkWorkTest',async()=>({test:null,check:()=>{}}));
- const legacyBind=t.mock.method(FormalReviews.prototype as any,'bindChangedReviewInputs',()=>{});
+ const legacyCheck=shared?undefined:t.mock.method(FormalReviewControls.prototype as any,'checkWorkTest',async()=>({test:null,check:()=>{}}));
+ const legacyBind=shared?undefined:t.mock.method(FormalReviews.prototype as any,'bindChangedReviewInputs',()=>{});
+ const commitFix=QueueFormalRoundHost.prototype.commitFix;
+ const legacyFix=shared?t.mock.method(QueueFormalRoundHost.prototype,'commitFix',function(this:QueueFormalRoundHost,...args:Parameters<typeof commitFix>){
+   return commitFix.apply(this,[args[0],args[1],{workTest:null,supplement:args[2]?.supplement??null}]);
+ }):undefined;
  const first=await f.controls.prepare(f.entry.id,'legacy-without-plan',undefined,true,candidate,work,binding);
  const records=f.q.formalReviews(),legacyRequest=records.state(first.operation).request;
- assert.equal(legacyRequest.projectWorkTest,undefined);
+ assert.equal(legacyRequest.projectWorkTest?.testPlanSha256,shared?testPlanSha256:undefined);
  let oldReview:string|undefined;
  if(outcome!=='unstarted'){
    await f.controls.begin(f.entry.id,first.operation);
@@ -2820,11 +2842,12 @@ for(const outcome of ['unstarted','published','published with old PASS','publish
      const legacyParent={...previous,request:{...previous.request,projectWorkTest:{testPlan,testPlanSha256,dependencyHash:null}}};
      const child=await f.controls.prepare(f.entry.id,'legacy-published-review',legacyParent);
      await f.controls.begin(f.entry.id,child.operation);
-     assert.equal((await ended(f,child.operation)).phase,'pass');
+   assert.equal((await ended(f,child.operation)).phase,'needs_evidence');
+   assert.equal(records.state(child.operation).terminal.result.status,'pass');
      oldReview=child.operation;
    }
  }
- legacyBind.mock.restore();legacyCheck.mock.restore();
+ legacyBind?.mock.restore();legacyCheck?.mock.restore();legacyFix?.mock.restore();
  await f.controls.drain();
  f.controls=await open();
  const before=await f.calls();
@@ -2852,6 +2875,30 @@ for(const outcome of ['unstarted','published','published with old PASS','publish
  const historicalFix=records.state(first.operation).terminal.result.fix;
  assert.equal(historicalFix.reviewFixRecord.projectWorkVerification,undefined);
  const publication=oldReview?undefined:await publishFixtureRepair(t,f,historicalFix);
+ if(differentView){
+   // The old scoped repair tested the Git work directory. The current
+   // ordinary obligation uses a Git-free checkout of the published commit.
+   entry.authorization.implement=entry.authorization.test=grant.sha;
+   entry.repair.allowedPaths=[];
+   await writeFile(f.catalog,canonical(catalog));
+   await f.controls.drain();f.controls=await open();
+ }
+ if(outcome==='published equivalent original'){
+   const starts=(await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length;
+   await f.controls.advance(false,f.entry.id);
+   const next=records.forEntry(f.entry.id).find(row=>row.request.previousOperation===first.operation);
+   assert.ok(next?.request.projectWorkVerification?.independent);
+   assert.equal(next.request.projectWorkVerification.binding.candidate.H,historicalFix.H1);
+   assert.equal(next.request.historicalWorkRevalidation,undefined);
+   assert.equal((await ended(f,next.operation)).phase,'pass');
+   assert.equal((await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length,starts);
+   await f.controls.drain();f.controls=await open();
+   assert.equal((await f.controls.report(f.entry.id,next.operation)).phase,'pass');
+   await writeFile(join(next.request.projectWorkVerification.directory,'tool-0','stdout'),'damaged original');
+   assert.equal((await f.controls.report(f.entry.id,next.operation)).phase,'needs_evidence');
+   assert.deepEqual(records.state(first.operation).terminal.result.fix,historicalFix);
+   return;
+ }
  // Background polling must not launch this corrective admission.
  await f.controls.advance(false,f.entry.id);
  assert.equal(records.forEntry(f.entry.id).length,oldReview?2:1);
@@ -2863,37 +2910,49 @@ for(const outcome of ['unstarted','published','published with old PASS','publish
  assert.equal(state.request.candidate.H,historicalFix.H1);
  assert.equal(state.request.projectWorkVerification,undefined);
  assert.equal((await start()).operation,fresh.operation);
- if(outcome==='published cold retry'){
-   await docker!.set({observeUnavailable:true});
+ if(outcome==='published cold retry'||outcome==='published before mkdir'||outcome==='published Git retry'){
+   const observerFailure=outcome==='published cold retry',beforeMkdir=outcome==='published before mkdir';
+   if(observerFailure)await docker!.set({observeUnavailable:true});
    const progress=FormalReviews.prototype.progress;
-   // Reproduce the originals from the prior host, which recorded only Docker's read-only observations.
    const oldProgress=t.mock.method(FormalReviews.prototype,'progress',function(this:FormalReviews,id:string,phase:string,detail:Record<string,any>){
-     if(phase!=='historical_work_test_observation_failed')return progress.call(this,id,phase,detail);
+     if(observerFailure&&phase==='historical_work_test_observation_failed')return;
+     progress.call(this,id,phase,detail);
+     if(beforeMkdir&&phase==='historical_work_test_attempt')throw new Error('fixture_interrupted_after_attempt');
+     if(outcome==='published Git retry'&&phase==='historical_work_test_git_intent')
+       writeFileSync(join(detail.directory,'work','.git'),'invalid gitdir');
    });
    await f.controls.begin(f.entry.id,fresh.operation);
    const failed=await ended(f,fresh.operation);
    oldProgress.mock.restore();
-   assert.equal(failed.detail.reason,'docker_existing_runtime_unavailable');
+   assert.equal(failed.detail.reason,observerFailure?'docker_existing_runtime_unavailable':beforeMkdir?'fixture_interrupted_after_attempt':'git_mutation_incomplete');
    assert.equal(records.stage(fresh.operation,'round-2/test-1').dispatched,false);
    const previous=join(state.request.directory,'historical-work','registered-test'),progressFile=join(previous,'test-progress.json');
-   const originalProgress=await readFile(progressFile);
+   const originalProgress=beforeMkdir?null:await readFile(progressFile);
    const starts=(await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length;
-   await docker!.set({observeUnavailable:false});
+   if(observerFailure)await docker!.set({observeUnavailable:false});
    await f.controls.drain();
    f.controls=await open();
-   const probe=join(previous,'runtime','probe');
-   await mkdir(probe);
-   await writeFile(join(probe,'execution.json'),'{}');
-   await f.controls.begin(f.entry.id,fresh.operation);
-   assert.equal((await ended(f,fresh.operation)).detail.reason,'formal_historical_work_test_start_unknown');
-   assert.equal((await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length,starts);
-   await rm(probe,{recursive:true});
+   if(beforeMkdir)assert.equal(await exists(previous),false);
+   else{
+     const probe=join(previous,'runtime','probe');
+     if(observerFailure){await mkdir(probe);await writeFile(join(probe,'execution.json'),'{}');}
+     else{
+       const exit=JSON.parse(await readFile(join(previous,'git-setup-0','exit.json'),'utf8'));
+       assert.ok(Number.isInteger(exit.code)&&exit.code!==0);
+       await rename(previous,previous+'-hidden');
+     }
+     await f.controls.begin(f.entry.id,fresh.operation);
+     assert.equal((await ended(f,fresh.operation)).detail.reason,'formal_historical_work_test_start_unknown');
+     assert.equal((await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length,starts);
+     if(observerFailure)await rm(probe,{recursive:true});
+     else await rename(previous+'-hidden',previous);
+   }
    await f.controls.begin(f.entry.id,fresh.operation);
    assert.equal((await ended(f,fresh.operation)).phase,'pass');
    const tested=records.stage(fresh.operation,'round-2/test-1').returned!.result;
    assert.notEqual(tested.directory,previous);
    assert.equal(tested.binding.candidate.H,historicalFix.H1);
-   assert.deepEqual(await readFile(progressFile),originalProgress);
+   if(originalProgress)assert.deepEqual(await readFile(progressFile),originalProgress);
    assert.equal((await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length,starts+2);
    return;
  }

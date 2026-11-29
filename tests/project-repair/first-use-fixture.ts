@@ -14,6 +14,7 @@ import {syncBuiltinESMExports} from 'node:module';
 import {randomUUID} from 'node:crypto';
 import {additionalFixture} from '../w7/additional-cli-fixture.js';
 import {startWorkbench} from '../../src/workbench.js';
+import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {ProjectChat,type ProjectChatScope} from '../../src/project-chat.js';
 import type {GitHubReaderFactory} from '../../src/github-projects.js';
 import {canonical} from '../../src/comparison.js';
@@ -2010,8 +2011,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        await sourceTick(formal.store);
        formal.live.candidate.H=fix.H1;
        formal.live.observation=await readEventSource(remote.profile,formal.live.candidate.pr,join(remote.root,'ordinary-joined-'+fix.H1));
-       const check=await post(formalRoute+'/check',{});
-       assert.equal(check.status,200,JSON.stringify(check.value));
+       const advance=FormalReviewControls.prototype.advance;
+       const overlap=publishedRecovery==='first-input'?t.mock.method(FormalReviewControls.prototype,'advance',function(this:FormalReviewControls,explicit=true,id?:string){
+         if(!explicit||!id)return advance.call(this,explicit,id);
+         return Promise.all([advance.call(this,false,id),advance.call(this,true,id)]).then(()=>{});
+       }):undefined;
+       try{
+         const check=await post(formalRoute+'/check',{});
+         assert.equal(check.status,200,JSON.stringify(check.value));
+       }finally{overlap?.mock.restore();}
      };
      const formalSuccessor=async(operation:string)=>(await get('/api/formal-review')).value.entries[0]?.requests.find((review:any)=>review.previousOperation===operation);
      await publishRepair(firstRepair);

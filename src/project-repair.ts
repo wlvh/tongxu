@@ -189,9 +189,11 @@ export async function prepareProjectRepair(configPath: string, requestPath: stri
   }
 }
 
+type ProjectTestPreparation={startGit:(directory:string,effect:()=>void)=>void;requestRuntime:()=>void};
+
 /** Run unchanged registered tools against a disposable exact Git input. The
  * writable repair workspace and all trusted controller records stay unmounted. */
-export async function testProject(workspace: string, directory: string, p: ProjectContract,startGate?:DockerStartGate) {
+export async function testProject(workspace: string, directory: string, p: ProjectContract,startGate?:DockerStartGate,preparation?:ProjectTestPreparation) {
   const fixed = await projectTestPlan(p), current = await tree(workspace, true), inputHash = treeHash(current);
   const sourceHead = await git(workspace, ['rev-parse', 'HEAD']), sourceHeadTree = await git(workspace, ['rev-parse', sourceHead + '^{tree}']);
   if (fixed.dependencies && Object.keys(current).some(path => path === 'node_modules' || path.startsWith('node_modules/'))) throw new Error('project_dependency_overlaps_source');
@@ -200,7 +202,10 @@ export async function testProject(workspace: string, directory: string, p: Proje
   save(join(directory, 'test-progress.json'), { phase: 'preparing_input' });
   await mkdir(work, { mode: 0o700 }); await mkdir(output, { mode: 0o700 });
   let setupIndex = 0;
-  const setupGit = (args: string[]) => mutateGit(work, args, join(directory, 'git-setup-' + setupIndex++));
+  const setupGit = (args: string[]) => {
+    const capture=join(directory,'git-setup-'+setupIndex++);
+    return mutateGit(work,args,capture,preparation?(effect=>preparation.startGit(capture,effect)):undefined);
+  };
   await setupGit(['init', '--template=']);
   await selectMaterialView(work,p,setupGit);
   await setupGit(['fetch', '--no-tags', '--no-recurse-submodules', workspace, await git(workspace, ['rev-parse', 'HEAD'])]);
@@ -285,6 +290,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
     if(treeHash(await tree(executionWork,true))!==inputHash)throw new Error('project_test_material_copy_changed');
   }
   save(join(directory, 'test-progress.json'), { phase: 'runtime_requested' });
+  preparation?.requestRuntime();
   const runtime = await DockerRuntime.prepare(fixed.plan.executor, join(directory, 'runtime'),startGate), tools = [];
   let executionHealthy = true;
   for (const [index, tool] of fixed.plan.tools.entries()) {

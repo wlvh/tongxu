@@ -29,6 +29,11 @@ export function missingHistoricalWorkTest(request:Record<string,any>,criteria:Wo
     criteria.requirements.requirementSha256===hash(request.material.issue.body)&&needsFormalWorkTest(criteria,request.project.testPlanSha256);
 }
 
+export function mayRevalidatePublishedWorkTest(request:Record<string,any>,criteria:WorkIntegrationCriteria|undefined,proof?:FormalWorkVerification){
+  return !!criteria&&!!request.workflowReview&&!proof&&
+    (!request.projectWorkTest||request.projectWorkTest.testPlanSha256===criteria.testPlanSha256);
+}
+
 export function formalWorkReplacements(revisions:AdoptedRepairRevision[]){
   return [...new Set(revisions.flatMap(({revision})=>revision.validation.replaces?.map(change=>change.ref)??[]))];
 }

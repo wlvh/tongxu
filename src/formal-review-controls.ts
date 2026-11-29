@@ -31,7 +31,7 @@ import type {EndedRepairSupplement,PublishedRepairPredecessor,PublishedRepairSte
 import {changedFormalPeer,conflictingFormalRepair} from './formal-review-store.js';
 import {readFailedValidationTests} from './implementation-validation.js';
 import {bindProjectTestToCandidate,projectModelTestResult} from './project-repair.js';
-import {assertFormalTestPlan,checkFormalWorkTests,formalWorkReplacements,historicalWorkOriginals,missingHistoricalWorkTest,needsFormalWorkTest,verifiedFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
+import {assertFormalTestPlan,checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,formalWorkReplacements,historicalWorkOriginals,mayRevalidatePublishedWorkTest,missingHistoricalWorkTest,needsFormalWorkTest,verifiedFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
 import {closedFormalCodexPeer,formalPeerNative,formalPeerSelection,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 type Row=Record<string,any>;
 type Source={id:string;store:string;item:string};
@@ -73,6 +73,7 @@ const automaticCheckLimit=360;
  * arbitrary paths. Reads never launch roles or resume an unknown native turn. */
 export class FormalReviewControls{
  private active=new Map<string,Promise<unknown>>();private hosts=new Map<string,QueueFormalRoundHost>();private accepting=true;private timer?:ReturnType<typeof setTimeout>;private checking?:Promise<void>;
+ private advances=new Map<string,Promise<void>>();
  private automaticChecks=new Map<string,number>();
  private scheduleForegroundCheck(check:()=>void){return setTimeout(check,10000);}
  start(){
@@ -141,11 +142,12 @@ export class FormalReviewControls{
   return {proof,check,operation:source.operation as string};
  }
  private async currentView(q:QueueStore,s:Row){
-  if(s.terminal?.result.status==='pass'&&s.request.previousOperation&&s.request.projectWorkTest){
+  if(s.terminal?.result.status==='pass'&&s.request.previousOperation){
    try{
     if(s.request.historicalWorkRevalidation)await this.verifyHistoricalWork(q,s);
-    else await verifiedFormalWorkTests(s.request.projectWorkTest,s.request.projectWorkVerification,s.request.candidate.H,
+    else if(s.request.projectWorkTest)await verifiedFormalWorkTests(s.request.projectWorkTest,s.request.projectWorkVerification,s.request.candidate.H,
      s.request.material.sourceEvidence?.adoptedProjectSupplements,undefined,s.request.project);
+    else if(formalWorkCriteria(await this.combination(q,s)))throw new Error('formal_project_work_test_capture_changed');
    }
    catch{return {...s,terminal:{result:{...s.terminal.result,status:'needs_evidence',recordedStatus:'pass',reason:'formal_project_work_test_capture_changed'}}};}
   }
@@ -436,18 +438,20 @@ export class FormalReviewControls{
    const testPlan=join(fix.workspace,'..','test-plan.json'),testPlans=[{path:testPlan,sha256:s.request.project.testPlanSha256}];
    const revisions=(material.sourceEvidence?.adoptedProjectSupplements??[]) as AdoptedRepairRevision[];
    let revalidated:FormalWorkVerification|undefined;
+   const criteria=formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination);
+   const workTest=successor.request.projectWorkTest as FormalWorkTest|undefined;
+   if(workTest&&(criteria?.testPlanSha256!==workTest.testPlanSha256||
+      s.request.projectWorkTest&&canonical(s.request.projectWorkTest)!==canonical(workTest)))
+     throw new Error('formal_repair_supplement_evidence_missing');
    if(successor.request.historicalWorkRevalidation){
-     if(!missingHistoricalWorkTest(s.request,formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination))||
-        !successor.request.projectWorkTest)
+     if(!mayRevalidatePublishedWorkTest(s.request,criteria,fix.reviewFixRecord.projectWorkVerification)||!workTest)
        throw new Error('formal_repair_supplement_evidence_missing');
      revalidated=(await this.verifyHistoricalWork(q,successor))?.proof;
-   }else if(s.request.projectWorkTest){
-     const workTest=s.request.projectWorkTest as FormalWorkTest;
-     const proof=await verifiedFormalWorkTests(workTest,fix.reviewFixRecord.projectWorkVerification,H,revisions,fix.workspace,s.request.project);
-     if(canonical(workTest)!==canonical(successor.request.projectWorkTest)||
-        canonical(proof)!==canonical(successor.request.projectWorkVerification))
+   }else if(workTest){
+     const proof=await this.publishedWorkVerification(s,workTest,H,revisions);
+     if(canonical(proof)!==canonical(successor.request.projectWorkVerification))
        throw new Error('formal_repair_supplement_evidence_missing');
-   }else if(needsFormalWorkTest(formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination),s.request.project.testPlanSha256)){
+   }else if(criteria){
      throw new Error('formal_repair_supplement_evidence_missing');
    }
    if(verification){
@@ -686,6 +690,31 @@ export class FormalReviewControls{
      throw new Error('formal_fixed_supplement_test_capture_changed');
    return {supplementVerification,adopted};
  }
+ private async publishedWorkVerification(published:Row,work:FormalWorkTest,H:string,revisions:AdoptedRepairRevision[]){
+   const fix=published.terminal?.result.fix,record=fix.reviewFixRecord;
+   const recorded=record.projectWorkVerification as FormalWorkVerification|undefined;
+   if(recorded)return verifiedFormalWorkTests(work,recorded,H,revisions,fix.workspace,published.request.project);
+   const root=join(fix.workspace,'..');
+   const {test}=await effectiveFormalWorkTest(work,revisions,root);
+   if(!test||work.testPlanSha256!==published.request.project.testPlanSha256||!published.request.project.projectFiles)return undefined;
+   const call=record.independentTestCallId;
+   if(call!==undefined&&(typeof call!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(call)))
+     throw new Error('formal_project_work_test_capture_changed');
+   const saved=JSON.parse((await regular(join(root,'plan.json'))).toString());
+   const plan={workspace:fix.workspace,candidate:saved.candidate,project:saved.project};
+   if(fix.H1!==H||record.H2!==H||saved.workspace!==fix.workspace||
+      canonical(plan.project?.sourceCandidate)!==canonical(published.request.project.candidate)||
+      plan.project.testPlan!==join(root,'test-plan.json')||plan.project.testPlanSha256!==published.request.project.testPlanSha256||
+      hash(canonical(record))!==fix.recordSha256||canonical(record.testCandidateBinding)!==canonical(fix.testCandidateBinding))
+     throw new Error('formal_project_work_test_capture_changed');
+   const directory=join(root,'operation','tests',call===undefined?'formal-final':'tool-'+call);
+   const result=await equivalentFormalWorkExecution(work,{plan,directory});
+   if(!result)return undefined;
+   const proof={directory,plan,tests:projectModelTestResult(result),binding:fix.testCandidateBinding,independent:true as const};
+   if(canonical(proof.tests)!==canonical(fix.tested)||canonical(proof.tests)!==canonical(record.registeredTests))
+     throw new Error('formal_project_work_test_capture_changed');
+   return verifiedFormalWorkTests(work,proof,H,revisions,fix.workspace,published.request.project);
+ }
  async prepare(id:string,requestId:string,previous?:Row,explicit=true,expected?:FormalSource['candidate'],requestedWork?:FormalProjectWork,requestedCombination?:FormalCombinationBinding|null,workflowRevision?:string){
   if(!this.accepting||!messageId(requestId))throw new Error('formal_request_invalid');await this.catalog();const {entry,source}=this.entry(id),q=await QueueStore.open(source.store);
   const checkCandidate=(candidate:FormalFrozenRequest['candidate']|FormalSource['candidate'])=>{
@@ -721,21 +750,24 @@ export class FormalReviewControls{
    if(inherited!==undefined&&requestedCombination!==undefined&&canonical(inherited)!==canonical(requestedCombination))throw new Error('formal_original_project_work_changed');
    const projectCombination=inherited!==undefined?inherited:requestedCombination;
    const criteria=formalWorkCriteria(projectCombination);
-   const historicalWorkRevalidation=!!published&&missingHistoricalWorkTest(published.request,criteria);
-   if(historicalWorkRevalidation&&(!explicit||published.request.project.testPlanSha256!==entry.repair.testPlanSha256))
-    throw new Error('formal_historical_work_test_explicit_required');
    let projectWorkTest:FormalWorkTest|null=null;
    if(projectCombination){
     const {source,H}=projectCombination;
     if(source.repository!==live.candidate.repository||source.B!==live.candidate.B||source.target!==live.candidate.target||
        !inherited&&H!==live.candidate.H)throw new Error('formal_original_project_work_changed');
     ({test:projectWorkTest}=await this.checkWorkTest(projectCombination,entry.repair,
-      published&&!historicalWorkRevalidation?published.request.projectWorkTest??null:undefined,undefined,dual));
+      published?.request.projectWorkTest??undefined,undefined,dual));
    }
    const fixed=published?.terminal?.result.fix;
    const {supplementVerification,adopted:adoptedSupplements}=await this.repairedSupplementEvidence(records,published);
-   const projectWorkVerification=published&&projectWorkTest&&!historicalWorkRevalidation?
-     await verifiedFormalWorkTests(projectWorkTest,fixed?.reviewFixRecord?.projectWorkVerification,live.candidate.H,adoptedSupplements,fixed.workspace,published.request.project):undefined;
+   const projectWorkVerification=published&&projectWorkTest?
+     await this.publishedWorkVerification(published,projectWorkTest,live.candidate.H,adoptedSupplements):undefined;
+   const outstanding=published&&projectWorkTest&&!projectWorkVerification&&
+     (await effectiveFormalWorkTest(projectWorkTest,adoptedSupplements,join(fixed.workspace,'..'))).test;
+   const historicalWorkRevalidation=!!outstanding;
+   if(historicalWorkRevalidation&&(!explicit||published.request.project.testPlanSha256!==entry.repair.testPlanSha256||
+      !mayRevalidatePublishedWorkTest(published.request,criteria,fixed.reviewFixRecord.projectWorkVerification)))
+    throw new Error('formal_historical_work_test_explicit_required');
    const dualSelections=dual?preferences():null;
    const peerMode=dualSelections?selectFormalPeerMode(dualSelections.verifier_impact):undefined;
    if(dualSelections?.reviewer&&dualSelections.reviewer.tool!=='codex')throw new Error('ai_selected_provider_not_supported_by_operation');
@@ -1038,16 +1070,28 @@ export class FormalReviewControls{
  async advance(explicit=true,id?:string){
   if(!this.accepting)return;
   const entries=id===undefined?this.entries:[this.entry(id)];
-  for(const {entry,source} of entries){
+  await Promise.all(entries.map(async({entry,source})=>{
+   const prior=this.advances.get(entry.id);
+   if(prior&&!explicit)return;
+   const next=(prior??Promise.resolve()).catch(()=>{}).then(async()=>{
+    if(!this.accepting)return;
+    await this.advanceEntry(entry,source,explicit);
+   });
+   this.advances.set(entry.id,next);
+   try{await next;}finally{if(this.advances.get(entry.id)===next)this.advances.delete(entry.id);}
+  }));
+ }
+ private async advanceEntry(entry:FormalEntry,source:Source,explicit:boolean){
    let previous:Row[];
    try{
     const q=await QueueStore.open(source.store);
     try{previous=q.formalReviews().forEntry(entry.id,true);}finally{q.close();}
-   }catch(error){if(explicit)throw error;continue;}
+   }catch(error){if(explicit)throw error;return;}
    for(const old of previous.filter(s=>!s.stopped&&s.terminal?.result.status==='awaiting_publication'&&
      !previous.some(n=>n.request.previousOperation===s.operation&&
        (!n.request.candidateMaterialOnly||(n.terminal?.result.status==='closed_unstarted'?
          !explicit||n.terminal.result.superseded||n.terminal.result.stale?.materialPacket!==n.packet:n.candidateCancelling))))){
+    if(!this.accepting)return;
     if(!explicit){
      const used=this.automaticChecks.get(old.operation)??0;
      if(used>=automaticCheckLimit)continue;
@@ -1055,9 +1099,10 @@ export class FormalReviewControls{
     }
     try{
      const live=await this.read(entry,source);
+     if(!this.accepting)return;
      if(live.candidate.H!==old.terminal.result.fix.H1||live.candidate.B!==old.request.candidate.B||live.candidate.target!==old.request.candidate.target)continue;
      const next=await this.prepare(entry.id,old.request.id,old,explicit);
-     await this.begin(entry.id,next.operation);
+     if(this.accepting)await this.begin(entry.id,next.operation);
     }catch(error){
      try{
       const q=await QueueStore.open(source.store);
@@ -1066,7 +1111,6 @@ export class FormalReviewControls{
      if(explicit&&!['formal_current_candidate_material_not_imported','formal_new_candidate_requires_new_admission'].includes((error as Error).message))throw error;
     }
    }
-  }
  }
- async drain(){this.accepting=false;if(this.timer)clearTimeout(this.timer);this.timer=undefined;await this.checking;await Promise.allSettled(this.active.values());for(const host of this.hosts.values()){await Promise.allSettled([host.ownedFact()?.session.close(),host.closeDual()]);host.releaseFact();host.q.close();}this.hosts.clear();}
+ async drain(){this.accepting=false;if(this.timer)clearTimeout(this.timer);this.timer=undefined;await this.checking;await Promise.allSettled(this.advances.values());await Promise.allSettled(this.active.values());for(const host of this.hosts.values()){await Promise.allSettled([host.ownedFact()?.session.close(),host.closeDual()]);host.releaseFact();host.q.close();}this.hosts.clear();}
 }

@@ -6,7 +6,7 @@ import {eventMaterialHash,materialProjection,requireEventSource,interpretEventSo
 import {packetSourceMaterial,storedEventMaterial} from './event-gates.js';
 import type {EventProfile} from './event-contract.js';
 import {formalReviewResourceKey} from './formal-review-format.js';
-import {missingHistoricalWorkTest,needsFormalWorkTest} from './formal-project-work-tests.js';
+import {mayRevalidatePublishedWorkTest,missingHistoricalWorkTest,needsFormalWorkTest} from './formal-project-work-tests.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
@@ -191,7 +191,8 @@ export class FormalReviews{
     const changedCriteria=criteria&&canonical(prior?.criteria??prior?.source.criteria??null)!==canonical(criteria);
     const oldBinding=prior??old.recoveredProjectCombination,oldCriteria=oldBinding?.criteria??oldBinding?.source.criteria;
     const historical=explicit&&request.historicalWorkRevalidation===true&&result?.status==='pass'&&old.resourcesSettled&&
-      old.request.previousOperation===request.previousOperation&&missingHistoricalWorkTest(old.request,oldCriteria)&&!old.stopped;
+      old.request.previousOperation===request.previousOperation&&!old.request.historicalWorkRevalidation&&!old.stopped&&
+      mayRevalidatePublishedWorkTest(old.request,oldCriteria,old.request.projectWorkVerification);
     const missingClosedPlan=closed&&result.reason==='formal_project_work_test_binding_missing'&&request.projectWorkTest&&
       canonical(oldCriteria)===canonical(criteria);
     if(old.request.entry!==request.entry||old.request.candidateMaterialOnly||
@@ -234,7 +235,8 @@ export class FormalReviews{
     if(request.historicalWorkRevalidation!==undefined){
       const old=this.state(request.previousOperation),binding=request.projectCombination,oldBinding=old.request.projectCombination??old.recoveredProjectCombination;
       if(request.historicalWorkRevalidation!==true||!explicit||request.candidateMaterialOnly||!request.workflowReview||!request.projectWorkTest||
-         !binding||canonical(binding)!==canonical(oldBinding)||!missingHistoricalWorkTest(old.request,binding.criteria??binding.source.criteria)||
+         !binding||canonical(binding)!==canonical(oldBinding)||
+         !mayRevalidatePublishedWorkTest(old.request,binding.criteria??binding.source.criteria,old.terminal?.result.fix?.reviewFixRecord?.projectWorkVerification)||
          old.stopped||old.terminal?.result.status!=='awaiting_publication'||old.terminal.result.fix.H1!==request.candidate.H||
          old.request.candidate.B!==request.candidate.B||old.request.candidate.target!==request.candidate.target||
          old.request.project.testPlanSha256!==request.project.testPlanSha256)

@@ -4,6 +4,7 @@ import {assertRepairNotRevoked,readRejectedFormalReview,type BoundedCodexSession
 import type {ExtraCliSession} from './additional-cli.js';
 import {checkCapture} from './live-process.js';
 import {mkdir,writeFile} from 'node:fs/promises';
+import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {canonical} from './comparison.js';
@@ -368,27 +369,44 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     project:{...saved.project!,...effective.test,generatedDirectories:[],projectFiles:true as const}};
   const records=this.records(),initial=join(root,'registered-test');
   const attempts=records.progressHistory(this.operation,'historical_work_test_attempt');
-  let directory=(attempts.at(-1)?.directory??initial) as string;
+  const last=attempts.at(-1);
+  let directory=(last?.directory??initial) as string;
+  const binding=()=>({directory,workspace:plan.workspace,stage:stage.key,planSha256:plan.project.testPlanSha256});
   const assertCandidate=async()=>{
    if(saved.candidate.H!==request.candidate.H||await git(plan.workspace,['rev-parse','HEAD'])!==request.candidate.H||
-      await git(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored']))
+      await git(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored'])||
+      await exists(join(plan.workspace,'.git','tongxu-writer.json')))
     throw new Error('formal_historical_work_test_candidate_changed');
   };
   await assertCandidate();
   if(!previous?.dispatched){
-   if(await exists(directory)){
+   if(last||await exists(directory)){
+    if(last?.preparation&&canonical(last.preparation)!==canonical(binding()))throw new Error('formal_historical_work_test_start_unknown');
+    const events=(kind:string)=>records.progressHistory(this.operation,kind).filter(event=>event.directory===directory);
+    const git=events('historical_work_test_git_intent'),runtime=events('historical_work_test_runtime_intent');
+    if([...git,...runtime].some(event=>canonical(event.preparation)!==canonical(binding()))||runtime.length>1)
+      throw new Error('formal_historical_work_test_start_unknown');
+    const preparation=last?.preparation?{binding:last.preparation,git:git.map(({capture,launchSha256})=>({capture,launchSha256})),runtimeRequested:!!runtime.length}:undefined;
     const observationFailed=records.progressHistory(this.operation,'historical_work_test_observation_failed')
       .some(attempt=>attempt.directory===directory);
-    const evidence=await proveUnstartedHistoricalWork(directory,plan.workspace,plan.project,observationFailed)
+    const prove=()=>proveUnstartedHistoricalWork(directory,plan.workspace,plan.project,observationFailed,preparation)
       .catch(error=>{throw new Error('formal_historical_work_test_start_unknown',{cause:error});});
+    const evidence=await prove();
     await this.refresh(stage);
+    if(canonical([...evidence.keys()])!==canonical([...(await prove()).keys()]))throw new Error('formal_historical_work_test_start_unknown');
     const evidenceSha256=records.retainEvidence(this.operation,evidence);
     const next=join(root,'registered-test-after-'+hash(canonical([directory,evidenceSha256])).slice(0,24));
     if(await exists(next))throw new Error('formal_historical_work_test_start_unknown');
-    records.progress(this.operation,'historical_work_test_attempt',{directory:next,previousDirectory:directory,evidenceSha256});
+    records.progress(this.operation,'historical_work_test_attempt',{directory:next,previousDirectory:directory,evidenceSha256,preparation:{...binding(),directory:next}});
     directory=next;
-   }else if(attempts.length)throw new Error('formal_historical_work_test_start_unknown');
-   else records.progress(this.operation,'historical_work_test_attempt',{directory});
+   }else records.progress(this.operation,'historical_work_test_attempt',{directory,preparation:binding()});
+   // Persist the boundary before Git can spawn or Docker can be contacted.
+   // The queue's test dispatch still controls the actual container start.
+   const preparing=(kind:string,detail:Row={})=>{
+    this.accepting();assertRepairNotRevoked(this.directory);
+    records.checkStage(this.operation,stage.key,this.observations);
+    records.progress(this.operation,kind,{directory,preparation:binding(),...detail});
+   };
    let first=true;
    await testProject(plan.workspace,directory,plan.project,{
     observationFailed:()=>records.progress(this.operation,'historical_work_test_observation_failed',{directory}),
@@ -398,6 +416,12 @@ export class QueueFormalRoundHost implements FormalRoundHost{
      else this.effect(stage,()=>{assertRepairNotRevoked(this.directory);effect();});
      first=false;
     }
+   },{
+    startGit:(capture,effect)=>{
+     preparing('historical_work_test_git_intent',{capture,launchSha256:hash(readFileSync(join(capture,'launch.json')))});
+     this.effect(stage,()=>{assertRepairNotRevoked(this.directory);effect();});
+    },
+    requestRuntime:()=>preparing('historical_work_test_runtime_intent'),
    });
   }
   const originals={'result.json':await regular(join(directory,'result.json'),32*1024*1024)};
