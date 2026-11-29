@@ -23,13 +23,21 @@ export function needsFormalWorkTest(criteria:WorkIntegrationCriteria|undefined,f
   return !!criteria&&criteria.testPlanSha256!==formalTestSha256;
 }
 
+export function missingHistoricalWorkTest(request:Record<string,any>,criteria:WorkIntegrationCriteria|undefined){
+  return !!criteria&&!!request.workflowReview&&request.projectWorkTest===undefined&&
+    criteria.requirements.requirementSha256===hash(request.material.issue.body)&&needsFormalWorkTest(criteria,request.project.testPlanSha256);
+}
+
 export function formalWorkReplacements(revisions:AdoptedRepairRevision[]){
   return [...new Set(revisions.flatMap(({revision})=>revision.validation.replaces?.map(change=>change.ref)??[]))];
 }
 
-export async function effectiveFormalWorkTest(work:FormalWorkTest|null|undefined,revisions:AdoptedRepairRevision[],root:string){
+export async function effectiveFormalWorkTest(work:FormalWorkTest|null|undefined,revisions:AdoptedRepairRevision[],root:string,independent?:{testPlanSha256:string;dependencyHash?:string|null}){
+  const shared=work&&work.testPlanSha256===independent?.testPlanSha256;
+  if(shared&&independent.dependencyHash!==undefined&&work.dependencyHash!==independent.dependencyHash)
+    throw new Error('formal_project_work_test_environment_incompatible');
   const replacements=formalWorkReplacements(revisions);
-  if(!replacements.length)return {test:work??null};
+  if(!replacements.length&&!shared)return {test:work??null};
   if(!work)throw new Error('formal_project_work_test_replacement_unverified');
   const {bytes,plan}=await projectTestPlan({...work,generatedDirectories:[]});
   // Filter original definitions before parsing can normalize their shape.
@@ -38,7 +46,7 @@ export async function effectiveFormalWorkTest(work:FormalWorkTest|null|undefined
     if(!original.tools.some(tool=>ordinaryValidationId(tool.id)&&validationRef(tool)===ref))
       throw new Error('formal_project_work_test_replacement_unverified');
   const tools=original.tools.filter(tool=>!replacements.includes(validationRef(tool)));
-  if(!tools.length)return {test:null};
+  if(shared||!tools.length)return {test:null};
   const effective=canonical({...original,tools}),testPlanSha256=hash(effective);
   return {bytes:effective,test:{...work,testPlan:join(root,'work-test-plan-'+testPlanSha256+'.json'),testPlanSha256}};
 }
@@ -68,10 +76,10 @@ export async function checkFormalWorkTests(independent:TestPlanRef,work:FormalWo
 }
 
 export async function verifiedFormalWorkTests(work:FormalWorkTest,proof:FormalWorkVerification|undefined,H:string,
-  revisions:AdoptedRepairRevision[]=[],workspace?:string){
+  revisions:AdoptedRepairRevision[]=[],workspace?:string,independent?:{testPlanSha256:string;dependencyHash?:string|null}){
   try{
     const root=dirname(workspace??proof?.plan.workspace??'.');
-    const {test}=await effectiveFormalWorkTest(work,revisions,root);
+    const {test}=await effectiveFormalWorkTest(work,revisions,root,independent);
     if(!test&&!proof)return undefined;
     if(!test||!proof||proof.binding.candidate.H!==H||proof.binding.testPlanSha256!==test.testPlanSha256||
        proof.plan.project.testPlan!==test.testPlan||proof.plan.project.testPlanSha256!==test.testPlanSha256||

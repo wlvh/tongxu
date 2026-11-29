@@ -115,6 +115,27 @@ for(const materialChanged of [false,true])test('a stale verifier closes through 
  }
 });
 
+test('known unstarted historical audit exposes explicit closeout for the original operation',async()=>{
+ const candidate={repository:'fixture/project',pr:7,H:'a'.repeat(40),B:'b'.repeat(40),target:'main'};
+ type Element={text:string;children:Element[];disabled?:boolean;onclick?:()=>Promise<unknown>;append:(...nodes:Element[])=>void};
+ const el=(_tag:string,text:string|null)=>{const children:Element[]=[];return {text:text??'',children,append:(...nodes:Element[])=>children.push(...nodes)};};
+ const old={operation:'legacy',round:1,candidate,phase:'prepared',holdsTarget:true,canCloseUnstarted:true,legacyWorkTestMissing:true,stages:[]};
+ const entries=[{id:'entry',source:'project',requests:[old]}];
+ const f=await ui({el,append:(node:Element,...children:Element[])=>{node.append(...children);return node;},api:async()=>({available:true,entries})});
+ await f.run('loadFormalReviews()');
+ const flatten=(node:Element):Element[]=>[node,...node.children.flatMap(flatten)];
+ const find=(text:string)=>flatten(f.run("formalReviewPanel('project')")).find(node=>node.text===text);
+ assert.equal(find('启动正式审核')?.disabled,true);
+ const request=find('核实并结清缺少普通测试的未派发审核')?.onclick?.();
+ assert.ok(request);
+ assert.match(f.calls[0].path,/entry\/close-unstarted$/);
+ assert.deepEqual(JSON.parse(f.calls[0].options.body),{operation:'legacy'});
+ Object.assign(old,{phase:'closed_unstarted',holdsTarget:false,canCloseUnstarted:false});
+ f.calls[0].resolve({ok:true,json:async()=>({})});
+ await request;
+ assert.equal(find('启动正式审核')?.disabled,false);
+});
+
 test('same PR and Git coordinates render an old-criteria PASS as history while a new formal preparation remains available',async()=>{
  const candidate={repository:'fixture/project',pr:7,H:'a'.repeat(40),B:'b'.repeat(40),target:'main'};
  type Element={text:string;children:Element[];append:(...nodes:Element[])=>void};

@@ -90,7 +90,7 @@ export async function supplementTestPlan(original:{testPlan:string;testPlanSha25
     if(canonical(formalConfig)!==canonical(comparable))throw new Error('formal_repair_supplement_test_config_changed');
     for(const tool of formalTools){
       const prior=tools.find(item=>item.id===tool.id);
-      if(replacements.has(validationRef(tool))||formalReplacements.has(validationRef(tool)))throw new Error('formal_repair_supplement_test_still_required');
+      if(replacements.has(validationRef(tool)))throw new Error('formal_repair_supplement_test_still_required');
       if(tool.writableOutputs?.length||prior&&canonical(prior)!==canonical(tool))throw new Error('formal_repair_supplement_test_config_changed');
       if(!prior)tools.push(tool);
     }
