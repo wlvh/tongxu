@@ -231,8 +231,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   };
   const stageForPeer=()=>host.activeStage();
   const parseReview=(value:unknown)=>validateFormalReview(value,candidate.H,material.sha256);
-  const revalidation=host.request.historicalWorkRevalidation?
-    host.q.formalReviews().state(host.operation).stages.find((s:ReturnType<FormalReviews['stage']>)=>s.stage.key==='round-'+host.request.round+'/test-1')?.returned?.result:undefined;
+  const revalidation=host.request.historicalWorkRevalidation?(host.request.projectWorkVerification??
+    host.q.formalReviews().state(host.operation).stages.find((s:ReturnType<FormalReviews['stage']>)=>s.stage.key==='round-'+host.request.round+'/test-1')?.returned?.result):undefined;
   const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,
     ...(revalidation?{publishedWorkRevalidation:{tests:revalidation.tests,binding:revalidation.binding}}:{}),
     ...reviewPageProtocol(material.reviewPages,host.request.pageQueue)});
@@ -303,7 +303,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const wire=readFileSync(join(directory,'stdin.ndjson'));
       const inputs=frames(wire).filter(m=>m.method===inputMethod).map(m=>
         hash(codex?m.params.input[0].text:m.params.prompt[0].text));
-      const stagesForLane=stages.filter(s=>s.dispatched&&(s.stage.role==='verifier_impact')===(role==='verifier_impact'));
+      const stagesForLane=stages.filter(s=>s.dispatched&&s.stage.role!=='test'&&(s.stage.role==='verifier_impact')===(role==='verifier_impact'));
       if(inputs.length!==stagesForLane.length)
         throw new Error('formal_capture_gap_unbound');
       let sessionId:string|null=null;

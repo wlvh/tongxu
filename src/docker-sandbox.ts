@@ -23,7 +23,7 @@ export function parseDockerConfig(value: unknown): DockerConfig {
 type Binding = { run: string; stage: number; tool: string; head: string; tree: string; planHash: string };
 type OutputMount = { source: string; path: string; writable: boolean };
 export type DockerStartIntent={id:string;containerId:string;directory:string;binding:Readonly<Binding>|null};
-export type DockerStartGate={refresh?:(intent?:DockerStartIntent)=>Promise<void>;start?:(effect:()=>void,intent?:DockerStartIntent)=>void};
+export type DockerStartGate={refresh?:(intent?:DockerStartIntent)=>Promise<void>;start?:(effect:()=>void,intent?:DockerStartIntent)=>void;observationFailed?:()=>void};
 type Options = { directory: string; work?: string; resultDirectory?: string; dependencies?: string; readOnlyWork?: true; outputMounts?: OutputMount[]; argv: string[]; timeoutMs: number; maxBytes: number; binding?: Binding; onSpawn?: (pid: number) => Promise<void>;startGate?:DockerStartGate };
 type Connection = { config: DockerConfig; imageId?:string; clientSelection?:ExternalExecutable; clientSha256: string; engineId: string; serverVersion: string; imageEnv: string[]; uid: number; gid: number };
 type RecordData = {
@@ -131,7 +131,8 @@ export class DockerRuntime {
     return new DockerRuntime(connection, settings);
   }
   static async prepare(value: unknown, directory: string,startGate?:DockerStartGate): Promise<DockerRuntime> {
-    const runtime=await DockerRuntime.observe(value,directory),{config,uid}=runtime.connection;
+    const runtime=await DockerRuntime.observe(value,directory).catch(error=>{startGate?.observationFailed?.();throw error;});
+    const {config,uid}=runtime.connection;
     const probe = `const fs=require('node:fs'),cp=require('node:child_process');const lines=new Map(fs.readFileSync('/proc/self/status','utf8').split(String.fromCharCode(10)).map(l=>{const i=l.indexOf(':');return [l.slice(0,i),l.slice(i+1).trim()]}));console.log(JSON.stringify({node:process.version,sqliteTransactions:(()=>{const d=new(require('node:sqlite').DatabaseSync)(':memory:');try{d.exec('BEGIN');return d.isTransaction===true;}finally{d.close();}})(),git:cp.execFileSync('/usr/bin/git',['--version'],{encoding:'utf8'}).trim(),uid:process.getuid(),seccomp:lines.get('Seccomp')==='2',noNewPrivileges:lines.get('NoNewPrivs')==='1',capabilitiesEmpty:/^0+$/.test(lines.get('CapEff'))}));`;
     const r = await runtime.run({ directory: join(directory, 'probe'), argv: [config.node, '-e', probe], timeoutMs: 10_000, maxBytes: 16_384,startGate });
     let observed: any; try { observed = JSON.parse(r.stdout.toString()); } catch { /* fail closed */ }

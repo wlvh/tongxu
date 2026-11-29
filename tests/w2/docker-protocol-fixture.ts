@@ -27,7 +27,7 @@ export async function dockerProtocolFixture(t:test.TestContext,existingEndpoint?
   const source=`#!${process.execPath}
 import fs from 'node:fs';import {spawnSync} from 'node:child_process';
 const path=${JSON.stringify(state)},s=JSON.parse(fs.readFileSync(path,'utf8')),a=process.argv.slice(6),save=()=>fs.writeFileSync(path,JSON.stringify(s)),out=x=>console.log(typeof x==='string'?x:JSON.stringify(x));s.calls.push(a);save();
-if(a[0]==='info'){if(s.changeClient)fs.appendFileSync(process.argv[1],'\\n// upgraded while reading\\n');out({OSType:'linux',ID:s.engine,ServerVersion:'999.0.0'});}
+if(a[0]==='info'){if(s.observeUnavailable)process.exit(7);if(s.changeClient)fs.appendFileSync(process.argv[1],'\\n// upgraded while reading\\n');out({OSType:'linux',ID:s.engine,ServerVersion:'999.0.0'});}
 else if(a[0]==='image')out([{Id:s.image,Os:'linux',Config:{Env:['FIXTURE=1'],Volumes:{}}}]);
 else if(a[0]==='create'){
  const get=k=>a[a.indexOf(k)+1],id=String(s.calls.length).padStart(64,'0'),name=get('--name'),execution=name.slice(7),index=a.findIndex(x=>x.startsWith('sha256:')),user=a.find(x=>x==='--user')?get('--user'):'0';

@@ -1113,7 +1113,17 @@ for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-
  assert.deepEqual((await cold.report(f.entry.id,operation)).result,report.result);
  assert.deepEqual(await Promise.all([readFile(a),readFile(b)]),originals);
  assert.deepEqual(await readFile(stdoutPath),stdout);
- if(over)await assert.rejects(cold.replaceEndedDual(f.entry.id,operation,1),/formal_dual_replacement_not_verified/);
+ if(over){
+   await assert.rejects(cold.replaceEndedDual(f.entry.id,operation,1),/formal_dual_replacement_not_verified/);
+   snapshot.roles.verifier_impact={...snapshot.roles.verifier_impact!,model:'fixture/model-a'};
+   await rename(stdoutPath,stdoutPath+'.held');
+   try{await assert.rejects(cold.prepare(f.entry.id,'missing-overflow-original'),/formal_original_operation_active_or_unknown/);}
+   finally{await rename(stdoutPath+'.held',stdoutPath);}
+   const next=await cold.prepare(f.entry.id,'switch-after-overflow');
+   assert.notEqual(next.operation,operation);
+   assert.equal(f.q.formalReviews().state(next.operation).request.aiSelections.verifier_impact.model,'fixture/model-a');
+   assert.deepEqual((await cold.report(f.entry.id,operation)).result,report.result);
+ }
  if(f.ledger)assert.equal(f.ledger.state().settlements.length,1);
  });
 }
@@ -1674,17 +1684,37 @@ for(const mode of ['current','legacy-partial','legacy-complete'])test(
  }
 });
 
-async function publishFixtureRepair(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,fix:any){
+async function publishFixtureRepair(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,fix:any,collect=false,
+ existing?:Awaited<ReturnType<typeof import('../events/source-fixture.js').sourceFixture>>){
  const {sourceFixture}=await import('../events/source-fixture.js');
  const {readEventSource}=await import('../../src/event-source.js');
  const {sourceTick}=await import('../../src/event-tick.js');
- const remote=await sourceFixture(t,'fixture/reception');
- f.q.events().configure(Buffer.from(canonical(remote.profile)));
- await remote.change({H:fix.H1,B:f.live.candidate.B,target:f.live.candidate.target,body:fix.proposedPRBody});
- await git(f.entry.objects,['fetch','--no-tags',fix.workspace,fix.H1]);
- await f.packet({H:fix.H1,B:f.live.candidate.B,sourceAt:new Date().toISOString(),executionAt:new Date().toISOString()});
+ const remote=existing??await sourceFixture(t,'fixture/reception');
+ if(!existing){
+   const source=(await readFile(remote.profile.ghExecutable,'utf8')).replace('value={number:1,body:s.body','value={id:101,number:1,body:s.body')
+     .replace('comments:s.comments.length','commits:(s.collectionCommits??[]).length,changed_files:(s.collectionFiles??[]).length,comments:s.comments.length');
+   await writeFile(remote.profile.ghExecutable,source);remote.profile.ghSha256=hash(source);
+   f.q.events().configure(Buffer.from(canonical(remote.profile)));
+ }
+ const published={H:fix.H1,B:f.live.candidate.B,target:f.live.candidate.target,body:fix.proposedPRBody};
+ if(collect){
+   const base=await git(fix.workspace,['merge-base',published.B,published.H]);
+   const commits=(await git(fix.workspace,['rev-list',base+'..'+published.H])).split('\n').map(sha=>({sha,commit:{message:'Actual fixture commit'}}));
+   const files=(await git(fix.workspace,['diff','--name-only',base,published.H])).split('\n').map(filename=>({filename,status:'modified',patch:'Fixture listing'}));
+   const prefix='repos/fixture/reception';
+   await remote.change({...published,collectionCommits:commits,collectionFiles:files,related:{
+     [prefix+'/pulls/1/commits?per_page=100&page=1']:commits,[prefix+'/pulls/1/files?per_page=100&page=1']:files,
+     [prefix+'/issues/72']:{id:172,updated_at:new Date().toISOString(),...f.live.issue,html_url:f.live.issue.url,comments:0,title:'Fixture'},
+     [prefix+'/issues/72/comments?per_page=100&page=1']:[],
+   }});
+ }else{
+   await remote.change(published);
+   await git(f.entry.objects,['fetch','--no-tags',fix.workspace,fix.H1]);
+   await f.packet({H:fix.H1,B:f.live.candidate.B,sourceAt:new Date().toISOString(),executionAt:new Date().toISOString()});
+ }
  await sourceTick(f.store);f.live.candidate.H=fix.H1;
- f.live.observation=await readEventSource(remote.profile,1,join(remote.root,'dual-review-publication'));
+ f.live.observation=await readEventSource(remote.profile,1,join(remote.root,'dual-review-publication-'+fix.H1));
+ return remote;
 }
 
 for(const mode of ['fix-clean','fix-late-close','fix-archived-failure','fix-dispatch-late'])test('dual controller '+mode+' checks closed peer evidence at Codex fix admission',async t=>{
@@ -2611,20 +2641,23 @@ test('direct PR preserves the dual result on its original criteria and freezes t
  }finally{await f.controls.drain();}
 });
 
-for(const scenario of ['both','same-issue-regression','replacement','shared replacement','shared independent fails'] as const)test('formal repair runs the independent and adopted work plans on its own tree '+scenario,async t=>{
+for(const scenario of ['both','same-issue-regression','replacement','shared replacement','shared same mount','shared different mount fails','shared independent fails'] as const)test('formal repair runs the independent and adopted work plans on its own tree '+scenario,async t=>{
  const endpoint=process.env.TONGXU_TEST_DOCKER_CONFIG?
    JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')).endpoint:undefined;
  const docker=await dockerProtocolFixture(t,endpoint),{f,peer}=await dualPrograms(t,'fix',docker.config);
  const candidate=f.live.candidate,formalPlan=JSON.parse(await readFile(f.entry.repair.testPlan,'utf8'));
  const sharedFailure=scenario==='shared independent fails';
- const shared=scenario==='shared replacement'||sharedFailure,passes=scenario!=='same-issue-regression',replaces=scenario==='replacement'||shared;
+ const sameMount=scenario==='shared same mount',differentMountFailure=scenario==='shared different mount fails';
+ const shared=scenario.startsWith('shared '),passes=scenario!=='same-issue-regression'&&!differentMountFailure,replaces=scenario==='replacement'||shared;
  const testPlan=join(f.root,'adopted-work.json'),tools=[
    {id:'work-acceptance',argv:[docker.config.node,'--input-type=module','--eval',sharedFailure?
      "import {value} from './sample.js';if(value!==2)process.exit(9);":shared?
      "import {value} from './sample.js';if(![1,2,4].includes(value))process.exit(9);":passes&&!replaces?
      "import {value} from './sample.js';if(value!==4)process.exit(9);":
      "import {value} from './sample.js';if(value!==1)process.exit(7);"],timeoutMs:2000},
-   {id:'supplement-current',argv:[docker.config.node,'--eval',"console.log('current supplement executed')"],timeoutMs:2000}
+   {id:'supplement-current',argv:[docker.config.node,'--input-type=module','--eval',differentMountFailure?
+     "import { value } from './sample.js';import { existsSync } from 'node:fs';if(value===4&&!existsSync('.git'))process.exit(7);":
+     "console.log('current supplement executed')"],timeoutMs:2000}
  ];
  const bytes=canonical({...formalPlan,tools}),testPlanSha256=hash(bytes);
  await writeFile(testPlan,bytes);
@@ -2632,6 +2665,12 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    const catalog=JSON.parse(await readFile(f.catalog,'utf8'));
    await writeFile(f.entry.repair.testPlan,bytes);
    catalog.entries[0].repair.testPlanSha256=testPlanSha256;
+   if(sameMount){
+     const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],actions:['implement','test'],
+       projectFiles:true,paths:[],targets:[],resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
+     catalog.entries[0].authorization.implement=catalog.entries[0].authorization.test=grant.sha;
+     catalog.entries[0].repair.allowedPaths=[];
+   }
    await writeFile(f.catalog,canonical(catalog));
  }
  const criteria={requestId:'adopted-work',testPlanSha256,
@@ -2677,7 +2716,7 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    assert.equal(independent.passed,true);
    assert.equal(failed.passed,false);
    assert.equal(failed.executionHealthy,true);
-   assert.deepEqual(failed.tools.map((tool:any)=>[tool.id,tool.exitCode]),[['work-acceptance',7]]);
+   assert.deepEqual(failed.tools.map((tool:any)=>[tool.id,tool.exitCode]),[[differentMountFailure?'supplement-current':'work-acceptance',7]]);
    assert.equal(await git(join(root,'workspace'),['rev-parse','HEAD']),candidate.H);
    return;
  }
@@ -2687,10 +2726,11 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
  if(shared){
    assert.equal(fix.tested.testPlanSha256,testPlanSha256);
    assert.deepEqual(fix.tested.tools.map((tool:any)=>tool.id),tools.map(tool=>tool.id));
-   assert.equal(proof,undefined);
+   assert.equal(proof.independent,sameMount?true:undefined);
+   assert.deepEqual(proof.tests.tools.map((tool:any)=>tool.id),(sameMount?tools:tools.slice(1)).map(tool=>tool.id));
    const check=fix.reviewFixRecord.supplementVerification;
    assert.equal(check.tests.passed,true);
-   assert.equal(await exists(join(fix.workspace,'..','project-work-tests')),false);
+   assert.equal(await exists(join(fix.workspace,'..','project-work-tests')),!sameMount);
    await publishFixtureRepair(t,f,fix);
    await f.controls.advance(true,f.entry.id);
    const successor=f.q.formalReviews().forEntry(f.entry.id).find(s=>s.request.previousOperation===action.operation);
@@ -2727,7 +2767,7 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
  await assert.rejects(verifiedFormalWorkTests(saved,proof,fix.H1,revisions),/formal_project_work_test_capture_changed/);
 });
 
-for(const outcome of ['unstarted','published','published with old PASS','published revoked','published test debit revoked'] as const)test('historical repair missing its ordinary work test: '+outcome,async t=>{
+for(const outcome of ['unstarted','published','published with old PASS','published cold retry','published switch after test','published second repair','published revoked','published test debit revoked'] as const)test('historical repair missing its ordinary work test: '+outcome,async t=>{
  const executor=process.env.TONGXU_TEST_DOCKER_CONFIG?
    JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')) as DockerConfig:undefined;
  const docker=outcome==='unstarted'?undefined:await dockerProtocolFixture(t,executor?.endpoint);
@@ -2811,7 +2851,7 @@ for(const outcome of ['unstarted','published','published with old PASS','publish
  }
  const historicalFix=records.state(first.operation).terminal.result.fix;
  assert.equal(historicalFix.reviewFixRecord.projectWorkVerification,undefined);
- if(!oldReview)await publishFixtureRepair(t,f,historicalFix);
+ const publication=oldReview?undefined:await publishFixtureRepair(t,f,historicalFix);
  // Background polling must not launch this corrective admission.
  await f.controls.advance(false,f.entry.id);
  assert.equal(records.forEntry(f.entry.id).length,oldReview?2:1);
@@ -2823,10 +2863,97 @@ for(const outcome of ['unstarted','published','published with old PASS','publish
  assert.equal(state.request.candidate.H,historicalFix.H1);
  assert.equal(state.request.projectWorkVerification,undefined);
  assert.equal((await start()).operation,fresh.operation);
+ if(outcome==='published cold retry'){
+   await docker!.set({observeUnavailable:true});
+   const progress=FormalReviews.prototype.progress;
+   // Reproduce the originals from the prior host, which recorded only Docker's read-only observations.
+   const oldProgress=t.mock.method(FormalReviews.prototype,'progress',function(this:FormalReviews,id:string,phase:string,detail:Record<string,any>){
+     if(phase!=='historical_work_test_observation_failed')return progress.call(this,id,phase,detail);
+   });
+   await f.controls.begin(f.entry.id,fresh.operation);
+   const failed=await ended(f,fresh.operation);
+   oldProgress.mock.restore();
+   assert.equal(failed.detail.reason,'docker_existing_runtime_unavailable');
+   assert.equal(records.stage(fresh.operation,'round-2/test-1').dispatched,false);
+   const previous=join(state.request.directory,'historical-work','registered-test'),progressFile=join(previous,'test-progress.json');
+   const originalProgress=await readFile(progressFile);
+   const starts=(await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length;
+   await docker!.set({observeUnavailable:false});
+   await f.controls.drain();
+   f.controls=await open();
+   const probe=join(previous,'runtime','probe');
+   await mkdir(probe);
+   await writeFile(join(probe,'execution.json'),'{}');
+   await f.controls.begin(f.entry.id,fresh.operation);
+   assert.equal((await ended(f,fresh.operation)).detail.reason,'formal_historical_work_test_start_unknown');
+   assert.equal((await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length,starts);
+   await rm(probe,{recursive:true});
+   await f.controls.begin(f.entry.id,fresh.operation);
+   assert.equal((await ended(f,fresh.operation)).phase,'pass');
+   const tested=records.stage(fresh.operation,'round-2/test-1').returned!.result;
+   assert.notEqual(tested.directory,previous);
+   assert.equal(tested.binding.candidate.H,historicalFix.H1);
+   assert.deepEqual(await readFile(progressFile),originalProgress);
+   assert.equal((await docker!.read()).calls.filter((args:string[])=>args[0]==='start').length,starts+2);
+   return;
+ }
+ if(outcome==='published switch after test'||outcome==='published second repair'){
+   const code=await readFile(f.n.config.codexExecutable,'utf8');
+   const changed=outcome==='published switch after test'?
+     code.replace('incomplete="confirmed"===\'incomplete\'','incomplete=!!context.publishedWorkRevalidation'):
+     code.replace(".includes('value=4'));", ".includes('value=4'))||!!context.publishedWorkRevalidation;")
+       .replace('export const value=4;','export const value=4; // second repair');
+   assert.notEqual(changed,code);
+   await writeFile(f.n.config.codexExecutable,changed);
+ }
  if(outcome==='published revoked')await writeFile(join(state.request.directory,'revoked.json'),'{}');
  if(outcome==='published test debit revoked')await f.owner.adopt({kind:'revoke',decision:grant.sha});
  await f.controls.begin(f.entry.id,fresh.operation);
  const result=await ended(f,fresh.operation);
+ if(outcome==='published switch after test'){
+   assert.equal(result.phase,'needs_evidence');
+   assert.equal(result.resourcesSettled,true);
+   const old=records.state(fresh.operation),tested=records.stage(fresh.operation,'round-2/test-1').returned!.result;
+   const stdout=join(tested.directory,'tool-0','stdout'),original=await readFile(stdout);
+   snapshot.roles.verifier_impact={...snapshot.roles.verifier_impact!,model:'fixture/model-a'};
+   await writeFile(stdout,'changed');
+   await assert.rejects(f.controls.prepare(f.entry.id,'switch-test-changed'),/formal_project_work_test_capture_changed/);
+   await writeFile(stdout,original);
+   const revoked=join(old.request.directory,'revoked.json');
+   await writeFile(revoked,'{}');
+   await assert.rejects(f.controls.prepare(f.entry.id,'switch-test-revoked'),/repair_revoked/);
+   await rm(revoked);
+   const calls=(await docker!.read()).calls.length;
+   const next=await f.controls.prepare(f.entry.id,'switch-test-complete');
+   assert.notEqual(next.operation,fresh.operation);
+   assert.equal(records.state(next.operation).request.historicalWorkTestSource,fresh.operation);
+   await f.controls.begin(f.entry.id,next.operation);
+   assert.equal((await ended(f,next.operation)).phase,'needs_evidence');
+   assert.equal(records.stage(next.operation,'round-2/impact-initial').returned!.proof.native.model,'fixture/model-a');
+   assert.equal((await docker!.read()).calls.length,calls);
+   assert.deepEqual(records.state(fresh.operation).terminal,old.terminal);
+   await f.owner.adopt({kind:'revoke',decision:grant.sha});
+   snapshot.roles.verifier_impact={...snapshot.roles.verifier_impact!,model:'fixture/model-next'};
+   await assert.rejects(f.controls.prepare(f.entry.id,'switch-test-grant-revoked'),/formal_historical_work_test_authority_required/);
+   assert.equal((await docker!.read()).calls.length,calls);
+   return;
+ }
+ if(outcome==='published second repair'){
+   assert.equal(result.phase,'awaiting_publication',JSON.stringify(result.detail));
+   const fix=result.result.fix;
+   assert.notEqual(fix.H1,historicalFix.H1);
+   await publishFixtureRepair(t,f,fix,true,publication);
+   await f.controls.advance(true,f.entry.id);
+   const all=records.forEntry(f.entry.id,true);
+   const verifier=all.find(row=>row.request.previousOperation===fresh.operation&&row.request.candidateMaterialOnly);
+   assert.equal(verifier?.terminal.result.status,'candidate_material_recorded');
+   assert.equal(verifier.request.historicalWorkRevalidation,undefined);
+   const child=all.find(row=>row.request.previousOperation===fresh.operation&&!row.request.candidateMaterialOnly);
+   assert.equal(child?.request.historicalWorkRevalidation,undefined);
+   assert.equal(child?.request.projectWorkVerification.binding.candidate.H,fix.H1);
+   assert.equal((await ended(f,child?.operation)).phase,'pass');
+   return;
+ }
  if(outcome==='published revoked'||outcome==='published test debit revoked'){
    assert.equal(result.phase,'waiting');
    assert.match(result.detail.reason,outcome==='published revoked'?/^repair_revoked$/:/decision_revoked/);

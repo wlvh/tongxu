@@ -10,7 +10,7 @@ import {hash,privateDirectory} from './snapshot.js';
 import {canonical} from './comparison.js';
 import {replayToolReceipt} from './implementation-edits.js';
 import {regular,exists,processState,tree,treeHash,git,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
-import {readRepairSession} from './repair-native.js';
+import {assertRepairNotRevoked,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {exactKeys,isAuthorityDigest,safeRelativePath} from './authority-contract.js';
 import {messageId} from './message-contract.js';
@@ -28,10 +28,10 @@ import {withQueueRepairLock} from './queue-repair.js';
 import type {ProjectRequest} from './project-repair.js';
 import {adoptedRepairRevisions,readRepairInbox,repairSupplementTest,verifiedRepairSupplementTests,type AdoptedRepairRevision,type FormalProjectWork,type PublishedSupplementCheck,type ReadRepairInbox} from './formal-repair-inbox.js';
 import type {EndedRepairSupplement,PublishedRepairPredecessor,PublishedRepairStep,SupplementTarget} from './project-chat.js';
-import {conflictingFormalRepair} from './formal-review-store.js';
+import {changedFormalPeer,conflictingFormalRepair} from './formal-review-store.js';
 import {readFailedValidationTests} from './implementation-validation.js';
 import {bindProjectTestToCandidate,projectModelTestResult} from './project-repair.js';
-import {assertFormalTestPlan,checkFormalWorkTests,formalWorkReplacements,missingHistoricalWorkTest,needsFormalWorkTest,verifiedFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
+import {assertFormalTestPlan,checkFormalWorkTests,formalWorkReplacements,historicalWorkOriginals,missingHistoricalWorkTest,needsFormalWorkTest,verifiedFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
 import {closedFormalCodexPeer,formalPeerNative,formalPeerSelection,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 type Row=Record<string,any>;
 type Source={id:string;store:string;item:string};
@@ -106,14 +106,47 @@ export class FormalReviewControls{
  private entry(id:string){const f=this.entries.find(f=>f.entry.id===id);if(!f)throw new Error('formal_entry_not_selected');return f;}
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
  private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0,criteria=formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination),formalPeer=formalPeerSummary(s.request);return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,phase:r?.status??s.phase,detail:s.detail,stopped:s.stopped,controllerActive:this.active.has(s.operation),ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!this.active.has(s.operation)&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
- private historicalWorkProof(s:Row){
-  return s.stages.find((stage:Row)=>stage.stage.role==='test'&&stage.stage.key==='round-'+s.request.round+'/test-1')?.returned?.result as FormalWorkVerification|undefined;
+ private async verifyHistoricalWork(q:QueueStore,s:Row){
+  const records=q.formalReviews(),request=s.request as FormalFrozenRequest,source=request.historicalWorkTestSource?records.state(request.historicalWorkTestSource):s;
+  const original=source.stages.find((stage:Row)=>stage.stage.role==='test'&&stage.stage.key==='round-'+request.round+'/test-1');
+  const proof=original?.returned?.result as FormalWorkVerification|undefined;
+  const workspace=join(source.request.directory,'historical-work','workspace');
+  const revisions=(request.material.sourceEvidence as Row|undefined)?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
+  if(!proof&&!request.historicalWorkTestSource){
+   await verifiedFormalWorkTests(request.projectWorkTest!,undefined,request.candidate.H,revisions,workspace);
+   return undefined;
+  }
+  const assertSource=()=>{
+   const current=records.state(source.operation);
+   assertRepairNotRevoked(s.request.directory);
+   assertRepairNotRevoked(current.request.directory);
+   if(current.stopped||!current.resourcesSettled||!current.request.historicalWorkRevalidation||
+      current.request.historicalWorkTestSource||canonical(current.request.candidate)!==canonical(request.candidate)||
+      current.request.previousOperation!==request.previousOperation||canonical(current.request.projectWorkTest)!==canonical(request.projectWorkTest))
+    throw new Error('formal_historical_work_test_capture_changed');
+   records.assertHistoricalWorkAuthority(source.operation,original?.stage.authorization);
+  };
+  assertSource();
+  if(!proof||!original.dispatched||canonical(original.stage.candidate)!==canonical(request.candidate)||
+     original.stage.action.payloadSha256!==proof.binding.testPlanSha256||
+     request.historicalWorkTestSource&&canonical(proof)!==canonical(request.projectWorkVerification))
+   throw new Error('formal_historical_work_test_capture_changed');
+  const checkOriginals=historicalWorkOriginals(proof);
+  const result=await regular(join(proof.directory,'result.json'),32*1024*1024);
+  if(original.returned.proof.originals['result.json']?.sha256!==hash(result))
+   throw new Error('formal_historical_work_test_capture_changed');
+  await verifiedFormalWorkTests(request.projectWorkTest!,proof,request.candidate.H,revisions,workspace);
+  const check=()=>{assertSource();checkOriginals();};
+  check();
+  return {proof,check,operation:source.operation as string};
  }
- private async currentView(s:Row){
+ private async currentView(q:QueueStore,s:Row){
   if(s.terminal?.result.status==='pass'&&s.request.previousOperation&&s.request.projectWorkTest){
-   try{await verifiedFormalWorkTests(s.request.projectWorkTest,s.request.historicalWorkRevalidation?this.historicalWorkProof(s):s.request.projectWorkVerification,
-    s.request.candidate.H,s.request.material.sourceEvidence?.adoptedProjectSupplements,
-    s.request.historicalWorkRevalidation?join(s.request.directory,'historical-work','workspace'):undefined,s.request.project);}
+   try{
+    if(s.request.historicalWorkRevalidation)await this.verifyHistoricalWork(q,s);
+    else await verifiedFormalWorkTests(s.request.projectWorkTest,s.request.projectWorkVerification,s.request.candidate.H,
+     s.request.material.sourceEvidence?.adoptedProjectSupplements,undefined,s.request.project);
+   }
    catch{return {...s,terminal:{result:{...s.terminal.result,status:'needs_evidence',recordedStatus:'pass',reason:'formal_project_work_test_capture_changed'}}};}
   }
   if(s.terminal?.result.status==='pass'&&s.request.material?.sourceEvidence?.adoptedProjectSupplements?.length){
@@ -159,7 +192,7 @@ export class FormalReviewControls{
    const verifiers=all.filter(s=>s.request.candidateMaterialOnly&&
      parents.some(parent=>parent.operation===s.request.previousOperation)&&(s.holdsTarget||s.terminal?.result.status==='closed_unstarted'));
     return {...base,problem:undefined,queue:hash(canonical(['formal-review-queue',q.directory])),...(nextFormalPeer?{nextFormalPeer}:{}),
-     requests:await Promise.all([...parents,...verifiers].map(async s=>this.public(await this.criteriaView(opened,await this.currentView(s)))))};
+     requests:await Promise.all([...parents,...verifiers].map(async s=>this.public(await this.criteriaView(opened,await this.currentView(opened,s)))))};
   }catch(error){
    return {...base,requests:[],problem:error instanceof Error?error.message:'formal_original_state_unavailable'};
   }finally{q?.close();}
@@ -174,7 +207,7 @@ export class FormalReviewControls{
     if(!selected||selected.stopped||selected.request.executionKind!=='native_capture'||selected.request.project.demonstrationFixture||
        selected.request.workflowReview?.correctness.revision!==revision||
        packageSha256!==undefined&&selected.request.workflowReview?.correctness.packageSha256!==packageSha256||!selected.resourcesSettled||
-       (await this.currentView(selected)).terminal?.result.status!=='pass')continue;
+       (await this.currentView(q,selected)).terminal?.result.status!=='pass')continue;
     // An emergency record and its published repair lineage do not qualify as
     // ordinary cross-company release evidence.
     let ancestor:Row|undefined=selected,eligible=true;
@@ -407,8 +440,7 @@ export class FormalReviewControls{
      if(!missingHistoricalWorkTest(s.request,formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination))||
         !successor.request.projectWorkTest)
        throw new Error('formal_repair_supplement_evidence_missing');
-     revalidated=await verifiedFormalWorkTests(successor.request.projectWorkTest,this.historicalWorkProof(successor),H,revisions,
-       join(successor.request.directory,'historical-work','workspace'),s.request.project);
+     revalidated=(await this.verifyHistoricalWork(q,successor))?.proof;
    }else if(s.request.projectWorkTest){
      const workTest=s.request.projectWorkTest as FormalWorkTest;
      const proof=await verifiedFormalWorkTests(workTest,fix.reviewFixRecord.projectWorkVerification,H,revisions,fix.workspace,s.request.project);
@@ -437,7 +469,7 @@ export class FormalReviewControls{
  private async publishedRepairSupplement(q:QueueStore,s:Row,requests:Row[],entry:FormalEntry,source:Source,supplement?:PublishedSupplementCheck){
    const records=q.formalReviews(),latest=requests.find(next=>next.request.previousOperation===s.operation);
    if(!latest)throw new Error('formal_repair_supplement_review_current_required');
-   const current=await this.currentView(latest);
+   const current=await this.currentView(q,latest);
    const successor=supplement?current:await this.criteriaView(q,current),material=successor.request.material;
    const {repository,pr,H,B,target}=successor.request.candidate,fix=s.terminal.result.fix;
    if(successor.terminal?.result.status!=='pass'||successor.projectCriteriaStatus&&successor.projectCriteriaStatus!=='current'||successor.stages.some((stage:Row)=>stage.stage.role==='fix'&&stage.dispatched))
@@ -772,11 +804,34 @@ export class FormalReviewControls{
    });
    const project:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:join(directory,'project'),objects,candidate:{kind:'github-pr',repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target},...entry.repair,...(projectFiles?{projectFiles:true as const,formalProjectFileTools:projectFileMovesVersion}:{}),findings:[],authorization:{source:entry.issue.adjudication,allowRepair:true,allowReconcileEnded:false,maxRepairRounds:1}};
    const projectWorkTests=projectWorkTest?{projectWorkTest,...(projectWorkVerification?{projectWorkVerification}:{})}:{};
-   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...(historicalWorkRevalidation?{historicalWorkRevalidation:true as const}:{}),...(peerMode?{peerMode,effectiveSystems}:{})}));
-   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...(historicalWorkRevalidation?{historicalWorkRevalidation:true as const}:{}),...(peerMode?{peerMode,effectiveSystems}:{})};
+   let historicalInput:Pick<FormalFrozenRequest,'historicalWorkRevalidation'|'historicalWorkTestSource'|'projectWorkVerification'>={};
+   let checkHistoricalTest:((old:Row)=>boolean)|undefined;
+   if(historicalWorkRevalidation){
+    historicalInput={historicalWorkRevalidation:true};
+    const old=records.requests(selected.id).find(s=>s.packet===current.packet);
+    if(old?.terminal&&old.request.entry===id&&old.request.historicalWorkRevalidation&&
+       changedFormalPeer(old.request,{candidate,workflowReview,aiSelections})&&
+       (old.request.historicalWorkTestSource||old.stages.some((s:Row)=>s.stage.role==='test'))){
+     if(old.stopped||!old.resourcesSettled||old.request.previousOperation!==published?.operation||
+        canonical(old.request.projectCombination)!==canonical(projectCombination)||
+        canonical(old.request.projectWorkTest)!==canonical(projectWorkTest)||
+        canonical(old.request.material.sourceEvidence?.adoptedProjectSupplements)!==canonical((material.sourceEvidence as Row|undefined)?.adoptedProjectSupplements))
+      throw new Error('formal_original_operation_active_or_unknown');
+     const verified=await this.verifyHistoricalWork(q,old);
+     if(!verified)throw new Error('formal_historical_work_test_capture_changed');
+     historicalInput={...historicalInput,historicalWorkTestSource:verified.operation,projectWorkVerification:verified.proof};
+     checkHistoricalTest=state=>{
+      if(state.operation!==old.operation)return false;
+      verified.check();
+      return true;
+     };
+    }
+   }
+   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{})}));
+   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{})};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);
    if(projectCombination)await this.checkWorkTest(projectCombination,project,projectWorkTest,undefined,dual);
-   const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit);return this.public(registered);
+   const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest);return this.public(registered);
   }finally{q.close();}
  }
  async begin(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);let state:Row;try{state=q.formalReviews().state(operation);if(state.request.entry!==id)throw new Error('formal_entry_not_selected');if(state.terminal||state.stopped)return this.public(state);}finally{q.close();}if(this.active.has(operation))return {...this.public(state),duplicate:true};if(!this.accepting)throw new Error('formal_controller_closing');const run=this.execute(id,operation);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));return {...this.public(state),controllerActive:true};}
@@ -788,6 +843,7 @@ export class FormalReviewControls{
     const expected={repository:request.candidate.repository,pr:request.candidate.pr,H:request.candidate.H,B:request.candidate.B,target:request.candidate.target};
     if(canonical(live.candidate)!==canonical(expected)||hash(live.issue.body)!==entry.issue.bodySha256||(live.evidence as Row)?.materialSha256!==(request.material.sourceEvidence as Row)?.materialSha256)throw new Error('formal_candidate_or_requirements_changed');
     if(request.supplementVerification)await verifiedRepairSupplementTests(request.supplementVerification,request.candidate.H);
+    if(request.historicalWorkTestSource)await this.verifyHistoricalWork(q,state);
     if(request.previousOperation&&request.projectWorkTest&&!request.historicalWorkRevalidation)
      await verifiedFormalWorkTests(request.projectWorkTest,request.projectWorkVerification,request.candidate.H,(request.material.sourceEvidence as Row)?.adoptedProjectSupplements,undefined,request.project);
    },()=>{if(!this.accepting)throw new Error('formal_controller_closing');},state.executionRound,
@@ -947,7 +1003,7 @@ export class FormalReviewControls{
     const closed=state.request.workflowReview?null:await host.settleRejectedReview();
     if(closed)return closed;
     try{
-     if(state.request.historicalWorkRevalidation&&!await host.revalidateHistoricalWork())
+     if(state.request.historicalWorkRevalidation&&!state.request.historicalWorkTestSource&&!await host.revalidateHistoricalWork())
        return await host.finish({status:'needs_evidence',candidate:state.request.candidate,reason:'formal_fixed_project_work_tests_failed'});
      return await (state.request.workflowReview?runDualFormalReviewRound(host,state.request.workflowReview,this.readWorkInbox):runFormalReviewRound(host));
     }catch(error){
@@ -966,7 +1022,7 @@ export class FormalReviewControls{
    }
   }
  }
- async report(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=await this.criteriaView(q,await this.currentView(q.formalReviews().state(operation)));this.selectedReview(q.formalReviews(),id,s);return {...this.public(s),material:s.request.material,prompts:s.request.prompts,...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),...(s.request.effectiveSystems?{effectiveSystems:s.request.effectiveSystems}:{}),fullStages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,proof:s.returned?.proof??null})),result:s.terminal?.result??null,...(s.request.projectCombination?{projectWorkBinding:s.request.projectCombination}:{}),...(s.replacement?{replacement:s.replacement}:{}),originalsRetained:true};}finally{q.close();}}
+ async report(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=await this.criteriaView(q,await this.currentView(q,q.formalReviews().state(operation)));this.selectedReview(q.formalReviews(),id,s);return {...this.public(s),material:s.request.material,prompts:s.request.prompts,...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),...(s.request.effectiveSystems?{effectiveSystems:s.request.effectiveSystems}:{}),fullStages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,proof:s.returned?.proof??null})),result:s.terminal?.result??null,...(s.request.projectCombination?{projectWorkBinding:s.request.projectCombination}:{}),...(s.replacement?{replacement:s.replacement}:{}),originalsRetained:true};}finally{q.close();}}
  async stop(id:string,operation:string,project:Pick<FormalWorkbenchProject,'account'|'repository'>|undefined=this.workbenchProject,legacyProject?:FormalWorkbenchProject){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=q.formalReviews().state(operation);if(s.request.entry!==id)throw new Error('formal_entry_not_selected');
   // New project requests retain their verified identity in the original blob,
   // so cleanup survives a cold/offline page. Old inputs stay immutable and need

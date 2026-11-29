@@ -22,6 +22,14 @@ import {proveUnsentFormalReviewer,readCaptureGapOriginals,verifyCaptureGap} from
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 type Row=Record<string,any>;
+function formalPeerChoice(request:Row){
+  const choice=request.aiSelections?.verifier_impact;
+  return choice?[choice.tool,choice.executable,choice.model,choice.effort]:null;
+}
+export function changedFormalPeer(old:Row,request:Row){
+  return !!old.workflowReview&&!!request.workflowReview&&sameFormalCandidate(old.candidate,request.candidate)&&
+    canonical(formalPeerChoice(old))!==canonical(formalPeerChoice(request));
+}
 export function conflictingFormalRepair(requests:Row[],operation:string,target:SupplementTarget,continuing:boolean,active:(id:string)=>boolean){
   return requests.some(other=>{
     if(other.operation===operation)return false;
@@ -97,7 +105,9 @@ export class FormalReviews{
   }
   private update(id:string,value:Row,terminal=false){const op=this.operation(id),{recordSha256:_previous,...record}=value,data={...record,recordSha256:this.blob(record)};this.event('operation_admitted',id,{recordSha256:data.recordSha256,status:terminal?'complete':'running'});this.db.prepare('UPDATE operations SET status=?,result=?,finished_at=? WHERE id=?').run(terminal?'complete':'running',canonical({...op.result,formalReview:data}),terminal?now():null,id);if(terminal)this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(id,op.generation);}
   private endedReadOnlyReview(old:Row){
-    if(!old.request.workflowReview||old.stages.some((s:Row)=>s.dispatched&&(!s.returned||s.stage.role==='test')))return false;
+    if(!old.request.workflowReview)return false;
+    const sent=(old.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.dispatched);
+    const missing=sent.filter(s=>!s.returned).map(s=>s.stage.key);
     const repaired=old.stages.some((s:Row)=>s.dispatched&&s.stage.role==='fix');
     if(repaired&&old.terminal.result.report?.decision!=='no_change')return false;
     try{
@@ -105,12 +115,22 @@ export class FormalReviews{
       const project=join(root,round===old.request.round?'project':'project-round-'+round);
       if(lstatSync(join(project,'workspace','.git','tongxu-writer.json'),{throwIfNoEntry:false}))return false;
       if(old.captureGap){
-        if(repaired||canonical(old.captureGap)!==canonical(old.terminal.result.captureGap))return false;
+        const gap=old.captureGap as FormalCaptureGap;
+        if(repaired||gap.round!==round||canonical(gap)!==canonical(old.terminal.result.captureGap)||
+           canonical(missing)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
+           gap.unretainedStage&&gap.reason!=='formal_review_capture_retention_limit')return false;
+        for(const role of ['reviewer','verifier_impact'] as const){
+          const lane=gap.lanes.find(l=>l.role===role);
+          const inputs=sent.filter(s=>s.stage.role!=='test'&&s.stage.key.startsWith('round-'+round+'/')&&
+            (s.stage.role==='verifier_impact'?'verifier_impact':'reviewer')===role).map(s=>s.stage.inputSha256);
+          if(canonical(lane?.inputs??[])!==canonical(inputs))return false;
+        }
         verifyCaptureGap(root,old.captureGap);
         return true;
       }
+      if(missing.length)return false;
       for(const lane of ['correctness','impact']){
-        const prefix='round-'+round+'/',stages=old.stages.filter((s:Row)=>s.dispatched&&s.stage.key.startsWith(prefix)&&
+        const prefix='round-'+round+'/',stages=old.stages.filter((s:Row)=>s.dispatched&&s.stage.role!=='test'&&s.stage.key.startsWith(prefix)&&
           (s.stage.role==='verifier_impact')===(lane==='impact'));
         const first=stages[0],last=stages.at(-1);
         if(first?.stage.key!==prefix+lane+'-initial')return false;
@@ -147,7 +167,7 @@ export class FormalReviews{
       return true;
     }catch{return false;}
   }
-  private bindChangedReviewInputs(item:string,packetId:number,request:Row,explicit:boolean){
+  private bindChangedReviewInputs(item:string,packetId:number,request:Row,explicit:boolean,checkHistoricalTest?: (old:Row)=>boolean){
     const binding=request.projectCombination as FormalCombinationBinding|undefined;
     const criteria=binding?.criteria??binding?.source.criteria;
     if(request.candidateMaterialOnly)return;
@@ -159,14 +179,13 @@ export class FormalReviews{
         throw new Error('formal_requirements_binding_invalid');
     }
     const previous=this.db.prepare('SELECT id,status,result,target FROM operations WHERE packet=?').get(packetId) as Row|undefined;
-    if(!previous||previous.status!=='complete'||!JSON.parse(previous.result??'null')?.formalReview)return;
+    if(!previous||previous.status!=='complete'||!JSON.parse(previous.result??'null')?.formalReview){
+      if(request.historicalWorkTestSource)throw new Error('formal_original_operation_active_or_unknown');
+      return;
+    }
     const old=this.state(previous.id),prior=old.request.projectCombination,result=old.terminal?.result;
-    const peer=(value:Row)=>{
-      const choice=value.aiSelections?.verifier_impact;
-      return choice?[choice.tool,choice.executable,choice.model,choice.effort]:null;
-    };
-    const seatChanged=explicit&&old.request.workflowReview&&request.workflowReview&&sameFormalCandidate(old.request.candidate,request.candidate)&&
-      !old.stopped&&!lstatSync(join(old.request.directory,'revoked.json'),{throwIfNoEntry:false})&&canonical(peer(old.request))!==canonical(peer(request));
+    const seatChanged=explicit&&changedFormalPeer(old.request,request)&&
+      !old.stopped&&!lstatSync(join(old.request.directory,'revoked.json'),{throwIfNoEntry:false});
     const closed=result?.status==='closed_unstarted'&&result.knownUnsent===true;
     const ended=result?.status==='pass'&&old.resourcesSettled||closed;
     const changedCriteria=criteria&&canonical(prior?.criteria??prior?.source.criteria??null)!==canonical(criteria);
@@ -175,15 +194,19 @@ export class FormalReviews{
       old.request.previousOperation===request.previousOperation&&missingHistoricalWorkTest(old.request,oldCriteria)&&!old.stopped;
     const missingClosedPlan=closed&&result.reason==='formal_project_work_test_binding_missing'&&request.projectWorkTest&&
       canonical(oldCriteria)===canonical(criteria);
-    const settledSeat=seatChanged&&(ended||result?.status==='needs_evidence'&&old.resourcesSettled&&this.endedReadOnlyReview(old));
-    if(old.request.entry!==request.entry||old.request.candidateMaterialOnly||old.stages.some((s:Row)=>s.dispatched&&!s.returned)||
-       this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(previous.target)||
-       !(settledSeat||ended&&changedCriteria||missingClosedPlan||historical))return;
+    if(old.request.entry!==request.entry||old.request.candidateMaterialOnly||
+       this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(previous.target))return;
+    const hasTest=old.request.historicalWorkTestSource||old.stages.some((s:Row)=>s.stage.role==='test');
+    const testSource=old.request.historicalWorkTestSource??old.operation;
+    const settledSeat=seatChanged&&(!hasTest||request.historicalWorkTestSource===testSource&&checkHistoricalTest?.(old))&&
+      (!hasTest&&ended||['pass','needs_evidence'].includes(result?.status)&&old.resourcesSettled&&this.endedReadOnlyReview(old));
+    if(request.historicalWorkTestSource&&!settledSeat||
+       !settledSeat&&(old.stages.some((s:Row)=>s.dispatched&&!s.returned)||!(ended&&changedCriteria||missingClosedPlan||historical)))return;
     const packet=this.db.prepare('SELECT * FROM packets WHERE id=? AND item=?').get(packetId,item) as Row;
     const summary=JSON.parse(packet.summary),criteriaSha256=criteria?hash(canonical(criteria)):null;
     // Preserve the source packet and its W1/W2 bytes. The new formal request
     // carries the changed requirement, so the original operation stays intact.
-    const mode=settledSeat?{formalPeerSelection:peer(request)}:historical||missingClosedPlan?{formalProjectWorkTest:criteriaSha256}:{};
+    const mode=settledSeat?{formalPeerSelection:formalPeerChoice(request)}:historical||missingClosedPlan?{formalProjectWorkTest:criteriaSha256}:{};
     const fingerprint=hash(canonical({previous:packet.fingerprint,formalProjectCriteria:criteriaSha256,...mode}));
     const next=Number(this.db.prepare(`INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at)
       VALUES(?,?,?,?,?,?,?)`).run(item,fingerprint,packet.manifest_hash,packet.report_hash,packet.context_hash,
@@ -192,7 +215,7 @@ export class FormalReviews{
     this.event('project_criteria_packet',previous.id,{item,previousPacket:packetId,packet:next,criteriaSha256,...mode});
     this.rebindSources(item);
   }
-  register(id:string,item:string,request:Row,expectedPacket?:number,explicit=false){return this.transaction(()=>{
+  register(id:string,item:string,request:Row,expectedPacket?:number,explicit=false,checkHistoricalTest?: (old:Row)=>boolean){return this.transaction(()=>{
     this.mode();if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)||request.kind!=='tongxu-formal-pr-review'||request.item!==item||!isAuthorityDigest(request.workSha256))throw new Error('formal_request_invalid');
     if(request.peerMode){
       formalPeerSummary(request);
@@ -217,6 +240,9 @@ export class FormalReviews{
          old.request.project.testPlanSha256!==request.project.testPlanSha256)
         throw new Error('formal_historical_work_test_binding_invalid');
     }
+    if(request.historicalWorkTestSource!==undefined&&(!request.historicalWorkRevalidation||!request.projectWorkVerification||
+       typeof request.historicalWorkTestSource!=='string'||!checkHistoricalTest))
+      throw new Error('formal_historical_work_test_binding_invalid');
     if(request.candidateReplacement){
       const replacement=request.candidateReplacement,closed=this.state(replacement.operation);
       const packet=this.db.prepare('SELECT manifest_hash FROM packets WHERE id=? AND item=?').get(source.packet,item) as Row|undefined;
@@ -230,7 +256,7 @@ export class FormalReviews{
       this.candidateCancellation(closed.operation,false);
     }
     this.requirements(request,source.context.scope,item);
-    this.bindChangedReviewInputs(item,source.packet,request,explicit);
+    this.bindChangedReviewInputs(item,source.packet,request,explicit,checkHistoricalTest);
     const begun=this.begin(item,'formal-review:'+id);if(!begun.operation)throw new Error(begun.blocked?.[0]??'formal_original_operation_unavailable');if(!begun.duplicate)this.evaluate(begun.operation);const op=this.operation(begun.operation);
     {if(op.status!=='complete'||op.result?.formalReview||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('formal_original_operation_active_or_unknown');const generation=op.generation+1;this.db.prepare('UPDATE operations SET generation=? WHERE id=?').run(generation,op.id);this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(op.target,op.id,generation);}
     this.event('registered',op.id,{id,item,entry:request.entry,packet:op.packet,scope:source.context.scope,requestSha256:this.blob(request)});this.update(op.id,{id,item,candidate:request.candidate,requestSha256:hash(canonical(request)),phase:'prepared',controllerReturned:false});return this.state(op.id);
@@ -255,6 +281,13 @@ export class FormalReviews{
   }
   requests(item:string){return (this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' AND json_extract(data,'$.value.item')=? ORDER BY id").all(item) as Row[]).map(e=>this.state(e.object));}
   currentSource(item:string){return this.source(item);}
+  assertHistoricalWorkAuthority(id:string,authorization:string){
+    const {registration,request}=this.fixed(id);
+    const decision=this.authority.forScope(registration.scope.id,{item:registration.item,target:request.candidate.target}).requests
+      .find(row=>row.proposalSha256===authorization);
+    if(request.authorization.test!==authorization||!decision?.applied||decision.revoked)
+      throw new Error('formal_historical_work_test_authority_required');
+  }
   candidateVerification(id:string,planBytes:Buffer){
     const {request,registration}=this.fixed(id),state=this.state(id);
     const root=request.directory,original=state.stages[0],stage=original?.stage;
@@ -714,7 +747,7 @@ export class FormalReviews{
     if(!f.request.workflowReview||gap.peerMode!==f.request.peerMode||gap.round!==this.executionRound(f)||state.terminal)
       throw new Error('formal_capture_gap_unbound');
     const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));
-    const dispatched=stages.filter(s=>s.dispatched);
+    const dispatched=stages.filter(s=>s.dispatched&&s.stage.role!=='test');
     const unmatched=dispatched.filter(s=>!s.returned).map(s=>s.stage.key);
     if(canonical(unmatched)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
        gap.unretainedStage&&gap.reason!=='formal_review_capture_retention_limit'||

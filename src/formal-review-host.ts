@@ -10,6 +10,7 @@ import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {writeFixed} from './project-work-runtime.js';
 import {DockerRuntime} from './docker-sandbox.js';
+import {proveUnstartedHistoricalWork} from './formal-candidate-evidence.js';
 import {QueueStore} from './queue-store.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
@@ -25,12 +26,12 @@ import {regular,exists,tree,treeHash,git,checkRepairIndex,acquireWorkspace,relea
 import {prepareProjectRepair,testProject,projectTestPlan,projectModelTestResult,bindProjectTestToCandidate,reconcileProjectTests,type ProjectRequest,type ProjectContract} from './project-repair.js';
 import {readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
-import {checkFormalWorkTests,effectiveFormalWorkTest,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
+import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
 import {closedFormalCodexPeer,formalPeerNative,formalPeerSummary,type FormalPeerMode,type FormalPeerSystems} from './formal-peer.js';
 type Row=Record<string,any>;
 // An explicit null combination marks a verified direct work delivery. Older
 // work-associated requests omit it and must recover their original binding.
-export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:string;item:string;round:number;previousOperation:string|null;candidate:FormalStage['candidate'];executionKind:'fixture'|'native_capture';workSha256:string;directory:string;material:FormalRoundHost['material'];config:FormalRoundHost['config'];configRef:{path:string;sha256:string};prompts:{prompts:FormalRoundHost['systems'];promptAssemblies:Row};project:ProjectRequest;authorization:{receive:string;implement:string;test:string};budgets:Array<{phase:'analysis'|'fix'|'candidate';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;aiSelections:Row;peerMode?:FormalPeerMode;effectiveSystems?:FormalPeerSystems;pageQueue?:ReviewPageQueue;workflowReview?:DualReviewPrompts;workbenchProject?:{account:number;repository:number;fullName:string};projectWork?:FormalProjectWork;projectCombination?:FormalCombinationBinding|null;supplementVerification?:Row;projectWorkTest?:FormalWorkTest;projectWorkVerification?:FormalWorkVerification;historicalWorkRevalidation?:true};
+export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:string;item:string;round:number;previousOperation:string|null;candidate:FormalStage['candidate'];executionKind:'fixture'|'native_capture';workSha256:string;directory:string;material:FormalRoundHost['material'];config:FormalRoundHost['config'];configRef:{path:string;sha256:string};prompts:{prompts:FormalRoundHost['systems'];promptAssemblies:Row};project:ProjectRequest;authorization:{receive:string;implement:string;test:string};budgets:Array<{phase:'analysis'|'fix'|'candidate';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;aiSelections:Row;peerMode?:FormalPeerMode;effectiveSystems?:FormalPeerSystems;pageQueue?:ReviewPageQueue;workflowReview?:DualReviewPrompts;workbenchProject?:{account:number;repository:number;fullName:string};projectWork?:FormalProjectWork;projectCombination?:FormalCombinationBinding|null;supplementVerification?:Row;projectWorkTest?:FormalWorkTest;projectWorkVerification?:FormalWorkVerification;historicalWorkRevalidation?:true;historicalWorkTestSource?:string};
 
 /** A host for one original operation. Every native turn, registered test and
  * atomic write passes the same authority/claim/source/stop consumers. */
@@ -188,7 +189,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const prior=(this.material.sourceEvidence as Row)?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
   const revisions=[...new Map([...(prior??[]),...adoptedRepairRevisions(inbox)].map(item=>[item.requestId,item])).values()];
   const root=this.projectRoot(),registeredWork=this.request.projectWorkTest??this.checkCombination?.workTest;
-  const work=await effectiveFormalWorkTest(registeredWork,revisions,root,registeredWork?this.plan!.project!:undefined);
+  const work=await effectiveFormalWorkTest(registeredWork,revisions,root);
   const supplement=revisions.length?await formalRepairSupplementPlan(this.plan!.project!,join(root,'supplement-tests-'+hash(canonical(revisions)).slice(0,24)+'.json'),revisions):null;
   if(work.bytes&&work.test)await writeFixed(work.test.testPlan,work.bytes);
   if(supplement&&work.test)await checkFormalWorkTests(supplement,work.test);
@@ -347,7 +348,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    throw new Error('formal_historical_work_test_authority_required');
   const root=join(this.directory,'historical-work'),key='round-'+this.round+'/test-1',
     revisions=(request.material.sourceEvidence as Row)?.adoptedProjectSupplements??[];
-  const effective=await effectiveFormalWorkTest(work,revisions,root,request.project);
+  const effective=await effectiveFormalWorkTest(work,revisions,root);
   if(!effective.test)return true;
   const previous=(this.records().state(this.operation).stages as ReturnType<ReturnType<QueueStore['formalReviews']>['stage']>[]).find(s=>s.stage.role==='test'&&s.stage.key==='round-'+request.round+'/test-1');
   const input=canonical({candidate:request.candidate,originalRepair:request.previousOperation,testPlanSha256:effective.test.testPlanSha256});
@@ -365,7 +366,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(effective.bytes&&!previous?.dispatched)await writeFixed(effective.test.testPlan,effective.bytes);
   const plan={workspace:saved.workspace,candidate:saved.candidate,
     project:{...saved.project!,...effective.test,generatedDirectories:[],projectFiles:true as const}};
-  const directory=join(root,'registered-test');
+  const records=this.records(),initial=join(root,'registered-test');
+  const attempts=records.progressHistory(this.operation,'historical_work_test_attempt');
+  let directory=(attempts.at(-1)?.directory??initial) as string;
   const assertCandidate=async()=>{
    if(saved.candidate.H!==request.candidate.H||await git(plan.workspace,['rev-parse','HEAD'])!==request.candidate.H||
       await git(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored']))
@@ -373,8 +376,22 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   };
   await assertCandidate();
   if(!previous?.dispatched){
+   if(await exists(directory)){
+    const observationFailed=records.progressHistory(this.operation,'historical_work_test_observation_failed')
+      .some(attempt=>attempt.directory===directory);
+    const evidence=await proveUnstartedHistoricalWork(directory,plan.workspace,plan.project,observationFailed)
+      .catch(error=>{throw new Error('formal_historical_work_test_start_unknown',{cause:error});});
+    await this.refresh(stage);
+    const evidenceSha256=records.retainEvidence(this.operation,evidence);
+    const next=join(root,'registered-test-after-'+hash(canonical([directory,evidenceSha256])).slice(0,24));
+    if(await exists(next))throw new Error('formal_historical_work_test_start_unknown');
+    records.progress(this.operation,'historical_work_test_attempt',{directory:next,previousDirectory:directory,evidenceSha256});
+    directory=next;
+   }else if(attempts.length)throw new Error('formal_historical_work_test_start_unknown');
+   else records.progress(this.operation,'historical_work_test_attempt',{directory});
    let first=true;
    await testProject(plan.workspace,directory,plan.project,{
+    observationFailed:()=>records.progress(this.operation,'historical_work_test_observation_failed',{directory}),
     refresh:async()=>{await assertCandidate();await this.refresh(stage);},
     start:effect=>{
      if(first)this.submit(stage,effect);
@@ -415,8 +432,11 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const workDirectory=join(this.projectRoot(),'project-work-tests'),workTest=plans?plans.workTest:this.request.projectWorkTest;
   const workValidationPlan=workTest?{workspace:this.plan.workspace,candidate:this.plan.candidate,
     project:{...this.plan.project!,...workTest,projectFiles:true as const,generatedDirectories:[]}}:null;
-  const workResult=workValidationPlan?await this.test(workDirectory,undefined,workValidationPlan.project):null;
-  if(workResult){
+  const independentPlan={workspace:this.plan.workspace,candidate:this.plan.candidate,project:this.plan.project!};
+  const originalWork=this.request.projectWorkTest??this.checkCombination?.workTest;
+  const shared=workValidationPlan&&originalWork?await equivalentFormalWorkExecution(originalWork,{plan:independentPlan,directory:finalTest}).catch(()=>undefined):undefined;
+  const workResult=shared??(workValidationPlan?await this.test(workDirectory,undefined,workValidationPlan.project):null);
+  if(workResult&&!shared){
    if(!workResult.passed)throw new Error('formal_fixed_project_work_tests_failed');
    const {result}=await readFailedValidationTests(workDirectory,workValidationPlan!,false);
    if(canonical(result)!==canonical(workResult))throw new Error('formal_project_work_test_capture_changed');
@@ -434,7 +454,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const before=this.plan.candidate,fixed=await commitScopedCandidate(this.plan.workspace,fact.gate.operation,'final',this.round,before,current,fact.gate.grant,fact.gate,'fix: resolve verified formal PR findings');if(fixed.candidate.H===before.H)throw new Error('formal_repair_requires_actual_change');const binding=await bindProjectTestToCandidate(this.plan.workspace,fixed.candidate,tested);
   const supplementVerification=updated?{directory,plan:validationPlan,tests:projectModelTestResult(updated),
     binding:await bindProjectTestToCandidate(this.plan.workspace,fixed.candidate,updated)}:null;
-  const projectWorkVerification:FormalWorkVerification|null=workResult?{directory:workDirectory,plan:workValidationPlan!,
+  const projectWorkVerification:FormalWorkVerification|null=workResult?{
+    ...(shared?{directory:finalTest,plan:independentPlan,independent:true as const}:{directory:workDirectory,plan:workValidationPlan!}),
     tests:projectModelTestResult(workResult),binding:await bindProjectTestToCandidate(this.plan.workspace,fixed.candidate,workResult)}:null;
   const stages=this.records().state(this.operation).stages,reviewFixRecord={...this.peerMarker(),candidate:this.request.candidate,H2:fixed.candidate.H,stages:stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,inputSha256:s.stage.inputSha256,systemSha256:s.stage.systemSha256,originals:s.returned?.proof.originals??null})),registeredTests:projectModelTestResult(tested),testCandidateBinding:binding,
     ...(reused?{independentTestCallId:reused.callId}:{}),...(supplementVerification?{supplementVerification}:{}),...(projectWorkVerification?{projectWorkVerification}:{})},recordSha256=hash(canonical(reviewFixRecord));
