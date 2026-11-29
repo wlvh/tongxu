@@ -377,7 +377,7 @@ export class FormalReviews{
   }
   requests(item:string){return (this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' AND json_extract(data,'$.value.item')=? ORDER BY id").all(item) as Row[]).map(e=>this.state(e.object));}
   currentSource(item:string){return this.source(item);}
-  private deliveryRegistration(candidate:Candidate,scopeId:string|null,onlyDual=false){
+  private deliveryRegistration(candidate:Pick<Candidate,'repository'|'pr'>,scopeId:string|null,onlyDual=false){
     return this.db.prepare(`SELECT e.object FROM events e
       JOIN items i ON i.id=json_extract(e.data,'$.value.item')
       LEFT JOIN blobs b ON b.hash=json_extract(e.data,'$.value.requestSha256')
@@ -387,7 +387,7 @@ export class FormalReviews{
         ${onlyDual?"AND json_type(CAST(b.bytes AS TEXT),'$.workflowReview')='object'":''}
       ORDER BY e.id DESC LIMIT 1`).get(candidate.repository.toLowerCase(),candidate.pr,scopeId,scopeId) as {object:string}|undefined;
   }
-  hasDualDeliveryReview(candidate:Candidate){return !!this.deliveryRegistration(candidate,null,true);}
+  hasDualDeliveryReview(candidate:Pick<Candidate,'repository'|'pr'>){return !!this.deliveryRegistration(candidate,null,true);}
   receiverWorkflow(item:string,packet:number){
     const source=this.source(item);
     if(source.packet!==packet)throw new Error('reception_material_changed_refresh_required');

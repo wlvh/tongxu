@@ -514,10 +514,13 @@ test('the normal reception HTTP action recognizes a configured dual workflow bef
   assert.equal(f.q.status().claims.length,0);
 });
 
-test('a reviewed member cannot authorize reception of the separately tested ordered composition',async t=>{
-  const f=await formalFixture(t),review=await dualReview(t,f),docker=await dockerProtocolFixture(t);
+for(const split of [false,true])test('a reviewed member cannot authorize reception of the separately tested ordered composition'+(split?' from another configured queue':''),async t=>{
+  const source=await formalFixture(t),review=await dualReview(t,source),docker=await dockerProtocolFixture(t);
   assert.equal(review.phase,'pass');
-  const {H,B,repository,target}=f.live.candidate,newH=await f.newHead(),now=new Date().toISOString(),snapshots=[];
+  const {H,B,repository,target}=source.live.candidate;
+  const f=split?await formalFixture(t,'pass',false,false,{workspace:source.entry.objects,H,B,issue:source.live.issue}):source;
+  if(split)await registerSplitDelivery(source,f);
+  const newH=await f.newHead(),now=new Date().toISOString(),snapshots=[];
   for(const [i,head] of [H,newH].entries()){
     const path=join(f.root,'delivery-member-'+i),snapshot=await Snapshot.create(path,repository,i+1,[],[]);
     snapshot.manifest.candidate={repository,pr:i+1,H:head,B,mergeBase:B,targetRef:target,observedAt:now};

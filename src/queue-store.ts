@@ -375,30 +375,42 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         .run('formal-delivery-context:'+hash(context.plan.path),sha);
     });
   }
-  private localFormalDeliveryReview(item:string,packet:number,executionKind:string){
-    const read=()=>{
-      if(!this.db.prepare("SELECT 1 FROM events WHERE kind='formal_review_registered' LIMIT 1").get())return null;
-      const source=this.authorityItem(item);
-      if(source.candidate.kind==='development-task')return null;
-      const current=this.packet(source.packet),summary=parse(current,'summary');
-      const composition=summary.composition??(summary.integration?this.integrationMaterial(current,false)?.source.composition:null);
-      return this.formalReviewRecords(fn=>fn()).deliveryReview(source,packet,executionKind,composition?currentMembers(composition):[]);
-    };
-    return this.db.isTransaction?read():this.transaction(read);
+  private formalDeliveryMembers(packet:Row){
+    const summary=parse(packet,'summary'),composition=summary.composition??(summary.integration?this.integrationMaterial(packet,false)?.source.composition:null);
+    return composition?currentMembers(composition):[];
+  }
+  private openFormalDeliverySource(source:FormalDeliveryContext['sources'][number]){
+    let other:QueueStore;
+    try{other=QueueStore.connectStored(source.store,true);}
+    catch{throw new Error('formal_delivery_source_unavailable');}
+    try{
+      other.db.exec('BEGIN');
+      const anchor=other.formalDeliveryAnchor(source.item);
+      if(anchor.repository.toLowerCase()!==source.repository.toLowerCase()||anchor.pr!==source.pr)
+        throw new Error('formal_delivery_source_changed');
+      return other;
+    }catch(error){
+      other.close();
+      if(error instanceof Error&&error.message==='formal_delivery_source_changed')throw error;
+      throw new Error('formal_delivery_source_unavailable',{cause:error});
+    }
   }
   formalDeliveryReview(item:string,packet:number,executionKind:string):import('./formal-review-store.js').FormalDeliveryReview|null{
     return this.db.isTransaction?this.checkedFormalDeliveryReview(item,packet,executionKind):
       this.transaction(()=>this.checkedFormalDeliveryReview(item,packet,executionKind));
   }
   private checkedFormalDeliveryReview(item:string,packet:number,executionKind:string):import('./formal-review-store.js').FormalDeliveryReview|null{
-    const local=this.localFormalDeliveryReview(item,packet,executionKind);
-    const candidate=parse(this.item(item),'candidate');
-    if(candidate.kind==='development-task')return local;
-    const contexts=this.formalDeliveryContexts();
+    const itemRow=this.item(item),candidate=parse(itemRow,'candidate');
+    if(candidate.kind==='development-task')return null;
+    const contexts=this.formalDeliveryContexts(),
+      registered=this.db.prepare("SELECT 1 FROM events WHERE kind='formal_review_registered' LIMIT 1").get();
+    if(!contexts.length&&!registered)return null;
+    const members=this.formalDeliveryMembers(this.packet(itemRow.current_packet)),subjects=[candidate,...members];
+    const local=registered?this.formalReviewRecords(fn=>fn()).deliveryReview(this.authorityItem(item),packet,executionKind,members):null;
     if(!contexts.length)return local;
     const matches=new Map<string,{source:FormalDeliveryContext['sources'][number];context:FormalDeliveryContext}>();
     for(const context of contexts)for(const source of context.sources){
-      if(source.repository.toLowerCase()!==candidate.repository.toLowerCase()||source.pr!==candidate.pr)continue;
+      if(!subjects.some(subject=>source.repository.toLowerCase()===subject.repository.toLowerCase()&&source.pr===subject.pr))continue;
       const key=canonical(source),old=matches.get(key)?.context;
       if(old&&canonical([old.catalog,old.projectWork??null,old.implementation??null])!==
          canonical([context.catalog,context.projectWork??null,context.implementation??null]))
@@ -407,6 +419,19 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     }
     if(contexts.some(context=>context.unresolved))throw new Error('formal_delivery_source_unavailable');
     if(!matches.size)return local;
+    if(members.length){
+      for(const {source,context} of matches.values()){
+        assertFormalDeliveryFile(context.plan);
+        assertFormalDeliveryFile(context.catalog);
+        if(source.required)throw new Error('formal_delivery_review_required');
+        if(source.store===this.directory)continue;
+        const other=this.openFormalDeliverySource(source);
+        try{
+          if(other.formalReviewRecords(fn=>fn()).hasDualDeliveryReview(source))throw new Error('formal_delivery_review_required');
+        }finally{other.close();}
+      }
+      return local;
+    }
     if(matches.size!==1)throw new Error('formal_delivery_source_ambiguous');
     const {source,context}=matches.values().next().value!;
     assertFormalDeliveryFile(context.plan);
@@ -423,14 +448,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const current=this.authorityItem(item),c=current.candidate;
     if(current.packet!==packet||current.subjectSha256!==null||!current.current||!current.evidenceComplete||current.prerequisites.length)
       throw new Error('formal_delivery_review_required');
-    let other:QueueStore;
-    try{other=QueueStore.connectStored(source.store,true);}
-    catch{throw new Error('formal_delivery_source_unavailable');}
+    const other=this.openFormalDeliverySource(source);
     try{
-      other.db.exec('BEGIN');
-      const anchor=other.formalDeliveryAnchor(source.item);
-      if(anchor.repository.toLowerCase()!==source.repository.toLowerCase()||anchor.pr!==source.pr)
-        throw new Error('formal_delivery_source_changed');
       const records=other.formalReviewRecords(fn=>fn());
       if(!source.required&&!records.hasDualDeliveryReview(c))return null;
       const matching=(other.db.prepare(`SELECT id FROM items WHERE
