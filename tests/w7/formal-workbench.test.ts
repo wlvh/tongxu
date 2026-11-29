@@ -46,6 +46,11 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  assert.equal(await git(f.entry.objects,['merge-base',H0,H1]),H0);
  const target={source:'work-A',requestId:randomUUID(),task:'ordinary-A',operation:randomUUID()};
  const work={id:randomUUID(),account:7,repository:1,nodeId:'R_1',target};
+ const issueBodySha256=hash(f.live.issue.body);
+ const binding:FormalCombinationBinding={kind:'direct',workId:work.id,version:1,issueBodySha256,H:H0,
+   source:{repository:candidate.repository,target:candidate.target,H0,H:H0,B:candidate.B},
+   criteria:{requestId:target.requestId,testPlanSha256:f.entry.repair.testPlanSha256,requirements:{
+     goal:'Check the original scoped label behavior',acceptance:['Run the registered project tests'],requirementSha256:issueBodySha256}}};
  const requestId=randomUUID(),text='Keep this request in its original formal recipient';
  const items=await freezeRepairInbox(f.root,1,work,[{requestId,originalRequestId:requestId,text,receivedAt:new Date().toISOString()}]);
  const originalReport={report:'Original recipient returned without adopting the supplement'};
@@ -58,13 +63,13 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  const observation={result:{complete:true},records:[{kind:'pr',body:Buffer.from(JSON.stringify({body:publicRecord}))}]};
  const live={...f.live,evidence:material.sourceEvidence,observation} as typeof f.live;
  const fix=(operation:string,round:number,H:string,nextH:string,previousOperation:string|null)=>({
-   operation,executionRound:round,stopped:false,request:{candidate:{...candidate,H},directory:round===1?f.root:f.entry.root,projectWork:work,previousOperation},
+   operation,executionRound:round,stopped:false,request:{candidate:{...candidate,H},directory:round===1?f.root:f.entry.root,projectWork:work,projectCombination:binding,previousOperation},
    stages:[{stage:{key:'round-'+round+'/fix',role:'fix'},dispatched:true,returned:{proof:{native:{company:'OpenAI',sessionId:'fixture-session-'+round}},result:originalReport}}],
    terminal:{result:{status:'awaiting_publication',fix:{H1:nextH,publicRecord,recordSha256:hash(operation)}}}
  });
  const first=fix('first-repair',1,H0,H1,null),second=fix('second-repair',2,H1,candidate.H,first.operation);
  const requirementsSha256=hash('H2 requirements'),reviewed={operation:'reviewed-H2',item:f.item,packet:f.q.formalReviews().currentSource(f.item).packet,stopped:false,resourcesSettled:true,stages:[],
-   request:{candidate:{...candidate,requirementsSha256},previousOperation:second.operation,projectWork:work,material},terminal:{result:{status:'pass'}}};
+   request:{candidate:{...candidate,requirementsSha256},previousOperation:second.operation,projectWork:work,projectCombination:binding,material},terminal:{result:{status:'pass'}}};
  const history=[first,second,reviewed],publicationSha=(operation:string)=>hash(operation+' publication');
  // The original publication and returned reports are fixed fixture inputs.
  // The handoff, local Owner projection, and both queue transactions are real.
@@ -79,9 +84,19 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
      publicationSha256:publicationSha(repair.operation),fixSha256:repair.terminal.result.fix.recordSha256,testPlans:[],protectedPaths:[],image:'fixture-image',contract:'fixture contract',revisions:[]}
  } satisfies EndedRepairSupplement));
  let beforeRead=async()=>{};
- const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>{await beforeRead();return live;});
+ let knownCriteria=false,checkedCriteria=0;
+ const verifyCriteria=async(actual:FormalCombinationBinding)=>{
+   assert.deepEqual(actual,binding);
+   if(!knownCriteria)throw new Error('formal_original_project_work_changed');
+   return ()=>{assert.equal(knownCriteria,true);checkedCriteria++;};
+ };
+ const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>{await beforeRead();return live;},
+   undefined,undefined,undefined,undefined,verifyCriteria);
  const read=()=>controls.workRepairInbox(target,requestId,text);
+ assert.equal((await read())?.endedRepair,undefined,'a repair whose original criteria cannot be verified keeps its handoff unresolved');
+ knownCriteria=true;
  const original=await read(),handoff=original?.endedRepair;
+ assert.ok(checkedCriteria>0);
  assert.equal(handoff?.H,candidate.H);
  assert.equal((await controls.workRepairInbox(target,randomUUID(),text))?.endedRepair?.H,candidate.H);
  assert.deepEqual(handoff?.published?.ancestors?.map(step=>[step.previousH,step.H]),[[H0,H1]]);
@@ -96,7 +111,8 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
      return requireCurrent.apply(this,args);
    });
    try{
-     const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>{reads++;fresh=true;return live;});
+     const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>{reads++;fresh=true;return live;},
+       undefined,undefined,undefined,undefined,verifyCriteria);
      const restored=await cold.workRepairInbox(target,requestId,text);
      assert.equal(reads,1);
      assert.deepEqual(restored,original);
