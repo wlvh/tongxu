@@ -1763,10 +1763,12 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    // The ordinary project implementation has its own Git/Docker integration
    // test. A repair may advance the PR while this delivery stays fixed.
    const received={...f.live.candidate};
+   const registeredTests=hash(await readFile(f.entry.repair.testPlan));
+   assert.equal(registeredTests,JSON.parse(await readFile(f.catalog,'utf8')).entries[0].repair.testPlanSha256);
    t.mock.method(ProjectWork.prototype,'detail',async(_scope:unknown,id:string)=>{
      assert.equal(id,workId);
      const {H,B,target,repository}=received,workHead=combined?'a'.repeat(40):H;
-     const formalCriteria={requestId:a.requestId,testPlanSha256:f.entry.repair.testPlanSha256,
+     const formalCriteria={requestId:a.requestId,testPlanSha256:registeredTests,
        requirements:{goal:'Fixture adopted task',acceptance:['Registered test'],requirementSha256:f.entry.issue.bodySha256}};
      return {draft:{id,version:1,source:a.source,requestId:a.requestId,issue:f.entry.issue,delivery:{H:workHead},preparation:{H:B}},
        resultStatus:{current:true},formalCriteria,
