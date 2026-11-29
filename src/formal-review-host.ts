@@ -187,8 +187,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  async admitRepairRevisions(inbox:FormalRepairInboxItem[]){
   const prior=(this.material.sourceEvidence as Row)?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
   const revisions=[...new Map([...(prior??[]),...adoptedRepairRevisions(inbox)].map(item=>[item.requestId,item])).values()];
-  const project=this.plan!.project!,root=this.projectRoot(),work=await effectiveFormalWorkTest(this.request.projectWorkTest,revisions,root);
-  const supplement=revisions.length?await formalRepairSupplementPlan(project,join(root,'supplement-tests-'+hash(canonical(revisions)).slice(0,24)+'.json'),revisions):null;
+  const root=this.projectRoot(),work=await effectiveFormalWorkTest(this.request.projectWorkTest,revisions,root);
+  const supplement=revisions.length?await formalRepairSupplementPlan(this.plan!.project!,join(root,'supplement-tests-'+hash(canonical(revisions)).slice(0,24)+'.json'),revisions):null;
   if(work.bytes&&work.test)await writeFixed(work.test.testPlan,work.bytes);
   if(supplement&&work.test)await checkFormalWorkTests(supplement,work.test);
   await this.refresh();
