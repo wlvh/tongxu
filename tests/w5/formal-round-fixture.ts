@@ -88,7 +88,7 @@ export async function ended(f:Awaited<ReturnType<typeof formalFixture>>,operatio
 }
 
 export async function assertFormalImpactRevoked(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,
- operation:string,stageKey:string,peerTrace?:string){
+ operation:string,stageKey:string,peerTrace?:string,codexPeer=false){
  const records=f.q.formalReviews(),request=records.state(operation).request;
  const optional=(path:string)=>{
    try{return readFileSync(path);}
@@ -126,14 +126,17 @@ export async function assertFormalImpactRevoked(t:test.TestContext,f:Awaited<Ret
  assert.ok(boundary,'reached the real registered impact effect');
  const {stage,files,originals,prior,trace:originalTrace}=boundary,after=impactFiles(stage.directory);
  const frames=(wire:Buffer|null|undefined)=>wire?.toString().trim().split('\n').filter(Boolean).map(line=>JSON.parse(line))??[];
- const prompts=peerTrace?frames(after['stdin.ndjson']).filter(frame=>frame.method==='session/prompt').length:0;
+ const prompts=frames(after['stdin.ndjson']).filter(frame=>frame.method===(codexPeer?'turn/start':'session/prompt')).length;
  const impact=records.stage(operation,stageKey);
  t.diagnostic(JSON.stringify({stage:stageKey,revoke:true,stdinBefore:files['stdin.ndjson']?.length??0,
    stdinAfter:after['stdin.ndjson']?.length??0,prompts,launch:!!after['launch.json'],
    promptBoundary:!!after['prompt-boundaries.ndjson'],returned:!!impact.returned,phase:refused.phase,reason:refused.detail?.reason}));
  assert.ok(optional(join(request.directory,'revoked.json')));
  assert.equal(prompts,0);
- if(peerTrace){
+ if(codexPeer){
+   assert.ok(frames(after['stdin.ndjson']).some(frame=>frame.method==='thread/start'),'Codex bootstrap metadata was recorded');
+   assert.deepEqual(after,files);
+ }else if(peerTrace){
    const original=files['stdin.ndjson'],wire=after['stdin.ndjson'];
    assert.ok(original&&wire&&frames(original).some(frame=>frame.method==='session/new'),'ACP bootstrap metadata was recorded');
    assert.deepEqual(wire.subarray(0,original.length),original);

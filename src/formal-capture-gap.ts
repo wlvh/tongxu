@@ -10,9 +10,9 @@ import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 type Lane=FormalCaptureGap['lanes'][number];
 const streams=['stdin.ndjson','stdout.ndjson','stderr.txt'];
 
-export function requireUnsentCapture(directory:string,role:Lane['role']){
+export function requireUnsentCapture(directory:string,role:Lane['role'],codex=role==='reviewer'){
   const names=readdirSync(directory);
-  if(role==='reviewer'
+  if(codex
     ?names.some(name=>name==='inputs.json'||/^turn-\d+-intent\.json$/.test(name))
     :names.includes('prompt-boundaries.ndjson'))
     throw new Error('formal_capture_gap_unbound');
@@ -71,7 +71,7 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
     for(const lane of gap.lanes){
       const name=lane.role==='reviewer'?'correctness':'impact';
       const original=join(directory,`round-${gap.round}-${name}-initial`);
-      if(!lane.inputs.length)requireUnsentCapture(original,lane.role);
+      if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       readCaptureGapOriginals(original,Object.keys(lane.files),lane.files);
     }
   }catch(error){
