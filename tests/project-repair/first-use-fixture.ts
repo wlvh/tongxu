@@ -1041,8 +1041,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const sameIssue=fault==='workflow-same-issue';
    const {AISettings}=await import('../../src/ai-settings.js');
    const {firstCodingWorkflowRevision}=await import('../../src/coding-workflow-source.js');
+   const {upstreamRevision}=await import('../../src/role-prompts.js');
    let active=false;
-   t.mock.method(AISettings.prototype,'workflowRevision',()=>active?firstCodingWorkflowRevision:'legacy');
+   t.mock.method(AISettings.prototype,'workflowRevision',()=>active?firstCodingWorkflowRevision:upstreamRevision);
    const old=first.requestId,detail=async(id:string)=>(await get('/api/project-work/'+id)).value.draft;
    assert.equal((await post('/api/project-work/'+old+'/prepare',{goal:first.goal})).status,202);
    await wait(old,'prepared');

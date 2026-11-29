@@ -1716,10 +1716,11 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
      projectSecretary:{root:join(f.root,'project-chat'),codexExecutable:f.n.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:30000,billing:'existing_subscription_only',executionKind:'fixture'}
    };
    // The ordinary project implementation has its own Git/Docker integration
-   // test. This boundary fixture supplies just its received delivery identity.
+   // test. A repair may advance the PR while this delivery stays fixed.
+   const received={...f.live.candidate};
    t.mock.method(ProjectWork.prototype,'detail',async(_scope:unknown,id:string)=>{
      assert.equal(id,workId);
-     const {H,B,target,repository}=f.live.candidate,workHead=combined?'a'.repeat(40):H;
+     const {H,B,target,repository}=received,workHead=combined?'a'.repeat(40):H;
      const formalCriteria={requestId:a.requestId,testPlanSha256:f.entry.repair.testPlanSha256,
        requirements:{goal:'Fixture adopted task',acceptance:['Registered test'],requirementSha256:f.entry.issue.bodySha256}};
      return {draft:{id,version:1,source:a.source,requestId:a.requestId,issue:f.entry.issue,delivery:{H:workHead},preparation:{H:B}},
@@ -1727,7 +1728,8 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
        ...(combined?{integrationSource:{H:workHead,H0:'b'.repeat(40),B,target,repository},integrationValidation:{state:'tested',H,B,target}}:{})};
    });
    t.mock.method(ProjectWork.prototype,'checkFormalCombination',async function(this:ProjectWork,scope:Parameters<ProjectWork['checkFormalCombination']>[0],binding:FormalCombinationBinding){
-     assert.equal(binding.workId,workId);assert.equal(binding.H,f.live.candidate.H);
+     assert.equal(binding.workId,workId);assert.equal(binding.H,received.H);
+     assert.equal(binding.source.H,combined?'a'.repeat(40):received.H);
      const check=()=>{if(combined)this['assertIntegrationTarget']!(scope,binding.source);};check();return check;
    });
    t.mock.method(IssueImplementationControls.prototype,'supplementTargets',async()=>[{...a,title:'A'},{...b,title:'B'}]);
