@@ -21,12 +21,14 @@ export type RepairCheckpoint='before-repair'|'after-repair';
 export type ReadRepairInbox=(work:FormalProjectWork,operation:string,round:number,H:string,executionKind:string,recheck?:string[])=>Promise<FormalRepairInboxItem[]>;
 const path=(directory:string,round:number,checkpoint:RepairCheckpoint)=>join(directory,'repair-inbox-'+round+(checkpoint==='after-repair'?'-after':'')+'.json');
 
-export async function readRepairInbox(directory:string,round:number,work:FormalProjectWork,checkpoint:RepairCheckpoint='before-repair'):Promise<FormalRepairInboxItem[]|null>{
+export async function readRepairInbox(directory:string,round:number,work:FormalProjectWork,checkpoint:RepairCheckpoint='before-repair',
+  retain?:(path:string,bytes:Buffer)=>void):Promise<FormalRepairInboxItem[]|null>{
   const file=path(directory,round,checkpoint);
   if(!await exists(file))return null;
-  const saved=JSON.parse((await regular(file,512*1024)).toString());
+  const bytes=await regular(file,512*1024),saved=JSON.parse(bytes.toString());
   if(canonical(saved.work)!==canonical(work)||saved.round!==round||!Array.isArray(saved.items))
     throw new Error('formal_repair_inbox_binding_changed');
+  retain?.(file,bytes);
   return saved.items;
 }
 
@@ -42,6 +44,9 @@ export type AdoptedRepairRevision=Pick<RepairInboxItem,'requestId'|'originalRequ
 export const adoptedRepairRevisions=(items:FormalRepairInboxItem[]):AdoptedRepairRevision[]=>items.flatMap(item=>
   item.revision?[{requestId:item.requestId,originalRequestId:item.originalRequestId,revision:item.revision}]:[]);
 
+export const formalRepairRevisions=(prior:AdoptedRepairRevision[]|undefined,items:FormalRepairInboxItem[])=>
+  [...new Map([...(prior??[]),...adoptedRepairRevisions(items)].map(item=>[item.requestId,item])).values()];
+
 export async function verifiedRepairSupplementTests(verification:Record<string,any>,H:string){
   const {result}=await readFailedValidationTests(verification.directory,verification.plan,false);
   if(!result.passed||verification.binding.candidate.H!==H||hash(canonical(result))!==verification.binding.testResultCanonicalSha256)
@@ -50,12 +55,18 @@ export async function verifiedRepairSupplementTests(verification:Record<string,a
 }
 
 export async function formalRepairSupplementPlan(original:ProjectContract,path:string,revisions:AdoptedRepairRevision[]){
+  const plan=await formalRepairSupplementDefinition(original,path,revisions);
+  if(!plan)return null;
+  await writeFixed(path,plan.bytes);
+  return plan.project;
+}
+
+export async function formalRepairSupplementDefinition(original:ProjectContract,path:string,revisions:AdoptedRepairRevision[]){
   if(!revisions.length)return null;
   const {plan}=await projectTestPlan(original);
   const tools=revisions.map(({revision})=>({
     id:repairSupplementTest(revision),argv:[plan.executor!.node,'--input-type=module','--eval',revision.validation.script],timeoutMs:30000
   }));
   const bytes=canonical({...plan,tools});
-  await writeFixed(path,bytes);
-  return {...original,testPlan:path,testPlanSha256:hash(bytes)};
+  return {bytes,project:{...original,testPlan:path,testPlanSha256:hash(bytes)}};
 }

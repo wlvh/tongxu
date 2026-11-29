@@ -482,6 +482,34 @@ test('known validation failure shows the retained final and offers only an expli
  p.run('projectWorkData().detail.validationFailure.eligible=true;projectWorkData().detail.validationFailure.requestId="supplement-exact";renderProjectWork();');const action=find(p.nodes.get('content'),'按原范围修正验证').onclick();assert.ok(p.fetchCalls[0]!.path.endsWith(summary.id+'/correct-validation'));assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{requestId:'supplement-exact'});p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'work_validation_material_consent_required'})});await action;assert.equal(p.fetchCalls.length,1);
 });
 
+test('stopped work offers the exact released correction only while its original evidence is available',async()=>{
+ const p=await workPage(),requestId='original-implementation',draft={...detail.draft,requestId,stage:'execution',stopRequested:true};
+ p.run('const implementationReason=reason=>reason');
+ const request={id:requestId,phase:'active_or_unknown',controllerActive:false,validationCorrectionRegistered:true};
+ const recovered={requestId,status:'failed',H:null};
+ p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().detail='+JSON.stringify({
+   draft,execution:{requests:[request]},validationRecovery:recovered
+ })+';projectWorkData().works='+JSON.stringify([{...summary,execution:request}])+";view='project-work';renderProjectWork();render=()=>{};");
+ const content=()=>p.nodes.get('content'),stopped='核对并结清已停止的原验证修正',first='核对并结清已停止的原失败',running='核对并记录原验证修正';
+ assert.equal(p.fetchCalls.length,0);
+ assert.equal(find(content(),first),undefined);
+ assert.equal(find(content(),running),undefined);
+ assert.equal(find(content(),'按原范围修正验证'),undefined);
+ const action=find(content(),stopped).onclick();
+ assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+draft.id+'/reconcile-validation');
+ assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{requestId});
+ respond(p,0,{error:'implementation_validation_recovery_evidence_required'},503);await action;
+ p.run('projectWorkData().detail.validationRecovery=null;renderProjectWork();');
+ assert.equal(find(content(),stopped),undefined);
+ assert.equal(find(content(),first),undefined);
+ p.run('projectWorkData().detail.draft.stopRequested=false;projectWorkData().detail.validationRecovery='+JSON.stringify(recovered)+';renderProjectWork();');
+ assert.ok(find(content(),running));
+ assert.equal(find(content(),stopped),undefined);
+ assert.equal(p.fetchCalls.length,1);
+ p.run('projectWorkData().detail.draft.stopRequested=true;projectWorkData().detail.validationRecovery=null;delete projectWorkData().detail.execution.requests[0].validationCorrectionRegistered;renderProjectWork();');
+ assert.ok(find(content(),first));
+});
+
 test('expired preparation and known failure recovery use explicit separate actions and preserve the clean-H0 restart explanation',async()=>{
  const p=await workPage(),proposal={goal:'same goal',acceptance:[],allowedPaths:[],protectedPaths:[],questions:[],validation:{description:'fixed',script:'test'},report:'old full proposal'},item={...detail.draft,version:1,stage:'prepared',preparation:{proposal}};
  p.run('projectWorkData().selected='+JSON.stringify(summary.id)+';projectWorkData().detail='+JSON.stringify({draft:item})+';projectWorkData().works='+JSON.stringify([{...summary,stage:'prepared'}])+";view='project-work';renderProjectWork();render=()=>{};");assert.equal(p.fetchCalls.length,0);

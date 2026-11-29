@@ -59,7 +59,8 @@ export async function readImplementationResult(state:Row){
   if((covered||state.result.status==='completed')&&manifest.request.workspaceRequest.projectFiles){
    try{
     const validation=validationCallId===undefined
-     ? await readFailedValidationTests(join(root,'attempt-1','post-repair-1'),plan,false)
+     ? await readFailedValidationTests(state.result.validationCorrection?join(root,'validation-correction','post-repair'):
+        join(root,'attempt-1','post-repair-1'),plan,false)
      : await readLatestProjectToolValidation(state.result.validationCorrection?join(root,'validation-correction'):root,native,plan);
     if(covered&&(plan.candidate.H!==state.H0||!validation.result.tools.some((tool:Row)=>tool.id==='supplement-'+manifest.request.continuation.amendment.inputSha256.slice(0,20)&&tool.exitCode===0)||
        canonical(await bindProjectTestToCandidate(plan.workspace,plan.candidate,validation.result))!==canonical(state.result.testCandidateBinding)))throw new Error('implementation_validation_capture_changed');

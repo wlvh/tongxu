@@ -742,12 +742,19 @@ export class FormalReviews{
     const failedFix=f.events.find(e=>e.kind==='formal_review_fix_failed')?.data as {generation:number;validation:FormalFixValidation}|undefined;
     const fixWorkspaceRelease=f.events.find(e=>e.kind==='formal_review_fix_workspace_release')?.data as {generation:number;record:FormalFixClosure}|undefined;
     const fixWorkspaceReleased=f.events.some(e=>e.kind==='formal_review_fix_workspace_released');
+    const executionRound=this.executionRound(f);
+    const roundInputs=stages.filter(s=>s.dispatched&&s.stage.key.startsWith('round-'+executionRound+'/'));
+    // Eligibility is a chance to examine originals, not proof that a writer
+    // ended or that any registered test ran.
+    const canReadFixOriginals=!!f.request.workflowReview&&!stored&&!captureGap&&
+      roundInputs.at(-1)?.stage.role==='fix'&&roundInputs.every(s=>s.returned)&&
+      roundInputs.some(s=>s.stage.role==='fix'&&s.returned?.result.decision==='repaired');
     const canCheckUnstarted=holdsTarget&&!stored&&!captureGap&&!replacement&&
       (f.request.candidateMaterialOnly?stages.length<=1&&stages.every(s=>!s.dispatched&&!s.returned):
         !stages.length||!!this.unstartedReviewer(f.request,stages));
-    return {holdsTarget,generation:op.generation,canCheckUnstarted,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    return {holdsTarget,generation:op.generation,canCheckUnstarted,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
-      canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease),
+      canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   replaceEndedDual(id:string,round:number,keys:string[],ended:Row[],workspace:Row|null,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.check(id,observations),state=this.state(id),prefix='round-'+round+'/';
@@ -899,12 +906,15 @@ export class FormalReviews{
       requireFormalFixClosure(closure);
       const {op}=this.fixClosureBinding(id,closure.record.validation);
       if(result.status==='fix_validation_failed'){
-        if(!failed||failed.generation!==op.generation||canonical(failed.validation)!==canonical(closure.record.validation)||
-           closure.record.H!==f.request.candidate.H||result.reason!==formalFixFailureReason(failed.validation))
+        if((failed?failed.generation!==op.generation||canonical(failed.validation)!==canonical(closure.record.validation):
+           !closure.record.recoveryOriginals)||closure.record.H!==f.request.candidate.H||
+           result.reason!==formalFixFailureReason(closure.record.validation))
           throw new Error('formal_fix_original_effect_unverified');
       }else if(failed||result.status!=='awaiting_publication'||closure.record.H!==result.fix?.H1||
          closure.record.validation.treeSha256!==result.fix?.tested.candidateTreeSha256)throw new Error('formal_fix_original_effect_unverified');
       closure.check();
+      if(result.status==='fix_validation_failed'&&!failed)
+        this.event('fix_failed',id,{generation:op.generation,validation:closure.record.validation});
       this.event('fix_workspace_release',id,{generation:op.generation,record:closure.record});
     }else if(failed||result.status==='fix_validation_failed')throw new Error('formal_fix_original_effect_unverified');
     this.event('terminal',id,{result});

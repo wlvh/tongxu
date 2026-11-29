@@ -9,7 +9,7 @@ import {readEndedReadonlyImplementationFailure,readEndedProjectEditRejection,isR
 import {captureImplementationAI,parseImplementationAI,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles} from './project-work-preparation.js';
-import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
+import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
 import {workValidationDefinition,definitionConsentContents,definitionScopeAllows} from './work-validation-definition.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {readRepairSession} from './repair-native.js';
@@ -29,7 +29,7 @@ import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {withQueueRepairLock} from './queue-repair.js';
 import {prepareIssueImplementation,runIssueImplementation,runValidationCorrection,validationCorrectionInput,type ImplementationRequest} from './issue-implementation.js';
-import type {ProjectContract,ProjectRequest} from './project-repair.js';
+import {bindProjectTestToCandidate,type ProjectContract,type ProjectRequest} from './project-repair.js';
 import type {DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
 import type {PublishedHandoffLocation} from './formal-review-controls.js';
@@ -323,7 +323,7 @@ export class IssueImplementationControls{
   }
   async stopProjectWork(id:string,issueNumber:number,request:ProjectWorkRequest){const entry=this.entry(id),q=await QueueStore.open(entry.store);let s:Row|null;try{s=this.projectWorkState(q,entry,issueNumber,request);}finally{q.close();}if(!s)throw new Error('project_work_original_not_registered');return this.stop(id,s.id);}
   private publicState(s:Row){return {sourceId:'implementation-'+hash(canonical([s.source,s.id])).slice(0,32),id:s.id,task:s.task,logicalOwner:s.logicalOwner,supplement:s.supplement,issue:s.issue,workflow:s.workflow,lastRecordedAt:s.lastRecordedAt,H0:s.H0,H1:s.result?.H1??null,phase:s.phase,reason:s.reason,...(s.readonlyFailureBlocked?{readonlyFailureBlocked:s.readonlyFailureBlocked}:{}),controllerActive:this.active.has(s.source+':'+s.id),status:s.result?.status??(s.validationFailure&&!s.validationCorrection?'validation_failed':null),stopped:s.stopped,hostEvidenceComplete:s.result?.hostEvidenceComplete===true,failureKind:s.result?.failureKind??null,completeCapture:s.result?.completeCapture===true||!!s.validationFailure,
-    ...(s.result?.failureClosure?{failureClosureRecorded:true}:{})};}
+    ...(s.result?.failureClosure?{failureClosureRecorded:true}:{}),...(s.validationCorrection?{validationCorrectionRegistered:true}:{})};}
   async taskSources(){const sources:Array<{id:string;title:string;store:string;item:string}>=[];for(const entry of this.entries){const q=await QueueStore.open(entry.store);try{for(const state of q.issueImplementations().requests(entry.id)){if(q.issueImplementations().original(entry.id,state.id).continuation)continue;const definition=q.tasks().definition(state.task);if(definition.repository.toLowerCase()!==entry.repository.toLowerCase())throw new Error('implementation_project_binding_changed');sources.push({id:'implementation-'+hash(canonical([entry.id,state.id])).slice(0,32),title:'Issue #'+state.issue+' · '+definition.title,store:entry.store,item:state.task});}}finally{q.close();}}return sources;}
   async state(){return Promise.all(this.entries.map(async entry=>{const q=await QueueStore.open(entry.store);try{return {id:entry.id,requests:q.issueImplementations().requests(entry.id).map(s=>this.publicState(s))};}finally{q.close();}}));}
   async firstInputContinuation(id:string,requestId:string){
@@ -493,22 +493,31 @@ export class IssueImplementationControls{
       await this.persistValidationFailure(q,id,requestId,p);await checkValidationWorkspace(p,true);beforeClose();s=q.issueImplementations().closeValidationFailure(id,requestId,p);await this.releaseClosedFailure(s);
     });}finally{q.close();}
   }
-  async settleClosedFailure(id:string,requestId:string,mode:'original'|'rejected-read'|'stopped-first'='original',beforeClose=()=>{}){
+  async settleClosedFailure(id:string,requestId:string,mode:'original'|'rejected-read'|{stoppedRoot:string}='original',beforeClose=()=>{}){
     if(!this.generated.has(id))throw new Error('work_validation_definition_not_product_work');
     if(this.active.has(id+':'+requestId))return {active:true};
     const entry=this.entry(id),q=await QueueStore.open(entry.store),records=q.issueImplementations();
     try{return await withQueueRepairLock(entry.store,records.state(id,requestId).operation,async()=>{
       let state=records.state(id,requestId);
+      const stopped=typeof mode==='object';
+      if(stopped){
+        beforeClose();
+        if(state.validationCorrection){
+          if(!state.stopped)throw new Error('implementation_known_failure_close_refused');
+          this.currentValidationRequest(entry,records,mode.stoppedRoot,requestId);
+          return this.recordReleasedCorrection(q,state,beforeClose);
+        }
+        if(requestId!==mode.stoppedRoot||state.supplement||!state.stopped&&!state.result?.failureClosure)
+          throw new Error('implementation_known_failure_close_refused');
+      }
       const rejected=entry.projectFiles&&(state.result?.failureKind==='ended_project_read_rejection'||state.reason==='read_path_outside_material');
       if(mode==='rejected-read'&&!rejected)throw new Error('project_work_rejected_read_required');
-      if(mode==='stopped-first'&&(state.supplement||state.validationCorrection||!state.stopped&&!state.result?.failureClosure))
-        throw new Error('implementation_known_failure_close_refused');
       if(!state.result?.failureClosure){
         const edit=entry.projectFiles&&state.reason===rejectedEditReason;
         const hostFailure=rejected||edit||state.reason==='executor_wait_timeout';
-        const validation=mode==='stopped-first'&&!hostFailure&&['active_or_unknown','validation_failed'].includes(state.phase);
+        const validation=stopped&&!hostFailure&&['active_or_unknown','validation_failed'].includes(state.phase);
         if(!hostFailure&&!validation){
-          if(mode==='stopped-first')throw new Error('implementation_known_failure_close_refused');
+          if(stopped)throw new Error('implementation_known_failure_close_refused');
           return {originalRetained:true,phase:state.phase};
         }
         await this.knownFailureSource(q,state);
@@ -572,14 +581,15 @@ export class IssueImplementationControls{
   }
   async validationRequest(id:string,rootId:string,expected?:string){
     const entry=this.entry(id),q=await QueueStore.open(entry.store);
-    try{
-      const records=q.issueImplementations(),root=records.state(id,rootId);
-      const latest=entry.projectFiles
-        ?records.requests(id).findLast(r=>r.logicalOwner===root.task&&r.result?.status!=='cancelled_unstarted')
-        :root;
-      if(!latest||expected!==undefined&&expected!==latest.id)throw new Error('implementation_validation_request_changed');
-      return latest.id as string;
-    }finally{q.close();}
+    try{return this.currentValidationRequest(entry,q.issueImplementations(),rootId,expected);}finally{q.close();}
+  }
+  private currentValidationRequest(entry:Entry,records:ReturnType<QueueStore['issueImplementations']>,rootId:string,expected?:string){
+    const root=records.state(entry.id,rootId);
+    const latest=entry.projectFiles
+      ?records.requests(entry.id).findLast(r=>r.logicalOwner===root.task&&r.result?.status!=='cancelled_unstarted')
+      :root;
+    if(!latest||expected!==undefined&&expected!==latest.id)throw new Error('implementation_validation_request_changed');
+    return latest.id as string;
   }
   async validationState(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const s=q.issueImplementations().state(id,requestId);if(s.result||s.validationCorrection)return null;const p=await observeValidationFailure(s);let reason:string|null=null;
@@ -591,7 +601,7 @@ export class IssueImplementationControls{
     if(!operation||!reference||!s.validationFailure||s.result)throw new Error('implementation_validation_recovery_evidence_required');
     const directory=join(operation,'validation-correction'),json=async(path:string)=>JSON.parse((await regular(path,32*1024*1024)).toString());
     const result=await json(join(directory,'result.json'));
-    if(!['completed','failed'].includes(result.status)||result.requestId!==s.id||result.task!==s.task||result.H0!==s.H0||
+    if(!result.completeCapture||!['completed','failed'].includes(result.status)||result.requestId!==s.id||result.task!==s.task||result.H0!==s.H0||
        canonical(result.validationCorrection)!==canonical(reference)||canonical(result.firstInputContinuation??null)!==canonical(s.firstInputContinuation??null)||
        result.status==='failed'&&result.H1!==null)throw new Error('implementation_validation_recovery_result_changed');
     const workspace=s.plan.workspace;
@@ -599,7 +609,9 @@ export class IssueImplementationControls{
     const handoffs=(await readdir(directory)).filter(name=>/^handoff-[0-9a-f-]{36}-1\.json$/.test(name));
     if(handoffs.length!==1)throw new Error('implementation_validation_recovery_writer_changed');
     const handoff=await json(join(directory,handoffs[0]!)),generation=handoffs[0]!.slice(8,-7),lease=handoff.lease;
-    const plan=await json(s.plan.path);
+    const planBytes=await regular(s.plan.path);
+    if(hash(planBytes)!==s.plan.sha256)throw new Error('implementation_validation_recovery_result_changed');
+    const plan=JSON.parse(planBytes.toString());
     const release=await json(join(operation,'ownership-history',generation+'-released.json'));
     const retained=await json(join(operation,'ownership-history',generation+'-lock.json'));
     if(lease?.generation!==generation||lease.operation!==operation||lease.status!=='held'||handoff.to!==result.sessionId||
@@ -607,6 +619,14 @@ export class IssueImplementationControls{
        release.outcome!==result.status||!Number.isFinite(Date.parse(release.at))||canonical(release.lease)!==canonical(lease)||canonical(retained)!==canonical(lease))
       throw new Error('implementation_validation_recovery_writer_changed');
     await readImplementationResult({...s,result});
+    const postRepair=join(directory,'post-repair');
+    const tested=result.testsDirectory===postRepair?await readFailedValidationTests(postRepair,plan,false):
+      plan.project.projectFiles?await readLatestProjectToolValidation(directory,reference.nativeDirectory,plan):null;
+    if(!tested||result.testsDirectory!==('directory' in tested?tested.directory:postRepair)||
+       canonical(tested.result)!==canonical(result.tests)||treeHash(tested.tested)!==result.treeSha256||
+       tested.result.passed!==(result.status==='completed')||
+       result.status==='completed'&&canonical(await bindProjectTestToCandidate(workspace,{...plan.candidate,H:result.H1},tested.result))!==canonical(result.testCandidateBinding))
+      throw new Error('implementation_validation_recovery_result_changed');
     if(await git(workspace,['rev-parse','HEAD'])!==(result.H1??s.H0)||treeHash(await tree(workspace,true))!==result.treeSha256||
        await exists(join(workspace,'.git','tongxu-writer.json')))throw new Error('implementation_validation_recovery_workspace_changed');
     return result;
@@ -626,14 +646,19 @@ export class IssueImplementationControls{
     try{
       const records=q.issueImplementations(),original=records.state(id,requestId);
       if(!original.validationCorrection||this.active.has(id+':'+requestId))throw new Error('implementation_validation_recovery_evidence_required');
-      return await withQueueRepairLock(entry.store,original.operation,async()=>{
-        const state=records.state(id,requestId);
-        if(state.result)return {...this.publicState(state),newModelInputs:0};
-        const result=await this.releasedCorrection(state),ended=records.complete(id,requestId,result);
-        if(result.status==='completed')q.tasks().observe(q.tasks().definition(state.task),await observeTaskWorkspace(q.tasks().definition(state.task)));
-        return {...this.publicState(ended),newModelInputs:0};
-      });
+      return await withQueueRepairLock(entry.store,original.operation,()=>this.recordReleasedCorrection(q,records.state(id,requestId)));
     }finally{q.close();}
+  }
+  private async recordReleasedCorrection(q:QueueStore,state:Row,beforeClose=()=>{}){
+    if(state.result)return {...this.publicState(state),newModelInputs:0};
+    const result=await this.releasedCorrection(state);
+    beforeClose();
+    const ended=q.issueImplementations().complete(state.source,state.id,result);
+    if(result.status==='completed'){
+      const definition=q.tasks().definition(state.task);
+      q.tasks().observe(definition,await observeTaskWorkspace(definition));
+    }
+    return {...this.publicState(ended),newModelInputs:0};
   }
   async definitionConsentPreview(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const s=q.issueImplementations().state(id,requestId);if(!this.generated.has(entry.id))throw new Error('work_validation_definition_not_product_work');if(s.result||s.validationCorrection||this.active.has(id+':'+requestId))throw new Error('implementation_validation_correction_consumed');q.issueImplementations().requireValidationBudget(id,requestId);const p=await observeValidationFailure(s);await checkValidationWorkspace(p,true);checkCorrectionBootstraps(p.record.operationRoot,q.issueImplementations().correctionBootstraps(id,requestId));await this.persistValidationFailure(q,id,requestId,p);

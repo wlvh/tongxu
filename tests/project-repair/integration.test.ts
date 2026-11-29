@@ -486,6 +486,8 @@ test('first use normal HTTP receives the pending original result before its comp
 
 test('first use normal HTTP prepares two unconfigured works, preserves a missing-location draft, returns real branches and cold reads without duplicate inputs',t=>firstUseProjectWork(t));
 test('ordinary project work cold-corrects an actual failure in the same checkout without discarding its edits',t=>firstUseProjectWork(t,'project-development-failure'));
+for(const status of ['pass','fail'] as const)test('stopped ordinary project cold-records the original released correction '+status,
+ t=>firstUseProjectWork(t,'project-development-failure',false,`cold-stopped-${status}`));
 test('validation correction refuses a late Issue edit and continues the original request after restoration',t=>firstUseProjectWork(t,'project-development-failure',true));
 test('validation correction rechecks the old refusal after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'after-registration'));
 test('validation correction rechecks the original failure after send registration',t=>firstUseProjectWork(t,'project-development-failure',true,'failure-after-registration'));

@@ -40,7 +40,8 @@ import { hash } from '../../src/snapshot.js';
 import {prepareWorkEnvironment} from '../../src/project-work-environment.js';
 import {docker, implementationProject, readonlyImplementationFixture, waitForTestThenTimeout, implementationClaim, endedTimeoutTest, stopImplementationInOtherProcess} from './fixture.js';
 
-type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration';
+type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration'|
+  'cold-stopped-pass'|'cold-stopped-fail';
 type PublishedRecovery='correction'|'first-input'|'revoked';
 type CombinationRecovery='authority'|'receipt-pass'|'receipt-fail'|'local-review'|
   'stop-before-start'|'revoke-before-start'|'stop-at-start'|'revoke-at-start';
@@ -230,6 +231,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  if(fault==='project-development-failure'){
    code=code.replace("if(stage==='tongxu_read_file'){readHash",`if(stage==='tongxu_create_file'&&globalThis.keepSource){tool('tongxu_replace_file',{path:'src/normalize.mjs',expectedSha256:globalThis.keepSource,text:'initial registered write'});return;}if(stage==='tongxu_read_file'&&!context.originalReport){globalThis.keepSource=v.sha256;tool('tongxu_create_file',{path:'src/retained-marker.mjs',text:'export const retained = true;\\n',mode:'100644'});return;}if(stage==='tongxu_read_file'){if(context.kind!=='project_implementation_correction'||!context.validationDefinition?.readOnly||!context.retainedChanges.paths.includes('src/retained-marker.mjs'))throw Error('fixture_correction_input_required');readHash`);
    code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'&&!context.originalReport)args.text='export function normalizeLabel(value){return value.trim() || \"Wrong\";}\\n';stage=name;const serial=");
+   if(correctionBoundary==='cold-stopped-fail')code=code.replace('stage=name;const serial=',
+     "if(name==='tongxu_replace_file'&&context.originalReport)args.text='export function normalizeLabel(value){return value.trim() || \"Still wrong\";}\\n';stage=name;const serial=");
  }
  if(fault==='project-development')code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.technicalEvidence&&context.work){finish({candidateH:context.candidate.H,report:'Explicit fixture Tech Lead explanation: tested download retention, with review and publication still unobserved.'});return;}if(mode==='host-unavailable'&&turn===1)");
  if(fault==='project-development')code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.material?.issue&&context.reviewedInputSha256){const lookup=context.material.integration&&context.peer===null;finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:lookup?'REWORK_REQUIRED':'PASS',report:'Explicit fixture review of the exact acceptance material.',findings:[],coverageGaps:lookup?['source:src/caller.mjs']:[],ownerQuestions:[]});return;}if(m.params.outputSchema.properties.title){finish({candidateH:context.head,title:'Add download expiry',report:'Track the specified availability deadline for completed downloads.'});return;}if(context.draft&&context.issue){finish({candidateH:context.draft.head,report:'From Downloads, open a result before the deadline, at the deadline and afterward. Check that expired results are refused.'});return;}if(mode==='host-unavailable'&&turn===1)");
@@ -1682,6 +1685,93 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal(pending.draft.delivery,null);
    assert.equal(pending.validationRecovery.requestId,failed.draft.requestId);
    const beforeReadback=await readFile(f.trace);
+   if(correctionBoundary==='cold-stopped-pass'||correctionBoundary==='cold-stopped-fail'){
+     const route='/api/project-work/'+id,reconcile=route+'/reconcile-validation',requestId=failed.draft.requestId;
+     const pass=correctionBoundary==='cold-stopped-pass',status=pass?'completed':'failed';
+     const root=prior.plan.operationRoot,correction=join(root,'validation-correction');
+     const resultPath=join(correction,'result.json'),bytes=await readFile(resultPath),saved=JSON.parse(bytes.toString());
+     assert.equal(saved.status,status);assert.equal(saved.completeCapture,true);
+     assert.deepEqual(pending.validationRecovery,{requestId,H:saved.H1,status});
+     assert.equal(saved.tests.executionHealthy,true);assert.equal(saved.tests.passed,pass);
+     const head=saved.H1??H;
+     assert.equal(await git(prior.plan.workspace,['rev-parse','HEAD']),head);
+     if(pass)assert.equal(await git(prior.plan.workspace,['rev-parse','HEAD^']),H);
+     else assert.equal(saved.H1,null);
+     const handoffs=(await readdir(correction)).filter(name=>/^handoff-[0-9a-f-]{36}-1\.json$/.test(name));
+     assert.equal(handoffs.length,1);
+     const {lease}=JSON.parse(await readFile(join(correction,handoffs[0]!), 'utf8'));
+     const archive=join(root,'ownership-history',lease.generation),release=await readFile(archive+'-released.json');
+     assert.deepEqual(JSON.parse(await readFile(archive+'-lock.json','utf8')),lease);
+     assert.equal(JSON.parse(release.toString()).outcome,status);
+     assert.equal(await exists(join(prior.plan.workspace,'.git/tongxu-writer.json')),false);
+     const testResult=join(saved.testsDirectory,'result.json'),testBytes=await readFile(testResult);
+     const checkout=await tree(prior.plan.workspace,true),reopen=async()=>{
+       await app.close();app=await startWorkbench(planPath,undefined,dependencies);
+       url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
+     };
+     const noDocker=t.mock.method(DockerRuntime.prototype,'run',()=>assert.fail('stopped correction readback started Docker'));
+     const noModel=t.mock.method(BoundedCodexSession,'start',()=>assert.fail('stopped correction readback started a model'));
+     const stop=await post(route+'/stop',{});
+     assert.equal(stop.status,200);assert.equal(stop.value.stopRequested,true);
+     await reopen();
+     const stopped=await detail();
+     assert.equal(stopped.draft.stopRequested,true);
+     assert.equal(stopped.execution.requests[0].stopped,true);
+     assert.equal(stopped.execution.requests[0].validationCorrectionRegistered,true);
+     assert.deepEqual(stopped.validationRecovery,pending.validationRecovery);
+     const queue=await QueueStore.open(entry.store);
+     try{
+       const read=()=>queue.issueImplementations().state(entry.id,requestId);
+       const claim=queue.status().claims.find((row:any)=>row.operation===prior.operation);
+       assert.ok(claim);
+       assert.equal(read().result,null);
+       await rename(testResult,testResult+'.fixture-missing');
+       try{
+         assert.equal((await detail()).validationRecovery,null);
+         assert.equal((await post(reconcile,{requestId})).status,503);
+         assert.equal(read().result,null);
+         assert.deepEqual(queue.status().claims.find((row:any)=>row.operation===prior.operation),claim);
+       }finally{await rename(testResult+'.fixture-missing',testResult);}
+       assert.equal((await post(reconcile,{requestId:randomUUID()})).status,503);
+       assert.equal((await post(route+'/correct-validation',{requestId})).status,503);
+       assert.equal((await post(route+'/continue-first-input',{requestId})).status,503);
+       assert.equal((await post(route+'/start',{version:prepared.version,proposalSha256:prepared.preparation.proposalDigest,projectDevelopment:true})).status,503);
+       const restart=await post(route+'/restart-failure',{});
+       assert.equal(restart.status,202);assert.equal(restart.value.registrationIsNotExecution,true);
+       const refused=await until(detail,d=>d.draft.events.at(-1)?.kind==='action_failed');
+       assert.equal(refused.draft.problem,'project_work_stopped');
+       assert.equal(refused.draft.version,prepared.version);
+       assert.ok(!refused.draft.restart);
+       assert.equal(queue.issueImplementations().requests(entry.id).length,1);
+       for(let time=0;time<2;time++){
+         const response=await post(reconcile,{requestId});
+         assert.equal(response.status,200,JSON.stringify(response.value));
+         assert.equal(response.value.newModelInputs,0);
+         assert.equal(response.value.status,status);
+         assert.equal(response.value.stopped,true);
+         await reopen();
+       }
+       assert.deepEqual(read().result,saved);
+       assert.equal(queue.status().claims.some((row:any)=>row.operation===prior.operation),false);
+       const closed=await detail(),report=closed.execution.reports[0];
+       assert.equal(closed.draft.stopRequested,true);assert.equal(closed.validationRecovery,null);
+       assert.equal(closed.draft.delivery,null);
+       assert.equal(report.status,status);assert.equal(report.H1,saved.H1);
+       assert.deepEqual(report.report,saved.report);
+       assert.deepEqual(report.originalValidationFailure.report,failed.validationFailure.report);
+       assert.equal(report.originalValidationFailure.tests.passed,false);
+     }finally{queue.close();noDocker.mock.restore();noModel.mock.restore();}
+     assert.equal(noDocker.mock.callCount(),0);assert.equal(noModel.mock.callCount(),0);
+     assert.deepEqual(await readFile(resultPath),bytes);assert.deepEqual(await readFile(testResult),testBytes);
+     assert.deepEqual(await readFile(archive+'-released.json'),release);
+     assert.deepEqual(await readFile(join(prior.validationFailure.nativeDirectory,'stdin.ndjson')),originalCapture);
+     assert.deepEqual(await readFile(f.trace),beforeReadback);
+     assert.deepEqual(await tree(prior.plan.workspace,true),checkout);
+     assert.equal(await git(prior.plan.workspace,['rev-parse','HEAD']),head);
+     t.diagnostic(JSON.stringify({operation:prior.operation,requestId,status,H0:H,H1:saved.H1,
+       exits:saved.tests.tools.map((tool:any)=>tool.exitCode),stopped:true,newModelInputs:0,newDockerRuns:0}));
+     return;
+   }
    await app.close();app=await startWorkbench(planPath,undefined,dependencies);
    url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
    assert.deepEqual((await detail()).validationRecovery,pending.validationRecovery);
@@ -3028,6 +3118,18 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await handoff.apply(this,args);
      correctionIssueEdit='\nSynthetic Issue edit after the original handoff and before send.';
    }):null;
+   let legacyHeld=false,releaseLegacy=()=>{};
+   const legacyReturn=new Promise<void>(resolve=>{releaseLegacy=resolve;});
+   const dockerRun=DockerRuntime.prototype.run;
+   const legacyBarrier=fault==='validation-legacy'?t.mock.method(DockerRuntime.prototype,'run',
+     async function(this:DockerRuntime,options:Parameters<typeof dockerRun>[0]){
+       const result=await dockerRun.call(this,options);
+       if(!legacyHeld&&options.directory.startsWith(resultDirectory+'/')&&options.directory.endsWith('/post-repair-1/tool-0')){
+         legacyHeld=true;
+         await legacyReturn;
+       }
+       return result;
+     }):null;
    const approval=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:ownerHeaders,body:'{}'});assert.equal(approval.status,202);
    if(expiredRestart){
      const route='/api/project-work/'+id;
@@ -3232,7 +3334,41 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      return;
    }
    if(validationFault){
-     let failed:any;for(let i=0;i<1000;i++){const v=(await get('/api/project-work/'+id)).value;if(v.execution?.requests[0]?.reason&&!v.execution.requests[0].controllerActive&&!v.validationFailure)throw Error(v.execution.requests[0].reason);if(v.validationFailure?.eligible&&!v.execution.requests[0].controllerActive){failed=v;break;}await new Promise(r=>setTimeout(r,20));}assert.ok(failed,'complete healthy failure must have a bounded continuation');AuthorityRecords.prototype.prepare=prepareOwner;
+     let failed:any;
+     if(legacyBarrier){
+       const validationState=IssueImplementationControls.prototype.validationState;
+       let crossed=false;
+       const read=t.mock.method(IssueImplementationControls.prototype,'validationState',async function(this:IssueImplementationControls,source:string,requestId:string){
+         const original=async()=>(await this.state()).find(entry=>entry.id===source)?.requests.find(row=>row.id===requestId);
+         const waiting=await original();
+         assert.equal(waiting?.phase,'active_or_unknown');
+         assert.equal(waiting?.controllerActive,true);
+         releaseLegacy();
+         for(let i=0;i<500;i++){
+           const ended=await original();
+           if(ended?.phase==='validation_failed'&&!ended.controllerActive){crossed=true;return validationState.call(this,source,requestId);}
+           await new Promise(r=>setTimeout(r,20));
+         }
+         return assert.fail('legacy failure was not registered between the two reads');
+       });
+       try{
+         for(let i=0;i<1000&&!legacyHeld;i++)await new Promise(r=>setTimeout(r,20));
+         assert.equal(legacyHeld,true,'the real registered test must reach its return boundary');
+         const response=await get('/api/project-work/'+id);
+         assert.equal(response.status,200,JSON.stringify(response.value));
+         assert.equal(crossed,true);
+         assert.equal(response.value.validationFailure?.eligible,true);
+         failed=response.value;
+       }finally{releaseLegacy();read.mock.restore();legacyBarrier.mock.restore();}
+     }else{
+       for(let i=0;i<1000;i++){
+         const v=(await get('/api/project-work/'+id)).value;
+         if(v.execution?.requests[0]?.reason&&!v.execution.requests[0].controllerActive&&!v.validationFailure)throw Error(v.execution.requests[0].reason);
+         if(v.validationFailure?.eligible&&!v.execution.requests[0].controllerActive){failed=v;break;}
+         await new Promise(r=>setTimeout(r,20));
+       }
+     }
+     assert.ok(failed,'complete healthy failure must have a bounded continuation');AuthorityRecords.prototype.prepare=prepareOwner;
      if(fault==='validation-future'){const input=JSON.parse(await readFile(join(failed.draft.preparation.directory,'input.json'),'utf8'));assert.equal(input.preparationVersion,4);assert.equal(input.validationInvocation.cwd,'/work');assert.equal(input.validationInvocation.timeoutMs,30000);assert.deepEqual(input.validationInvocation.scriptArguments,[]);assert.equal(input.timeLimitMs,900000);assert.equal(JSON.parse(await readFile(f.configPath,'utf8')).timeoutMs,120000);}
      assert.equal(failed.execution.requests[0].phase,'validation_failed');assert.equal(failed.execution.reports[0].report.decision,'implemented');assert.equal(failed.validationFailure.tests.passed,false);const versionRoot=join(config.root,'works',id,'version-1'),store=join(versionRoot,'queue'),q=await QueueStore.open(store);t.after(()=>q.close());const old=q.issueImplementations().state(failed.draft.source,failed.draft.requestId),originalManifest=await readFile(join(old.plan.operationRoot,'input-manifest.json')),script=await readFile(join(versionRoot,'tests.json')),oldReport=failed.execution.reports[0].report;
      const before=await readFile(f.trace);await get('/api/project-work/'+id);await get('/api/project-work/'+id);assert.deepEqual(await readFile(f.trace),before);

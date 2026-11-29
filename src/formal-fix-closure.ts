@@ -16,7 +16,7 @@ type Stage=ReturnType<FormalReviews['stage']>;
 export type FormalFixTest={kind:'independent'|'ordinary'|'supplement';directory:string;project:ProjectContract;resultSha256:string;callId?:string};
 export type FormalFixValidation={round:number;stage:string;reportStage:string;lease:Lease;treeSha256:string;tests:FormalFixTest[]};
 export type FormalFixClosure={validation:FormalFixValidation;H:string;indexSha256:string;lockSha256:string;
-  files:Record<string,string>;directories:Record<string,string[]>};
+  files:Record<string,string>;directories:Record<string,string[]>;recoveryOriginals?:Record<string,string>};
 export type FormalFixClosureProof={record:FormalFixClosure;check:(outcome?:string)=>void};
 const reasons={independent:'formal_fixed_candidate_tests_failed',ordinary:'formal_fixed_project_work_tests_failed',supplement:'formal_fixed_supplement_tests_failed'} as const;
 export const formalFixFailureReason=(validation:FormalFixValidation)=>reasons[validation.tests.at(-1)!.kind];
@@ -51,7 +51,7 @@ function archiveMatches(lease:Lease,outcome:string,lockSha256:string){
 /** Verify the completed repair and the original test executions. This only
  * opens files and reads Git. Incomplete Docker or native records stay held. */
 export async function observeFormalFixClosure(state:State,validation:FormalFixValidation,H:string,failed:boolean,
-  retained?:FormalFixClosure,outcome?:string):Promise<FormalFixClosureProof>{
+  retained?:FormalFixClosure,outcome?:string,recoveryOriginals=retained?.recoveryOriginals):Promise<FormalFixClosureProof>{
   const {round,stage,lease,tests}=validation,request=state.request,prefix='round-'+round+'/';
   const root=join(request.directory,round===request.round?'project':'project-round-'+round);
   const operation=join(root,'operation'),workspace=join(root,'workspace'),lock=join(workspace,'.git','tongxu-writer.json');
@@ -68,10 +68,18 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
   const files:Record<string,string>={},directories:Record<string,string[]>={};
   let bytes=0;
   const remember=(path:string,raw=fixedBytes(path))=>{
-    if((bytes+=raw.length)>192*1024*1024||Object.keys(files).length>4096)unknown();
-    files[path]=hash(raw);return raw;
+    const digest=hash(raw);
+    if(files[path]!==undefined){if(files[path]!==digest)unknown();}
+    else{
+      if((bytes+=raw.length)>192*1024*1024||Object.keys(files).length>=4096)unknown();
+      files[path]=digest;
+    }
+    return raw;
   };
   const json=(path:string)=>JSON.parse(remember(path).toString());
+  for(const [path,digest] of Object.entries(recoveryOriginals??{})){
+    if(hash(remember(path))!==digest)unknown();
+  }
   // Save the inventory of host files as well as the captured bytes. Test
   // mounts are checked by the registered test reader, not treated as logs.
   const scan=(directory:string,skip:ReadonlySet<string>)=>{
@@ -123,7 +131,10 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
       const completed=await readRepairSession(directory);
       if(completed.binding.run!==request.directory||completed.binding.inputManifestSha256!==request.material.sha256||
          completed.binding.sessionId!==laneStages[0]!.returned!.proof.native.sessionId||completed.turns.length!==laneStages.length||
-         completed.turns.some((turn,i)=>!turn.final||canonical(JSON.parse(turn.final.text))!==canonical(laneStages[i]!.returned!.result)))unknown();
+         completed.turns.some((turn,i)=>{
+           const result=laneStages[i]!.returned!.result;
+           return !turn.final||canonical(JSON.parse(turn.final.text))!==canonical(lane==='impact'?result.report:result);
+         }))unknown();
     }
   }
 
@@ -180,7 +191,7 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
   if(treeHash(current)!==validation.treeSha256)unknown();
   await checkRepairIndex(workspace,operation,[],current,undefined,true);
   const lockSha256=hash(fixedBytes(present(lock)?lock:leaseArchive(lease)+'-lock.json'));
-  const record={validation,H,indexSha256,lockSha256,files,directories};
+  const record={validation,H,indexSha256,lockSha256,files,directories,...(recoveryOriginals?{recoveryOriginals}:{})};
   if(retained&&canonical(record)!==canonical(retained))unknown();
   const check=(released?:string)=>{
     for(const [path,sha256] of Object.entries(files))if(hash(fixedBytes(path))!==sha256)unknown();

@@ -723,7 +723,8 @@ export class ProjectWork{
     }),supported:'Registered Docker Node validation; separate result branch; no automatic merge',newModelInputs:0};
   }
   async detail(scope:ProjectChatScope,id:string){
-    const draft=await this.recover(scope,this.store.get(scope,id));const result=draft.catalog?await this.implementationState(scope,draft):null;
+    const draft=await this.recover(scope,this.store.get(scope,id));
+    let result=draft.catalog?await this.implementationState(scope,draft):null;
     const legacy=this.store.issueProposalAssociation(scope,draft.issue.number)?undefined:this.legacyProposalIssue(scope,draft);
     const issueProposalChoices=legacy?this.issueProposalHints(scope,legacy.body).flatMap(id=>{
       const draft=this.store.issueProposal(scope,id);
@@ -756,6 +757,18 @@ export class ProjectWork{
       const controls=await this.controls(scope),request=await controls.validationRequest(draft.source,draft.requestId);
       validationFailure=await controls.validationState(draft.source,request);
       if(!validationFailure)validationRecovery=await controls.validationRecovery(draft.source,request);
+      if(validationFailure||validationRecovery){
+        // The original controller can finish while the evidence is being read.
+        // Pair a newly available proof with the corresponding queue snapshot.
+        let latest=result.requests.findLast(r=>r.status!=='cancelled_unstarted');
+        if(latest?.id!==request||latest.controllerActive||
+           validationFailure&&latest.phase!=='validation_failed'||validationRecovery&&!latest.validationCorrectionRegistered){
+          result=await this.implementationState(scope,draft);
+          latest=result.requests.findLast(r=>r.status!=='cancelled_unstarted');
+        }
+        if(!latest||latest.id!==request||latest.phase==='returned')validationFailure=validationRecovery=null;
+        else if(latest.validationCorrectionRegistered)validationFailure=null;
+      }
     }
     const resultStatus=this.resultStatus(draft,result),preview=resultStatus.current?this.integrationInput(scope,draft,result):null;
     const integrationValidation=preview?await readWorkIntegrationValidation(this.integrationDirectory(draft,preview),preview):null;
@@ -1147,7 +1160,7 @@ export class ProjectWork{
       return controls.reconcileValidation(d.source,request);
     }
     this.checkRestartIdentity(d);
-    if(requestId!==d.requestId||this.active.has(id))throw new Error('implementation_known_failure_close_refused');
+    if(this.active.has(id))throw new Error('implementation_known_failure_close_refused');
     const guard=()=>{
       const current=this.store.get(scope,id);
       if(!current.stopRequested||current.version!==d.version||current.requestId!==d.requestId||
@@ -1155,7 +1168,7 @@ export class ProjectWork{
         throw new Error('project_work_preparation_changed');
     };
     guard();
-    const result=await controls.settleClosedFailure(d.source,requestId,'stopped-first',guard);
+    const result=await controls.settleClosedFailure(d.source,requestId,{stoppedRoot:d.requestId},guard);
     return {...result,newModelInputs:0};
   }
   async restartFailure(scope:ProjectChatScope,id:string){
