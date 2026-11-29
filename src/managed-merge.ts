@@ -13,6 +13,7 @@ import { inspectMergeReadback } from './merge-readback.js';
 import { inspectMergeController } from './merge-recovery.js';
 import { inspectActualMergeValidation } from './merge-validation.js';
 import { parseMergeBinding } from './merge-contract.js';
+import {checkFormalDelivery} from './formal-delivery.js';
 
 async function ownerSources(q:QueueStore,intent:string,directory:string){
   const a=q.authority(),record=a.reservedAction(intent),profile=a.configuration().profile,values:OwnerObservation[]=[];
@@ -31,9 +32,13 @@ export async function prepareManagedMerge(store:string,raw:Buffer){
   // saved operation even when a source or credential is now unavailable.
   const q=await QueueStore.open(store),plan=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(raw));
   try{
-    parseMergeBinding(plan.binding);
+    const b=parseMergeBinding(plan.binding);
     try{q.merges().status(plan.binding?.operation);return q.merges().prepare(raw,[]);}catch(e){if(!(e instanceof Error)||e.message!=='original_managed_merge_required')throw e;}
-    return await locked(store,plan.binding.operation,async directory=>q.merges().prepare(raw,await ownerSources(q,plan.binding.authorityIntent,directory)));
+    return await locked(store,b.operation,async directory=>{
+      const merges=q.merges(),kind=merges.configuration().executionKind==='fixture'?'fixture':'native_capture';
+      const delivery=await checkFormalDelivery(q,b.item,b.packet,kind);
+      return merges.prepare(raw,await ownerSources(q,b.authorityIntent,directory),delivery);
+    });
   }finally{q.close();}
 }
 export async function managedMergeAction(store:string,operation:string,action:'run'|'retry-refused'|'reconcile'|'recover-controller'|'cancel-unstarted'){
@@ -52,6 +57,8 @@ export async function managedMergeAction(store:string,operation:string,action:'r
     }
     if(action==='run'||action==='retry-refused'){
       if(action==='retry-refused'&&state.merge.phase!=='refused')throw new Error('explicit_definitive_merge_refusal_required');
+      const {item,packet}=state.binding,kind=p.executionKind==='fixture'?'fixture':'native_capture';
+      await checkFormalDelivery(q,item,packet,kind);
       for(const id of state.binding.resourceRequests){
         let resource=q.resources().status(id);
         resource=resource.state==='prepared_not_sent'?await resourceAction(store,id,'claim','background'):await resourceAction(store,id,'lookup','background');
@@ -59,9 +66,15 @@ export async function managedMergeAction(store:string,operation:string,action:'r
       }
       const preflight=await inspectMergePreflight(p,state.binding,join(directory,'preflight-'+randomUUID()));m.preflightObserved(operation,preflight);
       if(!preflight.result.ready)return {...m.status(operation),newMergeCall:false,preflight:preflight.result};
-      const observations=await ownerSources(q,state.binding.authorityIntent,directory),capture=join(directory,'send-'+randomUUID());let registered=false;
+      const observations=await ownerSources(q,state.binding.authorityIntent,directory),capture=join(directory,'send-'+randomUUID());
+      const delivery=await checkFormalDelivery(q,item,packet,kind);
+      let registered=false;
       try{
-        const reply=await callMergeProvider(p,mergeCommand(state.binding,'merge'),capture,dir=>{m.dispatch(operation,preflight,observations,dir,action==='retry-refused');registered=true;newMergeCall=true;},preflight.records[0]!.observation.executableSelection);
+        const reply=await callMergeProvider(p,mergeCommand(state.binding,'merge'),capture,dir=>{
+          m.dispatch(operation,preflight,observations,dir,action==='retry-refused',delivery);
+          registered=true;
+        },preflight.records[0]!.observation.executableSelection,delivery?effect=>m.effect(operation,capture,observations,delivery,effect):undefined);
+        newMergeCall=true;
         m.controllerReturned(operation,capture);m.response(operation,reply);
       }catch(e){m.problem(operation,e instanceof Error?e.message:'merge_request_unknown');throw e;}
       finally{if(registered)m.controllerReturned(operation,capture);}

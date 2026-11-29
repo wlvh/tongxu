@@ -12,6 +12,7 @@ import { resourceRequestHash, type ResourceRequest } from './resource-contract.j
 import type { OwnerObservation } from './authority-source.js';
 import type { ResourceRecords } from './resource-store.js';
 import { requireActualMergeValidation, type ActualMergeValidation } from './merge-validation.js';
+import {requireDeliveryCheckpoint,type FormalDeliveryCheckpoint} from './formal-review-store.js';
 
 type Row=Record<string,any>;
 const profileKey='managed_merge_profile';
@@ -74,8 +75,9 @@ export class MergeRecords {
   }
   private view(id:string){const x=this.original(id),p=this.profile();return {operation:id,status:x.op.status,binding:x.binding,resources:x.plan.resources,merge:x.stage,executionKind:p.executionKind,...sharedPublisherProjection(p),duplicate:false,automaticResend:false,automaticRollback:false,productionActionAllowed:false};}
   status(id:string){return this.transaction(()=>this.view(id));}
-  private current(b:ManagedMergeBinding,observations:OwnerObservation[]){
+  private current(b:ManagedMergeBinding,observations:OwnerObservation[],delivery?:FormalDeliveryCheckpoint|null){
     const a=this.authority(b.authorityIntent,observations),s=this.source(b.receptionOperation,true),j=s.receiver.judgment,c=s.candidate;
+    requireDeliveryCheckpoint(s.formal,delivery);
     if(b.operation!==b.receptionOperation||s.packet!==b.packet||a.binding?.packet!==b.packet||a.role!=='background'||a.request.action!=='merge'||a.request.item!==b.item||a.request.repository.toLowerCase()!==b.repository.toLowerCase()||a.request.target!==b.targetRef||a.request.candidate?.H!==b.H||a.request.candidate?.B!==b.B||a.request.candidate?.subjectSha256!==b.subjectSha256)throw new Error('managed_merge_original_authority_mismatch');
     if(a.request.scopeId!==b.scope.id||a.request.scopeVersion!==b.scope.version||a.request.scopeBodySha256!==b.scope.bodySha256||s.context.scope.id!==b.scope.id||s.context.scope.version!==b.scope.version||s.context.arrangement.id!==b.arrangement.id||s.context.arrangement.version!==b.arrangement.version)throw new Error('managed_merge_scope_or_arrangement_changed');
     if(c.repository.toLowerCase()!==b.repository.toLowerCase()||c.pr!==b.pr||c.H!==b.H||c.B!==b.B||c.targetRef!==b.targetRef||s.tree!==b.T||!s.evidenceComplete||s.receiver.bindingHash!==b.receptionBindingHash||j.judgmentId!==b.judgmentId||j.verdict!=='ACCEPT_WITHIN_SCOPE'||j.findings.some((f:Row)=>f.priority<2))throw new Error('managed_merge_exact_accepted_judgment_required');
@@ -83,16 +85,16 @@ export class MergeRecords {
     if(b.subjectSha256!==null)throw new Error('composition_requires_verified_integration_reception');
     if(b.integrationReference!==(s.receiver.integrationSha256??null)||b.integrationReference&&j.consumedIntegration!==b.integrationReference)throw new Error('managed_merge_integration_reception_required');
     if(!b.resourceRequests.length&&this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('managed_merge_configured_resource_required');
-    return a;
+    return s.formal?{...a,formalReview:s.formal.reference}:a;
   }
-  prepare(raw:Buffer,observations:OwnerObservation[]){return this.transaction(()=>{
+  prepare(raw:Buffer,observations:OwnerObservation[],delivery?:FormalDeliveryCheckpoint|null){return this.transaction(()=>{
     const p=this.profile(),plan=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(raw));
     if(!plan||Object.keys(plan).sort().join()!=='binding,resources'||!Array.isArray(plan.resources))throw new Error('managed_merge_plan_invalid');
     const b=parseMergeBinding(plan.binding),canonicalPlan=Buffer.from(canonical(plan)),op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(b.operation) as Row,result=op&&JSON.parse(op.result??'null');
     if(result?.merge){const old=this.original(b.operation);if(old.stage.planSha256!==hash(canonicalPlan))throw new Error('managed_merge_plan_changed');return {...this.view(b.operation),duplicate:true};}
     if(!op||op.status!=='complete'||op.packet!==b.packet||op.item!==b.item)throw new Error('managed_merge_original_complete_operation_required');
     if(b.repository.toLowerCase()!==p.repository.toLowerCase()||b.repositoryId!==p.repositoryId||!p.targets.includes(b.targetRef))throw new Error('managed_publisher_scope_mismatch');
-    const a=this.current(b,observations);
+    const a=this.current(b,observations,delivery);
     if(canonical(plan.resources.map(resourceRequestHash))!==canonical(b.resourceRequests)||plan.resources.some((r:ResourceRequest)=>r.operation!==b.operation||r.authorityIntent!==b.authorityIntent||r.role!=='background'||r.actionSha256!==a.requestSha256||!a.request.resourceRefs.includes(r.resourceRef))||new Set(plan.resources.map((r:ResourceRequest)=>r.resourceRef)).size!==a.request.resourceRefs.length)throw new Error('managed_merge_resource_plan_mismatch');
     if((this.db.prepare("SELECT data FROM events WHERE kind='managed_merge_prepared'").all() as Row[]).some(e=>JSON.parse(e.data).authorityIntent===b.authorityIntent))throw new Error('managed_merge_intent_already_bound');
     if(this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('target_occupied_or_unknown');
@@ -102,10 +104,11 @@ export class MergeRecords {
     this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(op.target,b.operation,generation);
     // Resource providers are contacted only after this exact target owner exists.
     for(const r of plan.resources)this.resources().prepare(r,observations,'background');
-    this.event('prepared',b.operation,{authorityIntent:b.authorityIntent,bindingHash:stage.bindingHash,generation,blobs:[stage.planSha256,stage.priorResultSha256]});return this.view(b.operation);
+    this.event('prepared',b.operation,{authorityIntent:b.authorityIntent,bindingHash:stage.bindingHash,generation,
+      ...(a.formalReview?{formalReview:a.formalReview}:{}),blobs:[stage.planSha256,stage.priorResultSha256]});return this.view(b.operation);
   });}
   private own(x:ReturnType<MergeRecords['original']>){const claim=this.db.prepare('SELECT * FROM claims WHERE target=?').get(x.op.target) as Row;if(x.op.status!=='merging'||claim?.operation!==x.op.id||claim.generation!==x.op.generation)throw new Error('managed_merge_unique_target_owner_required');}
-  dispatch(id:string,preflight:MergePreflight,observations:OwnerObservation[],directory:string,retryRefused=false){return this.transaction(()=>{
+  dispatch(id:string,preflight:MergePreflight,observations:OwnerObservation[],directory:string,retryRefused=false,delivery?:FormalDeliveryCheckpoint|null){return this.transaction(()=>{
     const x=this.original(id),p=this.profile();
     if(x.stage.phase==='refused'&&retryRefused){
       if(x.op.status!=='complete'||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(x.op.target))throw new Error('target_occupied_or_unknown');
@@ -113,7 +116,7 @@ export class MergeRecords {
       this.db.prepare("UPDATE operations SET status='merging',generation=?,finished_at=NULL WHERE id=?").run(generation,id);this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(x.op.target,id,generation);x.op.status='merging';x.op.generation=generation;
     }else if(x.stage.phase!=='resources_pending')throw new Error('original_merge_requires_query_not_resend');
     this.own(x);if(x.stage.attempts.length>=3)throw new Error('managed_merge_attempt_bound');
-    const authorization=this.current(x.binding,observations);requireMergePreflight(preflight,p,x.binding);
+    const authorization=this.current(x.binding,observations,delivery);requireMergePreflight(preflight,p,x.binding);
     const resources=x.binding.resourceRequests.map(requestId=>this.resources().requireHeldForExecution(requestId,id,x.binding.authorityIntent));
     const evidence=this.preflightEvidence(preflight),originals=evidence.records.map(r=>r.observation.rawSha256),preflightSha=this.blob(Buffer.from(canonical(evidence)));
     const executionBindingSha256=this.blob(Buffer.from(canonical({kind:'managed_merge_dispatch_evidence',operation:id,binding:x.binding,authorization,resources,profile:p,preflightSha256:preflightSha,command:mergeCommand(x.binding,'merge'),registeredAt:now()})));
@@ -124,6 +127,19 @@ export class MergeRecords {
     this.db.prepare('UPDATE operations SET result=? WHERE id=?').run(JSON.stringify(x.result),id);
     this.event('dispatched',id,{attempt:x.stage.attempts.length,directory,bindingHash:x.stage.bindingHash,blobs:[executionBindingSha256,preflightSha,...originals]});return this.view(id);
   });}
+  effect(id:string,directory:string,observations:OwnerObservation[],delivery:FormalDeliveryCheckpoint,effect:()=>void){
+    return this.transaction(()=>{
+      const x=this.original(id),attempt=x.stage.attempts.at(-1);
+      this.own(x);
+      if(x.stage.phase!=='sent_unknown'||attempt?.directory!==directory||attempt.controllerPid!==process.pid||attempt.controllerReturned)
+        throw new Error('original_merge_requires_query_not_resend');
+      this.current(x.binding,observations,delivery);
+      for(const request of x.binding.resourceRequests)this.resources().requireHeldForExecution(request,id,x.binding.authorityIntent);
+      // The possible-send record is already durable. Keep the local source,
+      // authority and claim checked through the first write to the helper.
+      effect();
+    });
+  }
   preflightObserved(id:string,value:MergePreflight){return this.transaction(()=>{
     const x=this.original(id);if(value.bindingSha256!==x.stage.bindingHash||value.profileSha256!==hash(canonical(this.profile())))throw new Error('managed_merge_preflight_binding_mismatch');
     for(const r of value.records)requireMergeObservation(r.observation,this.profile(),r.command);

@@ -2,7 +2,7 @@ import {controlledSourceOperationMatches} from './resource-contract.js';
 import {installRecompositionTestGuards} from './recomposition-test-guards.js';
 import {exactKeys} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
-import {FormalReviews} from './formal-review-store.js';
+import {FormalReviews,requireDeliveryCheckpoint,type FormalDeliveryCheckpoint} from './formal-review-store.js';
 import {IssueImplementations} from './issue-implementation-store.js';
 import type {ImplementationRequest} from './issue-implementation.js';
 import {parsePublicationPlan,publicationAuthorityPayloadSha} from './publication-contract.js';
@@ -351,6 +351,17 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private taskLinkRecords(transaction:<T>(f:()=>T)=>T){return new TaskCandidateLinks(this.db,transaction,this.taskRecords(),id=>{const item=this.item(id);if(parse(item,'candidate').kind==='development-task')throw new Error('task_link_requires_individual_pr_candidate');const packet=this.packet(item.current_packet),e=this.packetEvidence(packet);return {...this.authorityItem(id),manifestSha256:packet.manifest_hash,verificationSha256:packet.report_hash,collection:e.manifest,verification:e.report};});}
   async refreshTaskLinkSource(id:string){this.taskLinks().configuration();const p=this.tasks().definition(id),source=await observeTaskLinkSource(p);this.transaction(()=>{this.taskRecords().observe(p,source.observation);this.taskLinkRecords(fn=>fn()).observe(source);});return source;}
   formalReviews(){return this.formalReviewRecords(fn=>this.transaction(fn));}
+  formalDeliveryReview(item:string,packet:number,executionKind:string){
+    const read=()=>{
+      if(!this.db.prepare("SELECT 1 FROM events WHERE kind='formal_review_registered' LIMIT 1").get())return null;
+      const source=this.authorityItem(item);
+      if(source.candidate.kind==='development-task')return null;
+      const current=this.packet(source.packet),summary=parse(current,'summary');
+      const composition=summary.composition??(summary.integration?this.integrationMaterial(current,false)?.source.composition:null);
+      return this.formalReviewRecords(fn=>fn()).deliveryReview(source,packet,executionKind,composition?currentMembers(composition):[]);
+    };
+    return this.db.isTransaction?read():this.transaction(read);
+  }
   closeFormalReviewForSourceChange(id:string,sequence:number,observation:import('./event-source.js').EventSourceObservation,expectedMaterialSha256:string){
     return this.transaction(()=>{
       const events=this.eventRecords(fn=>fn()),profile=events.configurationFor(observation.pr);
@@ -1020,6 +1031,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         const implementation=!formal&&this.issueImplementationResource(action,request);
         if(action.request.action==='implement'&&!implementation&&!formal)this.memberRepairResourceGate(action,request);
         const receiver=formal&&action.request.action==='receive'?formal:action.request.action==='receive'&&this.db.prepare("SELECT 1 FROM meta WHERE key='owner_governed_receiver_v1'").get()?this.receiverResourceClaimGate(action,request):null;
+        if(action.request.action==='merge')this.managedMergeResourceGate(action,request);
         const candidateTest=!formal&&!implementation&&action.request.action==='test'&&action.request.payloadSha256&&this.candidateValidationRecords(fn=>fn()).handles(action)?this.candidateValidationRecords(fn=>fn()).resourceClaimGate(action,request):null;
         const test=!candidateTest&&!formal&&!implementation&&action.request.action==='test'&&action.request.payloadSha256?this.recompositionTestRecords(fn=>fn()).resourceClaimGate(action,request):null;
         const publication=!formal&&action.request.action==='publish'?this.publicationResourceClaimGate(action,request):null;
@@ -1048,7 +1060,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private receiverResourceClaimGate(action:Row,request:ResourceRequest){
     const row=this.db.prepare("SELECT data FROM events WHERE kind='authority_receiver_bound' AND object=?").get(request.operation) as Row|undefined;if(!row)throw new Error('receiver_resource_binding_required');
     const b=JSON.parse(row.data),{op,receiver}=this.receiverOperation(request.operation),p=JSON.parse(this.blob(b.planSha256).toString());
-    if(receiver||op.status!=='complete'||b.packet!==op.packet||b.authorityIntent!==action.requestId||b.actionSha256!==action.requestSha256||!b.resourceRequests.includes(resourceRequestHash(request))||canonical(p.governance?.resourceRequests)!==canonical(b.resourceRequests))throw new Error('receiver_resource_binding_changed');this.receiverGate(op);return b;
+    if(receiver||op.status!=='complete'||b.packet!==op.packet||b.authorityIntent!==action.requestId||b.actionSha256!==action.requestSha256||!b.resourceRequests.includes(resourceRequestHash(request))||canonical(p.governance?.resourceRequests)!==canonical(b.resourceRequests))throw new Error('receiver_resource_binding_changed');this.receiverGate(op,p.executionKind);return b;
   }
   private formalResource(action:Row,request:ResourceRequest){const op=this.db.prepare('SELECT result FROM operations WHERE id=?').get(request.operation) as Row|undefined;if(action.request.formalWorkSha256===undefined)return null;if(!op||!JSON.parse(op.result??'null')?.formalReview)throw new Error('formal_specific_consumer_required');return this.formalReviewRecords(fn=>fn()).resourceGate(action,request);}
   private issueImplementationResource(action:Row,request:ResourceRequest){
@@ -1071,8 +1083,29 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return new MergeRecords(this.db,fn=>this.transaction(fn),authority,(operation,current)=>{
       const r=this.reviewSource(operation,current),op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(operation) as Row;
       const summary=this.effectiveSummary(this.item(op.item),this.packet(op.packet));
-      if(current)this.integrationAdmission(op,'merging');return {...r,tree:summary.tree,evidenceComplete:summary.evidenceComplete};
+      const formal=current?this.formalDeliveryReview(op.item,op.packet,r.receiver.executionKind):null;
+      if(formal){
+        const original=r.receiver.authorityIntent&&a.reservedAction(r.receiver.authorityIntent);
+        const received=r.receiver.formalReview;
+        if(original?.adoption!==formal.reference.adoption||original?.binding?.packet!==op.packet||
+           (received?received.materialSha256!==formal.reference.materialSha256||
+             received.requirementsSha256!==formal.reference.requirementsSha256:
+             formal.request.projectWork||formal.request.projectCombination))
+          throw new Error('formal_delivery_reception_scope_changed');
+      }
+      if(current)this.integrationAdmission(op,'merging');
+      return {...r,formal,tree:summary.tree,evidenceComplete:summary.evidenceComplete};
     },resources);
+  }
+  private managedMergeResourceGate(action:Row,request:ResourceRequest){
+    if(!action.binding||!this.formalDeliveryReview(action.request.item,action.binding.packet,
+      action.executionKind==='fixture'?'fixture':'native_capture'))return;
+    const {op,result}=this.receiverOperation(request.operation),merge=result?.merge;
+    const claim=this.db.prepare('SELECT * FROM claims WHERE target=?').get(op.target) as Row|undefined;
+    if(op.status!=='merging'||op.item!==action.request.item||op.packet!==action.binding.packet||
+       merge?.phase!=='resources_pending'||merge.authorityIntent!==request.authorityIntent||
+       !merge.resourceRequests.includes(resourceRequestHash(request))||!claim||claim.operation!==op.id||claim.generation!==op.generation)
+      throw new Error('managed_merge_unique_target_owner_required');
   }
   private resourceExecution(operation:string,action:Row,claimedAt:string):ResourceOutcome {
     const op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(operation) as Row,result=parse(op,'result');
@@ -1128,12 +1161,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return {state,source:'captured_managed_merge_result',executionKind:stage.executionKind,proof:Buffer.from(canonical({operation,authorityIntent:action.requestId,bindingHash:stage.bindingHash,phase:stage.phase,readbackSha256:stage.readback.sha256,attempts:stage.attempts}))};
   }
   requireUnprofiledConsumer(): void { if(this.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get())throw new Error('authority_consumer_binding_required'); }
-  requireReceiverEntry(id:string,plan?:Buffer): {governed:boolean;original:boolean} {
+  requireReceiverEntry(id:string,plan?:Buffer): {governed:boolean;original:boolean;packet:number} {
     const governed=Boolean(this.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get());
     const i=this.item(id),op=this.db.prepare('SELECT result FROM operations WHERE packet=?').get(i.current_packet) as Row|undefined;
     const original=Boolean(op&&parse(op,'result')?.receiver),g=plan?JSON.parse(plan.toString()).governance:undefined;
     if(!governed&&g!==undefined)throw new Error('receiver_authority_profile_missing');
-    if(governed&&!original&&!g)throw new Error('authority_consumer_binding_required');return {governed,original};
+    if(governed&&!original&&!g)throw new Error('authority_consumer_binding_required');return {governed,original,packet:i.current_packet};
   }
   private receiverAuthorization(op:Row,plan:Buffer,observations:OwnerObservation[],requireHeld:boolean){
     const p=JSON.parse(plan.toString()),g=p.governance,configured=Boolean(this.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get());
@@ -1149,7 +1182,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   }
   receiverPreparedPlan(id:string):Buffer|undefined{const record=this.db.prepare("SELECT data FROM events WHERE kind='authority_receiver_bound' AND object=?").get(id) as Row|undefined;return record?this.blob(JSON.parse(record.data).planSha256):undefined;}
   receiverResourceAdmission(id:string,plan:Buffer,observations:OwnerObservation[]){return this.transaction(()=>{
-    const {op,receiver}=this.receiverOperation(id);if(receiver||op.status!=='complete')throw new Error('receiver_original_started_or_unknown');this.receiverGate(op);const b=this.receiverAuthorization(op,plan,observations,false);if(!b)return {governed:false,newModelInputs:0};
+    const {op,receiver}=this.receiverOperation(id);if(receiver||op.status!=='complete')throw new Error('receiver_original_started_or_unknown');this.receiverGate(op,JSON.parse(plan.toString()).executionKind);const b=this.receiverAuthorization(op,plan,observations,false);if(!b)return {governed:false,newModelInputs:0};
     const sql="CREATE UNIQUE INDEX receiver_authority_unique ON events(json_extract(data,'$.authorityIntent')) WHERE kind='authority_receiver_bound'",oldIndex=this.db.prepare("SELECT sql FROM sqlite_schema WHERE name='receiver_authority_unique'").get() as Row|undefined;if(oldIndex&&oldIndex.sql!==sql)throw new Error('receiver_authority_guard_changed');if(!oldIndex)this.db.exec(sql);
     const old=this.db.prepare("SELECT data FROM events WHERE kind='authority_receiver_bound' AND object=?").get(id) as Row|undefined;
     if(old&&canonical(JSON.parse(old.data))!==canonical(b))throw new Error('receiver_original_authority_binding_changed');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(plan),plan);if(!old)this.event('authority_receiver_bound',id,b);return {...b,newModelInputs:0};
@@ -1849,7 +1882,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         ...(receiver ? { input: this.blob(receiver.inputSha256), system: this.blob(receiver.systemSha256), plan: this.blob(receiver.planSha256),...(receiver.promptAssemblySha256?{promptAssembly:this.blob(receiver.promptAssemblySha256)}:{}) } : {}) };
     });
   }
-  private receiverGate(op: Row,planSha256?:string): void {
+  private receiverGate(op: Row,executionKind:string,planSha256?:string) {
     const item = this.item(op.item), packet = this.packet(op.packet), { context } = this.packetEvidence(packet);
     if(parse(packet,'summary').composition)this.requireCompositionMode();
     this.basePacketFingerprint(packet); this.pairedPrerequisite(op.item);this.memberRefutationEvidence(packet,true);
@@ -1861,12 +1894,13 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const version = queueFeatureVersion(this.db);
     if (version === 5) throw new Error('receiver_supplements_require_format6');
     if (version >= 6 && this.receiverDispatchCount(item.id) >= 3) throw new Error('receiver_three_batch_limit');
+    return this.formalDeliveryReview(item.id,op.packet,executionKind);
   }
   private receiverDispatchCount(item: string): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM operations WHERE item=? AND json_extract(result,'$.receiver.dispatchRegisteredAt') IS NOT NULL").get(item) as Row).n;
   }
   /** Later phase of the same operation; no second queue or automatic retries. */
-  reserveReceiver(id: string, fixed: { plan: Buffer; input: Buffer; system: Buffer; promptAssembly?:Buffer;bindingHash: string; judgmentId: string; fingerprint: string; executionKind: string },observations:OwnerObservation[]=[]): Row {
+  reserveReceiver(id: string, fixed: { plan: Buffer; input: Buffer; system: Buffer; promptAssembly?:Buffer;bindingHash: string; judgmentId: string; fingerprint: string; executionKind: string },observations:OwnerObservation[]=[],delivery?:FormalDeliveryCheckpoint|null): Row {
     this.requireReceiverMode();
     if (!this.receiverGuardsInstalled()) throw new Error('receiver_storage_guards_missing_enable_when_idle');
     if (queueFeatureVersion(this.db) >= 6 && !this.supplementGuardInstalled()) throw new Error('receiver_supplement_guard_missing_enable_when_idle');
@@ -1877,7 +1911,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         return { duplicate: true, receiver };
       }
       if (op.status !== 'complete' || result?.status !== 'evaluated' || this.packet(op.packet).fingerprint !== fixed.fingerprint) throw new Error('receiver_shadow_evaluation_required');
-      this.receiverGate(op,hash(fixed.plan));
+      const formal=this.receiverGate(op,fixed.executionKind,hash(fixed.plan));
+      requireDeliveryCheckpoint(formal,delivery);
       this.pairPlanCheck(op, hash(fixed.plan));
       const prerequisite = this.pairedPrerequisite(op.item);
       if (prerequisite && (prerequisite.executionKind !== fixed.executionKind || canonical(JSON.parse(fixed.input.toString()).data.evidence.prerequisite) !== canonical(prerequisite))) throw new Error('paired_input_prerequisite_mismatch');
@@ -1887,11 +1922,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const generation = (this.db.prepare('SELECT COALESCE(MAX(generation),0) AS n FROM operations WHERE target=?').get(op.target) as Row).n + 1;
       for (const bytes of [fixed.plan, fixed.input, fixed.system]) this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(bytes), bytes);
       const receiverPlan=JSON.parse(fixed.plan.toString());
-      if(receiverPlan.workflowRevision&&!fixed.promptAssembly)throw new Error('receiver_frozen_workflow_required');
+      const formalReview=formal?.reference;
+      if((formalReview||receiverPlan.workflowRevision)&&!fixed.promptAssembly)throw new Error('receiver_frozen_workflow_required');
       if(fixed.promptAssembly){const assembly=JSON.parse(fixed.promptAssembly.toString());
-        if(receiverPlan.workflowRevision!==undefined||receiverPlan.workflowPrompt!==undefined){
+        if(formalReview||receiverPlan.workflowRevision!==undefined||receiverPlan.workflowPrompt!==undefined){
           inspectIntegrationAcceptance(assembly);
-          if(receiverPlan.workflowRevision!==assembly.revision||canonical(receiverPlan.workflowPrompt)!==canonical(assembly))throw new Error('receiver_workflow_prompt_changed');
+          if(formalReview&&(formalReview.workflowRevision!==assembly.revision||formalReview.workflowPackageSha256!==assembly.packageSha256)||
+             receiverPlan.workflowRevision!==undefined&&(receiverPlan.workflowRevision!==assembly.revision||canonical(receiverPlan.workflowPrompt)!==canonical(assembly)))
+            throw new Error('receiver_workflow_prompt_changed');
         }else inspectRolePrompt(assembly,'receiver');
         if(assembly.system!==fixed.system.toString()||JSON.parse(fixed.input.toString()).binding.promptAssemblySha256!==hash(fixed.promptAssembly))throw new Error('receiver_prompt_assembly_binding_mismatch');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(fixed.promptAssembly),fixed.promptAssembly);}
       const composition=parse(this.packet(op.packet),'summary').composition as Composition|undefined;
@@ -1901,11 +1939,13 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const sourceEvents=(parse(this.packet(op.packet),'summary').eventSources??[]).map((r:Row)=>storedEventMaterial(this.db,r));
       if(this.eventSourceStates(this.item(op.item)).some(s=>s.registered)&&canonical(JSON.parse(fixed.input.toString()).data.evidence.sourceEvents)!==canonical(sourceEvents))throw new Error('receiver_event_source_input_mismatch');
       const integration=this.integrationMaterial(this.packet(op.packet),true,op.id),input=JSON.parse(fixed.input.toString());if(integration&&(input.binding.integrationSha256!==integration.sha256||input.binding.memberReturnEvidenceSha256!==integration.memberReturnEvidenceSha256||input.binding.memberRepairEvidenceSha256!==integration.memberRepairEvidenceSha256||canonical(input.data.evidence.integration)!==canonical(integration)))throw new Error('receiver_integration_input_mismatch');
+      if(canonical(input.data.formalReview??null)!==canonical(formalReview??null))throw new Error('formal_delivery_review_required');
       const refutation=this.memberRefutationEvidence(this.packet(op.packet),true);if(refutation&&(input.binding.memberRefutationSha256!==refutation.sha256||canonical(input.data.evidence.memberRefutation)!==canonical(refutation)))throw new Error('member_refutation_input_mismatch');
       const governance=JSON.parse(fixed.plan.toString()).governance;
       const record = { ...(governance?{authorityIntent:governance.authorityIntent,resourceRequests:governance.resourceRequests}:{}),...(refutation?{memberRefutationSha256:refutation.sha256}:{}),judgmentId: fixed.judgmentId, bindingHash: fixed.bindingHash, contractVersion: 6, packetFingerprint: fixed.fingerprint, eventSourcePacket:op.packet,planSha256: hash(fixed.plan), inputSha256: hash(fixed.input), systemSha256: hash(fixed.system),
         ...(integration?{integrationSha256:integration.sha256,memberReturnEvidenceSha256:integration.memberReturnEvidenceSha256,...(integration.memberRepairEvidenceSha256?{memberRepairEvidenceSha256:integration.memberRepairEvidenceSha256}:{})}:{}),
         ...(fixed.promptAssembly?{promptAssemblySha256:hash(fixed.promptAssembly)}:{}),
+        ...(formalReview?{formalReview}:{}),
         ...(correction ? { correctionSha256: correction.sha256, correctionOf: correction.previousOperation } : {}),
         ...(composition?{subject:composition.subject,subjectSha256:composition.sha256}:{}),
         ...(prerequisite ? { prerequisite } : {}), executionKind: fixed.executionKind, controllerPid: process.pid, controllerReturned: false, phase: 'reserved', registeredAt: now(), directory: join(this.directory, `receiver-${id}`) };
@@ -1915,17 +1955,21 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return { duplicate: false, receiver: record };
     });
   }
-  private dispatchReceiver(id: string, bindingHash: string,observations:OwnerObservation[]): void {
+  private dispatchReceiver(id: string, bindingHash: string,observations:OwnerObservation[],delivery?:FormalDeliveryCheckpoint|null): void {
       if (!this.receiverGuardsInstalled()) throw new Error('receiver_storage_guards_missing_enable_when_idle');
       const { op, result, receiver } = this.receiverOperation(id);
       if (op.status !== 'receiving' || receiver?.phase !== 'reserved' || receiver.bindingHash !== bindingHash) throw new Error('receiver_dispatch_already_registered');
-      this.pairPlanCheck(op, receiver.planSha256); this.receiverGate(op); if (!this.pairedApplicability(op, receiver)) throw new Error('paired_prerequisite_changed_before_dispatch'); this.receiverClaim(op); receiver.phase = 'dispatch_registered'; receiver.dispatchRegisteredAt = now();
+      this.pairPlanCheck(op, receiver.planSha256);
+      const formal=this.receiverGate(op,receiver.executionKind);
+      requireDeliveryCheckpoint(formal,delivery);
+      if(canonical(receiver.formalReview??null)!==canonical(formal?.reference??null))throw new Error('formal_delivery_review_required');
+      if (!this.pairedApplicability(op, receiver)) throw new Error('paired_prerequisite_changed_before_dispatch'); this.receiverClaim(op); receiver.phase = 'dispatch_registered'; receiver.dispatchRegisteredAt = now();
       result.externalActionSent = receiver.executionKind === 'fixture' ? false : 'unknown'; result.externalActionKind = 'readonly_model_request'; result.externalProductionActionSent = false;
       this.integrationAdmission(op,'receiving',this.receiverAuthorityAdmission(op,receiver,this.blob(receiver.planSha256),observations),receiver.planSha256);this.db.prepare('UPDATE operations SET result=? WHERE id=?').run(JSON.stringify(result), id); this.event('receiver_dispatch_registered', id, { bindingHash });
   }
   receiverDispatch(id:string,bindingHash:string,observations:OwnerObservation[]=[]):void{this.transaction(()=>this.dispatchReceiver(id,bindingHash,observations));}
-  receiverEffect<T>(id:string,bindingHash:string,observations:OwnerObservation[],effect:()=>T):T{
-    return this.transaction(()=>{this.dispatchReceiver(id,bindingHash,observations);return effect();});
+  receiverEffect<T>(id:string,bindingHash:string,observations:OwnerObservation[],effect:()=>T,delivery?:FormalDeliveryCheckpoint|null):T{
+    return this.transaction(()=>{this.dispatchReceiver(id,bindingHash,observations,delivery);return effect();});
   }
   receiverControllerReturned(id: string): void {
     this.transaction(() => {

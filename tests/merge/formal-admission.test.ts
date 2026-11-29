@@ -1,0 +1,431 @@
+import assert from 'node:assert/strict';
+import test, {type TestContext} from 'node:test';
+import {readFile,writeFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
+import {scopeBodyHash,type ActionRequest} from '../../src/authority-contract.js';
+import {canonical} from '../../src/comparison.js';
+import {FormalReviewControls} from '../../src/formal-review-controls.js';
+import {MergeRecords} from '../../src/merge-store.js';
+import {mergeMain} from '../../src/merge-cli.js';
+import type {ManagedMergeBinding} from '../../src/merge-contract.js';
+import {QueueStore} from '../../src/queue-store.js';
+import {receiverMain} from '../../src/receiver-cli.js';
+import {readPacket} from '../../src/queue-evidence.js';
+import {resourceAction} from '../../src/resource-claims.js';
+import {resourceRequestHash,type ResourceRequest} from '../../src/resource-contract.js';
+import {Snapshot,hash} from '../../src/snapshot.js';
+import {verify} from '../../src/verification.js';
+import {startWorkbench} from '../../src/workbench.js';
+import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
+import {ended,formalFixture} from '../w5/formal-round-fixture.js';
+import {additionalFixture} from '../w7/additional-cli-fixture.js';
+import {sourceFixture} from '../events/source-fixture.js';
+import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
+import {publisherFixture} from './provider-fixture.js';
+
+type Fixture=Awaited<ReturnType<typeof formalFixture>>;
+
+async function dualReview(t:TestContext,fixture:Fixture,options:{requestId?:string;registeredSource?:boolean;gap?:boolean;repair?:boolean;emergency?:boolean}={}){
+  const {candidate}=fixture.live,project={account:202,repository:99,nodeId:'R_fixture'};
+  const preferences:AIPreferenceSnapshot={revision:0,scope:{account:{id:project.account},
+    repository:{id:project.repository,nodeId:project.nodeId,fullName:candidate.repository}},roles:{}};
+  const roleBase={resolvedModel:null,settingsRevision:0,project,catalogObservedAt:new Date().toISOString()};
+  if(options.emergency){
+    const executable=fixture.n.config.codexExecutable,model='gpt-6.2-sol';
+    await writeFile(executable,(await readFile(executable,'utf8')).replaceAll('fixture-astra',model));
+    preferences.roles.formal_peer={...roleBase,role:'formal_peer',tool:'codex',executable,model,effort:'max'};
+  }else{
+    const peer=await additionalFixture(t,'kimi','complete'),code=await readFile(peer.binary,'utf8');
+    const original="if(responseKind==='message')output={messageId:envelope.messageId,consumed:envelope.replyReferences,report:'Explicit '+tool+' fixture complete material report '+turn};";
+    assert.ok(code.includes(original));
+    await writeFile(peer.binary,code.replace(original,`if(responseKind==='message')output=envelope.batch?{
+      candidateH:envelope.material.candidate.H,batchSha256:envelope.batch.sha256,report:'Independent fixture impact verification',
+      assessments:envelope.batch.findings.map(f=>({id:f.id,decision:'confirmed',report:'Fixture confirms the finding',evidence:['test.mjs']}))
+    }:{
+      candidateH:envelope.material.candidate.H,reviewedInputSha256:envelope.material.sha256,verdict:${JSON.stringify(options.gap?'REWORK_REQUIRED':'PASS')},
+      report:'Explicit second-company protocol fixture',findings:[],coverageGaps:${JSON.stringify(options.gap?['Fixture cannot prove caller coverage']:[])},ownerQuestions:[]
+    };`));
+    preferences.roles.verifier_impact={...roleBase,role:'verifier_impact',tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth'};
+  }
+  if(options.repair){
+    const docker=await dockerProtocolFixture(t),tests=canonical({schemaVersion:2,executor:docker.config,
+      tools:[{id:'fixture-node-tests',argv:[docker.config.node,'--test','test.mjs'],timeoutMs:10000}]});
+    await writeFile(fixture.entry.repair.testPlan,tests);
+    fixture.entry.repair.testPlanSha256=hash(tests);
+    const executable=fixture.n.config.codexExecutable,code=await readFile(executable,'utf8');
+    await writeFile(executable,code.replace('context.candidate??=context.material.candidate;',
+      "context.candidate??=context.material.candidate;repairing||=context.stage==='authorized-repair';"));
+  }
+  const catalog=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',
+    entries:[{...fixture.entry,workflowContract:'coding-loop-v2'}]});
+  await writeFile(fixture.catalog,catalog);
+  await fixture.controls.drain();
+  fixture.controls=await FormalReviewControls.load(fixture.catalog,hash(catalog),fixture.sources,undefined,
+    options.registeredSource?undefined:async()=>fixture.live,undefined,undefined,()=>preferences);
+  const prepared=await fixture.controls.prepare(fixture.entry.id,options.requestId??'formal-for-delivery',undefined,true);
+  await fixture.controls.begin(fixture.entry.id,prepared.operation);
+  const result=await ended(fixture,prepared.operation);
+  assert.equal(result.holdsTarget,false,JSON.stringify(result.detail));
+  assert.equal(result.resourcesSettled,true);
+  return result;
+}
+
+async function reserve(f:Fixture,kind:'receive'|'merge',item:string,scope=f.owner.scope,resourceRefs:string[]=[],record=true){
+  const {candidate,context,packet,subjectSha256}=f.q.formalReviews().currentSource(item);
+  const proposal=f.owner.a.inspectRecordedDecision(scope.sha).proposal;
+  assert.equal(proposal.kind,'adopt_scope');
+  const action:ActionRequest={
+    schemaVersion:1,scopeId:context.scope.id,scopeVersion:context.scope.version,
+    scopeBodySha256:scopeBodyHash(proposal.body),repository:candidate.repository,target:candidate.targetRef,
+    action:kind,item,candidate:{H:candidate.H,B:candidate.B,subjectSha256},paths:[],resourceRefs
+  };
+  const role=kind==='receive'?'receiver':'background',intent='delivery-'+kind+'-'+item.slice(0,16)+'-'+packet;
+  const grant=await f.owner.adopt({kind:'confirm_action',adoption:scope.sha,performerRole:role,request:action,
+    expiresAt:new Date(Date.now()+3600000).toISOString()});
+  if(record)f.owner.a.reserveAction(intent,action,role,grant.sha,[scope.observation,grant.observation]);
+  return {intent,action,authorization:grant.sha};
+}
+
+async function receive(f:Fixture,item=f.item,scope=f.owner.scope){
+  const path=join(f.root,'plan.json'),plan=JSON.parse(await readFile(path,'utf8'));
+  const {intent}=await reserve(f,'receive',item,scope);
+  const selected=join(f.root,'receiver-'+item+'.json');
+  await writeFile(selected,canonical({...plan,item,governance:{authorityIntent:intent,resourceRequests:[]}}));
+  return {run:()=>receiverMain(['run','--plan',selected]),count:async()=>(await readFile(join(f.root,'trace.txt'),'utf8')).split('\n').filter(Boolean).length};
+}
+
+async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awaited<ReturnType<typeof ledgerFixture>>){
+  const resource=ledger?.profile.resources[0],item=f.item;
+  const {intent,action}=await reserve(f,'merge',item,f.owner.scope,resource?[resource.ref]:[]);
+  const read=f.q.receiverState(operation),e=f.q.receiverEvidence(operation),c=e.manifest.candidate;
+  const resources:ResourceRequest[]=ledger&&resource?[{schemaVersion:1,ledgerId:ledger.profile.ledgerId,repository:c.repository,
+    operation,authorityIntent:intent,resourceRef:resource.ref,unit:resource.unit,quantity:1,role:'background',actionSha256:hash(canonical(action))}]:[];
+  assert.equal(read.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+  const binding:ManagedMergeBinding={schemaVersion:1,operation,item,packet:read.result.packet,
+    repository:c.repository,repositoryId:99,pr:c.pr,H:c.H,B:c.B,targetRef:c.targetRef,T:read.result.tree,
+    receptionOperation:operation,judgmentId:read.receiver.judgmentId,receptionBindingHash:read.receiver.bindingHash,
+    authorityIntent:intent,resourceRequests:resources.map(resourceRequestHash),scope:{id:action.scopeId,version:action.scopeVersion,bodySha256:action.scopeBodySha256},
+    arrangement:{id:e.context.arrangement.id,version:e.context.arrangement.version},subjectSha256:null,
+    integrationReference:read.receiver.integrationSha256??null,method:'merge'};
+  const publisher=await publisherFixture(t,binding),path=join(f.root,'merge-reception.json');
+  f.q.merges().configure(Buffer.from(canonical(publisher.profile)));
+  await writeFile(path,canonical({binding,resources}));
+  return {publisher,binding,prepare:()=>mergeMain(['prepare','--store',f.store,'--plan',path]),
+    run:()=>mergeMain(['run','--store',f.store,'--operation',operation])};
+}
+
+for(const [mode,phase] of [['incomplete','needs_evidence'],['owner','owner_decision']] as const){
+  test('formal delivery blocks new receiver after terminal '+phase,async t=>{
+    const f=await formalFixture(t,mode),review=await dualReview(t,f),receiver=await receive(f);
+    assert.equal(review.phase,phase);
+    assert.equal(f.q.status().claims.length,0);
+    await assert.rejects(receiver.run,/formal_delivery_review_required/);
+    assert.equal(await receiver.count(),0);
+    assert.equal(f.q.status().claims.length,0);
+    assert.equal(f.q.receiverState(review.operation).receiver,undefined);
+  });
+
+  test('formal delivery blocks merge of an existing reception after terminal '+phase,async t=>{
+    const f=await formalFixture(t,mode),receiver=await receive(f),original=await receiver.run();
+    const review=await dualReview(t,f);
+    assert.equal(review.phase,phase);
+    assert.equal(review.operation,original.operation);
+    const managed=await merge(t,f,original.operation);
+    await assert.rejects(managed.prepare,/formal_delivery_review_required/);
+    assert.equal(managed.publisher.state().merges,0);
+    assert.equal(f.q.status().claims.length,0);
+    const reopened=await receiverMain(['reconcile','--store',f.store,'--operation',original.operation]);
+    assert.equal(reopened.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+    assert.equal(await receiver.count(),1);
+  });
+}
+
+test('confirmed rework with an unpublished fix blocks reception reuse for merge',async t=>{
+  const f=await formalFixture(t,'confirmed'),receiver=await receive(f),original=await receiver.run();
+  const managed=await merge(t,f,original.operation),review=await dualReview(t,f,{repair:true});
+  assert.equal(review.phase,'awaiting_publication',JSON.stringify(review.detail));
+  assert.equal(review.result.review.verdict,'REWORK_REQUIRED');
+  assert.notEqual(review.result.fix.H1,review.candidate.H);
+  await assert.rejects(managed.prepare,/formal_delivery_review_required/);
+  assert.equal(managed.publisher.state().merges,0);
+  assert.equal((await receiver.run()).receiver.bindingHash,original.receiver.bindingHash);
+  assert.equal(await receiver.count(),1);
+});
+
+test('confirmed rework with an unpublished fix blocks a new reception on the exact original packet',async t=>{
+  const f=await formalFixture(t,'confirmed'),review=await dualReview(t,f,{repair:true}),receiver=await receive(f);
+  assert.equal(review.phase,'awaiting_publication',JSON.stringify(review.detail));
+  assert.equal(review.result.review.verdict,'REWORK_REQUIRED');
+  assert.equal(f.q.formalReviews().currentSource(f.item).packet,f.q.formalReviews().state(review.operation).packet);
+  await assert.rejects(receiver.run,/formal_delivery_review_required/);
+  assert.equal(await receiver.count(),0);
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('qualified dual review supplies the bound workflow to a new CLI receiver',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f),receiver=await receive(f);
+  assert.equal(review.phase,'pass',JSON.stringify(review.detail));
+  const first=await receiver.run(),state=f.q.receiverState(first.operation);
+  assert.equal(first.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+  assert.equal(state.receiver.formalReview.operation,review.operation);
+  assert.equal(state.receiver.formalReview.materialSha256,review.material.sha256);
+  assert.equal(state.receiver.formalReview.requirementsSha256,review.candidate.requirementsSha256);
+  assert.deepEqual(JSON.parse(state.input.toString()).data.formalReview,state.receiver.formalReview);
+  assert.equal(JSON.parse(state.promptAssembly.toString()).revision,review.workflowRevision);
+  assert.equal(JSON.parse(state.plan.toString()).workflowRevision,undefined);
+  assert.equal((await receiver.run()).receiver.bindingHash,first.receiver.bindingHash);
+  assert.equal(await receiver.count(),1);
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('qualified dual review reuses an applicable reception and allows managed dispatch',async t=>{
+  const f=await formalFixture(t),receiver=await receive(f),first=await receiver.run(),review=await dualReview(t,f);
+  assert.equal(review.phase,'pass');
+  assert.equal(review.operation,first.operation);
+  assert.equal((await receiver.run()).receiver.bindingHash,first.receiver.bindingHash);
+  const managed=await merge(t,f,first.operation),prepared=await managed.prepare();
+  assert.equal(prepared.merge.phase,'resources_pending');
+  assert.equal(f.q.status().claims[0].operation,first.operation);
+  const dispatched=await managed.run();
+  assert.equal(dispatched.merge.phase,'exact_merge_result_verified',JSON.stringify(dispatched.merge));
+  assert.equal(dispatched.newMergeCall,true);
+  assert.equal((await managed.run()).newMergeCall,false);
+  assert.equal(managed.publisher.requests.filter(r=>r.method==='PUT').length,1);
+  assert.equal(await receiver.count(),1);
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('the merge dispatch transaction observes a stop after the last live check',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f),receiver=await receive(f),received=await receiver.run();
+  assert.equal(review.phase,'pass');
+  const managed=await merge(t,f,received.operation),prepared=await managed.prepare();
+  const original=MergeRecords.prototype.dispatch;
+  const boundary=t.mock.method(MergeRecords.prototype,'dispatch',function(this:MergeRecords,...args:Parameters<typeof original>){
+    f.q.formalReviews().stop(review.operation);
+    return original.apply(this,args);
+  });
+  await assert.rejects(managed.run,/formal_delivery_review_required/);
+  assert.equal(boundary.mock.callCount(),1);
+  assert.equal(managed.publisher.requests.some(r=>r.method==='PUT'),false);
+  const state=f.q.merges().status(received.operation);
+  assert.equal(state.merge.phase,prepared.merge.phase);
+  assert.deepEqual(state.merge.attempts,[]);
+  assert.equal(f.q.status().claims[0].operation,received.operation);
+  const closed=await mergeMain(['cancel-unstarted','--store',f.store,'--operation',received.operation]);
+  assert.equal(closed.merge.phase,'cancelled_before_send');
+  assert.equal(f.q.status().claims.length,0);
+  assert.equal((await receiver.run()).receiver.bindingHash,received.receiver.bindingHash);
+  assert.equal(await receiver.count(),1);
+});
+
+test('merges registered before a stop still send no input and recover the original unsent attempt',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f),receiver=await receive(f),received=await receiver.run();
+  assert.equal(review.phase,'pass');
+  const managed=await merge(t,f,received.operation);
+  await managed.prepare();
+  const original=MergeRecords.prototype.effect;
+  t.mock.method(MergeRecords.prototype,'effect',function(this:MergeRecords,...args:Parameters<typeof original>){
+    assert.equal(this.status(received.operation).merge.requestState,'registered_outcome_unknown');
+    f.q.formalReviews().stop(review.operation);
+    return original.apply(this,args);
+  });
+  await assert.rejects(managed.run,/formal_delivery_review_required/);
+  assert.equal(managed.publisher.requests.some(r=>r.method==='PUT'),false);
+  const read=await mergeMain(['recover-controller','--store',f.store,'--operation',received.operation]);
+  assert.equal(read.merge.requestState,'known_not_sent');
+  assert.equal(read.merge.attempts.length,1);
+  await assert.rejects(managed.run,/formal_delivery_review_required/);
+  assert.equal(managed.publisher.requests.some(r=>r.method==='PUT'),false);
+  const closed=await mergeMain(['cancel-unstarted','--store',f.store,'--operation',received.operation]);
+  assert.equal(closed.merge.phase,'cancelled_before_send');
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('a stopped formal approval blocks a prepared managed merge resource claim',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f),receiver=await receive(f),received=await receiver.run();
+  assert.equal(review.phase,'pass');
+  const ledger=await ledgerFixture(t);
+  f.q.resources().configure(Buffer.from(canonical(ledger.profile)));
+  const managed=await merge(t,f,received.operation,ledger);
+  await managed.prepare();
+  const id=managed.binding.resourceRequests[0]!;
+  assert.equal(f.q.resources().status(id).state,'prepared_not_sent');
+  f.q.formalReviews().stop(review.operation);
+  await assert.rejects(resourceAction(f.store,id,'claim','background'),/formal_delivery_review_required/);
+  assert.equal(f.q.resources().status(id).claimAttempts,0);
+  assert.equal(f.q.status().claims[0].operation,received.operation);
+  await mergeMain(['cancel-unstarted','--store',f.store,'--operation',received.operation]);
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('the receiver dispatch transaction observes a stop before the model receives input',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f),receiver=await receive(f);
+  assert.equal(review.phase,'pass');
+  const original=QueueStore.prototype.receiverEffect;
+  const boundary=t.mock.method(QueueStore.prototype,'receiverEffect',function(this:QueueStore,...args:Parameters<typeof original>){
+    f.q.formalReviews().stop(review.operation);
+    return original.apply(this,args);
+  });
+  const blocked=await receiver.run();
+  assert.equal(boundary.mock.callCount(),1);
+  assert.equal(blocked.status,'receiver_unknown');
+  assert.equal(blocked.reason,'formal_delivery_review_required');
+  assert.equal(blocked.newTaskSent,false);
+  assert.equal(await receiver.count(),0);
+  assert.equal(f.q.receiverState(review.operation).receiver.phase,'reserved');
+  const reopened=await receiverMain(['reconcile','--store',f.store,'--operation',review.operation]);
+  assert.equal(reopened.newTaskSent,false);
+  assert.equal(boundary.mock.callCount(),1);
+  assert.equal(await receiver.count(),0);
+});
+
+test('a later evidence gap on the same head cannot fall back to the earlier pass',async t=>{
+  const f=await formalFixture(t),pass=await dualReview(t,f);
+  assert.equal(pass.phase,'pass');
+  const receiver=await receive(f),received=await receiver.run(),managed=await merge(t,f,received.operation);
+  const latest=await dualReview(t,f,{requestId:'later-review',gap:true});
+  assert.equal(latest.phase,'needs_evidence');
+  assert.equal(latest.candidate.H,pass.candidate.H);
+  assert.notEqual(latest.operation,pass.operation);
+  assert.equal(f.q.formalReviews().state(pass.operation).terminal.result.status,'pass');
+  await assert.rejects((await receive(f)).run,/formal_delivery_review_required/);
+  await assert.rejects(managed.prepare,/formal_delivery_review_required|queue_repair_source_no_longer_current/);
+  const restored=await receiverMain(['reconcile','--store',f.store,'--operation',received.operation]);
+  assert.equal(restored.receiver.bindingHash,received.receiver.bindingHash);
+  assert.equal(await receiver.count(),1);
+  assert.equal(managed.publisher.state().merges,0);
+});
+
+for(const change of ['packet','head','base','target','adoption','scope'] as const)test('formal delivery requires current coverage after '+change+' changes',async t=>{
+  const f=await formalFixture(t),pass=await dualReview(t,f);
+  assert.equal(pass.phase,'pass');
+  const {H,B}=pass.candidate;
+  const adopted=f.owner.a.inspectRecordedDecision(f.owner.scope.sha).proposal;
+  assert.equal(adopted.kind,'adopt_scope');
+  const scope=change==='adoption'||change==='scope'?await f.owner.adopt({...adopted,
+    ...(change==='adoption'?{scopeVersion:'S2',previousAdoption:f.owner.scope.sha}:{scopeId:'new-scope',previousAdoption:null}),
+    body:{...adopted.body,acceptance:['An explicit replacement acceptance obligation']}}):f.owner.scope;
+  const current=await f.packet({H:change==='head'?await f.newHead():H,B:change==='base'?f.H:B,
+    ...(change==='target'?{target:'changed-target'}:{}),...(change==='adoption'?{scopeVersion:'S2'}:{}),
+    ...(change==='scope'?{scopeId:'new-scope'}:{})});
+  const receiver=await receive(f,current.item,scope);
+  await assert.rejects(receiver.run,/formal_delivery_review_required/);
+  assert.equal(await receiver.count(),0);
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('the normal reception HTTP action recognizes a configured dual workflow before its first review',async t=>{
+  const f=await formalFixture(t),remote=await sourceFixture(t,f.live.candidate.repository);
+  const {H,B,target}=f.live.candidate;
+  await remote.change({H,B,target});
+  f.q.events().configure(Buffer.from(canonical(remote.profile)));
+  const {sourceTick}=await import('../../src/event-tick.js');
+  await sourceTick(f.store);
+  const {authorization}=await reserve(f,'receive',f.item,f.owner.scope,[],false);
+  const template=join(f.root,'http-receiver.json'),templateBytes=canonical({...JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')),item:f.item});
+  await writeFile(template,templateBytes);
+  const catalog=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[{...f.entry,workflowContract:'coding-loop-v2'}]});
+  await writeFile(f.catalog,catalog);
+  const receptions=join(f.root,'http-reception-controls.json'),receptionBytes=canonical({schemaVersion:1,kind:'tongxu-reception-controls',
+    entries:[{id:'explicit-receiver',source:f.entry.source,template:{path:template,sha256:hash(templateBytes)},authorization,budgets:[]}]});
+  await writeFile(receptions,receptionBytes);
+  const plan=join(f.root,'http-workbench.json');
+  await writeFile(plan,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Explicit fixture',goal:'Review admission',
+    sources:f.sources.map(s=>({...s,title:'Fixture PR'})),formalReview:{path:f.catalog,sha256:hash(catalog)},
+    receptionControls:{path:receptions,sha256:hash(receptionBytes)}}));
+  const app=await startWorkbench(plan);
+  t.after(()=>app.close());
+  const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
+  const expectedPacket=f.q.formalReviews().currentSource(f.item).packet;
+  const response=await fetch(url.origin+'/api/reception/explicit-receiver/start',{method:'POST',headers,body:canonical({expectedPacket})});
+  assert.equal(response.status,202,await response.text());
+  const deadline=Date.now()+5000;
+  let reception;
+  do{
+    const page=await (await fetch(url.origin+'/api/state',{headers})).json() as {receptions:Array<{controllerActive:boolean;problem:string;phase:string}>};
+    reception=page.receptions[0]!;
+    if(!reception.controllerActive)break;
+    await new Promise(r=>setTimeout(r,25));
+  }while(Date.now()<deadline);
+  assert.equal(reception.problem,'formal_delivery_review_required');
+  assert.equal(reception.phase,'not_started');
+  assert.equal(await f.count(),0);
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('a reviewed member cannot authorize reception of the separately tested ordered composition',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f),docker=await dockerProtocolFixture(t);
+  assert.equal(review.phase,'pass');
+  const {H,B,repository,target}=f.live.candidate,newH=await f.newHead(),now=new Date().toISOString(),snapshots=[];
+  for(const [i,head] of [H,newH].entries()){
+    const path=join(f.root,'delivery-member-'+i),snapshot=await Snapshot.create(path,repository,i+1,[],[]);
+    snapshot.manifest.candidate={repository,pr:i+1,H:head,B,mergeBase:B,targetRef:target,observedAt:now};
+    await snapshot.artifact(Buffer.from('Explicit delivery composition '+i),{kind:'pr',round:1,retrievedAt:now,provenance:'local_fixture',status:200});
+    snapshot.manifest.rounds.push({number:1,startedAt:now,finishedAt:now,coverage:{},sources:[],notes:[],gaps:[],limitations:['fixture'],current:true});
+    await snapshot.save();
+    await snapshot.close();
+    snapshots.push(path);
+  }
+  const verification=join(f.root,'delivery-composition-verification'),context=join(f.root,'delivery-composition-context.json'),plan=join(f.root,'delivery-composition-tests.json');
+  await writeFile(context,canonical(f.q.formalReviews().currentSource(f.item).context));
+  await writeFile(plan,canonical({schemaVersion:2,executor:docker.config,tools:[
+    {id:'combined-check',argv:[docker.config.node,'-e',
+      "require('node:assert').match(require('node:fs').readFileSync('sample.js','utf8'),/export const value=/)"],timeoutMs:10000}
+  ]}));
+  const run=await verify({snapshots,objects:f.entry.objects,output:verification,plan});
+  assert.equal(run.exit,0,JSON.stringify(run.report.gaps));
+  const packet=await readPacket(snapshots[1]!,verification,context,snapshots),composition=packet.summary.composition!;
+  assert.equal(packet.summary.evidenceComplete,true);
+  assert.equal(composition.subject.members[0]!.candidate.H,review.candidate.H);
+  const {item}=f.q.import(packet),{intent}=await reserve(f,'receive',item);
+  const path=join(f.root,'delivery-composition-receiver.json');
+  await writeFile(path,canonical({...JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')),schemaVersion:2,item,sourcePaths:[],
+    memberSources:composition.subject.members.map(m=>({index:m.index,manifestHash:m.manifestHash,sourcePaths:['sample.js']})),
+    governance:{authorityIntent:intent,resourceRequests:[]}}));
+  await assert.rejects(receiverMain(['run','--plan',path]),/formal_delivery_review_required/);
+  assert.equal(await f.count(),0);
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('registered PR and Issue sources are re-read before new reception or merge effects',async t=>{
+  const f=await formalFixture(t),remote=await sourceFixture(t,f.live.candidate.repository);
+  const {H,B,target}=f.live.candidate,issue=f.live.issue,issuePath='repos/'+f.live.candidate.repository+'/issues/'+issue.number;
+  const setIssue=(body:string)=>remote.change({related:{[issuePath]:{number:issue.number,body,html_url:issue.url}}});
+  await remote.change({H,B,target,body:'Original reviewed PR discussion'});
+  await setIssue(issue.body);
+  f.q.events().configure(Buffer.from(canonical(remote.profile)));
+  const review=await dualReview(t,f,{registeredSource:true}),receiver=await receive(f);
+  assert.equal(review.phase,'pass',JSON.stringify(review.detail));
+  await remote.change({body:'Edited discussion, unchanged commits'});
+  await assert.rejects(receiver.run,/formal_delivery_source_changed/);
+  await remote.change({body:'Original reviewed PR discussion'});
+  await setIssue('Edited requirements, unchanged commits and PR');
+  await assert.rejects(receiver.run,/formal_delivery_requirements_changed/);
+  assert.equal(await receiver.count(),0);
+  assert.equal(f.q.status().claims.length,0);
+  await setIssue(issue.body);
+  const accepted=await receiver.run(),managed=await merge(t,f,accepted.operation);
+  assert.equal(accepted.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+  await setIssue('A later requirement after reception');
+  await assert.rejects(managed.prepare,/formal_delivery_requirements_changed/);
+  assert.equal(managed.publisher.requests.some(r=>r.method==='PUT'),false);
+  assert.equal(f.q.status().claims.length,0);
+  assert.equal((await receiver.run()).receiver.bindingHash,accepted.receiver.bindingHash);
+  assert.equal(await receiver.count(),1);
+});
+
+test('a labeled emergency pass is retained and cannot authorize either consumer',async t=>{
+  const f=await formalFixture(t),receiver=await receive(f),original=await receiver.run(),managed=await merge(t,f,original.operation);
+  const emergency=await dualReview(t,f,{emergency:true});
+  assert.equal(emergency.phase,'pass',JSON.stringify(emergency.detail));
+  assert.equal(emergency.formalPeer?.crossCompany,false);
+  assert.equal(emergency.result.formalPeer.mode,'same_company_codex');
+  await assert.rejects(managed.prepare,/formal_delivery_review_required/);
+  assert.equal(managed.publisher.state().merges,0);
+  const current=await f.packet({H:emergency.candidate.H,B:emergency.candidate.B});
+  await assert.rejects((await receive(f,current.item)).run,/formal_delivery_review_required/);
+  const reopened=await receiverMain(['reconcile','--store',f.store,'--operation',original.operation]);
+  assert.equal(reopened.receiver.bindingHash,original.receiver.bindingHash);
+  assert.equal(await receiver.count(),1);
+});

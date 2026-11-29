@@ -11,6 +11,7 @@ import type {DatabaseSync} from 'node:sqlite';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {now} from './contract.js';
+import type {Candidate} from './contract.js';
 import {exactKeys,isAuthorityDigest,type ActionRequest} from './authority-contract.js';
 import type {AuthorityRecords} from './authority-store.js';
 import type {OwnerObservation} from './authority-source.js';
@@ -52,6 +53,15 @@ export type FormalCaptureGap={
   lanes:Array<{role:'reviewer'|'verifier_impact';sessionId:string|null;inputs:string[];
     files:Record<string,{sha256:string;bytes:number}>}>;
 };
+export type FormalDeliveryReference={operation:string;requestSha256:string;terminalSha256:string;packet:number;
+  materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string};
+export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row};
+export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;assertCurrent:()=>void};
+
+export function requireDeliveryCheckpoint(review:FormalDeliveryReview|null,checkpoint?:FormalDeliveryCheckpoint|null){
+  if(canonical(review?.reference??null)!==canonical(checkpoint?.reference??null))throw new Error('formal_delivery_review_required');
+  checkpoint?.assertCurrent();
+}
 export const formalOperationGuard=`CREATE TRIGGER formal_review_operation_guard BEFORE UPDATE ON operations
 WHEN json_type(OLD.result,'$.formalReview')='object' AND ((OLD.status='running' AND json_extract(OLD.result,'$.formalReview.controllerReturned') IS NOT 1 AND (NEW.status!=OLD.status OR NEW.result!=OLD.result)) OR json_extract(NEW.result,'$.formalReview.recordSha256') IS NOT json_extract(OLD.result,'$.formalReview.recordSha256'))
 AND NOT EXISTS(SELECT 1 FROM events e WHERE e.kind='formal_review_operation_admitted' AND e.object=OLD.id AND json_extract(e.data,'$.value.recordSha256')=json_extract(NEW.result,'$.formalReview.recordSha256') AND json_extract(e.data,'$.value.status')=NEW.status)
@@ -283,6 +293,61 @@ export class FormalReviews{
   }
   requests(item:string){return (this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' AND json_extract(data,'$.value.item')=? ORDER BY id").all(item) as Row[]).map(e=>this.state(e.object));}
   currentSource(item:string){return this.source(item);}
+  private deliveryRegistration(candidate:Candidate,scopeId:string|null,onlyDual=false){
+    return this.db.prepare(`SELECT e.object FROM events e
+      JOIN items i ON i.id=json_extract(e.data,'$.value.item')
+      LEFT JOIN blobs b ON b.hash=json_extract(e.data,'$.value.requestSha256')
+      WHERE e.kind='formal_review_registered' AND lower(json_extract(i.candidate,'$.repository'))=?
+        AND json_extract(i.candidate,'$.pr')=? AND (? IS NULL OR json_extract(i.context,'$.scope.id')=?)
+        AND COALESCE(json_extract(CAST(b.bytes AS TEXT),'$.candidateMaterialOnly'),0)<>1
+        ${onlyDual?"AND json_type(CAST(b.bytes AS TEXT),'$.workflowReview')='object'":''}
+      ORDER BY e.id DESC LIMIT 1`).get(candidate.repository.toLowerCase(),candidate.pr,scopeId,scopeId) as {object:string}|undefined;
+  }
+  receiverWorkflow(item:string,packet:number){
+    const source=this.source(item);
+    if(source.packet!==packet)throw new Error('reception_material_changed_refresh_required');
+    const latest=this.deliveryRegistration(source.candidate,source.context.scope.id);
+    if(!latest)return undefined;
+    const {request,registration}=this.fixed(latest.object),workflow=request.workflowReview?.correctness;
+    if(registration.item===item&&workflow)
+      return {workflowRevision:workflow.revision as string,workflowPackageSha256:workflow.packageSha256 as string};
+    return undefined;
+  }
+  deliveryReview(source:Row,packet:number,executionKind:string,otherMembers:Candidate[]):FormalDeliveryReview|null{
+    const {item,candidate,context,subjectSha256}=source,scope=context.scope;
+    const newest=this.deliveryRegistration(candidate,scope.id);
+    const original=newest&&this.fixed(newest.object);
+    const workflow=original?.request.workflowReview?.correctness;
+    const requiresDual=workflow||this.deliveryRegistration(candidate,null,true)||
+      otherMembers.some(member=>this.deliveryRegistration(member,null,true));
+    if(!requiresDual)return null;
+    const blocked=()=>new Error('formal_delivery_review_required');
+    // An individual PR report does not bind a synthetic multi-PR subject.
+    if(!newest||!original||!workflow||subjectSha256!==null||!source.current||!source.evidenceComplete||source.prerequisites.length||
+       original.registration.item!==item||original.registration.packet!==packet||source.packet!==packet||
+       canonical(original.registration.scope)!==canonical(scope))throw blocked();
+    const {request}=original,review=this.state(newest.object),result=review.terminal?.result;
+    const recorded=this.operation(newest.object).result.formalReview;
+    if(review.stopped||review.holdsTarget||!review.resourcesSettled||result?.status!=='pass'||
+       recorded?.phase!=='pass'||recorded.controllerReturned!==true||recorded.requestSha256!==original.registration.requestSha256||
+       recorded.resultSha256!==hash(canonical(result))||
+       request.peerMode||result.formalPeer||workflow.executionContract!=='coding-loop-v2'||
+       request.executionKind!==executionKind||executionKind!=='fixture'&&request.project.demonstrationFixture||
+       !sameFormalCandidate(result.candidate,request.candidate)||!sameFormalCandidate(request.material.candidate,request.candidate)||
+       request.candidate.H!==candidate.H||request.candidate.B!==candidate.B||
+       request.candidate.target!==candidate.targetRef||request.candidate.pr!==candidate.pr||
+       request.candidate.repository.toLowerCase()!==candidate.repository.toLowerCase())throw blocked();
+    const stages=review.stages as Array<ReturnType<FormalReviews['stage']>>;
+    const primary=stages.find(stage=>stage.stage.key===result.reviewKey);
+    const peer=stages.find(stage=>stage.stage.key===result.peerReviewKey);
+    if(primary?.returned?.proof.native.company!=='OpenAI'||peer?.returned?.proof.native.company!=='Moonshot' ||
+       primary.stage.materialSha256!==request.material.sha256||peer.stage.materialSha256!==request.material.sha256)throw blocked();
+    const adoption=this.recordedRequirements(request,scope);
+    if(this.authority.forScope(scope.id,{item,target:candidate.targetRef}).currentAdoption!==adoption)throw blocked();
+    return {request,reference:{operation:newest.object,requestSha256:original.registration.requestSha256,
+      terminalSha256:hash(canonical(result)),packet,materialSha256:request.material.sha256,requirementsSha256:request.candidate.requirementsSha256,
+      adoption,workflowRevision:workflow.revision,workflowPackageSha256:workflow.packageSha256}};
+  }
   assertHistoricalWorkAuthority(id:string,authorization:string){
     const {registration,request}=this.fixed(id);
     const decision=this.authority.forScope(registration.scope.id,{item:registration.item,target:request.candidate.target}).requests

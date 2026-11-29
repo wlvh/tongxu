@@ -175,6 +175,18 @@ export class FormalReviewControls{
   if(!binding)throw new Error('formal_original_project_work_changed');
   return (await this.checkWorkTest(binding,s.request.project,s.request.projectWorkTest??null,supplement,!!s.request.workflowReview)).check;
  }
+ async hasConfiguredDualReview(store:string,item:string){
+  if(!this.entries.some(({entry,source})=>entry.workflowContract==='coding-loop-v2'&&source.store===store&&source.item===item))
+   return false;
+  await this.catalog();
+  return true;
+ }
+ async deliveryWorkCheckpoint(q:QueueStore,operation:string){
+  await this.catalog();
+  const records=q.formalReviews(),s=await this.currentView(q,records.state(operation)),{source}=this.entry(s.request.entry);
+  if(source.store!==q.directory||s.terminal?.result.status!=='pass')throw new Error('formal_delivery_current_work_source_required');
+  return this.checkReviewCriteria(q,s);
+ }
  async state(id?:string){
   const entries=id===undefined?this.entries:[this.entry(id)];
   return Promise.all(entries.map(async({entry,source})=>{

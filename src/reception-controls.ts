@@ -13,17 +13,19 @@ import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {captureRoleAI,currentAIPreferences,withAIPreferences,type AIPreferenceSnapshot} from './ai-settings.js';
+import type {FormalReviewControls} from './formal-review-controls.js';
 type Row=Record<string,any>;
 type Source={id:string;store:string;item:string};
 type Entry={id:string;source:string;template:{path:string;sha256:string};authorization:string;budgets:Array<{ledgerId:string;resourceRef:string;unit:string;quantity:number}>};
+type FormalControls=Pick<FormalReviewControls,'hasConfiguredDualReview'|'deliveryWorkCheckpoint'>;
 
 /** The source checker still never dispatches a model. This one explicit
  * registered action prepares an exact current packet for the existing governed
  * receiver and reads the same operation; it is not a background scheduler. */
 export class ReceptionControls{
   private active=new Map<string,Promise<unknown>>();private problems=new Map<string,string>();private accepting=true;
-  private constructor(private path:string,private sha256:string,private entries:Array<{entry:Entry;source:Source;plan:ReceiverPlan}>,private readPreferences?:()=>AIPreferenceSnapshot){ }
-  static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,readPreferences?:()=>AIPreferenceSnapshot){
+  private constructor(private path:string,private sha256:string,private entries:Array<{entry:Entry;source:Source;plan:ReceiverPlan}>,private readPreferences?:()=>AIPreferenceSnapshot,private formal?:FormalControls){ }
+  static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,readPreferences?:()=>AIPreferenceSnapshot,formal?:FormalControls){
     const raw=await regular(path,128*1024),p=JSON.parse(raw.toString());
     if(hash(raw)!==sha256||!exactKeys(p,['schemaVersion','kind','entries'])||p.schemaVersion!==1||p.kind!=='tongxu-reception-controls'||!Array.isArray(p.entries)||p.entries.length>32)throw new Error('reception_controls_invalid');
     const entries=[];
@@ -35,7 +37,7 @@ export class ReceptionControls{
       entries.push({entry:e,source,plan});
     }
     if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('reception_control_duplicate_id');
-    return new ReceptionControls(path,sha256,entries,readPreferences);
+    return new ReceptionControls(path,sha256,entries,readPreferences,formal);
   }
   private selected(id:string){const value=this.entries.find(e=>e.entry.id===id);if(!value)throw new Error('reception_source_not_selected');return value;}
   private async fixed(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('reception_control_catalog_changed');}
@@ -58,6 +60,9 @@ export class ReceptionControls{
       const original=snapshot.operations.find((o:Row)=>o.item===f.source.item&&o.packet===expectedPacket);
       if(original?.result?.receiver)return await reconcileReception(f.source.store,original.id);
       await sourceTick(f.source.store);snapshot=q.status();item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
+      if(!q.formalDeliveryReview(f.source.item,expectedPacket,f.plan.executionKind)&&
+         await this.formal?.hasConfiguredDualReview(f.source.store,f.source.item))
+        throw new Error('formal_delivery_review_required');
       const a=q.authority(),profile=a.configuration().profile,observations:OwnerObservation[]=[],directory=join(f.source.store,'normal-reception-sources',randomUUID());await mkdir(directory,{recursive:true,mode:0o700});
       for(const ref of a.sourceRequests(f.entry.authorization))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(directory,ref.proposalSha256)));
       const adoption=a.inspectRecordedDecision(f.entry.authorization).proposal;if(!('adoption' in adoption))throw new Error('reception_exact_authorization_required');
@@ -87,7 +92,7 @@ export class ReceptionControls{
       // Bind the exact choice in the original queue before publishing its plan
       // file. A missing file can be restored only from that registered blob.
       if(!file)try{await writeFile(planPath,bytes,{flag:'wx',mode:0o600});}catch(error:any){if(error.code!=='EEXIST'||hash(await regular(planPath))!==hash(bytes))throw new Error('reception_original_plan_changed');}
-      return await runReception(planPath);
+      return await runReception(planPath,this.formal?.deliveryWorkCheckpoint.bind(this.formal));
     }finally{q.close();}
   }
   async drain(){this.accepting=false;await Promise.allSettled(this.active.values());}
