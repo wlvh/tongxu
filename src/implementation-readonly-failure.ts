@@ -216,7 +216,7 @@ export function readEndedProjectEditRejection(s:Row,options:EvidenceCheck){
 }
 async function readEndedFailure(s:Row,options:EvidenceCheck,rejectedEdit:boolean):Promise<EndedHostFailureProof>{
  const fixed=s.plan,request=fixed?.request.workspaceRequest,project=request?.projectFiles===true;
- if(!fixed||fixed.request.continuation||s.validationCorrection||s.validationFailure||s.stopped||!s.operation||
+ if(!fixed||fixed.request.continuation||s.validationCorrection||s.validationFailure||!s.operation||
     (project?request.materialView!==undefined||request.allowedPaths.length:request.materialView!=='selected_files'))fail('initial_required');
  const indexBefore=hash(await regular(join(fixed.workspace,'.git/index'),8*1024*1024));
  try{

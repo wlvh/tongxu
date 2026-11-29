@@ -43,7 +43,8 @@ type PublishedRecovery='correction'|'first-input'|'revoked';
 export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery){
  const expiresAfterClose=fault==='readonly-project-grant-expires-after-close';
  const expiredRestart=fault==='readonly-project-expired-grant'||expiresAfterClose;
- const readonlyTests=fault==='readonly-project-test'||expiredRestart,projectReadonly=fault==='readonly-project-restart'||readonlyTests;
+ const stoppedReadonly=fault==='readonly-project-stop';
+ const readonlyTests=fault==='readonly-project-test'||stoppedReadonly||expiredRestart,projectReadonly=fault==='readonly-project-restart'||readonlyTests;
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
  const issueRevisionCase=fault==='issue-revision'||fault==='issue-revision-legacy'||stopBeforePatch;
@@ -197,7 +198,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  }
  if(fault==='literal-large'||fault==='validation-literal'){code=code.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){globalThis.literalBefore=v.text;");code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'){args.edits=[{oldText:globalThis.literalBefore.split('\\n// padding\\n')[0],newText:args.text.trimEnd()}];globalThis.literalBefore=args.text.trimEnd()+globalThis.literalBefore.slice(args.edits[0].oldText.length);delete args.text;}stage=name;const serial=");}
  if(readonlyFault){
-  code=readonlyImplementationFixture(code,expiredRestart?'readonly-project-test':fault!,false,expiredRestart);
+  code=readonlyImplementationFixture(code,expiredRestart||stoppedReadonly?'readonly-project-test':fault!,false,expiredRestart);
   if(expiredRestart){
     const account="if(m.method==='account/read')";assert.ok(code.includes(account));
     code=code.replace(account,`if(m.method==='account/read'&&fs.existsSync(${JSON.stringify(join(f.root,'refuse-account-read'))})){emit({id:m.id,error:{code:-32603,message:'fixture account read failed'}});return;}\n`+account);
@@ -2582,6 +2583,31 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        assert.equal(changed,true);const refused=q.issueImplementations().state(old.source,old.id),reject=audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_rejected').at(-1);assert.equal(reject.data.permanent,false);assert.equal(refused.readonlyFailure,null);const checks=audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_started').length;await get('/api/project-work/'+id);await get('/api/project-work/'+id);assert.equal(audit().filter((e:any)=>e.kind==='issue_implementation_readonly_check_started').length,checks);
      }
      const priorTest=readonlyTests?await endedTimeoutTest(old,t):null;
+     if(stoppedReadonly){
+       assert.ok(priorTest);
+       const route='/api/project-work/'+id,inputs=await modelInputs(),ownerCount=ownerURLs.length;
+       const lock=join(old.plan.workspace,'.git/tongxu-writer.json'),bytes=await readFile(lock),lease=JSON.parse(bytes.toString());
+       assert.equal((await post(route+'/stop',{})).status,200);
+       await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
+       const reconcile=()=>post(route+'/reconcile-validation',{requestId:old.id});
+       assert.equal((await get(route)).value.draft.stopRequested,true);
+       const settled=await reconcile();assert.equal(settled.status,200,JSON.stringify(settled));
+       assert.equal((await reconcile()).status,200);
+       const state=q.issueImplementations().state(old.source,old.id),visible=(await get(route)).value;
+       assert.equal(state.stopped,true);
+       assert.equal(state.result.failureKind,'ended_readonly_timeout');
+       assert.equal(state.result.H1,null);assert.equal(state.result.report,null);
+       assert.equal(state.result.hostEvidenceComplete,true);
+       assert.equal(visible.draft.version,1);assert.equal(visible.draft.stopRequested,true);assert.equal(visible.draft.requestId,old.id);
+       assert.equal(visible.execution.reports[0].testToolResults[0].passed,false);
+       assert.equal(q.status().claims.some((claim:any)=>claim.operation===old.operation),false);
+       assert.equal(await exists(lock),false);
+       assert.deepEqual(await readFile(join(lease.operation,'ownership-history',lease.generation+'-lock.json')),bytes);
+       assert.equal(await git(old.plan.workspace,['rev-parse','HEAD']),old.H0);
+       await priorTest.assertOriginal();
+       assert.equal(ownerURLs.length,ownerCount);assert.deepEqual(await modelInputs(),inputs);
+       return;
+     }
      if(fault==='readonly-project-test'){
        await git(f.objects,['-c','user.name=Fixture','-c','user.email=f@local','commit','--allow-empty','-m','default advances while old failure is retained']);
        repository.defaultBranchRef.target.oid=await git(f.objects,['rev-parse','HEAD']);assert.notEqual(repository.defaultBranchRef.target.oid,H);
@@ -2767,7 +2793,71 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        assert.doesNotMatch(await readFile(wire,'utf8'),/"method":"turn\/start"/);
        return;
      }
-     if(fault==='validation-stopped'){await post('/api/project-work/'+id+'/stop',{});assert.equal((await post('/api/project-work/'+id+'/correct-validation',{})).status,503);assert.deepEqual(await readFile(f.trace),before);return;}
+     if(fault==='validation-stopped'){
+       const route='/api/project-work/'+id,original=q.issueImplementations().state(old.source,old.id);
+       const leasePath=join(old.plan.workspace,'.git/tongxu-writer.json'),lease=JSON.parse(await readFile(leasePath,'utf8'));
+       const resultPath=join(original.validationFailure.testsDirectory,'result.json'),testResult=await readFile(resultPath);
+       const modified=join(old.plan.workspace,'src/normalize.mjs'),originalEdit=await readFile(modified);
+       const db=new DatabaseSync(join(store,'queue.sqlite'),{readOnly:true});t.after(()=>db.close());
+       const claim=()=>db.prepare('SELECT * FROM claims WHERE operation=?').get(old.operation);
+       const originalClaim=claim();assert.ok(originalClaim);
+       assert.equal((await post(route+'/stop',{})).status,200);
+       assert.equal((await post(route+'/correct-validation',{})).status,503);
+       const cold=async()=>{await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');};
+       await cold();
+       const reconcile=(requestId=old.id)=>post(route+'/reconcile-validation',{requestId});
+       assert.equal((await reconcile(randomUUID())).status,503);
+       correctionIssueEdit=' The adopted Issue body now differs from the original.';
+       try{
+         assert.equal((await reconcile()).value.error,'implementation_issue_source_changed');
+         assert.deepEqual(claim(),originalClaim);
+       }finally{correctionIssueEdit='';}
+       const authority=await readFile(originals),decisions=JSON.parse(authority.toString());
+       decisions[1].comment.body=decisions[1].graph.data.node.body='Fixture no longer confirms the original decision';
+       await writeFile(originals,JSON.stringify(decisions));
+       try{
+         assert.equal((await reconcile()).value.error,'owner_source_not_an_exact_decision');
+         assert.deepEqual(claim(),originalClaim);
+       }finally{await writeFile(originals,authority);}
+       await rename(originals,originals+'.unavailable');
+       try{
+         assert.equal((await reconcile()).value.error,'owner_original_source_unavailable');
+         assert.deepEqual(claim(),originalClaim);
+       }finally{await rename(originals+'.unavailable',originals);}
+       await rename(resultPath,resultPath+'.missing');
+       try{assert.equal((await reconcile()).status,503);assert.deepEqual(claim(),originalClaim);assert.equal(await exists(leasePath),true);}
+       finally{await rename(resultPath+'.missing',resultPath);}
+       const close=IssueImplementations.prototype.closeValidationFailure;
+       const crash=t.mock.method(IssueImplementations.prototype,'closeValidationFailure',function(this:IssueImplementations,...args:Parameters<typeof close>){
+         const saved=close.apply(this,args);
+         assert.equal(saved.result.status,'failed');
+         throw new Error('fixture_after_stopped_validation_terminal');
+       });
+       try{
+         const blocked=await reconcile();
+         assert.equal(blocked.status,503,JSON.stringify(blocked));
+         assert.equal(crash.mock.callCount(),1,JSON.stringify(blocked));
+         assert.equal(await exists(leasePath),true);
+       }finally{crash.mock.restore();}
+       await cold();
+       assert.equal((await reconcile()).status,200);
+       assert.equal((await reconcile()).status,200);
+       const state=q.issueImplementations().state(old.source,old.id);
+       assert.equal(state.stopped,true);assert.equal(state.result.status,'failed');assert.equal(state.result.H1,null);
+       assert.deepEqual(state.result.report,oldReport);
+       assert.equal(state.validationCorrection,null);assert.equal(claim(),undefined);
+       assert.equal(await exists(leasePath),false);
+       const history=join(lease.operation,'ownership-history');
+       assert.deepEqual(JSON.parse(await readFile(join(history,lease.generation+'-lock.json'),'utf8')),lease);
+       assert.equal(JSON.parse(await readFile(join(history,lease.generation+'-released.json'),'utf8')).outcome,'known_validation_failure_closed');
+       const visible=(await get(route)).value;
+       assert.equal(visible.draft.version,1);assert.equal(visible.draft.stopRequested,true);assert.equal(visible.draft.requestId,old.id);
+       assert.equal(visible.resultStatus.current,false);assert.equal((await post(route+'/correct-validation',{})).status,503);
+       assert.deepEqual(await readFile(modified),originalEdit);assert.deepEqual(await readFile(resultPath),testResult);
+       assert.equal(await git(old.plan.workspace,['rev-parse','HEAD']),old.H0);
+       assert.deepEqual(await readFile(f.trace),before);
+       return;
+     }
      if(fault==='validation-authority'){const rows=JSON.parse(await readFile(originals,'utf8'));rows[1].comment.body='changed original authority';rows[1].graph.data.node.body=rows[1].comment.body;await writeFile(originals,JSON.stringify(rows));}
      const correction=await post('/api/project-work/'+id+'/correct-validation',{});assert.equal(correction.status,202,JSON.stringify(correction));
      if(!futureValidation){assert.equal(correction.value.waitingForOwner,true);const owner=new URL(ownerURLs.at(-1)!),token=owner.hash.slice(1),h={Authorization:'Owner '+token,Origin:url.origin,'Content-Type':'application/json'},preview=await(await fetch(url.origin+'/api/project-owner',{headers:h})).json() as any;assert.equal(preview.preview.materialOnly,true);assert.equal(preview.preview.readableDefinition.script,proposal.validation.script);assert.equal(JSON.parse(await readFile(originals,'utf8')).length,2);const approved=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:h,body:'{}'}),approvedBody=await approved.json();assert.equal(approved.status,202,JSON.stringify(approvedBody));}

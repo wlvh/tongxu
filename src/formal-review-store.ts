@@ -22,6 +22,7 @@ import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {proveUnsentFormalReviewer,readCaptureGapOriginals,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
+import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
 type Row=Record<string,any>;
 function formalPeerChoice(request:Row){
   const choice=request.aiSelections?.verifier_impact;
@@ -211,13 +212,16 @@ export class FormalReviews{
     const testSource=old.request.historicalWorkTestSource??old.operation;
     const settledSeat=seatChanged&&(!hasTest||request.historicalWorkTestSource===testSource&&checkHistoricalTest?.(old))&&
       (!hasTest&&ended||['pass','needs_evidence'].includes(result?.status)&&old.resourcesSettled&&this.endedReadOnlyReview(old));
+    const closedFix=explicit&&!old.stopped&&old.resourcesSettled&&result?.status==='fix_validation_failed'&&
+      !!old.fixWorkspaceReleased&&sameFormalCandidate(old.request.candidate,request.candidate);
     if(request.historicalWorkTestSource&&!settledSeat||
-       !settledSeat&&(old.stages.some((s:Row)=>s.dispatched&&!s.returned)||!(ended&&changedCriteria||missingClosedPlan||historical)))return;
+       !settledSeat&&(old.stages.some((s:Row)=>s.dispatched&&!s.returned)||!(ended&&changedCriteria||missingClosedPlan||historical||closedFix)))return;
     const packet=this.db.prepare('SELECT * FROM packets WHERE id=? AND item=?').get(packetId,item) as Row;
     const summary=JSON.parse(packet.summary),criteriaSha256=criteria?hash(canonical(criteria)):null;
     // Preserve the source packet and its W1/W2 bytes. The new formal request
     // carries the changed requirement, so the original operation stays intact.
-    const mode=settledSeat?{formalPeerSelection:formalPeerChoice(request)}:historical||missingClosedPlan?{formalProjectWorkTest:criteriaSha256}:{};
+    const mode=settledSeat?{formalPeerSelection:formalPeerChoice(request)}:historical||missingClosedPlan?{formalProjectWorkTest:criteriaSha256}:
+      closedFix?{closedFailedFix:old.operation}:{};
     const fingerprint=hash(canonical({previous:packet.fingerprint,formalProjectCriteria:criteriaSha256,...mode}));
     const next=Number(this.db.prepare(`INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at)
       VALUES(?,?,?,?,?,?,?)`).run(item,fingerprint,packet.manifest_hash,packet.report_hash,packet.context_hash,
@@ -735,10 +739,16 @@ export class FormalReviews{
     const recovered=f.events.find(e=>e.kind==='formal_review_combination_recovered')?.data,holdsTarget=this.ownsTarget(op),replacement=this.replacement(f)??null;
     const cancellation=f.events.find(e=>e.kind==='formal_review_candidate_cancelled')?.data;
     const candidateCancelling=!!cancellation;
+    const failedFix=f.events.find(e=>e.kind==='formal_review_fix_failed')?.data as {generation:number;validation:FormalFixValidation}|undefined;
+    const fixWorkspaceRelease=f.events.find(e=>e.kind==='formal_review_fix_workspace_release')?.data as {generation:number;record:FormalFixClosure}|undefined;
+    const fixWorkspaceReleased=f.events.some(e=>e.kind==='formal_review_fix_workspace_released');
     const canCheckUnstarted=holdsTarget&&!stored&&!captureGap&&!replacement&&
       (f.request.candidateMaterialOnly?stages.length<=1&&stages.every(s=>!s.dispatched&&!s.returned):
         !stages.length||!!this.unstartedReviewer(f.request,stages));
-    return {holdsTarget,canCheckUnstarted,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement,phase:stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
+    return {holdsTarget,generation:op.generation,canCheckUnstarted,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound:this.executionRound(f),workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+      stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
+      canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease),
+      resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   replaceEndedDual(id:string,round:number,keys:string[],ended:Row[],workspace:Row|null,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.check(id,observations),state=this.state(id),prefix='round-'+round+'/';
     const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));
@@ -829,7 +839,37 @@ export class FormalReviews{
   });}
   progress(id:string,phase:string,detail:Row){return this.transaction(()=>{this.fixed(id);this.event('progress',id,{phase,detail});});}
   stop(id:string){return this.transaction(()=>{this.fixed(id);this.event('stopped',id,{source:'explicit_user_stop',originalsRetained:true});return this.state(id);});}
-  finish(id:string,result:Row){return this.transaction(()=>{const f=this.fixed(id);if(result.status==='pass'){
+  private fixClosureBinding(id:string,validation:FormalFixValidation){
+    const f=this.fixed(id),op=this.operation(id),stage=this.stage(id,validation.stage),report=this.stage(id,validation.reportStage);
+    if(!f.request.workflowReview||!this.ownsTarget(op)||validation.round!==this.executionRound(f)||
+       !validation.stage.startsWith('round-'+validation.round+'/')||stage.stage.role!=='fix'||!stage.dispatched||
+       !stage.returned||report.stage.role!=='fix'||!report.dispatched||report.returned?.result.decision!=='repaired'||
+       stage.returned.proof.native.sessionId!==report.returned.proof.native.sessionId||stage.stage.materialSha256!==f.request.material.sha256||
+       !sameFormalCandidate(stage.stage.candidate,f.request.candidate))throw new Error('formal_fix_original_effect_unverified');
+    return {f,op,stage};
+  }
+  recordFailedFix(id:string,validation:FormalFixValidation){return this.transaction(()=>{
+    const {f,op}=this.fixClosureBinding(id,validation),value={generation:op.generation,validation};
+    const old=f.events.find(e=>e.kind==='formal_review_fix_failed');
+    if(f.events.some(e=>e.kind==='formal_review_terminal')||old&&canonical(old.data)!==canonical(value))
+      throw new Error('formal_fix_original_effect_unverified');
+    if(!old)this.event('fix_failed',id,value);
+  });}
+  completeFixWorkspaceRelease(id:string,proof:FormalFixClosureProof){return this.transaction(()=>{
+    requireFormalFixClosure(proof);
+    const state=this.state(id),release=state.fixWorkspaceRelease,result=state.terminal?.result;
+    if(!release||!result||canonical(release.record)!==canonical(proof.record)||!state.resourcesSettled)
+      throw new Error('formal_fix_original_effect_unverified');
+    if(state.fixWorkspaceReleased)return state;
+    const {op}=this.fixClosureBinding(id,release.record.validation);
+    if(release.generation!==op.generation||op.result.formalReview.resultSha256!==hash(canonical(result)))
+      throw new Error('formal_fix_original_effect_unverified');
+    proof.check(result.status);
+    this.event('fix_workspace_released',id,{generation:op.generation,lease:release.record.validation.lease});
+    this.update(id,{...op.result.formalReview,phase:result.status,controllerReturned:true},true);
+    return this.state(id);
+  });}
+  finish(id:string,result:Row,closure?:FormalFixClosureProof){return this.transaction(()=>{const f=this.fixed(id);if(result.status==='pass'){
     if(f.request.material?.reviewPages&&!f.request.workflowReview)throw new Error('formal_legacy_paged_material_unsupported');
     if(f.request.material?.reviewPages&&result.verifiedPageQueue!==(f.request.pageQueue??2))throw new Error('formal_paged_material_coverage_unverified');
     this.check(id);const review=this.stage(id,result.reviewKey);if(review.stage.role!=='reviewer'||!review.returned||!sameFormalCandidate(review.stage.candidate,result.candidate)||validateFormalReview(review.returned.result,review.stage.candidate.H,review.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_its_complete_reviewer');
@@ -854,7 +894,23 @@ export class FormalReviews{
     if(gap&&(result.status!=='needs_evidence'||result.reason!==gap.reason||canonical(result.captureGap)!==canonical(gap)))throw new Error('formal_capture_gap_unbound');
     if(f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key!==gap?.unretainedStage&&!f.events.some(r=>r.kind==='formal_review_stage_returned'&&r.data.key===e.data.key)))throw new Error('formal_original_stage_unknown');
     if(!this.state(id).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');
-    this.event('terminal',id,{result});this.update(id,{...this.operation(id).result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);return this.state(id);});}
+    const failed=f.events.find(e=>e.kind==='formal_review_fix_failed')?.data;
+    if(closure){
+      requireFormalFixClosure(closure);
+      const {op}=this.fixClosureBinding(id,closure.record.validation);
+      if(result.status==='fix_validation_failed'){
+        if(!failed||failed.generation!==op.generation||canonical(failed.validation)!==canonical(closure.record.validation)||
+           closure.record.H!==f.request.candidate.H||result.reason!==formalFixFailureReason(failed.validation))
+          throw new Error('formal_fix_original_effect_unverified');
+      }else if(failed||result.status!=='awaiting_publication'||closure.record.H!==result.fix?.H1||
+         closure.record.validation.treeSha256!==result.fix?.tested.candidateTreeSha256)throw new Error('formal_fix_original_effect_unverified');
+      closure.check();
+      this.event('fix_workspace_release',id,{generation:op.generation,record:closure.record});
+    }else if(failed||result.status==='fix_validation_failed')throw new Error('formal_fix_original_effect_unverified');
+    this.event('terminal',id,{result});
+    this.update(id,{...this.operation(id).result.formalReview,phase:closure?'workspace_release_pending':result.status,
+      controllerReturned:!closure,resultSha256:this.blob(result)},!closure);
+    return this.state(id);});}
   hasCurrentCandidateVerification(entry:string,item:string,packet:number){
     const selected=this.db.prepare('SELECT report_hash FROM packets WHERE id=? AND item=?').get(packet,item) as Row|undefined;
     return !!selected&&this.forEntry(entry).some(s=>s.item===item&&s.terminal?.result.status==='candidate_material_recorded'&&
@@ -894,7 +950,7 @@ export class FormalReviews{
     return true;
   }
   sourceForReviewRecords(id:string){const f=this.fixed(id),state=this.state(id),published=f.events.find(e=>e.kind==='formal_review_publication_verified')?.data??null;if(published){const original=JSON.parse(this.bytes(published.captureSha256).toString()),records=original.records.map((r:Row)=>({...r,body:Buffer.from(r.bodyBase64,'base64')})),result=interpretEventSource(original.profile,original.pr,records,original.transportGap,original.knownPublished);if(canonical(result)!==canonical(original.result)||!result.complete||result.candidate?.H!==state.terminal?.result.fix?.H1||!records.filter((r:Row)=>r.kind==='pr').every((r:Row)=>JSON.parse(r.body.toString()).body?.includes(state.terminal!.result.fix.publicRecord)))throw new Error('formal_publication_original_changed');}return {candidate:f.request.candidate,context:{scope:f.registration.scope},state,published};}
-  admitPublication(id:string,observation:EventSourceObservation,profile:EventProfile){return this.transaction(()=>{const f=this.fixed(id),s=this.state(id),fix=s.terminal?.result.fix;if(s.stopped||s.terminal?.result.status!=='awaiting_publication'||!fix?.testCandidateBinding||fix.H1===f.request.candidate.H)throw new Error('formal_completed_fix_required');requireEventSource(observation,profile,f.request.candidate.pr);const c=observation.result.candidate;if(!observation.result.complete||!c||c.repository.toLowerCase()!==f.request.candidate.repository.toLowerCase()||c.H!==fix.H1||c.B!==f.request.candidate.B||c.targetRef!==f.request.candidate.target||!observation.records.filter(r=>r.kind==='pr').every(r=>JSON.parse(r.body.toString()).body?.includes(fix.publicRecord)))throw new Error('formal_remote_fix_and_record_not_verified');const capture={...observation,profile,records:observation.records.map(({body,...r})=>({...r,bodyBase64:body.toString('base64')}))},value={H:fix.H1,beforeH:f.request.candidate.H,recordSha256:fix.recordSha256,captureSha256:this.blob(capture),observedAt:observation.observedAt};const old=f.events.find(e=>e.kind==='formal_review_publication_verified');if(old){if(old.data.H!==value.H||old.data.recordSha256!==value.recordSha256)throw new Error('formal_publication_is_fixed');return old.data;}this.event('publication_verified',id,value);return value;});}
+  admitPublication(id:string,observation:EventSourceObservation,profile:EventProfile){return this.transaction(()=>{const f=this.fixed(id),s=this.state(id),fix=s.terminal?.result.fix;if(s.stopped||s.holdsTarget||s.terminal?.result.status!=='awaiting_publication'||!fix?.testCandidateBinding||fix.H1===f.request.candidate.H)throw new Error('formal_completed_fix_required');requireEventSource(observation,profile,f.request.candidate.pr);const c=observation.result.candidate;if(!observation.result.complete||!c||c.repository.toLowerCase()!==f.request.candidate.repository.toLowerCase()||c.H!==fix.H1||c.B!==f.request.candidate.B||c.targetRef!==f.request.candidate.target||!observation.records.filter(r=>r.kind==='pr').every(r=>JSON.parse(r.body.toString()).body?.includes(fix.publicRecord)))throw new Error('formal_remote_fix_and_record_not_verified');const capture={...observation,profile,records:observation.records.map(({body,...r})=>({...r,bodyBase64:body.toString('base64')}))},value={H:fix.H1,beforeH:f.request.candidate.H,recordSha256:fix.recordSha256,captureSha256:this.blob(capture),observedAt:observation.observedAt};const old=f.events.find(e=>e.kind==='formal_review_publication_verified');if(old){if(old.data.H!==value.H||old.data.recordSha256!==value.recordSha256)throw new Error('formal_publication_is_fixed');return old.data;}this.event('publication_verified',id,value);return value;});}
   resourceGate(action:Row,request:ResourceRequest){const f=this.fixed(request.operation),entry=f.events.find(e=>e.kind==='formal_review_stage_prepared'&&e.data.stage.authorityIntent===request.authorityIntent),s=entry?this.stage(request.operation,entry.data.stage.key):null;if(!s||s.dispatched||s.returned||action.role!==s.stage.actorRole||canonical(s.stage.action)!==canonical(action.request)||!s.stage.resources.some(r=>resourceRequestHash(r)===resourceRequestHash(request)))throw new Error('formal_resource_exact_consumer_required');this.check(request.operation);return {key:s.stage.key,planSha256:hash(canonical(s.stage)),authorityIntent:s.stage.authorityIntent};}
   completeResourcePhase(id:string,authorityIntent:string,endedDualRound?:number){return this.transaction(()=>{
     const f=this.fixed(id),old=f.events.find(e=>e.kind==='formal_review_resource_phase_completed'&&e.data.authorityIntent===authorityIntent);if(old)return old.data;

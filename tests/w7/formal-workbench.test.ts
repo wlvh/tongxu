@@ -8,6 +8,8 @@ import {tmpdir} from 'node:os';
 import {runInNewContext} from 'node:vm';
 import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
+import {execFile} from 'node:child_process';
+import {promisify} from 'node:util';
 import {DatabaseSync} from 'node:sqlite';
 import {ended,formalFixture,assertUnclaimedCapabilityTimeout,assertFormalImpactRevoked} from '../w5/formal-round-fixture.js';
 import {startWorkbench} from '../../src/workbench.js';
@@ -15,7 +17,7 @@ import {hash} from '../../src/snapshot.js';
 import {testProject,bindProjectTestToCandidate,projectModelTestResult} from '../../src/project-repair.js';
 import type {AIProvider} from '../../src/ai-catalog.js';
 import {canonical} from '../../src/comparison.js';
-import {exists,git,RepairTools} from '../../src/repair-workspace.js';
+import {exists,git,processState,RepairTools} from '../../src/repair-workspace.js';
 import {LiveProcess} from '../../src/live-process.js';
 import {DockerRuntime} from '../../src/docker-sandbox.js';
 import {additionalFixture} from './additional-cli-fixture.js';
@@ -36,6 +38,7 @@ import {OwnerControls} from '../../src/owner-controls.js';
 import {freezeRepairInbox,type PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {resourceAction} from '../../src/resource-claims.js';
 import {resourceRequestHash} from '../../src/resource-contract.js';
+import {ResourceRecords} from '../../src/resource-store.js';
 import type {ImplementationRequest} from '../../src/issue-implementation.js';
 import type {EndedRepairSupplement} from '../../src/project-chat.js';
 import type {DockerConfig} from '../../src/docker-sandbox.js';
@@ -263,18 +266,78 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
    entry.repair={...entry.repair,allowedPaths:[],materialPaths:['AGENTS.md','SOP.md'],protectedPaths:[]};
  }
  if(mode==='fix-late-approved'||executor){
-   const tests=canonical({schemaVersion:2,executor:executor??unusedDockerFixture,tools:[{id:'fixture-node-tests',argv:['/usr/bin/node','--test','test.mjs'],timeoutMs:10000}]});
+   const tests=canonical({schemaVersion:2,executor:executor??unusedDockerFixture,tools:[{id:'fixture-node-tests',argv:[(executor??unusedDockerFixture).node,'--test','test.mjs'],timeoutMs:10000}]});
    await writeFile(f.entry.repair.testPlan,tests);catalog.entries[0].repair.testPlanSha256=hash(tests);
  }
  await writeFile(f.catalog,canonical(catalog));
  return {f,peer};
 }
 
-for(const mode of ['authorized','latest-test-failed','latest-test-missing','file-scope','revoked','stopped'] as const)test('dual original project repair checks the declared files and current delegation '+mode,async t=>{
+async function coldFormalFix(f:Awaited<ReturnType<typeof formalFixture>>,operation:string){
+ const path=join(f.root,'failure-review-workbench.json'),route='/api/formal-review/'+f.entry.id;
+ await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Explicit formal failure fixture',
+   goal:'Inspect the original fix only',sources:f.sources.map(s=>({...s,title:'Fixture PR'})),formalReview:{path:f.catalog,sha256:hash(await readFile(f.catalog))}}));
+ await f.controls.drain();
+ const app=await startWorkbench(path,undefined,{formalSourceReader:async()=>{throw new Error('fixture_live_source_not_available_for_close');}});
+ const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
+ const read=async()=>{
+   const response=await fetch(url.origin+'/api/formal-review-report/'+f.entry.id+'/'+operation,{headers});
+   assert.equal(response.status,200);
+   return await response.json() as any;
+ };
+ const settle=async()=>{
+   const response=await fetch(url.origin+route+'/start',{method:'POST',headers,body:canonical({operation})});
+   assert.equal(response.status,202,await response.text());
+   const deadline=Date.now()+20000;
+   do{
+     const report=await read();
+     if(!report.controllerActive)return report;
+     await new Promise(resolve=>setTimeout(resolve,35));
+   }while(Date.now()<deadline);
+   return assert.fail('formal fix close did not return');
+ };
+ return {read,settle,close:()=>app.close()};
+}
+
+async function assertFormalFailureClosed(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,operation:string,
+  kind:'independent'|'ordinary'|'supplement'){
+ const before=f.q.formalReviews().state(operation),validation=before.failedFix?.validation;
+ assert.ok(validation);assert.equal(validation.tests.at(-1)!.kind,kind);
+ const root=join(before.request.directory,'project'),lock=join(root,'workspace/.git/tongxu-writer.json');
+ const lease=await readFile(lock),calls=await f.calls(),testPath=join(validation.tests.at(-1)!.directory,'result.json');
+ const wires=before.stages.filter((s:any)=>s.stage.key.endsWith('-initial')).map((s:any)=>join(s.stage.directory,'stdin.ndjson')) as string[];
+ const initialWires=await Promise.all(wires.map(path=>readFile(path)));
+ const test=await readFile(testPath),edited=await readFile(join(root,'workspace/sample.js'));
+ const fixStage=before.stages.find((stage:any)=>stage.stage.key===validation.reportStage);
+ const noTests=t.mock.method(DockerRuntime.prototype,'run',()=>assert.fail('cold close ran a new Docker test'));
+ const app=await coldFormalFix(f,operation);
+ try{
+   assert.equal((await app.read()).phase,'waiting');
+   const result=await app.settle();
+   assert.equal(result.phase,'fix_validation_failed',JSON.stringify(result.detail));
+   assert.equal(result.holdsTarget,false);assert.equal(result.resourcesSettled,true);assert.equal(result.canCloseEndedFix,false);
+   assert.equal(result.result.validation.kind,kind);
+   assert.deepEqual(result.result.report,fixStage.returned.result);
+   assert.deepEqual((await app.settle()).result,result.result);
+   assert.equal(await exists(lock),false);
+   const saved=join(validation.lease.operation,'ownership-history',validation.lease.generation);
+   assert.deepEqual(await readFile(saved+'-lock.json'),lease);
+   assert.equal(JSON.parse(await readFile(saved+'-released.json','utf8')).outcome,'fix_validation_failed');
+ }finally{await app.close();}
+ assert.equal(noTests.mock.callCount(),0);noTests.mock.restore();
+ assert.equal(f.q.status().claims.some((claim:any)=>claim.operation===operation),false);
+ assert.equal(await git(join(root,'workspace'),['rev-parse','HEAD']),before.request.candidate.H);
+ assert.deepEqual(await readFile(testPath),test);
+ assert.deepEqual(await readFile(join(root,'workspace/sample.js')),edited);
+ assert.deepEqual(await Promise.all(wires.map(path=>readFile(path))),initialWires);
+ assert.deepEqual(await f.calls(),calls);
+}
+
+for(const mode of ['authorized','latest-test-failed','latest-test-missing','fix-source-read-failed','file-scope','revoked','stopped'] as const)test('dual original project repair checks the declared files and current delegation '+mode,async t=>{
  const permitted=mode!=='file-scope';
  const config=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
  const docker=await dockerProtocolFixture(t,config.endpoint);
- const {f,peer}=await dualPrograms(t,'fix',docker.config,undefined,mode==='authorized');
+ const {f,peer}=await dualPrograms(t,'fix',docker.config,undefined,mode==='authorized'||mode==='latest-test-failed');
  if(f.ledger){
    // Three original claims: first analysis, authorized repair and independent second analysis.
    const db=new DatabaseSync(join(f.ledger.root,'original-fixture.sqlite'));
@@ -329,6 +392,13 @@ for(const mode of ['authorized','latest-test-failed','latest-test-missing','file
      return commit.apply(this,args);
    });
  }
+ if(mode==='fix-source-read-failed'){
+   const commit=QueueFormalRoundHost.prototype.commitFix;
+   t.mock.method(QueueFormalRoundHost.prototype,'commitFix',async function(this:QueueFormalRoundHost,...args:Parameters<typeof commit>){
+     const refresh=t.mock.method(this,'refresh',async()=>{throw new Error('fixture_original_source_unavailable');});
+     try{return await commit.apply(this,args);}finally{refresh.mock.restore();}
+   });
+ }
  let checkedProtectedAndCollision=false;
  if(mode==='authorized'){
    const call=RepairTools.prototype.call;
@@ -371,6 +441,19 @@ for(const mode of ['authorized','latest-test-failed','latest-test-missing','file
  const receiver=await freezeReceiverWorkflow({...JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')),item:f.item},f.q,state.packet);
  assert.equal(receiver.workflowPrompt?.use,'integration_acceptance');
  assert.equal(receiver.workflowRevision,state.request.workflowReview.correctness.revision);
+ if(mode==='fix-source-read-failed'){
+   assert.equal(report.phase,'waiting');assert.equal(report.detail.reason,'fixture_original_source_unavailable');
+   assert.equal(state.failedFix,undefined);assert.equal(state.terminal,null);
+   const raw=await f.calls(),dockerCalls=(await docker.read()).calls;
+   const app=await coldFormalFix(f,prepared.operation);
+   try{
+     const observed=await app.settle();
+     assert.equal(observed.result,null);
+     assert.equal(observed.holdsTarget,true);
+   }finally{await app.close();}
+   assert.deepEqual(await f.calls(),raw);assert.deepEqual((await docker.read()).calls,dockerCalls);
+   return;
+ }
  if(mode==='latest-test-failed'||mode==='latest-test-missing'){
    assert.equal(report.phase,'waiting',JSON.stringify(report.detail));
    assert.equal(state.terminal,null);
@@ -384,6 +467,55 @@ for(const mode of ['authorized','latest-test-failed','latest-test-missing','file
    }else assert.match(report.detail.reason,/ENOENT.*stdout/);
    assert.equal(await exists(join(root,'formal-final')),false);
    assert.equal(await git(join(state.request.directory,'project','workspace'),['rev-parse','HEAD']),state.request.candidate.H);
+   const operation=prepared.operation,claim=()=>f.q.status().claims.find((row:any)=>row.operation===operation);
+   const originalClaim=claim(),inputs=await f.calls(),dockerCalls=(await docker.read()).calls;
+   const app=await coldFormalFix(f,operation);
+   try{
+     if(mode==='latest-test-failed'){
+       assert.ok(state.failedFix);assert.equal(state.failedFix.generation,originalClaim.generation);
+       assert.equal(state.resourcesSettled,false);
+       const failed=state.failedFix.validation.tests.at(-1)!;
+       const output=join(failed.directory,'tool-0','stdout');
+       await rename(output,output+'.hidden');
+       try{
+         const unknown=await app.settle();
+         assert.equal(unknown.result,null);
+         assert.deepEqual(claim(),originalClaim);
+         assert.equal(unknown.resourcesSettled,false);
+       }finally{await rename(output+'.hidden',output);}
+       const resource=resourceRequestHash(state.stages.find((s:any)=>s.stage.key===state.failedFix!.validation.stage).stage.resources[0]);
+       const observed=ResourceRecords.prototype.observe;
+       const lost=t.mock.method(ResourceRecords.prototype,'observe',function(this:ResourceRecords,...args:Parameters<typeof observed>){
+         if(args[0]===resource&&args[1].command==='record_result')throw new Error('fixture_result_recorded_without_receipt');
+         return observed.apply(this,args);
+       });
+       try{
+         assert.equal((await app.settle()).detail.reason,'fixture_result_recorded_without_receipt');
+         assert.deepEqual(claim(),originalClaim);
+         assert.equal(f.q.resources().status(resource).pendingResultAttempt,true);
+       }finally{lost.mock.restore();}
+     }else{
+       const unknown=await app.settle();
+       assert.equal(unknown.result,null);
+       assert.equal(unknown.detail.reason,'formal_fix_original_effect_unverified');
+       assert.deepEqual(claim(),originalClaim);
+     }
+   }finally{await app.close();}
+   if(mode==='latest-test-failed'){
+     await assertFormalFailureClosed(t,f,operation,'independent');
+     const sealed=f.q.formalReviews().state(operation);
+     const resource=resourceRequestHash(sealed.stages.find((s:any)=>s.stage.key===sealed.failedFix!.validation.stage).stage.resources[0]);
+     assert.equal(f.q.resources().status(resource).resultAttempts,1);
+     assert.equal(f.q.resources().settledOutcome(resource),true);
+     f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,
+       async()=>f.live,async()=>{},undefined,()=>snapshot);
+     const next=await f.controls.prepare(entry.id,'explicit-new-review-after-close',undefined,true);
+     assert.notEqual(next.operation,operation);
+     assert.equal(f.q.formalReviews().state(next.operation).stages.length,0);
+     assert.deepEqual(f.q.formalReviews().state(operation).terminal,sealed.terminal);
+   }
+   assert.deepEqual(await f.calls(),inputs);
+   assert.deepEqual((await docker.read()).calls,dockerCalls);
    return;
  }
  if(mode!=='authorized'){
@@ -2676,14 +2808,17 @@ test('direct PR preserves the dual result on its original criteria and freezes t
  }finally{await f.controls.drain();}
 });
 
-for(const scenario of ['both','same-issue-regression','replacement','shared replacement','shared same mount','shared different mount fails','shared independent fails'] as const)test('formal repair runs the independent and adopted work plans on its own tree '+scenario,async t=>{
- const endpoint=process.env.TONGXU_TEST_DOCKER_CONFIG?
-   JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')).endpoint:undefined;
- const docker=await dockerProtocolFixture(t,endpoint),{f,peer}=await dualPrograms(t,'fix',docker.config);
+for(const scenario of ['both','same-issue-regression','replacement','shared replacement','shared same mount','shared different mount fails','shared independent fails','supplement fails'] as const)test('formal repair runs the independent and adopted work plans on its own tree '+scenario,async t=>{
+ const configured:DockerConfig|undefined=process.env.TONGXU_TEST_DOCKER_CONFIG?
+   JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')):undefined;
+ const realDocker=['both','same-issue-regression','shared independent fails','supplement fails'].includes(scenario);
+ const docker=realDocker&&configured?{config:configured}:await dockerProtocolFixture(t,configured?.endpoint);
+ const {f,peer}=await dualPrograms(t,'fix',docker.config);
  const candidate=f.live.candidate,formalPlan=JSON.parse(await readFile(f.entry.repair.testPlan,'utf8'));
  const sharedFailure=scenario==='shared independent fails';
  const sameMount=scenario==='shared same mount',differentMountFailure=scenario==='shared different mount fails';
- const shared=scenario.startsWith('shared '),passes=scenario!=='same-issue-regression'&&!differentMountFailure,replaces=scenario==='replacement'||shared;
+ const shared=scenario.startsWith('shared '),passes=scenario!=='same-issue-regression'&&!differentMountFailure,
+   supplementFails=scenario==='supplement fails',replaces=scenario==='replacement'||supplementFails||shared;
  const testPlan=join(f.root,'adopted-work.json'),tools=[
    {id:'work-acceptance',argv:[docker.config.node,'--input-type=module','--eval',sharedFailure?
      "import {value} from './sample.js';if(value!==2)process.exit(9);":shared?
@@ -2720,7 +2855,7 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
  const projectWork={id:binding.workId,account:7,repository:1,nodeId:'R_1',target};
  const requestId=randomUUID(),revision={inputSha256:hash('reviewed exact replacement'),reviewRun:hash('dual exchange'),
    requirement:'Require value four',acceptance:['Value is four'],replies:[],
-   validation:{description:'Replacement',script:"import {value} from './sample.js';if(value!==4)process.exit(8);",
+   validation:{description:'Replacement',script:"import {value} from './sample.js';if(value!=="+(supplementFails?'3':'4')+")process.exit(8);",
      replaces:[{ref:'work-acceptance@'+hash(canonical(tools[0])),retired:'Value is one',retained:[]}]}
  };
  f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,
@@ -2731,14 +2866,95 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    });
  const action=await f.controls.prepare(f.entry.id,'joined-formal-fix',undefined,true,candidate,replaces?projectWork:undefined,binding);
  assert.equal(f.q.formalReviews().state(action.operation).request.projectWorkTest.testPlanSha256,testPlanSha256);
- await f.controls.begin(f.entry.id,action.operation);
- const final=await ended(f,action.operation);
+ const finish=FormalReviews.prototype.finish;
+ const crash=scenario==='both'?t.mock.method(FormalReviews.prototype,'finish',function(this:FormalReviews,...args:Parameters<typeof finish>){
+   const terminal=finish.apply(this,args);
+   if(args[0]===action.operation&&args[1].status==='awaiting_publication')throw Error('fixture_after_formal_fix_terminal');
+   return terminal;
+ }):null;
+ if(sharedFailure){
+   // Run the original writer in a separate host process. The cold HTTP
+   // controller must see that exact PID ended, not merely its own idle map.
+   const script=join(f.root,'original-formal-writer.mjs'),input=join(f.root,'original-formal-writer.json');
+   await writeFile(input,canonical({catalog:f.catalog,sources:f.sources,entry:f.entry.id,operation:action.operation,
+     live:f.live,snapshot,binding,revision,requestId,workTest:{testPlan,testPlanSha256,dependencyHash:null}}));
+   await writeFile(script,`
+     import assert from 'node:assert/strict';
+     import {readFile} from 'node:fs/promises';
+     import {FormalReviewControls} from ${JSON.stringify(new URL('../../src/formal-review-controls.js',import.meta.url).href)};
+     import {hash} from ${JSON.stringify(new URL('../../src/snapshot.js',import.meta.url).href)};
+     const data=JSON.parse(await readFile(process.argv[2],'utf8'));
+     const controls=await FormalReviewControls.load(data.catalog,hash(await readFile(data.catalog)),data.sources,undefined,
+       async()=>data.live,async()=>{},undefined,()=>data.snapshot,async(_work,operation)=>operation.endsWith('/after-repair')?[]:
+         [{requestId:data.requestId,originalRequestId:data.requestId,text:data.revision.requirement,receivedAt:new Date().toISOString(),revision:data.revision}],
+       async(binding,readTest)=>{assert.deepEqual(binding,data.binding);return Object.assign(()=>{},readTest?{test:data.workTest}:{});});
+     try{
+       await controls.begin(data.entry,data.operation);
+       await controls['active'].get(data.operation)?.catch(()=>{});
+     }finally{await controls.drain();}
+   `);
+   await promisify(execFile)(process.execPath,[script,input],{timeout:110000,maxBuffer:1024*1024});
+   const original=f.q.formalReviews().state(action.operation);
+   assert.ok(original.failedFix);
+   const writer=original.failedFix.validation.lease.controllerPid;
+   assert.notEqual(writer,process.pid);
+   assert.equal(processState(writer),'ended');
+   t.diagnostic('The original formal repair controller exited before the cold HTTP close.');
+ }else await f.controls.begin(f.entry.id,action.operation);
+ let final=await ended(f,action.operation);
+ crash?.mock.restore();
+ if(scenario==='both'){
+   assert.equal(final.phase,'workspace_release_pending',JSON.stringify(final.detail));
+   assert.equal(final.detail.reason,'fixture_after_formal_fix_terminal');
+   assert.equal(final.result.status,'awaiting_publication');
+   const saved=f.q.formalReviews().state(action.operation),release=saved.fixWorkspaceRelease!;
+   const lease=release.record.validation.lease,lock=join(final.result.fix.workspace,'.git','tongxu-writer.json');
+   const bytes=await readFile(lock),inputs=await f.calls();
+   const claim=f.q.status().claims.find((row:any)=>row.operation===action.operation);
+   assert.equal(claim.generation,release.generation);
+   const noTests=t.mock.method(DockerRuntime.prototype,'run',()=>assert.fail('cold terminal read ran a new test'));
+   let app=await coldFormalFix(f,action.operation);
+   try{
+     const reopened=await app.read();
+     assert.equal(reopened.phase,'workspace_release_pending');
+     assert.deepEqual(reopened.result,final.result);
+     assert.deepEqual(await readFile(lock),bytes);
+     await writeFile(lock,JSON.stringify({...lease,generation:randomUUID()}));
+     try{
+       const refused=await app.settle();
+       assert.equal(refused.phase,'workspace_release_pending');
+       assert.deepEqual(f.q.status().claims.find((row:any)=>row.operation===action.operation),claim);
+     }finally{await writeFile(lock,bytes);}
+     const complete=FormalReviews.prototype.completeFixWorkspaceRelease;
+     const failArchive=t.mock.method(FormalReviews.prototype,'completeFixWorkspaceRelease',function(this:FormalReviews,...args:Parameters<typeof complete>){
+       assert.equal(args[0],action.operation);
+       throw new Error('fixture_after_formal_archive');
+     });
+     try{assert.equal((await app.settle()).detail.reason,'fixture_after_formal_archive');}
+     finally{failArchive.mock.restore();}
+     assert.equal(failArchive.mock.callCount(),1);
+     assert.deepEqual(f.q.status().claims.find((row:any)=>row.operation===action.operation),claim);
+     assert.equal(await exists(lock),false);
+     const archived=join(lease.operation,'ownership-history',lease.generation);
+     assert.deepEqual(await readFile(archived+'-lock.json'),bytes);
+     const releaseReceipt=await readFile(archived+'-released.json');
+     await app.close();
+     app=await coldFormalFix(f,action.operation);
+     final=await app.settle();
+     assert.equal(final.phase,'awaiting_publication',JSON.stringify(final.detail));
+     assert.equal(final.holdsTarget,false);
+     assert.deepEqual((await app.settle()).result,final.result);
+     assert.deepEqual(await readFile(archived+'-released.json'),releaseReceipt);
+   }finally{await app.close();noTests.mock.restore();}
+   assert.equal(noTests.mock.callCount(),0);assert.deepEqual(await f.calls(),inputs);
+ }
  if(sharedFailure){
    assert.equal(final.phase,'waiting',JSON.stringify(final.detail));
    assert.equal(final.detail.reason,'formal_fixed_candidate_tests_failed');
    const root=join(f.q.formalReviews().state(action.operation).request.directory,'project');
    assert.equal(await git(join(root,'workspace'),['rev-parse','HEAD']),candidate.H);
    assert.equal(await exists(join(root,'supplement-tests')),false);
+   await assertFormalFailureClosed(t,f,action.operation,'independent');
    return;
  }
  if(!passes){
@@ -2753,6 +2969,18 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    assert.equal(failed.executionHealthy,true);
    assert.deepEqual(failed.tools.map((tool:any)=>[tool.id,tool.exitCode]),[[differentMountFailure?'supplement-current':'work-acceptance',7]]);
    assert.equal(await git(join(root,'workspace'),['rev-parse','HEAD']),candidate.H);
+   await assertFormalFailureClosed(t,f,action.operation,'ordinary');
+   return;
+ }
+ if(supplementFails){
+   assert.equal(final.phase,'waiting',JSON.stringify(final.detail));
+   assert.equal(final.detail.reason,'formal_fixed_supplement_tests_failed');
+   const state=f.q.formalReviews().state(action.operation),root=join(state.request.directory,'project');
+   const failed=JSON.parse(await readFile(join(root,'supplement-tests','result.json'),'utf8'));
+   assert.equal(failed.executionHealthy,true);
+   assert.equal(failed.passed,false);
+   assert.deepEqual(failed.tools.map((tool:any)=>[tool.id,tool.exitCode]),[['supplement-'+revision.inputSha256.slice(0,20),8]]);
+   await assertFormalFailureClosed(t,f,action.operation,'supplement');
    return;
  }
  assert.equal(final.phase,'awaiting_publication',JSON.stringify(final.detail));

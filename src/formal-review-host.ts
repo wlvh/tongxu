@@ -28,6 +28,7 @@ import {prepareProjectRepair,testProject,projectTestPlan,projectModelTestResult,
 import {readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
+import {formalFixFailureReason,observeFormalFixClosure,type FormalFixClosureProof,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {closedFormalCodexPeer,formalPeerNative,formalPeerSummary,type FormalPeerMode,type FormalPeerSystems} from './formal-peer.js';
 type Row=Record<string,any>;
 // An explicit null combination marks a verified direct work delivery. Older
@@ -42,6 +43,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  private dualFixPeerCheck?:()=>void;
  private checkCombination?:(()=>void)&{workTest?:FormalWorkTest};
  private observations:OwnerObservation[]=[];private active?:FormalStage;private fact:OwnedFormalFact|null=null;private gate?:RepairTools;private plan?:RepairPlan;private readCalls=0;private readBytes=0;private tests=0;private projectPromise?:Promise<RepairTools>;
+ private finalFixValidation?:FormalFixValidation;
  constructor(readonly q:QueueStore,readonly operation:string,readonly request:FormalFrozenRequest,private live:()=>Promise<void>,private accepting:()=>void,round=request.round,private refreshCombination?:()=>Promise<(()=>void)&{workTest?:FormalWorkTest}>){this.directory=request.directory;this.round=round;this.material=request.material;this.config=request.config;this.systems=request.prompts.prompts;this.aiSelections=request.aiSelections;}
  private records(){return this.q.formalReviews();}
  ownsDual(){return !!(this.dual.gpt||this.dual.kimi||this.dual.codexPeer);}
@@ -234,6 +236,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    const resource=stage.stage.resources.find((r:ResourceRequest)=>r.ledgerId===b.ledgerId&&r.resourceRef===b.resourceRef)!;
    const id=resourceRequestHash(resource);
    if(resources.settledOutcome(id))continue;
+   if(resources.status(id).pendingResultAttempt)await resourceAction(this.q.directory,id,'lookup',resource.role);
+   if(resources.settledOutcome(id))continue;
    await resourceAction(this.q.directory,id,'record-result',resource.role);
    // An existing result attempt returns without a second write. Its original
    // provider outcome still needs to be read back before advancing the round.
@@ -243,14 +247,13 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  async finishCaptureGap(){
   const state=this.records().state(this.operation),gap=state.captureGap;
   if(!gap||gap.round!==this.round)throw new Error('formal_capture_gap_unbound');
-  verifyCaptureGap(this.directory,gap);
   const stages=this.roundStages(state);
+  if(stages.some(s=>s.stage.role==='fix'&&s.dispatched))throw new Error('formal_fix_original_effect_unverified');
+  verifyCaptureGap(this.directory,gap);
   for(const phase of ['analysis','fix'] as const){
     if(stages.some(s=>s.stage.budgetIntent===this.intent(phase)))await this.phaseEnded(phase,this.round);
   }
   if(!this.records().state(this.operation).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');
-  // Close the review claim. A write handoff, if present, remains bound to
-  // the original operation until its workspace effects can be reconciled.
   verifyCaptureGap(this.directory,gap);
   return this.records().finish(this.operation,{status:'needs_evidence',candidate:this.request.candidate,reason:gap.reason,captureGap:gap,...this.peerMarker(),
     ...(gap.unsentStage?{unsentStage:gap.unsentStage}:{})});
@@ -450,9 +453,29 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   return canonical(saved)===canonical(current.connection)?latest:null;
  }
  async commitFix(report:Row,fact:OwnedFormalFact,plans?:{workTest:FormalWorkTest|null;supplement:ProjectContract|null}){if(!this.plan||this.gate!==fact.gate||!this.active||this.active.role!=='fix')throw new Error('formal_same_fact_fix_required');await mkdir(join(fact.gate.operation,'final'),{mode:0o700});const current=await fact.gate.check(),changed=fact.gate.writableChanges(current);
+  const plan=this.plan;
+  const reportStage=this.roundStages(this.records().state(this.operation)).findLast(s=>s.stage.role==='fix'&&
+    canonical(s.returned?.result)===canonical(report))?.stage.key;
+  if(!reportStage)throw new Error('formal_fix_original_effect_unverified');
+  const validation:FormalFixValidation={round:this.round,stage:this.active.key,reportStage,lease:fact.gate.lease,treeSha256:treeHash(current),tests:[]};
+  const check=async(kind:FormalFixTest['kind'],directory:string,project:ProjectContract,result:Row,callId?:string)=>{
+   const raw=await regular(join(directory,'result.json'),32*1024*1024);
+   if(canonical(JSON.parse(raw.toString()))!==canonical(result))throw new Error('formal_fix_original_effect_unverified');
+   validation.tests.push({kind,directory,project,resultSha256:hash(raw),...(callId?{callId}:{})});
+   if(result.passed)return;
+   if(this.request.workflowReview){
+    const original=await readFailedValidationTests(directory,{...plan,project});
+    if(treeHash(original.tested)!==validation.treeSha256||original.controllerPid!==fact.gate.lease.controllerPid||
+       treeHash(await fact.gate.check())!==validation.treeSha256)
+     throw new Error('formal_fix_original_effect_unverified');
+    this.records().recordFailedFix(this.operation,validation);
+   }
+   throw new Error(formalFixFailureReason(validation));
+  };
   const reused=await this.latestFixTest(fact,treeHash(current));
   const finalTest=reused?.directory??join(fact.gate.operation,'tests','formal-final');
-  const tested=reused?.result??await this.test(finalTest);if(!tested.passed)throw new Error('formal_fixed_candidate_tests_failed');
+  const tested=reused?.result??await this.test(finalTest);
+  await check('independent',finalTest,plan.project!,tested,reused?.callId);
   const workDirectory=join(this.projectRoot(),'project-work-tests'),workTest=plans?plans.workTest:this.request.projectWorkTest;
   const workValidationPlan=workTest?{workspace:this.plan.workspace,candidate:this.plan.candidate,
     project:{...this.plan.project!,...workTest,projectFiles:true as const,generatedDirectories:[]}}:null;
@@ -461,20 +484,21 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const shared=workValidationPlan&&originalWork?await equivalentFormalWorkExecution(originalWork,{plan:independentPlan,directory:finalTest}).catch(()=>undefined):undefined;
   const workResult=shared??(workValidationPlan?await this.test(workDirectory,undefined,workValidationPlan.project):null);
   if(workResult&&!shared){
-   if(!workResult.passed)throw new Error('formal_fixed_project_work_tests_failed');
    const {result}=await readFailedValidationTests(workDirectory,workValidationPlan!,false);
    if(canonical(result)!==canonical(workResult))throw new Error('formal_project_work_test_capture_changed');
    const connection=async(directory:string)=>JSON.parse((await regular(join(directory,'runtime/probe/execution.json'))).toString()).connection;
    if(canonical(await connection(workDirectory))!==canonical(await connection(finalTest)))
     throw new Error('formal_project_work_test_environment_incompatible');
+   await check('ordinary',workDirectory,workValidationPlan!.project,workResult);
   }
   const directory=join(this.projectRoot(),'supplement-tests');
   const supplement=plans?.supplement;
   const updated=supplement?await this.test(directory,undefined,supplement):null;
-  if(updated&&!updated.passed)throw new Error('formal_fixed_supplement_tests_failed');
   const validationPlan=supplement?{workspace:this.plan.workspace,candidate:this.plan.candidate,project:supplement}:null;
   if(updated&&canonical((await readFailedValidationTests(directory,validationPlan!,false)).result)!==canonical(updated))
     throw new Error('formal_fixed_supplement_test_capture_changed');
+  if(updated)await check('supplement',directory,supplement!,updated);
+  this.finalFixValidation=validation;
   const before=this.plan.candidate,fixed=await commitScopedCandidate(this.plan.workspace,fact.gate.operation,'final',this.round,before,current,fact.gate.grant,fact.gate,'fix: resolve verified formal PR findings');if(fixed.candidate.H===before.H)throw new Error('formal_repair_requires_actual_change');const binding=await bindProjectTestToCandidate(this.plan.workspace,fixed.candidate,tested);
   const supplementVerification=updated?{directory,plan:validationPlan,tests:projectModelTestResult(updated),
     binding:await bindProjectTestToCandidate(this.plan.workspace,fixed.candidate,updated)}:null;
@@ -489,7 +513,50 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const source=this.material.sourceEvidence as Row|undefined,prBody=source?.records?.find((r:Row)=>r.kind==='pr')?.body?.body??'',proposedPRBody=prBody+'\n\n'+publicRecord;
   const result={reviewFixRecord,recordSha256,publicRecord,proposedPRBody,H0:this.request.candidate.H,H1:fixed.candidate.H,B:this.request.candidate.B,target:this.request.candidate.target,workspace:this.plan.workspace,changedPaths:changed,diff:fixed.diff,report,tested:projectModelTestResult(tested),testCandidateBinding:binding,sessionId:fact.firstSessionId,threadId:fact.firstThreadId,actualPublished:false,nextStep:'Publish the fixed candidate and Review/Fix Record with the existing authorized project delivery path; then check the PR source to start its new full review.'};this.progress('fix_record',result);return result;
  }
- async finish(result:Row){await this.refresh();const out=this.records().finish(this.operation,{...result,...this.peerMarker()});if(this.gate){this.gate.phase='closed';await releaseWorkspace(this.gate.workspace,this.gate.lease,result.status);}return out;}
+ private async releaseCompletedFix(state:ReturnType<FormalReviews['state']>,proof?:FormalFixClosureProof){
+  const release=state.fixWorkspaceRelease,result=state.terminal?.result;
+  if(!release||!result||!state.resourcesSettled)throw new Error('formal_fix_original_effect_unverified');
+  if(state.fixWorkspaceReleased)return state;
+  if(!state.holdsTarget||state.generation!==release.generation)throw new Error('formal_fix_original_effect_unverified');
+  const {validation,H}=release.record,workspace=join(this.projectRoot(),'workspace');
+  const closure=proof??await observeFormalFixClosure(state,validation,H,result.status==='fix_validation_failed',release.record,result.status);
+  const lock=join(workspace,'.git','tongxu-writer.json');
+  if(await exists(lock)){
+   closure.check();
+   const lease=JSON.parse((await regular(lock)).toString()) as Lease;
+   if(canonical(lease)!==canonical(validation.lease))throw new Error('writer_lease_changed');
+   await releaseWorkspace(workspace,lease,result.status,true);
+  }
+  const out=this.records().completeFixWorkspaceRelease(this.operation,closure);
+  if(this.gate)this.gate.phase='closed';
+  return out;
+ }
+ async settleEndedFix(){
+  const state=this.records().state(this.operation);
+  if(state.fixWorkspaceRelease)return this.releaseCompletedFix(state);
+  const failed=state.failedFix;
+  if(!failed||this.ownsDual())throw new Error('formal_fix_original_effect_unverified');
+  const {validation}=failed,proof=await observeFormalFixClosure(state,validation,this.request.candidate.H,true);
+  await this.phaseEnded('fix');
+  const stage=this.records().stage(this.operation,validation.reportStage);
+  const out=this.records().finish(this.operation,{status:'fix_validation_failed',candidate:this.request.candidate,
+   reason:formalFixFailureReason(validation),reviewKey:validation.reportStage,report:stage.returned!.result,
+   validation:{kind:validation.tests.at(-1)!.kind,testPlanSha256:validation.tests.at(-1)!.project.testPlanSha256,
+    testedTreeSha256:validation.treeSha256,resultSha256:validation.tests.at(-1)!.resultSha256},
+   originalExecutionRetained:true,newModelInputs:0,...this.peerMarker()},proof);
+  return this.releaseCompletedFix(out,proof);
+ }
+ async finish(result:Row){
+  await this.refresh();
+  if(this.request.workflowReview&&result.status==='awaiting_publication'&&this.finalFixValidation){
+   const proof=await observeFormalFixClosure(this.records().state(this.operation),this.finalFixValidation,result.fix.H1,false);
+   const out=this.records().finish(this.operation,{...result,...this.peerMarker()},proof);
+   return this.releaseCompletedFix(out,proof);
+  }
+  const out=this.records().finish(this.operation,{...result,...this.peerMarker()});
+  if(this.gate){this.gate.phase='closed';await releaseWorkspace(this.gate.workspace,this.gate.lease,result.status);}
+  return out;
+ }
  private peerMarker(){const formalPeer=formalPeerSummary(this.request);return formalPeer?{formalPeer}:{};}
  progress(phase:string,detail:Row){this.records().progress(this.operation,phase,{...detail,...this.peerMarker()});}
 }

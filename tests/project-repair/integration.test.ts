@@ -469,6 +469,7 @@ test('first use literal edits preserve the frozen profile across validation corr
 test('first use explicit implementer settings freeze new plans while owner and later settings cannot rebind them',t=>firstUseProjectWork(t,'implementation-ai'));
 for(const mode of ['readonly-restart','readonly-index','readonly-flags','readonly-wire','readonly-nonread','readonly-terminal','readonly-release','readonly-check','readonly-zero-failed','readonly-project-restart'])test('first use ended readonly timeout strict host evidence '+mode,t=>firstUseProjectWork(t,mode));
 test('ordinary project restarts after an ended timeout with a healthy failed registered test',t=>firstUseProjectWork(t,'readonly-project-test'));
+test('stopped ordinary project cold-closes the original ended readonly timeout',t=>firstUseProjectWork(t,'readonly-project-stop'));
 test('ordinary project closes an ended tested timeout after grant expiry and requires fresh preparation and Owner approval',t=>firstUseProjectWork(t,'readonly-project-expired-grant'));
 test('ordinary project can prepare again when the grant expires after timeout closure before successor registration',t=>firstUseProjectWork(t,'readonly-project-grant-expires-after-close'));
 for(const mode of ['validation-restart','validation-restart-failed','validation-restart-current','validation-restart-intent','validation-restart-terminal','validation-restart-release','validation-restart-version','validation-restart-check'])test('first use expired failure same-work zero-round restart '+mode,t=>firstUseProjectWork(t,mode));

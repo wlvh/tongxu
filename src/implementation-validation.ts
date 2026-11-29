@@ -29,7 +29,7 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
  const result=await json(join(directory,'result.json')),input=await json(join(directory,'input.json')),intent=await json(join(directory,'test-intent.json')),progress=await json(join(directory,'test-progress.json')),fixed=await projectTestPlan(plan.project),tested=await tree(join(directory,!plan.project.projectFiles&&plan.project.materialView?'material-work':'work'),true),frozen=treeHash(tested);
  const last=result.tools.at(-1);
  // The runner stops at the first failed command, so a rejected prefix can be complete evidence.
- const earlyFailure=plan.project.projectFiles&&result.passed===false&&result.tools.length<fixed.plan.tools.length&&
+ const earlyFailure=result.passed===false&&result.tools.length<fixed.plan.tools.length&&
   last?.status==='failed'&&Number.isInteger(last.exitCode)&&last.exitCode!==0&&
   result.tools.slice(0,-1).every((t:any)=>t.status==='completed'&&t.exitCode===0);
  if((requireFailed&&result.passed!==false)||typeof result.passed!=='boolean'||result.exit?.code!==(result.passed?0:1)||result.executionHealthy!==true||result.failure!==null||result.candidateTreeSha256!==frozen||input.candidateTreeSha256!==frozen||intent.candidateTreeSha256!==frozen||intent.directory!==directory||intent.workspace!==plan.workspace||intent.kind!=='registered-project-tests-v1'||progress.phase!=='completed'||progress.toolsRequested!==result.tools.length||(!earlyFailure&&result.tools.length!==fixed.plan.tools.length)||[result,input,intent].some(x=>x.testPlanSha256!==plan.project.testPlanSha256)||canonical(input.sourceCandidate)!==canonical(plan.project.sourceCandidate)||result.sourceInput?.sourceHead!==plan.candidate.H||input.H!==result.H||input.T!==result.T||await gitRead(join(directory,'work'),['rev-parse','HEAD'])!==result.H||await gitRead(join(directory,'work'),['rev-parse','HEAD^{tree}'])!==result.T||await fingerprint(join(directory,'work'),Object.keys(tested))!==input.preFingerprint||input.dependencyHash!==plan.project.dependencyHash||canonical(input.protectedPaths)!==canonical(plan.project.protectedPaths))throw new Error('implementation_validation_test_unknown');
@@ -44,7 +44,7 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
   const stdout=out.toString(),stderr=err.toString();
   const stdoutOriginal={bytes:out.length,sha256:hash(out),previewTruncated:stdout.length>16000};
   const stderrOriginal={bytes:err.length,sha256:hash(err),previewTruncated:stderr.length>16000};
-  const tool=fixed.plan.tools[i]!,ids=plan.project.projectFiles?tool.expectedSampleIds??[]:[];
+  const tool=fixed.plan.tools[i]!,ids=tool.expectedSampleIds??[];
   let sampleSet;
   if(ids.length){
    const resultPath=join(directory,'output',String(i),'result.json');

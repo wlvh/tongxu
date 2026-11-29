@@ -320,7 +320,8 @@ export class IssueImplementationControls{
     return {cancelled:true,originalRegistered:true,original:await this.cancel(id,s.id),newModelInputs:0};
   }
   async stopProjectWork(id:string,issueNumber:number,request:ProjectWorkRequest){const entry=this.entry(id),q=await QueueStore.open(entry.store);let s:Row|null;try{s=this.projectWorkState(q,entry,issueNumber,request);}finally{q.close();}if(!s)throw new Error('project_work_original_not_registered');return this.stop(id,s.id);}
-  private publicState(s:Row){return {sourceId:'implementation-'+hash(canonical([s.source,s.id])).slice(0,32),id:s.id,task:s.task,logicalOwner:s.logicalOwner,supplement:s.supplement,issue:s.issue,workflow:s.workflow,lastRecordedAt:s.lastRecordedAt,H0:s.H0,H1:s.result?.H1??null,phase:s.phase,reason:s.reason,...(s.readonlyFailureBlocked?{readonlyFailureBlocked:s.readonlyFailureBlocked}:{}),controllerActive:this.active.has(s.source+':'+s.id),status:s.result?.status??(s.validationFailure&&!s.validationCorrection?'validation_failed':null),stopped:s.stopped,hostEvidenceComplete:s.result?.hostEvidenceComplete===true,failureKind:s.result?.failureKind??null,completeCapture:s.result?.completeCapture===true||!!s.validationFailure};}
+  private publicState(s:Row){return {sourceId:'implementation-'+hash(canonical([s.source,s.id])).slice(0,32),id:s.id,task:s.task,logicalOwner:s.logicalOwner,supplement:s.supplement,issue:s.issue,workflow:s.workflow,lastRecordedAt:s.lastRecordedAt,H0:s.H0,H1:s.result?.H1??null,phase:s.phase,reason:s.reason,...(s.readonlyFailureBlocked?{readonlyFailureBlocked:s.readonlyFailureBlocked}:{}),controllerActive:this.active.has(s.source+':'+s.id),status:s.result?.status??(s.validationFailure&&!s.validationCorrection?'validation_failed':null),stopped:s.stopped,hostEvidenceComplete:s.result?.hostEvidenceComplete===true,failureKind:s.result?.failureKind??null,completeCapture:s.result?.completeCapture===true||!!s.validationFailure,
+    ...(s.result?.failureClosure?{failureClosureRecorded:true}:{})};}
   async taskSources(){const sources:Array<{id:string;title:string;store:string;item:string}>=[];for(const entry of this.entries){const q=await QueueStore.open(entry.store);try{for(const state of q.issueImplementations().requests(entry.id)){if(q.issueImplementations().original(entry.id,state.id).continuation)continue;const definition=q.tasks().definition(state.task);if(definition.repository.toLowerCase()!==entry.repository.toLowerCase())throw new Error('implementation_project_binding_changed');sources.push({id:'implementation-'+hash(canonical([entry.id,state.id])).slice(0,32),title:'Issue #'+state.issue+' · '+definition.title,store:entry.store,item:state.task});}}finally{q.close();}}return sources;}
   async state(){return Promise.all(this.entries.map(async entry=>{const q=await QueueStore.open(entry.store);try{return {id:entry.id,requests:q.issueImplementations().requests(entry.id).map(s=>this.publicState(s))};}finally{q.close();}}));}
   async firstInputContinuation(id:string,requestId:string){
@@ -439,7 +440,7 @@ export class IssueImplementationControls{
   }
   private async knownFailureSource(q:QueueStore,s:Row){
     q.issueImplementations().requireFailureClosureBudget(s.source,s.id);
-    if(s.stopped||s.validationCorrection||s.plan.resourceRequests.length||await exists(join(s.plan.operationRoot,'revoked.json')))throw new Error('implementation_known_failure_close_refused');
+    if(s.validationCorrection||s.plan.resourceRequests.length||await exists(join(s.plan.operationRoot,'revoked.json')))throw new Error('implementation_known_failure_close_refused');
     await this.catalog();await this.verify();if(hash((await this.read(s.issue)).body)!==s.plan.request.issue.bodySha256)throw new Error('implementation_issue_source_changed');
     const a=q.authority(),status=a.status(),auth=[...new Set<string>(Object.values(s.plan.authorization) as string[])];
     if(status.revocations.some((r:Row)=>[...auth,s.plan.request.adoptedScope.adoption].includes(r.decision)))throw new Error('owner_decision_revoked');
@@ -478,7 +479,7 @@ export class IssueImplementationControls{
   }
   async closeKnownFailure(id:string,requestId:string,expected:Row,beforeClose:()=>void){
     const entry=this.entry(id),q=await QueueStore.open(entry.store);try{return await withQueueRepairLock(entry.store,q.issueImplementations().state(id,requestId).operation,async()=>{
-      let s=q.issueImplementations().state(id,requestId);await this.knownFailureSource(q,s);
+      let s=q.issueImplementations().state(id,requestId);if(s.stopped)throw new Error('implementation_stopped');await this.knownFailureSource(q,s);
       if(entry.projectFiles&&(!isRestartableHostFailure(expected.failureKind)||canonical(expected.project)!==canonical({store:entry.store,adoption:s.plan.request.adoptedScope.adoption,delegation:s.plan.authorization.implement})||s.plan.authorization.implement!==s.plan.authorization.test))throw new Error('implementation_readonly_binding_changed');
       if(isRestartableHostFailure(expected.failureKind)){
         if(s.result){await this.retainedHostFailureWorkspace(s);if(s.result.failureKind!==expected.failureKind||hash(canonical(recordedHostFailure(s).record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');await this.releaseClosedFailure(s);return;}
@@ -490,26 +491,44 @@ export class IssueImplementationControls{
       await this.persistValidationFailure(q,id,requestId,p);await checkValidationWorkspace(p,true);beforeClose();s=q.issueImplementations().closeValidationFailure(id,requestId,p);await this.releaseClosedFailure(s);
     });}finally{q.close();}
   }
-  async settleClosedFailure(id:string,requestId:string,onlyRejectedRead=false){
+  async settleClosedFailure(id:string,requestId:string,mode:'original'|'rejected-read'|'stopped-first'='original',beforeClose=()=>{}){
     if(!this.generated.has(id))throw new Error('work_validation_definition_not_product_work');
     if(this.active.has(id+':'+requestId))return {active:true};
     const entry=this.entry(id),q=await QueueStore.open(entry.store),records=q.issueImplementations();
     try{return await withQueueRepairLock(entry.store,records.state(id,requestId).operation,async()=>{
       let state=records.state(id,requestId);
       const rejected=entry.projectFiles&&(state.result?.failureKind==='ended_project_read_rejection'||state.reason==='read_path_outside_material');
-      if(onlyRejectedRead&&!rejected)throw new Error('project_work_rejected_read_required');
+      if(mode==='rejected-read'&&!rejected)throw new Error('project_work_rejected_read_required');
+      if(mode==='stopped-first'&&(state.supplement||state.validationCorrection||!state.stopped&&!state.result?.failureClosure))
+        throw new Error('implementation_known_failure_close_refused');
       if(!state.result?.failureClosure){
         const edit=entry.projectFiles&&state.reason===rejectedEditReason;
-        if(!rejected&&!edit&&state.reason!=='executor_wait_timeout')return {originalRetained:true,phase:state.phase};
+        const hostFailure=rejected||edit||state.reason==='executor_wait_timeout';
+        const validation=mode==='stopped-first'&&!hostFailure&&['active_or_unknown','validation_failed'].includes(state.phase);
+        if(!hostFailure&&!validation){
+          if(mode==='stopped-first')throw new Error('implementation_known_failure_close_refused');
+          return {originalRetained:true,phase:state.phase};
+        }
         await this.knownFailureSource(q,state);
-        const proof=await this.hostFailureProof(q,id,requestId,!!edit);
-        if(rejected&&proof.record.failureKind!=='ended_project_read_rejection')throw new Error('implementation_readonly_binding_changed');
-        state=records.closeEndedHostFailure(id,requestId,proof);
+        if(validation){
+          const proof=await observeValidationFailure(state);
+          await this.persistValidationFailure(q,id,requestId,proof);
+          await checkValidationWorkspace(proof,true);
+          checkCorrectionBootstraps(state.plan.operationRoot,records.correctionBootstraps(id,requestId));
+          beforeClose();
+          state=records.closeValidationFailure(id,requestId,proof);
+        }else{
+          const proof=await this.hostFailureProof(q,id,requestId,!!edit);
+          if(rejected&&proof.record.failureKind!=='ended_project_read_rejection')throw new Error('implementation_readonly_binding_changed');
+          beforeClose();
+          state=records.closeEndedHostFailure(id,requestId,proof);
+        }
       }else{
         await this.knownFailureSource(q,state);
         if(isEndedHostFailure(state.result.failureKind))await this.retainedHostFailureWorkspace(state);
         else await checkValidationTree(await observeValidationFailure(state));
       }
+      beforeClose();
       await this.releaseClosedFailure(state);
       return {settled:true};
     });}finally{q.close();}

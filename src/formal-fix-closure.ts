@@ -1,0 +1,195 @@
+import {lstatSync,readdirSync,readFileSync,realpathSync} from 'node:fs';
+import {join} from 'node:path';
+import {canonical} from './comparison.js';
+import {hash} from './snapshot.js';
+import {readCaptureGapOriginals} from './formal-capture-gap.js';
+import type {FormalReviews} from './formal-review-store.js';
+import type {RepairPlan} from './repair.js';
+import {readRepairSession} from './repair-native.js';
+import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
+import {projectModelTestResult,type ProjectContract} from './project-repair.js';
+import {checkRepairIndex,processState,regular,tree,treeHash,type Lease} from './repair-workspace.js';
+
+type Row=Record<string,any>;
+type State=ReturnType<FormalReviews['state']>;
+type Stage=ReturnType<FormalReviews['stage']>;
+export type FormalFixTest={kind:'independent'|'ordinary'|'supplement';directory:string;project:ProjectContract;resultSha256:string;callId?:string};
+export type FormalFixValidation={round:number;stage:string;reportStage:string;lease:Lease;treeSha256:string;tests:FormalFixTest[]};
+export type FormalFixClosure={validation:FormalFixValidation;H:string;indexSha256:string;lockSha256:string;
+  files:Record<string,string>;directories:Record<string,string[]>};
+export type FormalFixClosureProof={record:FormalFixClosure;check:(outcome?:string)=>void};
+const reasons={independent:'formal_fixed_candidate_tests_failed',ordinary:'formal_fixed_project_work_tests_failed',supplement:'formal_fixed_supplement_tests_failed'} as const;
+export const formalFixFailureReason=(validation:FormalFixValidation)=>reasons[validation.tests.at(-1)!.kind];
+const unknown=():never=>{throw new Error('formal_fix_original_effect_unverified');};
+const present=(path:string)=>!!lstatSync(path,{throwIfNoEntry:false});
+const captureFiles=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json','process.json'];
+const verified=new WeakMap<FormalFixClosureProof,string>();
+export function requireFormalFixClosure(proof:FormalFixClosureProof){
+  if(verified.get(proof)!==hash(canonical(proof.record)))unknown();
+}
+
+function fixedBytes(path:string){
+  const stat=lstatSync(path);
+  if(!stat.isFile()||stat.nlink!==1||stat.size>32*1024*1024||realpathSync(path)!==path)unknown();
+  const bytes=readFileSync(path);
+  if(bytes.length!==stat.size)unknown();
+  return bytes;
+}
+function directoryNames(path:string){
+  if(!lstatSync(path).isDirectory()||realpathSync(path)!==path)unknown();
+  return readdirSync(path).sort();
+}
+const leaseArchive=(lease:Lease)=>join(lease.operation,'ownership-history',lease.generation);
+function archiveMatches(lease:Lease,outcome:string,lockSha256:string){
+  const archive=leaseArchive(lease);
+  const released=JSON.parse(fixedBytes(archive+'-released.json').toString());
+  const original=fixedBytes(archive+'-lock.json');
+  if(hash(original)!==lockSha256||canonical(JSON.parse(original.toString()))!==canonical(lease)||
+     canonical(released.lease)!==canonical(lease)||released.outcome!==outcome||!Number.isFinite(Date.parse(released.at)))unknown();
+}
+
+/** Verify the completed repair and the original test executions. This only
+ * opens files and reads Git. Incomplete Docker or native records stay held. */
+export async function observeFormalFixClosure(state:State,validation:FormalFixValidation,H:string,failed:boolean,
+  retained?:FormalFixClosure,outcome?:string):Promise<FormalFixClosureProof>{
+  const {round,stage,lease,tests}=validation,request=state.request,prefix='round-'+round+'/';
+  const root=join(request.directory,round===request.round?'project':'project-round-'+round);
+  const operation=join(root,'operation'),workspace=join(root,'workspace'),lock=join(workspace,'.git','tongxu-writer.json');
+  if(!request.workflowReview||round!==state.executionRound||lease.operation!==operation||lease.status!=='held'||
+     !/^[a-f0-9-]{36}$/.test(lease.generation)||lease.controllerPid!==process.pid&&processState(lease.controllerPid)!=='ended'||
+     tests.length<1||tests.length>3||tests[0]?.kind!=='independent'||
+     new Set(tests.map(t=>t.kind)).size!==tests.length||
+     tests.some((test,i)=>i>0&&test.kind==='ordinary'&&i!==1))unknown();
+  const stages=(state.stages as Stage[]).filter(s=>s.dispatched&&s.stage.key.startsWith(prefix)&&s.stage.role!=='test');
+  const last=stages.at(-1);
+  const repaired=stages.findLast(s=>s.stage.role==='fix'&&s.returned?.result.decision==='repaired');
+  if(last?.stage.key!==stage||last.stage.role!=='fix'||repaired?.stage.key!==validation.reportStage||
+     stages.some(s=>!s.returned))unknown();
+  const files:Record<string,string>={},directories:Record<string,string[]>={};
+  let bytes=0;
+  const remember=(path:string,raw=fixedBytes(path))=>{
+    if((bytes+=raw.length)>192*1024*1024||Object.keys(files).length>4096)unknown();
+    files[path]=hash(raw);return raw;
+  };
+  const json=(path:string)=>JSON.parse(remember(path).toString());
+  // Save the inventory of host files as well as the captured bytes. Test
+  // mounts are checked by the registered test reader, not treated as logs.
+  const scan=(directory:string,skip:ReadonlySet<string>)=>{
+    if(Object.keys(directories).length>=1024)unknown();
+    const names=directories[directory]=directoryNames(directory);
+    if(names.includes('launch.json')){
+      const child=json(join(directory,'process.json')),exit=json(join(directory,'exit.json'));
+      if(processState(child.pid)!=='ended'||exit.code!==0||exit.signal!==null)unknown();
+    }
+    for(const name of names){
+      const path=join(directory,name),stat=lstatSync(path);
+      if(stat.isSymbolicLink())unknown();
+      if(stat.isDirectory()){if(name!=='client-config'&&!skip.has(path))scan(path,skip);}
+      else if(name!=='controller.sqlite')remember(path);
+    }
+  };
+
+  const plan=json(join(root,'plan.json')) as RepairPlan,project=plan.project!;
+  if(!project||plan.workspace!==workspace||plan.grant!==join(root,'grant.json')||plan.candidate.H!==request.candidate.H||
+     canonical(project.sourceCandidate)!==canonical(request.project.candidate)||project.testPlanSha256!==request.project.testPlanSha256||
+     canonical(json(root+'-request.json'))!==canonical({...request.project,executionRoot:root}))unknown();
+  const grant=json(plan.grant),handoff=json(join(operation,'handoff-'+lease.generation+'-1.json'));
+  if(handoff.to!==last!.returned!.proof.native.sessionId||handoff.sessionContinuity!=='same_fact_verifier_session'||
+     canonical(handoff.lease)!==canonical(lease)||canonical(handoff.grant)!==canonical(grant)||handoff.verifiedTreeSha256!==grant.treeSha256)unknown();
+  for(const lane of ['correctness','impact'] as const){
+    const directory=join(request.directory,'round-'+round+'-'+lane+'-initial'),codex=lane==='correctness'||!!request.peerMode;
+    const laneStages=stages.filter(s=>(s.stage.role==='verifier_impact')===(lane==='impact'));
+    if(!laneStages.length||laneStages[0]!.stage.directory!==directory)unknown();
+    const names=[...captureFiles,...(codex?['completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
+    if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
+    const originals=readCaptureGapOriginals(directory,names);
+    const wire:Record<string,Buffer>={};
+    for(const [name,ref] of Object.entries(originals)){
+      const path=join(directory,name);wire[name]=remember(path);
+      if(files[path]!==ref.sha256)unknown();
+    }
+    const sent=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
+      .filter(frame=>frame.method===(codex?'turn/start':'session/prompt'))
+      .map(frame=>hash(codex?frame.params.input[0].text:frame.params.prompt[0].text));
+    if(canonical(sent)!==canonical(laneStages.map(s=>s.stage.inputSha256)))unknown();
+    for(const s of laneStages){
+      if(s.returned!.proof.native.sessionId!==laneStages[0]!.returned!.proof.native.sessionId)unknown();
+      for(const name of ['process.json','stdin.ndjson','stdout.ndjson']){
+        const ref=s.returned!.proof.originals[name],value=wire[name]!;
+        if(!ref||ref.bytes>value.length||hash(value.subarray(0,ref.bytes))!==ref.sha256)unknown();
+      }
+    }
+    if(codex){
+      const completed=await readRepairSession(directory);
+      if(completed.binding.run!==request.directory||completed.binding.inputManifestSha256!==request.material.sha256||
+         completed.binding.sessionId!==laneStages[0]!.returned!.proof.native.sessionId||completed.turns.length!==laneStages.length||
+         completed.turns.some((turn,i)=>!turn.final||canonical(JSON.parse(turn.final.text))!==canonical(laneStages[i]!.returned!.result)))unknown();
+    }
+  }
+
+  const inspected=new Set<string>();
+  const inspect=async(directory:string,selected:ProjectContract)=>{
+    const skip=new Set(['work','material-work','candidate-checkout',...selected.generatedDirectories.map((_,i)=>'generated-'+i)]
+      .map(name=>join(directory,name)));
+    scan(directory,skip);
+    const validated=await readFailedValidationTests(directory,{...plan,project:selected},false);
+    if(validated.controllerPid!==lease.controllerPid||validated.result.exit.signal!==null)unknown();
+    inspected.add(directory);return validated;
+  };
+  const toolRoot=join(operation,'tests');
+  const pairs:Row[]=JSON.parse(fixedBytes(join(request.directory,'round-'+round+'-correctness-initial','reconciled-tools.json')).toString());
+  const calls=join(operation,'calls');
+  if(present(calls)){
+    scan(calls,new Set());
+    for(const name of directories[calls]!){
+      const call=json(join(calls,name)),pair=pairs.find(p=>p.request.params.callId===call.request?.callId);
+      if(!pair||name!==call.request.callId+'.json'||call.status==='write_registered'||
+         pair.request.params.tool!==call.request.tool||canonical(pair.request.params.arguments)!==canonical(call.request.arguments)||
+         canonical(pair.response.result)!==canonical(call.response))unknown();
+    }
+  }
+  for(const pair of pairs){
+    if(pair.request.params.tool!=='tongxu_run_tests')continue;
+    const callId=pair.request.params.callId;
+    if(typeof callId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(callId))unknown();
+    const directory=join(toolRoot,'tool-'+callId),call=json(join(operation,'calls',callId+'.json'));
+    const result=await inspect(directory,project);
+    if(call.request.callId!==callId||call.request.tool!=='tongxu_run_tests'||canonical(call.response)!==canonical(pair.response.result)||
+       call.afterTreeSha256!==treeHash(result.tested)||canonical(JSON.parse(call.response.contentItems[0].text))!==canonical(projectModelTestResult(result.result)))unknown();
+  }
+  for(const [i,test] of tests.entries()){
+    const directory=test.kind==='independent'?join(toolRoot,test.callId?'tool-'+test.callId:'formal-final'):
+      join(root,test.kind==='ordinary'?'project-work-tests':'supplement-tests');
+    if(test.directory!==directory||test.kind==='independent'&&canonical(test.project)!==canonical(project)||
+       test.callId&&!inspected.has(directory))unknown();
+    const {result,tested}=await inspect(directory,test.project);
+    if(files[join(directory,'result.json')]!==test.resultSha256||treeHash(tested)!==validation.treeSha256||
+       result.passed!==(i!==tests.length-1||!failed))unknown();
+    if(test.callId&&canonical(json(join(root,'reuse-test-runtime','connection.json')))!==
+       canonical(json(join(directory,'runtime','probe','execution.json')).connection))unknown();
+  }
+  directories[toolRoot]=directoryNames(toolRoot);
+  if(canonical(directories[toolRoot])!==canonical([...inspected].filter(path=>path.startsWith(toolRoot+'/')).map(path=>path.slice(toolRoot.length+1)).sort())||
+     ['project-work-tests','supplement-tests'].some(name=>present(join(root,name))!==inspected.has(join(root,name))))unknown();
+  const final=join(operation,'final');
+  scan(final,new Set());
+  if(failed&&directories[final]!.length)unknown();
+  remember(project.testPlan);
+  for(const test of tests)remember(test.project.testPlan);
+  const current=await tree(workspace,true),indexSha256=hash(fixedBytes(join(workspace,'.git/index')));
+  if(treeHash(current)!==validation.treeSha256)unknown();
+  await checkRepairIndex(workspace,operation,[],current,undefined,true);
+  const lockSha256=hash(fixedBytes(present(lock)?lock:leaseArchive(lease)+'-lock.json'));
+  const record={validation,H,indexSha256,lockSha256,files,directories};
+  if(retained&&canonical(record)!==canonical(retained))unknown();
+  const check=(released?:string)=>{
+    for(const [path,sha256] of Object.entries(files))if(hash(fixedBytes(path))!==sha256)unknown();
+    for(const [path,names] of Object.entries(directories))if(canonical(directoryNames(path))!==canonical(names))unknown();
+    assertFixedWorkspaceSnapshot(workspace,H,current,indexSha256,released?null:lease);
+    if(released)archiveMatches(lease,released,lockSha256);
+    else if(hash(fixedBytes(lock))!==lockSha256)unknown();
+  };
+  check(present(lock)?undefined:outcome??unknown());
+  const proof=Object.freeze({record,check});verified.set(proof,hash(canonical(record)));
+  return proof;
+}

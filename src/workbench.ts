@@ -534,10 +534,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         }
         else if(action?.[2]==='reconcile-validation'){
           if(!exactKeys(body,['requestId'])||typeof body.requestId!=='string')throw new Error('project_work_request_invalid');
-          const {draft}=await work.detail(selection,action[1]!);
-          if(!draft.source||draft.stopRequested)throw new Error('project_work_original_not_registered');
-          const controls=await openImplementation(selection),request=await controls.validationRequest(draft.source,draft.requestId,body.requestId);
-          json(res,200,await controls.reconcileValidation(draft.source,request));
+          json(res,200,await work.reconcileValidation(selection,action[1]!,body.requestId));
         }
         else if(action?.[2]==='integration-preview'||action?.[2]==='integration-verify')json(res,200,await work.integrationPreview(selection,action[1]!,body,action[2]==='integration-verify'));
         else if(action?.[2]==='integration-review'){

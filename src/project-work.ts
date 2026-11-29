@@ -1065,10 +1065,30 @@ export class ProjectWork{
     return this.job(scope,id,async()=>{
       await this.verify(scope);
       const d=this.store.get(scope,id);
-      if(d.stopRequested||d.requestId!==requestId||!d.projectDevelopment||!d.catalog||!d.source)throw new Error('project_work_rejected_read_required');
+      if(d.requestId!==requestId||!d.projectDevelopment||!d.catalog||!d.source)throw new Error('project_work_rejected_read_required');
       this.checkRestartIdentity(d);
-      await (await this.controls(scope)).settleClosedFailure(d.source,requestId,true);
+      await (await this.controls(scope)).settleClosedFailure(d.source,requestId,'rejected-read');
     });
+  }
+  async reconcileValidation(scope:ProjectChatScope,id:string,requestId:string){
+    const d=this.store.get(scope,id);
+    if(!d.catalog||!d.source)throw new Error('project_work_original_not_registered');
+    const controls=await this.controls(scope);
+    if(!d.stopRequested){
+      const request=await controls.validationRequest(d.source,d.requestId,requestId);
+      return controls.reconcileValidation(d.source,request);
+    }
+    this.checkRestartIdentity(d);
+    if(requestId!==d.requestId||this.active.has(id))throw new Error('implementation_known_failure_close_refused');
+    const guard=()=>{
+      const current=this.store.get(scope,id);
+      if(!current.stopRequested||current.version!==d.version||current.requestId!==d.requestId||
+         current.source!==d.source||canonical(current.catalog)!==canonical(d.catalog))
+        throw new Error('project_work_preparation_changed');
+    };
+    guard();
+    const result=await controls.settleClosedFailure(d.source,requestId,'stopped-first',guard);
+    return {...result,newModelInputs:0};
   }
   async restartFailure(scope:ProjectChatScope,id:string){
     return this.job(scope,id,async()=>{

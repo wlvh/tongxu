@@ -467,7 +467,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       await host.phaseEnded('fix');
       return await host.finish({status:result.report.decision==='needs_owner'?'owner_decision':'needs_evidence',candidate:source,...batchResult,report:result.report});
     }
-    const fixed=await host.commitFix(result.report,original,revisions);await host.phaseEnded('fix');
+    const fixed=await host.commitFix(result.report,original,revisions);
+    await host.closeDual();
+    await host.phaseEnded('fix');
     return await host.finish({status:'awaiting_publication',candidate:source,...batchResult,fix:fixed});
   }catch(error){
     if(error instanceof FormalCaptureRetentionExceeded)return await captureGap('formal_review_capture_retention_limit');
