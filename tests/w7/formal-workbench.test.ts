@@ -12,6 +12,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {ended,formalFixture,assertUnclaimedCapabilityTimeout,assertFormalImpactRevoked} from '../w5/formal-round-fixture.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {hash} from '../../src/snapshot.js';
+import {testProject,bindProjectTestToCandidate,projectModelTestResult} from '../../src/project-repair.js';
 import type {AIProvider} from '../../src/ai-catalog.js';
 import {canonical} from '../../src/comparison.js';
 import {exists,git,RepairTools} from '../../src/repair-workspace.js';
@@ -48,10 +49,27 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  const target={source:'work-A',requestId:randomUUID(),task:'ordinary-A',operation:randomUUID()};
  const work={id:randomUUID(),account:7,repository:1,nodeId:'R_1',target};
  const issueBodySha256=hash(f.live.issue.body);
+ // The mocked publication history still needs a verifiable ordinary test at the reviewed H2.
+ const endpoint=process.env.TONGXU_TEST_DOCKER_CONFIG?
+   JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')).endpoint:undefined;
+ const docker=await dockerProtocolFixture(t,endpoint),testPlan=join(f.root,'ordinary-h2-plan.json');
+ const bytes=canonical({schemaVersion:2,executor:docker.config,tools:[
+   {id:'ordinary-value',argv:[docker.config.node,'--input-type=module','--eval',
+     "import assert from 'node:assert/strict';import {value} from './sample.js';assert.equal(value,2);"],timeoutMs:10000}
+ ]});
+ await writeFile(testPlan,bytes);
+ const workTest={testPlan,testPlanSha256:hash(bytes),dependencyHash:null};
+ const sourceCandidate={kind:'github-pr' as const,...candidate},workspace=f.entry.objects;
+ const ordinaryPlan={workspace,candidate:sourceCandidate,project:{...workTest,sourceCandidate,projectFiles:true as const,
+   generatedDirectories:[],materialPaths:[],protectedPaths:[],contract:'Run the registered ordinary H2 test.'}};
+ const directory=join(f.root,'ordinary-h2-validation'),result=await testProject(workspace,directory,ordinaryPlan.project);
+ assert.equal(result.passed,true);
+ const workVerification={directory,plan:ordinaryPlan,tests:projectModelTestResult(result),
+   binding:await bindProjectTestToCandidate(workspace,sourceCandidate,result)};
  const binding:FormalCombinationBinding={kind:'direct',workId:work.id,version:1,issueBodySha256,H:H0,
    source:{repository:candidate.repository,target:candidate.target,H0,H:H0,B:candidate.B},
-   criteria:{requestId:target.requestId,testPlanSha256:f.entry.repair.testPlanSha256,requirements:{
-     goal:'Check the original scoped label behavior',acceptance:['Run the registered project tests'],requirementSha256:issueBodySha256}}};
+   criteria:{requestId:target.requestId,testPlanSha256:workTest.testPlanSha256,requirements:{
+     goal:'Preserve the ordinary sample value at the reviewed H2',acceptance:['Run the registered project tests'],requirementSha256:issueBodySha256}}};
  const requestId=randomUUID(),text='Keep this request in its original formal recipient';
  const items=await freezeRepairInbox(f.root,1,work,[{requestId,originalRequestId:requestId,text,receivedAt:new Date().toISOString()}]);
  const originalReport={report:'Original recipient returned without adopting the supplement'};
@@ -60,7 +78,12 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  const scope=()=>f.q.authority().forScope(oldScope.scopeId,{item:f.item,target:candidate.target});
  assert.equal(scope().currentAdoption,f.owner.scope.sha);
  const material={issue:f.live.issue,adoptedScope:{adoption:f.owner.scope.sha},sha256:hash('H2 reviewed material'),sourceEvidence:{materialSha256:hash('H2 observed source')}};
- const project={testPlan:f.entry.repair.testPlan,testPlanSha256:f.entry.repair.testPlanSha256};
+ const independentPath=join(f.root,'independent-h2-plan.json');
+ const independentBytes=canonical({schemaVersion:2,executor:docker.config,tools:[
+   {id:'independent-review',argv:[docker.config.node,'--check','sample.js'],timeoutMs:10000}
+ ]});
+ await writeFile(independentPath,independentBytes);
+ const project={testPlan:independentPath,testPlanSha256:hash(independentBytes)};
  const publicRecord='H2 repair publication';
  const observation={result:{complete:true},records:[{kind:'pr',body:Buffer.from(JSON.stringify({body:publicRecord}))}]};
  const live={...f.live,evidence:material.sourceEvidence,observation} as typeof f.live;
@@ -71,7 +94,7 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  });
  const first=fix('first-repair',1,H0,H1,null),second=fix('second-repair',2,H1,candidate.H,first.operation);
  const requirementsSha256=hash('H2 requirements'),reviewed={operation:'reviewed-H2',item:f.item,packet:f.q.formalReviews().currentSource(f.item).packet,stopped:false,resourcesSettled:true,stages:[],
-   request:{candidate:{...candidate,requirementsSha256},previousOperation:second.operation,projectWork:work,projectCombination:binding,project,material},terminal:{result:{status:'pass'}}};
+   request:{candidate:{...candidate,requirementsSha256},previousOperation:second.operation,projectWork:work,projectCombination:binding,project,material,projectWorkTest:workTest,projectWorkVerification:workVerification},terminal:{result:{status:'pass'}}};
  const history=[first,second,reviewed],publicationSha=(operation:string)=>hash(operation+' publication');
  // The original publication and returned reports are fixed fixture inputs.
  // The handoff, local Owner projection, and both queue transactions are real.
@@ -87,10 +110,10 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  } satisfies EndedRepairSupplement));
  let beforeRead=async()=>{};
  let knownCriteria=false,checkedCriteria=0,registered:PublishedSupplementCheck|undefined;
- const verifyCriteria=async(actual:FormalCombinationBinding,_readTest?:boolean,supplement?:PublishedSupplementCheck)=>{
+ const verifyCriteria=async(actual:FormalCombinationBinding,readTest?:boolean,supplement?:PublishedSupplementCheck)=>{
    assert.deepEqual(actual,binding);
    if(!knownCriteria||canonical(supplement??null)!==canonical(registered??null))throw new Error('formal_original_project_work_changed');
-   return ()=>{assert.equal(knownCriteria,true);checkedCriteria++;};
+   return Object.assign(()=>{assert.equal(knownCriteria,true);checkedCriteria++;},readTest?{test:workTest}:{});
  };
  const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>{await beforeRead();return live;},
    undefined,undefined,undefined,undefined,verifyCriteria);
