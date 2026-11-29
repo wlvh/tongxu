@@ -9,6 +9,7 @@ import {assertWorkCurrent} from '../../src/project-work-current.js';
 import {runValidationCorrection} from '../../src/issue-implementation.js';
 import {observeValidationFailure,checkValidationWorkspace} from '../../src/implementation-validation.js';
 import {AuthorityRecords} from '../../src/authority-store.js';
+import {DockerRuntime} from '../../src/docker-sandbox.js';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import {randomUUID} from 'node:crypto';
@@ -40,7 +41,49 @@ import {docker, implementationProject, readonlyImplementationFixture, waitForTes
 
 type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration';
 type PublishedRecovery='correction'|'first-input'|'revoked';
-export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery){
+type CombinationRecovery='authority'|'receipt-pass'|'receipt-fail'|
+  'stop-before-start'|'revoke-before-start'|'stop-at-start'|'revoke-at-start';
+function changeCombinationAuthority(change:{workRoot:string;store:string;id:string;account:unknown;repository:unknown;
+    kind:'stop'|'revoke';authorization:string}){
+  const workModule=new URL('../../src/project-work-store.js',import.meta.url).href;
+  const queueModule=new URL('../../src/queue-store.js',import.meta.url).href;
+  const ownerModule=new URL('../../src/authority-source.js',import.meta.url).href;
+  const script=`
+    import {DatabaseSync} from 'node:sqlite';
+    import {ProjectWorkStore} from ${JSON.stringify(workModule)};
+    import {QueueStore} from ${JSON.stringify(queueModule)};
+    import {fixtureOwnerObservation} from ${JSON.stringify(ownerModule)};
+    const x=JSON.parse(process.argv[1]),scope={account:x.account,repository:x.repository};
+    const db=new DatabaseSync(x.kind==='stop'?x.workRoot+'/preparations.sqlite':x.store+'/queue.sqlite');
+    try{db.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE; ROLLBACK');}
+    catch(error){if(error.errcode!==5)throw error;console.log('busy');process.exit(0);}
+    finally{db.close();}
+    if(x.kind==='stop'){
+      const store=await ProjectWorkStore.open(x.workRoot);
+      try{const draft=store.get(scope,x.id);store.save(scope,{...draft,stopRequested:true,problem:'project_work_stopped'},draft.revision);}
+      finally{store.close();}
+    }else{
+      const queue=await QueueStore.open(x.store),authority=queue.authority();
+      try{
+        const {profile}=authority.configuration();
+        const p=authority.prepare('combination-fixture-revoke',Buffer.from(JSON.stringify({kind:'revoke',decision:x.authorization})));
+        const id=7100000011,at=new Date().toISOString(),node='IC_combination_revoke';
+        const issue='https://api.github.com/repos/'+profile.repository+'/issues/'+profile.issue;
+        const url='https://github.com/'+profile.repository+'/issues/'+profile.issue+'#issuecomment-'+id;
+        const body=p.ownerComment;
+        const comment={id,node_id:node,body,user:{id:profile.ownerId,type:'User'},created_at:at,updated_at:at,issue_url:issue,html_url:url};
+        const graph={data:{viewer:{databaseId:profile.executorId},node:{__typename:'IssueComment',id:node,fullDatabaseId:String(id),
+          body,author:{__typename:'User',databaseId:profile.ownerId},editor:null,lastEditedAt:null,createdAt:at,updatedAt:at,url,
+          issue:{number:profile.issue,repository:{nameWithOwner:profile.repository}}}}};
+        authority.apply(p.proposalSha256,fixtureOwnerObservation(profile,p.proposalSha256,id,
+          Buffer.from(JSON.stringify(graph)),Buffer.from(JSON.stringify(comment)),at));
+      }finally{queue.close();}
+    }
+    console.log('committed');
+  `;
+  return childProcess.execFileSync(process.execPath,['--input-type=module','-e',script,JSON.stringify(change)],{encoding:'utf8',timeout:8000}).trim();
+}
+export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery){
  const expiresAfterClose=fault==='readonly-project-grant-expires-after-close';
  const expiredRestart=fault==='readonly-project-expired-grant'||expiresAfterClose;
  const stoppedReadonly=fault==='readonly-project-stop';
@@ -52,6 +95,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  let existingPlan=adoptedReview?'\n\n## 用户视角验收计划与关闭条件\n- Run the registered tool and verify the ordinary result.':'';
  const f=await implementationProject(t);if(fault==='literal-large'){const path=join(f.objects,'src/normalize.mjs'),text=await readFile(path,'utf8');await writeFile(path,text+'\n// padding\n// '+'合成UTF8不可变原文'.repeat(8500));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','synthetic large UTF8 source']);}if(fault==='validation-large'){for(const [path,bytes] of [['src/normalize.mjs',190000],['src/index.mjs',195000]] as Array<[string,number]>){const text=await readFile(join(f.objects,path),'utf8');await writeFile(join(f.objects,path),text+'\n// '+ 'x'.repeat(bytes-Buffer.byteLength(text)-4));}await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','large editable fixture']);}await git(f.objects,['remote','add','origin','https://github.com/fixture/reception.git']);await writeFile(join(f.objects,'unselected-large.txt'),'private unused text '.repeat(fault?.startsWith('project-development')?5:20000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','real repository shape']);for(const name of ['policy-a.md','policy-b.md','policy-c.md'])await writeFile(join(f.objects,name),'Supporting fixed policy. '.repeat(fault==='validation-large'?1500:6000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','bounded read-only policy materials']);
  const proposal={goal:'Preserve trim/default and implement the optional fallback',acceptance:['Blank with Draft returns Draft','Default remains Untitled'],allowedPaths:['validation-large','literal-large'].includes(fault!)?['src/normalize.mjs','src/index.mjs','README.md']:['src/normalize.mjs'],materialPaths:['src/normalize.mjs','src/index.mjs','test/normalize.test.mjs','README.md','policy-a.md','policy-b.md','policy-c.md'],protectedPaths:['test/normalize.test.mjs','policy-a.md','policy-b.md','policy-c.md'],validation:{description:'Actual normalized optional fallback',script:"import assert from 'node:assert/strict';import fs from 'node:fs';import{normalizeLabel}from './src/index.mjs';assert.equal(fs.existsSync('.git'),false);assert.equal(normalizeLabel('  Alpha  '),'Alpha');assert.equal(normalizeLabel(' '),'Untitled');assert.equal(normalizeLabel(' ','Draft'),'Draft');"},questions:[],report:'Protocol preparation read actual source; this is not real model acceptance.'};
+ if(combinationRecovery==='receipt-fail')proposal.validation.script+="\nassert.equal(fs.existsSync('upstream.md'),false);";
  if(fault==='preparation-large-file'){
    await writeFile(join(f.objects,'large-validation.mjs'),'//'+ 'a'.repeat(65533)+'界read'+ 'z'.repeat(200000));
    await git(f.objects,['add','--','large-validation.mjs']);
@@ -655,6 +699,191 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    }
    assert.fail('fixture_issue_review_timeout');
  };
+ if(combinationRecovery){
+   const id=first.requestId,route='/api/project-work/'+id,testRoute=route+'/integration-verify';
+   const detail=async()=>(await get(route)).value;
+   const reopen=async()=>{
+     await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);
+     headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};assert.equal((await get('/api/github/projects')).status,200);
+   };
+   assert.equal((await post(route+'/prepare',{goal:first.goal})).status,202);
+   await wait(id,'prepared');await approveIssue(id);
+   const ready=(await detail()).draft;
+   const started=await post(route+'/start',{version:ready.version,proposalSha256:ready.preparation.proposalDigest,projectDevelopment:true});
+   assert.equal(started.status,202,JSON.stringify(started));assert.equal(started.value.waitingForOwner,true);
+   const owner=new URL(ownerURLs.at(-1)!);
+   assert.equal((await fetch(url.origin+'/api/project-owner/approve',{method:'POST',
+     headers:{Authorization:'Owner '+owner.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'},body:'{}'})).status,202);
+   await wait(id,'delivered');
+   const delivered=await detail(),workHead=delivered.draft.delivery.H;
+   assert.ok(workHead&&delivered.execution.reports[0].tests.passed);
+   await writeFile(join(f.objects,'upstream.md'),'Independent upstream change.\n');
+   await git(f.objects,['add','--','upstream.md']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','Advance fixture upstream']);
+   const B=await git(f.objects,['rev-parse','HEAD']);repository.defaultBranchRef.target.oid=B;
+   await get('/api/github/projects');
+   const binding={H:workHead,B,target:'main'},source=(await detail()).integrationSource;
+   assert.deepEqual([source.H,source.B],[workHead,B]);
+   const preview=await post(route+'/integration-preview',binding);assert.equal(preview.value.state,'clean',JSON.stringify(preview));
+   const validation=join(config.root,'works',id,'version-1','integration-preview-'+hash(canonical(source)).slice(0,32),'validation');
+   const receipt=join(validation,'receipt.json'),frozenPlan=join(validation,'plan.json');
+   const launches:string[]=[],writes:string[]=[];
+   const spawn=childProcess.spawn;
+   childProcess.spawn=((file:string,args:readonly string[],...options:any[])=>{
+     if(args?.some(arg=>arg.startsWith(validation+'/'))){
+       if(args.includes('start')&&args.includes('--attach'))launches.push(args.at(-1)!);
+       if(file==='/usr/bin/git')writes.push(args.join(' '));
+     }
+     return (spawn as any)(file,args,...options);
+   }) as typeof spawn;
+   syncBuiltinESMExports();
+   const model=await readFile(f.trace);
+   try{
+     if(combinationRecovery==='authority'){
+       const unavailable=originals+'.briefly-unavailable';
+       await rename(originals,unavailable);
+       try{assert.equal((await post(testRoute,binding)).status,503);}
+       finally{await rename(unavailable,originals);}
+       assert.equal(launches.length,0);
+       const raw=join(validation,'tests','runtime/probe/execution.json'),blocked=await readFile(raw);
+       const dockerRecord=JSON.parse(blocked.toString());
+       assert.equal(dockerRecord.phase,'not_started');assert.equal(dockerRecord.cleanup,'removed');
+       const gitOriginal=await readFile(join(validation,'candidate','exit.json'));
+       await reopen();
+       assert.equal((await detail()).integrationValidation.state,'not_started');
+       await rename(raw,raw+'.held');
+       try{
+         assert.equal((await detail()).integrationValidation.state,'pending_or_unknown');
+         assert.equal((await post(testRoute,binding)).value.state,'pending_or_unknown');
+         assert.equal(launches.length,0);
+       }finally{await rename(raw+'.held',raw);}
+       const originalPlan=await readFile(frozenPlan),plan=JSON.parse(originalPlan.toString());
+       await writeFile(frozenPlan,canonical({...plan,project:{...plan.project,contract:'changed frozen definition'}}));
+       try{
+         assert.equal((await detail()).integrationValidation.state,'pending_or_unknown');
+         await post(testRoute,binding);assert.equal(launches.length,0);
+       }finally{await writeFile(frozenPlan,originalPlan);}
+       const second=await startWorkbench(planPath,undefined,dependencies);
+       try{
+         const other=new URL(second.url),otherHeaders={...headers,Authorization:'Bearer '+other.hash.slice(1),Origin:other.origin,'Content-Type':'application/json'};
+         await fetch(other.origin+'/api/github/projects',{headers:otherHeaders});
+         const results=await Promise.all([post(testRoute,binding),fetch(other.origin+testRoute,{method:'POST',headers:otherHeaders,body:canonical(binding)})
+           .then(async r=>({status:r.status,value:await r.json() as any}))]);
+         assert.ok(results.some(r=>r.value.state==='tested'),JSON.stringify(results));
+       }finally{await second.close();}
+       const completed=(await detail()).integrationValidation;
+       assert.equal(completed.state,'tested');assert.equal(completed.H,plan.candidate.H);assert.equal(completed.T,preview.value.tree);
+       assert.equal(launches.length,2,'one environment probe and one registered command');
+       assert.deepEqual(await readFile(raw),blocked);
+       assert.deepEqual(await readFile(join(validation,'candidate','exit.json')),gitOriginal);
+       assert.deepEqual((await readdir(validation)).filter(name=>/^candidate(?:-|$)/.test(name)),['candidate']);
+       assert.equal((await post(testRoute,binding)).value.state,'tested');
+       assert.equal(launches.length,2);
+       t.diagnostic(JSON.stringify({recovery:combinationRecovery,H:completed.H,T:completed.T,originalProbeSha256:hash(blocked),
+         candidateCaptureSha256:hash(gitOriginal),dockerStarts:launches.length,gitCandidateAttempts:1}));
+     }else if(combinationRecovery==='receipt-pass'||combinationRecovery==='receipt-fail'){
+       const write=fsPromises.writeFile;
+       const crash=t.mock.method(fsPromises,'writeFile',async(path:Parameters<typeof write>[0],...args:any[])=>{
+         if(path===receipt)throw new Error('fixture_after_test_before_combination_receipt');
+         return (write as any)(path,...args);
+       });
+       syncBuiltinESMExports();
+       try{
+         const interrupted=await post(testRoute,binding);assert.equal(interrupted.status,503,JSON.stringify(interrupted));
+         assert.equal(crash.mock.callCount()>0,true);
+       }finally{crash.mock.restore();syncBuiltinESMExports();}
+       const testPath=join(validation,'tests','result.json'),raw=await readFile(testPath),test=JSON.parse(raw.toString());
+       const passed=combinationRecovery==='receipt-pass',state=passed?'tested':'failed';
+       assert.equal(test.executionHealthy,true);assert.equal(test.passed,passed);assert.equal(test.tools[0].exitCode,passed?0:1);
+       assert.equal(await exists(receipt),false);assert.equal(launches.length,2);
+       if(!passed){
+         // A complete pre-upgrade attempt has the original test documents
+         // and Git captures, without the new admission and setup records.
+         for(const name of ['setup.json','tests-admission.json'])if(await exists(join(validation,name)))await rm(join(validation,name));
+       }
+       const gitCount=writes.length;
+       await reopen();
+       const pending=(await detail()).integrationValidation;
+       assert.equal(pending.state,'receipt_pending');assert.equal(pending.outcome,state);
+       const toolOut=join(validation,'tests','tool-0','stdout'),output=await readFile(toolOut);
+       await writeFile(toolOut,Buffer.concat([output,Buffer.from(' changed capture')]));
+       try{
+         assert.equal((await detail()).integrationValidation.state,'pending_or_unknown');
+         await post(testRoute,binding);assert.equal(await exists(receipt),false);
+       }finally{await writeFile(toolOut,output);}
+       correctionIssueEdit=' The exact Issue requirements changed.';
+       try{assert.equal((await post(testRoute,binding)).status,503);assert.equal(await exists(receipt),false);}
+       finally{correctionIssueEdit='';}
+       if(passed){
+         await writeFile(join(f.objects,'newer-upstream.md'),'Another upstream change.\n');
+         await git(f.objects,['add','--','newer-upstream.md']);
+         await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','Advance fixture upstream again']);
+         repository.defaultBranchRef.target.oid=await git(f.objects,['rev-parse','HEAD']);
+         try{
+           await get('/api/github/projects');
+           assert.equal((await detail()).integrationValidation,null);
+           assert.equal((await post(testRoute,binding)).status,503);assert.equal(await exists(receipt),false);
+         }finally{repository.defaultBranchRef.target.oid=B;await get('/api/github/projects');}
+       }
+       const completed=await post(testRoute,binding);
+       assert.equal(completed.value.state,state,JSON.stringify(completed));
+       assert.equal(completed.value.H,test.sourceInput.sourceHead);assert.equal(completed.value.T,preview.value.tree);
+       assert.equal(launches.length,2);assert.equal(writes.length,gitCount);
+       assert.deepEqual(await readFile(testPath),raw);
+       assert.deepEqual((await detail()).integrationValidation,completed.value);
+       t.diagnostic(JSON.stringify({recovery:combinationRecovery,H:completed.value.H,T:completed.value.T,state,
+         originalResultSha256:hash(raw),receiptSha256:hash(await readFile(receipt)),newDockerStarts:launches.length-2,newGitWrites:writes.length-gitCount}));
+     }else{
+       const entry=JSON.parse(await readFile(delivered.draft.catalog.path,'utf8')).entries[0],q=await QueueStore.open(entry.store);
+       const authorization=q.issueImplementations().state(entry.id,delivered.draft.requestId).plan.authorization.test;q.close();
+       const kind=combinationRecovery.startsWith('stop')?'stop':'revoke';
+       const before=combinationRecovery.endsWith('before-start'),calls:string[]=[];
+       const apply=()=>calls.push(changeCombinationAuthority({workRoot:config.root,store:entry.store,id,account,
+         repository:{...repository,fullName:repository.full_name},kind,authorization}));
+       const path=join(validation,'tests',before?'runtime/probe':'tool-0');
+       let inside=false;
+       const checkAction=AuthorityRecords.prototype.checkAction,run=DockerRuntime.prototype.run;
+       const interceptCheck=t.mock.method(AuthorityRecords.prototype,'checkAction',function(this:AuthorityRecords,...args:Parameters<typeof checkAction>){
+         const result=checkAction.apply(this,args);
+         if(inside&&!before)apply();
+         return result;
+       });
+       const interceptRun=t.mock.method(DockerRuntime.prototype,'run',function(this:DockerRuntime,options:Parameters<typeof run>[0]){
+         if(options.directory!==path)return run.call(this,options);
+         const gate=options.startGate!;
+         return run.call(this,{...options,startGate:{...gate,start(effect,intent){
+           if(before)apply();
+           inside=true;try{gate.start!(effect,intent);}finally{inside=false;}
+         }},async onSpawn(pid){
+           if(!before&&calls[0]==='busy')apply();
+           await options.onSpawn?.(pid);
+         }});
+       });
+       try{await post(testRoute,binding);}
+       finally{interceptCheck.mock.restore();interceptRun.mock.restore();}
+       const record=JSON.parse(await readFile(join(path,'execution.json'),'utf8'));
+       t.diagnostic(JSON.stringify({boundary:combinationRecovery,otherProcess:calls,dockerStarts:launches.length,
+         phase:record.phase,cleanup:record.cleanup,clientPid:record.clientPid??null}));
+       assert.deepEqual(calls,before?['committed']:['busy','committed']);
+       assert.equal(launches.length,before?0:2);
+       assert.equal(record.phase,before?'not_started':'finished');assert.equal(record.cleanup,'removed');
+       assert.equal(typeof record.clientPid,before?'undefined':'number');
+       if(!before){
+         const result=JSON.parse(await readFile(join(validation,'tests','result.json'),'utf8'));
+         assert.equal(result.passed,true);
+       }
+       await reopen();
+       if(!before&&kind==='stop'){
+         const stopped=await detail();
+         assert.equal(stopped.draft.stopRequested,true);assert.equal(stopped.integrationValidation.state,'receipt_pending');
+         assert.equal(stopped.integrationValidation.outcome,'tested');
+       }
+       await post(testRoute,binding);
+       assert.equal(launches.length,before?0:2);
+     }
+     assert.deepEqual(await readFile(f.trace),model);assert.equal(ownerURLs.length,1);
+   }finally{childProcess.spawn=spawn;syncBuiltinESMExports();}
+   return;
+ }
  if(fault?.startsWith('project-new-file')){
    const {AISettings}=await import('../../src/ai-settings.js');
    const {firstCodingWorkflowRevision}=await import('../../src/coding-workflow-source.js');

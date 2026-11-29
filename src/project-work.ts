@@ -909,7 +909,11 @@ export class ProjectWork{
       throw new Error('project_work_integration_preview_evidence_required');
     const stillCurrent=()=>{
       const current=this.store.get(scope,id);
-      if(!this.accepting||current.stopRequested||current.version!==d.version||current.delivery?.H!==input.H)throw new Error('project_work_integration_preview_changed');
+      if(!this.accepting||current.stopRequested||current.version!==d.version||current.delivery?.H!==input.H||
+         current.delivery.status!=='received'||current.requestId!==d.requestId||current.source!==d.source||
+         current.catalog?.sha256!==d.catalog?.sha256||current.preparation?.H!==input.H0||
+         current.issue.number!==d.issue.number||current.issue.bodySha256!==d.issue.bodySha256)
+        throw new Error('project_work_integration_preview_changed');
       this.assertIntegrationTarget?.(scope,input);
     };
     const check=async()=>{
@@ -926,6 +930,7 @@ export class ProjectWork{
       const latest=this.resultStatus(d,results).latest;
       if(!latest)throw new Error('project_work_integration_preview_evidence_required');
       return (await this.controls(scope)).testIntegration(d.source,latest.requestId,input,check,stillCurrent,
+        effect=>this.store.withIntegrationStart(effect),
         (project,authorize)=>validateWorkIntegration(directory,input,project,check,authorize));
     }
     const repositoryPath=d.preparation!.repositoryPath;

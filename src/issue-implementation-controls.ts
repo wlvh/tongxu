@@ -704,7 +704,7 @@ export class IssueImplementationControls{
     }finally{q.close();}
   }
   async testIntegration<T>(source:string,requestId:string,input:{H:string;B:string;target:string},
-    check:()=>Promise<void>,admit:()=>void,
+    check:()=>Promise<void>,admit:()=>void,withWorkStart:(effect:()=>void)=>void,
     run:(project:ProjectContract,authorize:(workspace:string,H:string)=>Promise<DockerStartGate>)=>Promise<T>){
     const entry=this.entry(source),q=await QueueStore.open(entry.store);
     try{
@@ -729,13 +729,21 @@ export class IssueImplementationControls{
           await check();
           admit();authority.checkAction(action,'implementer',authorization,observations);
         };
-        return {refresh,start:effect=>{
-          const latest=records.requests(source).findLast(row=>row.result?.status!=='cancelled_unstarted');
-          admit();if(!this.accepting||this.retired.has(source)||latest?.id!==requestId||latest.stopped)
-            throw new Error('project_work_integration_test_authority_required');
-          assertTaskObservationCurrentSync(definition,observed);
-          authority.checkAction(action,'implementer',authorization,observations);effect();
-        }};
+        // Work preparation first, original task queue second. Keep both
+        // local write transactions open through the synchronous Docker spawn.
+        // Provider reads and waiting for Docker stay outside these transactions.
+        return {refresh,start:effect=>withWorkStart(()=>{
+          q.withOwnerTask(item,action.scopeId,action.target,lockedAuthority=>{
+            const latest=records.requests(source).findLast(row=>row.result?.status!=='cancelled_unstarted');
+            admit();
+            if(!this.accepting||this.retired.has(source)||latest?.id!==requestId||latest.stopped||
+               latest.plan?.sha256!==fixed.sha256||provenHead(latest.result)!==input.H)
+              throw new Error('project_work_integration_test_authority_required');
+            assertTaskObservationCurrentSync(definition,observed);
+            lockedAuthority.checkAction(action,'implementer',authorization,observations);
+            effect();
+          });
+        })};
       };
       return await run(project,authorize);
     }finally{q.close();}

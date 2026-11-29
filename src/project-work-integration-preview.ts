@@ -1,13 +1,15 @@
 import {mkdir,readdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
+import {DatabaseSync} from 'node:sqlite';
 import {canonical} from './comparison.js';
 import {captureIntegrationGit,readIntegrationGit,readIntegrationGitRefusal,integrationGitCaptureSha,type GitStep} from './integration-git.js';
 import {inspectObjectSource} from './integration-objects.js';
-import {exists,regular,gitReadOnly} from './repair-workspace.js';
+import {exists,regular,gitReadOnly,projectWorkspaceFileLimit,tree as workspaceTree,treeHash} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {readFailedValidationTests} from './implementation-validation.js';
-import {projectModelTestResult,testProject,type ProjectContract} from './project-repair.js';
+import {proveUnstartedHistoricalWork} from './formal-candidate-evidence.js';
+import {projectModelTestResult,projectTestPlan,testProject,type ProjectContract} from './project-repair.js';
 import type {DockerStartGate} from './docker-sandbox.js';
 
 export type WorkIntegrationCriteria={requestId:string;testPlanSha256:string;requirements:{goal:string;acceptance:string[];requirementSha256:string}};
@@ -46,82 +48,212 @@ async function validationAttempt(verification:string,step:GitStep){
   return {path,notStarted:await refusal(name),next:attemptName(count+1)};
 }
 
+const commitUnknown=()=>new Error('project_work_integration_commit_unverified');
+const testsUnknown=()=>new Error('project_work_integration_test_candidate_changed');
+const pending=(input:WorkIntegrationPreviewInput)=>({state:'pending_or_unknown' as const,B:input.B});
+const testName=(n:number)=>n===1?'tests':'tests-'+n;
+const verificationGit=(workspace:string,H:string)=>({
+  init:{cwd:workspace,args:['init','--object-format=sha1','--template='],stdin:Buffer.alloc(0)},
+  checkout:{cwd:workspace,args:['checkout','--detach',H],stdin:Buffer.alloc(0)}
+});
+function integrationPlan(workspace:string,project:ProjectContract,input:WorkIntegrationPreviewInput,H:string):IntegrationPlan{
+  const candidate={...project.sourceCandidate,H,B:input.B,target:input.target};
+  return {workspace,candidate,project:{...project,sourceCandidate:candidate}};
+}
+
+async function checkoutTree(workspace:string,H:string,T:string){
+  if(await gitReadOnly(workspace,['rev-parse','HEAD','HEAD^{tree}'])!==H+'\n'+T)
+    throw commitUnknown();
+  const files=await workspaceTree(workspace,true),rows=(await gitReadOnly(workspace,['ls-tree','-r','-z',H])).split('\0').filter(Boolean);
+  if(rows.length!==Object.keys(files).length)throw commitUnknown();
+  for(const row of rows){
+    const [entry,path]=row.split('\t'),file=path&&files[path];
+    if(!file)throw commitUnknown();
+    const bytes=await regular(join(workspace,path),projectWorkspaceFileLimit);
+    const object=createHash('sha1').update('blob '+bytes.length+'\0').update(bytes).digest('hex');
+    if(hash(bytes)!==file.sha256||entry!==((file.executable??0)&0o100?'100755':'100644')+' blob '+object)
+      throw commitUnknown();
+  }
+  return treeHash(files);
+}
+
+async function readValidationSetup(directory:string,input:WorkIntegrationPreviewInput,T:string,attemptPath:string,project?:ProjectContract){
+  const verification=join(directory,'validation'),step=candidateStep(directory,input,T),H=commitIdentity(step.stdin);
+  const workspace=join(verification,'worktree'),git=verificationGit(workspace,H);
+  const [candidate,init,checkout]=await Promise.all([
+    readIntegrationGit(attemptPath,step),readIntegrationGit(join(verification,'init'),git.init),
+    readIntegrationGit(join(verification,'checkout'),git.checkout)
+  ]);
+  if(!candidate.successful||candidate.stdout.toString().trim()!==H||!init.successful||!checkout.successful||
+     (await regular(join(workspace,'.git','objects','info','alternates'))).toString()!==join(directory,'objects.git','objects')+'\n')
+    throw commitUnknown();
+  const bytes=await regular(join(verification,'plan.json')),plan=JSON.parse(bytes.toString()) as IntegrationPlan;
+  if(!plan.project.projectFiles||plan.workspace!==workspace||
+     bytes.toString()!==canonical(integrationPlan(workspace,project??plan.project,input,H))||
+     input.criteria&&plan.project.testPlanSha256!==input.criteria.testPlanSha256)
+    throw testsUnknown();
+  const sourceTreeSha256=await checkoutTree(workspace,H,T);
+  const binding={input,H,T,sourceTreeSha256,planSha256:hash(bytes),git:[candidate,init,checkout].map(integrationGitCaptureSha)};
+  const setup=join(verification,'setup.json'),sealed=await exists(setup);
+  if(sealed&&(await regular(setup)).toString()!==canonical(binding))throw commitUnknown();
+  return {plan,binding,sealed};
+}
+
+type ValidationSetup=Awaited<ReturnType<typeof readValidationSetup>>;
+async function readValidationTests(verification:string,{plan,binding,sealed}:ValidationSetup,startingFirstAttempt=false){
+  const files=new Set(await readdir(verification)),attempts=new Set<string>();
+  for(const name of files){
+    if(!/^tests(?:-|$)/.test(name))continue;
+    const match=/^(tests(?:-[0-9]+)?)(?:-(?:admission|refusal)\.json)?$/.exec(name);
+    if(!match)throw testsUnknown();
+    attempts.add(match[1]!);
+  }
+  const receiptPath=join(verification,'receipt.json'),hasReceipt=files.has('receipt.json');
+  let previousSha256:string|null=null,reason='project_work_integration_tests_not_started';
+  const setupSha256=hash(canonical(binding));
+  const admission=(name:string)=>({setupSha256,name,previousSha256});
+  for(let n=1;n<=attempts.size;n++){
+    const name=testName(n),directory=join(verification,name),last=n===attempts.size;
+    const registered=files.has(name+'-admission.json'),refused=files.has(name+'-refusal.json');
+    if(!attempts.has(name)||(!registered&&(sealed||n!==1||refused))||(n===1&&registered&&!sealed)||
+       registered&&(await regular(directory+'-admission.json')).toString()!==canonical(admission(name)))
+      throw testsUnknown();
+    if(refused){
+      const bytes=await regular(directory+'-refusal.json'),proof=JSON.parse(bytes.toString());
+      if(files.has(name)||typeof proof.reason!=='string'||bytes.toString()!==canonical({admission:admission(name),reason:proof.reason,testInvoked:false}))
+        throw testsUnknown();
+      reason=proof.reason;previousSha256=hash(bytes);continue;
+    }
+    if(!files.has(name))throw testsUnknown(); // A registered request may still be on its way to the runner.
+    await privateDirectory(directory,false);
+    if(await exists(join(directory,'result.json'))){
+      if(!last)throw testsUnknown();
+      const original=await readFailedValidationTests(directory,plan,false);
+      const {H,T,input,planSha256,sourceTreeSha256}=binding;
+      const captures=(await readdir(directory)).filter(path=>path.startsWith('tool-')).sort();
+      const expected=Array.from({length:original.result.tools.length},(_,i)=>'tool-'+i).sort();
+      if(original.result.T!==T||original.result.sourceInput.executionView!=='project_candidate_checkout'||
+         treeHash(original.tested)!==sourceTreeSha256||canonical(captures)!==canonical(expected))
+        throw testsUnknown();
+      const receipt={input,H,T,planSha256,resultSha256:hash(canonical(original.result))};
+      if(hasReceipt&&(await regular(receiptPath)).toString()!==canonical(receipt))throw testsUnknown();
+      const result={state:original.result.passed?'tested' as const:'failed' as const,H,B:input.B,target:input.target,T,
+        tests:projectModelTestResult(original.result),formalReview:'not_run',published:false};
+      return {kind:'result' as const,receipt,result,hasReceipt};
+    }
+    // The original runtime could not reach a tool after this exact refused
+    // probe. An empty directory, lost response or incomplete cleanup proves nothing.
+    const probe=join(directory,'runtime/probe');
+    if(!await exists(join(probe,'execution.json'))||(await regular(join(probe,'stdout'))).length||
+       (await regular(join(probe,'stderr'))).length)throw testsUnknown();
+    const originals=await proveUnstartedHistoricalWork(directory,plan.workspace,plan.project,false);
+    reason=JSON.parse((await regular(join(probe,'execution.json'))).toString()).reason;
+    if(typeof reason!=='string')throw testsUnknown();
+    previousSha256=hash(canonical({admission:admission(name),originals:[...originals.keys()]}));
+  }
+  // Only the controller that just finished setup can start with no attempt
+  // records. A later reader cannot tell an empty slot from missing evidence.
+  if(hasReceipt||!attempts.size&&!startingFirstAttempt)throw testsUnknown();
+  await projectTestPlan(plan.project);
+  const name=testName(attempts.size+1);
+  return {kind:'unstarted' as const,name,admission:admission(name),reason};
+}
+
 export async function readWorkIntegrationValidation(directory:string,input:WorkIntegrationPreviewInput){
   const verification=join(directory,'validation');
   if(!await exists(verification))return null;
   try{
     const preview=await readWorkIntegrationPreview(directory,input);
-    if(preview?.state!=='clean')throw new Error('project_work_integration_preview_changed');
-    const step=candidateStep(directory,input,preview.tree),H=commitIdentity(step.stdin);
-    const attempt=await validationAttempt(verification,step);
+    if(preview?.state!=='clean')throw commitUnknown();
+    const attempt=await validationAttempt(verification,candidateStep(directory,input,preview.tree));
     if(attempt.notStarted)return {state:'not_started' as const,B:input.B,reason:attempt.notStarted.reason};
-    const produced=await readIntegrationGit(attempt.path,step);
-    if(!produced.successful||produced.stdout.toString().trim()!==H)throw new Error('project_work_integration_commit_unverified');
-    const plan=JSON.parse((await regular(join(verification,'plan.json'))).toString()) as IntegrationPlan;
-    if(plan.workspace!==join(verification,'worktree')||plan.candidate.H!==H||plan.candidate.B!==input.B||plan.candidate.target!==input.target||
-       canonical(plan.candidate)!==canonical(plan.project.sourceCandidate)||
-       input.criteria&&plan.project.testPlanSha256!==input.criteria.testPlanSha256||
-       await gitReadOnly(plan.workspace,['rev-parse','HEAD'])!==H||
-       await gitReadOnly(plan.workspace,['rev-parse','HEAD^{tree}'])!==preview.tree)
-      throw new Error('project_work_integration_commit_unverified');
-    const original=await readFailedValidationTests(join(verification,'tests'),plan,false);
-    if(original.result.T!==preview.tree)throw new Error('project_work_integration_test_candidate_changed');
-    const receipt=JSON.parse((await regular(join(verification,'receipt.json'))).toString());
-    if(canonical(receipt)!==canonical({input,H,T:preview.tree,planSha256:hash(canonical(plan)),resultSha256:hash(canonical(original.result))}))
-      throw new Error('project_work_integration_test_candidate_changed');
-    return {state:original.result.passed?'tested' as const:'failed' as const,H,B:input.B,target:input.target,T:preview.tree,
-      tests:projectModelTestResult(original.result),formalReview:'not_run',published:false};
-  }catch{return {state:'pending_or_unknown' as const,B:input.B};}
+    const setup=await readValidationSetup(directory,input,preview.tree,attempt.path);
+    const tests=await readValidationTests(verification,setup);
+    if(tests.kind==='unstarted')return {state:'not_started' as const,B:input.B,reason:tests.reason};
+    return tests.hasReceipt?tests.result:{...tests.result,state:'receipt_pending' as const,outcome:tests.result.state};
+  }catch{return pending(input);}
 }
 
 export async function validateWorkIntegration(directory:string,input:WorkIntegrationPreviewInput,
   project:ProjectContract,check:()=>Promise<void>,authorize:(workspace:string,H:string)=>Promise<DockerStartGate>){
   const preview=await readWorkIntegrationPreview(directory,input);
-  if(input.criteria&&project.testPlanSha256!==input.criteria.testPlanSha256)throw new Error('project_work_integration_test_candidate_changed');
+  if(input.criteria&&project.testPlanSha256!==input.criteria.testPlanSha256)throw testsUnknown();
   if(preview?.state!=='clean'||!project.projectFiles)throw new Error('project_work_integration_clean_preview_required');
-  const verification=join(directory,'validation');
-  const step=candidateStep(directory,input,preview.tree),H=commitIdentity(step.stdin);
-  let attempt=attemptName(1);
-  await check();
-  try{await privateDirectory(verification,true);}
-  catch(error){
-    if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
-    // Only a complete prefix of refusals can admit another attempt. The
-    // next capture directory is created exclusively by captureIntegrationGit.
-    const previous=await validationAttempt(verification,step).catch(()=>null);
-    if(!previous?.next)return readWorkIntegrationValidation(directory,input);
-    attempt=previous.next;
-  }
-  const git=async(name:string,step:GitStep,before=check)=>{
-    const result=await captureIntegrationGit(join(verification,name),step,effect=>effect(),before);
-    if(!result.successful)throw new Error('project_work_integration_git_unavailable');
-    return result.stdout.toString().trim();
-  };
+  const verification=join(directory,'validation'),step=candidateStep(directory,input,preview.tree),H=commitIdentity(step.stdin);
+  const put=(path:string,value:unknown)=>writeFile(path,canonical(value),{flag:'wx',mode:0o600});
+  const mutexPath=join(directory,'validation-controller.sqlite');
+  await privateDirectory(directory,false);
+  try{await writeFile(mutexPath,'',{flag:'wx',mode:0o600});}
+  catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
+  await regular(mutexPath);
+  // Only this combination is serialized across awaits. Work and queue
+  // authority locks are acquired later, just for the synchronous Docker start.
+  const mutex=new DatabaseSync(mutexPath);
   try{
-    const before=attempt===attemptName(1)?check:async()=>{
-      const original=await validationAttempt(verification,step);
-      if(original.path!==join(verification,attempt)||original.notStarted)throw new Error('project_work_integration_commit_unverified');
+    try{mutex.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');}
+    catch(error){if((error as {errcode?:number}).errcode===5)return pending(input);throw error;}
+    await check();
+    let previous:Awaited<ReturnType<typeof validationAttempt>>|null=null;
+    if(await exists(verification)){
+      try{previous=await validationAttempt(verification,step);}catch{return pending(input);}
+    }else await privateDirectory(verification,true);
+    let path=previous?.path;
+    const fresh=!previous||previous.next!==undefined;
+    const workspace=join(verification,'worktree');
+    if(fresh){
+      const name=previous?.next??attemptName(1);
+      path=join(verification,name);
+      const git=async(destination:string,command:GitStep,before=check)=>{
+        const result=await captureIntegrationGit(join(verification,destination),command,effect=>effect(),before);
+        if(!result.successful)throw new Error('project_work_integration_git_unavailable');
+        return result.stdout.toString().trim();
+      };
+      const before=previous?async()=>{
+        const original=await validationAttempt(verification,step);
+        if(original.path!==path||original.notStarted)throw commitUnknown();
+        await check();
+      }:check;
+      if(await git(name,step,before)!==H)throw commitUnknown();
+      await mkdir(workspace,{mode:0o700});
+      const setup=verificationGit(workspace,H);
+      await git('init',setup.init);
+      await mkdir(join(workspace,'.git','objects','info'),{recursive:true,mode:0o700});
+      await writeFile(join(workspace,'.git','objects','info','alternates'),join(directory,'objects.git','objects')+'\n',{flag:'wx',mode:0o600});
+      await git('checkout',setup.checkout);
+      await put(join(verification,'plan.json'),integrationPlan(workspace,project,input,H));
+    }
+    const setup=await readValidationSetup(directory,input,preview.tree,path!,project).catch(error=>{
+      if(fresh)throw error;
+      return null;
+    });
+    if(!setup)return pending(input);
+    if(fresh){await put(join(verification,'setup.json'),setup.binding);setup.sealed=true;}
+    let tests=await readValidationTests(verification,setup,fresh).catch(error=>{if(fresh)throw error;return null;});
+    if(!tests)return pending(input);
+    if(tests.kind==='unstarted'){
+      const testDirectory=join(verification,tests.name);
+      await put(testDirectory+'-admission.json',tests.admission);
+      let gate:DockerStartGate;
+      try{await check();gate=await authorize(workspace,H);}
+      catch(error){
+        const reason=error instanceof Error?error.message:'project_work_integration_test_authority_unavailable';
+        await put(testDirectory+'-refusal.json',{admission:tests.admission,reason,testInvoked:false});
+        throw error;
+      }
+      await testProject(workspace,testDirectory,setup.plan.project,gate);
+      tests=await readValidationTests(verification,setup);
+      if(tests.kind!=='result')throw testsUnknown();
+    }
+    if(!tests.hasReceipt){
       await check();
-    };
-    if(await git(attempt,step,before)!==H)throw new Error('project_work_integration_commit_unverified');
-  }catch(error){
-    if((error as NodeJS.ErrnoException).code==='EEXIST')return readWorkIntegrationValidation(directory,input);
-    throw error;
-  }
-  const workspace=join(verification,'worktree');
-  await mkdir(workspace,{mode:0o700});
-  await git('init',{cwd:workspace,args:['init','--object-format=sha1','--template='],stdin:Buffer.alloc(0)});
-  await mkdir(join(workspace,'.git','objects','info'),{recursive:true,mode:0o700});
-  await writeFile(join(workspace,'.git','objects','info','alternates'),join(directory,'objects.git','objects')+'\n',{flag:'wx',mode:0o600});
-  await git('checkout',{cwd:workspace,args:['checkout','--detach',H],stdin:Buffer.alloc(0)});
-  if(await gitReadOnly(workspace,['rev-parse','HEAD^{tree}'])!==preview.tree)throw new Error('project_work_integration_commit_unverified');
-  const candidate={...project.sourceCandidate,H,B:input.B,target:input.target},plan={workspace,candidate,project:{...project,sourceCandidate:candidate}};
-  await writeFile(join(verification,'plan.json'),canonical(plan),{flag:'wx',mode:0o600});
-  const tests=await testProject(workspace,join(verification,'tests'),plan.project,await authorize(workspace,H));
-  await check();
-  if(tests.T!==preview.tree||!tests.executionHealthy)throw new Error('project_work_integration_test_candidate_changed');
-  await writeFile(join(verification,'receipt.json'),canonical({input,H,T:preview.tree,planSha256:hash(canonical(plan)),resultSha256:hash(canonical(tests))}),{flag:'wx',mode:0o600});
-  return readWorkIntegrationValidation(directory,input);
+      const receiptPath=join(verification,'receipt.json');
+      try{await put(receiptPath,tests.receipt);}
+      catch(error){
+        if((error as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(receiptPath)).toString()!==canonical(tests.receipt))throw error;
+      }
+    }
+    return tests.result;
+  }finally{if(mutex.isTransaction)mutex.exec('ROLLBACK');mutex.close();}
 }
 
 const mergeStep=(directory:string,source:WorkIntegrationPreviewInput):GitStep=>({cwd:join(directory,'objects.git'),

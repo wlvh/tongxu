@@ -164,7 +164,13 @@ export class DockerRuntime {
       const spawned:{child?:ReturnType<typeof launch>}={};
       const intent=Object.freeze({id:r.id,containerId:r.containerId,directory:o.directory,binding:o.binding?Object.freeze({...o.binding}):null});
       try{await o.startGate?.refresh?.(intent);const effect=()=>{spawned.child=launch();};if(o.startGate?.start)o.startGate.start(effect,intent);else effect();if(!spawned.child)throw new Error('docker_start_gate_did_not_launch');}
-      catch(e){if(!spawned.child)r.startGateRejected=true;throw e;}
+      catch(e){
+        if(!spawned.child){r.startGateRejected=true;throw e;}
+        // A transaction may report an error after spawn. Keep observing and
+        // cleaning the original container, without treating the run as healthy.
+        r.reason=e instanceof Error&&/^[a-z0-9_]+$/.test(e.message)?e.message:'docker_start_gate_error_after_launch';
+        captureError=true;
+      }
       const child=spawned.child;
       r.clientPid = child.pid; r.phase = 'running_or_unknown';
       const receive = (file: string, chunk: Buffer) => {

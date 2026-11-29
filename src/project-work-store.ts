@@ -206,6 +206,11 @@ export class ProjectWorkStore{
   }
   list(scope:ProjectChatScope){return (this.db.prepare('SELECT body FROM drafts WHERE project=? ORDER BY rowid DESC LIMIT 128').all(workProjectKey(scope)) as Row[]).map(r=>JSON.parse(r.body) as ProjectWorkDraft);}
   get(scope:ProjectChatScope,id:string){const r=this.db.prepare('SELECT project,body FROM drafts WHERE id=?').get(id) as Row|undefined;if(!r||r.project!==workProjectKey(scope))throw new Error('project_work_outside_project');return JSON.parse(r.body) as ProjectWorkDraft;}
+  withIntegrationStart(effect:()=>void){
+    this.db.exec('BEGIN IMMEDIATE');
+    try{effect();this.db.exec('COMMIT');}
+    catch(error){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw error;}
+  }
   cleanupScope(account:number,repository:number,id:string):ProjectChatScope{
     const r=this.db.prepare('SELECT project FROM drafts WHERE id=?').get(id) as Row|undefined;
     const identity=r?JSON.parse(r.project):null;if(!identity||identity[0]!==account||identity[1]!==repository)throw new Error('project_work_outside_project');

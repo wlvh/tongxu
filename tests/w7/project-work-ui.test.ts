@@ -150,8 +150,16 @@ test('a clean combination uses the project mode from detail and sends the exact 
   assert.equal(p.fetchCalls[3]!.path,'/api/project-work/'+draft.id+'/integration-verify');
   assert.deepEqual(JSON.parse(p.fetchCalls[3]!.options.body),{H,B,target:'main'});
   respond(p,3,{error:'project_work_stopped'},503);await retry;
+  const receiptLabel='补记原组合验证结果';
+  p.run("projectWorkData().detail.integrationValidation={state:'receipt_pending',outcome:'tested'};renderProjectWork();");
+  const receipt=find(content,receiptLabel);assert.ok(receipt);
+  const recover=receipt.onclick();
+  assert.equal(p.fetchCalls[4]!.path,'/api/project-work/'+draft.id+'/integration-verify');
+  assert.deepEqual(JSON.parse(p.fetchCalls[4]!.options.body),{H,B,target:'main'});
+  respond(p,4,{error:'project_work_stopped'},503);await recover;
   p.run("projectWorkData().detail.integrationValidation={state:'pending_or_unknown'};renderProjectWork();");
   assert.equal(find(content,'继续验证同一组合'),undefined);
+  assert.equal(find(content,receiptLabel),undefined);
   assert.equal(find(content,label),undefined);
   p.run('projectWorkData().detail.integrationValidation=null;');
   for(const change of [{projectDevelopment:false},{stopRequested:true}]){

@@ -307,18 +307,32 @@ test('a captured combination explanation keeps its local candidate and reads bac
 
 test('a proven unstarted combination validation cold-reads, preserves its refusal and admits only one continuation',async t=>{
   const f=await repository(t),directory=join(f.root,'combination');
+  await git(f.source,['rm','--','unrelated.bin']);
+  await git(f.source,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','Project test input uses supported files']);
+  const H0=await git(f.source,['rev-parse','HEAD']);
   const commit=async(path:string)=>{
     await writeFile(join(f.source,path),path);await git(f.source,['add','--',path]);
     await git(f.source,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m',path]);
     return git(f.source,['rev-parse','HEAD']);
   };
-  const B=await commit('base.txt');await git(f.source,['checkout','--detach',f.H]);const H=await commit('work.txt');
-  const input={repository:scope.repository.fullName,target:'main',H0:f.H,H,B};
-  const project={projectFiles:true,sourceCandidate:{kind:'local-git',repository:input.repository,pr:null,H,B,target:input.target}} as const;
+  const B=await commit('base.txt');await git(f.source,['checkout','--detach',H0]);const H=await commit('work.txt');
+  const input={repository:scope.repository.fullName,target:'main',H0,H,B};
+  const executor={kind:'docker',image:'fixture/current',node:'/usr/bin/node',client:'/fixture/docker',endpoint:'unix:///fixture/docker.sock'};
+  const bytes=canonical({schemaVersion:2,executor,tools:[{id:'registered',argv:[executor.node,'--test','file.mjs'],timeoutMs:10000}]});
+  const testPlan=join(f.root,'registered-tests.json');await writeFile(testPlan,bytes);
+  const project:Parameters<typeof validateWorkIntegration>[2]={projectFiles:true,
+    sourceCandidate:{kind:'github-pr',repository:input.repository,pr:1,H,B,target:input.target},
+    materialPaths:[],protectedPaths:[],contract:'Fixture registration',testPlan,testPlanSha256:hash(bytes),dependencyHash:null,generatedDirectories:[]};
   assert.equal((await previewWorkIntegration(directory,input,f.source,async()=>{}))?.state,'clean');
+  const verification=join(directory,'validation');
   let checks=0,authorized=0;
-  const authorize=async()=>{authorized++;throw new Error('fixture_reached_test_authorization');};
-  await assert.rejects(validateWorkIntegration(directory,input,project as Parameters<typeof validateWorkIntegration>[2],async()=>{
+  const authorize=async()=>{
+    authorized++;
+    // A partial effect cannot be explained by a pre-start denial.
+    await mkdir(join(verification,'tests'));
+    throw new Error('fixture_reached_test_authorization');
+  };
+  await assert.rejects(validateWorkIntegration(directory,input,project,async()=>{
     if(++checks===2)throw new Error('project_work_integration_preview_changed');
   },authorize),/project_work_integration_preview_changed/);
   const first=join(directory,'validation','candidate'),refusalPath=join(first,'not-started.json'),refusal=await readFile(refusalPath);
@@ -331,18 +345,26 @@ test('a proven unstarted combination validation cold-reads, preserves its refusa
     if(invalid==='corrupt')await writeFile(refusalPath,'{}');
     if(invalid==='possible effect')await writeFile(process,'{}');
     assert.equal((await readWorkIntegrationValidation(directory,input))?.state,'pending_or_unknown');
-    assert.equal((await validateWorkIntegration(directory,input,project as Parameters<typeof validateWorkIntegration>[2],async()=>{},authorize))?.state,'pending_or_unknown');
+    assert.equal((await validateWorkIntegration(directory,input,project,async()=>{},authorize))?.state,'pending_or_unknown');
     assert.equal(authorized,0);
     await writeFile(refusalPath,refusal);await rm(process,{force:true});
   }
-  const begin=()=>validateWorkIntegration(directory,input,project as Parameters<typeof validateWorkIntegration>[2],async()=>{},authorize);
+  const begin=()=>validateWorkIntegration(directory,input,project,async()=>{},authorize);
   const attempts=await Promise.allSettled([begin(),begin()]);
-  assert.equal(attempts.filter(result=>result.status==='rejected'&&result.reason.message==='fixture_reached_test_authorization').length,1);
+  assert.equal(attempts.filter(result=>result.status==='rejected'&&result.reason.message==='fixture_reached_test_authorization').length,1,
+    JSON.stringify(attempts.map(result=>result.status==='rejected'?String(result.reason):result.value)));
   assert.equal(authorized,1);
   assert.deepEqual(await readFile(refusalPath),refusal);
   assert.equal((await readWorkIntegrationValidation(directory,input))?.state,'pending_or_unknown');
   assert.equal((await begin())?.state,'pending_or_unknown');
   assert.equal(authorized,1);
+  for(const name of ['tests-admission.json','tests-refusal.json','tests'])await rm(join(verification,name),{recursive:true});
+  for(const legacy of [false,true]){
+    if(legacy)await rm(join(verification,'setup.json'));
+    assert.equal((await readWorkIntegrationValidation(directory,input))?.state,'pending_or_unknown');
+    assert.equal((await begin())?.state,'pending_or_unknown');
+    assert.equal(authorized,1,'a missing test capture cannot prove the absence of launch, even with complete Git setup');
+  }
 });
 for(const startsSecond of [false,true])test('stopping a non-initiating work preserves the shared review, starter '+(startsSecond?'second':'first'),async t=>{
   const f=await openingFixture(t),a=openingDraft(),b=openingDraft();

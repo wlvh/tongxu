@@ -48,6 +48,17 @@ test('timeout and output limit terminate the exact container and retain bounded 
   }
 });
 
+test('a start gate error after spawning preserves and cleans the original Docker execution', { timeout: 30_000 }, async t => {
+  const f=await setup(t),directory=join(f.root,'gate-after-spawn');
+  const result=await f.runtime.run({directory,argv:[config.node,'-e',"console.log('original command')"],timeoutMs:5000,maxBytes:4096,
+    startGate:{start(effect){effect();throw new Error('fixture_start_transaction_error');}}});
+  const original=JSON.parse(result.record.toString());
+  assert.equal(result.status,'unknown');assert.equal(result.exitCode,0);assert.equal(result.stdout.toString().trim(),'original command');
+  assert.equal(original.reason,'fixture_start_transaction_error');assert.equal(original.capture.complete,false);
+  assert.equal(original.phase,'finished');assert.equal(original.cleanup,'removed');assert.ok(original.clientPid);
+  assert.equal(original.before.Id,original.after.Id);
+});
+
 test('explicit Docker init reaps an orphan after controller death and its actual setting is bound to the evidence', { timeout: 30000 }, async t => {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'tongxu-init-')); t.after(() => rm(root, { recursive: true, force: true }));
   const selected: DockerConfig = { ...config, init: true }, runtime = await DockerRuntime.prepare(selected, join(root, 'runtime'));

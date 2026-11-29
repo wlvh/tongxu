@@ -306,12 +306,16 @@ function renderProjectWork(){
           }
         }
         else if(validation?.state==='failed')section.append(el('p','组合提交 '+validation.H+' 的登记测试失败。','github-error'));
-        else if(validation&&validation.state!=='not_started')section.append(el('p','本次组合验证的原始结果待核。','small'));
-        else if(item.projectDevelopment&&!item.stopRequested){
-          if(validation)section.append(el('p','原组合验证未启动，可继续核对并验证同一组合。','small'));
-          const test=el('button',validation?'继续验证同一组合':'生成组合提交并运行登记测试','outline');test.disabled=d.pending;
-          test.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/integration-verify',{H:integration.H,B:integration.B,target:integration.target}));
-          section.append(test);
+        else if(validation&&validation.state!=='not_started'&&validation.state!=='receipt_pending')section.append(el('p','本次组合验证的原始结果待核。','small'));
+        else {
+          const receipt=validation?.state==='receipt_pending';
+          if(receipt)section.append(el('p',validation.outcome==='tested'?'原组合的登记测试通过，回执待补。':'原组合的登记测试失败，回执待补。','small'));
+          if(item.projectDevelopment&&!item.stopRequested){
+            if(validation?.state==='not_started')section.append(el('p','原组合验证未启动，可继续核对并验证同一组合。','small'));
+            const test=el('button',receipt?'补记原组合验证结果':validation?'继续验证同一组合':'生成组合提交并运行登记测试','outline');test.disabled=d.pending;
+            test.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/integration-verify',{H:integration.H,B:integration.B,target:integration.target}));
+            section.append(test);
+          }
         }
       }
       else if(preview?.state==='conflicts')section.append(el('p','Git 在这些文件检测到冲突','github-error'),el('pre',preview.paths.join('\n')));
