@@ -46,3 +46,14 @@ test('the candidate report displays readable reasons for missing files and misma
   await context.openSource();
   assert.match(get('report-body').textContent,/摘要不一致/);
 });
+
+test('formal PR peer preview distinguishes an explicit emergency choice from the inherited Kimi seat',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8');
+  const el=(tag:string,text:string)=>({tag,text,children:[] as any[],append(...nodes:any[]){this.children.push(...nodes);}});
+  const context:any={el};runInNewContext(source+'\nthis.preview=aiChoicePreview;',context);
+  const value={catalog:[{id:'openai',tool:'codex',models:[]},{id:'moon',tool:'kimi',models:[]}],choices:{verifier_impact:{providerId:'moon',model:'peer-model',effort:null}}};
+  const labels=(draft:unknown)=>context.preview('formal_peer',draft,value,false).children.map((n:any)=>n.text).join('\n');
+  assert.match(labels({providerId:'openai',model:'gpt-6.2-sol',effort:'max'}),/临时应急 · 同公司不同提示/);
+  assert.match(labels(null),/Kimi Code CLI/);
+  assert.doesNotMatch(labels(null),/临时应急/);
+});
