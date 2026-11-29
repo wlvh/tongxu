@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import {existsSync,readFileSync} from 'node:fs';
 import {ResourceRecords} from '../../src/resource-store.js';
 import {resourceRequestHash} from '../../src/resource-contract.js';
-import {resourceAction} from '../../src/resource-claims.js';
 import {mkdir,readFile,readdir,rename,rm,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -187,31 +186,72 @@ test('formal returned review preserves the original unsettled claim after a prov
   assert.equal(input.outcome.claimId,claim.claim.id);
   assert.equal(exit.signal,'SIGTERM');
   assert.equal(await readFile(join(dispatch.directory,'stdout.ndjson'),'utf8'),'');
-  // The fixture provider applied the exact effect before withholding the reply.
-  // Only the ledger can prove it, so the operation stays blocked in the queue.
-  assert.deepEqual(f.ledger!.state().settlements.map(row=>row.id),[id]);
-  assert.equal((await f.calls()).length,1);
+  // The fixture ledger applied the original effect before withholding the
+  // response. The first cold lookup can still return an older held view.
+  const ledger=f.ledger!,settlements=ledger.state().settlements,held=f.q.status().claims,inputs=await f.calls();
+  assert.deepEqual(settlements.map(row=>row.id),[id]);
+  assert.equal(inputs.length,1);
+  const events=()=>{
+    const db=new DatabaseSync(join(f.store,'queue.sqlite'),{readOnly:true});
+    try{
+      const rows=db.prepare('SELECT kind,data FROM events WHERE object IN (?,?) ORDER BY id')
+        .all(operation,'resource:'+id) as Array<{kind:string;data:string}>;
+      return {terminals:rows.filter(row=>row.kind==='formal_review_terminal').map(row=>JSON.parse(row.data).value.result.status),
+        resultSends:rows.filter(row=>row.kind==='resource_result_dispatched').length,
+        lookups:rows.filter(row=>row.kind==='resource_reply_observed').map(row=>JSON.parse(row.data))
+          .filter(row=>row.command==='lookup').map(row=>row.reply.result.claim),
+        reasons:rows.filter(row=>row.kind==='formal_review_progress').map(row=>JSON.parse(row.data).value.detail?.reason)};
+    }finally{db.close();}
+  };
+  const originalEvents=events();
+  assert.deepEqual(originalEvents.terminals,[]);
+  assert.equal(originalEvents.resultSends,1);
   assert.throws(()=>f.q.formalReviews().finish(operation,{status:'pass',candidate:stage.candidate,reviewKey:stage.key}),
     /formal_original_resource_outcome_unknown/);
   await f.controls.drain();
   const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live);
   try{
-    await cold.begin(f.entry.id,operation);
-    const resumed=await ended({...f,controls:cold},operation);
-    assert.equal(resumed.detail.reason,'formal_original_resource_outcome_unknown');
-    assert.equal(resumed.holdsTarget,true);
-    assert.equal(resumed.resourcesSettled,false);
-    assert.equal(resources.status(id).resultAttempts,1);
-    assert.equal((await f.calls()).length,1);
-    await resourceAction(f.store,id,'lookup','background');
-    assert.equal(resources.settledOutcome(id),true);
+    const withoutReceipt=ledger.withheldLookupOutcome;
+    await writeFile(withoutReceipt,'',{flag:'wx'});
+    try{
+      await cold.begin(f.entry.id,operation);
+      const pending=await ended({...f,controls:cold},operation),retained=events();
+      assert.equal(pending.phase,'waiting');
+      assert.equal(pending.detail.reason,'formal_original_resource_outcome_unknown');
+      assert.equal(pending.result,null);
+      assert.equal(pending.holdsTarget,true);
+      assert.equal(pending.resourcesSettled,false);
+      assert.deepEqual(f.q.status().claims,held);
+      assert.deepEqual(retained.terminals,[]);
+      assert.equal(retained.resultSends,1);
+      assert.deepEqual(retained.lookups.slice(originalEvents.lookups.length),[{...claim.claim,state:'held',outcomeSha256:null}]);
+      assert.deepEqual(await f.calls(),inputs);
+    }finally{await rm(withoutReceipt);}
     await cold.begin(f.entry.id,operation);
     const settled=await ended({...f,controls:cold},operation);
     assert.equal(settled.phase,'pass');
     assert.equal(settled.holdsTarget,false);
+    assert.equal(settled.resourcesSettled,true);
+    assert.equal(resources.settledOutcome(id),true);
     assert.equal(resources.status(id).resultAttempts,1);
-    assert.deepEqual(f.ledger!.state().settlements.map(row=>row.id),[id]);
-    assert.equal((await f.calls()).length,1);
+    assert.equal(resources.status(id).claimAttempts,1);
+    assert.deepEqual(resources.originalDispatch(id,'result'),dispatch);
+    assert.deepEqual(ledger.state().settlements,settlements);
+    assert.deepEqual(f.q.status().claims,[]);
+    const closed=events();
+    assert.deepEqual(closed.terminals,['pass']);
+    assert.equal(closed.resultSends,1);
+    assert.equal(closed.lookups.length,originalEvents.lookups.length+2);
+    assert.equal(closed.lookups.at(-1).id,claim.claim.id);
+    assert.equal(closed.lookups.at(-1).outcomeSha256,resources.status(id).outcome.outcomeSha256);
+    assert.ok(closed.reasons.includes('resource_provider_timeout_result_unknown'));
+    assert.ok(closed.reasons.includes('formal_original_resource_outcome_unknown'));
+    assert.equal((await cold.begin(f.entry.id,operation)).phase,'pass');
+    assert.deepEqual(events(),closed);
+    assert.deepEqual(await f.calls(),inputs);
+    t.diagnostic(JSON.stringify({operation,resource:id,claim:claim.claim.id,
+      coldLookups:closed.lookups.slice(originalEvents.lookups.length).map(row=>row.state),settlementSends:closed.resultSends,
+      terminal:closed.terminals,claimsAfter:f.q.status().claims.length,newModelInputs:0}));
   }finally{await cold.drain();}
 });
 

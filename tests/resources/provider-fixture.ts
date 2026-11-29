@@ -14,7 +14,7 @@ export async function fixture(t:test.TestContext,mode='normal',keepOriginalsOnFa
   const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-original-ledger-fixture-'));
   t.after(async()=>{if(!keepOriginalsOnFailure||t.passed)await rm(root,{recursive:true,force:true});});
   const dbPath=join(root,'original-fixture.sqlite'),db=new DatabaseSync(dbPath);db.exec('CREATE TABLE capacity(n INTEGER NOT NULL);INSERT INTO capacity VALUES(1);CREATE TABLE requests(id TEXT PRIMARY KEY,body TEXT NOT NULL,result TEXT NOT NULL);CREATE TABLE settlements(id TEXT PRIMARY KEY,body TEXT NOT NULL);');db.close();
-  const resultRecorded=dbPath+'.result-recorded',releaseResultPath=dbPath+'.release-result';
+  const resultRecorded=dbPath+'.result-recorded',releaseResultPath=dbPath+'.release-result',withheldLookupOutcome=dbPath+'.withheld-lookup-outcome';
   const executable=join(root,'provider.mjs'),code=`#!${process.execPath}
 import {DatabaseSync} from 'node:sqlite';import {createHash} from 'node:crypto';import {existsSync,writeFileSync} from 'node:fs';
 const mode=${JSON.stringify(mode)},canonical=x=>x===null||typeof x!=='object'?JSON.stringify(x):Array.isArray(x)?'['+x.map(canonical).join(',')+']':'{'+Object.keys(x).sort().map(k=>JSON.stringify(k)+':'+canonical(x[k])).join(',')+'}',hash=x=>createHash('sha256').update(x).digest('hex');
@@ -25,7 +25,11 @@ if(c.command==='capabilities')result={credentialState:mode==='credentials-missin
 else{
  const previous=db.prepare('SELECT * FROM requests WHERE id=?').get(c.requestId);
  if(previous&&previous.body!==canonical(c.request))throw new Error('fixture original request changed');
- if(c.command==='lookup')result=previous?JSON.parse(previous.result):{state:'absent',reason:null,claim:null};
+ if(c.command==='lookup'){
+  result=previous?JSON.parse(previous.result):{state:'absent',reason:null,claim:null};
+  if(mode==='timeout-after-result'&&existsSync(${JSON.stringify(withheldLookupOutcome)})&&result.claim?.state==='consumed')
+    result.claim={...result.claim,state:'held',outcomeSha256:null};
+ }
  else if(c.command==='claim'){
   if(previous)result=JSON.parse(previous.result);
   else if(db.prepare('SELECT n FROM capacity').get().n<c.request.quantity||mode==='credentials-missing')result={state:'refused',reason:mode==='credentials-missing'?'credential_unavailable':'insufficient_resource',claim:null};
@@ -65,5 +69,5 @@ if(mode==='partial')process.stdout.write('{"protocol":');else{console.log(JSON.s
   let n=0;const call=(c:LedgerCommand,gate?:(directory:string)=>void)=>callResourceProvider(profile,c,join(root,'call-'+(++n)),gate);
   const state=()=>{const d=new DatabaseSync(dbPath);try{return {remaining:(d.prepare('SELECT n FROM capacity').get() as any).n,claims:d.prepare('SELECT * FROM requests').all(),settlements:d.prepare('SELECT * FROM settlements').all()};}finally{d.close();}};
   const releaseResult=()=>writeFile(releaseResultPath,'');
-  return {root,profile,request,cmd,call,state,resultRecorded,releaseResult};
+  return {root,profile,request,cmd,call,state,resultRecorded,releaseResult,withheldLookupOutcome};
 }

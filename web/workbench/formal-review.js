@@ -59,8 +59,9 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
     const phase=r.phase==='closed_unstarted'?labels.closed_unstarted:r.candidateCancelling?'新候选验证正在核对原资源':r.stopped?'已请求停止':r.controllerActive?'正在处理':successor?'已发布，已进入第 '+successor.round+' 轮':r.candidateMaterialOnly?'新候选验证待核对':labels[r.phase]||r.phase;
     const {pr,H,B,target}=r.candidate;
     const coordinates=[pr&&'PR #'+pr,'H '+H.slice(0,12),B&&'B '+B.slice(0,12),target].filter(Boolean).join(' · ');
+    const reason=r.phase==='pass'?null:r.detail?.reason;
     const row=append(el('div',null,'report-row'),append(el('div'),el('strong',(r.projectCriteriaStatus==='unknown'?'判据待核 · ':historical?'历史候选 · ':'')+'第 '+r.round+' 轮 · '+phase+(r.formalPeer?' · '+r.formalPeer.label:'')),
-      el('p',coordinates+(r.holdsTarget?' · 占用该目标分支':'')+(r.executionKind==='fixture'?' · 明确模型协议样例':'')+(r.detail?.reason?' · '+formalReason(r.detail.reason):''),'small')));
+      el('p',coordinates+(r.holdsTarget?' · 占用该目标分支':'')+(r.executionKind==='fixture'?' · 明确模型协议样例':'')+(reason?' · '+formalReason(reason):''),'small')));
     const actions=el('div',null,'actions'),report=el('button','查看完整原报告','outline');
     report.onclick=()=>formalReport(owner.id,r.operation,project);actions.append(report);
     if(r.canCloseUnstarted&&(r.candidateMaterialOnly||historical||r.phase==='waiting'||r.stopped||r.legacyWorkTestMissing)){
