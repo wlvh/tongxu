@@ -865,6 +865,22 @@ export class IssueImplementationControls{
     const before=read();
     return ()=>{if(read()!==before)throw new Error('formal_original_project_work_changed');};
   }
+  async formalCandidateLinks(source:string,requestIds:readonly string[],H:string){
+    const entry=this.entry(source),q=await QueueStore.open(entry.store);
+    try{
+      const records=q.issueImplementations(),links=new Map<string,ReturnType<ReturnType<QueueStore['taskLinks']>['state']>[number]&{scope:unknown}>();
+      for(const id of new Set(requestIds)){
+        const result=records.state(source,id);
+        if(provenHead(result.result)!==H||result.result.tests?.passed!==true)continue;
+        const saved=q.taskLinks().state(result.task).filter(link=>link.H===H);
+        if(saved.length){
+          const scope=q.tasks().current(result.task).context.scope;
+          for(const link of saved)links.set(link.link,{...link,scope});
+        }
+      }
+      return [...links.values()];
+    }finally{q.close();}
+  }
   async formalHandoffPredecessor(source:string,rootId:string,check:PublishedSupplementCheck){
     const {target,requestId,text,ended,liveOperation,recovery}=check,entry=this.entry(source),q=await QueueStore.open(entry.store);
     try{
@@ -1032,6 +1048,13 @@ export class IssueImplementationControls{
     await this.boundSupplement(target,id,text);return this.cancel(target.source,id);
   }
   async supplementTargets(){const targets:Array<SupplementTarget&{title:string}>=[];for(const entry of this.entries){if(this.retired.has(entry.id))continue;const q=await QueueStore.open(entry.store);try{for(const s of q.issueImplementations().requests(entry.id)){const request=q.issueImplementations().original(entry.id,s.id);if(!request.continuation&&s.operation)targets.push({source:entry.id,requestId:s.id,task:s.task,operation:s.operation,title:'Issue #'+s.issue+' · '+q.tasks().definition(s.task).title});}}finally{q.close();}}return targets;}
+  async matchesOriginalTarget(target:SupplementTarget){
+    const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
+    try{
+      const records=q.issueImplementations(),state=records.state(entry.id,target.requestId);
+      return !records.original(entry.id,target.requestId).continuation&&state.task===target.task&&state.operation===target.operation;
+    }finally{q.close();}
+  }
   async supplementMemberMaterial(target:SupplementTarget){
     const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
     try{

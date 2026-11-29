@@ -283,7 +283,24 @@ function renderProjectWork(){
       else if(delivery.status==='received')section.append(el('p','这份记录可查看。本轮结果以更新的实施和验证记录为准。','small'));
     }
     const formalWork=d.detail.formalWork;
-    if(currentDelivery&&formalWork)section.append(formalReviewPanel(formalWork.source,formalWork));
+    if(currentDelivery){
+      const linked=formalWork?.candidate||(d.detail.linkedPRs?.length===1?d.detail.linkedPRs[0]:null);
+      if(linked){
+        const pr=el('a','查看成果对应的 PR #'+linked.pr);
+        pr.href='https://github.com/'+linked.repository+'/pull/'+linked.pr;pr.target='_blank';pr.rel='noopener noreferrer';section.append(pr);
+      }
+      if(formalWork){
+        if(formalWork.tested)section.append(el('p','PR 登记验证报告 '+formalWork.tested.report+' · 受测树 '+formalWork.tested.tree,'small'));
+        section.append(formalReviewPanel(formalWork.source,formalWork));
+      }else if(d.detail.formalWorkProblem){
+        const waiting={project_work_multiple_current_prs:'有多条当前 PR，须核清原成果对应哪一条。',
+          project_work_pr_link_historical:'原 PR 链接已成为历史，当前候选仍待核对。',
+          project_work_formal_test_evidence_required:'当前成果的正式测试依据待核。',
+          project_work_formal_source_unavailable:'当前成果的正式来源暂不可核对。',
+          project_work_formal_source_required:'当前成果尚缺匹配的正式 PR 来源。'};
+        section.append(el('p',waiting[d.detail.formalWorkProblem]||'当前成果的正式审核入口待核。','small'));
+      }
+    }
     const integration=d.detail.integrationSource,preview=d.detail.integrationPreview,validation=d.detail.integrationValidation;
     if(currentDelivery&&integration){
       section.append(el('h3','与当前默认分支整合'),el('p','原工作起点 '+integration.H0+' · 当前 '+integration.target+' '+integration.B,'small'));
@@ -343,9 +360,22 @@ function renderProjectWork(){
         section.append(check);
       }
     }
+    for(const old of d.detail.explanationHistory||[]){
+      const result=old.explanation;
+      section.append(append(el('details',null,'panel'),el('summary','历史交付解读 · '+old.requestId),
+        el('p','候选 '+result.H+(result.criteria?' · 要求 '+result.criteria.requirements.requirementSha256:''),'small'),el('div',result.report,'chat-text')));
+    }
     if(d.detail.explanation?.state==='returned'||currentDelivery&&d.detail.execution?.requests.some(r=>r.H1===delivery?.H&&r.workflow)){
       const explanation=d.detail.explanation;
-      if(explanation?.state==='returned')section.append(append(el('details',null,'panel'),el('summary','Tech Lead 交付解读'),el('p','候选 '+explanation.H+' · 工作流 '+explanation.workflowRevision,'small'),el('div',explanation.report,'chat-text')));
+      if(explanation?.state==='returned'){
+        const panel=append(el('details',null,'panel'),el('summary','Tech Lead 交付解读'),el('p','候选 '+explanation.H+' · 工作流 '+explanation.workflowRevision,'small'));
+        if(explanation.criteria){
+          const {requestId,testPlanSha256,requirements}=explanation.criteria;
+          panel.append(el('p','生效目标 '+requirements.goal),append(el('ul'),...requirements.acceptance.map(text=>el('li',text))),
+            el('p','原请求 '+requestId+' · 要求 '+requirements.requirementSha256+' · 登记计划 '+testPlanSha256,'small'));
+        }
+        panel.append(el('div',explanation.report,'chat-text'));section.append(panel);
+      }
       else if(explanation)section.append(el('p',explanation.state==='running'?'正在生成此候选的交付解读。':'原交付解读请求已保留，完整结果待核。','small'));
       else if(currentDelivery&&!item.stopRequested){
         const explain=el('button','生成交付解读','outline');explain.disabled=d.pending||active;

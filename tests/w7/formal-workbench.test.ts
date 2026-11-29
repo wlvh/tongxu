@@ -2592,6 +2592,99 @@ for(const change of ['Codex to Kimi','Kimi to Codex','Kimi model','Kimi effort']
  assert.deepEqual(records.state(ready.operation).terminal,old.terminal);
 });
 
+for(const version of ['single','dual old seal'] as const)test('explicit compatibility review preserves the original closed PASS '+version,async t=>{
+ const {f}=await dualPrograms(t,'pass'),{snapshot}=await emergencyReviewSettings(f);
+ const dual=JSON.parse(await readFile(f.catalog,'utf8')),oldCatalog=structuredClone(dual);
+ if(version==='single')delete oldCatalog.entries[0].workflowContract;
+ const controller=async(catalog:any)=>{
+   await writeFile(f.catalog,canonical(catalog));
+   return FormalReviewControls.load(f.catalog,hash(canonical(catalog)),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot);
+ };
+ await f.controls.drain();
+ f.controls=await controller(oldCatalog);
+ const ready=await f.controls.prepare(f.entry.id,'original-pass');
+ await f.controls.begin(f.entry.id,ready.operation);
+ assert.equal((await ended(f,ready.operation)).phase,'pass');
+ const records=f.q.formalReviews();
+ if(version==='dual old seal'){
+   // Recreate the earlier writer that persisted the result before there was
+   // a terminal capture seal, including its original record hash.
+   const db=new DatabaseSync(join(f.store,'queue.sqlite'));
+   try{
+     const row=db.prepare("SELECT data FROM events WHERE kind='formal_review_terminal' AND object=?").get(ready.operation) as any;
+     const terminal=JSON.parse(row.data).value;
+     assert.ok(terminal.result.originalClosure);
+     delete terminal.result.originalClosure;
+     const blob=(v:unknown)=>{const bytes=Buffer.from(canonical(v)),sha=hash(bytes);db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);return sha;};
+     db.prepare("UPDATE events SET data=? WHERE kind='formal_review_terminal' AND object=?").run(canonical({value:terminal,sha256:blob(terminal)}),ready.operation);
+     const operation=JSON.parse((db.prepare('SELECT result FROM operations WHERE id=?').get(ready.operation) as any).result);
+     const {recordSha256:_,...original}=operation.formalReview,value={...original,resultSha256:blob(terminal.result)};
+     operation.formalReview={...value,recordSha256:blob(value)};
+     const admitted={status:'complete',recordSha256:operation.formalReview.recordSha256};
+     db.prepare("INSERT INTO events(kind,object,data,observed_at) VALUES('formal_review_operation_admitted',?,?,?)")
+       .run(ready.operation,canonical({value:admitted,sha256:blob(admitted)}),new Date().toISOString());
+     db.prepare('UPDATE operations SET result=? WHERE id=?').run(canonical(operation),ready.operation);
+   }finally{db.close();}
+ }
+ const old=records.state(ready.operation),oldCalls=await f.calls();
+ assert.equal(old.holdsTarget,false);assert.equal(old.resourcesSettled,true);
+ if(version==='dual old seal')assert.equal(old.terminal?.result.reason,'formal_dual_terminal_capture_missing');
+ await f.controls.drain();const controls=f.controls=await controller(dual);
+ await assert.rejects(controls.prepare(f.entry.id,'not-explicit',undefined,false),/formal_original_operation_active_or_unknown/);
+ const lane=old.stages[0].stage.directory,exit=join(lane,'exit.json'),hidden=exit+'.fixture-missing';
+ await rename(exit,hidden);
+ try{await assert.rejects(controls.prepare(f.entry.id,'evidence-missing'),/formal_original_operation_active_or_unknown/);}
+ finally{await rename(hidden,exit);}
+ const next=await controls.prepare(f.entry.id,'explicit-new');
+ assert.notEqual(next.operation,ready.operation);
+ assert.equal((await controls.prepare(f.entry.id,'explicit-new')).operation,next.operation);
+ await assert.rejects(controls.prepare(f.entry.id,'while-new-active'),/formal_original_operation_active_or_unknown|claim/);
+ assert.deepEqual(await f.calls(),oldCalls);
+ assert.deepEqual(records.state(ready.operation).terminal,old.terminal);
+ assert.equal(records.state(next.operation).request.material.sha256,old.request.material.sha256);
+ await controls.begin(f.entry.id,next.operation);
+ assert.equal((await ended(f,next.operation)).phase,'pass');
+});
+
+test('formal supplement lookup isolates missing historical evidence by its recorded work target',async t=>{
+ const a=await formalFixture(t,'pass'),b=await formalFixture(t,'pass');
+ const prior=await a.controls.prepare(a.entry.id,'unrelated-original');
+ await a.controls.begin(a.entry.id,prior.operation);
+ assert.equal((await ended(a,prior.operation)).phase,'pass');
+ const target={source:'known-ordinary-work',requestId:'owned-request',task:hash('original bound work'),operation:randomUUID()};
+ const work={id:randomUUID(),account:7,repository:1,nodeId:'R_1',target};
+ const path=join(b.root,'separate-formal-entries.json');
+ const currentEntry={...b.entry,id:'current-owner',source:'b',workflowContract:'coding-loop-v2'};
+ const bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',
+   entries:[{...a.entry,source:'a'},currentEntry]});
+ await writeFile(path,bytes);
+ const {snapshot}=await emergencyReviewSettings(b);
+ const controls=await FormalReviewControls.load(path,hash(bytes),[{...a.sources[0]!,id:'a'},{...b.sources[0]!,id:'b'}],undefined,async()=>b.live,
+   undefined,undefined,()=>snapshot);
+ const active=await controls.prepare(currentEntry.id,'current-work',undefined,true,b.live.candidate,work);
+ const remove=(store:string,operation:string,kind:string)=>{
+   const db=new DatabaseSync(join(store,'queue.sqlite'));
+   try{
+     const row=db.prepare('SELECT data FROM events WHERE object=? AND kind=?').get(operation,kind) as any;
+     const sha=JSON.parse(row.data).sha256 as string;
+     const preserved=Buffer.from((db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(sha) as any).bytes);
+     db.prepare('DELETE FROM blobs WHERE hash=?').run(sha);
+     return ()=>{const db=new DatabaseSync(join(store,'queue.sqlite'));try{db.prepare('INSERT INTO blobs VALUES(?,?)').run(sha,preserved);}finally{db.close();}};
+   }finally{db.close();}
+ };
+ const aCatalog=await readFile(a.catalog,'utf8'),standalone=await FormalReviewControls.load(a.catalog,hash(aCatalog),a.sources);
+ const restoreA=remove(a.store,prior.operation,'formal_review_terminal'),restoreRegistrationA=remove(a.store,prior.operation,'formal_review_registered');
+ try{
+   assert.equal(await standalone.workRepairInbox(target,randomUUID(),'Unrelated history must not block this work'),null);
+   const pending=await controls.workRepairInbox(target,randomUUID(),'A related in-flight reviewer still owns the work');
+   assert.equal(pending?.operation,active.operation);
+   assert.equal(pending?.owned,true);
+   const restoreB=remove(b.store,active.operation,'formal_review_registered');
+   try{await assert.rejects(controls.workRepairInbox(target,randomUUID(),'Required work evidence is missing'),/formal_original_missing_or_changed/);}
+   finally{restoreB();}
+ }finally{restoreRegistrationA();restoreA();await standalone.drain();await controls.drain();}
+});
+
 test('settled evidence gap permits explicit second seat change after a proved no-change repair',async t=>{
  const {f,peer}=await dualPrograms(t,'fix-late-approved'),{snapshot,project,catalogObservedAt}=await emergencyReviewSettings(f);
  const emergency=snapshot.roles.formal_peer!;

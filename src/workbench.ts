@@ -1,4 +1,6 @@
 import {ReceptionControls} from './reception-controls.js';
+import type {FormalDeliveryContext} from './formal-delivery-context.js';
+import {storedDeliveryWork} from './formal-delivery-work.js';
 import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject} from './formal-review-controls.js';
 import {IssueImplementationControls} from './issue-implementation-controls.js';
 import {ProjectChat,repairPredecessorMatches,type ProjectChatScope,type SupplementGroup,type SupplementTarget} from './project-chat.js';
@@ -162,9 +164,39 @@ export async function workbenchMessageReport(p:WorkbenchPlan,source:string,run:s
   const selected=p.sources.find(s=>s.id===source);if(!selected||!/^[a-f0-9]{64}$/.test(run)||!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(messageId))throw new Error('report_not_found');
   return QueueStore.observeMessageReport(selected.store,selected.item,run,messageId);
 }
+async function registerFormalDeliverySources(path:string,bytes:Buffer,plan:WorkbenchPlan){
+  if(!plan.formalReview)return;
+  const formal=await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,plan.sources);
+  const entries=formal.configuredDeliverySources(!!plan.projectWork);
+  if(!entries.length)return;
+  const targets=await Promise.all([...new Set(plan.sources.map(source=>source.store))].map(async store=>{
+    try{return await QueueStore.open(store);}catch{return null;}
+  }));
+  try{
+    const anchors=entries.map(({entry,id,store,item,required})=>{
+      const queue=targets.find(q=>q?.directory===store);
+      try{return queue?{entry,id,store,item,required,...queue.formalDeliveryAnchor(item)}:null;}
+      catch{return null;}
+    });
+    for(const queue of targets){
+      if(!queue)continue;
+      const prior=queue.formalDeliveryContexts().find(context=>context.plan.path===path);
+      const resolved=anchors.map((source,i)=>source??prior?.sources.find(old=>{
+        const candidate=entries[i]!;
+        return old.store===candidate.store&&old.item===candidate.item&&old.entry===candidate.entry&&
+          old.id===candidate.id&&old.required===candidate.required;
+      }));
+      const context:FormalDeliveryContext={plan:{path,sha256:hash(bytes)},catalog:plan.formalReview,
+        ...(plan.projectWork?{projectWork:plan.projectWork}:{}),...(plan.issueImplementation?{implementation:plan.issueImplementation}:{}),
+        sources:resolved.flatMap(source=>source?[source]:[]),unresolved:resolved.some(source=>!source)};
+      queue.registerFormalDeliveryContext(context);
+    }
+  }finally{targets.forEach(q=>q?.close());}
+}
 export async function startWorkbench(planPath: string,runtimeIdentity?:WorkbenchRuntimeIdentity,dependencies?:{githubReader?:GitHubReaderFactory;aiProbe?:typeof inspectAIProvider;formalSourceReader?:FormalSourceReader;ownerWindowOpen?:(url:string)=>Promise<void>;workflowUpstream?:typeof import('./coding-workflow-source.js').readCodingWorkflowUpstream;workflowPackage?:typeof import('./coding-workflow-source.js').readCodingWorkflowRevision}) {
   const planBytes=await regular(planPath);if(runtimeIdentity&&hash(planBytes)!==runtimeIdentity.planSha256)throw new Error('workbench_runtime_plan_changed');
   const p = parseWorkbenchPlan(planBytes), token = randomBytes(32).toString('hex');
+  await registerFormalDeliverySources(planPath,planBytes,p);
   const github=p.githubProjects?new GitHubProjects(dependencies?.githubReader):null;
   const ai=p.aiSettings?await AISettings.open(p.aiSettings,dependencies?.aiProbe,p.projectSecretary?.codexExecutable,dependencies?.workflowPackage):null;
   let closing=false,host='';
@@ -565,19 +597,25 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const combination=result.integrationValidation;
             const formalWork=async()=>{
               const context=await projectPlan(selection),ref=context.plan.formalReview;
-              if(!ref||context.selectedSourcesUnknown)return null;
+              const links=await work.formalCandidateLinks(selection,result);
+              const linkedPRs=[...new Map(links.filter(link=>link.current).map(({repository,pr,H,B,target})=>
+                [canonical([repository,pr,H,B,target]),{repository,pr,H,B,target}])).values()];
+              if(!ref||context.selectedSourcesUnknown)return {work:null,combined:null,linkedPRs,
+                problem:context.selectedSourcesUnknown?'project_work_formal_source_unavailable':'project_work_formal_source_required'};
               const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
-              const [work,combined]=await Promise.all([
-                result.formalCriteria?formal.forWork(result.draft.issue,delivery!.H,result.formalCriteria):null,
+              const [direct,combined]=await Promise.all([
+                result.formalCriteria?formal.resolveWork(result.draft.issue,delivery!.H,result.formalCriteria,links):{match:null,problem:'project_work_formal_test_evidence_required'},
                 combination?.state==='tested'&&result.formalCriteria?formal.forWork(result.draft.issue,combination.H,result.formalCriteria):null
               ]);
-              return {work,combined:combination?.state==='tested'&&combined?.candidate.B===combination.B&&combined.candidate.target===combination.target?combined:null};
+              return {work:direct.match,linkedPRs,problem:direct.problem,
+                combined:combination?.state==='tested'&&combined?.candidate.B===combination.B&&combined.candidate.target===combination.target?combined:null};
             };
-            const reviews=p.formalReview&&result.resultStatus.current?await formalWork().catch(()=>null):null;
+            const reviews=result.resultStatus.current?await formalWork().catch(()=>({work:null,combined:null,linkedPRs:[],problem:'project_work_formal_source_unavailable'})):null;
             const sharedRequests=p.projectSecretary&&result.draft.source?
               await openProjectChat().then(chat=>chat.sharedWorkReceipts(selection,result.draft.source!,result.draft.requestId)).catch(()=>[]):[];
             const workBinding={projectWorkId:result.draft.id,workflowRevision:result.draft.preparation?.workflowPrompt?.revision};
             json(res,200,{...result,...(sharedRequests.length?{sharedRequests}:{}),formalWork:reviews?.work?{...reviews.work,...workBinding}:null,
+              ...(reviews?{formalWorkProblem:reviews.problem,linkedPRs:reviews.linkedPRs}:{}),
               integrationFormalWork:reviews?.combined?{...reviews.combined,...workBinding}:null});
           }else json(res,404,{error:'route_not_found'});
           return;
@@ -682,7 +720,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             // Proof belongs to the installed Tongxu build. Keep the business project's
             // selection and adoption separate from the catalog that attests that build.
             const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(selection));
-            const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256,packageSha256);
+            const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256,packageSha256,
+              (request,issue)=>storedDeliveryWork({projectWork:p.projectWork,implementation:p.issueImplementation},request,{...issue,title:''},
+                async saved=>github!.confirmSelection(saved.account.id,saved.repository.id)));
             return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
           });
           json(res,200,activation);return;
@@ -758,7 +798,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const project=await openProjectWork(),work=await project.detail(selection,workId);
             workflowRevision=work.draft.preparation?.workflowPrompt?.revision;
             projectCombination=project.formalReviewBinding(work,expected);
-            const binding=projectCombination?await formal.forWork(work.draft.issue,expected.H,projectCombination.criteria):null;
+            const links=projectCombination?.kind==='direct'?await project.formalCandidateLinks(selection,work):[];
+            const found=projectCombination?await formal.resolveWork(work.draft.issue,expected.H,projectCombination.criteria,links):null;
+            if(found?.problem)throw new Error(found.problem);
+            const binding=found?.match;
             if(!binding||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(expected))
               throw new Error('formal_candidate_or_requirements_changed');
             if(p.projectSecretary){

@@ -13,9 +13,10 @@ import type {WorkIntegrationCriteria} from './project-work-integration-preview.j
 
 type Material={
   work:string;issue:{number:number;title:string;url:string;body:string;bodySha256:string};
-  candidate:Candidate;goal:string;workflowRevision:string;technicalEvidence:unknown;
+  candidate:Candidate;goal:string;workflowRevision:string;technicalEvidence:unknown;criteria?:WorkIntegrationCriteria;
 };
-type ExplanationTarget=Pick<Candidate,'B'|'target'>&{issue:Pick<Material['issue'],'number'|'url'|'bodySha256'>;criteria?:WorkIntegrationCriteria};
+type ExplanationTarget={issue:Pick<Material['issue'],'number'|'url'|'bodySha256'>;B?:string;target?:string;
+  criteria?:WorkIntegrationCriteria;directCriteria?:WorkIntegrationCriteria};
 
 function explanationRequest(material:Material,boundOutput?:true){
   return {input:canonical(boundOutput?{...material,candidateH:material.candidate.H}:material),
@@ -43,13 +44,22 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
          evidence?.tested?.testPlanSha256!==expected.criteria.testPlanSha256||evidence.tested.passed!==true)
         throw new Error('project_delivery_explanation_capture_changed');
     }
+    const direct=expected?.directCriteria??(material.criteria as WorkIntegrationCriteria|undefined);
+    if(direct){
+      const evidence=material.technicalEvidence,binding=evidence?.testCandidateBinding;
+      if(canonical(material.criteria)!==canonical(direct)||material.goal!==direct.requirements.goal||
+         evidence?.validationRequest!==direct.requestId||evidence.tested?.passed!==true||
+         evidence.tested.testPlanSha256!==direct.testPlanSha256||canonical(binding?.candidate)!==canonical(candidate)||
+         binding.testPlanSha256!==direct.testPlanSha256)
+        throw new Error('project_delivery_explanation_capture_changed');
+    }
     // The local capture uses the implementation's candidate label. The
     // scoped work and its fixed Issue identify the project repository.
     if(expected&&(candidate.kind!=='local-git'||candidate.repository!==projectRepairRepository||candidate.pr!==null||
        material.issue?.number!==expected.issue.number||material.issue.url!==expected.issue.url||
        typeof material.issue.body!=='string'||material.issue.bodySha256!==expected.issue.bodySha256||
        hash(material.issue.body)!==expected.issue.bodySha256))throw new Error('project_delivery_explanation_capture_changed');
-    if(expected&&(candidate.B!==expected.B||candidate.target!==expected.target)){
+    if(expected&&(expected.B!==undefined&&candidate.B!==expected.B||expected.target!==undefined&&candidate.target!==expected.target)){
       if(!legacy||bytes.toString()!==canonical(request)||typeof candidate.B!=='string'||!shaPattern.test(candidate.B)||!validBranchRef(candidate.target)||
          typeof material.goal!=='string'||
          !Object.hasOwn(material,'technicalEvidence')||typeof prompt.system!=='string'||hash(prompt.system)!==prompt.sha256||
@@ -70,7 +80,8 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
         canonical([[input,request.material.candidate,schema]])||
       outcome?.candidateH!==H||typeof outcome.report!=='string'||!outcome.report.trim())throw new Error('project_delivery_explanation_capture_changed');
     return {state:'returned' as const,H,report:outcome.report,sessionId:parsed.binding.sessionId,
-      workflowRevision:request.prompt.revision,promptSha256:request.prompt.sha256,executionKind:parsed.binding.sourceKind};
+      workflowRevision:request.prompt.revision,promptSha256:request.prompt.sha256,executionKind:parsed.binding.sourceKind,
+      ...(direct?{criteria:direct}:{})};
   }catch{
     return {state:'pending_or_unknown' as const,H};
   }

@@ -55,8 +55,9 @@ export type FormalCaptureGap={
     files:Record<string,{sha256:string;bytes:number}>}>;
 };
 export type FormalDeliveryReference={operation:string;requestSha256:string;terminalSha256:string;packet:number;
-  materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string};
-export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row};
+  materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string;sourceSha256?:string};
+export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;
+  origin?:{store:string;item:string;context:import('./formal-delivery-context.js').FormalDeliveryContext}};
 export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;assertCurrent:()=>void};
 
 export function requireDeliveryCheckpoint(review:FormalDeliveryReview|null,checkpoint?:FormalDeliveryCheckpoint|null){
@@ -84,6 +85,8 @@ export class FormalReviews{
     const request=JSON.parse(this.bytes(registration.requestSha256).toString());
     // Older registrations may omit the routing key. When present, it records a missing request entry as null.
     if(registration.entry!==undefined&&registration.entry!==(request.entry??null))throw new Error('formal_history_changed');
+    if(Object.hasOwn(registration,'workTarget')&&canonical(registration.workTarget)!==canonical(request.projectWork?.target??null))
+      throw new Error('formal_history_changed');
     return {events,registration,request};
   }
   private replacement(f:ReturnType<FormalReviews['fixed']>){return f.events.findLast(e=>e.kind==='formal_review_dual_replaced')?.data;}
@@ -178,6 +181,49 @@ export class FormalReviews{
       return true;
     }catch{return false;}
   }
+  private endedSingleReviewer(old:Row){
+    const key='round-'+old.executionRound+'/review',stages=old.stages.filter((s:Row)=>s.dispatched);
+    const original=stages[0];
+    if(stages.length!==1||original?.stage.key!==key||original.stage.role!=='reviewer'||
+       original.returned?.result.verdict!=='PASS'||old.terminal.result.reviewKey!==key)return false;
+    try{
+      const root=old.request.directory,directory=join(root,key.replace('/','-'));
+      if(original.stage.directory!==directory||lstatSync(join(root,'project','workspace','.git','tongxu-writer.json'),{throwIfNoEntry:false}))return false;
+      const names=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json','process.json'];
+      if(existsSync(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
+      const files=readCaptureGapOriginals(directory,names);
+      for(const name of ['stdin.ndjson','stdout.ndjson','process.json']){
+        const ref=original.returned.proof.originals[name],bytes=readFileSync(join(directory,name));
+        if(!ref||hash(bytes)!==files[name]!.sha256||ref.bytes>bytes.length||hash(bytes.subarray(0,ref.bytes))!==ref.sha256)return false;
+        if(name==='stdin.ndjson'){
+          const turns=bytes.toString().trim().split('\n').map(line=>JSON.parse(line)).filter(row=>row.method==='turn/start');
+          if(turns.length!==1||hash(turns[0].params.input[0].text)!==original.stage.inputSha256)return false;
+        }
+      }
+      return true;
+    }catch{return false;}
+  }
+  private compatibleEndedPass(old:Row,request:Row,previous:Row){
+    const original=old.request,result=old.terminal?.result,record=JSON.parse(previous.result??'null')?.formalReview;
+    const stored=this.fixed(old.operation).events.findLast(e=>e.kind==='formal_review_terminal')?.data.result;
+    if(!request.workflowReview||old.stopped||old.holdsTarget||!old.resourcesSettled||old.captureGap||
+       record?.phase!=='pass'||record.controllerReturned!==true||stored?.status!=='pass'||record.resultSha256!==hash(canonical(stored))||
+       lstatSync(join(original.directory,'revoked.json'),{throwIfNoEntry:false})||
+       !sameFormalCandidate(original.candidate,request.candidate)||original.material.sha256!==request.material.sha256||
+       original.executionKind!==request.executionKind||original.previousOperation!==request.previousOperation||
+       canonical(original.projectWork??null)!==canonical(request.projectWork??null)||
+       canonical(original.projectCombination??old.recoveredProjectCombination??null)!==canonical(request.projectCombination??null)||
+       canonical(original.projectWorkTest??null)!==canonical(request.projectWorkTest??null)||
+       original.project.testPlanSha256!==request.project.testPlanSha256||
+       old.stages.some((s:Row)=>s.dispatched&&(!s.returned||s.stage.role==='fix'||s.stage.role==='test')))return null;
+    if(!original.workflowReview&&result?.status==='pass'&&this.endedSingleReviewer(old))return 'single_seat_to_dual';
+    if(original.workflowReview&&result?.reason==='formal_dual_terminal_capture_missing'&&stored.originalClosure===undefined&&
+       !changedFormalPeer(original,request)&&original.peerMode===request.peerMode&&
+       original.workflowReview.correctness.revision===request.workflowReview.correctness.revision&&
+       original.workflowReview.correctness.packageSha256===request.workflowReview.correctness.packageSha256&&
+       this.endedReadOnlyReview(old))return 'same_seat_missing_seal';
+    return null;
+  }
   private bindChangedReviewInputs(item:string,packetId:number,request:Row,explicit:boolean,checkHistoricalTest?: (old:Row)=>boolean){
     const binding=request.projectCombination as FormalCombinationBinding|undefined;
     const criteria=binding?.criteria??binding?.source.criteria;
@@ -214,14 +260,15 @@ export class FormalReviews{
       (!hasTest&&ended||['pass','needs_evidence'].includes(result?.status)&&old.resourcesSettled&&this.endedReadOnlyReview(old));
     const closedFix=explicit&&!old.stopped&&old.resourcesSettled&&result?.status==='fix_validation_failed'&&
       !!old.fixWorkspaceReleased&&sameFormalCandidate(old.request.candidate,request.candidate);
+    const compatibility=explicit&&!hasTest&&this.compatibleEndedPass(old,request,previous);
     if(request.historicalWorkTestSource&&!settledSeat||
-       !settledSeat&&(old.stages.some((s:Row)=>s.dispatched&&!s.returned)||!(ended&&changedCriteria||missingClosedPlan||historical||closedFix)))return;
+       !settledSeat&&!compatibility&&(old.stages.some((s:Row)=>s.dispatched&&!s.returned)||!(ended&&changedCriteria||missingClosedPlan||historical||closedFix)))return;
     const packet=this.db.prepare('SELECT * FROM packets WHERE id=? AND item=?').get(packetId,item) as Row;
     const summary=JSON.parse(packet.summary),criteriaSha256=criteria?hash(canonical(criteria)):null;
     // Preserve the source packet and its W1/W2 bytes. The new formal request
     // carries the changed requirement, so the original operation stays intact.
     const mode=settledSeat?{formalPeerSelection:formalPeerChoice(request)}:historical||missingClosedPlan?{formalProjectWorkTest:criteriaSha256}:
-      closedFix?{closedFailedFix:old.operation}:{};
+      closedFix?{closedFailedFix:old.operation}:compatibility?{reviewCompatibility:compatibility,originalReview:old.operation}:{};
     const fingerprint=hash(canonical({previous:packet.fingerprint,formalProjectCriteria:criteriaSha256,...mode}));
     const next=Number(this.db.prepare(`INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at)
       VALUES(?,?,?,?,?,?,?)`).run(item,fingerprint,packet.manifest_hash,packet.report_hash,packet.context_hash,
@@ -275,23 +322,56 @@ export class FormalReviews{
     this.bindChangedReviewInputs(item,source.packet,request,explicit,checkHistoricalTest);
     const begun=this.begin(item,'formal-review:'+id);if(!begun.operation)throw new Error(begun.blocked?.[0]??'formal_original_operation_unavailable');if(!begun.duplicate)this.evaluate(begun.operation);const op=this.operation(begun.operation);
     {if(op.status!=='complete'||op.result?.formalReview||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('formal_original_operation_active_or_unknown');const generation=op.generation+1;this.db.prepare('UPDATE operations SET generation=? WHERE id=?').run(generation,op.id);this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(op.target,op.id,generation);}
-    this.event('registered',op.id,{id,item,entry:request.entry,packet:op.packet,scope:source.context.scope,requestSha256:this.blob(request)});this.update(op.id,{id,item,candidate:request.candidate,requestSha256:hash(canonical(request)),phase:'prepared',controllerReturned:false});return this.state(op.id);
+    this.event('registered',op.id,{id,item,entry:request.entry,packet:op.packet,scope:source.context.scope,requestSha256:this.blob(request),
+      workTarget:request.projectWork?.target??null});this.update(op.id,{id,item,candidate:request.candidate,requestSha256:hash(canonical(request)),phase:'prepared',controllerReturned:false});return this.state(op.id);
   });}
   progressHistory(id:string,phase:string){return this.fixed(id).events.filter(e=>e.kind==='formal_review_progress'&&e.data.phase===phase).map(e=>e.data.detail);}
   retainEvidence(id:string,blobs:Map<string,Buffer>){return this.transaction(()=>{this.fixed(id);return this.keepEvidence(blobs);});}
   private keepEvidence(blobs:Map<string,Buffer>){const refs=[];for(const [sha,bytes] of blobs){if(hash(bytes)!==sha)throw new Error('formal_original_evidence_changed');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);this.bytes(sha);refs.push({sha256:sha,bytes:bytes.length});}return this.blob(refs);}
-  forEntry(entry:string,includeCandidateMaterial=false){
+  private entryRegistrations(entry:string,includeCandidateMaterial=false){
     // Older registrations keep the entry only in the original request blob.
-    const rows=this.db.prepare(`SELECT e.object FROM events e
+    const rows=this.db.prepare(`SELECT e.object,e.data FROM events e
       LEFT JOIN blobs b ON b.hash=json_extract(e.data,'$.value.requestSha256')
       WHERE e.kind='formal_review_registered' AND COALESCE(json_extract(e.data,'$.value.entry'),
         CASE WHEN json_valid(CAST(b.bytes AS TEXT)) THEN json_extract(CAST(b.bytes AS TEXT),'$.entry') END) IN (?,?)
       ORDER BY e.id LIMIT 513`).all(entry,includeCandidateMaterial?entry+':candidate-material':entry) as Row[];
     if(rows.length>512)throw new Error('formal_history_bound');
+    return rows;
+  }
+  forEntry(entry:string,includeCandidateMaterial=false){
+    const rows=this.entryRegistrations(entry,includeCandidateMaterial);
     return rows.map(e=>{
       const state=this.state(e.object);
       if(state.request.entry!==entry&&!(includeCandidateMaterial&&state.request.entry===entry+':candidate-material'))
         throw new Error('formal_history_changed');
+      return state;
+    });
+  }
+  forWorkTarget(entry:string,target:SupplementTarget){
+    const key=canonical(target);
+    const registered=this.entryRegistrations(entry).map(({object,data})=>{
+      const record=JSON.parse(data),ref=record.value;
+      // The append-only event carries the routing projection itself. Only
+      // selected histories require the separate original blob to be intact.
+      if(hash(canonical(ref))!==record.sha256)throw new Error('formal_history_changed');
+      const request=()=>JSON.parse(this.bytes(ref.requestSha256).toString());
+      return {object,request,matched:canonical(Object.hasOwn(ref,'workTarget')?ref.workTarget:request().projectWork?.target)===key};
+    });
+    const chosen=new Set(registered.filter(row=>row.matched).map(row=>row.object));
+    if(!chosen.size)return [];
+    // Publication evidence can depend on a predecessor. Also keep possible
+    // writers from the same catalog entry fenced while reading a handoff.
+    for(const id of chosen){
+      const row=registered.find(r=>r.object===id),parent=row?.request().previousOperation;
+      if(parent)chosen.add(parent);
+    }
+    return registered.filter(row=>{
+      if(chosen.has(row.object))return true;
+      const operation=this.db.prepare(`SELECT status,json_extract(result,'$.formalReview.phase') AS phase FROM operations WHERE id=?`).get(row.object) as Row|undefined;
+      return operation?.status!=='complete'||!operation.phase||operation.phase==='awaiting_publication';
+    }).map(row=>{
+      const state=this.state(row.object);
+      if(state.request.entry!==entry||row.matched&&canonical(state.request.projectWork?.target)!==key)throw new Error('formal_history_changed');
       return state;
     });
   }
@@ -307,6 +387,7 @@ export class FormalReviews{
         ${onlyDual?"AND json_type(CAST(b.bytes AS TEXT),'$.workflowReview')='object'":''}
       ORDER BY e.id DESC LIMIT 1`).get(candidate.repository.toLowerCase(),candidate.pr,scopeId,scopeId) as {object:string}|undefined;
   }
+  hasDualDeliveryReview(candidate:Candidate){return !!this.deliveryRegistration(candidate,null,true);}
   receiverWorkflow(item:string,packet:number){
     const source=this.source(item);
     if(source.packet!==packet)throw new Error('reception_material_changed_refresh_required');
@@ -569,7 +650,7 @@ export class FormalReviews{
   }
   publishedHandoffEffect<T>(entry:string,target:SupplementTarget,ended:EndedRepairSupplement,effect:()=>T):T{
     return this.transaction(()=>{
-      const proof=ended.published as (NonNullable<EndedRepairSupplement['published']>&PublishedFormalPeerEvidence)|undefined,requests=this.forEntry(entry);
+      const proof=ended.published as (NonNullable<EndedRepairSupplement['published']>&PublishedFormalPeerEvidence)|undefined,requests=this.forWorkTarget(entry,target);
       const repair=requests.find(state=>state.operation===ended.operation);
       const reviewed=requests.findLast(state=>state.request.previousOperation===ended.operation);
       if(!proof||!repair||!reviewed||repair.stopped||repair.executionRound!==ended.round||

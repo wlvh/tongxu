@@ -13,6 +13,7 @@ import {setup as receiverFixture} from '../w3/receiver-fixture.js';
 import {formalFixture} from '../w5/formal-round-fixture.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews} from '../../src/formal-review-store.js';
+import {ProjectWork} from '../../src/project-work.js';
 import {canonical} from '../../src/comparison.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
@@ -29,7 +30,14 @@ for(const http of [false,true])test('installed Tongxu proof is looked up across 
  await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[business.entry,entry]}));
  const ref={path,sha256:hash(await readFile(path))},live={candidate,issue,evidence:{materialSha256:hash('live')}};
  // The external review is a synthetic upstream record. Repo lookup, Git tree, packet, live-source and activation checks run normally.
- const operation=randomUUID();let kind='fixture',checked=0,main=revision,provedRevision=revision;
+ const operation=randomUUID();let kind='fixture',checked=0,main=revision,provedRevision=revision,linked=false;
+ const workTest={testPlan:entry.repair.testPlan,testPlanSha256:entry.repair.testPlanSha256,dependencyHash:null};
+ const projectWork={id:randomUUID(),account:7,repository:1,nodeId:'R_INSTALL',
+   target:{source:'installed-work',requestId:'tested-installation',task:hash('fixture install task'),operation:randomUUID()}};
+ const combination={kind:'direct',workId:projectWork.id,version:1,issueBodySha256:hash(issue.body),H:c.H,
+   source:{repository:c.repository,H0:c.B,H:c.H,B:c.B,target:c.targetRef},criteria:{requestId:projectWork.target.requestId,
+     testPlanSha256:workTest.testPlanSha256,requirements:{goal:'Install candidate verified in ordinary work',
+       acceptance:['Use the registered installation test'],requirementSha256:hash('install requirement')}}};
  const initial=await readCodingWorkflowRevision(),next='2'.repeat(40),packages=join(business.root,'workflow-candidates');
  await cp(new URL('../../../workflow-candidates/'+revision,import.meta.url),join(packages,revision),{recursive:true});
  await cp(join(packages,revision),join(packages,next),{recursive:true});
@@ -42,7 +50,9 @@ for(const http of [false,true])test('installed Tongxu proof is looked up across 
  t.mock.method(FormalReviews.prototype,'forEntry',(id:string)=>{
    assert.equal(id,'installed');checked++;
    return [{operation,item:release.item,resourcesSettled:true,terminal:{result:{status:'pass'}},
-     request:{candidate,project:{objects:release.plan.objects,demonstrationFixture:false},executionKind:kind,workflowReview:{correctness:{revision:provedRevision,packageSha256:provedRevision===next?nextDigest:initial.identity.packageSha256}},material}}];
+     request:{candidate,project:{objects:release.plan.objects,demonstrationFixture:false,...workTest},executionKind:kind,
+       workflowReview:{correctness:{revision:provedRevision,packageSha256:provedRevision===next?nextDigest:initial.identity.packageSha256}},
+       material,...(linked?{projectWork,projectCombination:combination,projectWorkTest:workTest}:{})}}];
  });
  const catalog=await FormalReviewControls.installedWorkflowCatalog(ref,sources,async()=>live);
  const proof=()=>catalog.workflowReleaseProof(revision,c.H,hash('runtime'));
@@ -85,8 +95,17 @@ for(const http of [false,true])test('installed Tongxu proof is looked up across 
    runtimeFilesSha256:hash('runtime'),buildProofKind:'tsc-complete-modules-v2' as const,emittedModulesSha256:hash('modules'),reproducedRuntimeFilesSha256:hash('runtime'),verifiedAt:new Date().toISOString()};
  const account={id:7,login:'fixture'},repo={id:2,nodeId:'R_2',full_name:business.live.candidate.repository,private:true,archived:false,description:'Business project',
    defaultBranchRef:{name:'main',target:{oid:business.live.candidate.H}},updated_at:runtime.verifiedAt};
+ const install={...repo,id:1,nodeId:projectWork.nodeId,full_name:c.repository,description:'Installed Tongxu',
+   defaultBranchRef:{name:c.targetRef,target:{oid:c.B}}};
+ let installedReads=0;
  const app=await startWorkbench(workbenchPath,runtime,{formalSourceReader:async()=>live,workflowUpstream:async()=>({main,firstMerged:true}),workflowPackage,
-   githubReader:async()=>({query:async op=>({status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repo],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:repo}})})})});
+   githubReader:async()=>({query:async (op,variables)=>{
+     const installation=op==='project'&&variables.id===install.nodeId;
+     if(installation)installedReads++;
+     return {status:200,headers:{},provenance:'gh-http-body',
+       body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repo,install],pageInfo:{hasNextPage:false,endCursor:null}}}}:
+         {account,repository:installation?install:repo}})};
+   }})});
  t.after(()=>app.close());
  const url=new URL(app.url),request=async(route:string,body?:object,expected=200)=>{
    const res=await fetch(url.origin+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'2',
@@ -107,9 +126,34 @@ for(const http of [false,true])test('installed Tongxu proof is looked up across 
  const denied=await request(activate,{checkRequestId:nextRequest,revision:next},503);
  assert.equal(denied.error,'coding_workflow_activation_evidence_required');
  assert.equal((await request('/api/ai-settings/workflow')).activeRevision,revision);
- provedRevision=next;
+ provedRevision=next;linked=true;
+ const noWork=await request(activate,{checkRequestId:nextRequest,revision:next},503);
+ assert.equal(noWork.error,'coding_workflow_activation_evidence_required');
+ // The independent formal record and this stored-work reader are fixtures.
+ // The installation route still has to confirm the real selected repo in
+ // the limited GH protocol and read the exact recorded ordinary test.
+ let workChecks=0;
+ t.mock.method(ProjectWork,'open',async (...args:Parameters<typeof ProjectWork.open>)=>{
+   assert.deepEqual(args[0],business.entry.config);
+   assert.equal(args[6],true);
+   return {
+    storedDeliveryScope(actual:unknown,repository:string){
+      assert.deepEqual(actual,projectWork);assert.equal(repository,c.repository);
+      return {account,repository:{id:install.id,nodeId:install.nodeId,fullName:install.full_name}};
+    },
+    storedDeliveryCheckpoint(actual:ReturnType<typeof scope>,work:unknown,binding:unknown){
+      assert.deepEqual(actual.repository,{id:install.id,nodeId:install.nodeId,fullName:install.full_name,private:install.private,
+        archived:install.archived,description:install.description,defaultBranch:install.defaultBranchRef.name,
+        defaultHead:install.defaultBranchRef.target.oid,updatedAt:install.updated_at,url:'https://github.com/'+install.full_name});
+      assert.deepEqual(work,projectWork);assert.deepEqual(binding,combination);
+      return Object.assign(()=>{workChecks++;},{test:workTest});
+    },
+    async drain(){}
+   } as unknown as ProjectWork;
+ });
  const upgraded=await request(activate,{checkRequestId:nextRequest,revision:next});
  assert.equal(upgraded.previousRevision,revision);assert.equal(upgraded.revision,next);
+ assert.equal(installedReads,1);assert.ok(workChecks>0);
  assert.equal((await request('/api/ai-settings/workflow/engineering_owner')).assembly.revision,next);
  assert.equal((await workflowPackage(revision)).prompt('engineering_owner').sha256,initial.prompt('engineering_owner').sha256);
  const checks=checked;

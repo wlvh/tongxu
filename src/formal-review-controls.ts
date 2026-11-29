@@ -42,6 +42,7 @@ export type FormalSource={candidate:{repository:string;pr:number;H:string;B:stri
 export type FormalSourceReader=(entry:FormalEntry,source:Source)=>Promise<FormalSource>;
 type VerifyCombination=(binding:FormalCombinationBinding,readTest?:boolean,supplement?:PublishedSupplementCheck)=>Promise<(()=>void)&{test?:FormalWorkTest}>;
 type RecoverCombination=(work:FormalProjectWork,candidate:FormalFrozenRequest['candidate'],issue:FormalSource['issue'],testPlanSha256?:string)=>Promise<FormalCombinationBinding|null>;
+type StoredWorkCheck={verify:VerifyCombination;recover:RecoverCombination};
 async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>{
   await sourceTick(source.store);
   const q=await QueueStore.open(source.store);
@@ -105,6 +106,12 @@ export class FormalReviewControls{
   if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('formal_duplicate_entry');return new FormalReviewControls(path,sha256,entries,read,verify,workbenchProject,readPreferences,readWorkInbox,verifyCombination,recoverCombination);
  }
  private entry(id:string){const f=this.entries.find(f=>f.entry.id===id);if(!f)throw new Error('formal_entry_not_selected');return f;}
+ configuredDeliverySources(ordinaryWork:boolean){
+  return this.entries.flatMap(({entry,source})=>{
+   const required=entry.workflowContract==='coding-loop-v2';
+   return required||ordinaryWork?[{entry:entry.id,required,...source}]:[];
+  });
+ }
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
  private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0,criteria=formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination),formalPeer=formalPeerSummary(s.request),controllerActive=this.active.has(s.operation);
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
@@ -145,13 +152,13 @@ export class FormalReviewControls{
   check();
   return {proof,check,operation:source.operation as string};
  }
- private async currentView(q:QueueStore,s:Row){
+ private async currentView(q:QueueStore,s:Row,recover?:RecoverCombination){
   if(s.terminal?.result.status==='pass'&&s.request.previousOperation){
    try{
     if(s.request.historicalWorkRevalidation)await this.verifyHistoricalWork(q,s);
     else if(s.request.projectWorkTest)await verifiedFormalWorkTests(s.request.projectWorkTest,s.request.projectWorkVerification,s.request.candidate.H,
      s.request.material.sourceEvidence?.adoptedProjectSupplements,undefined,s.request.project);
-    else if(formalWorkCriteria(await this.combination(q,s)))throw new Error('formal_project_work_test_capture_changed');
+    else if(formalWorkCriteria(await this.combination(q,s,false,recover)))throw new Error('formal_project_work_test_capture_changed');
    }
    catch{return {...s,terminal:{result:{...s.terminal.result,status:'needs_evidence',recordedStatus:'pass',reason:'formal_project_work_test_capture_changed'}}};}
   }
@@ -174,10 +181,10 @@ export class FormalReviewControls{
    return {...s,projectCriteriaStatus:error instanceof FormalWorkCriteriaChanged?'historical':'unknown'};
   }
  }
- private async checkReviewCriteria(q:QueueStore,s:Row,supplement?:PublishedSupplementCheck){
-  const binding=await this.combination(q,s);
+ private async checkReviewCriteria(q:QueueStore,s:Row,supplement?:PublishedSupplementCheck,work?:StoredWorkCheck){
+  const binding=await this.combination(q,s,false,work?.recover);
   if(!binding)throw new Error('formal_original_project_work_changed');
-  return (await this.checkWorkTest(binding,s.request.project,s.request.projectWorkTest??null,supplement,!!s.request.workflowReview)).check;
+  return (await this.checkWorkTest(binding,s.request.project,s.request.projectWorkTest??null,supplement,!!s.request.workflowReview,work?.verify)).check;
  }
  async hasConfiguredDualReview(store:string,item:string){
   if(!this.entries.some(({entry,source})=>entry.workflowContract==='coding-loop-v2'&&source.store===store&&source.item===item))
@@ -185,11 +192,11 @@ export class FormalReviewControls{
   await this.catalog();
   return true;
  }
- async deliveryWorkCheckpoint(q:QueueStore,operation:string){
+ async deliveryWorkCheckpoint(q:QueueStore,operation:string,work?:StoredWorkCheck){
   await this.catalog();
-  const records=q.formalReviews(),s=await this.currentView(q,records.state(operation)),{source}=this.entry(s.request.entry);
+  const records=q.formalReviews(),s=await this.currentView(q,records.state(operation),work?.recover),{source}=this.entry(s.request.entry);
   if(source.store!==q.directory||s.terminal?.result.status!=='pass')throw new Error('formal_delivery_current_work_source_required');
-  return this.checkReviewCriteria(q,s);
+  return this.checkReviewCriteria(q,s,undefined,work);
  }
  async state(id?:string){
   const entries=id===undefined?this.entries:[this.entry(id)];
@@ -215,7 +222,8 @@ export class FormalReviewControls{
    return {...base,requests:[],problem:error instanceof Error?error.message:'formal_original_state_unavailable'};
   }finally{q?.close();}
  }));}
- async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string,packageSha256?:string):Promise<WorkflowActivationEvidence|null>{
+ async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string,packageSha256?:string,
+   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'])=>StoredWorkCheck):Promise<WorkflowActivationEvidence|null>{
   await this.catalog();
   for(const {entry,source} of this.entries){
    const q=await QueueStore.open(source.store);
@@ -225,7 +233,7 @@ export class FormalReviewControls{
     if(!selected||selected.stopped||selected.request.executionKind!=='native_capture'||selected.request.project.demonstrationFixture||
        selected.request.workflowReview?.correctness.revision!==revision||
        packageSha256!==undefined&&selected.request.workflowReview?.correctness.packageSha256!==packageSha256||!selected.resourcesSettled||
-       (await this.currentView(q,selected)).terminal?.result.status!=='pass')continue;
+       selected.terminal?.result.status!=='pass')continue;
     // An emergency record and its published repair lineage do not qualify as
     // ordinary cross-company release evidence.
     let ancestor:Row|undefined=selected,eligible=true;
@@ -237,8 +245,13 @@ export class FormalReviewControls{
      if(!ancestor){eligible=false;break;}
     }
     if(!eligible)continue;
-    const criteriaStatus=(await this.criteriaView(q,selected)).projectCriteriaStatus;
-    if(criteriaStatus&&criteriaStatus!=='current')continue;
+    const bound=!!(selected.request.projectWork||selected.request.projectCombination||selected.request.projectWorkTest);
+    if(!installedWork||!bound){
+     const current=await this.currentView(q,selected);
+     if(current.terminal?.result.status!=='pass')continue;
+     const criteriaStatus=(await this.criteriaView(q,current)).projectCriteriaStatus;
+     if(criteriaStatus&&criteriaStatus!=='current')continue;
+    }
     const report=q.status().items.find((item:Row)=>item.id===selected.item);
     if(!report?.summary.evidenceComplete||!report.summary.reportId)continue;
     const tree=await git(selected.request.project.objects,['rev-parse',runtimeHead+'^{tree}']);
@@ -252,13 +265,27 @@ export class FormalReviewControls{
        hash(live.issue.body)!==entry.issue.bodySha256)continue;
     const current=records.currentSource(selected.item);
     if(!current.current||current.prerequisites.length)continue;
+    if(bound&&installedWork){
+     try{
+      const work=installedWork(selected.request,live.issue),checked=await this.currentView(q,selected,work.recover);
+      if(checked.terminal?.result.status!=='pass')continue;
+      (await this.checkReviewCriteria(q,checked,undefined,work))();
+     }
+     catch{continue;}
+    }
     return {runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:report.summary.reportId};
    }finally{q.close();}
   }
   return null;
  }
- async forWork(issue:{number:number;bodySha256:string},H:string,criteria?:WorkIntegrationCriteria){
-  const matched:Array<{entry:string;source:string;candidate:FormalSource['candidate'];criteriaSha256?:string}>=[];
+ async resolveWork(issue:{number:number;bodySha256:string},H:string,criteria?:WorkIntegrationCriteria,links:readonly {repository:string;pr:number;H:string;B:string;target:string;current:boolean;scope:unknown}[]=[]){
+  const matches=new Map<string,typeof links[number]>();
+  for(const link of links)if(link.current&&link.H===H)matches.set(canonical([link.repository.toLowerCase(),link.pr,link.H,link.B,link.target,link.scope]),link);
+  if(matches.size>1)return {match:null,problem:'project_work_multiple_current_prs'};
+  if(links.length&&!matches.size)return {match:null,problem:'project_work_pr_link_historical'};
+  const linked=matches.values().next().value;
+  const matched:Array<{entry:string;source:string;candidate:FormalSource['candidate'];criteriaSha256?:string;
+    tested?:{report:string;tree:string}}>=[];
   for(const {entry,source} of this.entries){
    if(entry.issue.number!==issue.number||entry.issue.bodySha256!==issue.bodySha256)continue;
    const q=await QueueStore.open(source.store);
@@ -269,13 +296,18 @@ export class FormalReviewControls{
        item.candidate.H===H&&canonical(item.context.scope)===canonical(configured.context.scope));
     for(const item of items){
      const {repository,pr,B,targetRef}=item.candidate;
+     if(linked&&(repository.toLowerCase()!==linked.repository.toLowerCase()||pr!==linked.pr||B!==linked.B||targetRef!==linked.target))continue;
      const observation=records.currentSource(item.id);
-     if(observation.current&&!observation.prerequisites.length)
-      matched.push({entry:entry.id,source:source.id,candidate:{repository,pr,H,B,target:targetRef},...(criteria?{criteriaSha256:hash(canonical(criteria))}:{})});
+     if(observation.current&&!observation.prerequisites.length&&(!linked||canonical(linked.scope)===canonical(observation.context.scope)))
+      matched.push({entry:entry.id,source:source.id,candidate:{repository,pr,H,B,target:targetRef},...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),
+       ...(item.summary.evidenceComplete&&item.summary.reportId&&item.summary.tree?{tested:{report:item.summary.reportId,tree:item.summary.tree}}:{})});
     }
    }finally{q.close();}
   }
-  return matched.length===1?matched[0]:null;
+  return {match:matched.length===1?matched[0]!:null,problem:matched.length===1?null:matched.length?'project_work_multiple_current_prs':'project_work_formal_source_required'};
+ }
+ async forWork(issue:{number:number;bodySha256:string},H:string,criteria?:WorkIntegrationCriteria){
+  return (await this.resolveWork(issue,H,criteria)).match;
  }
  private async endedRepairSupplement(s:Row,stage:Row,entry:FormalEntry,source:Source,published?:Omit<PublishedRepairPredecessor,'image'>&PublishedFormalPeerEvidence,revalidated?:FormalWorkVerification):Promise<EndedRepairSupplement>{
    const result=s.terminal?.result,report=stage.returned?.result;
@@ -553,7 +585,7 @@ export class FormalReviewControls{
    const q=await QueueStore.open(source.store);
    try{
     const records=q.formalReviews();
-    const requests=records.forEntry(entry.id).reverse();
+    const requests=records.forWorkTarget(entry.id,target).reverse();
     const selected=continuingOperation?requests.findIndex(request=>request.operation===continuingOperation):0;
     if(selected<0)continue;
     if(continuingOperation&&canonical(requests[selected]?.request.projectWork?.target)!==canonical(target))continue;
@@ -642,13 +674,13 @@ export class FormalReviewControls{
   return this.verifyCombination(binding,readTest,supplement);
  }
  private async checkWorkTest(binding:FormalCombinationBinding,
-   independent:Pick<ProjectRequest,'testPlan'|'testPlanSha256'>,expected?:FormalWorkTest|null,supplement?:PublishedSupplementCheck,bindShared=true){
+   independent:Pick<ProjectRequest,'testPlan'|'testPlanSha256'>,expected?:FormalWorkTest|null,supplement?:PublishedSupplementCheck,bindShared=true,verify?:VerifyCombination){
   const criteria=formalWorkCriteria(binding);
   // Identical plans can share the execution, but each registered source
   // must still be identifiable when ordinary requirements are revised.
   const shared=criteria&&criteria.testPlanSha256===independent.testPlanSha256;
   const bind=!!criteria&&(!shared||bindShared);
-  const current=await this.checkCombination(binding,bind,supplement);
+  const current=verify?await verify(binding,bind,supplement):await this.checkCombination(binding,bind,supplement);
   const test=bind?current.test??null:null;
   if(bind&&(!test||test.testPlanSha256!==criteria.testPlanSha256)||
      expected!==undefined&&!(shared&&expected===null)&&canonical(test)!==canonical(expected))
@@ -663,7 +695,7 @@ export class FormalReviewControls{
   check();
   return {test,check:Object.assign(check,test?{workTest:test}:{})};
  }
- private async combination(q:QueueStore,state:Row,retain=false):Promise<FormalCombinationBinding|null|undefined>{
+ private async combination(q:QueueStore,state:Row,retain=false,recover=this.recoverCombination):Promise<FormalCombinationBinding|null|undefined>{
   const request=state.request as FormalFrozenRequest;
   if(request.projectCombination||request.projectCombination===null&&!request.projectWork)return request.projectCombination;
   if(!request.projectWork)return undefined;
@@ -671,7 +703,7 @@ export class FormalReviewControls{
   const saved=state.recoveredProjectCombination!==undefined?state.recoveredProjectCombination:
    retain?records.state(state.operation).recoveredProjectCombination:undefined;
   if(saved)return saved;
-  if(!this.recoverCombination)throw new Error('formal_original_project_work_changed');
+  if(!recover)throw new Error('formal_original_project_work_changed');
   let original=state;
   while(original.request.previousOperation){
    const parent=records.state(original.request.previousOperation);
@@ -685,7 +717,7 @@ export class FormalReviewControls{
   }
   const anchor=original.request as FormalFrozenRequest;
   const binding=original.recoveredProjectCombination??anchor.projectCombination??
-   await this.recoverCombination(request.projectWork,anchor.candidate,anchor.material.issue,anchor.project.testPlanSha256);
+   await recover(request.projectWork,anchor.candidate,anchor.material.issue,anchor.project.testPlanSha256);
   if(binding&&(binding.workId!==request.projectWork.id||binding.H!==anchor.candidate.H||
      binding.issueBodySha256!==hash(request.material.issue.body)||binding.source.repository!==request.candidate.repository||
      binding.source.B!==request.candidate.B||binding.source.target!==request.candidate.target))

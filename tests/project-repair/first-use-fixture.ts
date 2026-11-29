@@ -2290,7 +2290,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const supplementReview=ProjectWork.prototype.supplementReview,begin=IssueImplementationControls.prototype.begin;
      t.mock.method(ProjectWork.prototype,'supplementReview',async function(this:ProjectWork,...args:Parameters<ProjectWork['supplementReview']>){
        if(args[0].text.startsWith('Confirm the existing marker'))return {inputSha256:hash(args[0].text),reviewRun:reviewed.run,requirement:args[0].text,
-         acceptance:['Existing corrected marker is true'],validation:{description:'Check the existing export',script:markerScript},replies:[]};
+         acceptance:['Existing corrected marker is true for clarification '+args[0].text.at(-1)],validation:{description:'Check the existing export',script:markerScript},replies:[]};
        if(args[0].requestId!==laterCompiled)return supplementReview.apply(this,args);
        assert.deepEqual([args[0].H1,args[0].text,args[0].target],[result.H1,laterText,target]);
        return {inputSha256:hash(laterText),reviewRun:reviewed.run,requirement:laterText,acceptance:['The marker is exported.'],
@@ -2320,9 +2320,34 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const notes=[0,1].map(index=>({id:randomUUID(),text:'Confirm the existing marker '+index}));
      const lastNoteId='supplement-'+notes[1]!.id;
      const beforeClarifications=(await readFile(f.trace,'utf8')).split('model-input').length-1;
-     for(const note of notes)assert.equal((await post('/api/project-secretary/supplement',{conversationId,requestId:note.id,target,text:note.text})).status,202);
+     const submitNote=async (note:typeof notes[number])=>assert.equal((await post('/api/project-secretary/supplement',{conversationId,requestId:note.id,target,text:note.text})).status,202);
+     await submitNote(notes[0]!);
      const progress=async()=>(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements;
      await until(progress,rows=>rows.find((row:any)=>row.id===notes[0]!.id)?.original.successful);
+     const explanationRoute='/api/project-work/'+b+'/explain';
+     const compareExplanation=async(n:number)=>{
+       const id='supplement-'+notes[n]!.id,send=await post(explanationRoute,{H:workHead});
+       assert.equal(send.status,202,JSON.stringify(send.value));
+       const detailRead=await until(()=>detail(b),v=>v.explanation?.state==='returned');
+       const result=detailRead.execution.reports.find((r:any)=>r.id===id);
+       const path=join(config.root,'works',b,'version-1','explanation-'+workHead+'-criteria-'+hash(canonical(result.formalCriteria)));
+       const stored=await readFile(join(path,'request.json'));
+       const {material}=JSON.parse(stored.toString());
+       const wire=(await readFile(join(path,'native','stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+       const turns=wire.filter(m=>m.method==='turn/start');
+       assert.equal(turns.length,1);
+       assert.deepEqual(JSON.parse(turns[0].params.input[0].text),{...material,candidateH:workHead});
+       assert.equal(material.goal,result.effectiveRequirements.goal);
+       assert.notEqual(material.goal,detailRead.draft.goal);
+       assert.deepEqual(material.criteria,{requestId:id,requirements:result.effectiveRequirements,testPlanSha256:result.tests.testPlanSha256});
+       assert.equal(material.criteria.requirements.requirementSha256,hash(notes[n]!.text));
+       assert.ok(material.criteria.requirements.acceptance.includes('Existing corrected marker is true for clarification '+n));
+       assert.deepEqual(detailRead.explanation.criteria,material.criteria);
+       assert.ok(material.technicalEvidence.originalValidationFailures.some((failure:any)=>failure.requestId===compiled&&failure.tests.passed===false));
+       return {detailRead,path,stored,material,result};
+     };
+     const firstNoteExplanation=await compareExplanation(0);
+     await submitNote(notes[1]!);
      const clicks=await Promise.all([0,1].map(()=>post('/api/project-secretary/continue-supplements',{target})));
      for(const click of clicks){assert.equal(click.status,202,JSON.stringify(click.value));assert.equal(click.value.originalRequestsRetained,true);}
      const settledNotes=await until(progress,rows=>rows.find((row:any)=>row.id===notes[1]!.id)?.original.successful);
@@ -2333,22 +2358,46 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        assert.deepEqual([outcome.report.decision,outcome.H0,outcome.H1,outcome.coveringCandidate],['no_change',workHead,null,workHead]);
      }
      const afterClarifications=await readFile(f.trace);
-     assert.equal(afterClarifications.toString().split('model-input').length-1,beforeClarifications+2);
+     assert.equal(afterClarifications.toString().split('model-input').length-1,beforeClarifications+3);
      assert.equal((await post('/api/project-secretary/continue-supplements',{target})).status,202);
      assert.deepEqual(await readFile(f.trace),afterClarifications);
-     const explanation=await post('/api/project-work/'+b+'/explain',{H:workHead});assert.equal(explanation.status,202,JSON.stringify(explanation.value));
-     const described=await until(()=>detail(b),value=>value.explanation?.state==='returned');
+     const latestExplanation=await compareExplanation(1),described=latestExplanation.detailRead;
      assert.match(described.explanation.report,/tested download retention/);
      assert.equal(described.explanation.H,workHead);
      assert.equal(described.explanation.workflowRevision,successor.plan.request.workflowPrompt.revision);
-     const latestNoteReport=described.execution.reports.find((r:any)=>r.id===lastNoteId);
-     const clarificationExplanation=join(config.root,'works',b,'version-1','explanation-'+workHead+'-'+hash(lastNoteId).slice(0,32),'request.json');
-     const clarificationEvidence=JSON.parse(await readFile(clarificationExplanation,'utf8')).material.technicalEvidence;
+     const latestNoteReport=latestExplanation.result;
+     const clarificationEvidence=latestExplanation.material.technicalEvidence;
      assert.deepEqual([clarificationEvidence.validationRequest,clarificationEvidence.H1,clarificationEvidence.coveringCandidate],[lastNoteId,null,workHead]);
      assert.deepEqual(clarificationEvidence.tested,projectModelTestResult(latestNoteReport.tests));
      assert.deepEqual(clarificationEvidence.testCandidateBinding,latestNoteReport.testCandidateBinding);
      assert.deepEqual(clarificationEvidence.codeChange,{H0:markerReport.H0,H1:workHead,requestId:laterCompiled});
      assert.equal(clarificationEvidence.diff,markerReport.diff);
+     assert.notEqual(firstNoteExplanation.material.criteria.testPlanSha256,latestExplanation.material.criteria.testPlanSha256);
+     assert.deepEqual(await readFile(join(firstNoteExplanation.path,'request.json')),firstNoteExplanation.stored);
+     assert.ok(described.explanationHistory.some((old:any)=>old.requestId===firstNoteExplanation.result.id&&
+       old.explanation.sessionId===firstNoteExplanation.detailRead.explanation.sessionId));
+     const {storedDeliveryWork}=await import('../../src/formal-delivery-work.js');
+     const {assertFormalTestPlan}=await import('../../src/formal-project-work-tests.js');
+     const boundQueue=await QueueStore.open(cb.store);
+     const ordinary=boundQueue.issueImplementations().state(cb.id,lastNoteId);
+     const workPlan=JSON.parse(await readFile(ordinary.plan.path,'utf8')).project;
+     boundQueue.close();
+     assertFormalTestPlan(workPlan,'fixture_work_plan_changed');
+     const deliveryCheckpoint=(criteria:any)=>storedDeliveryWork({projectWork:{path:configPath,sha256:hash(canonical(config))}},{
+       projectWork:{id:b,account:account.id,repository:repository.id,nodeId:repository.nodeId,target},
+       candidate:{repository:repository.full_name,H:workHead,B:H,target:'main'},
+       project:workPlan,projectWorkTest:{testPlan:workPlan.testPlan,testPlanSha256:workPlan.testPlanSha256,dependencyHash:workPlan.dependencyHash}
+     } as any,described.draft.issue).verify({workId:b,version:described.draft.version,issueBodySha256:described.draft.issue.bodySha256,H:workHead,kind:'direct',
+       source:{repository:repository.full_name,H0:H,H:workHead,B:H,target:'main'},criteria});
+     const currentWorkProof=await deliveryCheckpoint(latestExplanation.material.criteria);
+     assert.equal(currentWorkProof.test?.testPlanSha256,latestExplanation.material.criteria.testPlanSha256);
+     currentWorkProof();
+     await assert.rejects(deliveryCheckpoint(firstNoteExplanation.material.criteria),/formal_project_work_criteria_changed/);
+     await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
+     await get('/api/github/projects');
+     const coldExplanation=await detail(b);
+     assert.deepEqual(coldExplanation.explanation,described.explanation);
+     assert.deepEqual(coldExplanation.explanationHistory,described.explanationHistory);
      const afterExplanation=await readFile(f.trace);
      assert.equal((await post('/api/project-work/'+b+'/explain',{H:workHead})).value.sessionId,described.explanation.sessionId);
      assert.deepEqual(await readFile(f.trace),afterExplanation);
@@ -2695,7 +2744,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.ok(twoRepairs.includes("v.text.includes('value=4')"));
      await writeFile(formal.n.config.codexExecutable,twoRepairs);
      const oldPeer=await readFile(issuePeer!.binary,'utf8');
-     const dualSubject="if(responseKind==='message')output={candidateH:envelope.material.head,reviewedInputSha256:envelope.reviewedInputSha256,verdict:'PASS',report:'Explicit fixture independent minimum Issue review.',findings:[],coverageGaps:[],ownerQuestions:[]};";
+     const dualSubject="if(responseKind==='message')output={candidateH:envelope.material.head??envelope.material.candidate.H,reviewedInputSha256:envelope.reviewedInputSha256??envelope.material.sha256,verdict:'PASS',report:'Explicit fixture independent review.',findings:[],coverageGaps:[],ownerQuestions:[]};";
      const dualPeer="if(responseKind==='message')output=envelope.batch?{candidateH:envelope.material.candidate.H,batchSha256:envelope.batch.sha256,report:'Explicit independent impact evidence',assessments:envelope.batch.findings.map(f=>({id:f.id,decision:'confirmed',report:'Fixture retained the registered evidence',evidence:['test.mjs']}))}:{candidateH:envelope.material.head??envelope.material.candidate.H,reviewedInputSha256:envelope.reviewedInputSha256??envelope.material.sha256,verdict:'PASS',report:'Explicit independent review fixture',findings:[],coverageGaps:[],ownerQuestions:[]};";
      assert.ok(oldPeer.includes(dualSubject));
      await writeFile(issuePeer!.binary,oldPeer.replace(dualSubject,dualPeer));

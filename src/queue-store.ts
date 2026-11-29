@@ -30,7 +30,8 @@ import {RecompositionTestRecords,type RecompositionTestSource} from './recomposi
 import { DatabaseSync } from 'node:sqlite';
 import {withManagedRepairCapture,type ManagedRepairCapture} from './workspace-handoff-originals.js';
 import {repairContinuationContext,type RepairContinuation} from './repair-continuation-contract.js';
-import { lstat, writeFile, chmod } from 'node:fs/promises';
+import { writeFile, chmod } from 'node:fs/promises';
+import {lstatSync,realpathSync} from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hash, privateDirectory } from './snapshot.js';
@@ -54,6 +55,7 @@ import { CoordinationRecords } from './coordination-store.js';
 import {parseCoordinationPlan,coordinationPlanId,type CoordinationPlan} from './coordination-contract.js';
 import { MessageResourceRecords } from './message-resource-store.js';
 import { TaskCandidateLinks } from './task-link-store.js';
+import {assertFormalDeliveryFile,type FormalDeliveryContext} from './formal-delivery-context.js';
 import { observeTaskLinkSource,assertTaskLinkSourceCurrentSync } from './task-link-source.js';
 import { TaskInbox } from './task-inbox.js';
 import {TaskScopeFollowups} from './task-scope-followup-store.js';
@@ -250,8 +252,13 @@ export class QueueStore {
   }
   private static async connect(directory: string, readOnly: boolean): Promise<QueueStore> {
     await privateDirectory(directory, false);
+    return this.connectStored(directory,readOnly);
+  }
+  private static connectStored(directory:string,readOnly:boolean){
+    const stat=lstatSync(directory);
+    if(!stat.isDirectory()||(stat.mode&0o077)||realpathSync(directory)!==directory)throw new Error('invalid_queue_storage');
     for (const name of ['queue.sqlite', 'queue.sqlite-wal', 'queue.sqlite-shm']) {
-      try { const st = await lstat(join(directory, name)); if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || (st.mode & 0o077)) throw new Error('invalid_queue_storage'); }
+      try { const st = lstatSync(join(directory, name)); if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || (st.mode & 0o077)) throw new Error('invalid_queue_storage'); }
       catch (e) { if (name === 'queue.sqlite' || (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     }
     const db = new DatabaseSync(join(directory, 'queue.sqlite'), { readOnly });
@@ -351,7 +358,24 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private taskLinkRecords(transaction:<T>(f:()=>T)=>T){return new TaskCandidateLinks(this.db,transaction,this.taskRecords(),id=>{const item=this.item(id);if(parse(item,'candidate').kind==='development-task')throw new Error('task_link_requires_individual_pr_candidate');const packet=this.packet(item.current_packet),e=this.packetEvidence(packet);return {...this.authorityItem(id),manifestSha256:packet.manifest_hash,verificationSha256:packet.report_hash,collection:e.manifest,verification:e.report};});}
   async refreshTaskLinkSource(id:string){this.taskLinks().configuration();const p=this.tasks().definition(id),source=await observeTaskLinkSource(p);this.transaction(()=>{this.taskRecords().observe(p,source.observation);this.taskLinkRecords(fn=>fn()).observe(source);});return source;}
   formalReviews(){return this.formalReviewRecords(fn=>this.transaction(fn));}
-  formalDeliveryReview(item:string,packet:number,executionKind:string){
+  formalDeliveryAnchor(item:string){
+    const c=parse(this.item(item),'candidate');
+    if(c.kind==='development-task'||!Number.isSafeInteger(c.pr))throw new Error('formal_delivery_source_unavailable');
+    return {repository:c.repository as string,pr:c.pr as number};
+  }
+  formalDeliveryContexts(){
+    return (this.db.prepare("SELECT value FROM meta WHERE key LIKE 'formal-delivery-context:%'").all() as Row[])
+      .map(row=>JSON.parse(this.blob(row.value).toString()) as FormalDeliveryContext);
+  }
+  registerFormalDeliveryContext(context:FormalDeliveryContext){
+    return this.transaction(()=>{
+      const bytes=Buffer.from(canonical(context)),sha=hash(bytes);
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);
+      this.db.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value')
+        .run('formal-delivery-context:'+hash(context.plan.path),sha);
+    });
+  }
+  private localFormalDeliveryReview(item:string,packet:number,executionKind:string){
     const read=()=>{
       if(!this.db.prepare("SELECT 1 FROM events WHERE kind='formal_review_registered' LIMIT 1").get())return null;
       const source=this.authorityItem(item);
@@ -361,6 +385,84 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return this.formalReviewRecords(fn=>fn()).deliveryReview(source,packet,executionKind,composition?currentMembers(composition):[]);
     };
     return this.db.isTransaction?read():this.transaction(read);
+  }
+  formalDeliveryReview(item:string,packet:number,executionKind:string):import('./formal-review-store.js').FormalDeliveryReview|null{
+    return this.db.isTransaction?this.checkedFormalDeliveryReview(item,packet,executionKind):
+      this.transaction(()=>this.checkedFormalDeliveryReview(item,packet,executionKind));
+  }
+  private checkedFormalDeliveryReview(item:string,packet:number,executionKind:string):import('./formal-review-store.js').FormalDeliveryReview|null{
+    const local=this.localFormalDeliveryReview(item,packet,executionKind);
+    const candidate=parse(this.item(item),'candidate');
+    if(candidate.kind==='development-task')return local;
+    const contexts=this.formalDeliveryContexts();
+    if(!contexts.length)return local;
+    const matches=new Map<string,{source:FormalDeliveryContext['sources'][number];context:FormalDeliveryContext}>();
+    for(const context of contexts)for(const source of context.sources){
+      if(source.repository.toLowerCase()!==candidate.repository.toLowerCase()||source.pr!==candidate.pr)continue;
+      const key=canonical(source),old=matches.get(key)?.context;
+      if(old&&canonical([old.catalog,old.projectWork??null,old.implementation??null])!==
+         canonical([context.catalog,context.projectWork??null,context.implementation??null]))
+        throw new Error('formal_delivery_source_ambiguous');
+      matches.set(key,{source,context});
+    }
+    if(contexts.some(context=>context.unresolved))throw new Error('formal_delivery_source_unavailable');
+    if(!matches.size)return local;
+    if(matches.size!==1)throw new Error('formal_delivery_source_ambiguous');
+    const {source,context}=matches.values().next().value!;
+    assertFormalDeliveryFile(context.plan);
+    assertFormalDeliveryFile(context.catalog);
+    if(source.store===this.directory){
+      if(!local){
+        if(!source.required)return null;
+        throw new Error('formal_delivery_review_required');
+      }
+      if(local.request.entry!==source.entry)throw new Error('formal_delivery_source_changed');
+      return {...local,origin:{store:source.store,item,context}};
+    }
+    if(local)throw new Error('formal_delivery_source_ambiguous');
+    const current=this.authorityItem(item),c=current.candidate;
+    if(current.packet!==packet||current.subjectSha256!==null||!current.current||!current.evidenceComplete||current.prerequisites.length)
+      throw new Error('formal_delivery_review_required');
+    let other:QueueStore;
+    try{other=QueueStore.connectStored(source.store,true);}
+    catch{throw new Error('formal_delivery_source_unavailable');}
+    try{
+      other.db.exec('BEGIN');
+      const anchor=other.formalDeliveryAnchor(source.item);
+      if(anchor.repository.toLowerCase()!==source.repository.toLowerCase()||anchor.pr!==source.pr)
+        throw new Error('formal_delivery_source_changed');
+      const records=other.formalReviewRecords(fn=>fn());
+      if(!source.required&&!records.hasDualDeliveryReview(c))return null;
+      const matching=(other.db.prepare(`SELECT id FROM items WHERE
+        lower(json_extract(candidate,'$.repository'))=? AND json_extract(candidate,'$.pr')=?
+        AND json_extract(candidate,'$.H')=? AND json_extract(candidate,'$.B')=? AND json_extract(candidate,'$.targetRef')=?
+        AND json_extract(context,'$.scope.id')=?`)
+        .all(c.repository.toLowerCase(),c.pr,c.H,c.B,c.targetRef,current.context.scope.id) as Row[])
+        .map(row=>other.authorityItem(row.id)).filter(value=>canonical(value.context.scope)===canonical(current.context.scope));
+      if(matching.length!==1)throw new Error('formal_delivery_review_required');
+      const selected=matching[0]!;
+      // The other queue supplies the review only. This queue still owns
+      // the receiving/merging decision, its scope, and separate grants.
+      const proof=records.deliveryReview(selected,selected.packet,executionKind,[]);
+      if(!proof||proof.request.entry!==source.entry)throw new Error('formal_delivery_review_required');
+      const originAuthority=new AuthorityRecords(other.db,fn=>fn(),id=>other.authorityItem(id)),
+        deliveryAuthority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id)),
+        originProfile=originAuthority.configuration().profile,deliveryProfile=deliveryAuthority.configuration().profile,
+        adoption=deliveryAuthority.forScope(current.context.scope.id,{item,target:c.targetRef}).currentAdoption;
+      if(!adoption||originProfile.ownerId!==deliveryProfile.ownerId||originProfile.issue!==deliveryProfile.issue||
+         originProfile.executionKind!==deliveryProfile.executionKind)
+        throw new Error('formal_delivery_reception_scope_changed');
+      const approved=deliveryAuthority.inspectRecordedDecision(adoption).proposal, reviewed=proof.request.material.adoptedScope.proposal;
+      if(approved.kind!=='adopt_scope'||approved.scopeId!==reviewed.scopeId||approved.scopeVersion!==reviewed.scopeVersion||
+         canonical(approved.body)!==canonical(reviewed.body))
+        throw new Error('formal_delivery_reception_scope_changed');
+      return {request:proof.request,reference:{...proof.reference,adoption,packet,
+        sourceSha256:hash(canonical([source.store,selected.item,selected.packet,proof.reference.adoption]))},
+        origin:{store:source.store,item:selected.item,context}};
+    }catch(error){
+      if(error instanceof Error&&/^formal_delivery_[a-z_]+$/.test(error.message))throw error;
+      throw new Error('formal_delivery_source_unavailable',{cause:error});
+    }finally{if(other.db.isTransaction)other.db.exec('ROLLBACK');other.close();}
   }
   closeFormalReviewForSourceChange(id:string,sequence:number,observation:import('./event-source.js').EventSourceObservation,expectedMaterialSha256:string){
     return this.transaction(()=>{
@@ -1097,7 +1199,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         const received=r.receiver.formalReview;
         if(original?.adoption!==formal.reference.adoption||original?.binding?.packet!==op.packet||
            (received?received.materialSha256!==formal.reference.materialSha256||
-             received.requirementsSha256!==formal.reference.requirementsSha256:
+             received.requirementsSha256!==formal.reference.requirementsSha256||
+             received.sourceSha256!==undefined&&received.sourceSha256!==formal.reference.sourceSha256:
              formal.request.projectWork||formal.request.projectCombination))
           throw new Error('formal_delivery_reception_scope_changed');
       }

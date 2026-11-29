@@ -24,8 +24,13 @@ export type ProjectDevelopment={work:string;version:number;issue:number;expiresA
 /** Only preparation/settings and references live here. Execution, authority,
  * resource and report facts continue to belong to their existing queue. */
 export class ProjectWorkStore{
-  private constructor(private db:DatabaseSync){}
-  static async open(root:string){
+  private constructor(private db:DatabaseSync,private path:string){}
+  static async open(root:string,readOnly=false){
+    if(readOnly){
+      const path=join(root,'preparations.sqlite');
+      await regular(path,64*1024*1024);
+      return new ProjectWorkStore(new DatabaseSync(path,{readOnly:true}),path);
+    }
     await privateDirectory(root,!await exists(root));const path=join(root,'preparations.sqlite');
     try{await writeFile(path,'',{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST')throw e;}
     await regular(path,64*1024*1024);const db=new DatabaseSync(path);
@@ -47,7 +52,18 @@ export class ProjectWorkStore{
       db.exec('CREATE UNIQUE INDEX IF NOT EXISTS project_open_issue_publication ON issue_proposal_publications(project) WHERE issue IS NULL AND abandoned_at IS NULL; DROP INDEX IF EXISTS project_pending_issue_publication; COMMIT');
     }catch(error){db.exec('ROLLBACK');db.close();throw error;}
     db.exec('CREATE INDEX IF NOT EXISTS issue_proposals_body ON issue_proposals(project,body_sha256)');
-    return new ProjectWorkStore(db);
+    return new ProjectWorkStore(db,path);
+  }
+  deliveryCheckpoint(scope:ProjectChatScope,id:string){
+    const project=workProjectKey(scope),read=(db:DatabaseSync)=>
+      db.prepare('SELECT revision,body FROM drafts WHERE id=? AND project=?').get(id,project);
+    const expected=read(this.db);
+    if(!expected)throw new Error('formal_original_project_work_changed');
+    return ()=>{
+      const db=new DatabaseSync(this.path,{readOnly:true});
+      try{if(canonical(read(db))!==canonical(expected))throw new Error('formal_original_project_work_changed');}
+      finally{db.close();}
+    };
   }
   issueProposal(scope:ProjectChatScope,id?:string){
     const project=workProjectKey(scope);
