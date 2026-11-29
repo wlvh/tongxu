@@ -18,7 +18,7 @@ import {readEventSource,eventMaterialHash,type EventSourceObservation} from './e
 import {resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {assemblePromptSet} from './role-prompts.js';
-import {captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationEvidence} from './ai-settings.js';
+import {captureFormalReviewAI,captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationEvidence} from './ai-settings.js';
 import {currentReviewPageQueue,formalReviewMaterial} from './formal-review-material.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {runDualFormalReviewRound} from './formal-dual-review.js';
@@ -32,7 +32,7 @@ import {conflictingFormalRepair} from './formal-review-store.js';
 import {readFailedValidationTests} from './implementation-validation.js';
 import {bindProjectTestToCandidate,projectModelTestResult} from './project-repair.js';
 import {assertFormalTestPlan,checkFormalWorkTests,needsFormalWorkTest,verifiedFormalWorkTests,type FormalWorkTest} from './formal-project-work-tests.js';
-import {captureFormalReviewAI,closedFormalCodexPeer,formalPeerNative,formalPeerSelection,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
+import {closedFormalCodexPeer,formalPeerNative,formalPeerSelection,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 type Row=Record<string,any>;
 type Source={id:string;store:string;item:string};
 export type PublishedHandoffLocation={store:string;entry:string};
@@ -148,7 +148,8 @@ export class FormalReviewControls{
     if(entry.workflowContract&&this.readPreferences)try{
      const snapshot=this.readPreferences();
      const aiSelections=withAIPreferences(snapshot,()=>captureFormalReviewAI(snapshot.scope.repository.fullName));
-     if(selectFormalPeerMode(aiSelections.verifier_impact))nextFormalPeer=formalPeerSelection(aiSelections.verifier_impact);
+     const peer=aiSelections.verifier_impact;
+     if(peer&&selectFormalPeerMode(peer))nextFormalPeer=formalPeerSelection(peer);
     }catch{/* The authoritative prepare reports any unavailable selection. */}
    const verifiers=all.filter(s=>s.request.candidateMaterialOnly&&
      parents.some(parent=>parent.operation===s.request.previousOperation)&&(s.holdsTarget||s.terminal?.result.status==='closed_unstarted'));

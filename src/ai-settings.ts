@@ -1,4 +1,5 @@
 import {aiPrograms,additionalPrograms,isAdditionalProgram,type AIProgram} from './ai-programs.js';
+import {formalSeatPrompt,sameCompanyCodex} from './formal-peer-policy.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {DatabaseSync} from 'node:sqlite';
 import {mkdir,writeFile} from 'node:fs/promises';
@@ -113,7 +114,9 @@ export class AISettings{
     if(role==='formal_peer'){
       const revision=scope?this.adoptedWorkflow(scope)?.revision:undefined;
       const assembly=(await this.workflowPackage(revision??firstCodingWorkflowRevision)).prompt('pr_review_impact');
-      return {role,assembly,meaning:'项目工作流的影响审查提示。每次正式审核把实际工作流版本、提示和模型选择保存在该轮原件中。',modelInputs:0};
+      const selected=scope?this.snapshot(scope).roles.formal_peer:undefined;
+      const effectiveSystem=formalSeatPrompt(assembly.system,selected?.tool==='codex'?sameCompanyCodex:undefined);
+      return {role,assembly,effectiveSystem,meaning:'按已保存的第二席设置预览项目工作流的影响审查提示。每次正式审核把实际工作流版本、提示和模型选择保存在该轮原件中。',modelInputs:0};
     }
     if(!aiRoles.some(r=>r.id===role))throw new Error('ai_role_not_found');return {role,assembly:await assembleRolePrompt(role as Exclude<AIRole,'formal_peer'>),meaning:'当前公共边界、角色与固定上游提示全文。每次实际执行还会加入该任务的材料、工具和输出要求，并随原运行保存；此处不是某次历史运行的完整输入。',modelInputs:0};}
   private workflowCheck(scope:AISettingsScope,request?:string){

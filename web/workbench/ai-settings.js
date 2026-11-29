@@ -36,7 +36,7 @@ function aiChoicePreview(role,draft,value,dirty){
 }
 async function openAIRolePrompt(role){
   const nonce=++reportNonce;$('report-title').textContent=role.name+' · 角色提示词';$('report-meta').textContent='读取当前角色政策…';$('report-body').textContent='';$('report-raw').textContent='';$('report-original').hidden=true;$('report-original').open=false;showWorkbenchReport();
-  try{const result=await api('/api/ai-settings/prompts/'+role.id);if(nonce!==reportNonce||!$('report-dialog').open)return;$('report-meta').textContent=result.meaning;$('report-body').textContent=result.assembly.system;}
+  try{const result=await api('/api/ai-settings/prompts/'+role.id);if(nonce!==reportNonce||!$('report-dialog').open)return;$('report-meta').textContent=result.meaning;$('report-body').textContent=result.effectiveSystem??result.assembly.system;}
   catch(e){if(nonce===reportNonce)$('report-body').textContent='提示词读取未完成：'+aiError(e);}
 }
 const workflowCheckReasons={

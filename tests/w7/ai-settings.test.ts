@@ -306,6 +306,7 @@ test('formal peer has a project-scoped override, explicit revert and an independ
   assert.equal(settings.snapshot(scope(2)).roles.formal_peer,undefined);
   const prompt=await settings.prompt('formal_peer',scope());
   const workflow=await readCodingWorkflowRevision(firstCodingWorkflowRevision);
+  assert.ok('effectiveSystem' in prompt&&prompt.effectiveSystem?.includes('临时应急 · 同公司不同提示'));
   assert.equal(prompt.assembly.sha256,workflow.prompt('pr_review_impact').sha256);
   assert.notEqual(prompt.assembly.sha256,workflow.prompt('pr_review_correctness').sha256);
   await settings.close();settings=await AISettings.open(config,probe);

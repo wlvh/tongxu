@@ -168,7 +168,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         codexPeer=host.dual.codexPeer=await BoundedCodexSession.start({
           ...selectedProviderOptions(selected,'codex',config.codexExecutable),
           directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
-          scopeSource:config.scopeSource,disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:[],
+          scopeSource:config.scopeSource,disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
           timeoutMs:config.timeoutMs,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
           beforeTurn:()=>host.refresh(stageForPeer()),beforeSendSync:()=>host.assertCombinationCurrent(),
           dispatchGate:effect=>host.submit(stageForPeer(),effect)

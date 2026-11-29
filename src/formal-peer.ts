@@ -1,5 +1,6 @@
 import {join} from 'node:path';
-import * as settings from './ai-settings.js';
+import {sameCompanyCodex,formalPeerLabel,type FormalPeerMode,type FormalPeerSystems} from './formal-peer-policy.js';
+export {sameCompanyCodex,formalPeerLabel,formalSeatPrompt,type FormalPeerMode,type FormalPeerSystems} from './formal-peer-policy.js';
 import {capturedCodexModels,checkCodexSelected} from './ai-execution.js';
 import {validateModelChoice,type AIModelChoice} from './ai-catalog.js';
 import {canonical} from './comparison.js';
@@ -11,21 +12,6 @@ import type {FormalStage,FormalReviews} from './formal-review-store.js';
 type Row=Record<string,any>;
 type PeerRequest={peerMode?:FormalPeerMode;aiSelections?:Row;workflowReview?:{impact:{system:string};correctness:{system:string}};
   effectiveSystems?:FormalPeerSystems};
-export const sameCompanyCodex='same_company_codex';
-export type FormalPeerMode=typeof sameCompanyCodex;
-export type FormalPeerSystems={correctness:string;peer:string};
-export const formalPeerLabel='临时应急 · 同公司不同提示';
-
-// The settings integration exports the authoritative selector. Until that
-// change is present, use the same scoped preferences and override precedence.
-export function captureFormalReviewAI(repository:string):Row{
-  const selector=(settings as typeof settings&{captureFormalReviewAI?:(repository:string)=>Row}).captureFormalReviewAI;
-  if(selector)return selector(repository);
-  const role='formal_peer' as settings.AIRole;
-  const overrides=settings.captureRoleAI([role],repository);
-  const original=settings.captureRoleAI(overrides[role]?['reviewer','verifier_fact']:['reviewer','verifier_fact','verifier_impact'],repository);
-  return overrides[role]?{...original,verifier_impact:overrides[role]}:original;
-}
 export function selectFormalPeerMode(choice:Row|undefined):FormalPeerMode|undefined{
   if(choice?.tool==='kimi')return undefined;
   if(choice?.tool==='codex'&&choice.role==='formal_peer'){
@@ -43,10 +29,6 @@ export function formalPeerSummary(request:PeerRequest){
   if(request.peerMode!==sameCompanyCodex||!request.workflowReview||!choice||selectFormalPeerMode(choice)!==sameCompanyCodex)
     throw new Error('formal_peer_selection_invalid');
   return formalPeerSelection({model:choice.model,effort:choice.effort});
-}
-export function formalSeatPrompt(system:string,mode?:FormalPeerMode){
-  if(!mode)return system;
-  return 'CONTROLLING MODE FOR THIS ROUND: Temporary contingency · same company, distinct prompts (临时应急 · 同公司不同提示). Both seats in this round are OpenAI. Any instructions below referring to two different companies, a Moonshot seat, or cross-company publication eligibility are superseded for this round alone. Preserve each seat’s independent work, role, evidence, and original session. Identify conclusions as same-company contingency evidence.\n\n'+system;
 }
 export function formalPeerNative(request:PeerRequest,native:Row|undefined){
   const choice=formalPeerSummary(request);
