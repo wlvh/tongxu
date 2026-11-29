@@ -205,7 +205,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       }));
     }:undefined;
     const formal=plan.formalReview?await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,p.sources,selectedSources,dependencies?.formalSourceReader,verify,project,readPreferences,readInbox,
-      scope&&p.projectWork?async binding=>(await openProjectWork()).checkFormalCombination(scope,binding):undefined,
+      scope&&p.projectWork?async (binding,readTest)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest):undefined,
       scope&&p.projectWork?async (...args)=>(await openProjectWork()).recoverFormalCombination(scope,...args):undefined):null;
     return {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions};
   };
@@ -538,7 +538,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             if(ref&&result.integrationValidation?.state==='tested'){
               const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
               const original=result.formalCriteria?await formal.forWork(result.draft.issue,result.integrationValidation.H,result.formalCriteria):null;
-              if(original?.canPrepare!==false&&original?.candidate.B===result.integrationValidation.B&&original.candidate.target===result.integrationValidation.target)
+              if(original?.candidate.B===result.integrationValidation.B&&original.candidate.target===result.integrationValidation.target)
                 throw new Error('project_work_integration_use_original_review');
             }
           }
@@ -667,7 +667,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             workflowRevision=work.draft.preparation?.workflowPrompt?.revision;
             projectCombination=project.formalReviewBinding(work,expected);
             const binding=projectCombination?await formal.forWork(work.draft.issue,expected.H,projectCombination.criteria):null;
-            if(!binding||binding.canPrepare===false||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(expected))
+            if(!binding||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(expected))
               throw new Error('formal_candidate_or_requirements_changed');
             if(p.projectSecretary){
               const targets=await(await openImplementation(selection)).supplementTargets();

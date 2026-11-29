@@ -280,7 +280,7 @@ function renderProjectWork(){
           section.append(el('p','组合提交 '+validation.H+' 通过本工作登记的测试。','small'));
           const review=d.detail.integrationFormalWork;
           if(review)section.append(formalReviewPanel(review.source,review));
-          if(!review||review.canPrepare===false){
+          if(!review){
             const localReview=d.detail.integrationReview;
             if(localReview?.state==='returned'){
               section.append(el('p',localReview.recordedApproved?'旧审查报告已保留，缺少完整的材料请求交付证明。':

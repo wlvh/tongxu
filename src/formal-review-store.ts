@@ -97,7 +97,10 @@ export class FormalReviews{
     const binding=request.projectCombination as FormalCombinationBinding|undefined;
     const criteria=binding?.criteria;
     if(!criteria||request.candidateMaterialOnly)return;
-    if(criteria.requirements.requirementSha256!==hash(request.material.issue.body)&&criteria.testPlanSha256!==request.project.testPlanSha256||
+    const needsWorkTest=criteria.requirements.requirementSha256!==hash(request.material.issue.body)&&
+      criteria.testPlanSha256!==request.project.testPlanSha256;
+    if(needsWorkTest&&request.projectWorkTest?.testPlanSha256!==criteria.testPlanSha256||
+       !needsWorkTest&&request.projectWorkTest||
        canonical(criteria)!==canonical(request.material.sourceEvidence?.projectWorkCriteria))
       throw new Error('formal_requirements_binding_invalid');
     const previous=this.db.prepare('SELECT id,status,result,target FROM operations WHERE packet=?').get(packetId) as Row|undefined;

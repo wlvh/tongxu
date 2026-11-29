@@ -60,7 +60,7 @@ async function selectMaterialView(workspace:string,p:ProjectContract,mutate:(arg
   await mkdir(join(workspace,'.git','info'),{recursive:true,mode:0o700});
   await writeFile(join(workspace,'.git','info','sparse-checkout'),selected.map(path=>'/'+path).join('\n')+'\n',{flag:'wx',mode:0o600});
 }
-export async function projectTestPlan(p: ProjectContract) {
+export async function projectTestPlan(p: Pick<ProjectContract,'testPlan'|'testPlanSha256'|'generatedDirectories'|'dependencyHash'>) {
   const bytes = await regular(p.testPlan);
   if (hash(bytes) !== p.testPlanSha256) throw new Error('project_test_plan_changed');
   const plan = parsePlan(JSON.parse(bytes.toString()));
