@@ -24,6 +24,7 @@ const reason=(e:unknown)=>e instanceof Error&&/^[a-z0-9_:,-]+$/.test(e.message)?
 const alive=(pid:number)=>{try{process.kill(pid,0);return true;}catch(e:any){return e.code!=='ESRCH';}};
 const activePhase=(phase:string)=>['registered','running','unknown'].includes(phase);
 export type SupplementTarget={source:string;requestId:string;task:string;operation:string};
+export type SupplementGroup={id:string;anchor:string|null;text:string;members:Array<{id:string;target:SupplementTarget}>};
 export type RepairInboxItem={requestId:string;originalRequestId:string;text:string;receivedAt:string};
 export type PublishedRepairStep={
   operation:string;round:number;previousH:string;H:string;publicationSha256:string;fixSha256:string;
@@ -31,7 +32,7 @@ export type PublishedRepairStep={
 export type PublishedRepairPredecessor={
   previousH:string;workspace:string;reviewOperation:string;reviewMaterialSha256:string;requirementsSha256:string;
   publicationSha256:string;fixSha256:string;testPlans:Array<{path:string;sha256:string}>;protectedPaths:string[];image:string;
-  contract:string;revisions:Array<{requirement:string;acceptance:string[]}>;ancestors?:PublishedRepairStep[];
+  contract:string;revisions:Array<{requirement:string;acceptance:string[];shared?:{receiptId:string;sha256:string;requirement:string}}>;ancestors?:PublishedRepairStep[];
   ordinaryReplacements?:import('./project-work-contract.js').ValidationReplacement[];
 };
 export type EndedRepairSupplement={operation:string;round:number;H:string;sessionId:string;report:Row;published?:PublishedRepairPredecessor};
@@ -39,7 +40,13 @@ export function repairPredecessorMatches(repair:EndedRepairSupplement,H:unknown)
   const {published}=repair;
   return (published?.previousH??repair.H)===H||published?.ancestors?.some(step=>step.previousH===H)===true;
 }
-export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<Array<SupplementTarget&{title:string}>>;read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>};
+export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<Array<SupplementTarget&{title:string}>>;read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
+  group?:{
+    state(scope:ProjectChatScope,group:SupplementGroup,results:Row[]):Promise<Row>;
+    review(scope:ProjectChatScope,group:SupplementGroup,anchor:SupplementGroup['members'][number],claim:()=>SupplementGroup,check:()=>void,revise?:string):Promise<Row>;
+    verify(scope:ProjectChatScope,group:SupplementGroup,results:Row[],check:()=>void):Promise<Row>;
+  };
+};
 export type ProjectWorkLink={requestId:string;linked:boolean};
 export type ProjectWorkRequest={origin:ProjectWorkOrigin;original:ProjectWorkLink|null};
 export type ProjectWorkConsumer={options(scope:ProjectChatScope):Promise<Array<ProjectWorkTarget&{title:string}>>;coordinate(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest,checkpoint:(link?:ProjectWorkLink)=>void):Promise<ProjectWorkLink>;read(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row|null>;cancel(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row>;stop(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row>};
@@ -68,6 +75,12 @@ export class ProjectChat{
       CREATE TABLE IF NOT EXISTS task_supplement_repair_inboxes(operation TEXT NOT NULL,round INTEGER NOT NULL,target TEXT NOT NULL,requests TEXT NOT NULL,PRIMARY KEY(operation,round));
       CREATE TABLE IF NOT EXISTS task_work_requests(id TEXT PRIMARY KEY REFERENCES messages(id),target TEXT NOT NULL,original_request TEXT,linked INTEGER NOT NULL DEFAULT 0,coordinated INTEGER NOT NULL DEFAULT 0,cancel_requested INTEGER NOT NULL DEFAULT 0,problem TEXT);
       CREATE INDEX IF NOT EXISTS messages_conversation ON messages(conversation,created_at,id);`);
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      if(!(db.prepare('PRAGMA table_info(task_supplement_groups)').all() as Row[]).some(column=>column.name==='coordination'))
+        db.exec('ALTER TABLE task_supplement_groups ADD COLUMN coordination TEXT');
+      db.exec('COMMIT');
+    }catch(error){db.exec('ROLLBACK');db.close();throw error;}
     return new ProjectChat(structuredClone(config),db,read,verify,supplements,work);
   }
   private transaction<T>(fn:()=>T){this.db.exec('BEGIN IMMEDIATE');try{const value=fn();this.db.exec('COMMIT');return value;}catch(e){this.db.exec('ROLLBACK');throw e;}}
@@ -173,7 +186,17 @@ export class ProjectChat{
   async conversation(scope:ProjectChatScope,id:string){
     const c=this.conversationRow(scope,id);for(const row of this.rows(id))await this.recover(row);
     const messages=[];for(const r of this.rows(id)){let answer=r.report,receipt=r.receipt?JSON.parse(r.receipt):null,status=r.phase,problem=r.problem;if(status==='completed')try{const checked=await this.verified(r.id);if(checked.report!==answer||canonical(checked.receipt)!==canonical(receipt))throw new Error('project_chat_saved_answer_changed');}catch(e){answer=null;receipt=null;status='unavailable';problem=reason(e);}messages.push({id:r.id,parent:r.parent,question:r.question,status,createdAt:r.created_at,finishedAt:r.finished_at,problem,answer,receipt,active:activePhase(r.phase)&&!!(this.active.has(r.id)||r.phase!=='unknown'&&r.pid&&alive(r.pid)),owned:this.active.has(r.id)});}
-    return {id:c.id,title:c.title,project:scope.repository,messages,supplements:await this.supplementState(scope,id),workRequests:await this.workState(scope,id),newModelInputs:0,continuation:'saved_history_in_new_native_context'};
+    const supplements=await this.supplementState(scope,id);
+    const sharedSupplements=this.supplements?.group?await Promise.all((this.db.prepare('SELECT id FROM task_supplement_groups WHERE conversation=? AND coordination IS NOT NULL').all(id) as Row[])
+      .map(async row=>{
+        try{
+          const group=this.supplementGroup(scope,row.id)!;
+          const members=supplements.filter(receipt=>receipt.originalRequestId===group.id);
+          return {id:group.id,anchor:group.anchor,members:group.members,
+            ...(members.some(receipt=>receipt.cancelled)?{state:'cancelled'}:await this.supplements!.group!.state(scope,group,members))};
+        }catch(error){return {id:row.id,state:'pending_or_unknown',reason:reason(error)};}
+      })):[];
+    return {id:c.id,title:c.title,project:scope.repository,messages,supplements,...(sharedSupplements.length?{sharedSupplements}:{}),workRequests:await this.workState(scope,id),newModelInputs:0,continuation:'saved_history_in_new_native_context'};
   }
   async begin(scope:ProjectChatScope,body:unknown){
     if(!this.accepting)throw new Error('project_chat_closing');const b=structuredClone(body) as Row;
@@ -192,7 +215,6 @@ export class ProjectChat{
       if(!this.accepting)throw new Error('project_chat_closing');
       const same=duplicate();if(same)return same;
       const queued=!!(this.projectMessages(scope,'active').length||this.projectMessages(scope,'queued').length);
-      if(queued&&b.workTarget)throw new Error('project_chat_reply_pending');
       this.ensureConversation(scope,b.conversationId,b.question);
       const history=this.rows(b.conversationId);
       if((history.at(-1)?.id??null)!==b.parent)throw new Error('project_chat_parent_changed');
@@ -252,13 +274,22 @@ export class ProjectChat{
   private workRequest(row:Row,intent:Row):ProjectWorkRequest{return {origin:{kind:'project_secretary_work_request',conversationId:row.conversation,requestId:row.id,text:row.question},original:intent.original_request?{requestId:intent.original_request,linked:!!intent.linked}:null};}
   private async workOptions(scope:ProjectChatScope){try{return {available:!!this.work,options:this.work?await this.work.options(scope):[],reason:this.work?null:'project_work_not_configured'};}catch(e){return {available:false,options:[],reason:reason(e)};}}
   private async workState(scope:ProjectChatScope,conversation:string){
-    const rows=this.db.prepare('SELECT w.*,m.question,m.conversation FROM task_work_requests w JOIN messages m ON m.id=w.id WHERE m.conversation=? ORDER BY m.rowid').all(conversation) as Row[];
-    return Promise.all(rows.map(async r=>{let original:Row|null=null,problem=r.problem;try{if(this.work)original=await this.work.read(scope,JSON.parse(r.target),this.workRequest(r,r));}catch(e){problem=problem??reason(e);}return {id:r.id,text:r.question,target:JSON.parse(r.target),originalRequestId:original?.id??null,linkedExisting:!!original&&!!r.linked,newTextDeliveredToExisting:false,coordinated:!!original,cancelRequested:!!r.cancel_requested,problem,original,receivedIsNotDelivered:true};}));
+    const rows=this.db.prepare('SELECT w.*,m.question,m.conversation,m.phase,m.problem AS secretary_problem FROM task_work_requests w JOIN messages m ON m.id=w.id WHERE m.conversation=? ORDER BY m.rowid').all(conversation) as Row[];
+    return Promise.all(rows.map(async r=>{let original:Row|null=null,problem=r.problem;try{if(this.work)original=await this.work.read(scope,JSON.parse(r.target),this.workRequest(r,r));}catch(e){problem=problem??reason(e);}return {id:r.id,text:r.question,target:JSON.parse(r.target),originalRequestId:original?.id??null,linkedExisting:!!original&&!!r.linked,newTextDeliveredToExisting:false,coordinated:!!original,cancelRequested:!!r.cancel_requested,problem,original,
+      ...(this.workWaiting(r.phase,r.secretary_problem)?{secretaryStatus:r.phase}:{}),receivedIsNotDelivered:true};}));
   }
+  private workWaiting(phase:string,problem:string|null){return phase==='queued'||phase==='unknown'||problem==='project_chat_queued_cancelled';}
   async coordinateWork(scope:ProjectChatScope,id:string,checkActive:()=>void=()=>{}){
     if(!chatId(id)||!this.work||!this.accepting)throw new Error('project_work_not_configured');const row=this.db.prepare('SELECT * FROM messages WHERE id=?').get(id) as Row|undefined,intent=this.workRow(id);
     if(!row||!intent)throw new Error('project_work_request_required');this.conversationRow(scope,row.conversation);const target=JSON.parse(intent.target) as ProjectWorkTarget;
-    const check=()=>{checkActive();const current=this.workRow(id);if(!this.accepting||!current||current.target!==intent.target||current.cancel_requested)throw new Error('project_work_cancelled_or_changed');};
+    // An explicit continuation can consult an existing link. It cannot
+    // bypass a queued secretary input or replace one whose outcome is unknown.
+    const check=()=>{
+      checkActive();
+      const current=this.workRow(id),message=this.db.prepare('SELECT phase,problem FROM messages WHERE id=?').get(id) as Row;
+      if(!this.accepting||!current||current.target!==intent.target||current.cancel_requested)throw new Error('project_work_cancelled_or_changed');
+      if(this.workWaiting(message.phase,message.problem))throw new Error('project_work_secretary_input_pending');
+    };
     check();await this.verify(scope);check();if(!(await this.work.options(scope)).some(t=>canonical({source:t.source,issueNumber:t.issueNumber})===canonical(target)))throw new Error('project_work_target_not_supported');
     // A fence-only checkpoint precedes registration. Persist a link only once
     // the original queue has registered and verified that exact relationship.
@@ -274,7 +305,12 @@ export class ProjectChat{
     if(!chatId(id)||!this.work)throw new Error('project_work_request_required');const row=this.db.prepare('SELECT * FROM messages WHERE id=?').get(id) as Row|undefined,intent=this.workRow(id);if(!row||!intent)throw new Error('project_work_request_required');this.conversationRow(scope,row.conversation);
     // Persist the cancellation fence first. Queue registration checks it while
     // holding its own transaction; cancellation then serializes in that queue.
-    this.transaction(()=>this.db.prepare('UPDATE task_work_requests SET cancel_requested=1 WHERE id=?').run(id));
+    const withdrawn=this.transaction(()=>{
+      this.db.prepare('UPDATE task_work_requests SET cancel_requested=1 WHERE id=?').run(id);
+      return this.db.prepare("UPDATE messages SET phase='interrupted',finished_at=?,problem='project_chat_queued_cancelled' WHERE id=? AND phase='queued'")
+        .run(now(),id).changes===1;
+    });
+    if(withdrawn){this.waiting.delete(id);this.processWaiting(scope);}
     try{const current=this.workRow(id)!,result=await this.work.cancel(scope,JSON.parse(current.target),this.workRequest(row,current));this.db.prepare('UPDATE task_work_requests SET problem=NULL WHERE id=?').run(id);return {requestId:id,...result};}catch(e){this.db.prepare('UPDATE task_work_requests SET problem=? WHERE id=?').run(reason(e),id);throw e;}
   }
   private supplementRows(conversation:string){
@@ -283,6 +319,60 @@ export class ProjectChat{
       WHERE s.conversation=? ORDER BY s.rowid`).all(conversation) as Row[];
   }
   private supplementText(row:Row){return (row.original_text??row.text) as string;}
+  supplementGroup(scope:ProjectChatScope,id:string,member=false):SupplementGroup|null{
+    const row=(member?this.db.prepare('SELECT g.* FROM task_supplement_members m JOIN task_supplement_groups g ON g.id=m.group_id WHERE m.member=?')
+      :this.db.prepare('SELECT * FROM task_supplement_groups WHERE id=?')).get(id) as Row|undefined;
+    if(!row?.coordination)return null;
+    this.conversationRow(scope,row.conversation);
+    const {anchor}=JSON.parse(row.coordination);
+    const members=this.supplementRows(row.conversation).filter(item=>item.original_id===row.id)
+      .map(item=>({id:item.id,target:JSON.parse(item.target) as SupplementTarget}));
+    if(row.coordination!==canonical({anchor})||anchor!==null&&!members.some(item=>item.id===anchor)||
+       members.length<2||canonical(members.map(item=>canonical(item.target)).sort())!==row.targets)
+      throw new Error('project_shared_supplement_binding_changed');
+    return {id:row.id,anchor,text:row.text,members};
+  }
+  sharedWorkReceipts(scope:ProjectChatScope,source:string,requestId:string){
+    const rows=this.db.prepare(`SELECT g.id,g.conversation,s.id AS member,s.cancelled FROM task_supplements s
+      JOIN task_supplement_members m ON m.member=s.id JOIN task_supplement_groups g ON g.id=m.group_id
+      JOIN conversations c ON c.id=g.conversation WHERE c.account=? AND c.repository=? AND c.node_id=?
+      AND json_extract(s.target,'$.source')=? AND json_extract(s.target,'$.requestId')=? AND g.coordination IS NOT NULL
+      ORDER BY s.rowid DESC LIMIT 32`).all(scope.account.id,scope.repository.id,scope.repository.nodeId,source,requestId) as Row[];
+    return rows.filter(row=>this.supplementGroup(scope,row.id)?.members.some(member=>member.id===row.member))
+      .map(row=>({requestId:row.id,conversationId:row.conversation,memberId:row.member,cancelled:!!row.cancelled}));
+  }
+  private checkGroup(scope:ProjectChatScope,group:SupplementGroup){
+    if(!this.accepting||canonical(this.supplementGroup(scope,group.id))!==canonical(group)||
+       group.members.some(member=>(this.db.prepare('SELECT cancelled FROM task_supplements WHERE id=?').get(member.id) as Row).cancelled))
+      throw new Error('project_shared_supplement_binding_changed');
+  }
+  async reviewSupplementGroup(scope:ProjectChatScope,id:string,member:string,revise?:string){
+    const saved=chatId(id)&&this.supplementGroup(scope,id),anchor=saved&&saved.members.find(item=>item.id===member);
+    if(!saved||!anchor||saved.anchor&&saved.anchor!==anchor.id||!this.supplements?.group)
+      throw new Error('project_shared_supplement_binding_changed');
+    let group=saved;
+    const claim=()=>this.transaction(()=>{
+      this.checkGroup(scope,group);
+      if(!group.anchor){
+        const {changes}=this.db.prepare('UPDATE task_supplement_groups SET coordination=? WHERE id=? AND coordination=?')
+          .run(canonical({anchor:anchor.id}),id,canonical({anchor:null}));
+        if(changes!==1)throw new Error('project_shared_supplement_binding_changed');
+        group={...group,anchor:anchor.id};
+      }
+      return group;
+    });
+    return this.supplements.group.review(scope,group,anchor,claim,()=>this.checkGroup(scope,group),revise);
+  }
+  async verifySupplementGroup(scope:ProjectChatScope,id:string){
+    const group=chatId(id)?this.supplementGroup(scope,id):null;
+    if(!group?.anchor||!this.supplements?.group)throw new Error('project_shared_supplement_review_required');
+    const check=()=>this.checkGroup(scope,group);
+    check();
+    const results=await Promise.all(group.members.map(member=>this.supplements!.read(scope,member.target,
+      (this.db.prepare('SELECT compiled FROM task_supplements WHERE id=?').get(member.id) as Row).compiled,group.text,member.id)));
+    check();
+    return this.supplements.group.verify(scope,group,results,check);
+  }
   compiledRepairSupplements(scope:ProjectChatScope,target:SupplementTarget){
     return this.targetSupplements(scope,target).filter(row=>!row.cancelled&&row.compiled&&this.inRepairInbox(row.id))
       .map(row=>({id:row.id,compiled:row.compiled as string,text:this.supplementText(row)}));
@@ -367,7 +457,8 @@ export class ProjectChat{
       const rows=this.supplementRows(b.conversationId),texts=[...new Map(rows.map(row=>[row.original_id??row.id,this.supplementText(row)])).values()];
       if(rows.length+targets.length>32||Buffer.byteLength(canonical(texts))+Buffer.byteLength(b.text)>192*1024)throw new Error('project_supplement_history_limit');
       const at=now();
-      this.db.prepare('INSERT INTO task_supplement_groups (id,conversation,text,created_at,targets) VALUES (?,?,?,?,?)').run(b.requestId,b.conversationId,b.text,at,binding);
+      this.db.prepare('INSERT INTO task_supplement_groups (id,conversation,text,created_at,targets,coordination) VALUES (?,?,?,?,?,?)')
+        .run(b.requestId,b.conversationId,b.text,at,binding,this.supplements?.group?canonical({anchor:null}):null);
       for(const target of targets){
         const digest=hash(canonical([b.requestId,target])).slice(0,32),id=digest.replace(/^(........)(....)(....)(....)(............)$/,'$1-$2-$3-$4-$5');
         if(occupied(id))throw new Error('project_chat_request_changed');
@@ -377,7 +468,7 @@ export class ProjectChat{
       return receipt(false);
     });
   }
-  async reviewSupplement(scope:ProjectChatScope,id:string){
+  async reviewSupplement(scope:ProjectChatScope,id:string,revise?:string){
     if(!chatId(id)||!this.supplements?.review)throw new Error('project_supplement_consumer_unavailable');
     const r=this.db.prepare('SELECT conversation FROM task_supplements WHERE id=?').get(id) as Row|undefined;
     if(!r)throw new Error('project_supplement_not_found');
@@ -396,7 +487,7 @@ export class ProjectChat{
         throw new Error('project_supplement_earlier_request_pending');
     }
     check();
-    return this.supplements.review(scope,target,id,this.supplementText(row),check);
+    return this.supplements.review(scope,target,id,this.supplementText(row),check,revise);
   }
   async cancelSupplement(scope:ProjectChatScope,id:string){
     if(!chatId(id)||!this.supplements)throw new Error('project_supplement_invalid');const r=this.db.prepare(`SELECT s.*,g.text AS original_text FROM task_supplements s LEFT JOIN task_supplement_members m ON m.member=s.id

@@ -162,12 +162,17 @@ function renderProjectWork(){
     if(item.issueReviewRequired&&!d.detail.issueAcceptancePlan&&!item.catalog&&!item.stopRequested)
       section.append(el('p','请先在 GitHub Issue 中填写用户验收计划。','small'));
     const canReviewIssue=d.detail.issueAcceptancePlan&&!item.catalog&&!item.stopRequested;
+    for(const receipt of d.detail.sharedRequests||[]){
+      const open=el('button',(receipt.cancelled?'已撤回的共同补充 ':'查看共同补充 ')+receipt.requestId,'outline');
+      open.onclick=()=>chooseProjectConversation(receipt.conversationId);
+      section.append(open);
+    }
     if(canReviewIssue){
       const source=el('a','打开 GitHub 上的 Issue 和验收计划');
       source.href=item.issue.url;source.target='_blank';source.rel='noopener noreferrer';section.append(source);
     }
-    if(canReviewIssue&&(!issueReview||issueReview.requiredExecutionKind)){
-      const review=el('button','对这版 Issue 发起双公司审查','outline');review.disabled=d.pending||active;
+    if(canReviewIssue&&(!issueReview||issueReview.requiredExecutionKind||issueReview.state==='ready_to_retry')){
+      const review=el('button',issueReview?.state==='ready_to_retry'?'继续原 Issue 双公司审查':'对这版 Issue 发起双公司审查','outline');review.disabled=d.pending||active;
       review.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/review-issue',{issueBodySha256:item.issue.bodySha256}));section.append(review);
     }
     if(issueReview?.state==='returned'){
@@ -190,7 +195,7 @@ function renderProjectWork(){
         }else section.append(el('p',revision.state==='running'?'作者正在修订。':'原修订请求已保留，结果待核。','small'));
       }
     }else if(issueReview){
-      section.append(el('p',issueReview.state==='running'?'正在进行本版 Issue 的独立审查和交流。':'本版 Issue 的原审查保留，完整结论待核。','small'));
+      section.append(el('p',issueReview.state==='ready_to_retry'?'两席均已核实未发送审查输入，可继续本版审查。':issueReview.state==='running'?'正在进行本版 Issue 的独立审查和交流。':'本版 Issue 的原审查保留，完整结论待核。','small'));
       if(issueReview.reason==='formal_pass_has_unresolved_work')
         section.append(el('p','原审查的通过结论和它列出的未解决项冲突。需要核实该审查结论。','github-error'));
     }
@@ -297,9 +302,9 @@ function renderProjectWork(){
                 section.append(projectWorkReviewReport(company,seat,original.recordedApproved));
               }
             }
-            if(!item.stopRequested&&(!localReview||localReview.canStartFresh)){
+            if(!item.stopRequested&&(!localReview||localReview.canStartFresh||localReview.state==='ready_to_retry')){
               const fresh=localReview?.canStartFresh===true;
-              const start=el('button',fresh?'对同一组合重新发起双公司审查':'对组合变更发起双公司审查','outline');start.disabled=d.pending;
+              const start=el('button',localReview?.state==='ready_to_retry'?'继续原组合双公司审查':fresh?'对同一组合重新发起双公司审查':'对组合变更发起双公司审查','outline');start.disabled=d.pending;
               start.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/integration-review',{H:validation.H,B:validation.B,target:integration.target,...(fresh?{fresh:true}:{})}));
               section.append(start);
             }

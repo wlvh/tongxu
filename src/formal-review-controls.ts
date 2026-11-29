@@ -482,7 +482,8 @@ export class FormalReviewControls{
      previousH:s.request.candidate.H,workspace:fix.workspace,reviewOperation:successor.operation,reviewMaterialSha256:material.sha256,requirementsSha256,
      publicationSha256:published.captureSha256,fixSha256:fix.recordSha256,testPlans,protectedPaths:s.request.project.protectedPaths,
      ...publishedFormalPeerEvidence(s.request,successor.request),
-     contract:s.request.project.contract,revisions:revisions.map(({revision})=>({requirement:revision.requirement,acceptance:revision.acceptance})),
+     contract:s.request.project.contract,revisions:revisions.map(({revision})=>({requirement:revision.requirement,acceptance:revision.acceptance,
+       ...(revision.shared?{shared:{receiptId:revision.shared.group.id,sha256:revision.shared.inputSha256,requirement:revision.shared.requirement}}:{})})),
      ...(formalWorkReplacements(revisions).length?{ordinaryReplacements:revisions.flatMap(({revision})=>revision.validation.replaces??[])}:{})
    },revalidated);
  }
@@ -544,7 +545,7 @@ export class FormalReviewControls{
    }
    return {...frame,endedRepair:undefined,supersededBase:true,reason:'formal_repair_supplement_current_base_required'};
  }
- async workRepairInbox(target:SupplementTarget,receivedId?:string,text?:string,continuingOperation?:string,onPublished?:(location:PublishedHandoffLocation)=>void,supplement?:PublishedSupplementCheck){
+ async workRepairInbox(target:SupplementTarget,receivedId?:string,text?:string,continuingOperation?:string,onPublished?:(location:PublishedHandoffLocation)=>void,supplement?:PublishedSupplementCheck,combining=false){
   if(supplement&&(canonical(supplement.target)!==canonical(target)||supplement.requestId!=='supplement-'+receivedId||
      supplement.text!==text||supplement.ended.operation!==continuingOperation))
     throw new Error('formal_repair_inbox_binding_changed');
@@ -606,12 +607,19 @@ export class FormalReviewControls{
         }
       }
       if(endedRepair?.published)onPublished?.({store:source.store,entry:entry.id});
+      let sharedCandidate:{H:string;workspace:string;sharedDecisionSha256:string}|undefined;
+      if(combining&&revision?.shared&&coveringCandidate&&!owned&&!s.stopped&&!conflictingRepair())try{
+        const verified=await this.publishedRepairSupplement(q,s,requests,entry,source);
+        if(verified.H===coveringCandidate&&verified.published)
+          sharedCandidate={H:verified.H,workspace:verified.published.workspace,sharedDecisionSha256:revision.shared.inputSha256};
+      }catch{/* Local composition needs the current, proved formal handoff. */}
       return {owned,formalRepair:true,ready:false,successful:!!coveringCandidate,issue:entry.issue.number,H1:s.request.candidate.H,
         endedRepair,changedBase:changedBase||!!currentRepair,reason:endedProblem??(verificationMissing?'formal_repair_supplement_evidence_missing':coveringCandidate?null:revision?
           (s.detail?.reason==='formal_fixed_supplement_tests_failed'?s.detail.reason:'formal_repair_supplement_coverage_pending'):
           delivered?'formal_repair_supplement_requires_adoption':'formal_repair_supplement_delivery_pending'),
         operation:s.operation,dispatchRecorded:stage.dispatched,delivered:!!delivered,adopted:!!revision,coveringCandidate,
-        ...(revision?{requirementSha256:revision.inputSha256,reviewRun:revision.reviewRun}:{}),
+        ...(revision?{requirementSha256:revision.inputSha256,reviewRun:revision.reviewRun,...(revision.shared?{sharedDecisionSha256:revision.shared.inputSha256}:{})}:{}),
+        ...(sharedCandidate?{sharedCandidate}:{}),
         completeCapture:!!delivered,recipient:delivered?{role:'formal-repair',work:work.id,sessionId:proof.sessionId}:null,
         report:delivered?stage.returned.result:null};
      }

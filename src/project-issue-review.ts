@@ -12,6 +12,7 @@ import {writeFixed} from './project-work-runtime.js';
 import {safeRelativePath} from './authority-contract.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {continueReviewPages,currentReviewPageQueue,readFormalSource,reviewPageProtocol,type ReviewPageQueue,type ReviewPages} from './formal-review-material.js';
+import {registerReviewController,reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
 import type {IssueProposalAssociation} from './project-work-store.js';
@@ -181,7 +182,7 @@ function issueApprovalOriginals(directory:string,request:ReviewRequest){
   })));
 }
 
-export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind']){
+async function readReviewAttempt(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind']){
   if(!await exists(directory))return null;
   try{
     const requestBytes=await read(directory,'request.json'),request=JSON.parse(requestBytes.toString()) as ReviewRequest;
@@ -245,6 +246,23 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
   }
 }
 
+export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind']){
+  try{
+    const original=await reviewAttempt(directory);
+    if(!original)return null;
+    const result=await readReviewAttempt(original.path,material,bindApproval?approval=>{
+      const assertCurrent=()=>{original.assertHistory();approval.assertCurrent();};
+      assertCurrent();bindApproval({...approval,assertCurrent});
+    }:undefined,expectedKind);
+    if(result?.state!=='pending_or_unknown')return result;
+    const request=JSON.parse(original.request.toString()) as ReviewRequest;
+    if(canonical(request.material)!==canonical(material)||request.peer.tool!=='kimi'||
+       !['fixture','native_capture'].includes(request.executionKind)||expectedKind&&request.executionKind!==expectedKind)return result;
+    try{original.proveUnstarted();return {...result,state:'ready_to_retry' as const};}
+    catch{return result;}
+  }catch{return {state:'pending_or_unknown' as const,issueBodySha256:material.issue.bodySha256};}
+}
+
 export async function readCombinationReview(parent:string,material:ReviewMaterial,running:(directory:string)=>boolean){
   const originalDirectory=join(parent,'dual-review');
   const readReview=(directory:string)=>running(directory)
@@ -263,8 +281,26 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
     minimality=source.prompt(material.integration?'pr_review_impact':'issue_review_minimality');
   const request:ReviewRequest={material,correctness,minimality,peer,executionKind:config.executionKind??'native_capture',verdictProtocol:1,
     ...(material.integration?.reviewPages?{pageQueue:currentReviewPageQueue}:{}),
-    ...(integrationObjects?{integrationObjects}:{})},candidate=subject(material);
-  await verify();await privateDirectory(directory,true);await writeFixed(join(directory,'request.json'),canonical(request));
+    ...(integrationObjects?{integrationObjects}:{})};
+  return withProjectReviewLock(directory,async()=>{
+    await verify();
+    const original=await reviewAttempt(directory);
+    if(original){
+      if(!original.request.equals(Buffer.from(canonical(request))))throw new Error('project_issue_review_binding_changed');
+      if((await readReviewAttempt(original.path,material))?.state==='returned')return;
+    }
+    const attempt=original?await original.next():directory;
+    if(!original)await privateDirectory(attempt,true);
+    await writeFixed(join(attempt,'request.json'),canonical(request));
+    await runReviewAttempt(attempt,request,config,verify,admit,onSession,onPeer);
+  });
+}
+
+async function runReviewAttempt(directory:string,request:ReviewRequest,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,
+  onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void){
+  const {material,correctness,minimality,peer,integrationObjects}=request,candidate=subject(material);
+  const controller=registerReviewController(directory,hash(canonical(request)));
+  const beforeLaunch=(seat:'correctness'|'minimality')=>()=>{admit();controller.launch(seat);};
   let gpt:BoundedCodexSession|undefined,kimi:ExtraCliSession|undefined;
   try{
     gpt=await BoundedCodexSession.start({
@@ -274,10 +310,11 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
         'Read-only formal review of the exact published Issue and its acceptance plan',
       disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
       timeoutMs:config.timeoutMs,executionKind:request.executionKind,beforeTurn:verify,beforeSendSync:admit,
+      beforeNativeLaunch:beforeLaunch('correctness'),
       ...(material.integration?.reviewPages?{formalMaterialPaging:true as const}:{})
     });
     onSession(gpt);
-    kimi=await ExtraCliSession.open('kimi',peer.executable,join(directory,'minimality'),minimality.system,request.executionKind==='fixture');
+    kimi=await ExtraCliSession.open('kimi',peer.executable,join(directory,'minimality'),minimality.system,request.executionKind==='fixture',false,beforeLaunch('minimality'));
     const openedPeer=kimi;onPeer(()=>openedPeer.close());
     await kimi.select({model:peer.model,effort:peer.effort});
     const check=(result:unknown)=>validateFormalReview(result,material.head,hash(canonical(material)));
@@ -300,7 +337,10 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
     const reason=error instanceof Error&&/^[a-z0-9_:,-]{1,160}$/.test(error.message)?error.message:'project_issue_review_capture_unknown';
     await writeFixed(join(directory,'review-diagnostic.json'),canonical({requestSha256:hash(canonical(request)),reason}));
     throw error;
-  }finally{await Promise.allSettled([gpt?.close(),kimi?.close()]);}
-  const result=await readProjectIssueReview(directory,material);
+  }finally{
+    const ended=await Promise.allSettled([gpt?.close(),kimi?.close()]);
+    if(ended.every(result=>result.status==='fulfilled'))controller.close();
+  }
+  const result=await readReviewAttempt(directory,material);
   if(result?.state!=='returned')throw new Error('project_issue_review_capture_unknown');
 }

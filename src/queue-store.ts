@@ -552,10 +552,18 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return {item:id,packet:item.current_packet,fingerprint:packet.fingerprint,candidate:evidence.manifest.candidate,context:evidence.context,subjectSha256:summary.composition?.sha256??null,current:!item.observation_conflict&&this.receiverCandidateCurrent(item),prerequisites:this.prerequisites(item),evidenceComplete:summary.evidenceComplete};
   }
   authority(): AuthorityRecords { return new AuthorityRecords(this.db,fn=>this.transaction(fn),(id,source)=>this.authorityItem(id,source),{check:p=>this.deliveryRecords(fn=>fn()).checkOutcome(p),record:sha=>this.deliveryRecords(fn=>fn()).recordOutcome(sha)}); }
-  withOwnerTask<T>(item:string,scopeId:string,target:string,action:(a:AuthorityRecords)=>T):T{return this.transaction(()=>{
-    const selected=this.authorityItem(item);if(selected.context.scope.id!==scopeId||selected.candidate.targetRef!==target)throw new Error('owner_control_task_changed');
-    return action(new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)));
-  });}
+  withOwnerTask<T>(item:string,scopeId:string,target:string,action:(a:AuthorityRecords)=>T,currentWrite=false):T{
+    const run=()=>{
+      const selected=this.authorityItem(item);if(selected.context.scope.id!==scopeId||selected.candidate.targetRef!==target)throw new Error('owner_control_task_changed');
+      return action(new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)));
+    };
+    if(!currentWrite)return this.transaction(run);
+    if(!this.db.isTransaction)throw new Error('owner_control_write_transaction_required');
+    return run();
+  }
+  withOriginalWorkSnapshot<T>(check:(implementation:IssueImplementations)=>T){
+    return this.transaction(()=>check(this.issueImplementationRecords(fn=>fn())));
+  }
   deliveries(){return this.deliveryRecords(fn=>this.transaction(fn));}
   private deliveryRecords(transaction:<T>(fn:()=>T)=>T):DeliveryRecords{const a=new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source));return new DeliveryRecords(this.db,transaction,id=>this.authorityItem(id),sha=>a.inspectRecordedDecision(sha),sha=>this.deliveryValidationRecords(fn=>fn()).forBatch(sha),(sha,exclude)=>this.deliveryAssessmentRecords(fn=>fn()).forBatch(sha,exclude),members=>this.deliveryMemberReturns(members));}
   private deliveryMemberReturns(members:Row[]){

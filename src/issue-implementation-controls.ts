@@ -41,6 +41,7 @@ type Row=Record<string,any>;
 export type ImplementationEntry={id:string;repository:string;store:string;root:string;objects:string;H0:string;base:string;target:string;context:QueueContext;config:{path:string;sha256:string};allowedPaths:string[];materialPaths:string[];protectedPaths:string[];testPlan:string;testPlanSha256:string;approvedIssues:Array<{number:number;bodySha256:string;adjudication:string;goal:string;acceptance:string[]}>;authorization:{implement:string;test:string};budgets:Array<{action:'implement'|'test';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;executionKind:'fixture'|'native_capture';demonstrationFixture:boolean;materialView?:'selected_files';projectFiles?:true;workflowPrompt?:CodingWorkflowPrompt;workRequestId?:string;issueReviewSha256?:string;currentCheck?:CurrentCheckRef;initialRepairRounds?:0};
 type Entry=ImplementationEntry;
 type ReadEntry=Pick<Entry,'id'|'repository'|'store'|'target'>;
+type CoveredCombinationMember={source:string;root:string;requestId:string;authorityHead:string;planSha256:string;store:string};
 type HistorySource={store:string;item:string};
 type Issue={number:number;title:string;body:string;url:string};
 type Reader=(number:number)=>Promise<Issue>;
@@ -48,7 +49,8 @@ const supplementTestId=(amendment:ReviewedSupplement)=>'supplement-'+amendment.i
 type Continuation=NonNullable<ImplementationRequest['continuation']>;
 const predecessorHead=(p:Continuation['predecessor'])=>p.H1??p.coveringCandidate;
 const supplementBase=(continuation:Continuation)=>continuation.endedRepair?.H??predecessorHead(continuation.predecessor);
-const formalRequirements=(ended:EndedRepairSupplement)=>[ended.published!.contract,...ended.published!.revisions.flatMap(item=>[item.requirement,...item.acceptance])].join('\n');
+const formalRequirements=(ended:EndedRepairSupplement)=>[ended.published!.contract,...ended.published!.revisions.flatMap(item=>
+  [item.requirement,...item.acceptance,...(item.shared?[canonical(item.shared)]:[])])].join('\n');
 function supplementReviewInput(repository:string,target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement):SupplementReviewInput{
   return {repository,target,H1,requestId,text,...(ended?.published?{formalBase:hash(canonical(ended.published))}:{})};
 }
@@ -705,8 +707,10 @@ export class IssueImplementationControls{
   }
   async testIntegration<T>(source:string,requestId:string,input:{H:string;B:string;target:string},
     check:()=>Promise<void>,admit:()=>void,withWorkStart:(effect:()=>void)=>void,
-    run:(project:ProjectContract,authorize:(workspace:string,H:string)=>Promise<DockerStartGate>)=>Promise<T>){
+    run:(project:ProjectContract,authorize:(workspace:string,H:string,sharedPlanSha256?:string)=>Promise<DockerStartGate>)=>Promise<T>,
+    members:CoveredCombinationMember[]=[]){
     const entry=this.entry(source),q=await QueueStore.open(entry.store);
+    const queues=new Map([[entry.store,q]]);
     try{
       const records=q.issueImplementations(),state=records.state(source,requestId),fixed=state.plan;
       if(!this.generated.has(source)||!entry.projectFiles||state.stopped||provenHead(state.result)!==input.H||fixed.resourceRequests.length)throw new Error('project_work_integration_test_authority_required');
@@ -714,12 +718,33 @@ export class IssueImplementationControls{
       if(report.tests?.passed!==true||hash(bytes)!==fixed.sha256)throw new Error('project_work_integration_preview_evidence_required');
       const project=JSON.parse(bytes.toString()).project as ProjectContract,base=q.tasks().definition(state.task);
       const authority=q.authority(),authorization=fixed.authorization.test,profile=authority.configuration().profile;
-      const authorize=async(workspace:string,H:string):Promise<DockerStartGate>=>{
+      for(const member of members){
+        if(!this.generated.has(member.source)||this.entry(member.source).store!==member.store)
+          throw new Error('project_shared_supplement_binding_changed');
+        if(!queues.has(member.store))queues.set(member.store,await QueueStore.open(member.store));
+      }
+      const stores=[...queues.keys()].sort();
+      const lockMembers=(index:number,effect:()=>void):void=>{
+        const store=stores[index];
+        if(!store){effect();return;}
+        queues.get(store)!.withOriginalWorkSnapshot(records=>{
+          for(const member of members.filter(row=>row.store===store)){
+            const latest=records.requests(member.source).findLast(row=>row.result?.status!=='cancelled_unstarted');
+            if(this.retired.has(member.source)||!latest||latest.id!==member.requestId||latest.stopped||
+               latest.plan?.sha256!==member.planSha256||provenHead(latest.result)!==member.authorityHead||records.state(member.source,member.root).stopped)
+              throw new Error('project_shared_supplement_binding_changed');
+          }
+          lockMembers(index+1,effect);
+        });
+      };
+      const authorize=async(workspace:string,H:string,sharedPlanSha256?:string):Promise<DockerStartGate>=>{
+        if(!!members.length!==!!sharedPlanSha256||sharedPlanSha256&&!isAuthorityDigest(sharedPlanSha256))
+          throw new Error('project_shared_supplement_binding_changed');
         const definition=parseDevelopmentTask(Buffer.from(canonical({...base,id:'integration-'+H,workspace,base:input.B,target:input.target})));
         const observed=await observeTaskWorkspace(definition);
         if(observed.head!==H)throw new Error('project_work_integration_commit_unverified');
         const {item}=q.tasks().observe(definition,observed),action:ActionRequest={...fixed.actions.test,
-          item,target:input.target,candidate:{H,B:input.B,subjectSha256:null}};
+          item,target:input.target,candidate:{H,B:input.B,subjectSha256:null},...(sharedPlanSha256?{payloadSha256:sharedPlanSha256}:{})};
         let observations:OwnerObservation[]=[];
         const refresh=async()=>{
           admit();
@@ -729,11 +754,11 @@ export class IssueImplementationControls{
           await check();
           admit();authority.checkAction(action,'implementer',authorization,observations);
         };
-        // Work preparation first, original task queue second. Keep both
-        // local write transactions open through the synchronous Docker spawn.
+        // Work preparation first, then original queues in path order. Keep
+        // their local write transactions open through the synchronous spawn.
         // Provider reads and waiting for Docker stay outside these transactions.
         return {refresh,start:effect=>withWorkStart(()=>{
-          q.withOwnerTask(item,action.scopeId,action.target,lockedAuthority=>{
+          const dispatch=()=>q.withOwnerTask(item,action.scopeId,action.target,lockedAuthority=>{
             const latest=records.requests(source).findLast(row=>row.result?.status!=='cancelled_unstarted');
             admit();
             if(!this.accepting||this.retired.has(source)||latest?.id!==requestId||latest.stopped||
@@ -742,11 +767,13 @@ export class IssueImplementationControls{
             assertTaskObservationCurrentSync(definition,observed);
             lockedAuthority.checkAction(action,'implementer',authorization,observations);
             effect();
-          });
+          },!!members.length);
+          if(members.length)lockMembers(0,dispatch);
+          else dispatch();
         })};
       };
       return await run(project,authorize);
-    }finally{q.close();}
+    }finally{for(const queue of queues.values())queue.close();}
   }
   async formalWorkTest(source:string,owner:string,requestId:string,H:string,sha256:string){
     const entry=this.entry(source),q=await QueueStore.open(entry.store);
@@ -831,7 +858,10 @@ export class IssueImplementationControls{
         testPlanSha256===request.workspaceRequest.testPlanSha256&&report.testCandidateBinding?.candidate?.H===H&&
         report.testCandidateBinding.testPlanSha256===testPlanSha256
         ?{requestId:state.id,testPlanSha256,requirements}:undefined;
-      return {...report,...(amendment?{effectiveRequirements:requirements}:{}),...(formalCriteria?{formalCriteria}:{})};
+      const shared=amendment?.shared;
+      return {...report,...(amendment?{effectiveRequirements:requirements}:{}),...(formalCriteria?{formalCriteria}:{}),
+        ...(shared?{sharedRequirement:{receiptId:shared.group.id,sha256:shared.inputSha256,requirement:shared.requirement,
+          acceptance:shared.acceptance,originalResponsibility:request.continuation!.originalTarget}}:{})};
     }
     const projectFiles=state.plan?.request.workspaceRequest.projectFiles===true;
     try{
@@ -946,6 +976,38 @@ export class IssueImplementationControls{
     await this.boundSupplement(target,id,text);return this.cancel(target.source,id);
   }
   async supplementTargets(){const targets:Array<SupplementTarget&{title:string}>=[];for(const entry of this.entries){if(this.retired.has(entry.id))continue;const q=await QueueStore.open(entry.store);try{for(const s of q.issueImplementations().requests(entry.id)){const request=q.issueImplementations().original(entry.id,s.id);if(!request.continuation&&s.operation)targets.push({source:entry.id,requestId:s.id,task:s.task,operation:s.operation,title:'Issue #'+s.issue+' · '+q.tasks().definition(s.task).title});}}finally{q.close();}}return targets;}
+  async supplementMemberMaterial(target:SupplementTarget){
+    const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
+    try{
+      const records=q.issueImplementations(),root=records.state(target.source,target.requestId),original=records.original(target.source,target.requestId);
+      if(!this.generated.has(target.source)||!entry.projectFiles||this.retired.has(entry.id)||root.task!==target.task||
+         root.operation!==target.operation||original.continuation)
+        throw new Error('project_supplement_original_target_changed');
+      const issue=await this.read(root.issue);
+      if(hash(issue.body)!==original.issue.bodySha256)throw new Error('implementation_issue_source_changed');
+      const latest=records.requests(entry.id).findLast(s=>s.logicalOwner===root.task&&!!provenHead(s.result)&&s.result?.completeCapture);
+      return {issue:{number:root.issue,body:issue.body,bodySha256:original.issue.bodySha256,url:issue.url},head:provenHead(latest?.result)??null};
+    }finally{q.close();}
+  }
+  async sharedSupplementCandidate(target:SupplementTarget,receivedId:string,text:string,decisionSha256:string,
+    formal?:{H:string;workspace:string;sharedDecisionSha256:string}){
+    const source=await this.supplementSource(target),H=provenHead(source.latest.result);
+    if(!this.generated.has(target.source)||!source.ready||!H||!source.entry.projectFiles||!source.entry.workRequestId)
+      throw new Error('project_shared_supplement_member_pending');
+    if(formal){
+      if(formal.sharedDecisionSha256!==decisionSha256)throw new Error('project_shared_supplement_binding_changed');
+    }else{
+      const state=await this.readSupplement(target,'supplement-'+receivedId,text,receivedId);
+      if(!state.successful||state.coveringCandidate!==H||state.sharedDecisionSha256!==decisionSha256||
+         !source.latest.result.tests?.tools?.some((tool:Row)=>tool.id==='supplement-'+state.requirementSha256.slice(0,20)&&tool.exitCode===0))
+        throw new Error('project_shared_supplement_member_pending');
+    }
+    const {ordinaryConfig}=await ordinaryTestPlan(source.request.workspaceRequest);
+    return {source:target.source,root:target.requestId,originalHead:source.entry.H0,requestId:source.latest.id,authorityHead:H,
+      store:source.entry.store,planSha256:source.latest.plan.sha256,
+      H:formal?.H??H,workspace:formal?.workspace??source.latest.plan.workspace,testPlanSha256:source.request.workspaceRequest.testPlanSha256,
+      executor:ordinaryConfig.executor,dependencyDirectory:ordinaryConfig.dependencyDirectory as string|undefined};
+  }
   async supplementPlanningInput(target:SupplementTarget,receivedId:string,text:string,ended?:EndedRepairSupplement):Promise<SupplementPlanningSource>{
     const source=await this.supplementSource(target,true);
     if(!source.ready||!source.entry.projectFiles||!source.entry.workRequestId||!this.generated.has(source.entry.id))
@@ -1023,7 +1085,7 @@ export class IssueImplementationControls{
           await supplementTestPlan(original.request.workspaceRequest,review,ended?.published,inherited);
         }catch(error){return {ready:false,H1:ended?.H??H,planning,reason:(error as Error).message};}
       }
-      return {ready:original.ready&&!reviewRequired&&(!ended||!!review),...(reviewRequired&&original.entry.workRequestId&&(!planning||planning.state==='ready_to_retry')?{canRequestReview:true}:{}),
+      return {ready:original.ready&&!reviewRequired&&(!ended||!!review),...(reviewRequired&&original.entry.workRequestId&&(!planning||planning.state==='ready_to_retry'||planning.canRevise)?{canRequestReview:true}:{}),
         ...(planning?{planning}:{}),reason:reviewRequired?'project_supplement_review_required':original.reason,issue:original.root.issue,originalOperation:original.root.operation,predecessorOperation:original.latest.operation,H1:ended?.H??H??null,
         ...(original.entry.projectFiles?{delivered:false,adopted:false,coveringCandidate:null}:{})};
     }
@@ -1066,8 +1128,9 @@ export class IssueImplementationControls{
         canonical(await this.reviewAmendment(entry as Entry,target,supplementBase(continuation),compiled,text,endedRepair))===canonical(amendment);
       const ordinaryRepairSettled=approvalVerified&&successful&&!!recipient&&!this.active.has(target.source+':'+compiled)&&
         !await exists(join(state.plan.workspace,'.git','tongxu-writer.json'))&&state.plan.resourceRequests.every((resource:string)=>!!q.resources().settledOutcome(resource));
-      const adopted=!!amendment&&(!endedRepair||approvalVerified&&!!recipient);
-      return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null}:{}),status:state.phase,reason:state.reason||(endedRepair&&!approvalVerified?'project_supplement_review_required':original.reason),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:true,nativeSessionResumed:false,...(historical?{historical:true}:{})};
+      const adopted=!!amendment&&(!endedRepair||approvalVerified&&!!recipient)&&
+        (!amendment.shared||!!recipient&&!!report&&['completed','no_change'].includes(state.result?.status));
+      return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null,...(amendment.shared?{sharedDecisionSha256:amendment.shared.inputSha256}:{})}:{}),status:state.phase,reason:state.reason||(endedRepair&&!approvalVerified?'project_supplement_review_required':original.reason),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:true,nativeSessionResumed:false,...(historical?{historical:true}:{})};
     }finally{q.close();}
   }
   private async supplementMaterial(entry:Entry,source:{path:string;H:string},transitions:{before:string;after:string}[]){

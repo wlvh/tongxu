@@ -1,14 +1,14 @@
 import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {planAndReviewSupplement,readPlannedSupplement,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningSource} from './project-supplement-planning.js';
+import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningContext,type SupplementPlanningSource} from './project-supplement-planning.js';
 import {hasIssueAcceptancePlan,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
 import {readProjectExplanation,runProjectExplanation} from './project-delivery-explanation.js';
-import {projectModelTestResult} from './project-repair.js';
-import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
-import {readReviewedSupplement,type SupplementReviewInput} from './project-supplement-review.js';
+import {projectModelTestResult,projectTestPlan} from './project-repair.js';
+import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
+import {readReviewedSupplement,type SharedSupplementDecision,type SupplementReviewInput} from './project-supplement-review.js';
 import {currentAIChoice,selectedProviderOptions} from './ai-settings.js';
 import {assertWorkCurrent,assertCurrentAttemptEnded,captureWorkBilling,sealWorkCurrent} from './project-work-current.js';
 import {prepareWorkEnvironment,readWorkEnvironment} from './project-work-environment.js';
@@ -28,7 +28,7 @@ import {chatId} from './project-chat-contract.js';
 import {QueueStore} from './queue-store.js';
 import {parseDockerConfig,type DockerConfig} from './docker-sandbox.js';
 import type {RepairConfig} from './repair.js';
-import type {ProjectChatScope,SupplementTarget} from './project-chat.js';
+import type {ProjectChatScope,SupplementGroup,SupplementTarget} from './project-chat.js';
 import type {IssueImplementationControls,ImplementationEntry} from './issue-implementation-controls.js';
 import type {ImplementationRequest} from './issue-implementation.js';
 import type {BoundedCodexSession} from './repair-native.js';
@@ -42,6 +42,7 @@ type ReviewExecutionKind = 'fixture' | 'native_capture';
 type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string};
 type IntegrationTarget=Pick<WorkIntegrationPreviewInput,'B'|'target'>;
 type AssertIntegrationTarget=(scope:ProjectChatScope,input:IntegrationTarget)=>void;
+type CoveredMember=Awaited<ReturnType<IssueImplementationControls['sharedSupplementCandidate']>>;
 // Legacy combinations keep their original source (also the directory key).
 // The formal criteria bind both direct results and combined results.
 export type FormalCombinationBinding={workId:string;version:number;issueBodySha256:string;source:WorkIntegrationPreviewInput;H:string;kind?:'direct';criteria?:WorkIntegrationCriteria};
@@ -68,10 +69,10 @@ export class ProjectWork{
     c.verification=parseDockerConfig(c.verification);workAuthorityProfile(c.owner,{account:{id:c.owner.ownerId,login:'configuration'},repository:{id:1,nodeId:'configuration',fullName:'local/configuration'}} as ProjectChatScope,1);
     return new ProjectWork(c,await ProjectWorkStore.open(c.root),readIssue,verify,controls,workflowRevision,assertIntegrationTarget);
   }
-  async supplementReview(input:SupplementReviewInput,executionKind:string){
-    const key=hash(canonical([input,executionKind])),ongoing=this.supplementReads.get(key);
+  async supplementReview(input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext){
+    const key=hash(canonical([input,executionKind,context??null])),ongoing=this.supplementReads.get(key);
     if(ongoing)return ongoing;
-    const read=(async()=>await readReviewedSupplement(this.config.root,input,executionKind)??await readPlannedSupplement(this.config.root,input,executionKind))();
+    const read=(async()=> (context?null:await readReviewedSupplement(this.config.root,input,executionKind))??await readPlannedSupplement(this.config.root,input,executionKind,context))();
     this.supplementReads.set(key,read);
     try{return await read;}finally{this.supplementReads.delete(key);}
   }
@@ -79,16 +80,78 @@ export class ProjectWork{
     return this.issueReviews.has(supplementPlanningDirectory(this.config.root,input))
       ?Promise.resolve({state:'running'}):supplementPlanningStatus(this.config.root,input,this.config.verification);
   }
-  async reviewSupplement(scope:ProjectChatScope,source:SupplementPlanningSource,checkReceived:()=>void,verifySource?:()=>Promise<void>){
+  async sharedSupplementPlanning(group:SupplementGroup,executionKind?:string){
+    const requestId='supplement-'+group.id;
+    if(this.issueReviews.has(supplementPlanningDirectory(this.config.root,{requestId})))
+      return {input:null,source:null,status:{state:'running' as const},decision:null};
+    return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture');
+  }
+  async sharedSupplementCombination(scope:ProjectChatScope,decision:SharedSupplementDecision,members:CoveredMember[],verifyMembers?:()=>Promise<CoveredMember[]>){
+    const {group}=decision,{defaultHead:B,defaultBranch:target}=scope.repository;
+    if(!B||!target||members.length!==group.members.length||members.some((member,index)=>member.source!==group.members[index]!.target.source))
+      throw new Error('project_shared_supplement_binding_changed');
+    const authority=members[group.members.findIndex(member=>member.id===group.anchor)]!;
+    const resolved=members.map(member=>this.store.list(scope).find(work=>work.source===member.source&&work.requestId===member.root));
+    if(resolved.some(work=>!work?.projectDevelopment||work.stopRequested||!work.preparation))throw new Error('project_shared_supplement_member_pending');
+    const repositories=resolved.map(work=>work!.preparation!.repositoryPath),baseRepository=repositories[0]!;
+    const snapshot={B,target,group:group.id,decision:decision.inputSha256,members},key=hash(canonical(snapshot));
+    const directory=join(supplementPlanningDirectory(this.config.root,{requestId:'supplement-'+group.id}),'combination-'+key);
+    const tool={id:'shared-acceptance',argv:[authority.executor.node,'--input-type=module','--eval',decision.validation.script],timeoutMs:30000};
+    const testPlan=join(directory,'shared-tests.json'),bytes=canonical({schemaVersion:2,executor:authority.executor,
+      ...(authority.dependencyDirectory?{dependencyDirectory:authority.dependencyDirectory}:{}),tools:[tool]}),
+      testPlanSha256=hash(bytes),binding={repository:scope.repository.fullName,target,H0:members[0]!.originalHead,B,
+        criteria:{requestId:group.id,testPlanSha256,requirements:{goal:decision.requirement,acceptance:decision.acceptance,requirementSha256:key}}};
+    if(!verifyMembers){
+      if(!await exists(testPlan))return null;
+      if(!(await regular(testPlan)).equals(Buffer.from(bytes)))throw new Error('project_shared_supplement_binding_changed');
+      const combination=await sharedWorkIntegration(directory,binding,baseRepository,members);
+      return await readWorkIntegrationValidation(combination.directory,combination.input)??combination.preview;
+    }
+    const admit=()=>{
+      if(!this.accepting)throw new Error('project_work_closing');
+      this.assertIntegrationTarget?.(scope,binding);
+      for(const [i,work] of resolved.entries()){
+        const current=this.store.get(scope,work!.id);
+        if(current.stopRequested||current.version!==work!.version||current.source!==members[i]!.source||
+           current.requestId!==members[i]!.root||current.issue.bodySha256!==work!.issue.bodySha256||
+           current.preparation?.repositoryPath!==repositories[i])throw new Error('project_shared_supplement_binding_changed');
+      }
+    };
+    const check=async()=>{
+      admit();await this.verify(scope);
+      if(canonical(await verifyMembers())!==canonical(members))throw new Error('project_shared_supplement_binding_changed');
+      admit();
+    };
+    await check();await ensureWorkCommit({path:baseRepository,H:B,repository:scope.repository.fullName},
+      workAuthorityProfile(this.config.owner,scope,resolved[0]!.issue.number));
+    await mkdir(directory,{recursive:true,mode:0o700});
+    try{await writeFixed(testPlan,bytes);}
+    catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST'||!(await regular(testPlan)).equals(Buffer.from(bytes)))throw error;}
+    const combination=await sharedWorkIntegration(directory,binding,baseRepository,members,check);
+    if(combination.preview?.state!=='clean')return combination.preview;
+    const controls=await this.controls(scope);
+    return controls.testIntegration(authority.source,authority.requestId,{H:authority.authorityHead,B,target},check,admit,
+      effect=>this.store.withIntegrationStart(effect),async(project,authorize)=>{
+        const {plan}=await projectTestPlan(project);
+        if(plan.dependencyDirectory!==authority.dependencyDirectory||canonical(plan.executor)!==canonical(authority.executor))
+          throw new Error('project_shared_supplement_test_environment_changed');
+        return validateWorkIntegration(combination.directory,combination.input,{...project,testPlan,testPlanSha256},
+          check,(workspace,H)=>authorize(workspace,H,testPlanSha256));
+      },members);
+  }
+  async reviewSupplement(scope:ProjectChatScope,source:SupplementPlanningSource,checkReceived:()=>void,verifySource?:()=>Promise<void>,revise?:string){
     const {input}=source,work=this.store.list(scope).find(d=>d.source===input.target.source);
     if(!work||work.stopRequested||work.requestId!==input.target.requestId)throw new Error('project_supplement_original_target_changed');
     const path=supplementPlanningDirectory(this.config.root,input);
     if(this.issueReviews.has(path))return {state:'running',requestId:input.requestId};
     const config=await this.executor(true),mode=config.executionKind??'native_capture';
-    if(await this.supplementReview(input,mode))return {state:'returned',requestId:input.requestId};
+    if(await this.supplementReview(input,mode,source.context))return {state:'returned',requestId:input.requestId};
     if(await exists(path)){
       const previous=await this.supplementReviewState(input);
-      if(previous?.state!=='ready_to_retry')return {state:previous?.state??'pending_or_unknown',requestId:input.requestId};
+      const revision=revise&&previous?.state==='returned'&&'canRevise' in previous&&previous.canRevise&&previous.reviewSha256===revise;
+      if(!revision&&(revise||previous?.state!=='ready_to_retry'))return {state:previous?.state??'pending_or_unknown',requestId:input.requestId};
+    }else if(revise){
+      throw new Error('project_supplement_review_binding_changed');
     }
     const peer=currentAIChoice('verifier_impact');
     if(peer?.tool!=='kimi'||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||peer.project.nodeId!==scope.repository.nodeId)
@@ -107,7 +170,7 @@ export class ProjectWork{
     job.promise=(async()=>{
       await mkdir(join(this.config.root,'supplement-planning'),{recursive:true,mode:0o700});
       await planAndReviewSupplement(this.config.root,source,peer,config,this.config.verification,check,admit,()=>job.stop,
-        session=>{job.session=session;},stop=>{job.stopPeer=stop;});
+        session=>{job.session=session;},stop=>{job.stopPeer=stop;},revise);
     })().catch(()=>{/* The intent and any partial review stay available at the fixed original path. */}).finally(()=>this.issueReviews.delete(path));
     return {state:'running',requestId:input.requestId};
   }
@@ -366,7 +429,7 @@ export class ProjectWork{
     if(b.issueBodySha256!==d.issue.bodySha256||!material||d.stopRequested)throw new Error('project_issue_review_binding_changed');
     const path=this.issueReviewPath(material),previous=await this.issueReviewState(scope,d,undefined,true);
     const nextKind=previous&&'requiredExecutionKind' in previous?previous.requiredExecutionKind:undefined;
-    if(previous&&!nextKind)return previous;
+    if(previous&&!nextKind&&previous.state!=='ready_to_retry')return previous;
     const directory=nextKind?this.issueReviewPath(material,nextKind):path;
     const peer=currentAIChoice('verifier_impact');
     if(peer?.tool!=='kimi'||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||peer.project.nodeId!==scope.repository.nodeId)throw new Error('project_issue_review_second_company_required');
@@ -874,7 +937,7 @@ export class ProjectWork{
       if(review&&'historical' in review)return review;
       throw new Error('project_work_integration_fresh_review_unavailable');
     }
-    if(review&&body.fresh!==true)return review;
+    if(review&&body.fresh!==true&&review.state!=='ready_to_retry')return review;
     const peer=currentAIChoice('verifier_impact');
     if(peer?.tool!=='kimi'||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||peer.project.nodeId!==scope.repository.nodeId)
       throw new Error('project_issue_review_second_company_required');

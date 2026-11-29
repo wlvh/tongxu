@@ -1,5 +1,5 @@
 import type {WorkValidation,PreviousValidations} from './project-work-contract.js';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {readdir} from 'node:fs/promises';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
@@ -9,7 +9,8 @@ import {readProjectIssueReview,runProjectIssueReview} from './project-issue-revi
 import {writeFixed} from './project-work-runtime.js';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import {withQueueRepairLock} from './queue-repair.js';
-import type {SupplementReviewInput,ReviewedSupplement} from './project-supplement-review.js';
+import type {SupplementReviewInput,ReviewedSupplement,SharedSupplementDecision} from './project-supplement-review.js';
+import type {SupplementGroup} from './project-chat.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
 import type {DockerConfig} from './docker-sandbox.js';
@@ -18,8 +19,37 @@ import {firstCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-wo
 
 export type SupplementPlanningSource={
   previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt:CodingWorkflowPrompt;
+  context?:SupplementPlanningContext;
 };
-export function supplementPlanningDirectory(root:string,input:SupplementReviewInput){
+export type SupplementPlanningContext=
+  {kind:'shared';group:SupplementGroup;material:Array<{issue:{number:number;body:string;bodySha256:string;url?:string};head:string|null}>}
+  |{kind:'member';decision:SharedSupplementDecision};
+export function withSupplementContext(source:SupplementPlanningSource,context:SupplementPlanningContext):SupplementPlanningSource{
+  const guide=context.kind==='shared'
+    ?'Define the common interface and failure semantics once. The validation script runs with all selected work commits combined. It must exercise the actual interaction, including the important failure, without substituting implementations or requiring either isolated member to contain the other.'
+    :'Use the already reviewed shared interface decision as a fixed requirement. Confirm the obligation of this work and plan a test that runs in this work alone. The shared validation will separately test the combined interaction and its failure.';
+  const body=source.issue.body+'\n\n## Shared supplement coordination\n\n'+guide+'\n\n'+canonical(context);
+  return {...source,context,issue:{...source.issue,body,bodySha256:hash(body)}};
+}
+type Requirement=Pick<ReviewedSupplement,'requirement'|'acceptance'|'validation'>;
+type ReturnedReview=Extract<NonNullable<Awaited<ReturnType<typeof readProjectIssueReview>>>,{state:'returned'}>;
+type ReviewedVersion={revision:Requirement;material:Parameters<typeof readProjectIssueReview>[1];review:ReturnedReview};
+function reviewSha256(version:ReviewedVersion){
+  return hash(canonical({material:version.material,review:version.review}));
+}
+function canRevise({review}:ReviewedVersion){
+  const verdicts=[review.correctness.exchanged.verdict,review.minimality.exchanged.verdict];
+  return verdicts.includes('REWORK_REQUIRED')&&!verdicts.includes('OWNER_DECISION_REQUIRED');
+}
+const revisionSource=(source:SupplementPlanningSource,previous?:ReviewedVersion)=>{
+  if(!previous)return source;
+  const body=source.issue.body+'\n\n## Amend this supplement using both complete exchanged reviews\n\n'+canonical({
+    previousReviewSha256:reviewSha256(previous),previousRequirement:previous.revision,
+    correctness:previous.review.correctness.exchanged,minimality:previous.review.minimality.exchanged
+  });
+  return {...source,issue:{...source.issue,body,bodySha256:hash(body)}};
+};
+export function supplementPlanningDirectory(root:string,input:Pick<SupplementReviewInput,'requestId'|'formalBase'>){
   if(!/^supplement-[a-f0-9-]{36}$/.test(input.requestId)||input.formalBase!==undefined&&!/^[a-f0-9]{64}$/.test(input.formalBase))
     throw new Error('project_supplement_review_binding_changed');
   return join(root,'supplement-planning',input.requestId+(input.formalBase?'-'+input.formalBase:''));
@@ -52,54 +82,100 @@ async function unsentPreparation(path:string,verification:DockerConfig){
       processState(process.pid)==='ended'&&await exists(stdin)&&(Number.isInteger(exit.code)||typeof exit.signal==='string');
   }catch{return false;}
 }
-const reviewedMaterial=async(directory:string,source:SupplementPlanningSource,proposal:{goal:string;acceptance:string[];validation:WorkValidation})=>{
-  if(source.previousValidations){
+const reviewedMaterial=async(directory:string,source:SupplementPlanningSource,proposal:{goal:string;acceptance:string[];validation:WorkValidation},previous?:ReviewedVersion)=>{
+  if(source.previousValidations||source.context||previous){
     const actual=JSON.parse((await regular(join(directory,'input.json'),512*1024)).toString());
     if(canonical(actual.previousValidations)!==canonical(source.previousValidations)||canonical(actual.issue)!==canonical(source.issue)||
        actual.userGoal!==source.input.text||canonical(actual.workflowPrompt)!==canonical(source.workflowPrompt))throw new Error('project_supplement_review_binding_changed');
   }
   if(proposal.validation.replaces?.some(change=>!source.previousValidations?.definitions.some(def=>def.ref===change.ref)))throw new Error('project_supplement_validation_replacement_changed');
-  const revision={input:source.input,...(source.previousValidations?{previousValidations:source.previousValidations}:{}),requirement:proposal.goal,acceptance:proposal.acceptance,validation:proposal.validation};
-  const body=source.issue.body+'\n\n## 追加要求和验收版本\n\n'+canonical(revision);
+  const revision={requirement:proposal.goal,acceptance:proposal.acceptance,validation:proposal.validation};
+  const body=source.issue.body+'\n\n## 追加要求和验收版本\n\n'+canonical({input:source.input,
+    ...(source.previousValidations?{previousValidations:source.previousValidations}:{}),...revision});
   return {revision,material:{work:source.input.target.source,repository:source.input.repository,head:source.input.H1,goal:source.input.text,
     ...(source.workflowPrompt.revision!==firstCodingWorkflowRevision?{workflowRevision:source.workflowPrompt.revision}:{}),
     issue:{number:source.issue.number,body,bodySha256:hash(body),url:source.issue.url}}};
 };
-async function readPlanning(root:string,input:SupplementReviewInput,verification?:DockerConfig){
-  const directory=supplementPlanningDirectory(root,input),ref=join(directory,'request.json');
-  if(!await exists(ref))return null;
-  const request=JSON.parse((await regular(ref,1024*1024)).toString()) as SupplementPlanningSource;
-  if(canonical(request.input)!==canonical(input))throw new Error('project_supplement_review_binding_changed');
+async function readVersion(directory:string,source:SupplementPlanningSource,verification?:DockerConfig,previous?:ReviewedVersion){
+  const request=revisionSource(source,previous);
   const preparation=await preparationAttempt(directory),proposal=await readWorkProposal(preparation.path,request.source).catch(()=>null);
   if(!proposal){
     const retry=verification&&!await exists(join(directory,'review'))&&await unsentPreparation(preparation.path,verification);
     return {state:retry?'ready_to_retry' as const:'pending_or_unknown' as const};
   }
   if(!proposal.ready||proposal.validationProblem)return {state:'awaiting_requirements' as const};
-  const {revision,material}=await reviewedMaterial(preparation.path,request,proposal.proposal);
+  const {revision,material}=await reviewedMaterial(preparation.path,request,proposal.proposal,previous);
+  if(previous&&canonical(previous.revision)===canonical(revision))return {state:'awaiting_requirements' as const};
   const review=await readProjectIssueReview(join(directory,'review'),material);
-  if(review?.state!=='returned')return {state:await exists(join(directory,'review'))?'pending_or_unknown' as const:'ready_to_retry' as const};
+  if(review?.state!=='returned')return {state:review?.state??(await exists(join(directory,'review'))?'pending_or_unknown' as const:'ready_to_retry' as const)};
   return {state:'returned' as const,revision,material,review};
 }
-export async function supplementPlanningStatus(root:string,input:SupplementReviewInput,verification:DockerConfig){
-  const result=await readPlanning(root,input,verification);
-  if(!result)return null;
-  if(result.state!=='returned')return {state:result.state};
-  return {state:result.state,approved:result.review.approved,openai:result.review.correctness.exchanged,
-    moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind};
+async function requirementVersions(directory:string,source:SupplementPlanningSource,verification?:DockerConfig){
+  const folders=(await readdir(directory)).filter(name=>name.startsWith('requirement-'));
+  let path=directory,previous:ReviewedVersion|undefined;
+  const history:ReviewedVersion[]=[];
+  for(let version=2;version<=folders.length+1;version++){
+    const name='requirement-'+version;
+    if(!folders.includes(name))throw new Error('project_supplement_review_binding_changed');
+    const result=await readVersion(path,source,verification,previous);
+    if(result.state!=='returned'||!canRevise(result))throw new Error('project_supplement_review_binding_changed');
+    history.push(result);previous=result;path=join(directory,name);
+    await privateDirectory(path,false);
+    if((await regular(join(path,'previous.json'))).toString()!==canonical({reviewSha256:reviewSha256(result)}))
+      throw new Error('project_supplement_review_binding_changed');
+  }
+  return {path,previous,history,version:folders.length+1,result:await readVersion(path,source,verification,previous)};
 }
-export async function readPlannedSupplement(root:string,input:SupplementReviewInput,executionKind:string):Promise<ReviewedSupplement|null>{
-  const result=await readPlanning(root,input);
-  if(result?.state!=='returned'||!result.review.approved||result.review.executionKind!==executionKind)return null;
+async function readPlanning(root:string,input:SupplementReviewInput,verification?:DockerConfig){
+  const directory=supplementPlanningDirectory(root,input),ref=join(directory,'request.json');
+  if(!await exists(ref))return null;
+  const request=JSON.parse((await regular(ref,1024*1024)).toString()) as SupplementPlanningSource;
+  if(canonical(request.input)!==canonical(input))throw new Error('project_supplement_review_binding_changed');
+  return {...await requirementVersions(directory,request,verification),source:request};
+}
+const reviewStatus=(result:ReviewedVersion)=>({state:'returned' as const,approved:result.review.approved,
+  openai:result.review.correctness.exchanged,moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind,
+  reviewSha256:reviewSha256(result),canRevise:canRevise(result)});
+function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlanning>>>){
+  const {result,version,history}=versions;
+  return {...(result.state==='returned'?reviewStatus(result):{state:result.state}),version,
+    ...(history.length?{history:history.map(reviewStatus)}:{})};
+}
+export async function supplementPlanningStatus(root:string,input:SupplementReviewInput,verification:DockerConfig){
+  const versions=await readPlanning(root,input,verification);
+  return versions?planningStatus(versions):null;
+}
+function approvedRequirement(result:NonNullable<Awaited<ReturnType<typeof readPlanning>>>['result'],executionKind:string,shared?:SharedSupplementDecision):ReviewedSupplement|null{
+  if(result.state!=='returned'||!result.review.approved||result.review.executionKind!==executionKind)return null;
   const {review,revision,material}=result;
   const replies=[review.correctness,review.minimality].flatMap((p,index)=>[
     {seat:index?'minimality':'completion',sessionId:p.sessionId,sha256:hash(canonical(p.initial))},
     {seat:index?'minimality-exchange':'completion-exchange',sessionId:p.sessionId,sha256:hash(canonical(p.exchanged))}
   ]);
-  return {inputSha256:material.issue.bodySha256,reviewRun:hash(canonical({material,replies})),requirement:revision.requirement,acceptance:revision.acceptance,validation:revision.validation,replies};
+  return {inputSha256:material.issue.bodySha256,reviewRun:hash(canonical({material,replies})),...revision,replies,
+    ...(shared?{shared}:{})};
+}
+export async function readPlannedSupplement(root:string,input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext):Promise<ReviewedSupplement|null>{
+  const planning=await readPlanning(root,input);
+  return planning&&canonical(planning.source.context??null)===canonical(context??null)?
+    approvedRequirement(planning.result,executionKind,context?.kind==='member'?context.decision:undefined):null;
+}
+export async function readSharedSupplementPlanning(root:string,group:SupplementGroup,verification:DockerConfig,executionKind:string){
+  if(!group.anchor)return null;
+  const requestId='supplement-'+group.id,path=join(supplementPlanningDirectory(root,{requestId}),'request.json');
+  if(!await exists(path))return null;
+  const original=JSON.parse((await regular(path,1024*1024)).toString()) as SupplementPlanningSource;
+  if(original.input.requestId!==requestId||original.input.text!==group.text||original.input.formalBase||original.context?.kind!=='shared'||
+     canonical(original.context.group)!==canonical(group)||
+     canonical(group.members.find(member=>member.id===group.anchor)?.target)!==canonical(original.input.target))
+    throw new Error('project_shared_supplement_binding_changed');
+  const versions=await requirementVersions(dirname(path),original,verification),status=planningStatus({...versions,source:original});
+  const approved=approvedRequirement(versions.result,executionKind);
+  if(approved?.validation.replaces?.length)throw new Error('project_shared_supplement_binding_changed');
+  return {input:original.input,source:original,status,decision:approved?{...approved,group} as SharedSupplementDecision:null};
 }
 export async function planAndReviewSupplement(root:string,source:SupplementPlanningSource,peer:AIRuntimeChoice,config:RepairConfig,verification:DockerConfig,
-  check:()=>Promise<void>,admit:()=>void,stopped:()=>boolean,onSession:(s:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void){
+  check:()=>Promise<void>,admit:()=>void,stopped:()=>boolean,onSession:(s:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,revise?:string){
   const directory=supplementPlanningDirectory(root,source.input);
   return withQueueRepairLock(join(root,'supplement-planning'),source.input.requestId.slice('supplement-'.length),async()=>{
     await check();await privateDirectory(directory,!await exists(directory));
@@ -109,20 +185,29 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
       if(!Object.hasOwn(saved,'previousValidations')){const {previousValidations:_,...legacy}=source;source=legacy;}
     }
     await writeFixed(path,canonical(source));
-    if(await exists(join(directory,'review')))return {state:'pending_or_unknown'};
-    const previous=await preparationAttempt(directory);
+    const versions=await requirementVersions(directory,source,verification);
+    let current=versions.path,prior=versions.previous;
+    if(revise){
+      if(versions.result.state!=='returned'||!canRevise(versions.result)||reviewSha256(versions.result)!==revise)return {state:versions.result.state};
+      prior=versions.result;current=join(directory,'requirement-'+(versions.version+1));
+      await privateDirectory(current,true);
+      await writeFixed(join(current,'previous.json'),canonical({reviewSha256:revise}));
+    }else if(versions.result.state!=='ready_to_retry')return {state:versions.result.state};
+    source=revisionSource(source,prior);
+    const previous=await preparationAttempt(current);
     let preparedDirectory=previous.path;
     let prepared=await readWorkProposal(preparedDirectory,source.source).catch(()=>null);
     if(!prepared){
       if(!await unsentPreparation(previous.path,verification))throw new Error('project_supplement_original_preparation_unknown');
-      const attempt=previous.attempt?join(directory,'preparation-'+(previous.attempt+1)):previous.path;
+      const attempt=previous.attempt?join(current,'preparation-'+(previous.attempt+1)):previous.path;
       preparedDirectory=attempt;
       prepared=await prepareWorkProposal({source:source.source,issue:source.issue,goal:source.input.text,directory:attempt,
         config,verification,check,stopped,onSession,workflowPrompt:source.workflowPrompt,previousValidations:source.previousValidations});
     }
     if(!prepared.ready||prepared.validationProblem)return {state:'awaiting_requirements'};
-    const {material}=await reviewedMaterial(preparedDirectory,source,prepared.proposal);
-    await runProjectIssueReview(join(directory,'review'),material,peer,config,check,admit,onSession,onPeer);
+    const {material,revision}=await reviewedMaterial(preparedDirectory,source,prepared.proposal,prior);
+    if(prior&&canonical(prior.revision)===canonical(revision))return {state:'awaiting_requirements'};
+    await runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer);
     return {state:'returned'};
   });
 }

@@ -71,6 +71,40 @@ test('a delivered late supplement offers explicit ordinary continuation without 
   p.sends[0]!.resolve({ok:true,status:202,json:async()=>({})});await flush();
   p.calls[0]!.resolve(list);await flush();p.calls[1]!.resolve({messages:[],supplements:[row]});await action;
 });
+test('a shared supplement exposes its own reviewed contract, exact revision action and separate joint result',async()=>{
+  const p=await page(),target={source:'A',requestId:A,task:'task-A',operation:A},revise='c'.repeat(64);
+  const receipt={id:B,target,originalRequestId:A,text:'The original group request',
+    original:{issue:72,H1:'a'.repeat(40),canRequestReview:true,planning:{state:'returned',canRevise:true,reviewSha256:revise}}};
+  const group={id:A,state:'awaiting_shared_review',members:[{id:B,target}]};
+  p.run(`entryInfo.projectWork=true;Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,
+    conversationId:A,supplements:[receipt],sharedSupplements:[group]})});renderProjectChat()`);
+  const buttons=()=>p.nodes.get('project-chat-supplements')!.children.flatMap(row=>row.children).filter(el=>el.tag==='button');
+  const finish=async(index:number,action:Promise<unknown>,projection:object)=>{
+    p.sends[index]!.resolve({ok:false,status:503,json:async()=>({error:'fixture'})});
+    await flush();p.calls[index*2]!.resolve(list);
+    await flush();p.calls[index*2+1]!.resolve({messages:[],supplements:[receipt],sharedSupplements:[projection]});
+    await action;
+  };
+  assert.equal(buttons().some(el=>el.textContent==='按原双审意见修订并重审'),false);
+  const begin=buttons().find(el=>el.textContent.includes('准备并审查共同约定'))!.onclick();
+  assert.equal(p.sends[0]!.path,'/api/project-secretary/review-shared-supplement');
+  assert.deepEqual(JSON.parse(p.sends[0]!.options.body),{requestId:A,member:B});
+  await finish(0,begin,group);
+  const accepted={...group,state:'reviewed',decision:{requirement:'Use the same report ID',acceptance:['Queued reports cannot download']},canVerify:true};
+  p.run(`chatData().sharedSupplements=[${JSON.stringify(accepted)}];renderProjectChat()`);
+  const revision=buttons().find(el=>el.textContent==='按原双审意见修订并重审')!.onclick();
+  assert.equal(p.sends[1]!.path,'/api/project-secretary/review-supplement');
+  assert.deepEqual(JSON.parse(p.sends[1]!.options.body),{requestId:B,revise});
+  await finish(1,revision,accepted);
+  const verify=buttons().find(el=>el.textContent==='验证各项工作的共同场景')!.onclick();
+  assert.equal(p.sends[2]!.path,'/api/project-secretary/verify-shared-supplement');
+  assert.deepEqual(JSON.parse(p.sends[2]!.options.body),{requestId:A});
+  await finish(2,verify,accepted);
+  p.run(`Object.assign(chatData().sharedSupplements[0],{validation:{state:'failed',H:'tested-head'},canVerify:false});renderProjectChat()`);
+  const groupText=p.nodes.get('project-chat-supplements')!.children[0]!.children.map(el=>el.textContent);
+  assert.ok(groupText.includes('组合登记测试失败：tested-head'));
+  assert.equal(buttons().some(el=>el.textContent==='验证各项工作的共同场景'),false);
+});
 test('the real conversation selector queues a new read and never paints a delayed A reply under B',async()=>{
   const p=await page();p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:messages(A)})});renderProjectChat()`);
   const pending=p.run('loadProjectChat()');p.calls[0]!.resolve(list);await flush();assert.ok(p.calls[1]!.path.endsWith(A));

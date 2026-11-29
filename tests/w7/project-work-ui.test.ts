@@ -95,6 +95,13 @@ test('Issue review displays the execution kind and offers a new review after a m
  }
  const mismatch=render({executionKind:'fixture',state:'returned',approved:false,historicalApproval:true,requiredExecutionKind:'native_capture'});
  assert.match(texts(mismatch),/协议样例已交换并通过/);assert.ok(find(mismatch,'对这版 Issue 发起双公司审查'));assert.equal(p.fetchCalls.length,0);
+ assert.equal(find(render({state:'pending_or_unknown'}),'继续原 Issue 双公司审查'),undefined);
+ const retry=find(render({state:'ready_to_retry'}),'继续原 Issue 双公司审查');
+ assert.ok(retry);
+ const action=retry.onclick();
+ assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+item.id+'/review-issue');
+ assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{issueBodySha256:item.issue.bodySha256});
+ respond(p,0,{error:'project_issue_review_binding_changed'},503);await action;
 });
 
 test('a historical combination review offers an explicit fresh review for the same tested candidate',async()=>{
@@ -118,6 +125,14 @@ test('a historical combination review offers an explicit fresh review for the sa
   assert.match(p.run('projectWorkData().actionError'),/当前无法发起新审查/);
   p.run("projectWorkData().detail.integrationReview={state:'pending_or_unknown'};renderProjectWork();");
   assert.equal(find(p.nodes.get('content'),'对同一组合重新发起双公司审查'),undefined);
+  assert.equal(find(p.nodes.get('content'),'继续原组合双公司审查'),undefined);
+  p.run("projectWorkData().detail.integrationReview={state:'ready_to_retry'};renderProjectWork();");
+  const retry=find(p.nodes.get('content'),'继续原组合双公司审查');
+  assert.ok(retry);
+  const continueReview=retry.onclick();
+  assert.equal(p.fetchCalls[1]!.path,'/api/project-work/'+summary.id+'/integration-review');
+  assert.deepEqual(JSON.parse(p.fetchCalls[1]!.options.body),{H,B,target:'main'});
+  respond(p,1,{error:'project_work_integration_preview_changed'},503);await continueReview;
 });
 
 test('a clean combination uses the project mode from detail and sends the exact work head and target',async()=>{

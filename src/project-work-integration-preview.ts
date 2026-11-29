@@ -274,7 +274,7 @@ export async function readWorkIntegrationPreview(directory:string,source:WorkInt
   }catch{return {state:'pending_or_unknown' as const,...source};}
 }
 
-export async function previewWorkIntegration(directory:string,source:WorkIntegrationPreviewInput,repository:string,check:()=>Promise<void>){
+export async function previewWorkIntegration(directory:string,source:WorkIntegrationPreviewInput,repository:string|string[],check:()=>Promise<void>){
   if(![source.H0,source.H,source.B].every(sha=>/^[a-f0-9]{40}$/.test(sha)))throw new Error('project_work_integration_preview_changed');
   await check();
   try{await privateDirectory(directory,true);}
@@ -283,9 +283,38 @@ export async function previewWorkIntegration(directory:string,source:WorkIntegra
   const gitDirectory=join(directory,'objects.git');await mkdir(gitDirectory,{mode:0o700});
   const init=await captureIntegrationGit(join(directory,'init'),{cwd:gitDirectory,args:['init','--bare','--object-format=sha1','--template='],stdin:Buffer.alloc(0)},effect=>effect(),check);
   if(!init.successful)throw new Error('project_work_integration_git_unavailable');
-  const {objectDirectory}=await inspectObjectSource(repository);
+  const repositories=typeof repository==='string'?[repository]:repository;
+  const objectDirectories=[...new Set((await Promise.all(repositories.map(inspectObjectSource))).map(source=>source.objectDirectory))];
   const info=join(gitDirectory,'objects','info');await mkdir(info,{recursive:true,mode:0o700});
-  await writeFile(join(info,'alternates'),objectDirectory+'\n',{flag:'wx',mode:0o600});
+  await writeFile(join(info,'alternates'),objectDirectories.join('\n')+'\n',{flag:'wx',mode:0o600});
   await captureIntegrationGit(join(directory,'merge'),mergeStep(directory,source),effect=>effect(),check);
   return readWorkIntegrationPreview(directory,source);
+}
+
+/** Fold the current project base and each independent work commit in the
+ * fixed receipt order. Each intermediate commit has its own Git capture;
+ * the last step uses ordinary combination validation and receipt recovery. */
+export async function sharedWorkIntegration(directory:string,binding:Omit<WorkIntegrationPreviewInput,'H'>,
+  baseRepository:string,members:Array<{H:string;workspace:string}>,check?:()=>Promise<void>){
+  let previous=binding.B;
+  const repositories=[baseRepository];
+  for(const [index,member] of members.entries()){
+    const step=join(directory,'member-'+(index+1)),input={...binding,B:previous,H:member.H};
+    repositories.push(member.workspace);
+    const preview=check?await previewWorkIntegration(step,input,repositories,check):await readWorkIntegrationPreview(step,input);
+    if(preview?.state!=='clean')return {preview,input,directory:step};
+    if(index===members.length-1)return {preview,input,directory:step};
+    const command=candidateStep(step,input,preview.tree),path=join(step,'prefix-commit');
+    let capture;
+    if(check&&!await exists(path)){
+      try{capture=await captureIntegrationGit(path,command,effect=>effect(),check);}
+      catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
+    }
+    if(!capture)capture=await readIntegrationGit(path,command).catch(()=>null);
+    previous=commitIdentity(command.stdin);
+    if(!capture?.successful||capture.stdout.toString().trim()!==previous)
+      return {preview:{state:'pending_or_unknown' as const},input,directory:step};
+    repositories.push(join(step,'objects.git'));
+  }
+  throw new Error('project_shared_supplement_members_required');
 }

@@ -9,15 +9,16 @@ import {runMessages} from './messages.js';
 import {readCodingWorkflowSource} from './coding-workflow-source.js';
 import {validateFormalReview} from './formal-review-contract.js';
 import {QueueStore} from './queue-store.js';
-import type {SupplementTarget} from './project-chat.js';
+import type {SupplementGroup,SupplementTarget} from './project-chat.js';
 
 export type SupplementReviewInput={
   repository:string; target:SupplementTarget; H1:string; requestId:string; text:string; formalBase?:string;
 };
 export type ReviewedSupplement={
   inputSha256:string; reviewRun:string; requirement:string; acceptance:string[];
-  validation:WorkValidation; replies:Array<{seat:string;sessionId:string;sha256:string}>;
+  validation:WorkValidation; replies:Array<{seat:string;sessionId:string;sha256:string}>;shared?:SharedSupplementDecision;
 };
+export type SharedSupplementDecision=Omit<ReviewedSupplement,'shared'>&{group:SupplementGroup};
 const materialName='project-supplement-requirement.json';
 const text=(value:unknown,limit:number):value is string=>typeof value==='string'&&!!value.trim()&&!value.includes('\0')&&Buffer.byteLength(value)<=limit;
 const company=(tool:string)=>({codex:'OpenAI',kimi:'Moonshot',claude:'Anthropic'}[tool]);

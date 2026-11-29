@@ -500,6 +500,12 @@ for(const boundary of ['stop-before-start','revoke-before-start','stop-at-start'
 for(const scenario of ['correction','first-input','revoked'] as const)
  test('published formal repair ordinary HTTP recovery '+scenario,t=>firstUseProjectWork(t,'project-development',false,undefined,scenario));
 test('fresh adopted unassociated Issue requires review before ordinary HTTP implementation',t=>firstUseProjectWork(t,'project-new-file-unreviewed'));
+test('ordinary Issue double review resumes a proven zero-input attempt after cold opening',t=>firstUseProjectWork(t,'review-recovery-issue'));
+test('ordinary Issue double review reads a sent first seat without sending either seat again',t=>firstUseProjectWork(t,'review-recovery-sent'));
+test('ordinary supplement double review retries zero inputs then revises the same receipt from both original reports',t=>firstUseProjectWork(t,'supplement-review-revision'));
+test('ordinary local combination review retries only the proven unsent attempt',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'local-review'));
+for(const fault of ['shared-interface-fail','shared-interface-pass'])
+ test('ordinary shared report interface uses one decision and executes the exact joint candidate '+fault,t=>firstUseProjectWork(t,fault));
 test('normal sourced project preparation implements and tests a new-file-only proposal',t=>firstUseProjectWork(t,'project-new-file'));
 test('normal preparation freezes a switched workflow for new work and retains previously prepared inputs',t=>firstUseProjectWork(t,'workflow-default'));
 test('frozen V4 work starts while newer V5 approval on the same Issue is unreadable',t=>firstUseProjectWork(t,'workflow-same-issue'));
@@ -1604,6 +1610,62 @@ async function secretaryWorkPage(t:TestContext,mode='coordinate',beforeIssue?:()
  const workBody=(text='Implement exactly the selected approved Issue and preserve this entire original message: 完整原话。')=>({conversationId:randomUUID(),requestId:randomUUID(),parent:null,question:text,workTarget:{source:'implementation',issueNumber:74}}),trace=async()=>((await readFile(f.project.trace,'utf8')).trim().split('\n').filter(Boolean).map(s=>JSON.parse(s)));
  return {...f,wait,workBody,trace};
 }
+
+test('busy secretary saves a selected approved work and cold continuation consumes it once',async t=>{
+ const f=await secretaryWorkPage(t),first=f.workBody('Original secretary round'),second={...f.workBody('Persist the selected work intact while busy'),
+   conversationId:first.conversationId,parent:first.requestId},withdraw={...f.workBody('Withdraw this queued approved work before sending'),
+   conversationId:first.conversationId,parent:second.requestId};
+ const turn=BoundedCodexSession.prototype.turn;
+ let atTurn!:()=>void,release!:()=>void;
+ const entered=new Promise<void>(resolve=>atTurn=resolve),hold=new Promise<void>(resolve=>release=resolve);
+ const pause=t.mock.method(BoundedCodexSession.prototype,'turn',async function(this:BoundedCodexSession,...args:Parameters<typeof turn>){
+   if(JSON.parse(args[0]).question===first.question){atTurn();await hold;throw new Error('fixture_original_secretary_interrupted');}
+   return turn.apply(this,args);
+ });
+ try{
+   assert.equal((await supplementPost(f,'ask',first)).status,202);
+   let timeout:ReturnType<typeof setTimeout>|undefined;
+   try{await Promise.race([entered,new Promise((_,reject)=>timeout=setTimeout(()=>reject(new Error('fixture_secretary_not_busy')),8000))]);}
+   finally{clearTimeout(timeout);}
+   const saved=await supplementPost(f,'ask',second);
+   assert.equal(saved.status,202,JSON.stringify(saved.value));assert.equal(saved.value.status,'queued');
+   assert.equal((await supplementPost(f,'ask',second)).value.duplicate,true);
+   assert.equal((await supplementPost(f,'continue-work',{requestId:second.requestId})).value.error,'project_work_secretary_input_pending');
+   assert.equal((await supplementPost(f,'ask',withdraw)).value.status,'queued');
+   assert.equal((await supplementPost(f,'cancel-work',{requestId:withdraw.requestId})).status,200);
+   const db=new DatabaseSync(join(f.project.root,'project-chats','conversations.sqlite'),{readOnly:true});
+   try{assert.deepEqual({...db.prepare('SELECT m.phase, w.target FROM messages m JOIN task_work_requests w ON m.id=w.id WHERE m.id=?').get(second.requestId)},
+     {phase:'queued',target:canonical(second.workTarget)});}
+   finally{db.close();}
+   const close=f.app.close();release();await close;
+ }finally{release();pause.mock.restore();}
+ const app=await startWorkbench(f.planPath,undefined,{githubReader:f.github});t.after(()=>app.close());
+ const url=new URL(app.url),headers={...f.headers,Authorization:'Bearer '+url.hash.slice(1)};
+ const get=async(path:string)=>{const r=await fetch(url.origin+path,{headers});return await r.json() as any;};
+ const post=async(name:string,body:unknown)=>{
+   const r=await fetch(url.origin+'/api/project-secretary/'+name,{method:'POST',headers:{...headers,Origin:url.origin,'Content-Type':'application/json'},body:canonical(body)});
+   return {status:r.status,value:await r.json() as any};
+ };
+ const path='/api/project-secretary/conversations/'+second.conversationId;
+ await get('/api/github/projects');const before=await get(path);
+ assert.equal(before.messages[1].status,'queued');assert.equal(before.workRequests[1].id,second.requestId);
+ assert.equal(before.messages[2].problem,'project_chat_queued_cancelled');
+ assert.deepEqual(before.workRequests[1].target,second.workTarget);
+ assert.equal((await f.trace()).filter(row=>row.role==='secretary'&&row.context.question===second.question).length,0);
+ await Promise.all([post('continue-question',{requestId:second.requestId}),post('continue-question',{requestId:second.requestId})]);
+ let finished:any;
+ for(let i=0;i<300;i++){
+   finished=await get(path);
+   if(finished.messages[1]?.status==='completed'&&finished.workRequests[1]?.original?.status==='completed')break;
+   await new Promise(resolve=>setTimeout(resolve,35));
+ }
+ assert.equal(finished.workRequests[1].originalRequestId,second.requestId);
+ assert.equal(finished.workRequests[1].original.status,'completed');
+ const started=(await f.trace()).filter(row=>row.kind==='model-input');
+ assert.equal(started.filter(row=>row.role==='secretary'&&row.context.question===second.question).length,1);
+ assert.equal(started.filter(row=>row.role==='secretary'&&row.context.question===withdraw.question).length,0);
+ assert.equal(f.messages.q.issueImplementations().requests('implementation').length,1);
+});
 
 test('project secretary actually coordinates selected approved work, passes full origin to original implementer and reads the same H1/report without duplicates',async t=>{
  const f=await secretaryWorkPage(t),body=f.workBody();const options=await f.get('/api/project-secretary');assert.equal(options.status,200);assert.equal(options.value.work.options.length,1);assert.equal((await supplementPost(f,'ask',body)).status,202);

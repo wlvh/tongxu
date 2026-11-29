@@ -1,8 +1,10 @@
 import {ReceptionControls} from './reception-controls.js';
 import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject} from './formal-review-controls.js';
 import {IssueImplementationControls} from './issue-implementation-controls.js';
-import {ProjectChat,repairPredecessorMatches} from './project-chat.js';
+import {ProjectChat,repairPredecessorMatches,type ProjectChatScope,type SupplementGroup,type SupplementTarget} from './project-chat.js';
 import {ProjectWork,type FormalCombinationBinding} from './project-work.js';
+import {withSupplementContext} from './project-supplement-planning.js';
+import type {SharedSupplementDecision,SupplementReviewInput} from './project-supplement-review.js';
 import {ProjectWorkOwner,workOwnerPage} from './project-work-owner.js';
 import {AISettings,validateAISettingsConfig,withAIPreferences,type AISettingsConfig,type AIPreferenceSnapshot} from './ai-settings.js';
 import type {inspectAIProvider} from './ai-catalog.js';
@@ -196,9 +198,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         }
       }
       const receipts=chat.repairInbox(scope,work.target,operation,round,recheck,settled);
-      const projectWork=await openProjectWork();
       return Promise.all(receipts.map(async receipt=>{
-        const approved=await projectWork.supplementReview({repository:scope.repository.fullName,target:work.target,H1:H,
+        const approved=await approvedSupplement(scope,{repository:scope.repository.fullName,target:work.target,H1:H,
           requestId:'supplement-'+receipt.requestId,text:receipt.text},executionKind);
         return {...receipt,...(approved?{revision:approved}:{})};
       }));
@@ -263,7 +264,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     if(p.projectWork){
       const work=await openProjectWork();
       controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
-      controls.setSupplementReview((input,kind)=>work.supplementReview(input,kind),input=>work.supplementReviewState(input));
+      controls.setSupplementReview((input,kind)=>approvedSupplement(scope,input,kind),input=>work.supplementReviewState(input));
       controls.setEndedRepair(async(target,id,text,operation,onPublished,supplement)=>(await formalForSupplement(scope,target,id,text,operation,onPublished,supplement))?.endedRepair);
       await controls.includeGenerated(work.catalogs(scope));
       controls.markGeneratedCurrent(work.currentSources(scope));
@@ -296,6 +297,33 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement),
       async (...original)=>(await openProjectWork()).recoverFormalCombination(scope,...original));
     return formal.workRepairInbox(...args);
+  };
+  const memberGroup=async(scope:ProjectChatScope,id:string)=>p.projectSecretary?
+    (await openProjectChat()).supplementGroup(scope,id,true):null;
+  const approvedSupplement=async(scope:ProjectChatScope,input:SupplementReviewInput,executionKind:string)=>{
+    const work=await openProjectWork(),group=await memberGroup(scope,input.requestId.slice('supplement-'.length));
+    if(!group)return work.supplementReview(input,executionKind);
+    if(group.text!==input.text||!group.members.some(member=>member.id===input.requestId.slice('supplement-'.length)&&
+       canonical(member.target)===canonical(input.target)))throw new Error('project_shared_supplement_binding_changed');
+    const decision=(await work.sharedSupplementPlanning(group,executionKind))?.decision;
+    return decision?work.supplementReview(input,executionKind,{kind:'member',decision}):null;
+  };
+  const sharedMembers=async(scope:ProjectChatScope,decision:SharedSupplementDecision)=>{
+    const controls=await openImplementation(scope);
+    return Promise.all(decision.group.members.map(async member=>{
+      await controls.supplementMemberMaterial(member.target);
+      const repair=await formalForSupplement(scope,member.target,member.id,decision.group.text,undefined,undefined,undefined,true);
+      if(repair?.owned)throw new Error('project_shared_supplement_member_pending');
+      const ordinary=await controls.sharedSupplementCandidate(member.target,member.id,decision.group.text,decision.inputSha256).catch(error=>{
+        if(!(error instanceof Error)||!['implementation_request_not_registered','project_shared_supplement_member_pending'].includes(error.message))throw error;
+        return null;
+      });
+      if(ordinary&&(!repair||!('repairedH' in repair)||!repair.repairedH||
+         await controls.ordinarySupplementContainsRepair(member.target,ordinary.H,repair.repairedH)))return ordinary;
+      if(repair&&'sharedCandidate' in repair&&repair.sharedCandidate)
+        return controls.sharedSupplementCandidate(member.target,member.id,decision.group.text,decision.inputSha256,repair.sharedCandidate);
+      throw new Error('project_shared_supplement_member_pending');
+    }));
   };
   const openProjectChat=():Promise<ProjectChat>=>{
     if(!p.projectSecretary||!github)throw new Error('project_chat_not_configured');
@@ -382,7 +410,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         }
         return controls.workSupplement(target,id,text,before,endedRepair);
       },
-      ...(p.projectWork?{review:async(scope:Parameters<ProjectChat['list']>[0],target:import('./project-chat.js').SupplementTarget,id:string,text:string,stillCurrent:()=>void)=>{
+      ...(p.projectWork?{review:async(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string)=>{
         const repair=await formalForSupplement(scope,target,id,text),ended=repair?.endedRepair;
         if(repair&&'changedBase' in repair&&repair.changedBase&&!ended?.published)throw new Error(repair.reason??'formal_repair_supplement_review_current_required');
         const controls=await openImplementation(scope);
@@ -394,11 +422,57 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             published=undefined;
           }else if(!ended&&('supersededBase' in repair||H!==repair.H1))throw new Error('formal_repair_supplement_current_base_required');
         }
-        const prepared=await controls.supplementPlanningInput(target,id,text,published);
-        return (await openProjectWork()).reviewSupplement(scope,prepared,stillCurrent,published?async()=>{
-          const proof=(await formalForSupplement(scope,target,id,text,published.operation))?.endedRepair;
-          if(!proof||canonical(proof)!==canonical(published))throw new Error('formal_repair_supplement_current_base_required');
-        }:undefined);
+        let prepared=await controls.supplementPlanningInput(target,id,text,published);
+        const work=await openProjectWork(),group=await memberGroup(scope,id),decision=group?(await work.sharedSupplementPlanning(group))?.decision:null;
+        if(group&&!decision)throw new Error('project_shared_supplement_review_required');
+        if(decision)prepared=withSupplementContext(prepared,{kind:'member',decision});
+        return work.reviewSupplement(scope,prepared,stillCurrent,async()=>{
+          if(decision){
+            const latest=await memberGroup(scope,id);
+            if(!latest||canonical((await work.sharedSupplementPlanning(latest))?.decision)!==canonical(decision))
+              throw new Error('project_shared_supplement_binding_changed');
+          }
+          if(published){
+            const proof=(await formalForSupplement(scope,target,id,text,published.operation))?.endedRepair;
+            if(!proof||canonical(proof)!==canonical(published))throw new Error('formal_repair_supplement_current_base_required');
+          }
+        },revise);
+      },group:{
+        async review(scope,saved,anchor,claim,check,revise){
+          const work=await openProjectWork(),previous=await work.sharedSupplementPlanning(saved);
+          if(previous?.status?.state==='running'||previous?.decision)return {state:previous.status?.state??'returned'};
+          const controls=await openImplementation(scope);
+          const source=previous?.source;
+          if(source)return work.reviewSupplement(scope,source,check,undefined,revise);
+          const prepared=await controls.supplementPlanningInput(anchor.target,saved.id,saved.text);
+          const material=await Promise.all(saved.members.map(member=>controls.supplementMemberMaterial(member.target)));
+          const {previousValidations:_,...base}=prepared,group=claim();
+          return work.reviewSupplement(scope,withSupplementContext(base,{kind:'shared',group,material}),check,undefined,revise);
+        },
+        async state(scope,group,receipts){
+          const work=await openProjectWork(),planning=await work.sharedSupplementPlanning(group),decision=planning?.decision;
+          if(!decision)return {state:planning?.status?.state??'awaiting_shared_review',planning:planning?.status??null};
+          const value={state:'reviewed',decision:{requirement:decision.requirement,acceptance:decision.acceptance,sha256:decision.inputSha256,reviewRun:decision.reviewRun}};
+          if(receipts.length!==group.members.length||receipts.some(row=>!row.original.successful||row.original.sharedDecisionSha256!==decision.inputSha256))
+            return value;
+          try{
+            const members=await sharedMembers(scope,decision),validation=await work.sharedSupplementCombination(scope,decision,members);
+            return {...value,members:group.members.map((member,index)=>({...member,H:members[index]!.H})),validation,canVerify:!validation||['not_started','receipt_pending','clean'].includes(validation.state)};
+          }catch(error){return {...value,reason:(error as Error).message};}
+        },
+        async verify(scope,group,results,check){
+          const work=await openProjectWork(),decision=(await work.sharedSupplementPlanning(group))?.decision;
+          if(!decision)throw new Error('project_shared_supplement_review_required');
+          if(results.some(row=>!row.successful||row.sharedDecisionSha256!==decision.inputSha256))
+            throw new Error('project_shared_supplement_member_pending');
+          const current=async()=>{
+            check();
+            if(canonical((await work.sharedSupplementPlanning(group))?.decision)!==canonical(decision))
+              throw new Error('project_shared_supplement_binding_changed');
+            const members=await sharedMembers(scope,decision);check();return members;
+          };
+          return await work.sharedSupplementCombination(scope,decision,await current(),current)??{state:'pending_or_unknown'};
+        }
       }}:{}),
       cancel:async(scope,target,id,text)=>{await(await openImplementation(scope)).cancelSupplement(target,id,text);}
     }:undefined,p.issueImplementation||p.projectWork?{
@@ -500,7 +574,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               return {work,combined:combination?.state==='tested'&&combined?.candidate.B===combination.B&&combined.candidate.target===combination.target?combined:null};
             };
             const reviews=p.formalReview&&result.resultStatus.current?await formalWork().catch(()=>null):null;
-            json(res,200,{...result,formalWork:reviews?.work?{...reviews.work,projectWorkId:result.draft.id}:null,
+            const sharedRequests=p.projectSecretary&&result.draft.source?
+              await openProjectChat().then(chat=>chat.sharedWorkReceipts(selection,result.draft.source!,result.draft.requestId)).catch(()=>[]):[];
+            json(res,200,{...result,...(sharedRequests.length?{sharedRequests}:{}),formalWork:reviews?.work?{...reviews.work,projectWorkId:result.draft.id}:null,
               integrationFormalWork:reviews?.combined?{...reviews.combined,projectWorkId:result.draft.id}:null});
           }else json(res,404,{error:'route_not_found'});
           return;
@@ -620,7 +696,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           if(url.pathname==='/api/project-secretary'){const settings=ai?.state(selection),choice=settings?.choices.secretary,provider=settings?.catalog.find(p=>p.id===choice?.providerId);json(res,200,{...await chat.list(selection),...(p.projectWork?{projectWorks:(await(await openProjectWork()).state(selection)).works}:{}),timeoutMs:p.projectSecretary.timeoutMs,aiDefault:ai?.defaultSecretary()??{tool:'codex',path:p.projectSecretary.codexExecutable,source:'project_secretary_startup',observed:null,observedAt:null},aiChoice:choice?{tool:provider?.tool??null,model:choice.model,resolvedModel:provider?.models.find(m=>m.id===choice.model)?.resolvedId??null,effort:choice.effort,configured:true}:null});}
           else if(conversation)json(res,200,await chat.conversation(selection,conversation[1]!));else json(res,404,{error:'route_not_found'});return;
         }
-        if(req.method!=='POST'||!['/api/project-secretary/ask','/api/project-secretary/continue-question','/api/project-secretary/stop','/api/project-secretary/supplement','/api/project-secretary/cancel-supplement','/api/project-secretary/review-supplement','/api/project-secretary/continue-supplements','/api/project-secretary/continue-work','/api/project-secretary/cancel-work','/api/project-secretary/stop-work'].includes(url.pathname)){json(res,405,{error:'project_chat_route_not_allowed'});return;}
+        if(req.method!=='POST'||!['/api/project-secretary/ask','/api/project-secretary/continue-question','/api/project-secretary/stop','/api/project-secretary/supplement','/api/project-secretary/cancel-supplement','/api/project-secretary/review-supplement','/api/project-secretary/review-shared-supplement','/api/project-secretary/verify-shared-supplement','/api/project-secretary/continue-supplements','/api/project-secretary/continue-work','/api/project-secretary/cancel-work','/api/project-secretary/stop-work'].includes(url.pathname)){json(res,405,{error:'project_chat_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>64*1024){json(res,413,{error:'project_chat_question_limit'});return;}chunks.push(Buffer.from(chunk));}
         const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));await verifyProject(selection);
@@ -634,8 +710,18 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           return;
         }
         if(url.pathname.endsWith('/review-supplement')){
+          if(!exactKeys(body,body?.revise===undefined?['requestId']:['requestId','revise'])||
+             body.revise!==undefined&&(typeof body.revise!=='string'||!/^[a-f0-9]{64}$/.test(body.revise)))throw new Error('project_supplement_invalid');
+          json(res,202,await withAI(()=>chat.reviewSupplement(selection,body.requestId,body.revise)));return;
+        }
+        if(url.pathname.endsWith('/review-shared-supplement')){
+          if(!exactKeys(body,body?.revise===undefined?['requestId','member']:['requestId','member','revise'])||
+             body.revise!==undefined&&(typeof body.revise!=='string'||!/^[a-f0-9]{64}$/.test(body.revise)))throw new Error('project_supplement_invalid');
+          json(res,202,await withAI(()=>chat.reviewSupplementGroup(selection,body.requestId,body.member,body.revise)));return;
+        }
+        if(url.pathname.endsWith('/verify-shared-supplement')){
           if(!exactKeys(body,['requestId']))throw new Error('project_supplement_invalid');
-          json(res,202,await withAI(()=>chat.reviewSupplement(selection,body.requestId)));return;
+          json(res,200,await chat.verifySupplementGroup(selection,body.requestId));return;
         }
         if(url.pathname.endsWith('/cancel-supplement')){if(!exactKeys(body,['requestId']))throw new Error('project_supplement_invalid');json(res,200,await chat.cancelSupplement(selection,body.requestId));return;}
         if(url.pathname.endsWith('/continue-supplements')){if(!exactKeys(body,['target']))throw new Error('project_supplement_invalid');json(res,202,await chat.processSupplements(selection,body.target,true));return;}

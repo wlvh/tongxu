@@ -120,7 +120,7 @@ export class ExtraCliSession{
   private legacySelectedModel:string|null=null;
   private configurationEventIndex=-1;
   private system='';
-  static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false){
+  static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false,beforeNativeLaunch?:()=>void){
     if(!prepared)await newStage(directory);const self=new ExtraCliSession(tool,executable,directory,fixture);
     try{
       self.system=system;self.profile=await prepareExtraProfile(tool,directory,system,fixture);save(join(directory,'profile.json'),self.profile);
@@ -134,6 +134,7 @@ export class ExtraCliSession{
         if(!self.profile.allowedModelPrefixes.length)throw Error('opencode_billing_route_unknown');save(join(directory,'profile.json'),self.profile);
       }
       assertExternalExecutable(selected);
+      beforeNativeLaunch?.();
       self.rpc=new LiveProcess(directory,executable,self.profile.args,join(directory,'workspace'),{...process.env,...self.profile.env},undefined,selected,'acp');
       self.initial=await self.rpc.request('initialize',extraInitializeParams());
       if(self.initial?.protocolVersion!==1||typeof self.initial.agentInfo?.name!=='string')throw Error('external_cli_acp_capability_missing');save(join(directory,'initialize.json'),self.initial);
