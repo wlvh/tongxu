@@ -231,7 +231,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   };
   const stageForPeer=()=>host.activeStage();
   const parseReview=(value:unknown)=>validateFormalReview(value,candidate.H,material.sha256);
-  const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,...reviewPageProtocol(material.reviewPages,host.request.pageQueue)});
+  const revalidation=host.request.historicalWorkRevalidation?
+    host.q.formalReviews().state(host.operation).stages.find((s:ReturnType<FormalReviews['stage']>)=>s.stage.key==='round-'+host.request.round+'/test-1')?.returned?.result:undefined;
+  const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,
+    ...(revalidation?{publishedWorkRevalidation:{tests:revalidation.tests,binding:revalidation.binding}}:{}),
+    ...reviewPageProtocol(material.reviewPages,host.request.pageQueue)});
   const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),nativeCaptureFileLimit)] as const)));
   const captureFiles=[...streams,'exit.json','capture-status.json'];
   const closedPeer=async()=>{
