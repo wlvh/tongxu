@@ -5,7 +5,7 @@ import {DatabaseSync} from 'node:sqlite';
 import {mkdir,writeFile} from 'node:fs/promises';
 import {isAbsolute,resolve,join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import {exactKeys} from './authority-contract.js';
+import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import {canonical} from './comparison.js';
 import {chatId} from './project-chat-contract.js';
 import {hash,privateDirectory} from './snapshot.js';
@@ -144,7 +144,8 @@ export class AISettings{
       if(saved&&saved.mode!==b.mode)throw new Error('coding_workflow_request_changed');
       return saved;
     };
-    const original=current();if(original)return original;
+    const original=current();
+    if(original&&(original.packageSha256||original.reason==='coding_workflow_first_revision_not_merged'))return original;
     const scopeId=scopeKey(scope);
     const observation=()=>{
       const row=this.db.prepare('SELECT body FROM workflow_observations WHERE scope=? AND request=?').get(scopeId,b.requestId);
@@ -153,7 +154,8 @@ export class AISettings{
       if(value.mode!==b.mode)throw new Error('coding_workflow_request_changed');
       return value;
     };
-    let observed=observation();
+    // A saved check also fixes the observation, including old null-package rows.
+    let observed=original?{main:original.observedMain,observedAt:original.observedAt,firstMerged:true}:observation();
     if(!observed){
       const upstream=await observe();
       if(!/^[a-f0-9]{40}$/.test(upstream.main)||typeof upstream.firstMerged!=='boolean')throw new Error('coding_workflow_upstream_invalid');
@@ -161,17 +163,24 @@ export class AISettings{
       observed=observation()!;
     }
     const selected=b.mode==='first-adoption'?firstCodingWorkflowRevision:observed.main;
+    if(original&&original.selectedRevision!==selected)throw new Error('coding_workflow_request_changed');
     let packageSha256:string|null=null,reason:string;
     if(b.mode==='first-adoption'&&!observed.firstMerged)reason='coding_workflow_first_revision_not_merged';
     else try{
       const {identity}=await this.workflowPackage(selected);
-      if(identity.revision!==selected)throw new Error('coding_workflow_checked_candidate_required');
+      if(identity.revision!==selected||!isAuthorityDigest(identity.packageSha256))throw new Error('coding_workflow_checked_candidate_required');
       packageSha256=identity.packageSha256;reason='coding_workflow_controls_pending';
     }catch(error){reason=error instanceof Error?error.message:'coding_workflow_source_unavailable';}
     await verify();
     const record={requestId:b.requestId,mode:b.mode,selectedRevision:selected,observedMain:observed.main,
       observedAt:observed.observedAt,packageSha256,reason,activeRevision:this.workflowRevision(scope),activated:false,modelInputs:0};
     this.db.prepare('INSERT OR IGNORE INTO workflow_checks(scope,request,body) VALUES (?,?,?)').run(scopeKey(scope),b.requestId,canonical(record));
+    const saved=current();
+    if(!saved.packageSha256&&packageSha256&&saved.selectedRevision===selected&&saved.observedMain===observed.main&&
+       saved.observedAt===observed.observedAt&&saved.reason!=='coding_workflow_first_revision_not_merged'){
+      this.db.prepare('UPDATE workflow_checks SET body=? WHERE scope=? AND request=? AND body=?')
+        .run(canonical({...saved,packageSha256,reason,initialCheck:saved}),scopeId,b.requestId,canonical(saved));
+    }
     return current();
   }
   private adoptedWorkflow(scope:AISettingsScope){
@@ -201,7 +210,8 @@ export class AISettings{
        !/^[a-f0-9]{64}$/.test(evidence.materialSha256)||typeof evidence.testReport!=='string'||!evidence.testReport)
       throw new Error('coding_workflow_activation_evidence_required');
     await verify();
-    if((await this.workflowPackage(b.revision)).identity.packageSha256!==identity.packageSha256)
+    const refreshed=(await this.workflowPackage(b.revision)).identity;
+    if(refreshed.revision!==b.revision||refreshed.packageSha256!==identity.packageSha256)
       throw new Error('coding_workflow_checked_candidate_required');
     const adoption={revision:b.revision,previousRevision:priorRevision,packageSha256:identity.packageSha256,
       checkRequestId:b.checkRequestId,evidence,activatedAt:new Date().toISOString()};
@@ -223,12 +233,15 @@ export class AISettings{
     const check=scope?this.workflowCheck(scope):null;
     const activeRevision=adopted?.revision??upstreamRevision;
     const selected=check?.packageSha256?check.selectedRevision:adopted?.revision??firstCodingWorkflowRevision;
-    const {prompt,entrypointSource:_,...source}=await this.workflowPackage(selected);
-    return {
-      activeRevision,candidate:source,status:adopted?'active':'controls_pending',
-      ...(adopted?{adopted}:{}),...(scope?{check}:{}),
-      ...(use?{assembly:prompt(use)}:{}),modelInputs:0,
-    };
+    const state={activeRevision,status:adopted?'active':'controls_pending',
+      ...(adopted?{adopted}:{}),...(scope?{check}:{}),modelInputs:0};
+    const loaded=await this.workflowPackage(selected).catch(error=>{
+      if(check?.packageSha256!==null)throw error;
+      return null;
+    });
+    if(!loaded)return {...state,candidate:null,assembly:undefined};
+    const {prompt,entrypointSource:_,...source}=loaded;
+    return {...state,candidate:source,...(use?{assembly:prompt(use)}:{})};
   }
   async scan(scope:AISettingsScope){if(!this.scanning){this.scanning=(async()=>{const entries=await discoverAIEntries(this.config.configured),out:AIProvider[]=[];for(const entry of entries){const directory=join(this.config.root,'discovery',randomUUID());await mkdir(join(this.config.root,'discovery'),{recursive:true,mode:0o700});out.push(await this.probe(entry.tool,entry.path,directory,this.config.disabledMcpServers));}for(const tool of additionalPrograms)if(!entries.some(e=>e.tool===tool))out.push({id:'missing-'+tool,tool,path:'',installed:false,version:null,available:false,reason:'ai_program_not_installed',authentication:'unknown',models:[],observedAt:new Date().toISOString(),capabilities:{readonlyMessages:false,scopedTools:false,ownedControl:false,controlledReports:false,impactReports:false},evidence:''});this.db.prepare('INSERT INTO catalogs(observed,body) VALUES (?,?)').run(new Date().toISOString(),canonical(out));return out;})().finally(()=>{this.scanning=undefined;});}await this.scanning;return this.state(scope);}
   async change(scope:AISettingsScope,body:unknown){

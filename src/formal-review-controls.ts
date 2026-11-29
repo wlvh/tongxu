@@ -748,7 +748,7 @@ export class FormalReviewControls{
    const records=q.formalReviews(),prior=records.forEntry(id).find(s=>s.request.id===requestId&&(!previous||s.request.round===previous.request.round+1));
    if(prior){
     checkCandidate(prior.request.candidate);
-    if(workflowRevision&&prior.request.workflowReview&&workflowRevision!==prior.request.workflowReview.correctness.revision)throw new Error('formal_original_project_work_changed');
+    if(workflowRevision&&workflowRevision!==prior.request.workflowReview?.correctness.revision)throw new Error('formal_original_project_work_changed');
     if(requestedWork&&canonical(prior.request.projectWork)!==canonical(requestedWork))throw new Error('formal_original_project_work_changed');
     if(!prior.terminal||requestedCombination!==undefined){
      const binding=await this.combination(q,prior);
@@ -762,7 +762,9 @@ export class FormalReviewControls{
    checkCandidate(live.candidate);
    if(this.workbenchProject&&this.workbenchProject.fullName.toLowerCase()!==live.candidate.repository.toLowerCase())throw new Error('formal_entry_not_selected');
    const published=previous??records.forEntry(id).find(s=>!s.stopped&&s.terminal?.result.status==='awaiting_publication'&&s.terminal.result.fix.H1===live.candidate.H&&s.request.candidate.B===live.candidate.B&&s.request.candidate.target===live.candidate.target);
-   const dual=published?!!published.request.workflowReview:entry.workflowContract==='coding-loop-v2';
+   if(workflowRevision&&published&&workflowRevision!==published.request.workflowReview?.correctness.revision)
+    throw new Error('formal_original_project_work_changed');
+   const dual=published?!!published.request.workflowReview:!!workflowRevision||entry.workflowContract==='coding-loop-v2';
    const capture=()=>dual?captureFormalReviewAI(live.candidate.repository):captureRoleAI(['reviewer','verifier_fact','verifier_impact'],live.candidate.repository);
    const preferences=()=>this.readPreferences?withAIPreferences(this.readPreferences(),capture):capture();
    if(published?.request.projectWork&&requestedWork&&canonical(published.request.projectWork)!==canonical(requestedWork))
@@ -843,7 +845,7 @@ export class FormalReviewControls{
    if(round>32)throw new Error('formal_foreground_round_bound');await mkdir(entry.root,{recursive:true,mode:0o700});await privateDirectory(entry.root,false);const directory=join(entry.root,hash(canonical([id,requestId,round])).slice(0,48));if(await exists(directory)){await privateDirectory(directory,false);if((await readdir(directory)).length)throw new Error('formal_unregistered_original_directory_not_empty');}else await mkdir(directory,{mode:0o700});
    const aiSelections=dualSelections??preferences();
    let workflowReview=published?.request.workflowReview as FormalFrozenRequest['workflowReview'];
-   if(!published&&entry.workflowContract==='coding-loop-v2'){
+   if(!published&&dual){
     const workflow=await readCodingWorkflowRevision(workflowRevision??entry.workflowRevision);
     workflowReview={correctness:workflow.prompt('pr_review_correctness'),impact:workflow.prompt('pr_review_impact'),
       fact:workflow.prompt('finding_verification_fact'),verificationImpact:workflow.prompt('finding_verification_impact')};

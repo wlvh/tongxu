@@ -146,6 +146,57 @@ test('overlapping workflow checks and cold retries keep the first observed main'
   }finally{await reopened.close();}
 });
 
+test('a fixed workflow check can acquire its missing package after main advances and two stores reopen',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-workflow-package-retry-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const config={root,configured:[],disabledMcpServers:[]},project=scope();
+  const X=firstCodingWorkflowRevision,Y='2'.repeat(40),candidate=await readCodingWorkflowRevision(X);
+  let main=X,available=false,wrong=false;
+  const observations:string[]=[],reads:string[]=[];
+  const observe=async()=>{observations.push(main);return {main,firstMerged:true};};
+  const installed=async(revision=X)=>{
+    reads.push(revision);
+    if(!available||revision!==X)throw new Error('coding_workflow_candidate_package_unavailable');
+    return wrong?{...candidate,identity:{...candidate.identity,revision:Y}}:candidate;
+  };
+  const verify=async()=>{},open=()=>AISettings.open(config,undefined,undefined,installed);
+  const request={requestId:randomUUID(),mode:'first-adoption'},activation={checkRequestId:request.requestId,revision:X};
+  const original=await open(),active=original.workflowRevision(project);
+  const missing=await original.checkWorkflow(project,request,verify,observe);
+  assert.equal(missing.packageSha256,null);
+  assert.equal((await original.workflow('engineering_owner',project)).check.requestId,request.requestId);
+  await original.close();
+  assert.deepEqual(observations,[X]);
+
+  main=Y;available=true;wrong=true;
+  const left=await open(),right=await open();
+  t.after(async()=>{await left.close();await right.close();});
+  assert.deepEqual(await left.checkWorkflow(project,request,verify,observe),missing);
+  await assert.rejects(left.activateWorkflow(project,activation,verify,async()=>assert.fail('unverified package reached adoption proof')),/checked_candidate_required/);
+  wrong=false;
+  const before=reads.length;
+  const completed=await Promise.all([left,right].map(s=>s.checkWorkflow(project,request,verify,observe)));
+  const fixed={...missing,packageSha256:candidate.identity.packageSha256,reason:'coding_workflow_controls_pending',initialCheck:missing};
+  assert.deepEqual(completed,[fixed,fixed]);
+  assert.deepEqual(reads.slice(before),[X,X]);
+  assert.deepEqual(observations,[X]);
+  assert.equal(right.workflowRevision(project),active);
+  assert.deepEqual(await right.checkWorkflow(project,request,verify,observe),fixed);
+  await assert.rejects(left.activateWorkflow(project,activation,verify,async()=>null),/activation_evidence_required/);
+  assert.equal(right.workflowRevision(project),active);
+  const newer=await right.checkWorkflow(project,{requestId:randomUUID(),mode:'upstream-main'},verify,observe);
+  assert.equal(newer.selectedRevision,Y);
+  assert.equal(newer.packageSha256,null);
+  const configured=await left.activateWorkflow(project,activation,verify,async()=>({
+    runtimeHead:'a'.repeat(40),runtimeFilesSha256:'b'.repeat(64),operation:randomUUID(),materialSha256:'c'.repeat(64),
+    testReport:'Only the settings proof contract is exercised here.'
+  }));
+  assert.equal(configured.revision,X);
+  assert.equal(configured.checkRequestId,request.requestId);
+  assert.equal(right.workflowRevision(project),X);
+  assert.deepEqual(observations,[X,Y]);
+});
+
 test('a verified workflow adoption sets the scoped default atomically and survives reopening',async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-workflow-adoption-'))),config={root,configured:[],disabledMcpServers:[]};
   t.after(()=>rm(root,{recursive:true,force:true}));
@@ -179,13 +230,15 @@ test('normal workflow check pins the first adoption even after upstream main mov
     defaultBranchRef:{name:'main',target:{oid:'c'.repeat(40)}},updated_at:new Date().toISOString()
   };
   const account={id:7,login:'fixture'};
-  let main='a'.repeat(40),firstMerged=true,observations=0;
+  let main='a'.repeat(40),firstMerged=true,observations=0,packageAvailable=true;
   const dependencies:NonNullable<Parameters<typeof startWorkbench>[2]>={
     githubReader:async()=>({query:async op=>({
       status:200,headers:{},provenance:'gh-http-body',
       body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repo],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:repo}})
     })}),
-    workflowUpstream:async()=>{observations++;return {main,firstMerged};}
+    workflowUpstream:async()=>{observations++;return {main,firstMerged};},
+    workflowPackage:revision=>packageAvailable?readCodingWorkflowRevision(revision):
+      Promise.reject(new Error('coding_workflow_candidate_package_unavailable'))
   };
   await writeFile(path,JSON.stringify({
     schemaVersion:1,kind:'tongxu-local-workbench',title:'Workflow check fixture',goal:'Pin the observed upstream version',sources:[],
@@ -228,6 +281,25 @@ test('normal workflow check pins the first adoption even after upstream main mov
   assert.deepEqual(await http(route,followup),found);
   assert.equal((await http(route,{...first,requestId:randomUUID()})).data.reason,'coding_workflow_first_revision_not_merged');
   assert.equal(observations,3);
+
+  const pinned={...first,requestId:randomUUID()};
+  firstMerged=true;packageAvailable=false;
+  const missing=(await http(route,pinned)).data;
+  assert.equal(missing.selectedRevision,firstCodingWorkflowRevision);
+  assert.equal(missing.packageSha256,null);
+  main='f'.repeat(40);
+  await app.close();app=await startWorkbench(path,undefined,dependencies);await http('/api/github/projects');
+  const waiting=await http('/api/ai-settings/workflow/engineering_owner');
+  assert.equal(waiting.status,200);assert.equal(waiting.data.candidate,null);assert.deepEqual(waiting.data.check,missing);
+  packageAvailable=true;
+  const retry=await http(route,pinned);
+  assert.equal(retry.status,200);
+  assert.deepEqual([retry.data.selectedRevision,retry.data.observedMain,retry.data.observedAt],
+    [missing.selectedRevision,missing.observedMain,missing.observedAt]);
+  assert.equal(retry.data.packageSha256,(await readCodingWorkflowRevision()).identity.packageSha256);
+  assert.deepEqual(retry.data.initialCheck,missing);
+  assert.equal(retry.data.activeRevision,chosen.data.activeRevision);
+  assert.equal(observations,4);
 });
 test('current tool catalogs determine model IDs and per-model efforts, without a release or model-name allowlist',async()=>{
   const codex=parseAIModels('codex',[{model:'future-model-z',displayName:'Future',supportedReasoningEfforts:[{reasoningEffort:'new-depth'}],defaultReasoningEffort:'new-depth'}]);

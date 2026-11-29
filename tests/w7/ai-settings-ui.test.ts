@@ -47,6 +47,35 @@ test('the candidate report displays readable reasons for missing files and misma
   assert.match(get('report-body').textContent,/摘要不一致/);
 });
 
+test('a cold workflow report can recheck the same selected request while its package is unavailable',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8'),nodes=new Map<string,any>();
+  const el=(tag:string,textContent:string)=>({tag,textContent,children:[] as any[],open:false,append(...children:any[]){this.children.push(...children);},
+    replaceChildren(...children:any[]){this.children.splice(0,this.children.length,...children);}});
+  const get=(id:string)=>{
+    if(!nodes.has(id))nodes.set(id,el('div',''));
+    return nodes.get(id);
+  };
+  const check={requestId:'persisted-check',mode:'upstream-main',selectedRevision:'b'.repeat(40),observedMain:'b'.repeat(40),
+    packageSha256:null,reason:'coding_workflow_candidate_package_unavailable'},requests:unknown[]=[];
+  let issued=0;
+  const state={activeRevision:'a'.repeat(40),candidate:null,check};
+  const context:any={el,$:get,key:'fixture',gh:{epoch:1,account:{id:7},selected:{id:1}},reportNonce:0,
+    crypto:{randomUUID:()=>{issued++;return 'new-check';}},
+    api:async()=>state,showWorkbenchReport:()=>{get('report-dialog').open=true;},
+    workspaceFetch:async(path:string,init:any)=>{requests.push([path,JSON.parse(init.body)]);return {ok:true,json:async()=>check};}};
+  runInNewContext(source+'\nthis.openSource=openCodingWorkflowSource;',context);
+  await context.openSource();
+  assert.match(get('report-body').textContent,/尚无对应的兼容源包/);
+  const button=(label:string)=>get('report-meta').children.find((child:any)=>child.textContent===label);
+  assert.equal(button('启用这个固定版本'),undefined);
+  await button('重新核对这个固定版本').onclick();
+  assert.deepEqual(requests,[['/api/ai-settings/workflow/check',{requestId:check.requestId,mode:check.mode}]]);
+  assert.equal(issued,0);
+  await button('核对上游 main 当前版本').onclick();
+  assert.deepEqual(requests.at(-1),['/api/ai-settings/workflow/check',{requestId:'new-check',mode:check.mode}]);
+  assert.equal(issued,1);
+});
+
 test('formal PR peer preview distinguishes an explicit emergency choice from the inherited Kimi seat',async()=>{
   const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8');
   const el=(tag:string,text:string)=>({tag,text,children:[] as any[],append(...nodes:any[]){this.children.push(...nodes);}});

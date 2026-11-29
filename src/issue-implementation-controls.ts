@@ -1,6 +1,6 @@
 import {DatabaseSync} from 'node:sqlite';
 import {rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
-import {ordinaryValidationId,validationRef} from './project-work-contract.js';
+import {ordinaryValidationId,validationRef,type WorkProposal} from './project-work-contract.js';
 import type {SupplementPlanningSource} from './project-supplement-planning.js';
 import type {ReviewedSupplement,SupplementReviewInput} from './project-supplement-review.js';
 import {retainedProjectAdditions} from './implementation-edits.js';
@@ -8,7 +8,7 @@ import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workf
 import {readEndedReadonlyImplementationFailure,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
 import {captureImplementationAI,parseImplementationAI,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
-import {fixedGit,repositoryFiles} from './project-work-preparation.js';
+import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidation} from './project-work-preparation.js';
 import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
 import {workValidationDefinition,definitionConsentContents,definitionScopeAllows} from './work-validation-definition.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
@@ -174,6 +174,37 @@ export class IssueImplementationControls{
   }
   markGeneratedCurrent(ids:ReadonlySet<string>){this.retired=new Set([...this.generated.keys()].filter(id=>!ids.has(id)));}
   private catalogHash(id:string){return this.generated.get(id)?.sha256??this.sha256;}
+  async registeredProjectValidation(id:string,requestId:string,basis:{source:FixedRepository;issue:number;bodySha256:string;
+    approvalSha256:string;store:string;adoption:string;delegation:string}) {
+    await this.catalog();
+    const entry=this.entry(id);
+    if(!this.generated.has(id)||this.retired.has(id)||!entry.projectFiles||entry.workRequestId!==requestId||
+       entry.store!==basis.store||entry.objects!==basis.source.path||entry.H0!==basis.source.H||entry.base!==basis.source.H||
+       entry.issueReviewSha256!==basis.approvalSha256||entry.authorization.test!==basis.delegation)
+      return null;
+    const q=await QueueStore.open(entry.store);
+    try{
+      const records=q.issueImplementations(),state=records.findState(id,requestId),fixed=state?.plan;
+      if(!fixed||state.stopped||state.result?.status==='cancelled_unstarted'||
+         records.requests(id).some(other=>other.id!==requestId&&other.result?.status!=='cancelled_unstarted'))
+        return null;
+      const request=fixed.request as ImplementationRequest;
+      if(fixed.catalogSha256!==this.catalogHash(id)||request.id!==requestId||request.continuation||
+         request.issue.number!==basis.issue||request.issue.bodySha256!==basis.bodySha256||
+         request.issueReviewSha256!==basis.approvalSha256||request.adoptedScope.adoption!==basis.adoption||
+         fixed.authorization.test!==basis.delegation)
+        throw new Error('project_work_registered_validation_changed');
+      const definition=await workValidationDefinition(entry,request,true);
+      if(!definitionScopeAllows(request,definition))throw new Error('work_validation_material_consent_required');
+      const task=q.tasks().definition(state.task);
+      const proposal:WorkProposal={goal:task.goal,acceptance:task.acceptance,allowedPaths:[],materialPaths:entry.materialPaths,
+        protectedPaths:entry.protectedPaths,questions:[],report:'Reused the registered validation definition for the same reviewed work requirements.',
+        validation:{description:definition.description,script:definition.script}};
+      const reference:RegisteredWorkValidation={source:id,requestId,catalogSha256:fixed.catalogSha256,
+        preparationSha256:definition.preparationSha256,testPlanSha256:definition.testPlanSha256,issueReviewSha256:basis.approvalSha256};
+      return {proposal,reference};
+    }finally{q.close();}
+  }
   private async catalog(){for(const ref of [{path:this.path,sha256:this.sha256},...this.generated.values()])if(hash(await regular(ref.path,128*1024))!==ref.sha256)throw new Error('implementation_catalog_changed');}
   options(){return this.entries.filter(e=>!this.generated.has(e.id)).map(e=>({id:e.id,issues:e.approvedIssues.map(i=>({number:i.number,goal:i.goal,adjudication:i.adjudication,bodySha256:i.bodySha256})),H0:e.H0,allowedPaths:e.allowedPaths,...(e.projectFiles?{projectFiles:true,protectedPaths:e.protectedPaths}:{}),executionKind:e.executionKind,demonstrationFixture:e.demonstrationFixture}));}
   async prepare(id:string,body:Row){

@@ -576,8 +576,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const reviews=p.formalReview&&result.resultStatus.current?await formalWork().catch(()=>null):null;
             const sharedRequests=p.projectSecretary&&result.draft.source?
               await openProjectChat().then(chat=>chat.sharedWorkReceipts(selection,result.draft.source!,result.draft.requestId)).catch(()=>[]):[];
-            json(res,200,{...result,...(sharedRequests.length?{sharedRequests}:{}),formalWork:reviews?.work?{...reviews.work,projectWorkId:result.draft.id}:null,
-              integrationFormalWork:reviews?.combined?{...reviews.combined,projectWorkId:result.draft.id}:null});
+            const workBinding={projectWorkId:result.draft.id,workflowRevision:result.draft.preparation?.workflowPrompt?.revision};
+            json(res,200,{...result,...(sharedRequests.length?{sharedRequests}:{}),formalWork:reviews?.work?{...reviews.work,...workBinding}:null,
+              integrationFormalWork:reviews?.combined?{...reviews.combined,...workBinding}:null});
           }else json(res,404,{error:'route_not_found'});
           return;
         }

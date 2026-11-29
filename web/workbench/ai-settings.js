@@ -42,25 +42,27 @@ async function openAIRolePrompt(role){
 const workflowCheckReasons={
   coding_workflow_controls_pending:'源包已验证，配套执行和正式采用仍待完成。',
   coding_workflow_first_revision_not_merged:'已选的首次采用提交无法证明在上游 main 中。',
-  coding_workflow_candidate_package_unavailable:'已固定上游 main 的提交，本机尚无该提交的兼容源包。',
+  coding_workflow_candidate_package_unavailable:'已固定本次选择的提交，本机尚无对应的兼容源包。',
   coding_workflow_upstream_unavailable:'本次无法读取上游 main，请保留原请求并重试。',
   coding_workflow_source_unavailable:'本机源文件缺失或无法读取。',
   coding_workflow_source_digest_mismatch:'本机源文件与固定提交的摘要不一致。',
   coding_workflow_checked_candidate_required:'请先核对本轮要采用的准确提交。',
   coding_workflow_activation_evidence_required:'当前安装还缺准确候选的验证记录或独立双审，启用待完成。',
 };
-async function checkCodingWorkflow(mode,nonce,button,other){
+async function checkCodingWorkflow(mode,nonce,buttons,fixedRequestId){
   const page=aiPage(),epoch=gh.epoch;
   page.workflowRequests??=new Map();
-  const requestId=page.workflowRequests.get(mode)??crypto.randomUUID();
-  page.workflowRequests.set(mode,requestId);button.disabled=true;other.disabled=true;
+  const requestId=fixedRequestId??page.workflowRequests.get(mode)??crypto.randomUUID();
+  if(!fixedRequestId)page.workflowRequests.set(mode,requestId);
+  for(const button of buttons)button.disabled=true;
   try{
     const response=await workspaceFetch('/api/ai-settings/workflow/check',{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify({requestId,mode}),cache:'no-store'}),record=await response.json();
     if(!response.ok)throw Error(record.error);
     if(epoch!==gh.epoch||nonce!==reportNonce||!$('report-dialog').open)return;
-    page.workflowRequests.delete(mode);await openCodingWorkflowSource();
+    if(!fixedRequestId)page.workflowRequests.delete(mode);
+    await openCodingWorkflowSource();
   }catch(error){if(epoch===gh.epoch&&nonce===reportNonce&&$('report-dialog').open)$('report-meta').append(el('p',workflowCheckReasons[error.message]||aiError(error),'github-error'));}
-  finally{button.disabled=false;other.disabled=false;}
+  finally{for(const button of buttons)button.disabled=false;}
 }
 async function activateCodingWorkflow(check,nonce,button){
   const epoch=gh.epoch;button.disabled=true;
@@ -82,23 +84,33 @@ async function openCodingWorkflowSource(){
   try{
     const {activeRevision,candidate,assembly,check,adopted}=await api('/api/ai-settings/workflow/engineering_owner');
     if(nonce!==reportNonce||!$('report-dialog').open)return;
-    const {identity,manifest}=candidate;
-    const upstream='https://github.com/'+identity.repository+'/blob/';
+    const {identity,manifest}=candidate??{};
+    const upstream=identity&&'https://github.com/'+identity.repository+'/blob/';
     const link=(name,revision,path)=>{const a=el('a',name+' '+revision.slice(0,7));a.href=upstream+revision+'/'+path;a.target='_blank';a.rel='noopener noreferrer';return a;};
-    $('report-meta').replaceChildren(link('当前提示来源',activeRevision,candidate.entrypoint),document.createTextNode(' · '),link('候选来源',identity.revision,candidate.entrypoint),document.createTextNode(' · '),link('采用说明',identity.revision,candidate.adoption));
+    $('report-meta').replaceChildren(...(identity
+      ?[link('当前提示来源',activeRevision,candidate.entrypoint),document.createTextNode(' · '),link('候选来源',identity.revision,candidate.entrypoint),document.createTextNode(' · '),link('采用说明',identity.revision,candidate.adoption)]
+      :[el('p','当前提示来源 '+activeRevision,'small')]));
     const first=el('button','核对首次采用的固定版本','outline'),latest=el('button','核对上游 main 当前版本','outline');
+    const buttons=[first,latest];
     first.type=latest.type='button';
-    first.onclick=()=>checkCodingWorkflow('first-adoption',nonce,first,latest);
-    latest.onclick=()=>checkCodingWorkflow('upstream-main',nonce,latest,first);
-    $('report-meta').append(first,latest);
-    if(check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&check.activeRevision===activeRevision&&activeRevision!==identity.revision&&check.mode===(adopted?'upstream-main':'first-adoption')){
+    first.onclick=()=>checkCodingWorkflow('first-adoption',nonce,buttons);
+    latest.onclick=()=>checkCodingWorkflow('upstream-main',nonce,buttons);
+    if(check?.packageSha256===null&&check.reason!=='coding_workflow_first_revision_not_merged'){
+      const retry=el('button','重新核对这个固定版本','outline');
+      retry.type='button';
+      retry.onclick=()=>checkCodingWorkflow(check.mode,nonce,buttons,check.requestId);
+      buttons.push(retry);
+    }
+    $('report-meta').append(...buttons);
+    if(identity&&check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&check.activeRevision===activeRevision&&activeRevision!==identity.revision&&check.mode===(adopted?'upstream-main':'first-adoption')){
       const activate=el('button','启用这个固定版本','outline');
       activate.type='button';activate.onclick=()=>activateCodingWorkflow(check,nonce,activate);
       $('report-meta').append(activate);
     }
     const checked=check?'已选定 '+check.selectedRevision+'\n本次观察到的上游 main '+check.observedMain+'\n'+(workflowCheckReasons[check.reason]||check.reason)+'\n\n':'';
-    const adoption=adopted?'已从安装提交 '+adopted.evidence.runtimeHead+' 启用，新建工作采用此版本。':'候选来源已核对，正式启用待完成。';
-    $('report-body').textContent=checked+adoption+'\n执行契约 '+identity.executionContract+'\n源包 SHA-256 '+identity.packageSha256+'\n\n'+manifest.map(({use,promptPaths})=>use+'\n'+promptPaths.map(path=>'  '+path).join('\n')).join('\n\n')+'\n\n工程负责人候选提示原文\n\n'+assembly.system;
+    const adoption=adopted?'已从安装提交 '+adopted.evidence.runtimeHead+' 启用，新建工作采用此版本。':
+      identity?'候选来源可读，正式启用待完成。':'已保留选定的候选，等待可核对的源包。';
+    $('report-body').textContent=checked+adoption+(identity?'\n执行契约 '+identity.executionContract+'\n源包 SHA-256 '+identity.packageSha256+'\n\n'+manifest.map(({use,promptPaths})=>use+'\n'+promptPaths.map(path=>'  '+path).join('\n')).join('\n\n')+'\n\n工程负责人候选提示原文\n\n'+assembly.system:'');
   }catch(e){
     if(nonce!==reportNonce||!$('report-dialog').open)return;
     const reasons={

@@ -904,10 +904,10 @@ test('the project default upgrade leaves prepared and already saved work pinned'
  active='2'.repeat(40);
  const next=await f.work.create(scope,{...openingRequest(template),newWork:true});
  assert.equal(next.workflowRevision,active);
- assert.equal(f.work.workWorkflow(scope,f.store.get(scope,first.id)),firstCodingWorkflowRevision);
- assert.equal(f.work.workWorkflow(scope,f.store.get(scope,prepared.id)),frozen.revision);
+ assert.equal(f.work.workWorkflow(f.store.get(scope,first.id)),firstCodingWorkflowRevision);
+ assert.equal(f.work.workWorkflow(f.store.get(scope,prepared.id)),frozen.revision);
  assert.deepEqual(f.store.get(scope,prepared.id).preparation?.workflowPrompt,frozen);
- assert.equal(f.work.workWorkflow(scope,next),active);
+ assert.equal(f.work.workWorkflow(next),active);
 });
 
 test('direct formal currentness rejects old criteria only when both original and adopted receipts are proved',async t=>{

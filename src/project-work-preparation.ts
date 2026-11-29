@@ -9,19 +9,23 @@ import {BoundedCodexSession,findingSchema,readRepairSession} from './repair-nati
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular,safeEnv,exists,projectWorkspaceFileLimit} from './repair-workspace.js';
-import {exactKeys} from './authority-contract.js';
+import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,type WorkProposal,type PreviousValidations} from './project-work-contract.js';
 import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import type {RepairConfig} from './repair.js';
 import {checkConfig,type Candidate} from './live-codex.js';
 import {prepareWorkEnvironment,readWorkEnvironment} from './project-work-environment.js';
-import type {DockerConfig} from './docker-sandbox.js';
+import {parseDockerConfig,type DockerConfig} from './docker-sandbox.js';
 import {checkCapture} from './live-process.js';
 import {parseCodexResult} from './codex-results.js';
 import {currentAIChoice} from './ai-settings.js';
 import {modelChoice} from './ai-execution.js';
 const exec=promisify(execFile);
 export type FixedRepository={path:string;H:string;repository:string};
+export const workAcceptancePlan=(executor:DockerConfig,script:string)=>({schemaVersion:2,executor,
+  tools:[{id:'work-acceptance',argv:[executor.node,'--input-type=module','--eval',script],timeoutMs:30000}]});
+export type RegisteredWorkValidation={source:string;requestId:string;catalogSha256:string;preparationSha256:string;testPlanSha256:string;issueReviewSha256:string};
+const registeredPreparationKind='project_work_registered_validation';
 /** Supplied only by the current scoped draft, never a browser-selected path. */
 export type PreviousPreparation={directory:string;source:FixedRepository;issue:{number:number;bodySha256:string};goal:string};
 type PreviousContext={omitted?:string;accepted?:boolean;errorCode?:string;inputSha256?:string;captureSha256?:string;reportSha256?:string;report?:string};
@@ -167,16 +171,38 @@ async function checkPreparationWorkflow(workflow:CodingWorkflowPrompt){
   const shipped=(await readCodingWorkflowRevision(workflow.revision)).prompt('engineering_owner');
   if(canonical(shipped)!==canonical(workflow))throw new Error('project_work_preparation_workflow_changed');
 }
-async function readPreparationFinal(directory:string,source:FixedRepository){
+async function readPreparationFinal(directory:string,source:FixedRepository,inputBytes?:Buffer){
   if(resolve(directory)!==directory)throw new Error('project_work_preparation_path_invalid');
-  const original=await readPreparationInput(directory,source),capture=await readRepairSession(join(directory,'native'));
+  const original=await readPreparationInput(directory,source,inputBytes),capture=await readRepairSession(join(directory,'native'));
   if(capture.binding.role!=='verifier_fact'||capture.binding.inputManifestSha256!==hash(original.bytes)||capture.turns.length!==1||!capture.turns[0]?.final)throw new Error('project_work_preparation_capture_changed');
   await checkPreparationBinding(directory,source,original.bytes,original.instructions,original.schema,capture.binding);
   const result=JSON.parse(capture.turns[0].final.text);if(!['confirmed','needs_owner'].includes(result.decision)||result.candidateH!==source.H)throw new Error('project_work_preparation_invalid_result');
   return {...original,capture,result};
 }
 export async function readWorkProposal(directory:string,source:FixedRepository,scope:'project'|'files'='project'){
-  const {bytes,input,version,capture,result}=await readPreparationFinal(directory,source);
+  const inputBytes=await regular(join(directory,'input.json'),512*1024);
+  const recorded=JSON.parse(inputBytes.toString());
+  if(recorded.kind===registeredPreparationKind){
+    const {issue,workflowPrompt,registeredValidation,verification}=recorded;
+    const proposal=parseWorkProposal(recorded.proposal,true);
+    const config=parseDockerConfig(verification);
+    if(canonical(recorded.source)!==canonical(source)||typeof issue?.body!=='string'||hash(issue.body)!==issue.bodySha256||
+       proposal.allowedPaths.length||proposal.questions.length||!exactKeys(registeredValidation,
+         ['source','requestId','catalogSha256','preparationSha256','testPlanSha256','issueReviewSha256'])||
+       ![registeredValidation.catalogSha256,registeredValidation.preparationSha256,registeredValidation.testPlanSha256,
+         registeredValidation.issueReviewSha256].every(isAuthorityDigest)||
+       hash(canonical(workAcceptancePlan(config,proposal.validation.script)))!==registeredValidation.testPlanSha256)
+      throw new Error('project_work_registered_validation_changed');
+    await checkPreparationWorkflow(workflowPrompt);
+    const validationProblem=workValidationProblem(proposal.validation.script);
+    if(validationProblem)throw new Error(validationProblem);
+    const inputSha256=hash(inputBytes);
+    return {proposal,workflowPrompt:workflowPrompt as CodingWorkflowPrompt,issueBodySha256:issue.bodySha256 as string,
+      fileScopedProblem:'project_work_registered_validation_project_required',validationProblem:undefined,
+      proposalDigest:hash(canonical(proposal)),inputSha256,captureSha256:inputSha256,ready:true,preparationVersion:5,
+      validationEnvironment:undefined,registeredValidation:registeredValidation as RegisteredWorkValidation};
+  }
+  const {bytes,input,version,capture,result}=await readPreparationFinal(directory,source,inputBytes);
   let value;if(version>=4)value=result.proposal;else try{value=JSON.parse(result.report);}catch{throw new Error('project_work_proposal_json_invalid');}
   const proposal=version>=4?parseWorkPreparationOutput(result,source.H,version===5,version===5&&!!input.previousValidations):parseWorkProposal(value);if(result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths.length?proposal.allowedPaths:proposal.materialPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}
   await checkWorkMaterial(source,proposal,version===5&&scope==='project');
@@ -190,8 +216,16 @@ export async function readWorkProposal(directory:string,source:FixedRepository,s
   return {proposal,...(version===5?{workflowPrompt:input.workflowPrompt as CodingWorkflowPrompt}:{}),...(typeof input.issue?.body==='string'?{issueBodySha256:hash(input.issue.body)}:{}),...(fileScopedProblem?{fileScopedProblem}:{}),...(validationProblem?{validationProblem}:{}),proposalDigest:hash(canonical(proposal)),inputSha256:hash(bytes),captureSha256:hash(await regular(join(directory,'native','completed.json'))),ready:result.decision==='confirmed'&&!proposal.questions.length&&!validationProblem,...(version>=2?{preparationVersion:version,validationEnvironment:input.validationEnvironment}:{})};
 }
 
-async function readPreparationInput(directory:string,source:FixedRepository){
-  const bytes=await regular(join(directory,'input.json'),512*1024),input=JSON.parse(bytes.toString());
+export async function prepareRegisteredWork(directory:string,source:FixedRepository,issue:unknown,workflowPrompt:CodingWorkflowPrompt,
+  verification:DockerConfig,proposal:WorkProposal,registeredValidation:RegisteredWorkValidation){
+  const bytes=preparationInputBytes({kind:registeredPreparationKind,source,issue,workflowPrompt,verification,proposal,registeredValidation});
+  await privateDirectory(directory,true);
+  await writeFile(join(directory,'input.json'),bytes,{flag:'wx',mode:0o600});
+  return readWorkProposal(directory,source);
+}
+
+async function readPreparationInput(directory:string,source:FixedRepository,inputBytes?:Buffer){
+  const bytes=inputBytes??await regular(join(directory,'input.json'),512*1024),input=JSON.parse(bytes.toString());
   if(canonical(input.source)!==canonical(source))throw new Error('project_work_preparation_capture_changed');
   const sent=(await regular(join(directory,'native','stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(l=>JSON.parse(l)),starts=sent.filter((m:any)=>m.method==='thread/start'),turns=sent.filter((m:any)=>m.method==='turn/start');
   if(starts.length!==1||turns.length!==1)throw new Error('project_work_preparation_capture_changed');
