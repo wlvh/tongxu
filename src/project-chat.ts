@@ -40,13 +40,17 @@ export function repairPredecessorMatches(repair:EndedRepairSupplement,H:unknown)
   const {published}=repair;
   return (published?.previousH??repair.H)===H||published?.ancestors?.some(step=>step.previousH===H)===true;
 }
-export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<Array<SupplementTarget&{title:string}>>;read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
+export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<Array<SupplementTarget&{title:string}>>;
+  registered(scope:ProjectChatScope,target:SupplementTarget):Promise<boolean>;
+  read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
   group?:{
     state(scope:ProjectChatScope,group:SupplementGroup,results:Row[]):Promise<Row>;
     review(scope:ProjectChatScope,group:SupplementGroup,anchor:SupplementGroup['members'][number],claim:()=>SupplementGroup,check:()=>void,revise?:string):Promise<Row>;
     verify(scope:ProjectChatScope,group:SupplementGroup,results:Row[],check:()=>void):Promise<Row>;
   };
 };
+const supplementTarget=(value:unknown):value is SupplementTarget=>exactKeys(value,['source','requestId','task','operation'])&&
+  Object.values(value as SupplementTarget).every(v=>typeof v==='string'&&v.length>0&&v.length<=128&&!v.includes('\0'));
 export type ProjectWorkLink={requestId:string;linked:boolean};
 export type ProjectWorkRequest={origin:ProjectWorkOrigin;original:ProjectWorkLink|null};
 export type ProjectWorkConsumer={options(scope:ProjectChatScope):Promise<Array<ProjectWorkTarget&{title:string}>>;coordinate(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest,checkpoint:(link?:ProjectWorkLink)=>void):Promise<ProjectWorkLink>;read(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row|null>;cancel(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row>;stop(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row>};
@@ -440,10 +444,12 @@ export class ProjectChat{
   async receiveSupplement(scope:ProjectChatScope,body:unknown){
     if(!this.accepting||!this.supplements)throw new Error('project_supplement_consumer_unavailable');const b=body as Row;
     if(b&&Object.hasOwn(b,'targets'))return this.receiveSharedSupplement(scope,b);
-    if(!exactKeys(b,['conversationId','requestId','target','text'])||!chatId(b.conversationId)||!chatId(b.requestId)||!exactKeys(b.target,['source','requestId','task','operation'])||typeof b.text!=='string'||!b.text.trim()||b.text.length>8192||b.text.includes('\0'))throw new Error('project_supplement_invalid');
+    if(!exactKeys(b,['conversationId','requestId','target','text'])||!chatId(b.conversationId)||!chatId(b.requestId)||!supplementTarget(b.target)||typeof b.text!=='string'||!b.text.trim()||b.text.length>8192||b.text.includes('\0'))throw new Error('project_supplement_invalid');
     const target=canonical(b.target),old=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(b.requestId) as Row|undefined;
     if(old){this.conversationRow(scope,old.conversation);if(old.conversation!==b.conversationId||old.target!==target||old.text!==b.text)throw new Error('project_supplement_id_is_fixed');return {requestId:b.requestId,received:true,duplicate:true,newModelInputs:0};}
-    await this.verify(scope);const targets=await this.supplements.targets(scope);if(!targets.some(({title,...t})=>canonical(t)===target))throw new Error('project_supplement_target_not_registered');await this.verify(scope);
+    await this.verify(scope);
+    if(!await this.supplements.registered(scope,b.target))throw new Error('project_supplement_target_not_registered');
+    await this.verify(scope);
     this.transaction(()=>{
       const repeated=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(b.requestId) as Row|undefined;if(repeated){this.conversationRow(scope,repeated.conversation);if(repeated.conversation!==b.conversationId||repeated.target!==target||repeated.text!==b.text)throw new Error('project_supplement_id_is_fixed');return;}
       if(this.db.prepare('SELECT id FROM messages WHERE id=? UNION SELECT id FROM task_supplement_groups WHERE id=?').get(b.requestId,b.requestId))throw new Error('project_chat_request_changed');
@@ -456,7 +462,7 @@ export class ProjectChat{
   private async receiveSharedSupplement(scope:ProjectChatScope,b:Row){
     if(!exactKeys(b,['conversationId','requestId','targets','text'])||!chatId(b.conversationId)||!chatId(b.requestId)||
       !Array.isArray(b.targets)||b.targets.length<2||b.targets.length>8||
-      !b.targets.every((target:unknown)=>exactKeys(target,['source','requestId','task','operation']))||
+      !b.targets.every(supplementTarget)||
       typeof b.text!=='string'||!b.text.trim()||b.text.length>8192||b.text.includes('\0'))throw new Error('project_supplement_invalid');
     const targets=[...new Set<string>(b.targets.map(canonical))].sort(),binding=canonical(targets);
     if(targets.length!==b.targets.length)throw new Error('project_supplement_invalid');
@@ -470,8 +476,7 @@ export class ProjectChat{
     };
     if(duplicate())return receipt(true);
     await this.verify(scope);
-    const registered=new Set((await this.supplements!.targets(scope)).map(({title:_,...target})=>canonical(target)));
-    if(!targets.every(target=>registered.has(target)))throw new Error('project_supplement_target_not_registered');
+    for(const target of b.targets)if(!await this.supplements!.registered(scope,target))throw new Error('project_supplement_target_not_registered');
     await this.verify(scope);
     return this.transaction(()=>{
       if(duplicate())return receipt(true);

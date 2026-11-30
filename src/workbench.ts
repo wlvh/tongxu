@@ -475,6 +475,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       throw new Error('project_chat_tool_not_allowed');
     },verifyProject,p.issueImplementation||p.projectWork?{
       targets:async scope=>(await openImplementation(scope)).supplementTargets(),
+      registered:async(scope,target)=>(await openImplementation(scope,target.source)).registeredSupplementTarget(target),
       read:async(scope,target,compiled,text,receivedId)=>{
         const original=()=>openImplementation(scope).then(controls=>controls.readSupplement(target,compiled,text,receivedId));
         let compiledProblem:Error|undefined;

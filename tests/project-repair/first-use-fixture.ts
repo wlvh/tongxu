@@ -101,6 +101,8 @@ export type CompositionMemberProbe=(member:{
 })=>Promise<{pending:()=>Promise<void>;settled:(criterion:import('../../src/project-work-integration-preview.js').WorkIntegrationCriteria)=>Promise<void>}>;
 
 export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery,compositionProbe?:CompositionMemberProbe){
+ const receiptOnly=fault==='project-development-receipt';
+ if(receiptOnly)fault='project-development';
  const factualDelivery=fault==='ordinary-factual-revision',historicalDirectory=fault==='ordinary-historical-directory';
  const materialChange=fault==='ordinary-formal-material-change';
  const deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery||historicalDirectory||materialChange;
@@ -3266,6 +3268,36 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const {title,...target}=targets.find(t=>t.source===cb.id)!;
      const {title:titleA,...targetA}=targets.find(t=>t.source===ca.id)!;
      const shared={conversationId:randomUUID(),requestId:randomUUID(),targets:[targetA,target],text:'大报表改为后台生成后下载'};
+     if(receiptOnly){
+       const other=(await detail(c)).draft,originalLoad=IssueImplementationControls.load;
+       const off=t.mock.method(IssueImplementationControls,'load',async function(...args:Parameters<typeof originalLoad>){
+         if(args[0]===other.catalog.path)throw new Error('fixture_unrelated_work_catalog_unavailable');
+         return originalLoad(...args);
+       });
+       try{
+         const {title:_,...targetC}=targets.find(t=>t.source===other.source)!;
+         const before=await readFile(f.trace);
+         const receipt=await post('/api/project-secretary/supplement',shared);
+         assert.equal(receipt.status,202,JSON.stringify(receipt.value));
+         assert.equal(receipt.value.newModelInputs,0);
+         assert.equal((await post('/api/project-secretary/supplement',{...shared,targets:[target,targetA]})).value.duplicate,true);
+         const single={conversationId:shared.conversationId,requestId:randomUUID(),target,text:'Keep this original single receipt.'};
+         assert.equal((await post('/api/project-secretary/supplement',single)).status,202);
+         const invalid={...shared,requestId:randomUUID(),targets:[targetA,{...target,operation:targetA.operation}]};
+         assert.equal((await post('/api/project-secretary/supplement',invalid)).value.error,'project_supplement_target_not_registered');
+         assert.equal((await post('/api/project-secretary/supplement',{...shared,requestId:randomUUID(),targets:[targetA,targetC]})).value.error,
+           'fixture_unrelated_work_catalog_unavailable');
+         const saved=(await get('/api/project-secretary/conversations/'+shared.conversationId)).value.supplements;
+         assert.equal(saved.length,3);
+         assert.deepEqual(saved.filter((row:any)=>row.originalRequestId===shared.requestId).map((row:any)=>row.text),[shared.text,shared.text]);
+         assert.ok(saved.every((row:any)=>row.compiledRequest===null));
+         assert.deepEqual(await readFile(f.trace),before);
+         for(const row of saved)assert.equal((await post('/api/project-secretary/cancel-supplement',{requestId:row.id})).status,200);
+       }finally{off.mock.restore();}
+       for(const end of release.values())end();
+       await until(async()=>Promise.all([a,b,c].map(detail)),rows=>rows.every(row=>row.draft.delivery?.status==='received'));
+       return;
+     }
      const sharedReceipt=await post('/api/project-secretary/supplement',shared);
      assert.equal(sharedReceipt.status,202,JSON.stringify(sharedReceipt.value));
      assert.equal(sharedReceipt.value.newModelInputs,0);

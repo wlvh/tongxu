@@ -1107,11 +1107,17 @@ export class IssueImplementationControls{
     await this.boundSupplement(target,id,text);return this.cancel(target.source,id);
   }
   async supplementTargets(){const targets:Array<SupplementTarget&{title:string}>=[];for(const entry of this.entries){if(this.retired.has(entry.id))continue;const q=await QueueStore.open(entry.store);try{for(const s of q.issueImplementations().requests(entry.id)){const request=q.issueImplementations().original(entry.id,s.id);if(!request.continuation&&s.operation)targets.push({source:entry.id,requestId:s.id,task:s.task,operation:s.operation,title:'Issue #'+s.issue+' · '+q.tasks().definition(s.task).title});}}finally{q.close();}}return targets;}
+  async registeredSupplementTarget(target:SupplementTarget){
+    return !this.retired.has(target.source)&&this.matchesOriginalTarget(target);
+  }
   async matchesOriginalTarget(target:SupplementTarget){
-    const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
+    const entry=this.entries.find(e=>e.id===target.source);
+    if(!entry)return false;
+    const q=await QueueStore.open(entry.store);
     try{
-      const records=q.issueImplementations(),state=records.state(entry.id,target.requestId);
-      return !records.original(entry.id,target.requestId).continuation&&state.task===target.task&&state.operation===target.operation;
+      const records=q.issueImplementations(),state=records.findState(entry.id,target.requestId);
+      return !!state?.operation&&state.task===target.task&&state.operation===target.operation&&
+        !records.original(entry.id,target.requestId).continuation;
     }finally{q.close();}
   }
   async supplementMemberMaterial(target:SupplementTarget){

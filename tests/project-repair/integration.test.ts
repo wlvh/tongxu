@@ -497,6 +497,7 @@ test('validation correction rechecks the workspace after send registration',t=>f
 test('local revocation after validation correction registration prevents transport',t=>firstUseProjectWork(t,'project-development-failure',true,'revoke-after-registration'));
 test('validation correction resumes after a pre-launch billing read failure',t=>firstUseProjectWork(t,'project-development-failure',true,'billing-read'));
 test('ordinary project work reuses one Owner grant across independent A and B, stops only A, and implements a reviewed supplement after reopening',t=>firstUseProjectWork(t,'project-development'));
+test('ordinary project chat saves exact A and B receipts while the unselected C source is unavailable',t=>firstUseProjectWork(t,'project-development-receipt'));
 for(const recovery of ['authority','receipt-pass','receipt-fail'] as const)
  test('ordinary combination verification cold recovery '+recovery,t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,recovery));
 for(const boundary of ['stop-before-start','revoke-before-start','stop-at-start','revoke-at-start'] as const)
