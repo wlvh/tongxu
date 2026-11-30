@@ -76,6 +76,13 @@ export type FormalDeliveryReference={operation:string;requestSha256:string;termi
 export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;
   origin?:{store:string;item:string;context:import('./formal-delivery-context.js').FormalDeliveryContext}};
 export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;originStore?:string;issueVersion?:import('./project-issue-facts.js').WorkIssueFactView;assertCurrent:()=>void};
+type FormalReviewMaterialStatus='current'|'historical'|'unknown';
+
+function materialStatus(binding:Row,source:Row):FormalReviewMaterialStatus{
+  if(binding.item!==source.item||binding.packet!==source.packet||canonical(binding.scope)!==canonical(source.context.scope))
+    return 'historical';
+  return source.subjectSha256===null&&source.current&&source.evidenceComplete&&!source.prerequisites.length?'current':'unknown';
+}
 
 export function requireDeliveryCheckpoint(review:FormalDeliveryReview|null,checkpoint?:FormalDeliveryCheckpoint|null){
   const origin=review?.reference.sourceSha256?review.origin?.store:undefined;
@@ -409,6 +416,11 @@ export class FormalReviews{
   }
   requests(item:string){return (this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' AND json_extract(data,'$.value.item')=? ORDER BY id").all(item) as Row[]).map(e=>this.state(e.object));}
   currentSource(item:string){return this.source(item);}
+  reviewMaterialStatus(id:string):FormalReviewMaterialStatus{
+    const {registration}=this.fixed(id);
+    try{return materialStatus(registration,this.source(registration.item));}
+    catch{return 'unknown';}
+  }
   private deliveryRegistration(candidate:Pick<Candidate,'repository'|'pr'>,scopeId:string|null,onlyDual=false){
     return this.db.prepare(`SELECT e.object FROM events e
       JOIN items i ON i.id=json_extract(e.data,'$.value.item')
@@ -431,7 +443,7 @@ export class FormalReviews{
     return undefined;
   }
   deliveryReview(source:Row,packet:number,executionKind:string,otherMembers:Candidate[]):FormalDeliveryReview|null{
-    const {item,candidate,context,subjectSha256}=source,scope=context.scope;
+    const {item,candidate,context}=source,scope=context.scope;
     const newest=this.deliveryRegistration(candidate,scope.id);
     const original=newest&&this.fixed(newest.object);
     const workflow=original?.request.workflowReview?.correctness;
@@ -440,9 +452,7 @@ export class FormalReviews{
     if(!requiresDual)return null;
     const blocked=()=>new Error('formal_delivery_review_required');
     // An individual PR report does not bind a synthetic multi-PR subject.
-    if(!newest||!original||!workflow||subjectSha256!==null||!source.current||!source.evidenceComplete||source.prerequisites.length||
-       original.registration.item!==item||original.registration.packet!==packet||source.packet!==packet||
-       canonical(original.registration.scope)!==canonical(scope))throw blocked();
+    if(!newest||!original||!workflow||source.packet!==packet||materialStatus(original.registration,source)!=='current')throw blocked();
     const {request}=original,review=this.state(newest.object),result=review.terminal?.result;
     assertIntegrationMaterial(request,source);
     const recorded=this.operation(newest.object).result.formalReview;

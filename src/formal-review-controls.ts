@@ -126,8 +126,9 @@ export class FormalReviewControls{
   });
  }
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
- private public(s:Row){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0,criteria=formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination),formalPeer=formalPeerSummary(s.request),controllerActive=this.active.has(s.operation);
-  return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
+ private public(s:Row,q?:QueueStore){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0,criteria=formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination),formalPeer=formalPeerSummary(s.request),controllerActive=this.active.has(s.operation);
+  const materialStatus=r?.status==='pass'||r?.recordedStatus==='pass'?q?.formalReviews().reviewMaterialStatus(s.operation):undefined;
+  return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
@@ -230,7 +231,7 @@ export class FormalReviewControls{
    const verifiers=all.filter(s=>s.request.candidateMaterialOnly&&
      parents.some(parent=>parent.operation===s.request.previousOperation)&&(s.holdsTarget||s.terminal?.result.status==='closed_unstarted'));
     return {...base,problem:undefined,queue:hash(canonical(['formal-review-queue',q.directory])),...(nextFormalPeer?{nextFormalPeer}:{}),
-     requests:await Promise.all([...parents,...verifiers].map(async s=>this.public(await this.criteriaView(opened,await this.currentView(opened,s)))))};
+     requests:await Promise.all([...parents,...verifiers].map(async s=>this.public(await this.criteriaView(opened,await this.currentView(opened,s)),opened)))};
   }catch(error){
    return {...base,requests:[],problem:error instanceof Error?error.message:'formal_original_state_unavailable'};
   }finally{q?.close();}
@@ -858,7 +859,7 @@ export class FormalReviewControls{
      if(requestedCombination!==undefined&&canonical(binding)!==canonical(requestedCombination))throw new Error('formal_original_project_work_changed');
      if(binding)await this.checkWorkTest(binding,prior.request.project,prior.request.projectWorkTest??null,undefined,!!prior.request.workflowReview);
     }
-    return this.public(await this.criteriaView(q,prior));
+    return this.public(await this.criteriaView(q,prior),q);
    }
    if(expected)await resolveBinding(expected);
    let live=await this.read(entry,source);
@@ -1011,7 +1012,7 @@ export class FormalReviewControls{
   try{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
-   if((state.terminal||state.stopped)&&!state.canCheckEndedFix)return this.public(state);
+   if((state.terminal||state.stopped)&&!state.canCheckEndedFix)return this.public(state,q);
    if(!state.canCheckEndedFix)admit?.(state.request);
   }finally{q.close();}
   if(this.active.has(operation))return {...this.public(state),duplicate:true};
@@ -1211,7 +1212,7 @@ export class FormalReviewControls{
    }
   }
  }
- async report(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=await this.criteriaView(q,await this.currentView(q,q.formalReviews().state(operation)));this.selectedReview(q.formalReviews(),id,s);return {...this.public(s),material:s.request.material,prompts:s.request.prompts,...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),...(s.request.effectiveSystems?{effectiveSystems:s.request.effectiveSystems}:{}),fullStages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,proof:s.returned?.proof??null})),result:s.terminal?.result??null,...(s.request.projectCombination?{projectWorkBinding:s.request.projectCombination}:{}),...(s.replacement?{replacement:s.replacement}:{}),originalsRetained:true};}finally{q.close();}}
+ async report(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=await this.criteriaView(q,await this.currentView(q,q.formalReviews().state(operation)));this.selectedReview(q.formalReviews(),id,s);return {...this.public(s,q),material:s.request.material,prompts:s.request.prompts,...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),...(s.request.effectiveSystems?{effectiveSystems:s.request.effectiveSystems}:{}),fullStages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,proof:s.returned?.proof??null})),result:s.terminal?.result??null,...(s.request.projectCombination?{projectWorkBinding:s.request.projectCombination}:{}),...(s.replacement?{replacement:s.replacement}:{}),originalsRetained:true};}finally{q.close();}}
  async stop(id:string,operation:string,project:Pick<FormalWorkbenchProject,'account'|'repository'>|undefined=this.workbenchProject,legacyProject?:FormalWorkbenchProject){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=q.formalReviews().state(operation);if(s.request.entry!==id)throw new Error('formal_entry_not_selected');
   // New project requests retain their verified identity in the original blob,
   // so cleanup survives a cold/offline page. Old inputs stay immutable and need

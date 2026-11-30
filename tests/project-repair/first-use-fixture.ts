@@ -26,6 +26,9 @@ import {AISettings} from '../../src/ai-settings.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from '../../src/project-issue-draft.js';
 import {formalFixture} from '../w5/formal-round-fixture.js';
 import {merge,receive} from '../merge/formal-delivery-fixture.js';
+import {sourceFixture} from '../events/source-fixture.js';
+import {sourceTick} from '../../src/event-tick.js';
+import {readEventSource} from '../../src/event-source.js';
 import {page as workbenchPage} from '../w7/github-projects-ui-fixture.js';
 import {workPreparationInstructionsV3} from '../../src/project-work-contract.js';
 import {workValidationInvocation,workPreparationBudgets} from '../../src/work-validation-invocation.js';
@@ -93,7 +96,8 @@ function changeCombinationAuthority(change:{workRoot:string;store:string;id:stri
 }
 export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery){
  const factualDelivery=fault==='ordinary-factual-revision',historicalDirectory=fault==='ordinary-historical-directory';
- const deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery||historicalDirectory;
+ const materialChange=fault==='ordinary-formal-material-change';
+ const deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery||historicalDirectory||materialChange;
  const adoptionBinding=fault==='workflow-adoption-binding'||deliveryBinding,registeredStart=fault==='project-new-file-registered-validation';
  const registeredFirst=fault==='project-new-file-first-validation',registeredBuild=fault==='project-new-file-registered-build';
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
@@ -989,19 +993,20 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const plan=JSON.parse(await readFile(planPath,'utf8'));
      plan.sources=formal.sources.map(source=>({...source,title:'Exact ordinary work in legacy formal directory'}));
      let updateFormalIssue:((body:string)=>Promise<void>)|undefined,factualVersion:any;
-     if(factualDelivery){
-       const remote=await (await import('../events/source-fixture.js')).sourceFixture(t,formal.live.candidate.repository,true);
+     const remote=factualDelivery||materialChange?await sourceFixture(t,formal.live.candidate.repository,true):null;
+     if(remote){
        const issue=formal.live.issue,issuePath='repos/'+formal.live.candidate.repository+'/issues/'+issue.number;
-       updateFormalIssue=async body=>{
+       if(factualDelivery)updateFormalIssue=async body=>{
          publishedIssueBody=body;
          await remote.change({related:{[issuePath]:{number:issue.number,body,html_url:issue.url}}});
        };
-       await remote.change({H:subject.H,B:subject.B,target:formal.live.candidate.target,body:'Original reviewed PR discussion'});
-       await updateFormalIssue(issue.body);
+       await remote.change({H:subject.H,B:subject.B,target:formal.live.candidate.target,body:'Original reviewed PR discussion',
+         related:{[issuePath]:{number:issue.number,body:issue.body,html_url:issue.url}}});
        formal.q.events().configure(Buffer.from(canonical(remote.profile)));
-       await (await import('../../src/event-tick.js')).sourceTick(formal.store);
+       await sourceTick(formal.store);
      }
      let deliveryChecks:{before:()=>Promise<void>;after:()=>Promise<void>}|undefined;
+     let changedMaterial:{applicable:()=>string|undefined;receiveOperations:()=>string[];waiting:()=>Promise<void>}|undefined;
      if(deliveryBinding){
        const scoped=historicalDirectory?{...subject,target:current.entry.target,scope:current.entry.context.scope}:subject;
        const existing=await formalFixture(t,'pass',false,false,scoped),fresh=await formalFixture(t,'pass',false,false,scoped);
@@ -1015,6 +1020,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        await writeFile(formal.catalog,canonical(catalog));
        plan.sources.push({...existing.sources[0]!,id:'previous-reception',title:'Original permitted reception'},
          {...fresh.sources[0]!,id:'new-reception',title:'New independent reception'},legacySource);
+       if(materialChange)changedMaterial={applicable:()=>{
+         const source=fresh.q.formalReviews().currentSource(fresh.item);
+         return fresh.q.formalDeliveryReview(fresh.item,source.packet,'fixture')?.reference.operation;
+       },receiveOperations:()=>fresh.q.status().operations.filter((operation:any)=>operation.result?.receiver).map((operation:any)=>operation.id),waiting:async()=>{
+         await assert.rejects(next.run(),/formal_delivery_review_required/);
+         await assert.rejects(oldMerge.prepare(),/formal_delivery_review_required/);
+         assert.equal(await next.count(),0);
+         assert.equal(oldMerge.publisher.requests.length,0);
+       }};
        deliveryChecks={before:async()=>{
          await assert.rejects(oldMerge.prepare(),/formal_delivery_review_required/);
          await assert.rejects(next.run(),/formal_delivery_review_required/);
@@ -1059,7 +1073,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }
      plan.formalReview={path:formal.catalog,sha256:hash(await readFile(formal.catalog))};
      await writeFile(planPath,canonical(plan));
-     await reopen(factualDelivery?{}:{formalSourceReader:async()=>formal.live});
+     await reopen(remote?{}:{formalSourceReader:async()=>formal.live});
      const formalRoute='/api/formal-review/'+formal.entry.id;
      if(updateFormalIssue){
        const routeId=route(modern),body=subject.issue.body;
@@ -1186,6 +1200,102 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal((await wire(initial[1]!.stage.directory)).filter(frame=>frame.method==='session/prompt').length,2);
      assert.ok(initial.every((stage:any)=>stage.dispatched&&stage.returned));
      assert.equal(formal.q.formalReviews().state(operation).stages.filter((stage:any)=>stage.stage.key.endsWith('-exchange')).length,2);
+     if(materialChange&&remote&&changedMaterial){
+       const records=formal.q.formalReviews(),original=records.state(operation),originalResult=result.result,originalCalls=await formal.calls();
+       const peerCalls=await issuePeer!.calls(),originalReceptions=changedMaterial.receiveOperations();
+       const read=async(id=operation)=>(await get('/api/formal-review-report/'+formal.entry.id+'/'+id)).value;
+       const state=async()=>(await get('/api/formal-review')).value;
+       const row=(s:any,id=operation)=>s.entries.find((entry:any)=>entry.id===formal.entry.id).requests.find((r:any)=>r.operation===id);
+       const before=row(await state());
+       assert.equal(changedMaterial.applicable(),operation);
+       const poll=async()=>{
+         const pr=candidate.pr,directory=join(formal.store,'source-poll-'+pr+'-'+randomUUID()),events=formal.q.events();
+         const poll=events.beginPoll(pr,directory,true);
+         if(!poll.started)throw Error('fixture_pr_poll_not_started');
+         return events.observe(pr,poll.sequence,await readEventSource(remote.profile,pr,directory,poll.knownPublished));
+       };
+       await remote.change({mode:'forbidden-comments'});
+       assert.equal((await poll()).complete,false);
+       const unavailableView=await state(),unavailable=row(unavailableView);
+       assert.equal(records.currentSource(original.item).packet,original.packet);
+       await remote.change({mode:'normal',body:'Updated PR explanation with the same source and target Git commits.'});
+       assert.equal((await poll()).complete,true);
+       const unreconciled=row(await state());
+       assert.equal(records.currentSource(original.item).packet,original.packet);
+       formal.q.events().reconcilePackets([original.item]);
+       const latest=records.currentSource(original.item);
+       assert.notEqual(latest.packet,original.packet);
+       assert.equal(latest.current,true);
+       assert.equal(latest.candidate.H,candidate.H);
+       assert.equal(latest.candidate.B,candidate.B);
+       assert.equal(latest.candidate.targetRef,candidate.target);
+       await changedMaterial.waiting();
+       await reopen();
+       const changes=await state(),prior=row(changes);
+       assert.equal(prior.phase,'pass');
+       assert.equal(prior.criteriaSha256,before.criteriaSha256);
+       assert.deepEqual(prior.candidate,before.candidate);
+       assert.equal(prior.materialStatus,'historical','an exact commit and criteria cannot keep PASS current after its material packet changes');
+       assert.deepEqual([before.materialStatus,unavailable.materialStatus,unreconciled.materialStatus],['current','unknown','unknown']);
+       const page=await workbenchPage({hash:url.hash,fetch:(path,options)=>fetch(url.origin+path,options)});
+       page.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
+       page.run(`gh.account=${JSON.stringify(account)};gh.selected={id:${repository.id}};render=()=>{}`);
+       const surfaces=(data:any)=>{
+         page.run(`Object.assign(formalData(),${JSON.stringify({...data,loaded:true})})`);
+         type Element={textContent:string;children:Element[]};
+         const labels=(node:Element):string[]=>[node.textContent,...node.children.flatMap(labels)];
+         return [undefined,deliveryView.formalWork].map(work=>labels(page.run(`formalReviewPanel(${JSON.stringify(formal.entry.source)}${work?','+JSON.stringify(work):''})`)));
+       };
+       for(const texts of surfaces(changes)){
+         assert.ok(texts.includes('历史材料 · 第 1 轮 · 原结论 PASS'));
+         assert.ok(texts.includes('当前材料待适用的正式审核。'));
+         assert.ok(!texts.includes('第 1 轮 · 正式 PASS'));
+       }
+       for(const texts of surfaces(unavailableView)){
+         assert.ok(texts.includes('材料待核 · 第 1 轮 · 原结论 PASS'));
+         assert.ok(!texts.includes('第 1 轮 · 正式 PASS'));
+       }
+       const originalReport=await read();
+       assert.equal(originalReport.materialStatus,'historical');
+       assert.deepEqual(originalReport.result,originalResult);
+       assert.deepEqual(originalReport.fullStages,result.fullStages);
+       await page.run(`formalReport(${JSON.stringify(formal.entry.id)},${JSON.stringify(operation)})`);
+       assert.match(page.nodes.get('report-meta')!.textContent,/历史材料 · 原结论 pass/);
+       assert.match(page.nodes.get('report-body')!.textContent,/review/i);
+       assert.deepEqual(await formal.calls(),originalCalls);
+       assert.deepEqual(await issuePeer!.calls(),peerCalls);
+       assert.deepEqual(changedMaterial.receiveOperations(),originalReceptions);
+       assert.deepEqual(records.forEntry(formal.entry.id).map(item=>item.operation),[operation]);
+       await changedMaterial.waiting();
+       const next=await post(formalRoute+'/prepare',{requestId:randomUUID(),projectWorkId:modern,expectedCandidate:candidate});
+       assert.equal(next.status,200,JSON.stringify(next.value));
+       assert.notEqual(next.value.operation,operation);
+       assert.equal(records.state(next.value.operation).packet,latest.packet);
+       await changedMaterial.waiting();
+       assert.equal((await post(formalRoute+'/start',{operation:next.value.operation})).status,202);
+       let fresh;
+       const deadline=Date.now()+120000;
+       do{
+         if(Date.now()>=deadline)assert.fail('same-candidate materials did not complete review');
+         fresh=await read(next.value.operation);
+         if(fresh.controllerActive)await new Promise(resolve=>setTimeout(resolve,40));
+       }while(fresh.controllerActive);
+       assert.equal(fresh.phase,'pass',JSON.stringify(fresh.detail));
+       assert.equal(fresh.materialStatus,'current');
+       assert.equal(changedMaterial.applicable(),next.value.operation);
+       assert.equal(fresh.criteriaSha256,before.criteriaSha256);
+       assert.deepEqual(fresh.candidate,before.candidate);
+       assert.notEqual(fresh.material.sha256,result.material.sha256);
+       assert.deepEqual((await read()).result,originalResult);
+       assert.deepEqual(records.state(operation).request,original.request);
+       for(const texts of surfaces(await state())){
+         assert.ok(texts.includes('历史材料 · 第 1 轮 · 原结论 PASS'));
+         assert.ok(texts.includes('第 1 轮 · 正式 PASS'));
+         assert.ok(!texts.includes('当前材料待适用的正式审核。'));
+       }
+       t.diagnostic(JSON.stringify({sameCandidate:candidate,criteria:before.criteriaSha256,oldPacket:original.packet,newPacket:latest.packet,
+         oldReview:operation,newReview:next.value.operation,receptionDuringChanges:0}));
+     }
      await deliveryChecks?.after();
      if(historicalDirectory){
        const before=await formal.calls(),scope=current.entry.context.scope;
