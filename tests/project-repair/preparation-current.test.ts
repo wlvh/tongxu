@@ -73,7 +73,9 @@ for(const mode of ['current','selection-at-last-tool','issue-before-input','head
     },async()=>assert.fail('implementation controls must not be opened during preparation'),mode==='current'?()=>firstCodingWorkflowRevision:undefined);
     t.after(()=>work.drain());
     const store=await ProjectWorkStore.open(root);t.after(()=>store.close());
-    store.create(scope,{id,conversationId:randomUUID(),goal:proposal.goal,issue:{...issue,bodySha256:hash(body)},createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:0,requestId:randomUUID(),stage:'draft',problem:null,events:[]});
+    store.create(scope,{id,conversationId:randomUUID(),goal:proposal.goal,issue:{...issue,bodySha256:hash(body)},
+      ...(mode==='current'?{workflowRevision:firstCodingWorkflowRevision}:{}),
+      createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:0,requestId:randomUUID(),stage:'draft',problem:null,events:[]});
     store.setSettings(scope,{repositoryPath,verified:true});
     await work.prepare(scope,id,{goal:proposal.goal});
     const deadline=Date.now()+15000;
@@ -86,6 +88,8 @@ for(const mode of ['current','selection-at-last-tool','issue-before-input','head
     const successful=actualTools.filter(row=>wire.some(reply=>reply.id===row.id&&reply.result));
     if(mode==='current'){
       assert.equal(saved.stage,'prepared',String(saved.problem));
+      assert.equal(saved.preparation?.workflowPrompt?.revision,firstCodingWorkflowRevision);
+      assert.equal(saved.preparation?.H,H);
       assert.equal(successful.length,2);
       assert.deepEqual(checks.filter(at=>at.startsWith('tongxu_')||at==='final'),['tongxu_repository_files','tongxu_repository_file','final']);
       assert.deepEqual(checkedObservations,[1,2]);

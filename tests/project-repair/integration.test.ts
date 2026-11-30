@@ -2852,7 +2852,11 @@ for(const boundary of ['stop','PR material rebind'] as const)for(const shared of
  }};
  // Supply the fixed H2 publication records. The final formal source/authority
  // check, ordinary registration, second-process stop, and native transport are real.
- t.mock.method(FormalReviews.prototype,'forEntry',()=>[repair,reviewed]);
+ t.mock.method(FormalReviews.prototype,'forWorkTarget',(entry:string,originalTarget:typeof target)=>{
+   assert.equal(entry,'formal-fixture');
+   assert.deepEqual(originalTarget,target);
+   return [repair,reviewed];
+ });
  t.mock.method(FormalReviews.prototype,'sourceForReviewRecords',()=>({published:{captureSha256:publicationSha256}}));
  t.mock.method(controls as any,'checkEndedRepair',async(_target:unknown,_id:string,_text:string,_H:string,_ended:unknown,
    onPublished:(location:{entry:string;store:string})=>void)=>onPublished({entry:'formal-fixture',store:formal.store}));
