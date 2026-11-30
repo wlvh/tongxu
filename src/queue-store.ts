@@ -196,6 +196,10 @@ export class QueueStore {
     try{q.db.exec('BEGIN');return q.merges().releaseProof(query);}
     finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
+  static async observeManagedReleaseCandidates(directory:string,commit:string){
+    const q=await this.connect(directory,true);
+    try{return q.merges().releaseCandidates(commit);}finally{q.close();}
+  }
   /** Shared page/secretary reader. Operation identity is checked before any
    * original text is returned; the captured judgment is never rewritten. */
   static async observeReceptionReport(directory:string,itemId:string,operation:string){

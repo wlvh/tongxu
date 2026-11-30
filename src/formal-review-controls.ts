@@ -283,11 +283,16 @@ export class FormalReviewControls{
  async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string,packageSha256?:string,
    installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'],source:Source,merge?:InstalledMergeBasis)=>StoredWorkCheck):Promise<WorkflowActivationProof|null>{
   await this.catalog();
+  const releaseStores=[...new Set(this.sources.map(source=>source.store))];
+  const merged=(await Promise.all(releaseStores.map(store=>QueueStore.observeManagedReleaseCandidates(store,runtimeHead)))).flat();
+  const proofs:WorkflowActivationProof[]=[];
   for(const {entry,source} of this.entries){
    const q=await QueueStore.open(source.store);
    try{
     const records=q.formalReviews(),all=records.forEntry(entry.id);
-    if(!all.length)continue;
+    // A release can install the reviewed head itself or the exact result of
+    // a managed merge. A different PR with neither identity needs no live read.
+    if(!all.some(s=>s.request.candidate.H===runtimeHead||merged.some(m=>sameFormalPR(m,s.request.candidate))))continue;
     const live=await this.read(entry,source),selected=all.findLast(s=>sameFormalPR(s.request.candidate,live.candidate));
     if(!selected||selected.stopped||selected.holdsTarget||selected.request.executionKind!=='native_capture'||selected.request.project.demonstrationFixture||
        selected.request.workflowReview?.correctness.revision!==revision||
@@ -353,11 +358,11 @@ export class FormalReviewControls{
       }catch(error){throw new Error('coding_workflow_activation_evidence_required',{cause:error});}
       return commit();
     });
-    return {runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:report.summary.reportId,
-     release:{repository:expected.repository,pr:expected.pr,H:expected.H,B:expected.B,target:expected.target,tree,...(published?{merge:published.merge}:{})},withCurrent};
+    proofs.push({runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:report.summary.reportId,
+     release:{repository:expected.repository,pr:expected.pr,H:expected.H,B:expected.B,target:expected.target,tree,...(published?{merge:published.merge}:{})},withCurrent});
    }finally{q.close();}
   }
-  return null;
+  return proofs.length===1?proofs[0]!:null;
  }
  async resolveWork(issue:{number:number;bodySha256:string},H:string,criteria?:WorkIntegrationCriteria,links:readonly {repository:string;pr:number;H:string;B:string;target:string;current:boolean;scope:unknown}[]=[]){
   const matches=new Map<string,typeof links[number]>();

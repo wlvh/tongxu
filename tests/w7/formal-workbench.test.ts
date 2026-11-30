@@ -3211,6 +3211,25 @@ for(const mode of ['same peer','tamper','regular release','late release gate'] a
    assert.equal(adopted.evidence.release.H,fix.H1);
    assert.equal(adopted.evidence.testReport,tested.report.id);
    if(mode==='late release gate'){
+     const old=await formalFixture(t,'pass',false,false,{workspace:f.entry.objects,H:prepared.candidate.H,B:prepared.candidate.B,
+       target:prepared.candidate.target,issue:f.live.issue,pr:99});
+     const retiredEntry={...old.entry,id:'old-release',source:'old-release'},retiredSource={...old.sources[0]!,id:'old-release'};
+     const retiredCatalog=join(old.root,'old-release-catalog.json'),retiredBytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[retiredEntry]});
+     await writeFile(retiredCatalog,retiredBytes);
+     const retired=await FormalReviewControls.load(retiredCatalog,hash(retiredBytes),[retiredSource],undefined,async()=>old.live);
+     await retired.prepare(retiredEntry.id,'different-release-source');await retired.drain();
+     assert.notEqual(old.live.candidate.H,fix.H1);
+     const catalog=join(f.root,'release-with-old-source.json'),catalogBytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',
+       entries:[retiredEntry,JSON.parse(await readFile(f.catalog,'utf8')).entries[0]]});
+     await writeFile(catalog,catalogBytes);
+     let oldReads=0;
+     const withOld=await FormalReviewControls.load(catalog,hash(catalogBytes),[...f.sources,retiredSource],undefined,
+       async(_entry,source)=>{if(source.id==='old-release'){oldReads++;throw Error('fixture_old_release_source_unavailable');}return f.live;});
+     assert.equal((await withOld.workflowReleaseProof(revision,fix.H1,hash('fixture runtime')))?.operation,child.operation);
+     assert.equal(oldReads,0);
+     await assert.rejects(withOld.workflowReleaseProof(revision,old.live.candidate.H,hash('fixture runtime')),
+       /fixture_old_release_source_unavailable/);
+     assert.equal(oldReads,1);
      const apps=new Set<Awaited<ReturnType<typeof startWorkbench>>>();
      t.after(async()=>{for(const app of apps)await app.close();});
      const common={schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Controlled release setting',

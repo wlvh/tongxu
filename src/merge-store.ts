@@ -77,6 +77,14 @@ export class MergeRecords {
   }
   private view(id:string){const x=this.original(id),p=this.profile();return {operation:id,status:x.op.status,binding:x.binding,resources:x.plan.resources,merge:x.stage,executionKind:p.executionKind,...sharedPublisherProjection(p),duplicate:false,automaticResend:false,automaticRollback:false,productionActionAllowed:false};}
   status(id:string){return this.transaction(()=>this.view(id));}
+  releaseCandidates(mergeCommit:string){
+    const rows=this.db.prepare(`SELECT DISTINCT lower(json_extract(i.candidate,'$.repository')) AS repository,
+        json_extract(i.candidate,'$.pr') AS pr FROM operations o JOIN items i ON i.id=o.item
+      WHERE o.status='complete' AND json_extract(o.result,'$.merge.phase')='exact_merge_result_verified'
+        AND json_extract(o.result,'$.merge.readback.result.mergeCommit')=? LIMIT 65`).all(mergeCommit) as Array<{repository:string;pr:number}>;
+    if(rows.length>64)throw new Error('managed_release_merge_ambiguous');
+    return rows;
+  }
   /** Called in a read snapshot. The authorization is the one captured at
    * dispatch, before the exact result could be observed. */
   releaseProof(query:ManagedReleaseQuery){
