@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,readFile,rm,realpath} from 'node:fs/promises';
+import {mkdtemp,writeFile,readFile,rm,realpath,rename} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {GitHubProjects,GitHubProjectError,currentGitHubReader,type GitHubReaderFactory} from '../../src/github-projects.js';
 import {startWorkbench,parseWorkbenchPlan} from '../../src/workbench.js';
+import {setup as receiverFixture} from '../w3/receiver-fixture.js';
+import {formalFixture} from '../w5/formal-round-fixture.js';
+import {hash} from '../../src/snapshot.js';
 
 const updated='2026-10-30T00:00:00Z';
 const repo=(id=1,full_name='fixture/one')=>({id,nodeId:'R_'+id,full_name,description:'Explicit test repository',private:true,archived:false,defaultBranchRef:{name:'main',target:{oid:'a'.repeat(40)}},updated_at:updated});
@@ -67,6 +70,51 @@ test('normal server starts without local task records, requires its key, only re
   const projects=await(await get('/api/github/projects')).json() as any;assert.equal(projects.repositories.length,2);const content=await(await get('/api/github/repositories/1/pulls?account=7')).json() as any;assert.equal(content.items[0].number,65);
   const comments=await(await get('/api/github/repositories/1/issues/9/comments?account=7')).json() as any;assert.equal(comments.comments[0].body,comment(1).body);assert.equal(comments.readOnly,true);
   assert.equal((await get('/api/github/projects?extra=1')).status,503);assert.equal(parseWorkbenchPlan(Buffer.from(JSON.stringify(plan))).githubProjects,true);
+});
+
+test('a controlled project workbench retains eight sources when an independent ninth formal source is installed',async t=>{
+  const older=await receiverFixture(t,'complete',1,true,'fixture/legacy'),formal=await formalFixture(t);
+  const existing=[older.item];
+  for(let pr=2;pr<=8;pr++)existing.push((await older.packet({pr})).item);
+  const sources=[...existing.map((item,i)=>({id:'existing-'+(i+1),title:'Original task '+(i+1),store:older.store,item})),
+    {...formal.sources[0]!,title:'Installed formal source'}];
+  const plan={schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Scoped installed sources',goal:'Retain each original source',
+    sources,githubProjects:true,formalReview:{path:formal.catalog,sha256:hash(await readFile(formal.catalog))}};
+  const bytes=(value:unknown)=>Buffer.from(JSON.stringify(value));
+  assert.equal(parseWorkbenchPlan(bytes(plan)).sources.length,9);
+  assert.throws(()=>parseWorkbenchPlan(bytes({...plan,githubProjects:undefined})),/invalid_workbench_plan/);
+  assert.throws(()=>parseWorkbenchPlan(bytes({...plan,sources:[...sources,{...sources[8],id:'tenth'}]})),/invalid_workbench_plan/);
+  assert.throws(()=>parseWorkbenchPlan(bytes({...plan,sources:[...sources.slice(0,8),sources[0]]})),/invalid_workbench_source/);
+  const workbenchFile=join(older.root,'installed-sources.json');await writeFile(workbenchFile,bytes(plan));
+  const oldRepo=repo(1,'fixture/legacy'),newRepo=repo(2,formal.live.candidate.repository),account={id:7,login:'fixture-user'};
+  const app=await startWorkbench(workbenchFile,undefined,{formalSourceReader:async()=>formal.live,githubReader:async()=>({query:async(operation,variables)=>({
+    status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:operation==='projects'?
+      {account:{...account,projects:{nodes:[oldRepo,newRepo],pageInfo:{hasNextPage:false,endCursor:null}}}}:
+      {account,repository:variables.id===newRepo.nodeId?newRepo:oldRepo}})
+  })})});
+  try{
+    const origin=new URL(app.url),request=async(route:string,repository:number,body?:object)=>{
+      const response=await fetch(origin.origin+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+origin.hash.slice(1),
+        'X-Tongxu-Account':'7','X-Tongxu-Project':String(repository),...(body?{Origin:origin.origin,'Content-Type':'application/json'}:{})},
+        ...(body?{body:JSON.stringify(body)}:{})});
+      return {status:response.status,value:await response.json() as any};
+    };
+    assert.equal((await request('/api/github/projects',1)).status,200);
+    const oldIds=sources.slice(0,8).map(source=>source.id);
+    assert.deepEqual((await request('/api/state',1)).value.tasks.map((task:any)=>[task.id,task.available]),oldIds.map(id=>[id,true]));
+    assert.deepEqual((await request('/api/formal-review',1)).value.entries,[]);
+    assert.deepEqual((await request('/api/state',2)).value.tasks.map((task:any)=>[task.id,task.available]),[[formal.entry.source,true]]);
+    assert.deepEqual((await request('/api/formal-review',2)).value.entries.map((entry:any)=>entry.id),[formal.entry.id]);
+    const database=join(formal.store,'queue.sqlite'),retained=database+'.retained';
+    await rename(database,retained);
+    try{
+      assert.deepEqual((await request('/api/state',1)).value.tasks.map((task:any)=>[task.id,task.available]),oldIds.map(id=>[id,true]));
+      assert.deepEqual((await request('/api/state',2)).value.tasks.map((task:any)=>[task.id,task.available]),[[formal.entry.source,false]]);
+      assert.equal((await request('/api/formal-review/'+formal.entry.id+'/prepare',2,{requestId:'unavailable-original'})).status,503);
+    }finally{await rename(retained,database);}
+    assert.equal((await formal.calls()).length,0);
+    assert.deepEqual(await readFile(workbenchFile),bytes(plan));
+  }finally{await app.close();}
 });
 
 test('ordinary Issue and PR comments preserve full sources and reverse-page toward older comments',async()=>{
