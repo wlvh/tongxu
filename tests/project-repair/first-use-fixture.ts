@@ -1831,10 +1831,18 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const delivery=await formalFixture(t,'pass',false,false,subject);
    const {sourceFixture}=await import('../events/source-fixture.js'),{sourceTick}=await import('../../src/event-tick.js');
    const remote=await sourceFixture(t,repository.full_name,true);
+   if(sharedInstallation)remote.profile.pollIntervalMs=10000;
    await remote.change({H:subject.H,B:H,target:'fixture'});
    delivery.q.events().configure(Buffer.from(canonical(remote.profile)));await sourceTick(delivery.store);
    const authorization=(await reserve(delivery,'receive',delivery.item,delivery.owner.scope,[],false)).authorization;
    const receiverSource='shared-reception',receiverEngagement='joint-receiver';
+   let renewal:import('../../src/event-loop.js').SourceTickLoop|undefined;
+   if(sharedInstallation){
+     const {SourceTickLoop}=await import('../../src/event-loop.js');
+     renewal=await SourceTickLoop.load([{source:receiverSource,profileSha256:hash(canonical(remote.profile)),maxTicks:120}],
+       [{id:receiverSource,store:delivery.store,item:delivery.item}]);
+     renewal.start();t.after(()=>renewal?.drain());
+   }
    const template=join(delivery.root,'joint-receiver.json'),templateBytes=canonical({...JSON.parse(await readFile(join(delivery.root,'plan.json'),'utf8')),item:delivery.item});
    await writeFile(template,templateBytes);
    const receptions=join(delivery.root,'reception-controls.json'),receiverBytes=canonical({schemaVersion:1,kind:'tongxu-reception-controls',entries:[{
@@ -1880,9 +1888,6 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await new Promise(resolve=>setTimeout(resolve,50));
    }
    assert.equal(reviewed?.phase,'pass',JSON.stringify(reviewed?.detail));
-   // The workbench normally renews the reception source while the two seats
-   // review. Read that same registered fixture source before cold reception.
-   if(sharedInstallation)await sourceTick(delivery.store);
    const {checkFormalDelivery}=await import('../../src/formal-delivery.js');
    const deliveryPacket=delivery.q.formalReviews().currentSource(delivery.item).packet;
    const cold=await checkFormalDelivery(delivery.q,delivery.item,deliveryPacket,'fixture');
@@ -1923,6 +1928,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        ['-c','user.name=fixture','-c','user.email=fixture@local','commit-tree',tree,'-p',binding.B,'-p',binding.H,'-m',mergePayload(binding).commit_message]),repository.id);
      await action.prepare();
      const released=await action.run(),M=released.merge.readback.result.mergeCommit;
+     await renewal?.drain();
      assert.equal(released.merge.phase,'exact_merge_result_verified',JSON.stringify(released.merge));
      assert.equal(await git(formal.entry.objects,['rev-list','--parents','-n','1',M]),[M,H,subject.H].join(' '));
      assert.equal(await git(formal.entry.objects,['rev-parse',M+'^{tree}']),tree);
