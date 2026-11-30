@@ -228,7 +228,7 @@ export class AISettings{
       return adoption;
     }catch(error){this.db.exec('ROLLBACK');throw error;}
   }
-  async workflow(use?: string,scope?:AISettingsScope) {
+  async workflow(use?: string,scope?:AISettingsScope,proof?:(revision:string,packageSha256:string)=>Promise<WorkflowActivationEvidence|null>) {
     const adopted=scope?this.adoptedWorkflow(scope):null;
     const check=scope?this.workflowCheck(scope):null;
     const activeRevision=adopted?.revision??upstreamRevision;
@@ -241,7 +241,12 @@ export class AISettings{
     });
     if(!loaded)return {...state,candidate:null,assembly:undefined};
     const {prompt,entrypointSource:_,...source}=loaded;
-    return {...state,candidate:source,...(use?{assembly:prompt(use)}:{})};
+    const identity=source.identity;
+    const canAdopt=check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&
+      check.activeRevision===activeRevision&&identity.revision!==activeRevision&&
+      (adopted?check.mode==='upstream-main':check.mode==='first-adoption'&&identity.revision===firstCodingWorkflowRevision);
+    const installationEvidence=canAdopt&&proof?await proof(identity.revision,identity.packageSha256).catch(()=>null):null;
+    return {...state,candidate:source,...(use?{assembly:prompt(use)}:{}),...(canAdopt&&proof?{installationEvidence}:{})};
   }
   async scan(scope:AISettingsScope){if(!this.scanning){this.scanning=(async()=>{const entries=await discoverAIEntries(this.config.configured),out:AIProvider[]=[];for(const entry of entries){const directory=join(this.config.root,'discovery',randomUUID());await mkdir(join(this.config.root,'discovery'),{recursive:true,mode:0o700});out.push(await this.probe(entry.tool,entry.path,directory,this.config.disabledMcpServers));}for(const tool of additionalPrograms)if(!entries.some(e=>e.tool===tool))out.push({id:'missing-'+tool,tool,path:'',installed:false,version:null,available:false,reason:'ai_program_not_installed',authentication:'unknown',models:[],observedAt:new Date().toISOString(),capabilities:{readonlyMessages:false,scopedTools:false,ownedControl:false,controlledReports:false,impactReports:false},evidence:''});this.db.prepare('INSERT INTO catalogs(observed,body) VALUES (?,?)').run(new Date().toISOString(),canonical(out));return out;})().finally(()=>{this.scanning=undefined;});}await this.scanning;return this.state(scope);}
   async change(scope:AISettingsScope,body:unknown){

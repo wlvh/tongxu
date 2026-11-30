@@ -181,15 +181,33 @@ export class GitHubProjects{
     await this.read(new URL('http://127.0.0.1/api/github/repositories/'+repositoryId+'?account='+accountId));
     return this.selection(accountId,repositoryId);
   }
+  /** Read a repository already bound by a local record. It does not become a
+   * browser selection as a side effect of reading its evidence. */
+  confirmRegisteredRepository(saved:{account:{id:number};repository:{id:number;nodeId:string;fullName:string}}){
+    return this.observe(async(signal,epoch)=>{
+      const expected=saved.repository;
+      if(this.identity?.id!==saved.account.id||!positive(saved.account.id)||!positive(expected.id)||
+         !bounded(expected.nodeId,512)||!expected.nodeId||!name.test(expected.fullName))fail('github_project_not_selected');
+      const reader=await this.reader(signal);if(signal.aborted)fail('github_read_cancelled');
+      const data=decode(await reader.query('project',{id:expected.nodeId},signal)),observed=account(data.account);
+      if(signal.aborted)fail('github_read_cancelled');
+      if(epoch!==this.epoch)fail('github_read_superseded');
+      if(observed.id!==saved.account.id)fail('github_account_changed');
+      const repo=repository(data.repository);
+      if(repo.id!==expected.id||repo.nodeId!==expected.nodeId||repo.fullName!==expected.fullName)fail('github_repository_identity_changed');
+      return {account:observed,repository:repo,generation:epoch};
+    });
+  }
   assertSelection(selection:ReturnType<GitHubProjects['selection']>){
     const current=this.selection(selection.account.id,selection.repository.id);
     if(current.generation!==selection.generation||current.repository.nodeId!==selection.repository.nodeId||current.repository.fullName!==selection.repository.fullName)fail('github_project_selection_changed');
   }
   private changed(){this.identity=null;this.repositories.clear();this.repositorySequences.clear();this.projectCursors=new Map();this.itemCursors.clear();this.epoch++;}
-  async read(url:URL):Promise<unknown>{
+  read(url:URL):Promise<unknown>{return this.observe((signal,epoch)=>this.readCurrent(url,signal,epoch));}
+  private async observe<T>(read:(signal:AbortSignal,epoch:number)=>Promise<T>):Promise<T>{
     if(this.closed)fail('github_reader_closed');
     const controller=new AbortController(),epoch=this.epoch;this.controllers.add(controller);
-    const promise=this.readCurrent(url,controller.signal,epoch);this.reads.add(promise);
+    const promise=read(controller.signal,epoch);this.reads.add(promise);
     try{return await promise;}catch(e){
       // An ended old-account request cannot invalidate a newly discovered one.
       if(epoch===this.epoch&&e instanceof GitHubProjectError&&['github_not_signed_in','github_account_changed'].includes(e.message))this.changed();throw e;

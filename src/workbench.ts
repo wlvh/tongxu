@@ -293,6 +293,17 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     return {plan,allowed,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown,readOnlySources,project:{account:selection.account,repository:selection.repository,unresolvedSourceCount}};
   };
   const verifyProject=async(scope:ReturnType<GitHubProjects['selection']>)=>{if(closing)throw new Error('workbench_closing');await github!.confirmSelection(scope.account.id,scope.repository.id);github!.assertSelection(scope);};
+  const installedWorkflowProof=async(scope:ReturnType<GitHubProjects['selection']>,revision:string,packageSha256:string)=>{
+    if(runtimeIdentity?.buildProofKind!=='tsc-complete-modules-v2'||!runtimeIdentity.emittedModulesSha256||
+       runtimeIdentity.reproducedRuntimeFilesSha256!==runtimeIdentity.runtimeFilesSha256||
+       !p.projectWork||!p.projectSecretary||!p.formalReview)return null;
+    // The installed build and the current business project have separate identities.
+    const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(scope));
+    const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256,packageSha256,
+      (request,issue)=>storedDeliveryWork({projectWork:p.projectWork,implementation:p.issueImplementation},request,{...issue,title:''},
+        saved=>github!.confirmRegisteredRepository(saved)));
+    return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
+  };
   const implementations=new Map<string,Promise<IssueImplementationControls>>();
   const openImplementation=async(scope:NonNullable<Awaited<ReturnType<GitHubProjects['confirmSelection']>>>):Promise<IssueImplementationControls>=>{
     if((!p.issueImplementation&&!p.projectWork)||!github)throw new Error('implementation_not_configured');
@@ -732,7 +743,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(url.pathname.startsWith('/api/ai-settings')){
         if(!ai||!selection)throw new Error('ai_settings_not_configured');
         const workflow=/^\/api\/ai-settings\/workflow(?:\/([a-z_]+))?$/.exec(url.pathname);
-        if(req.method==='GET'&&workflow){json(res,200,await ai.workflow(workflow[1],selection));return;}
+        if(req.method==='GET'&&workflow){json(res,200,await ai.workflow(workflow[1],selection,workflow[1]==='engineering_owner'?
+          async(revision,digest)=>{await verifyProject(selection);return installedWorkflowProof(selection,revision,digest);}:undefined));return;}
         const prompt=/^\/api\/ai-settings\/prompts\/([a-z_]+)$/.exec(url.pathname);if(req.method==='GET'&&prompt){json(res,200,await ai.prompt(prompt[1]!,selection));return;}
         if(req.method==='GET'&&url.pathname==='/api/ai-settings'){json(res,200,ai.state(selection));return;}
         if(req.method!=='POST'||!['/api/ai-settings/scan','/api/ai-settings/role','/api/ai-settings/workflow/check','/api/ai-settings/workflow/activate'].includes(url.pathname)){json(res,405,{error:'ai_settings_route_not_allowed'});return;}
@@ -741,18 +753,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));await verifyProject(selection);
         if(url.pathname.endsWith('/workflow/check')){json(res,200,await ai.checkWorkflow(selection,body,()=>verifyProject(selection),dependencies?.workflowUpstream));return;}
         if(url.pathname.endsWith('/workflow/activate')){
-          const activation=await ai.activateWorkflow(selection,body,()=>verifyProject(selection),async (revision,packageSha256)=>{
-            if(runtimeIdentity?.buildProofKind!=='tsc-complete-modules-v2'||!runtimeIdentity.emittedModulesSha256||
-               runtimeIdentity.reproducedRuntimeFilesSha256!==runtimeIdentity.runtimeFilesSha256||
-               !p.projectWork||!p.projectSecretary||!p.formalReview)return null;
-            // Proof belongs to the installed Tongxu build. Keep the business project's
-            // selection and adoption separate from the catalog that attests that build.
-            const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(selection));
-            const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256,packageSha256,
-              (request,issue)=>storedDeliveryWork({projectWork:p.projectWork,implementation:p.issueImplementation},request,{...issue,title:''},
-                async saved=>github!.confirmSelection(saved.account.id,saved.repository.id)));
-            return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
-          });
+          const activation=await ai.activateWorkflow(selection,body,()=>verifyProject(selection),
+            (revision,digest)=>installedWorkflowProof(selection,revision,digest));
           json(res,200,activation);return;
         }
         if(url.pathname.endsWith('/scan')){if(!exactKeys(body,[]))throw new Error('ai_settings_request_invalid');const result=await ai.scan(selection);await verifyProject(selection);json(res,200,result);}else json(res,200,await ai.change(selection,body));return;

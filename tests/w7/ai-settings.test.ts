@@ -20,7 +20,7 @@ import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/
 import {randomUUID} from 'node:crypto';
 
 const scope=(id=1)=>({account:{id:7},repository:{id,nodeId:'R_'+id,fullName:'fixture/project-'+id}});
-for(const http of [false,true])test('installed Tongxu proof is looked up across repositories '+(http?'over HTTP':'in the activation controller'),async t=>{
+for(const mode of ['controller','listed','unlisted'] as const)test('installed Tongxu proof is looked up across repositories '+mode,async t=>{
  const business=await formalFixture(t),release=await receiverFixture(t,'complete',1,true,'wlvh/tongxu');
  const item=release.q.status().items.find((row:any)=>row.id===release.item)!,c=item.candidate;
  const candidate={repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},issue=business.live.issue,revision=firstCodingWorkflowRevision;
@@ -58,7 +58,7 @@ for(const http of [false,true])test('installed Tongxu proof is looked up across 
  const proof=()=>catalog.workflowReleaseProof(revision,c.H,hash('runtime'));
  assert.equal(await proof(),null);kind='native_capture';
  assert.equal(await catalog.workflowReleaseProof(revision,c.B,hash('runtime')),null);
- if(!http){
+ if(mode==='controller'){
    const settings=await AISettings.open({root:join(business.root,'scoped-default'),configured:[],disabledMcpServers:[]},undefined,undefined,workflowPackage);
    t.after(()=>settings.close());
    const requestId=randomUUID(),businessScope=scope(2);
@@ -97,14 +97,21 @@ for(const http of [false,true])test('installed Tongxu proof is looked up across 
    defaultBranchRef:{name:'main',target:{oid:business.live.candidate.H}},updated_at:runtime.verifiedAt};
  const install={...repo,id:1,nodeId:projectWork.nodeId,full_name:c.repository,description:'Installed Tongxu',
    defaultBranchRef:{name:c.targetRef,target:{oid:c.B}}};
- let installedReads=0;
+ let installedReads=0,installationPages=0,installationProblem:'denied'|'account'|'repo'|null=null;
  const app=await startWorkbench(workbenchPath,runtime,{formalSourceReader:async()=>live,workflowUpstream:async()=>({main,firstMerged:true}),workflowPackage,
    githubReader:async()=>({query:async (op,variables)=>{
      const installation=op==='project'&&variables.id===install.nodeId;
-     if(installation)installedReads++;
+     if(installation){
+       installedReads++;
+       if(installationProblem==='denied')return {status:403,headers:{},provenance:'gh-http-body',body:'{}'};
+     }
+     if(op==='projects'&&variables.after)installationPages++;
+     const pages=mode==='unlisted'?(variables.after?{nodes:[install],pageInfo:{hasNextPage:false,endCursor:null}}:
+       {nodes:[repo],pageInfo:{hasNextPage:true,endCursor:'install-on-next-page'}}):{nodes:[repo,install],pageInfo:{hasNextPage:false,endCursor:null}};
      return {status:200,headers:{},provenance:'gh-http-body',
-       body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repo,install],pageInfo:{hasNextPage:false,endCursor:null}}}}:
-         {account,repository:installation?install:repo}})};
+       body:JSON.stringify({data:op==='projects'?{account:{...account,projects:pages}}:
+         {account:installation&&installationProblem==='account'?{...account,id:8}:account,
+          repository:installation?(installationProblem==='repo'?{...install,id:71}:install):repo}})};
    }})});
  t.after(()=>app.close());
  const url=new URL(app.url),request=async(route:string,body?:object,expected=200)=>{
@@ -117,12 +124,10 @@ for(const http of [false,true])test('installed Tongxu proof is looked up across 
  const result=await request('/api/ai-settings/workflow/activate',{checkRequestId:requestId,revision});
  assert.equal(result.evidence.runtimeHead,c.H);assert.equal(result.evidence.operation,operation);assert.ok(checked>=3);
  const checkRoute='/api/ai-settings/workflow/check',activate='/api/ai-settings/workflow/activate';
+ const preview='/api/ai-settings/workflow/engineering_owner';
  const nextRequest=randomUUID(); main=next;
  const choice=await request(checkRoute,{requestId:nextRequest,mode:'upstream-main'});
  assert.equal(choice.selectedRevision,next);assert.equal(choice.packageSha256,nextDigest);
- main='3'.repeat(40);
- const later=await request(checkRoute,{requestId:randomUUID(),mode:'upstream-main'});
- assert.equal(later.reason,'coding_workflow_candidate_package_unavailable');
  const denied=await request(activate,{checkRequestId:nextRequest,revision:next},503);
  assert.equal(denied.error,'coding_workflow_activation_evidence_required');
  assert.equal((await request('/api/ai-settings/workflow')).activeRevision,revision);
@@ -151,9 +156,34 @@ for(const http of [false,true])test('installed Tongxu proof is looked up across 
     async drain(){}
    } as unknown as ProjectWork;
  });
+ const inspect=async()=>request(preview);
+ if(mode==='unlisted')for(const problem of ['denied','repo','account'] as const){
+   installationProblem=problem;
+   const waiting=await inspect();
+   assert.equal(waiting.installationEvidence,null);
+   assert.equal(waiting.check.selectedRevision,next);
+   assert.equal(waiting.activeRevision,revision);
+   if(problem==='account')await request('/api/github/projects');
+   const refused=await request(activate,{checkRequestId:nextRequest,revision:next},503);
+   assert.equal(refused.error,'coding_workflow_activation_evidence_required');
+   if(problem==='account')await request('/api/github/projects');
+ }
+ installationProblem=null;
+ const before=installedReads,ready=await inspect();
+ assert.equal(ready.activeRevision,revision);
+ assert.equal(ready.check.requestId,nextRequest);assert.equal(ready.candidate.identity.packageSha256,nextDigest);
+ assert.equal(ready.installationEvidence.operation,operation);assert.equal(ready.installationEvidence.runtimeHead,c.H);
+ if(mode==='unlisted'){
+   const undiscovered=await request('/api/github/repositories/1?account=7',undefined,503);
+   assert.equal(undiscovered.error,'github_project_not_selected');
+ }
+ main='3'.repeat(40);
+ const later=await request(checkRoute,{requestId:randomUUID(),mode:'upstream-main'});
+ assert.equal(later.reason,'coding_workflow_candidate_package_unavailable');
  const upgraded=await request(activate,{checkRequestId:nextRequest,revision:next});
  assert.equal(upgraded.previousRevision,revision);assert.equal(upgraded.revision,next);
- assert.equal(installedReads,1);assert.ok(workChecks>0);
+ assert.equal(installedReads,before+2);assert.ok(workChecks>=2);
+ assert.equal(installationPages,0);
  assert.equal((await request('/api/ai-settings/workflow/engineering_owner')).assembly.revision,next);
  assert.equal((await workflowPackage(revision)).prompt('engineering_owner').sha256,initial.prompt('engineering_owner').sha256);
  const checks=checked;
