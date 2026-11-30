@@ -149,8 +149,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const entrypoint=registeredCase?'index':'standalone';
    proposal.validation={description:'Validate the actual new module',script:"import assert from 'node:assert/strict';import {value} from './src/"+entrypoint+".mjs';assert.equal(value,1);"};
  }
- const registeredPath='test/first-work.mjs',registeredScript="import assert from 'node:assert/strict';\nimport {value} from '../src/index.mjs';\nassert.equal(value, 1);\n";
+ const registeredPath='verification/first-work.mjs',registeredScript="import assert from 'node:assert/strict';\nimport {value} from '../src/index.mjs';\nassert.equal(value, 1);\n";
+ const ordinaryTest='test/draft-label.test.mjs',ordinaryCase='the public draft label preserves text and supplies Draft for blanks';
+ const ordinaryBody='Expose the draft label through the public project entry point.'+
+   '\n\n## 用户视角验收计划与关闭条件\n- Invoke the public draft label with whitespace and expect Draft.\n- Invoke it with padded text and expect the trimmed value.\n- Existing normalization continues to supply Untitled without an explicit fallback.';
  if(registeredFirst){
+   await mkdir(join(f.objects,'verification'));
    await writeFile(join(f.objects,registeredPath),registeredScript);
    await git(f.objects,['add','--',registeredPath]);
    await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','register existing project verification for a new Issue']);
@@ -354,6 +358,28 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    if(!m.result.success||!v.text.includes("from './normalize.mjs'"))throw Error('expected the unselected caller');
    globalThis.caller=v;`);
  }
+ if(registeredFirst){
+   const receiveReply="const v=JSON.parse(m.result.contentItems[0].text);";
+   const testText="import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {draftLabel} from '../src/index.mjs';\n"+
+     `test(${JSON.stringify(ordinaryCase)},()=>{assert.equal(draftLabel(' '),'Draft');assert.equal(draftLabel(' a '),'a');});\n`;
+   assert.ok(code.includes(receiveReply));
+   code=code.replace(receiveReply,receiveReply+`if(context.request?.issue.number===203){
+     const steps=globalThis.ordinaryStep=(globalThis.ordinaryStep??0)+1;
+     if(!m.result.success)throw Error('ordinary fixture rejected '+stage);
+     if(steps===1){globalThis.normalize=v;tool('tongxu_read_file',{path:'src/index.mjs'});return;}
+     if(steps===2){globalThis.index=v;tool('tongxu_create_file',{path:${JSON.stringify(ordinaryTest)},mode:'100644',text:${JSON.stringify(testText)}});return;}
+     if(steps===3){tool('tongxu_run_tests',{});return;}
+     if(steps===4){
+       if(v.executionHealthy!==true||v.passed!==false)throw Error('new behavioral assertion must fail before implementation');
+       tool('tongxu_create_file',{path:'src/draft-label.mjs',mode:'100644',text:"import {normalizeLabel} from './normalize.mjs';\\nexport const draftLabel = value => normalizeLabel(value, 'Draft');\\n"});return;
+     }
+     if(steps===5){tool('tongxu_replace_file',{path:'src/normalize.mjs',expectedSha256:globalThis.normalize.sha256,text:"export function normalizeLabel(value,fallback='Untitled'){return value.trim() || fallback;}\\n"});return;}
+     if(steps===6){tool('tongxu_replace_file',{path:'src/index.mjs',expectedSha256:globalThis.index.sha256,text:globalThis.index.text+"export {draftLabel} from './draft-label.mjs';\\n"});return;}
+     if(steps===7){tool('tongxu_run_tests',{});return;}
+     if(steps!==8||v.executionHealthy!==true||v.passed!==true)throw Error('ordinary registered suite must pass on implemented tree');
+     finish({candidateH:context.candidate.H,decision:'implemented',report:'Fixture engineering owner read the caller, wrote a failing behavior test and validated the new implementation.'});return;
+   }`);
+ }
  await writeFile(f.config.codexExecutable,code);
  const originals=join(f.root,'work-owner-comments.json'),gh=join(f.root,'work-owner.mjs');await writeFile(originals,'[]');
  const ghCode=`#!${process.execPath}\nimport fs from 'node:fs';const a=process.argv.slice(2),file=${JSON.stringify(originals)},rows=JSON.parse(fs.readFileSync(file,'utf8')),out=x=>console.log(JSON.stringify(x));const fault=fs.existsSync(file+'.fault')?JSON.parse(fs.readFileSync(file+'.fault','utf8')):null,p=a.find(x=>x.startsWith('repos/')),point=a.at(-1)==='user'?'adopt-user':p?.includes('/comments?')?(rows.length?'delegate-comments':'adopt-comments'):null;if(fault?.hold===point&&fs.existsSync(file+'.hold')){fs.writeFileSync(file+'.waiting','1');while(fs.existsSync(file+'.hold'))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}if(a.includes('graphql')){const id=a.find(x=>x.startsWith('id=')).slice(3);out(rows.find(x=>x.comment.node_id===id).graph);}else if(a.at(-1)==='user')out({id:101});else{const p=a.find(x=>x.startsWith('repos/'));if(p.includes('/issues/comments/'))out(rows.find(x=>String(x.comment.id)===p.split('/').at(-1)).comment);else if(a.includes('POST')){const n=Number(p.split('/')[4]),id=7000000001+rows.length,node='IC_'+id,time=new Date().toISOString(),body=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1],'utf8')).body,url='https://github.com/fixture/reception/issues/'+n+'#issuecomment-'+id,comment={id,node_id:node,body,user:{id:101,type:'User'},created_at:time,updated_at:time,issue_url:'https://api.github.com/repos/fixture/reception/issues/'+n,html_url:url},graph={data:{viewer:{databaseId:101},node:{__typename:'IssueComment',id:node,fullDatabaseId:String(id),author:{__typename:'User',databaseId:101},editor:null,lastEditedAt:null,body,createdAt:time,updatedAt:time,url,issue:{number:n,repository:{nameWithOwner:'fixture/reception'}}}}};if(fault?.unknown){process.exit(17);}rows.push({comment,graph});fs.writeFileSync(file,JSON.stringify(rows));if(rows.length===fault?.lose){fs.unlinkSync(file+'.fault');process.exit(17);}out(comment);}else out(rows.filter(x=>x.comment.issue_url.endsWith('/'+Number(p.split('/')[4]))).map(x=>x.comment));}`;
@@ -397,7 +423,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      failFinalRevisionRead=undefined;return {status:503,headers:{},body:'{}',provenance:'gh-http-body'};
    }
    const testRef=registeredFirst&&[202,204].includes(Number(args.number))?'\n- [登记验证](https://github.com/fixture/reception/blob/'+(args.number===202?H:'1'.repeat(40))+'/'+registeredPath+')':'';
-   const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+testRef+(args.number===201?correctionIssueEdit:args.number===202?sharedMemberIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
+   const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:registeredFirst&&args.number===203?ordinaryBody:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+testRef+(args.number===201?correctionIssueEdit:args.number===202?sharedMemberIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
  const planPath=join(f.root,'first-use-plan.json');await writeFile(planPath,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'First use',goal:'Protocol end to end, not real user acceptance',sources:[],githubProjects:true,...(fault==='implementation-ai'||['workflow-default','project-new-file','project-new-file-unreviewed','project-development','project-development-failure'].includes(fault!)||projectReadonly||issuePeer?{aiSettings:{root:join(f.root,'ai-settings'),configured:issuePeer?[{tool:'kimi',path:issuePeer.binary}]:[{tool:'codex',path:f.config.codexExecutable}],disabledMcpServers:[]}}:{}),projectWork:{path:configPath,sha256:hash(await readFile(configPath))},projectSecretary:{root:join(f.root,'conversations'),codexExecutable:f.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:120000,billing:'existing_subscription_only',executionKind:'fixture'}}));
  const ownerURLs:string[]=[];const dependencies={githubReader:github,...(fault==='implementation-ai'?{aiProbe:async(tool:any,path:string,directory:string)=>({id:path===f.config.codexExecutable?'fixture-program':hash(path).slice(0,20),tool,path,version:'Explicit fixture',available:path===f.config.codexExecutable,reason:null,authentication:'subscription' as const,models:['fixture-astra','fixture-second','fixture-owner'].map(id=>({id,resolvedId:null,name:id,description:'Explicit model fixture',efforts:['max'],defaultEffort:'max',isDefault:id==='fixture-astra'})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:tool==='codex',ownedControl:true},evidence:directory})}:{}),...(issuePeer?{aiProbe:async(tool:any,path:string,directory:string)=>({
    id:hash(path),tool,path,version:'Explicit fixture',available:path===issuePeer.binary,reason:null,authentication:'subscription' as const,
@@ -1096,14 +1122,49 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.ok(done.entry.protectedPaths.includes(registeredPath));
      assert.equal((await modelInputs()).length,before.length+1);
      assert.equal(ownerURLs.length,1);
-     for(const [issueNumber,reason] of [[203,'project_work_registered_validation_required'],[204,'project_work_reviewed_test_source_changed']] as const){
-       const waiting=await create(issueNumber);await review(waiting);
-       const observed=await modelInputs();
-       assert.equal((await prepare(waiting,true,'needs_input')).problem,reason);
-       assert.deepEqual(await modelInputs(),observed);
-     }
+     const wrong=await create(204);await review(wrong);
+     const observed=await modelInputs();
+     assert.equal((await prepare(wrong,true,'needs_input')).problem,'project_work_reviewed_test_source_changed');
+     assert.deepEqual(await modelInputs(),observed);
      t.diagnostic(JSON.stringify({newIssue:202,H0:H,H1:done.draft.delivery.H,tree:done.state.result.testCandidateBinding.testedTree,
        issue:approval.issueBodySha256,review:binding.issueReviewSha256,test:binding.testPlanSha256,workflow:firstCodingWorkflowRevision,
+       separatePreparationInputs:0,implementationInputs:1,ownerApprovals:ownerURLs.length}));
+     assert.ok((await get('/api/project-work')).value.works.every((work:any)=>work.issue.number!==203));
+     const plain=await create(203),plainApproval=await review(plain),beforePlain=await modelInputs();
+     assert.equal((await detail(plain)).draft.issue.body,ordinaryBody);
+     const plainPrepared=await prepare(plain,true),registered=plainPrepared.preparation.registeredValidation;
+     assert.equal(registered.kind,'project_node_tests');
+     assert.equal(plainPrepared.preparation.H,H);
+     assert.ok(plainPrepared.preparation.proposal.acceptance.join('\n').includes('expect Draft'));
+     assert.deepEqual(await modelInputs(),beforePlain);
+     assert.equal(await exists(join(plainPrepared.preparation.directory,'native')),false);
+     await reopen();
+     assert.deepEqual((await detail(plain)).draft.preparation.registeredValidation,registered);
+     assert.equal((await start(plain,true)).status,202);
+     const implemented=await implementation(plain),request=implemented.state.plan.request;
+     assert.equal(request.issue.body,ordinaryBody);
+     assert.equal(request.issue.bodySha256,plainApproval.issueBodySha256);
+     assert.equal(request.issueReviewSha256,registered.issueReviewSha256);
+     assert.deepEqual(request.workflowPrompt,prompt);
+     assert.equal(implemented.entry.testPlanSha256,registered.testPlanSha256);
+     assert.deepEqual(implemented.entry.authorization,original.entry.authorization);
+     assert.notEqual(implemented.state.plan.workspace,done.state.plan.workspace);
+     assert.equal((await modelInputs()).length,beforePlain.length+1);
+     assert.equal(ownerURLs.length,1);
+     const finalH=implemented.draft.delivery.H,root=implemented.state.plan.operationRoot;
+     assert.match(await git(f.objects,['show',finalH+':src/index.mjs']),/export \{draftLabel\} from '\.\/draft-label\.mjs'/);
+     assert.match(await git(f.objects,['show',finalH+':'+ordinaryTest]),/assert\.equal\(draftLabel/);
+     const pair=JSON.parse(await readFile(join(root,'implementer','reconciled-tools.json'),'utf8'));
+     const calls=pair.filter((row:any)=>row.request.params.tool==='tongxu_run_tests').map((row:any)=>row.request.params.callId);
+     assert.equal(calls.length,2);
+     const results=await Promise.all(calls.map(async(call:string)=>JSON.parse(await readFile(join(root,'tests','tool-'+call,'result.json'),'utf8'))));
+     assert.deepEqual(results.map(result=>result.passed),[false,true]);
+     assert.ok(results.every(result=>result.executionHealthy&&result.testPlanSha256===registered.testPlanSha256));
+     assert.match(results[1].tools[0].stdout,/the public draft label preserves text and supplies Draft for blanks/);
+     assert.equal(implemented.state.result.testCandidateBinding.testedTree,results[1].T);
+     assert.equal(await git(f.objects,['rev-parse',finalH+'^{tree}']),results[1].T);
+     t.diagnostic(JSON.stringify({newIssue:203,H0:H,H1:finalH,tree:results[1].T,issue:plainApproval.issueBodySha256,review:registered.issueReviewSha256,
+       test:registered.testPlanSha256,checks:[{tree:results[0].T,exit:results[0].tools[0].exitCode},{tree:results[1].T,exit:results[1].tools[0].exitCode}],
        separatePreparationInputs:0,implementationInputs:1,ownerApprovals:ownerURLs.length}));
      return;
    }
@@ -1140,10 +1201,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.deepEqual(direct.entry.materialPaths,['README.md']);
    assert.match(await git(f.objects,['show',direct.draft.delivery.H+':src/index.mjs']),/export \{value\} from '\.\/standalone\.mjs'/);
 
-   const missing=await create(203);await review(missing);
-   const missingBaseline=await modelInputs(),noPlan=await prepare(missing,true,'needs_input');
-   assert.equal(noPlan.problem,'project_work_registered_validation_required');
-   assert.equal(noPlan.version,0);
+   const unreviewed=await create(203),missingBaseline=await modelInputs();
+   const refused=await prepare(unreviewed,true,'needs_input');
+   assert.equal(refused.problem,'project_issue_review_approval_pending');
+   assert.equal(refused.version,0);
    assert.deepEqual(await modelInputs(),missingBaseline);
    const stopped=await create(first.issueNumber);await review(stopped);await prepare(stopped,true);
    assert.equal((await post(route(stopped)+'/stop',{})).value.stopRequested,true);
@@ -1159,7 +1220,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal(ownerURLs.length,1);
    t.diagnostic(JSON.stringify({H0:H,H1:direct.draft.delivery.H,tree:direct.state.result.testCandidateBinding.testedTree,
      testPlanSha256:direct.entry.testPlanSha256,preparationExit:47,newPreparationInputs:0,implementationInputs:1,
-     distinctWorkspaces:true,ownerApprovals:ownerURLs.length,negative:['missing_definition','stop','revocation']}));
+     distinctWorkspaces:true,ownerApprovals:ownerURLs.length,negative:['missing_issue_review','stop','revocation']}));
    return;
  }
  if(issueRecovery){

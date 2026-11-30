@@ -8,7 +8,7 @@ import {isDeepStrictEqual} from 'node:util';
 import {BoundedCodexSession,findingSchema,readRepairSession} from './repair-native.js';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
-import {regular,safeEnv,exists,projectWorkspaceFileLimit} from './repair-workspace.js';
+import {regular,safeEnv,exists,projectFilePath,projectWorkspaceFileLimit} from './repair-workspace.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,type WorkProposal,type PreviousValidations} from './project-work-contract.js';
 import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
@@ -20,13 +20,15 @@ import {checkCapture} from './live-process.js';
 import {parseCodexResult} from './codex-results.js';
 import {currentAIChoice} from './ai-settings.js';
 import {modelChoice} from './ai-execution.js';
+import {projectNodeTestScript} from './project-node-tests.js';
 const exec=promisify(execFile);
 export type FixedRepository={path:string;H:string;repository:string};
 export const workAcceptancePlan=(executor:DockerConfig,script:string)=>({schemaVersion:2,executor,
   tools:[{id:'work-acceptance',argv:[executor.node,'--input-type=module','--eval',script],timeoutMs:30000}]});
 export type RegisteredWorkValidation=
   |{source:string;requestId:string;catalogSha256:string;preparationSha256:string;testPlanSha256:string;issueReviewSha256:string}
-  |{kind:'reviewed_issue_test';path:string;scriptSha256:string;testPlanSha256:string;issueReviewSha256:string};
+  |{kind:'reviewed_issue_test';path:string;scriptSha256:string;testPlanSha256:string;issueReviewSha256:string}
+  |{kind:'project_node_tests';testPlanSha256:string;issueReviewSha256:string};
 const registeredPreparationKind='project_work_registered_validation';
 /** Supplied only by the current scoped draft, never a browser-selected path. */
 export type PreviousPreparation={directory:string;source:FixedRepository;issue:{number:number;bodySha256:string};goal:string};
@@ -48,9 +50,9 @@ export async function repositoryFile(source:FixedRepository,path:string){
   return readWholeTrackedFile(source,path,wholeFileLimit);
 }
 
-/** Only a specific link in the reviewed user acceptance plan selects a test.
- * Fenced examples and other Issue sections do not select an executable input. */
-function registeredIssuePlan(body:string){
+/** Keep the reviewed acceptance text. Fenced examples and other sections
+ * cannot select an executable input through a registered link. */
+function issuePlanSections(body:string){
   let level=0,plans=0,fence='';
   const criteria:string[]=[],links:string[]=[];
   for(const line of body.replace(/<!--[\s\S]*?(?:-->|$)/g,'').split(/\r?\n/)){
@@ -70,10 +72,14 @@ function registeredIssuePlan(body:string){
     if(/^\s*[-*+] \[登记验证\]/.test(line))links.push(line.trim());
     else criteria.push(line);
   }
+  return {plans,links,acceptance:criteria.join('\n').trim().split(/\n[ \t]*\n+/)};
+}
+
+function registeredIssuePlan(body:string){
+  const {plans,links,acceptance}=issuePlanSections(body);
   if(!links.length)return null;
   const link=/^[-*+] \[登记验证\]\((https:\/\/github\.com\/[^\s()]+)\)$/.exec(links[0]!);
   if(plans!==1||links.length!==1||!link)throw new Error('project_work_reviewed_test_reference_ambiguous');
-  const acceptance=criteria.join('\n').trim().split(/\n[ \t]*\n+/);
   if(!acceptance[0]||acceptance.length>12||acceptance.some(text=>text.length>2048))throw new Error('project_work_reviewed_test_acceptance_unavailable');
   return {url:link[1]!,acceptance};
 }
@@ -102,6 +108,35 @@ export async function reviewedIssueTest(source:FixedRepository,issue:{body:strin
   await checkWorkMaterial(source,proposal,true);
   const reference:RegisteredWorkValidation={kind:'reviewed_issue_test',path,scriptSha256:file.sha256,
     testPlanSha256:hash(canonical(workAcceptancePlan(verification,script))),issueReviewSha256};
+  return {proposal,reference};
+}
+
+export async function projectNodeValidation(source:FixedRepository,issue:{number:number;body:string;title:string},goal:string,
+  verification:DockerConfig,issueReviewSha256:string){
+  const {links,acceptance}=issuePlanSections(issue.body);
+  if(links.length)throw new Error('project_work_registered_validation_changed');
+  // The full frozen Issue is always supplied to the implementer. Oversized
+  // plans retain their exact source reference in the bounded task summary.
+  const criteria=acceptance[0]&&acceptance.length<=12&&acceptance.every(text=>text.length<=2048)?acceptance:
+    [`Apply the approved user acceptance plan in the full Issue #${issue.number} input, body SHA-256 ${hash(issue.body)}.`];
+  const files=await repositoryFiles(source),names=new Set(files.map(file=>file.path));
+  const protectedPaths=['AGENTS.md','SOP.md'].filter(path=>names.has(path));
+  let representative:string|undefined;
+  for(const file of files){
+    if(!['100644','100755'].includes(file.mode)||!file.bytes||file.bytes>64*1024||!projectFilePath(file.path)||!readable(file.path))continue;
+    const bytes=await readTrackedBlob(source,file);
+    if(bytes.includes(0))continue;
+    try{new TextDecoder('utf8',{fatal:true}).decode(bytes);}catch{continue;}
+    representative=file.path;break;
+  }
+  if(!representative)throw new Error('project_work_observation_material_limit');
+  const materialPaths=[...new Set([...protectedPaths,representative])];
+  const proposal=parseWorkProposal({goal:goal.trim()?goal:issue.title,
+    acceptance:criteria,allowedPaths:[],materialPaths,protectedPaths,questions:[],
+    validation:{description:'Run the Node test suite discovered in the actual project checkout; use or extend its behavioral test cases for the approved Issue.',script:projectNodeTestScript},
+    report:'The host registers the Node test runner. The engineering owner can investigate the checkout and add or extend the needed behavior tests before validating the candidate.'},true);
+  await checkWorkMaterial(source,proposal,true);
+  const reference:RegisteredWorkValidation={kind:'project_node_tests',testPlanSha256:hash(canonical(workAcceptancePlan(verification,projectNodeTestScript))),issueReviewSha256};
   return {proposal,reference};
 }
 async function readWholeTrackedFile(source:FixedRepository,path:string,maxBytes:number){
@@ -250,8 +285,9 @@ export async function readWorkProposal(directory:string,source:FixedRepository,s
        ![registeredValidation?.testPlanSha256,registeredValidation?.issueReviewSha256].every(isAuthorityDigest)||
        hash(canonical(workAcceptancePlan(config,proposal.validation.script)))!==registeredValidation.testPlanSha256)
       throw new Error('project_work_registered_validation_changed');
-    if(registeredValidation.kind==='reviewed_issue_test'){
-      const fresh=await reviewedIssueTest(source,issue,proposal.goal,config,registeredValidation.issueReviewSha256);
+    if(['reviewed_issue_test','project_node_tests'].includes(registeredValidation.kind)){
+      const build=registeredValidation.kind==='reviewed_issue_test'?reviewedIssueTest:projectNodeValidation;
+      const fresh=await build(source,issue,proposal.goal,config,registeredValidation.issueReviewSha256);
       if(!fresh||canonical(fresh.reference)!==canonical(registeredValidation)||canonical(fresh.proposal)!==canonical(proposal))
         throw new Error('project_work_registered_validation_changed');
     }else if(!exactKeys(registeredValidation,['source','requestId','catalogSha256','preparationSha256','testPlanSha256','issueReviewSha256'])||

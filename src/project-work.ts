@@ -20,7 +20,8 @@ import {randomUUID} from 'node:crypto';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import {ProjectWorkStore,workProjectKey,type ProjectWorkDraft,type ProjectDevelopment,type PendingIssueRevision,type ProjectIssue as Issue} from './project-work-store.js';
 import {prepareRegisteredWork,prepareWorkProposal,readWorkProposal,checkWorkMaterial,fixedGit,readWorkPreparationDiagnostic,
-  reviewedIssueTest,workAcceptancePlan,type FixedRepository} from './project-work-preparation.js';
+  projectNodeValidation,reviewedIssueTest,workAcceptancePlan,type FixedRepository} from './project-work-preparation.js';
+import {projectNodeTestScript} from './project-node-tests.js';
 import {applyWorkOwnerProposal,receiveWorkResult,verifyRepositoryPath,ensureWorkCommit,workAuthorityProfile,writeFixed,publishWorkIssueRevision,issueRevisionIntentKind,assertIssueRevisionUnsent} from './project-work-runtime.js';
 import {exactKeys,isAuthorityDigest,type AuthorityProfile,type ScopeBody} from './authority-contract.js';
 import {canonical} from './comparison.js';
@@ -326,13 +327,14 @@ export class ProjectWork{
       approval.assertCurrent();
       return {...reviewed,grant};
     }
-    const controls=await this.controls(scope);
+    let controls:IssueImplementationControls|undefined;
     const basis={source,issue:draft.issue.number,bodySha256:draft.issue.bodySha256,approvalSha256:approval.sha256,store,...grant.approval};
     let selected:Awaited<ReturnType<IssueImplementationControls['registeredProjectValidation']>>=null;
     for(const other of this.store.list(scope)){
       if(other.id===draft.id||!other.catalog||!other.source||!other.projectDevelopment||other.stopRequested||
          other.issue.number!==draft.issue.number||other.issue.bodySha256!==draft.issue.bodySha256||
          other.goal!==draft.goal||other.preparation?.H!==source.H)continue;
+      controls??=await this.controls(scope);
       const candidate=await controls.registeredProjectValidation(other.source,other.requestId,basis);
       if(!candidate)continue;
       if(selected&&(selected.reference.testPlanSha256!==candidate.reference.testPlanSha256||
@@ -340,10 +342,10 @@ export class ProjectWork{
         throw new Error('project_work_registered_validation_ambiguous');
       selected??=candidate;
     }
-    if(!selected)throw new Error('project_work_registered_validation_required');
+    const validation=selected??await projectNodeValidation(source,draft.issue,draft.goal,this.config.verification,approval.sha256);
     this.assertRegisteredDevelopment(scope,grant);
     approval.assertCurrent();
-    return {...selected,grant};
+    return {...validation,grant};
   }
   private async readPreparation(scope:ProjectChatScope,draft:ProjectWorkDraft,mode?:'project'|'files'){
     const preparation=draft.preparation!,verified=await readWorkProposal(preparation.directory,sourceFor(scope,draft),mode);
@@ -1506,10 +1508,12 @@ export class ProjectWork{
     // A partial metadata capture is retained, never silently replaced.
     const billing=await captureWorkBilling(config,billingDirectory,()=>this.currentGate(scope,d));
     const T=(await fixedGit(sourceFor(scope,d),['rev-parse',d.preparation!.H+'^{tree}'])).toString().trim(),environment=join(directory,'environment');
-    if(await exists(join(environment,'observation.json')))await readWorkEnvironment(environment,d.preparation!.H,T);
-    else await prepareWorkEnvironment(this.config.verification,environment,d.preparation!.H,T,{start:effect=>{
-      this.store.withIntegrationStart(()=>{this.currentGate(scope,d);effect();});
-    }});
+    const nodeSuite=d.preparation!.proposal?.validation.script===projectNodeTestScript;
+    const observed=await exists(join(environment,'observation.json'))?await readWorkEnvironment(environment,d.preparation!.H,T):
+      await prepareWorkEnvironment(this.config.verification,environment,d.preparation!.H,T,{start:effect=>{
+        this.store.withIntegrationStart(()=>{this.currentGate(scope,d);effect();});
+      }},nodeSuite);
+    if(nodeSuite&&(!observed.observed.childProcess||observed.observed.nodeTest!==true))throw new Error('project_work_node_test_capability_required');
     await this.unchanged(scope,d);const predecessorFiles=d.restart?await(await this.controls(scope)).failureRestartFiles(d.restart.predecessor.source,d.restart.predecessor.requestId,d.restart.predecessor):[];
     const directories=[billingDirectory,environment,...(d.preparation!.registeredDevelopment?[]:[join(d.preparation!.directory,'native')])];
     const ref=await sealWorkCurrent(path,binding,billing.observedAt,Math.min(this.config.owner.maxGrantDurationMs,86400000),directories,
