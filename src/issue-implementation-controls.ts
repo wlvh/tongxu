@@ -898,6 +898,12 @@ export class IssueImplementationControls{
       return [...links.values()];
     }finally{q.close();}
   }
+  formalSupplementSource(target:SupplementTarget){
+    const entry=this.entry(target.source);
+    const original=QueueStore.ordinaryFormalTarget(entry.store,target.source,target.requestId);
+    if(!original||canonical(original.target)!==canonical(target))throw new Error('project_supplement_original_target_changed');
+    return {issue:original.issue,links:original.links};
+  }
   async formalHandoffPredecessor(source:string,rootId:string,check:PublishedSupplementCheck){
     const {target,requestId,text,ended,liveOperation,recovery}=check,entry=this.entry(source),q=await QueueStore.open(entry.store);
     try{

@@ -122,7 +122,7 @@ export class FormalReviewControls{
  configuredDeliverySources(ordinaryWork:boolean){
   return this.entries.flatMap(({entry,source})=>{
    const required=entry.workflowContract==='coding-loop-v2';
-   return required||ordinaryWork?[{entry:entry.id,required,...source}]:[];
+   return required||ordinaryWork?[{entry:entry.id,issue:entry.issue.number,required,...source}]:[];
   });
  }
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
@@ -635,11 +635,12 @@ export class FormalReviewControls{
    }
    return {...frame,endedRepair:undefined,supersededBase:true,reason:'formal_repair_supplement_current_base_required'};
  }
- async workRepairInbox(target:SupplementTarget,receivedId?:string,text?:string,continuingOperation?:string,onPublished?:(location:PublishedHandoffLocation)=>void,supplement?:PublishedSupplementCheck,combining=false,memberIssue?:number){
+ async workRepairInbox(target:SupplementTarget,receivedId?:string,text?:string,continuingOperation?:string,onPublished?:(location:PublishedHandoffLocation)=>void,supplement?:PublishedSupplementCheck,combining=false,memberIssue?:number,readableSources?:ReadonlySet<string>){
   if(supplement&&(canonical(supplement.target)!==canonical(target)||supplement.requestId!=='supplement-'+receivedId||
      supplement.text!==text||supplement.ended.operation!==continuingOperation))
     throw new Error('formal_repair_inbox_binding_changed');
   for(const {entry,source} of this.entries){
+   if(readableSources&&!readableSources.has(source.id))continue;
    if(memberIssue!==undefined&&entry.issue.number!==memberIssue)continue;
    const q=await QueueStore.open(source.store);
    try{

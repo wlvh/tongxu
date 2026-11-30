@@ -171,10 +171,15 @@ export async function workbenchMessageReport(p:WorkbenchPlan,source:string,run:s
   return QueueStore.observeMessageReport(selected.store,selected.item,run,messageId);
 }
 async function registerFormalDeliverySources(path:string,bytes:Buffer,plan:WorkbenchPlan){
-  if(!plan.formalReview)return new Set<string>();
+  const issuesBySource=new Map<string,Set<number>>();
+  if(!plan.formalReview)return issuesBySource;
   const formal=await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,plan.sources);
   const entries=formal.configuredDeliverySources(!!plan.projectWork);
-  if(!entries.length)return new Set<string>();
+  if(!entries.length)return issuesBySource;
+  for(const {id,issue} of entries){
+    if(!issuesBySource.has(id))issuesBySource.set(id,new Set());
+    issuesBySource.get(id)!.add(issue);
+  }
   const targets=await Promise.all([...new Set(plan.sources.map(source=>source.store))].map(async store=>{
     try{return await QueueStore.open(store);}catch{return null;}
   }));
@@ -200,7 +205,7 @@ async function registerFormalDeliverySources(path:string,bytes:Buffer,plan:Workb
         sources:anchors.flatMap(source=>source?[source]:[]),unresolved:anchors.some(source=>!source)};
       queue.registerFormalDeliveryContext(context);
     }
-    return new Set(entries.map(source=>source.id));
+    return issuesBySource;
   }finally{targets.forEach(q=>q?.close());}
 }
 export async function startWorkbench(planPath: string,runtimeIdentity?:WorkbenchRuntimeIdentity,dependencies?:{githubReader?:GitHubReaderFactory;aiProbe?:typeof inspectAIProvider;formalSourceReader?:FormalSourceReader;ownerWindowOpen?:(url:string)=>Promise<void>;workflowUpstream?:typeof import('./coding-workflow-source.js').readCodingWorkflowUpstream;workflowPackage?:typeof import('./coding-workflow-source.js').readCodingWorkflowRevision}) {
@@ -265,6 +270,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   };
   const projectPlan=async(selection:ReturnType<GitHubProjects['selection']>)=>{
     const repository=selection.repository.fullName.toLowerCase(),allowed=new Set<string>();
+    const unavailableSources=new Set<string>();
     let unresolvedSourceCount=0,unclassifiedSource=false,selectedSourcesUnknown=false,formalSourcesUnknown=false;
     for(const store of new Set(p.sources.map(s=>s.store))){
       const sources=p.sources.filter(s=>s.store===store);
@@ -274,6 +280,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(known===repository){allowed.add(source.id);selectedSourcesUnknown=true;}
         if(!known||known===repository){
           unresolvedSourceCount++;
+          unavailableSources.add(source.id);
           if(!known)unclassifiedSource=true;
           if(formalSources.has(source.id)&&!source.formalPR)formalSourcesUnknown=true;
         }
@@ -290,7 +297,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(plan.overallReviews){plan.overallReviews=plan.overallReviews.filter(r=>allowed.has(r.source));if(!plan.overallReviews.length)delete plan.overallReviews;}
       if(plan.eventPolling){plan.eventPolling=plan.eventPolling.filter(r=>allowed.has(r.source));if(!plan.eventPolling.length)delete plan.eventPolling;}
     }
-    return {plan,allowed,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown,readOnlySources,project:{account:selection.account,repository:selection.repository,unresolvedSourceCount}};
+    return {plan,allowed,unavailableSources,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown,readOnlySources,project:{account:selection.account,repository:selection.repository,unresolvedSourceCount}};
   };
   const verifyProject=async(scope:ReturnType<GitHubProjects['selection']>)=>{if(closing)throw new Error('workbench_closing');await github!.confirmSelection(scope.account.id,scope.repository.id);github!.assertSelection(scope);};
   const installedWorkflowProof=async(scope:ReturnType<GitHubProjects['selection']>,revision:string,packageSha256:string)=>{
@@ -355,18 +362,36 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   };
   let projectChat:Promise<ProjectChat>|undefined;
   const formalForSupplement=async(scope:ReturnType<GitHubProjects['selection']>,...args:Parameters<FormalReviewControls['workRepairInbox']>)=>{
-    if(!p.formalReview||!p.projectWork)return null;
-    const loaded=await locals.get('project:'+scope.repository.id)?.value;
-    if(loaded?.formal)return loaded.formal.workRepairInbox(...args);
+    const ref=p.formalReview;
+    if(!ref||!p.projectWork)return null;
+    const [target,id,text,operation,onPublished,supplement,combining,memberIssue]=args;
     const context=await projectPlan(scope);
-    const ref=context.plan.formalReview;if(!ref||context.selectedSourcesUnknown)return null;
-    // A supplement may be the first page opened after restarting. It needs the
-    // same project-scoped proof readers without starting formal review polling.
-    const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed,dependencies?.formalSourceReader,
-      ()=>verifyProject(scope),undefined,undefined,undefined,
-      async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement),
-      async (...original)=>(await openProjectWork()).recoverFormalCombination(scope,...original),p.projectWork);
-    return formal.workRepairInbox(...args);
+    const unavailable=p.sources.filter(source=>context.unavailableSources.has(source.id)&&formalSources.has(source.id));
+    let possiblyResponsible=false;
+    if(unavailable.length){
+      const {issue,links}=(await openImplementation(scope)).formalSupplementSource(target);
+      if(unavailable.some(({formalPR})=>formalPR&&links.some(link=>sameFormalPR(link,formalPR))))
+        throw new Error('formal_repair_supplement_source_unavailable');
+      // An integrated candidate can have a different PR from the work's
+      // directly linked result. A different link alone does not prove absence.
+      possiblyResponsible=unavailable.some(source=>formalSources.get(source.id)?.has(issue));
+    }
+    const readable=new Set([...context.allowed].filter(id=>formalSources.has(id)&&!context.unavailableSources.has(id)));
+    let repair:Awaited<ReturnType<FormalReviewControls['workRepairInbox']>>=null;
+    if(readable.size){
+      const loaded=await locals.get('project:'+scope.repository.id)?.value;
+      // On a cold open, read the project-scoped originals without starting polling.
+      const formal=loaded?.formal??await FormalReviewControls.load(ref.path,ref.sha256,p.sources,readable,dependencies?.formalSourceReader,
+        ()=>verifyProject(scope),undefined,undefined,undefined,
+        async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement),
+        async (...original)=>(await openProjectWork()).recoverFormalCombination(scope,...original),p.projectWork);
+      repair=await formal.workRepairInbox(target,id,text,operation,onPublished,supplement,combining,memberIssue,readable);
+    }
+    // A proved original can still own or have adopted this receipt. Partial
+    // coverage cannot establish the absence of any other writer for a handoff.
+    if(possiblyResponsible&&(!repair||repair.endedRepair||!repair.owned&&!repair.adopted))
+      throw new Error('formal_repair_supplement_source_unavailable');
+    return repair;
   };
   const memberGroup=async(scope:ProjectChatScope,id:string)=>p.projectSecretary?
     (await openProjectChat()).supplementGroup(scope,id,true):null;

@@ -373,7 +373,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const tasks=new Set([root.task,...records.requests(source).filter(row=>row.logicalOwner===root.task&&
         row.result?.completeCapture&&row.result.tests?.passed&&['completed','no_change'].includes(row.result.status)).map(row=>row.task)]);
       const linkRecords=q.taskLinkRecords(fn=>fn());
-      return {target:{source,requestId,task:root.task,operation:root.operation},workflow:root.workflow,stopped:root.stopped,
+      return {target:{source,requestId,task:root.task,operation:root.operation},issue:root.issue,workflow:root.workflow,stopped:root.stopped,
         links:[...tasks].flatMap(task=>linkRecords.state(task))};
     }finally{q.close();}
   }

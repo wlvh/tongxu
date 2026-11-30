@@ -2070,6 +2070,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  };
  const a={source:'work-A',requestId:randomUUID(),task:'ordinary-A',operation:randomUUID()};
  const b={source:'work-B',requestId:randomUUID(),task:'ordinary-B',operation:randomUUID()};
+ const c={source:'work-C',requestId:randomUUID(),task:'ordinary-C',operation:randomUUID()};
  const workId=randomUUID(),conversationId=randomUUID(),groupId=randomUUID();
  const late=mode==='fix-late-approved'||publishedLate;
  const text='Generate large reports in the background before the download step.';
@@ -2077,6 +2078,35 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  let projectControls={};
  let checkedWorkLink=0;
  let sharedDecision:SharedSupplementDecision|undefined;
+ let unavailableStore:string|undefined;
+ const unreadable=new Set<string>(),ordinarySupplements:Array<{target:SupplementTarget;id:string;text:string}>=[];
+ const workbenchSources=f.sources.map(s=>({...s,title:'Explicit fixture PR',formalPR:{repository:f.live.candidate.repository,pr:f.live.candidate.pr}}));
+ let catalogPath=f.catalog;
+ if(mode==='fix'){
+   // The second PR has the same Issue, so only A's retained PR association
+   // establishes that this other queue is unrelated to its exact supplement.
+   const other=await formalFixture(t,'pass');
+   const candidate={...other.live.candidate,pr:2},item=(await other.packet(candidate)).item;
+   unavailableStore=other.store;
+   const entry={...other.entry,id:'other-formal-pr',source:'other-formal-source',issue:f.entry.issue};
+   workbenchSources.push({id:entry.source,store:other.store,item,title:'Other known PR',formalPR:{repository:candidate.repository,pr:candidate.pr}});
+   catalogPath=join(f.root,'dual-outage-catalog.json');
+   const catalog=JSON.parse(await readFile(f.catalog,'utf8'));
+   await writeFile(catalogPath,canonical({...catalog,entries:[...catalog.entries,entry]}));
+   const open=QueueStore.open,observe=QueueStore.observeWorkbenchRepository;
+   t.mock.method(QueueStore,'open',async function(this:typeof QueueStore,store:string){
+     if(unreadable.has(store))throw new Error('fixture_queue_unavailable');
+     return open.call(this,store);
+   });
+   t.mock.method(QueueStore,'observeWorkbenchRepository',async function(this:typeof QueueStore,store:string,items:readonly string[]){
+     if(unreadable.has(store))throw new Error('fixture_queue_unavailable');
+     return observe.call(this,store,items);
+   });
+   t.mock.method(IssueImplementationControls.prototype,'formalSupplementSource',(target:SupplementTarget)=>({
+     issue:target.source===c.source?f.entry.issue.number+1:f.entry.issue.number,
+     links:target.source===a.source?[ordinary]:target.source===b.source?[{...ordinary,pr:3}]:[]
+   }));
+ }
  if(mode==='fix'||late||combined){
    const {repository:_,issue:_issue,kind:_kind,schemaVersion:_schema,...owner}=f.q.authority().configuration().profile;
    const configPath=join(f.root,'work-config.json');
@@ -2124,7 +2154,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
      assert.equal(binding.source.H,ordinary.H);
      const check=()=>{if(combined)this['assertIntegrationTarget']!(scope,binding.source);};check();return Object.assign(check,readTest?{test:ordinaryTest}:{});
    });
-   t.mock.method(IssueImplementationControls.prototype,'supplementTargets',async()=>[{...a,title:'A'},{...b,title:'B'}]);
+   t.mock.method(IssueImplementationControls.prototype,'supplementTargets',async()=>[{...a,title:'A'},{...b,title:'B'},...(mode==='fix'?[{...c,title:'C'}]:[])]);
    if(late){
      const ordinaryH=f.live.candidate.H;
      t.mock.method(IssueImplementationControls.prototype,'readSupplement',async(_target:unknown,_compiled:unknown,_text:unknown,_id:unknown,proof?:EndedRepairSupplement)=>{
@@ -2142,6 +2172,15 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
      assert.ok(binary.includes(edit));
      await writeFile(f.n.config.codexExecutable,binary.replace(edit,edit+
        "+(context.projectSupplements?.items.some(item=>item.revision)?'\\nexport const generatedInBackground=true;':'')"));
+     // The ordinary continuation's existing test suite verifies its Git and
+     // Docker effects. This scenario checks which consumer the HTTP route admits.
+     t.mock.method(IssueImplementationControls.prototype,'readSupplement',async(target:SupplementTarget,compiled:string|null)=>({
+       H1:ordinary.H,ready:!compiled&&target.source!==b.source,resumable:false,
+       successful:ordinarySupplements.some(row=>row.id===compiled)
+     }));
+     t.mock.method(IssueImplementationControls.prototype,'workSupplement',async(target:SupplementTarget,id:string,goal:string,check:()=>void)=>{
+       check();ordinarySupplements.push({target,id,text:goal});return id;
+     });
    }
    const amendment:ReviewedSupplement={
      inputSha256:hash('fixture approved exact revised requirement'),reviewRun:hash('fixture approved independent review pair'),
@@ -2198,7 +2237,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  }
  await writeFile(path,canonical({
    schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Dual-review protocol fixture',goal:'Verify independent sessions and complete exchange',githubProjects:true,
-   sources:f.sources.map(s=>({...s,title:'Explicit fixture PR'})),formalReview:{path:f.catalog,sha256:hash(await readFile(f.catalog))},
+   sources:workbenchSources,formalReview:{path:catalogPath,sha256:hash(await readFile(catalogPath))},
    aiSettings:{root:join(f.root,'dual-settings'),configured:[{tool:'kimi',path:peer.binary}],disabledMcpServers:[]},...projectControls
  }));
  const dependencies:NonNullable<Parameters<typeof startWorkbench>[2]>={
@@ -2214,11 +2253,14 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
   })
  };
  const app=await startWorkbench(path,undefined,dependencies);t.after(()=>app.close());
- const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'1'};
- const http=async(route:string,body?:object)=>{
-   const r=await fetch(url.origin+route,{headers:{...headers,...(body?{Origin:url.origin,'Content-Type':'application/json'}:{})},...(body?{method:'POST',body:JSON.stringify(body)}:{})});
-   return {status:r.status,data:await r.json() as any};
+ const requestFrom=(address:string)=>{
+   const url=new URL(address),headers={Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'1'};
+   return async(route:string,body?:object)=>{
+     const r=await fetch(url.origin+route,{headers:{...headers,...(body?{Origin:url.origin,'Content-Type':'application/json'}:{})},...(body?{method:'POST',body:JSON.stringify(body)}:{})});
+     return {status:r.status,data:await r.json() as any};
+   };
  };
+ const http=requestFrom(app.url);
  await http('/api/github/projects');
  const route='/api/formal-review/'+f.entry.id;
  if(mode==='missing-peer'){
@@ -2388,23 +2430,53 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  if(mode==='fix'){
    try{
      await Promise.race([reached,waitFor(async()=>!(await report()).controllerActive).then(()=>assert.fail('repair checkpoint was not reached'))]);
-     const accepted=await http(projectChat+'/supplement',{requestId:groupId,conversationId,targets:[a,b],text});
+     const before=await f.calls(),peerBefore=await peer.calls();
+     assert.ok(unavailableStore);
+     unreadable.add(unavailableStore);
+     // The original host still owns A's active repair. The fresh workbench
+     // enters the secretary route before loading any formal controls.
+     const cold=await startWorkbench(path,undefined,dependencies);t.after(()=>cold.close());
+     const coldHttp=requestFrom(cold.url);
+     assert.equal((await coldHttp('/api/github/projects')).status,200);
+     const coldInbox=async()=>(await coldHttp(projectChat+'/conversations/'+conversationId)).data.supplements;
+     const accepted=await coldHttp(projectChat+'/supplement',{requestId:groupId,conversationId,targets:[a,b],text});
      assert.equal(accepted.status,202,JSON.stringify(accepted.data));
-     const saved=await inbox();
+     const saved=await coldInbox();
      assert.equal(saved.length,2);
      const held=saved.find((item:any)=>item.target.source===a.source);
      assert.equal(held.originalRequestId,groupId);
      assert.equal(held.original.reason,'formal_repair_supplement_next_checkpoint');
      assert.equal(held.original.delivered,false);
-     const before=await f.calls();
-     assert.equal((await http(projectChat+'/continue-supplements',{target:a})).status,202);
+     assert.equal(held.compiledRequest,null);
+     assert.equal((await coldHttp(projectChat+'/continue-supplements',{target:a})).status,202);
+     assert.equal(ordinarySupplements.length,0);
      assert.deepEqual(await f.calls(),before);
+
+     unreadable.add(f.store);
+     try{
+       const pending=(await coldInbox()).find((item:any)=>item.id===held.id);
+       assert.equal(pending.original.reason,'formal_repair_supplement_source_unavailable');
+       assert.equal(pending.compiledRequest,null);
+       const refused=await coldHttp(projectChat+'/continue-supplements',{target:a});
+       assert.equal(refused.status,503);assert.equal(refused.data.error,'formal_repair_supplement_source_unavailable');
+       const independent={requestId:randomUUID(),conversationId:randomUUID(),target:c,text:'Preserve unrelated work C behavior.'};
+       assert.equal((await coldHttp(projectChat+'/supplement',independent)).status,202);
+       await waitFor(async()=>ordinarySupplements.length===1);
+       assert.deepEqual(ordinarySupplements[0],{target:c,id:'supplement-'+independent.requestId,text:independent.text});
+       assert.equal((await coldHttp(projectChat+'/continue-supplements',{target:c})).status,202);
+       assert.deepEqual(await f.calls(),before);assert.deepEqual(await peer.calls(),peerBefore);
+       assert.equal((await coldInbox()).find((item:any)=>item.id===held.id).compiledRequest,null);
+     }finally{unreadable.delete(f.store);}
+     assert.equal((await coldInbox()).find((item:any)=>item.id===held.id).original.reason,'formal_repair_supplement_next_checkpoint');
+     assert.equal((await coldHttp(projectChat+'/continue-supplements',{target:a})).status,202);
+     assert.deepEqual(ordinarySupplements.map(row=>row.target),[c]);
      const member=saved.find((item:any)=>item.target.source===b.source).id;
-     const reviewed=await http(projectChat+'/review-shared-supplement',{requestId:groupId,member});
+     const reviewed=await coldHttp(projectChat+'/review-shared-supplement',{requestId:groupId,member});
      assert.equal(reviewed.status,202,JSON.stringify(reviewed.data));
      assert.equal(reviewed.data.state,'returned');
      assert.equal(sharedDecision?.group.anchor,member);
      assert.deepEqual(await f.calls(),before);
+     t.diagnostic(JSON.stringify({request:groupId,originalOperation:operation,unavailablePr:2,AUnknownModelInputs:0,ordinaryTargets:ordinarySupplements.map(row=>row.target.source)}));
    }finally{release();}
  }
  await waitFor(async()=>!(await report()).controllerActive);
@@ -2435,6 +2507,8 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
   assert.equal(arrived.original.adopted,true,JSON.stringify(arrived.original));
   assert.equal(arrived.original.sharedDecisionSha256,sharedDecision?.inputSha256);
   assert.equal(arrived.original.coveringCandidate,complete.result.fix.H1);
+  assert.equal(arrived.compiledRequest,null);
+  assert.deepEqual(ordinarySupplements.map(row=>row.target),[c]);
   assert.equal(saved.find((item:any)=>item.target.source===b.source).original?.recipient,undefined);
   assert.equal((await http(projectChat+'/cancel-supplement',{requestId:arrived.id})).data.error,'formal_repair_supplement_already_reserved');
   const q=f.q.formalReviews(),key='round-1/fix-supplement';
