@@ -2765,17 +2765,34 @@ for(const change of ['Codex to Kimi','Kimi to Codex','Kimi model','Kimi effort']
  assert.deepEqual(records.state(ready.operation).terminal,old.terminal);
 });
 
-for(const version of ['single','dual old seal'] as const)test('explicit compatibility review preserves the original closed PASS '+version,async t=>{
- const {f}=await dualPrograms(t,'pass'),{snapshot}=await emergencyReviewSettings(f);
+for(const version of ['single','single linked work','dual old seal'] as const)test('explicit compatibility review preserves the original closed PASS '+version,async t=>{
+ const {f,peer}=await dualPrograms(t,'pass'),{snapshot}=await emergencyReviewSettings(f);
+ const linked=version==='single linked work',candidate=f.live.candidate;
+ const work=linked?{id:randomUUID(),account:7,repository:1,nodeId:'R_ORIGINAL_WORK',
+   target:{source:'original-work',requestId:'adopted-work',task:hash('original-work'),operation:randomUUID()}}:undefined;
+ const testProof={testPlan:f.entry.repair.testPlan,testPlanSha256:f.entry.repair.testPlanSha256,dependencyHash:null};
+ const binding:FormalCombinationBinding|undefined=work?{kind:'direct',workId:work.id,version:1,issueBodySha256:hash(f.live.issue.body),H:candidate.H,
+   source:{repository:candidate.repository,H0:candidate.B,H:candidate.H,B:candidate.B,target:candidate.target},
+   criteria:{requestId:work.target.requestId,testPlanSha256:testProof.testPlanSha256,
+     requirements:{goal:'Original adopted work',acceptance:['Use its registered plan'],requirementSha256:hash('original requirement')}}}:undefined;
+ let permitTest=true;
+ const verify=linked?async(actual:FormalCombinationBinding,readTest?:boolean)=>{
+   assert.deepEqual(actual,binding);
+   return Object.assign(()=>{},readTest&&permitTest?{test:testProof}:{});
+ }:undefined;
+ if(linked){
+   const roles=snapshot.roles as Record<string,unknown>,second=snapshot.roles.formal_peer!;
+   roles.formal_peer={...second,tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth'};
+ }
  const dual=JSON.parse(await readFile(f.catalog,'utf8')),oldCatalog=structuredClone(dual);
- if(version==='single')delete oldCatalog.entries[0].workflowContract;
+ if(version!=='dual old seal')delete oldCatalog.entries[0].workflowContract;
  const controller=async(catalog:any)=>{
    await writeFile(f.catalog,canonical(catalog));
-   return FormalReviewControls.load(f.catalog,hash(canonical(catalog)),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot);
+   return FormalReviewControls.load(f.catalog,hash(canonical(catalog)),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot,undefined,verify);
  };
  await f.controls.drain();
  f.controls=await controller(oldCatalog);
- const ready=await f.controls.prepare(f.entry.id,'original-pass');
+ const ready=await f.controls.prepare(f.entry.id,'original-pass',undefined,true,linked?candidate:undefined,work,binding);
  await f.controls.begin(f.entry.id,ready.operation);
  assert.equal((await ended(f,ready.operation)).phase,'pass');
  const records=f.q.formalReviews();
@@ -2801,20 +2818,40 @@ for(const version of ['single','dual old seal'] as const)test('explicit compatib
  }
  const old=records.state(ready.operation),oldCalls=await f.calls();
  assert.equal(old.holdsTarget,false);assert.equal(old.resourcesSettled,true);
+ if(linked){
+   assert.deepEqual(old.request.projectCombination,binding);
+   assert.equal(old.request.projectWork,undefined);
+   assert.equal(old.request.projectWorkTest,undefined);
+ }
  if(version==='dual old seal')assert.equal(old.terminal?.result.reason,'formal_dual_terminal_capture_missing');
  await f.controls.drain();const controls=f.controls=await controller(dual);
- await assert.rejects(controls.prepare(f.entry.id,'not-explicit',undefined,false),/formal_original_operation_active_or_unknown/);
+ const prepare=(id:string,explicit=true,selected=work)=>controls.prepare(f.entry.id,id,undefined,explicit,linked?candidate:undefined,selected,binding);
+ await assert.rejects(prepare('not-explicit',false),/formal_original_operation_active_or_unknown/);
+ if(work){
+   await assert.rejects(prepare('another-work',true,{...work,id:randomUUID()}),/formal_original_operation_active_or_unknown/);
+   permitTest=false;
+   try{await assert.rejects(prepare('test-source-missing'),/formal_project_work_test_source_unverified/);}
+   finally{permitTest=true;}
+ }
  const lane=old.stages[0].stage.directory,exit=join(lane,'exit.json'),hidden=exit+'.fixture-missing';
  await rename(exit,hidden);
- try{await assert.rejects(controls.prepare(f.entry.id,'evidence-missing'),/formal_original_operation_active_or_unknown/);}
+ try{await assert.rejects(prepare('evidence-missing'),/formal_original_operation_active_or_unknown/);}
  finally{await rename(hidden,exit);}
- const next=await controls.prepare(f.entry.id,'explicit-new');
+ const next=await prepare('explicit-new');
  assert.notEqual(next.operation,ready.operation);
- assert.equal((await controls.prepare(f.entry.id,'explicit-new')).operation,next.operation);
- await assert.rejects(controls.prepare(f.entry.id,'while-new-active'),/formal_original_operation_active_or_unknown|claim/);
+ assert.equal((await prepare('explicit-new')).operation,next.operation);
+ await assert.rejects(prepare('while-new-active'),/formal_original_operation_active_or_unknown|claim/);
  assert.deepEqual(await f.calls(),oldCalls);
+ assert.deepEqual(records.state(ready.operation).request,old.request);
  assert.deepEqual(records.state(ready.operation).terminal,old.terminal);
  assert.equal(records.state(next.operation).request.material.sha256,old.request.material.sha256);
+ if(work){
+   assert.deepEqual(records.state(next.operation).request.projectWork,work);
+   assert.deepEqual(records.state(next.operation).request.projectWorkTest,testProof);
+   assert.equal(records.state(next.operation).request.aiSelections.verifier_impact.tool,'kimi');
+   assert.deepEqual(records.forWorkTarget(f.entry.id,work.target).map(row=>row.operation),[next.operation]);
+   assert.equal((await controls.report(f.entry.id,ready.operation)).phase,'pass');
+ }
  await controls.begin(f.entry.id,next.operation);
  assert.equal((await ended(f,next.operation)).phase,'pass');
 });

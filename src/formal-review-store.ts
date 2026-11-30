@@ -222,17 +222,26 @@ export class FormalReviews{
       return true;
     }catch{return false;}
   }
-  private compatibleEndedPass(old:Row,request:Row,previous:Row){
+  private compatibleEndedPass(old:Row,request:Row,previous:Row,currentWorkChecked:boolean){
     const original=old.request,result=old.terminal?.result,record=JSON.parse(previous.result??'null')?.formalReview;
     const stored=this.fixed(old.operation).events.findLast(e=>e.kind==='formal_review_terminal')?.data.result;
+    const oldBinding=original.projectCombination??old.recoveredProjectCombination??null;
+    const binding=request.projectCombination as FormalCombinationBinding|undefined;
+    const sameWork=canonical(original.projectWork??null)===canonical(request.projectWork??null);
+    const sameTest=canonical(original.projectWorkTest??null)===canonical(request.projectWorkTest??null);
+    const criteria=binding?.criteria??binding?.source.criteria;
+    // A legacy single seat could retain the exact work criteria while
+    // omitting its work identity and an already identical test reference.
+    const recheckedWork=!original.workflowReview&&currentWorkChecked&&!!oldBinding&&!!binding&&!!criteria&&
+      binding.workId===request.projectWork?.id&&(sameWork||original.projectWork==null)&&
+      request.projectWorkTest?.testPlanSha256===criteria.testPlanSha256&&
+      (sameTest||original.projectWorkTest==null&&original.project.testPlanSha256===criteria.testPlanSha256);
     if(!request.workflowReview||old.stopped||old.holdsTarget||!old.resourcesSettled||old.captureGap||
        record?.phase!=='pass'||record.controllerReturned!==true||stored?.status!=='pass'||record.resultSha256!==hash(canonical(stored))||
        lstatSync(join(original.directory,'revoked.json'),{throwIfNoEntry:false})||
        !sameFormalCandidate(original.candidate,request.candidate)||original.material.sha256!==request.material.sha256||
        original.executionKind!==request.executionKind||original.previousOperation!==request.previousOperation||
-       canonical(original.projectWork??null)!==canonical(request.projectWork??null)||
-       canonical(original.projectCombination??old.recoveredProjectCombination??null)!==canonical(request.projectCombination??null)||
-       canonical(original.projectWorkTest??null)!==canonical(request.projectWorkTest??null)||
+       canonical(oldBinding)!==canonical(binding??null)||!(sameWork&&sameTest||recheckedWork)||
        original.project.testPlanSha256!==request.project.testPlanSha256||
        old.stages.some((s:Row)=>s.dispatched&&(!s.returned||s.stage.role==='fix'||s.stage.role==='test')))return null;
     if(!original.workflowReview&&result?.status==='pass'&&this.endedSingleReviewer(old))return 'single_seat_to_dual';
@@ -243,7 +252,7 @@ export class FormalReviews{
        this.endedReadOnlyReview(old))return 'same_seat_missing_seal';
     return null;
   }
-  private bindChangedReviewInputs(item:string,packetId:number,request:Row,explicit:boolean,checkHistoricalTest?: (old:Row)=>boolean){
+  private bindChangedReviewInputs(item:string,packetId:number,request:Row,explicit:boolean,currentWorkChecked:boolean,checkHistoricalTest?: (old:Row)=>boolean){
     const binding=request.projectCombination as FormalCombinationBinding|undefined;
     const criteria=binding?.criteria??binding?.source.criteria;
     if(request.candidateMaterialOnly)return;
@@ -279,7 +288,7 @@ export class FormalReviews{
       (!hasTest&&ended||['pass','needs_evidence'].includes(result?.status)&&old.resourcesSettled&&this.endedReadOnlyReview(old));
     const closedFix=explicit&&!old.stopped&&old.resourcesSettled&&result?.status==='fix_validation_failed'&&
       !!old.fixWorkspaceReleased&&sameFormalCandidate(old.request.candidate,request.candidate);
-    const compatibility=explicit&&!hasTest&&this.compatibleEndedPass(old,request,previous);
+    const compatibility=explicit&&!hasTest&&this.compatibleEndedPass(old,request,previous,currentWorkChecked);
     const changedIntegration=explicit&&binding?.integration&&canonical(oldBinding?.integration)!==canonical(binding.integration);
     if(request.historicalWorkTestSource&&!settledSeat||
        !settledSeat&&!compatibility&&(old.stages.some((s:Row)=>s.dispatched&&!s.returned)||!(ended&&(changedCriteria||changedIntegration)||missingClosedPlan||historical||closedFix)))return;
@@ -342,7 +351,7 @@ export class FormalReviews{
       this.candidateCancellation(closed.operation,false);
     }
     this.requirements(request,source.context.scope,item);
-    this.bindChangedReviewInputs(item,source.packet,request,explicit,checkHistoricalTest);
+    this.bindChangedReviewInputs(item,source.packet,request,explicit,!!assertWork,checkHistoricalTest);
     const begun=this.begin(item,'formal-review:'+id);if(!begun.operation)throw new Error(begun.blocked?.[0]??'formal_original_operation_unavailable');if(!begun.duplicate)this.evaluate(begun.operation);const op=this.operation(begun.operation);
     {if(op.status!=='complete'||op.result?.formalReview||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('formal_original_operation_active_or_unknown');const generation=op.generation+1;this.db.prepare('UPDATE operations SET generation=? WHERE id=?').run(generation,op.id);this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(op.target,op.id,generation);}
     this.event('registered',op.id,{id,item,entry:request.entry,packet:op.packet,scope:source.context.scope,requestSha256:this.blob(request),
