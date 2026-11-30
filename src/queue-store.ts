@@ -511,8 +511,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       // the receiving/merging decision, its scope, and separate grants.
       const proof=records.deliveryReview(selected,selected.packet,executionKind,[]);
       if(!proof||proof.request.entry!==source.entry)throw new Error('formal_delivery_review_required');
-      if(proof.request.projectCombination?.integration&&selected.tree!==current.tree)
-        throw new Error('project_work_integration_review_evidence_changed');
+      if(selected.tree!==current.tree)
+        throw new Error(proof.request.projectCombination?.integration?'project_work_integration_review_evidence_changed':'formal_delivery_review_required');
       assertOrdinaryFormalWork(ordinary,proof.request as FormalFrozenRequest);
       const originAuthority=new AuthorityRecords(other.db,fn=>fn(),id=>other.authorityItem(id)),
         deliveryAuthority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id)),
@@ -525,7 +525,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(approved.kind!=='adopt_scope'||approved.scopeId!==reviewed.scopeId||approved.scopeVersion!==reviewed.scopeVersion||
          canonical(approved.body)!==canonical(reviewed.body))
         throw new Error('formal_delivery_reception_scope_changed');
-      return {request:proof.request,reference:{...proof.reference,adoption,packet,
+      return {request:proof.request,reports:proof.reports,reference:{...proof.reference,adoption,packet,
         sourceSha256:hash(canonical([source.store,selected.item,selected.packet,proof.reference.adoption]))},
         origin:{store:source.store,item:selected.item,context}};
     }catch(error){
@@ -2121,6 +2121,9 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(this.eventSourceStates(this.item(op.item)).some(s=>s.registered)&&canonical(JSON.parse(fixed.input.toString()).data.evidence.sourceEvents)!==canonical(sourceEvents))throw new Error('receiver_event_source_input_mismatch');
       const integration=this.integrationMaterial(this.packet(op.packet),true,op.id),input=JSON.parse(fixed.input.toString());if(integration&&(input.binding.integrationSha256!==integration.sha256||input.binding.memberReturnEvidenceSha256!==integration.memberReturnEvidenceSha256||input.binding.memberRepairEvidenceSha256!==integration.memberRepairEvidenceSha256||canonical(input.data.evidence.integration)!==canonical(integration)))throw new Error('receiver_integration_input_mismatch');
       if(canonical(input.data.formalReview??null)!==canonical(formalReview??null))throw new Error('formal_delivery_review_required');
+      if(canonical(input.data.formalReviewReports??null)!==canonical(formal?.reports??null)||
+         formal&&(input.binding.materialSha256!==hash(canonical(input.data))||fixed.bindingHash!==hash(canonical(input.binding))))
+        throw new Error('receiver_formal_review_input_binding_mismatch');
       const refutation=this.memberRefutationEvidence(this.packet(op.packet),true);if(refutation&&(input.binding.memberRefutationSha256!==refutation.sha256||canonical(input.data.evidence.memberRefutation)!==canonical(refutation)))throw new Error('member_refutation_input_mismatch');
       const governance=JSON.parse(fixed.plan.toString()).governance;
       const record = { ...(governance?{authorityIntent:governance.authorityIntent,resourceRequests:governance.resourceRequests}:{}),...(refutation?{memberRefutationSha256:refutation.sha256}:{}),judgmentId: fixed.judgmentId, bindingHash: fixed.bindingHash, contractVersion: 6, packetFingerprint: fixed.fingerprint, eventSourcePacket:op.packet,planSha256: hash(fixed.plan), inputSha256: hash(fixed.input), systemSha256: hash(fixed.system),

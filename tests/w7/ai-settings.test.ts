@@ -268,11 +268,18 @@ test('normal workflow adoption consumes the original authorized exact merge and 
      async drain(){}
    } as unknown as ProjectWork;
  });
+ const {id,version}=stored.context.scope;
+ const proposal=owner.a.inspectRecordedDecision(owner.scope.sha).proposal;
+ assert.equal(proposal.kind,'adopt_scope');
+ const reports={candidate,tree,issue,scope:{id,version,body:proposal.body},reviews:(['OpenAI','Moonshot'] as const).map((company,index)=>({
+   company,stage:index===0?'round-1/correctness-exchange':'round-1/impact-exchange',
+   report:{candidateH:H,reviewedInputSha256:reference.materialSha256,verdict:'PASS' as const,report:company+' fixture report',findings:[],coverageGaps:[],ownerQuestions:[]}
+ })).map(row=>({...row,reportSha256:hash(canonical(row.report))}))};
  const originalDelivery=QueueStore.prototype.formalDeliveryReview;
  t.mock.method(QueueStore.prototype,'formalDeliveryReview',function(this:QueueStore,...args:Parameters<typeof originalDelivery>){
    if(this.directory!==f.store||args[0]!==f.item)return originalDelivery.call(this,...args);
    assert.equal(args[1],packet);assert.equal(args[2],'fixture');
-   return {request:frozen,reference,origin:{store:f.store,item:f.item,context:{plan:{path:planPath,sha256:hash('isolated plan fixture')},
+   return {request:frozen,reference,reports,origin:{store:f.store,item:f.item,context:{plan:{path:planPath,sha256:hash('isolated plan fixture')},
      catalog:formalReview,projectWork:business.entry.config,unresolved:false,
      sources:[{id:'installed',entry:entry.id,store:f.store,item:f.item,required:true,repository,pr}]}}};
  });

@@ -296,6 +296,12 @@ test('registered reception actions stay in their selected project and stale butt
  await p.run("receptionAction(entry,'start','7:1')");assert.equal(p.fetchCalls.length,1);
 });
 
+test('a reception waiting for formal originals or input capacity explains the wait',async()=>{
+ const p=await page();
+ assert.match(p.run("receptionReason('formal_delivery_reports_unavailable')"),/两席完整的原审核报告/);
+ assert.match(p.run("receptionReason('receiver_formal_review_input_limit')"),/超过 1 MiB.*原报告全文保留/);
+});
+
 for(const action of ['check','start'])for(const networkFailure of [false,true])test('reception '+action+' '+(networkFailure?'network':'HTTP')+' failure remains visible after its actual refresh',async()=>{
  const p=await page();p.run("gh.selected={id:1,fullName:'fixture/repo1'};view='tasks';state={tasks:[]};render=()=>{};globalThis.entry={id:'receive-current',packet:2}");
  const pending=p.run(`receptionAction(entry,'${action}')`);

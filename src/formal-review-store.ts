@@ -12,12 +12,12 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {now} from './contract.js';
 import type {Candidate} from './contract.js';
-import {exactKeys,isAuthorityDigest,type ActionRequest} from './authority-contract.js';
+import {exactKeys,isAuthorityDigest,type ActionRequest,type ScopeBody} from './authority-contract.js';
 import type {AuthorityRecords} from './authority-store.js';
 import type {OwnerObservation} from './authority-source.js';
 import type {ResourceRecords,ResourceOutcome} from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
-import {sameFormalCandidate,validateFormalCandidate,validateFormalReview,type FormalCandidate} from './formal-review-contract.js';
+import {sameFormalCandidate,validateFormalCandidate,validateFormalReview,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {proveUnsentFormalReviewer,readCaptureGapOriginals,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
@@ -73,9 +73,14 @@ export type FormalDeliveryReference={operation:string;requestSha256:string;termi
   materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string;sourceSha256?:string;
   sharedCombination?:{H:string;B:string;target:string;tree:string;testedH:string;criteria:FormalCombinationBinding['criteria'];
     adopted:ReturnType<typeof import('./project-work.js').sharedCombinationEvidence>}};
-export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;
+export type FormalDeliveryReports={
+  candidate:FormalCandidate;tree:string;issue:{number:number;body:string;url:string};
+  scope:{id:string;version:string;body:ScopeBody};
+  reviews:Array<{company:'OpenAI'|'Moonshot';stage:string;report:FormalReview;reportSha256:string}>;
+};
+export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;reports:FormalDeliveryReports;
   origin?:{store:string;item:string;context:import('./formal-delivery-context.js').FormalDeliveryContext}};
-export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;originStore?:string;issueVersion?:import('./project-issue-facts.js').WorkIssueFactView;assertCurrent:()=>void};
+export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;reports:FormalDeliveryReports;originStore?:string;issueVersion?:import('./project-issue-facts.js').WorkIssueFactView;assertCurrent:()=>void};
 type FormalReviewMaterialStatus='current'|'historical'|'unknown';
 
 function materialStatus(binding:Row,source:Row):FormalReviewMaterialStatus{
@@ -453,7 +458,17 @@ export class FormalReviews{
     const blocked=()=>new Error('formal_delivery_review_required');
     // An individual PR report does not bind a synthetic multi-PR subject.
     if(!newest||!original||!workflow||source.packet!==packet||materialStatus(original.registration,source)!=='current')throw blocked();
-    const {request}=original,review=this.state(newest.object),result=review.terminal?.result;
+    const {request}=original;
+    let review;
+    try{review=this.state(newest.object);}
+    catch(error){
+      if(error instanceof Error&&['formal_original_missing_or_changed','formal_original_capture_changed','formal_original_evidence_changed'].includes(error.message))
+        throw new Error('formal_delivery_reports_unavailable',{cause:error});
+      throw error;
+    }
+    const result=review.terminal?.result;
+    if(result?.reason==='formal_dual_terminal_capture_missing'&&!review.stopped)
+      throw new Error('formal_delivery_reports_unavailable');
     assertIntegrationMaterial(request,source);
     const recorded=this.operation(newest.object).result.formalReview;
     if(review.stopped||review.holdsTarget||!review.resourcesSettled||result?.status!=='pass'||
@@ -472,10 +487,28 @@ export class FormalReviews{
        primary.stage.materialSha256!==request.material.sha256||peer.stage.materialSha256!==request.material.sha256)throw blocked();
     const adoption=this.recordedRequirements(request,scope);
     if(this.authority.forScope(scope.id,{item,target:candidate.targetRef}).currentAdoption!==adoption)throw blocked();
+    // Pass only the two public, applicable report values. The underlying
+    // captures, native session records and stage directories stay in the original queue.
+    let reports:FormalDeliveryReports;
+    try{
+      const {H}=request.candidate,materialSha256=request.material.sha256;
+      const reviews=(['OpenAI','Moonshot'] as const).map(company=>{
+        const stage=company==='OpenAI'?primary:peer;
+        const own=company==='OpenAI'?stage.returned.result:stage.returned.result.report;
+        const terminal=company==='OpenAI'?result.review:result.peerReview;
+        const report=validateFormalReview(own,H,materialSha256),reportSha256=hash(canonical(report));
+        if(!sameFormalCandidate(stage.stage.candidate,request.candidate)||report.verdict!=='PASS'||
+           reportSha256!==hash(canonical(terminal)))throw new Error('formal_delivery_report_binding_changed');
+        return {company,stage:stage.stage.key,report,reportSha256};
+      });
+      const issue=request.material.issue;
+      reports={candidate:validateFormalCandidate(request.candidate),tree:source.tree,issue,
+        scope:{id:scope.id,version:scope.version,body:request.material.adoptedScope.proposal.body},reviews};
+    }catch(error){throw new Error('formal_delivery_reports_unavailable',{cause:error});}
     const bound=request.projectCombination as FormalCombinationBinding|undefined;
     const sharedCombination=bound?.shared&&bound.integration?{H:request.candidate.H,B:request.candidate.B,target:request.candidate.target,
       tree:source.tree,testedH:bound.H,criteria:bound.criteria,adopted:request.material.sourceEvidence.projectSharedSupplement}:null;
-    return {request,reference:{operation:newest.object,requestSha256:original.registration.requestSha256,
+    return {request,reports,reference:{operation:newest.object,requestSha256:original.registration.requestSha256,
       terminalSha256:hash(canonical(result)),packet,materialSha256:request.material.sha256,requirementsSha256:request.candidate.requirementsSha256,
       adoption,workflowRevision:workflow.revision,workflowPackageSha256:workflow.packageSha256,...(sharedCombination?{sharedCombination}:{})}};
   }

@@ -4,6 +4,7 @@ import {renameSync} from 'node:fs';
 import {readFile,writeFile,rename} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {canonical} from '../../src/comparison.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
@@ -33,11 +34,17 @@ import {ProjectWorkStore} from '../../src/project-work-store.js';
 type Fixture=Awaited<ReturnType<typeof formalFixture>>;
 type OrdinaryResult={work:FormalProjectWork;binding:FormalCombinationBinding;test:FormalWorkTest};
 
-async function dualReview(t:TestContext,fixture:Fixture,options:{requestId?:string;registeredSource?:boolean;gap?:boolean;repair?:boolean;emergency?:boolean;ordinary?:OrdinaryResult}={}){
+async function dualReview(t:TestContext,fixture:Fixture,options:{requestId?:string;registeredSource?:boolean;gap?:boolean;repair?:boolean;emergency?:boolean;ordinary?:OrdinaryResult;reportTexts?:[string,string]}={}){
   const {candidate}=fixture.live,project={account:202,repository:99,nodeId:'R_fixture'};
   const preferences:AIPreferenceSnapshot={revision:0,scope:{account:{id:project.account},
     repository:{id:project.repository,nodeId:project.nodeId,fullName:candidate.repository}},roles:{}};
   const roleBase={resolvedModel:null,settingsRevision:0,project,catalogObservedAt:new Date().toISOString()};
+  if(options.reportTexts){
+    const executable=fixture.n.config.codexExecutable,code=await readFile(executable,'utf8');
+    const original="'Explicit synthetic complete formal review; no official model.'";
+    assert.ok(code.includes(original));
+    await writeFile(executable,code.replace(original,()=>JSON.stringify(options.reportTexts![0])));
+  }
   if(options.emergency){
     const executable=fixture.n.config.codexExecutable,model='gpt-6.2-sol';
     await writeFile(executable,(await readFile(executable,'utf8')).replaceAll('fixture-astra',model));
@@ -51,7 +58,7 @@ async function dualReview(t:TestContext,fixture:Fixture,options:{requestId?:stri
       assessments:envelope.batch.findings.map(f=>({id:f.id,decision:'confirmed',report:'Fixture confirms the finding',evidence:['test.mjs']}))
     }:{
       candidateH:envelope.material.candidate.H,reviewedInputSha256:envelope.material.sha256,verdict:${JSON.stringify(options.gap?'REWORK_REQUIRED':'PASS')},
-      report:'Explicit second-company protocol fixture',findings:[],coverageGaps:${JSON.stringify(options.gap?['Fixture cannot prove caller coverage']:[])},ownerQuestions:[]
+      report:${JSON.stringify(options.reportTexts?.[1]??'Explicit second-company protocol fixture')},findings:[],coverageGaps:${JSON.stringify(options.gap?['Fixture cannot prove caller coverage']:[])},ownerQuestions:[]
     };`));
     preferences.roles.verifier_impact={...roleBase,role:'verifier_impact',tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth'};
   }
@@ -283,6 +290,10 @@ test('new reception uses the exact configured split review and retains its own a
   assert.equal(received.receiver.formalReview.operation,qualified.operation);
   assert.match(received.receiver.formalReview.sourceSha256,/^[0-9a-f]{64}$/);
   assert.equal(received.receiver.formalReview.packet,delivery.q.formalReviews().currentSource(delivery.item).packet);
+  const sent=JSON.parse(await readFile(join(received.receiver.directory,'claude','stdin.ndjson'),'utf8'));
+  assert.deepEqual(sent.data.formalReviewReports.candidate,qualified.candidate);
+  assert.deepEqual(sent.data.formalReviewReports.reviews.map((row:any)=>row.report),[qualified.result.review,qualified.result.peerReview]);
+  assert.equal(sent.data.formalReviewReports.tree,delivery.q.receiverState(received.operation).result.tree);
   assert.equal(await receiver.count(),1);
 });
 
@@ -390,7 +401,9 @@ test('confirmed rework with an unpublished fix blocks a new reception on the exa
 });
 
 test('qualified dual review supplies the bound workflow to a new CLI receiver',async t=>{
-  const f=await formalFixture(t),review=await dualReview(t,f),receiver=await receive(f);
+  const reportTexts:[string,string]=['Correctness original start\nIts full reasoning. Correctness original end.',
+    'Impact original start\nIts independent reasoning. Impact original end.'];
+  const f=await formalFixture(t),review=await dualReview(t,f,{reportTexts}),receiver=await receive(f);
   assert.equal(review.phase,'pass',JSON.stringify(review.detail));
   const first=await receiver.run(),state=f.q.receiverState(first.operation);
   assert.equal(first.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
@@ -398,10 +411,80 @@ test('qualified dual review supplies the bound workflow to a new CLI receiver',a
   assert.equal(state.receiver.formalReview.materialSha256,review.material.sha256);
   assert.equal(state.receiver.formalReview.requirementsSha256,review.candidate.requirementsSha256);
   assert.deepEqual(JSON.parse(state.input.toString()).data.formalReview,state.receiver.formalReview);
+  const sent=JSON.parse(await readFile(join(state.receiver.directory,'claude','stdin.ndjson'),'utf8'));
+  assert.equal(sent.bindingHash,first.receiver.bindingHash);
+  assert.equal(hash(canonical(sent.binding)),sent.bindingHash);
+  assert.equal(hash(canonical(sent.data)),sent.binding.materialSha256);
+  const reports=sent.data.formalReviewReports;
+  assert.ok(reports,'the actual receiver input must carry both applicable original reports');
+  assert.deepEqual(reports.candidate,review.candidate);
+  assert.equal(reports.tree,state.result.tree);
+  assert.deepEqual(reports.issue,review.material.issue);
+  const {id,version}=f.q.receiverEvidence(first.operation).context.scope;
+  assert.deepEqual(reports.scope,{id,version,body:review.material.adoptedScope.proposal.body});
+  const originals=[review.result.review,review.result.peerReview];
+  assert.deepEqual(reports.reviews.map((row:any)=>row.report.report),reportTexts);
+  assert.deepEqual(reports.reviews,originals.map((report,index)=>({
+    company:index===0?'OpenAI':'Moonshot',stage:index===0?review.result.reviewKey:review.result.peerReviewKey,
+    report,reportSha256:hash(canonical(report))
+  })));
+  assert.ok(!canonical(reports).includes(f.root));
   assert.equal(JSON.parse(state.promptAssembly.toString()).revision,review.workflowRevision);
   assert.equal(JSON.parse(state.plan.toString()).workflowRevision,undefined);
   assert.equal((await receiver.run()).receiver.bindingHash,first.receiver.bindingHash);
   assert.equal(await receiver.count(),1);
+  assert.equal(f.q.status().claims.length,0);
+});
+
+test('formal reviews exceeding the receiver context wait without sending or losing either original',async t=>{
+  const reportTexts:[string,string]=['😀'.repeat(63000)+' correctness end','🌕'.repeat(63000)+' impact end'];
+  const f=await formalFixture(t),review=await dualReview(t,f,{reportTexts});
+  assert.equal(review.phase,'pass',JSON.stringify(review.detail));
+  const path=join(f.root,'plan.json'),plan=JSON.parse(await readFile(path,'utf8'));
+  const context=Buffer.from('registered receiver context\n'.repeat(26000));
+  const contextPath=join(f.root,'receiver-context.txt');
+  await writeFile(contextPath,context);
+  await writeFile(path,canonical({...plan,material:[...plan.material,{path:contextPath,sha256:hash(context)}]}));
+  const receiver=await receive(f);
+  await assert.rejects(receiver.run,/receiver_formal_review_input_limit/);
+  assert.equal(await receiver.count(),0);
+  assert.equal(f.q.status().claims.length,0);
+  assert.equal(f.q.receiverState(review.operation).receiver,undefined);
+  const original=f.q.formalReviews().state(review.operation);
+  assert.equal(original.terminal.result.status,'pass');
+  assert.deepEqual([original.terminal.result.review.report,original.terminal.result.peerReview.report],reportTexts);
+});
+
+test('a missing original formal capture blocks the CLI receiver without starting a task',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f),receiver=await receive(f);
+  const original=f.q.formalReviews().stage(review.operation,review.result.peerReviewKey).returned;
+  const sha256=original.proof.originals['stdout.ndjson'].sha256;
+  const db=new DatabaseSync(join(f.store,'queue.sqlite'));
+  const saved=db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(sha256)!;
+  try{
+    db.prepare('DELETE FROM blobs WHERE hash=?').run(sha256);
+    await assert.rejects(receiver.run,/formal_delivery_reports_unavailable/);
+    assert.equal(await receiver.count(),0);
+    assert.equal(f.q.status().claims.length,0);
+  }finally{
+    db.prepare('INSERT INTO blobs VALUES (?,?)').run(sha256,saved.bytes!);
+    db.close();
+  }
+  assert.deepEqual(f.q.formalReviews().state(review.operation).terminal.result.peerReview,review.result.peerReview);
+});
+
+test('a formal report differing from the bound terminal digest cannot enter the CLI receiver',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f),receiver=await receive(f);
+  const read=FormalReviews.prototype.state;
+  t.mock.method(FormalReviews.prototype,'state',function(this:FormalReviews,id:string){
+    const original=read.call(this,id);
+    const stages=original.stages as Array<ReturnType<FormalReviews['stage']>>;
+    const peer=stages.find(stage=>stage.stage.key===review.result.peerReviewKey);
+    if(id===review.operation&&peer)peer.returned.result.report.report+=' Wrong report for this terminal.';
+    return original;
+  });
+  await assert.rejects(receiver.run,/formal_delivery_reports_unavailable/);
+  assert.equal(await receiver.count(),0);
   assert.equal(f.q.status().claims.length,0);
 });
 
