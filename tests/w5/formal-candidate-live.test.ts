@@ -749,10 +749,18 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
       f.controls=await FormalReviewControls.load(f.catalog,hash(catalog),f.sources,undefined,async()=>f.live,undefined,undefined,undefined,undefined,checkCombination);
       t.after(()=>f.controls.drain());
       const {repository,target,B,H}=f.live.candidate;observed=B;
+      const member=await git(f.entry.objects,['rev-parse',H+'^']);
+      assert.notEqual(member,B);
+      assert.equal(await git(f.entry.objects,['merge-base',member,B]),B);
+      const original=f.q.formalReviews().currentSource(f.item);
+      assert.deepEqual({repository:original.candidate.repository,target:original.candidate.targetRef,B:original.candidate.B,H:original.candidate.H},
+        {repository,target,B,H});
+      assert.equal(original.evidenceComplete,true);
+      assert.equal(original.tree,await git(f.entry.objects,['rev-parse',H+'^{tree}']));
       const criteria={requestId:'original',testPlanSha256:f.entry.repair.testPlanSha256,
         requirements:{goal:'Original',acceptance:['Original'],requirementSha256:hash(f.live.issue.body)}};
       binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H,
-        source:{repository,target,B,H0:'a'.repeat(40),H:'b'.repeat(40)},...(boundary==='criteria-closeout'?{criteria}:{})};
+        source:{repository,target,B,H0:B,H:member},...(boundary==='criteria-closeout'?{criteria}:{})};
       staleCriteria={reason:'formal_project_work_criteria_changed',originalCombination:binding,originalCriteria:criteria,
         currentCriteria:{...criteria,requestId:'no-change supplement',requirements:{...criteria.requirements,requirementSha256:hash('changed')}}};
       return binding;
@@ -908,9 +916,9 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     t.after(()=>clock?.restore());
     const {f,first,fix}=await publishedFixture(t,false,async f=>{
       clock=foregroundClock(t,f.controls);
-      const read=(f.controls as any).read;
+      const read=f.controls['read'].bind(f.controls);
       let sourceReads=0;
-      (f.controls as any).read=async(...args:any[])=>{sourceReads++;return read(...args);};
+      f.controls['read']=async(...args)=>{sourceReads++;return read(...args);};
       f.controls.start();
       for(let tick=0;tick<360;tick++)await clock.tick();
       assert.equal(sourceReads,0,'idle discovery cannot perform remote source reads');
@@ -935,9 +943,9 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG){
     const host=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
     const docker=await dockerProtocolFixture(t,host.endpoint,true);
     const {f,first,fix}=await publishedFixture(t,false,f=>fixtureVerifier(t,f,docker)),clock=foregroundClock(t,f.controls);
-    const read=(f.controls as any).read;
+    const read=f.controls['read'].bind(f.controls);
     let sourceReads=0;
-    (f.controls as any).read=async(...args:any[])=>{sourceReads++;return read(...args);};
+    f.controls['read']=async(...args)=>{sourceReads++;return read(...args);};
     f.live.candidate.H=first.candidate.H;
     try{
       f.controls.start();
