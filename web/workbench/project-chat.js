@@ -43,7 +43,7 @@ async function loadProjectChat(){
   }catch(e){if(epoch===gh.epoch&&selection===data.selectionVersion)data.error=chatError(e);}finally{data.loading=false;if(chatData()===data){renderProjectChat();if(chatRefresh!==null)clearTimeout(chatRefresh);chatRefresh=null;if(data.reloadRequested||epoch!==gh.epoch||selection!==data.selectionVersion){data.reloadRequested=false;void loadProjectChat();}else chatRefresh=(data.busy.length||data.nextQuestion?.checking||(data.supplements||[]).some(r=>!r.cancelled&&(!r.original?.completeCapture||r.original?.planning?.state==='running'))||(data.workRequests||[]).some(r=>r.original&&!r.original.historical&&(r.original.controllerActive||r.original.phase==='active_or_unknown'&&!r.original.status||r.original.status&&r.original.resourcesSettled===false)))?setTimeout(loadProjectChat,1500):null;}}
 }
 async function sendProjectChat(){
-  const data=chatData(),draft=data&&chatDraft(data),workTarget=chatWorkTarget(draft),epoch=gh.epoch;if(!data||!draft.question.trim()||data.submitting||data.loading||(data.busy.length||data.nextQuestion)&&workTarget)return;
+  const data=chatData(),draft=data&&chatDraft(data),workTarget=chatWorkTarget(draft),epoch=gh.epoch;if(!data||!draft.question.trim()||data.submitting||data.loading)return;
   if(draft.target&&!workTarget){
     const shared=draft.target===sharedSupplementOption;
     if(shared&&(draft.targets?.length??0)<2)return;
@@ -197,5 +197,9 @@ function renderProjectChat(){
   $('project-chat-ai').title=data.aiChoice?'本项目角色选择；实际运行各自保存原记录':'来源：本机项目秘书启动配置；显示最近检测结果，可在设置中重新检测。';
   const workTarget=chatWorkTarget(draft);$('project-chat-prompt-label').textContent=workTarget?'请秘书办理已选已审定工作':draft.target?'补充原任务的内容':'向项目秘书提问';
   $('project-chat-limit').textContent=workTarget?'仅办理所选已审定范围；额外文字不增加权限、预算或已采用需求':draft.target?'本次只收件；处理按原任务权限与限额':'订阅内限额'+(data.timeoutMs?' · 最长 '+Math.ceil(data.timeoutMs/60000)+' 分钟':'')+' · 只读';
-  const input=$('project-chat-input');if(input.value!==draft.question&&document.activeElement!==input)input.value=draft.question;input.disabled=data.submitting||data.ready&&!data.available;$('project-chat-send').disabled=!data.ready||!data.available||data.loading||data.submitting||shared&&draft.targets.length<2||!!(data.busy.length||data.nextQuestion)&&!!workTarget;$('project-chat-send').textContent=data.submitting?'正在提交…':workTarget?'交给秘书办理':draft.target?'保存任务补充':(data.busy.length||data.nextQuestion)?'保存待处理消息':'发送';
+  const input=$('project-chat-input'),send=$('project-chat-send'),busy=data.busy.length||data.nextQuestion;
+  if(input.value!==draft.question&&document.activeElement!==input)input.value=draft.question;
+  input.disabled=data.submitting||data.ready&&!data.available;
+  send.disabled=!data.ready||!data.available||data.loading||data.submitting||shared&&draft.targets.length<2;
+  send.textContent=data.submitting?'正在提交…':workTarget?(busy?'保存待办理工作':'交给秘书办理'):draft.target?'保存任务补充':busy?'保存待处理消息':'发送';
 }

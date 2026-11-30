@@ -248,8 +248,42 @@ test('S2 supplement readback preserves full original receipt IDs and cancellatio
   assert.equal(p.sends.length, before + 1);
 });
 
-test('selected approved work uses an explicit ask mode with fixed target and keeps busy work separate from saved supplements',async()=>{
- const p=await page(),target={source:'implementation',issueNumber:74};p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:[],workOptions:[{...target,title:'Issue #74'}]})});renderProjectChat()`);const choose=p.nodes.get('project-chat-recipient')!;choose.value=JSON.stringify({kind:'project_work',target});choose.onchange();assert.equal(p.nodes.get('project-chat-send')!.textContent,'交给秘书办理');assert.match(p.nodes.get('project-chat-limit')!.textContent,/额外文字不增加权限/);const input=p.nodes.get('project-chat-input')!;input.value='保留这段完整原话并办理所选工作';input.oninput();p.run('loadProjectChat=async()=>{}');const pending=p.run('sendProjectChat()');assert.equal(p.sends[0]!.path,'/api/project-secretary/ask');const body=JSON.parse(p.sends[0]!.options.body);assert.deepEqual(body.workTarget,target);assert.equal(body.question,input.value);assert.equal(body.conversationId,A);p.sends[0]!.resolve({ok:true,json:async()=>({registered:true})});await pending;p.run("chatData().busy=[{status:'running'}];renderProjectChat()");assert.equal(p.nodes.get('project-chat-send')!.disabled,true);await p.run('sendProjectChat()');assert.equal(p.sends.length,1);
+test('selected approved work can be saved while busy and cold-read at the original request',async()=>{
+ const p=await page(),target={source:'implementation',issueNumber:74};
+ const previous={id:B,question:'Original request',status:'running',active:true};
+ const busyList={...list,busy:[{id:B,status:'running'}],workOptions:[{...target,title:'Issue #74'}]};
+ p.run(`Object.assign(chatData(),${JSON.stringify({...busyList,ready:true,initialLoaded:true,conversationId:A,messages:[previous]})});renderProjectChat()`);
+ const choose=p.nodes.get('project-chat-recipient')!;
+ choose.value=JSON.stringify({kind:'project_work',target});choose.onchange();
+ assert.equal(p.nodes.get('project-chat-send')!.disabled,false);
+ assert.match(p.nodes.get('project-chat-limit')!.textContent,/额外文字不增加权限/);
+ const input=p.nodes.get('project-chat-input')!,question='保留这段完整原话并办理所选工作';
+ input.value=question;input.oninput();
+ const pending=p.run('sendProjectChat()');
+ assert.equal(p.sends[0]!.path,'/api/project-secretary/ask');
+ const {requestId,...body}=JSON.parse(p.sends[0]!.options.body);
+ assert.deepEqual(body,{workTarget:target,question,conversationId:A,parent:B});
+ const queued={id:requestId,question,status:'queued',active:false};
+ const receipt={id:requestId,text:question,target,originalRequestId:requestId,original:null};
+ const detail={messages:[previous,queued],workRequests:[receipt]};
+ p.sends[0]!.resolve({ok:true,status:202,json:async()=>({requestId,status:'queued'})});
+ await flush();p.calls[0]!.resolve(busyList);
+ await flush();p.calls[1]!.resolve(detail);await pending;
+ assert.equal(input.value,'');
+ assert.equal(p.run('chatData().workRequests[0].id'),requestId);
+ assert.equal(p.run('chatData().messages[1].status'),'queued');
+ assert.equal(p.sends.length,1);
+
+ const cold=await page();
+ cold.run(`Object.assign(chatData(),${JSON.stringify({initialLoaded:true,conversationId:A})})`);
+ const reading=cold.run('loadProjectChat()');
+ cold.calls[0]!.resolve(busyList);await flush();
+ assert.equal(cold.calls[1]!.path,'/api/project-secretary/conversations/'+A);
+ cold.calls[1]!.resolve(detail);await reading;
+ assert.equal(cold.run('chatData().workRequests[0].id'),requestId);
+ assert.equal(cold.run('chatData().messages[1].id'),requestId);
+ assert.equal(cold.run('chatData().messages[1].status'),'queued');
+ assert.equal(cold.sends.length,0);
 });
 
 test('secretary answer completion cannot replace original work state or its unsettled complete report',async()=>{
