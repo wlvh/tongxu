@@ -12,7 +12,7 @@ import type {DockerConfig} from './docker-sandbox.js';
 import type {WorkProposal} from './project-work-contract.js';
 import type {RegisteredWorkValidation} from './project-work-preparation.js';
 import type {IssueRevisionContext} from './project-issue-review.js';
-import type {IssueFactRevision} from './project-issue-facts.js';
+import {currentWorkIssue,withSharedIssueFacts,type IssueFactRevision} from './project-issue-facts.js';
 import type {FormalCombinationBinding} from './project-work.js';
 import {assertFormalDeliveryFile,type FixedDeliveryFile} from './formal-delivery-context.js';
 type Row=Record<string,any>;
@@ -105,8 +105,12 @@ export class ProjectWorkStore{
     });
   }
   deliveryCheckpoint(scope:ProjectChatScope,id:string){
-    const project=workProjectKey(scope),read=(db:DatabaseSync)=>
-      db.prepare('SELECT revision,body FROM drafts WHERE id=? AND project=?').get(id,project);
+    const project=workProjectKey(scope),read=(db:DatabaseSync)=>{
+      const row=db.prepare('SELECT revision,body FROM drafts WHERE id=? AND project=?').get(id,project);
+      if(!row)return undefined;
+      const work=JSON.parse(row.body as string) as ProjectWorkDraft;
+      return {row,observedIssue:currentWorkIssue(this.withIssueFacts(scope,work,db)).bodySha256};
+    };
     const expected=read(this.db);
     if(!expected)throw new Error('formal_original_project_work_changed');
     return ()=>{
@@ -247,6 +251,30 @@ export class ProjectWorkStore{
     const row=this.db.prepare("SELECT revision.value AS revision FROM drafts, json_each(drafts.body,'$.issueRevisions') revision WHERE project=? AND issue=? AND json_extract(revision.value,'$.proposalSha256')=? LIMIT 1")
       .get(workProjectKey(scope),issue,bodySha256);
     return row?JSON.parse(row.revision as string) as IssueRevisionContext:undefined;
+  }
+  withIssueFacts<T extends Pick<ProjectWorkDraft,'issue'|'issueFacts'>>(scope:ProjectChatScope,work:T,db=this.db):T{
+    if(!work.issue.githubIssue)return work;
+    const rows=db.prepare('SELECT body FROM drafts WHERE project=? AND issue=?').all(workProjectKey(scope),work.issue.number);
+    return withSharedIssueFacts(work,rows.map(row=>JSON.parse(row.body as string) as ProjectWorkDraft));
+  }
+  acceptIssueFact(scope:ProjectChatScope,work:ProjectWorkDraft,revision:IssueFactRevision){
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const current=this.get(scope,work.id);
+      if(current.stopRequested)throw new Error('project_work_stopped');
+      if(current.revision!==work.revision||this.pendingIssueRevision(scope,work.issue.number))
+        throw new Error('project_issue_facts_source_changed');
+      const shared=this.withIssueFacts(scope,current);
+      if(currentWorkIssue(shared).bodySha256!==revision.beforeSha256)
+        throw new Error('project_issue_facts_source_changed');
+      const saved={...current,issueFacts:[...shared.issueFacts??[],revision],events:[...current.events,
+        {at:revision.recordedAt,kind:'issue_facts_observed',detail:revision.bodySha256}]};
+      if(saved.events.length>256)throw new Error('project_work_history_limit');
+      currentWorkIssue(saved);
+      const result=this.save(scope,saved,current.revision);
+      this.db.exec('COMMIT');
+      return result;
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
   }
   settings(scope:ProjectChatScope):{repositoryPath:string;verified?:boolean;problem?:string|null}|null{const r=this.db.prepare('SELECT body FROM settings WHERE project=?').get(workProjectKey(scope)) as Row|undefined;return r?JSON.parse(r.body):null;}
   setSettings(scope:ProjectChatScope,value:{repositoryPath:string;verified?:boolean;problem?:string|null}){this.db.prepare('INSERT INTO settings VALUES(?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body').run(workProjectKey(scope),canonical(value));}

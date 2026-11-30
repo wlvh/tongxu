@@ -46,7 +46,7 @@ import {prepareWorkEnvironment} from '../../src/project-work-environment.js';
 import {docker, implementationProject, readonlyImplementationFixture, waitForTestThenTimeout, implementationClaim, endedTimeoutTest, stopImplementationInOtherProcess} from './fixture.js';
 
 type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration'|
-  'cold-stopped-pass'|'cold-stopped-fail'|'issue-facts';
+  'cold-stopped-pass'|'cold-stopped-fail'|'issue-facts'|'shared-issue-facts';
 type PublishedRecovery='correction'|'first-input'|'revoked';
 type CombinationRecovery='authority'|'receipt-pass'|'receipt-fail'|'local-review'|'formal-currentness'|
   'stop-before-start'|'revoke-before-start'|'stop-at-start'|'revoke-at-start';
@@ -2470,8 +2470,39 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal(await git(prior.plan.workspace,['rev-parse','HEAD']),H);
    assert.equal(await exists(join(prior.plan.workspace,'src/retained-marker.mjs')),true);
 
-   if(correctionBoundary==='issue-facts'){
+   if(correctionBoundary==='issue-facts'||correctionBoundary==='shared-issue-facts'){
      const route='/api/project-work/'+id,originalBody=failed.draft.issue.body,originalDigest=failed.draft.issue.bodySha256;
+     const workPage=async(work:string)=>(await get('/api/project-work/'+work)).value;
+     const openSameIssue=async()=>{
+       const work=randomUUID(),page='/api/project-work/'+work;
+       const opened=await post('/api/project-work/create',{...first,requestId:work,conversationId:randomUUID(),newWork:true});
+       assert.equal(opened.status,200,JSON.stringify(opened.value));
+       assert.equal((await post(page+'/prepare',{goal:first.goal})).status,202);
+       await wait(work,'prepared');await approveIssue(work);
+       return {work,page,prepared:(await workPage(work)).draft};
+     };
+     const startPrepared=({page,prepared}:Awaited<ReturnType<typeof openSameIssue>>)=>
+       post(page+'/start',{version:prepared.version,proposalSha256:prepared.preparation.proposalDigest,projectDevelopment:true});
+     let sibling:Awaited<ReturnType<typeof openSameIssue>>|undefined,otherVersion:typeof sibling;
+     let siblingFailure:any,siblingOriginal:any,siblingWire:Buffer|undefined;
+     if(correctionBoundary==='shared-issue-facts'){
+       sibling=await openSameIssue();
+       assert.equal(sibling.prepared.issue.bodySha256,originalDigest);
+       assert.equal((await startPrepared(sibling)).status,202);
+       siblingFailure=await until(()=>workPage(sibling!.work),d=>d.validationFailure?.eligible===true);
+       const siblingEntry=JSON.parse(await readFile(siblingFailure.draft.catalog.path,'utf8')).entries[0],reader=await QueueStore.open(siblingEntry.store);
+       try{siblingOriginal=reader.issueImplementations().state(siblingEntry.id,siblingFailure.draft.requestId);}
+       finally{reader.close();}
+       assert.notEqual(siblingOriginal.operation,prior.operation);
+       assert.notEqual(siblingOriginal.task,prior.task);
+       assert.notEqual(siblingOriginal.plan.workspace,prior.plan.workspace);
+       assert.equal(siblingOriginal.plan.request.issueReviewSha256,prior.plan.request.issueReviewSha256);
+       siblingWire=await readFile(join(siblingOriginal.validationFailure.nativeDirectory,'stdin.ndjson'));
+       correctionIssueEdit='\n- A separately reviewed version changes the key fallback expectation.';
+       otherVersion=await openSameIssue();
+       assert.notEqual(otherVersion.prepared.issue.bodySha256,originalDigest);
+       correctionIssueEdit='';
+     }
      const revise=await post(route+'/revise-issue',{issueBodySha256:originalDigest});
      assert.equal(revise.value.error,'project_issue_revision_rework_required');
      const before=await readFile(f.trace);
@@ -2504,6 +2535,47 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.deepEqual(restored.issueVersion,accepted.value.issueVersion);
      assert.equal(restored.draft.requestId,failed.draft.requestId);
      assert.deepEqual(await readFile(f.trace),before);
+     if(sibling&&otherVersion){
+       const siblingRead=await workPage(sibling.work),differentRead=await workPage(otherVersion.work);
+       assert.ok(!siblingRead.draft.issueFacts?.length);
+       assert.equal(siblingRead.draft.issue.body,originalBody);
+       assert.equal(differentRead.issueReview.approved,true);
+       assert.equal(differentRead.issueVersion??null,null);
+       const blockedVersion=await startPrepared(otherVersion);
+       assert.deepEqual([blockedVersion.status,blockedVersion.value.error],[503,'project_work_source_changed_prepare_again']);
+       const correct=()=>post(sibling!.page+'/correct-validation',{requestId:siblingFailure.draft.requestId});
+       correctionIssueEdit=appendix+'\n- The expected default is now an empty string.';
+       assert.equal((await correct()).status,202);
+       await until(()=>workPage(sibling!.work),value=>value.execution?.requests.some((r:any)=>
+         r.id===siblingFailure.draft.requestId&&r.reason==='implementation_issue_source_changed'&&!r.controllerActive));
+       assert.deepEqual(await readFile(f.trace),before);
+       correctionIssueEdit=appendix;
+       assert.equal((await correct()).status,202);
+       const resumed=await until(()=>workPage(sibling!.work),value=>value.execution?.requests.some((r:any)=>
+         r.id===siblingFailure.draft.requestId&&!r.controllerActive&&(r.status==='completed'||r.reason==='implementation_issue_source_changed')));
+       const request=resumed.execution.requests.find((r:any)=>r.id===siblingFailure.draft.requestId);
+       assert.equal(request.status,'completed','B must continue after A accepted the original facts: '+request.reason);
+       assert.deepEqual(siblingRead.issueVersion,accepted.value.issueVersion);
+       await wait(sibling.work,'delivered');
+       const siblingEntry=JSON.parse(await readFile(siblingFailure.draft.catalog.path,'utf8')).entries[0],reader=await QueueStore.open(siblingEntry.store);
+       try{
+         const done=reader.issueImplementations().state(siblingEntry.id,siblingFailure.draft.requestId);
+         assert.equal(done.operation,siblingOriginal.operation);assert.equal(done.task,siblingOriginal.task);
+         assert.equal(done.requestSha256,siblingOriginal.requestSha256);
+         assert.deepEqual(done.plan.request,siblingOriginal.plan.request);
+         assert.equal(done.result.tests.testPlanSha256,siblingOriginal.validationFailure.tests.testPlanSha256);
+         assert.equal(done.result.tests.passed,true);
+         const corrected=(await readFile(join(done.validationCorrection.nativeDirectory,'stdin.ndjson'),'utf8')).trim().split('\n')
+           .map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start');
+         assert.equal(corrected.length,1);
+         const payload=JSON.parse(corrected[0].params.input[0].text);
+         assert.deepEqual(payload.request,siblingOriginal.plan.request);
+         assert.deepEqual(payload.failedTests,siblingOriginal.validationFailure.tests);
+         t.diagnostic(JSON.stringify({factFrom:prior.operation,continuedOperation:done.operation,continuedTask:done.task,issue:originalDigest,
+           observedIssue:confirmed.bodySha256,refusedIssue:differentRead.draft.issue.bodySha256,originalInput:hash(siblingWire!)}));
+       }finally{reader.close();}
+       assert.deepEqual(await readFile(join(siblingOriginal.validationFailure.nativeDirectory,'stdin.ndjson')),siblingWire);
+     }
      assert.equal((await post(route+'/correct-validation',{requestId:failed.draft.requestId})).status,202);
      await wait(id,'delivered');
      const done=await detail(),readQueue=await QueueStore.open(entry.store);
@@ -2522,6 +2594,19 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal((await post(route+'/stop',{})).value.stopRequested,true);
      assert.equal((await post(route+'/accept-issue-facts',{bodySha256:hash(originalBody+correctionIssueEdit)})).value.error,'project_work_stopped');
      assert.deepEqual((await detail()).issueVersion,accepted.value.issueVersion);
+     if(sibling){
+       correctionIssueEdit=appendix;
+       const next=await post(sibling.page+'/check-issue-facts',{});
+       assert.equal(next.value.state,'awaiting_issue_update',JSON.stringify(next.value));
+       assert.equal(next.value.revision.beforeSha256,confirmed.bodySha256);
+       assert.equal(next.value.revision.fact.requestId,siblingFailure.draft.requestId);
+       correctionIssueEdit+=next.value.appendix;
+       const continued=await post(sibling.page+'/accept-issue-facts',{bodySha256:next.value.revision.bodySha256});
+       assert.equal(continued.status,200,JSON.stringify(continued.value));
+       assert.equal(continued.value.issueVersion.revisions.length,2);
+       assert.deepEqual(continued.value.issueVersion.revisions[0],accepted.value.issueVersion.revisions[0]);
+       assert.deepEqual((await detail()).issueVersion,continued.value.issueVersion);
+     }
      return;
    }
 

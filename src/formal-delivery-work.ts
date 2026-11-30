@@ -6,7 +6,7 @@ import type {FormalFrozenRequest} from './formal-review-host.js';
 import type {FormalProjectWork} from './formal-repair-inbox.js';
 import type {FormalCombinationBinding} from './project-work.js';
 import {ProjectWorkStore,type ProjectIssue,type ProjectWorkDraft} from './project-work-store.js';
-import {matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
+import {matchesWorkIssue,withSharedIssueFacts,workIssueFactView} from './project-issue-facts.js';
 import {hash} from './snapshot.js';
 import type {ProjectChatScope} from './project-chat.js';
 import {QueueStore} from './queue-store.js';
@@ -62,13 +62,19 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
   const current=version===draft&&!draft.stopRequested&&!original.stopped&&version.delivery?.status==='received'&&
     (workHead||registered)&&(exact.length>0||(!linked||registered)&&!links.some(link=>link.H===candidate.H));
   matches.push({work:{id:draft.id,account,repository:repositoryId,nodeId,target},version:version.version,workflowRevision,current,linked,combinations:refs,
-    ...(version===draft&&!draft.stopRequested&&!original.stopped&&draft.issueFacts?.length?{issueFacts:{issue:draft.issue,issueFacts:draft.issueFacts}}:{})});
+    ...(version===draft&&!draft.stopRequested&&!original.stopped?{issueFacts:{issue:draft.issue,issueFacts:draft.issueFacts}}:{})});
  }
  const linked=matches.filter(match=>match.linked),selected=linked.length?linked:matches;
  const current=selected.filter(match=>match.current);
  if(current.length>1||(!linked.length||!current.length)&&selected.length>1||new Set(selected.map(match=>match.work.id)).size>1)
   throw new Error('project_work_multiple_current_prs');
- return current[0]??selected[0]??null;
+ const original=current[0]??selected[0];
+ if(!original)return null;
+ if(original.issueFacts){
+  const {account,repository,nodeId}=original.work;
+  original.issueFacts=withSharedIssueFacts(original.issueFacts,drafts.filter(d=>d.account===account&&d.repositoryId===repository&&d.nodeId===nodeId).map(d=>d.draft));
+ }
+ return original;
 }
 
 /** Use the original reviewed requirements only after checking the freshly read
@@ -77,7 +83,7 @@ export function projectFormalIssue(configuration:FixedDeliveryFile|undefined,can
   basis:{number:number;bodySha256:string},observed:Pick<ProjectIssue,'number'|'url'|'body'>){
  if(!configuration||hash(observed.body)===basis.bodySha256)return {issue:observed};
  const work=ordinaryFormalWork(configuration,candidate,basis)?.issueFacts;
- if(!work||!matchesWorkIssue(work,observed))return {issue:observed};
+ if(!work?.issueFacts?.length||!matchesWorkIssue(work,observed))return {issue:observed};
  return {issue:{...observed,body:work.issue.body},issueVersion:workIssueFactView(work)};
 }
 
