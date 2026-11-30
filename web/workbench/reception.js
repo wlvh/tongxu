@@ -6,6 +6,8 @@ const receptionReason=value=>({
   formal_composition_review_candidate_changed:'原组审适用于另一份组合、验证或来源记录。',
   formal_composition_review_member_source_changed:'组合成员的来源或材料已变化，待核对。',
   formal_composition_review_requirements_changed:'组合采用的 Issue 正文已发生变化，待核对适用范围。',
+  formal_composition_review_exact_authority_required:'当前组合材料需要对应的本人确认。请重新准备，核回适用于这份材料的原决定。',
+  formal_composition_review_original_active_or_unknown:'原组审核仍在执行或效果待核。请继续核对原操作。',
   formal_delivery_composition_historical_member_requires_review:'同一 PR 的历史前缀仍缺适用依据，需要组合审核。',
   formal_delivery_source_unavailable:'组合的原成员来源不可读，待核对。',
   formal_delivery_composition_objects_unavailable:'受测组合的原 Git 对象不可读，待核对。',
@@ -26,11 +28,43 @@ function compositionReviewPanel(task){
   const panel=append(el('section',null,'collaboration'),el('h3','组合正式审核'),el('strong',compositionReviewLabel(review.state)));
   if(review.executionKind==='fixture')panel.append(el('p','明确协议样例','small'));
   if(review.reason)panel.append(el('p',receptionReason(review.reason),'small'));
-  const project=receptionProject();
+  const project=receptionProject(),epoch=gh.epoch;
   for(const report of review.reports){
-    const current=report.packet===task.currentPacket&&review.state!=='historical';
+    const current=report.packet===task.currentPacket&&!['historical','stopped'].includes(review.state);
     const button=el('button',current?'查看两席组审核原报告':'查看历史组审核原报告','outline');
     button.onclick=()=>openCompositionReviewReport(task,report,project);panel.append(button);
+  }
+  const entry=(state?.receptions||[]).find(e=>e.source===task.id&&e.packet===task.currentPacket&&e.review);
+  if(entry){
+    const {proposal,active,adopted,problem}=entry.review,base={expectedPacket:entry.packet};
+    const controls=el('div',null,'actions');
+    const action=(label,name,body,disabled=false)=>{
+      const button=el('button',label,'outline');
+      button.disabled=disabled||pendingReceptions.has(project+':'+entry.id);
+      button.onclick=()=>{if(!button.disabled&&epoch===gh.epoch)return receptionAction(entry,'review-'+name,project,body());};
+      controls.append(button);
+    };
+    if(problem)panel.append(el('p',receptionReason(problem),'small'));
+    if(active)panel.append(el('p','原组审请求正在办理。','small'));
+    if(review.operation&&['pending_or_unknown','stopped','needs_evidence','historical','pass'].includes(review.state)){
+      const original={...base,operation:review.operation};
+      if(!['stopped','pass','needs_evidence','historical'].includes(review.state))action('停止原组审','stop',()=>original);
+      if(review.state==='pending_or_unknown'||review.holdsTarget)action('继续核对原操作','resume',()=>original,active);
+    }
+    const canPrepare=['waiting','historical','stopped','needs_evidence','pass'].includes(review.state)&&!review.holdsTarget;
+    if(canPrepare){
+      if(!adopted)panel.append(el('p','请先核回当前范围的本人决定。','small'));
+      action(review.state==='pass'?'核对当前组审材料':'准备组合正式审核','prepare',()=>base,active||entry.investmentStopped||!adopted);
+    }
+    if(!review.operation&&proposal){
+      if(!proposal.applied){
+        const url=el('input');url.type='url';url.placeholder='本人确认评论链接';url.setAttribute('aria-label','本人确认评论链接');
+        panel.append(el('p','请由本人在已配置的治理 Issue 中留下这条确认。','small'),el('pre',proposal.comment),url);
+        action('核回本人确认','owner-apply',()=>({...base,proposalSha256:proposal.sha256,sourceUrl:url.value||''}),active||!adopted);
+      }
+      action('启动组合正式审核','start',()=>({...base,proposalSha256:proposal.sha256}),active||!adopted||!proposal.applied||entry.investmentStopped);
+    }
+    if(controls.children.length)panel.append(controls);
   }
   return panel;
 }
@@ -48,15 +82,15 @@ async function openCompositionReviewReport(task,report,project){
     $('report-original').hidden=false;
   }catch(error){if(nonce===reportNonce&&project===receptionProject())$('report-body').textContent=receptionReason(error.message);}
 }
-async function receptionAction(entry,action,expectedProject=receptionProject()){
+async function receptionAction(entry,action,expectedProject=receptionProject(),body=action==='start'?{expectedPacket:entry.packet}:{}){
   if(expectedProject!==receptionProject())return;
   const identity=expectedProject+':'+entry.id,epoch=gh.epoch,notify=projectNotifier(),current=()=>expectedProject===receptionProject()&&epoch===gh.epoch;if(pendingReceptions.has(identity))return;pendingReceptions.add(identity);render();
   let problem=null;
-  try{const response=await workspaceFetch('/api/reception/'+encodeURIComponent(entry.id)+'/'+action,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(action==='start'?{expectedPacket:entry.packet}:{}),cache:'no-store'}),value=await response.json();if(!response.ok)throw new Error(value.error||'reception_unavailable');}
+  try{const response=await workspaceFetch('/api/reception/'+encodeURIComponent(entry.id)+'/'+action,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'}),value=await response.json();if(!response.ok)throw new Error(value.error||'reception_unavailable');}
   catch(error){problem=receptionReason(error.message);}finally{pendingReceptions.delete(identity);if(current()){await refresh();if(problem)notify(problem);}}
 }
 function receptionPanel(task){
-  const entries=(state.receptions||[]).filter(e=>e.source===task.id);if(!entries.length)return null;
+  const entries=(state.receptions||[]).filter(e=>e.source===task.id&&e.receiverEnabled!==false);if(!entries.length)return null;
   const project=receptionProject(),panel=append(el('section',null,'collaboration'),el('h3','来源补查与独立技术接收'),el('p','先核来源，再按当前材料和准确授权进入既有接收。来源补查本身不启动模型；技术接收不等于正式 PR 审核或本人接受。','small'));
   for(const entry of entries){const current=entry.currentMaterialMatches!==false,phase=entry.phase==='returned'?(current?'当前材料已有独立技术判断':'旧判断属于历史材料，当前不适用'):entry.controllerActive?'正在处理原接收请求':entry.phase==='not_started'?'当前材料尚未接收':'原接收已登记或结果待核';
     panel.append(el('strong',entry.investmentStopped?'当前范围已停止新增投入，原接收继续保留。':phase),el('p',entry.executionKind==='fixture'?'明确模型协议样例；非真实模型验收。':'使用已配置的原生接收入口。','small'));if(entry.eventSource?.some(s=>s.current===false))panel.append(el('p','来源当前不可核对，或H/B/目标已变化；请重新补查，必要时固定并验证新候选。旧报告继续保留。','small'));if(entry.problem)panel.append(el('p',receptionReason(entry.problem),'small'));

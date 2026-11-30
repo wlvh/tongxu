@@ -325,6 +325,27 @@ test('the composition panel separates member evidence, a waiting group and its h
  assert.equal(p.fetchCalls.length,1);
 });
 
+test('composition review actions use only the selected task, packet and recorded owner confirmation',async()=>{
+ const p=await page();
+ p.run(`gh.selected={id:1,fullName:'fixture/repo1'};render=()=>{};refresh=async()=>{};
+   globalThis.task={id:'group',title:'Group',currentPacket:3,compositionReview:{state:'waiting',reports:[]}};
+   state={tasks:[task],receptions:[{id:'other',source:'member',packet:3,review:{adopted:true}},
+     {id:'group-review',source:'group',packet:3,review:{adopted:true,proposal:{sha256:'fixed',applied:false,comment:'Owner confirmation'}}}]};`);
+ const button=(name:string)=>p.run(`compositionReviewPanel(task).children.flatMap(n=>n.children).find(b=>b.tag==='button'&&b.textContent===${JSON.stringify(name)})`);
+ assert.equal(button('启动组合正式审核').disabled,true);
+ const waiting=button('准备组合正式审核'),pending=waiting.onclick();
+ assert.equal(p.fetchCalls[0]!.path,'/api/reception/group-review/review-prepare');
+ assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{expectedPacket:3});
+ p.fetchCalls[0]!.resolve({ok:true,json:async()=>({})});await pending;
+ p.run('state.receptions[1].review.proposal.applied=true');
+ const start=button('启动组合正式审核');assert.equal(start.disabled,false);
+ p.run("task.compositionReview={state:'pass',operation:'original',reports:[]}");
+ assert.equal(button('核对当前组审材料').disabled,false);
+ p.run("gh.selected={id:2,fullName:'fixture/repo2'}");await start.onclick();
+ assert.equal(p.fetchCalls.length,1);
+ p.run('state.receptions[1].packet=4');assert.equal(button('启动组合正式审核'),undefined);
+});
+
 for(const action of ['check','start'])for(const networkFailure of [false,true])test('reception '+action+' '+(networkFailure?'network':'HTTP')+' failure remains visible after its actual refresh',async()=>{
  const p=await page();p.run("gh.selected={id:1,fullName:'fixture/repo1'};view='tasks';state={tasks:[]};render=()=>{};globalThis.entry={id:'receive-current',packet:2}");
  const pending=p.run(`receptionAction(entry,'${action}')`);

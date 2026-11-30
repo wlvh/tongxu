@@ -1,4 +1,5 @@
 import {ReceptionControls} from './reception-controls.js';
+import type {CompositionReviewAction} from './composition-review-controls.js';
 import {sameFormalPR,type FormalDeliveryContext,type FormalPRIdentity} from './formal-delivery-context.js';
 import {assertOrdinaryFormalWork,ordinaryFormalWork,storedDeliveryWork} from './formal-delivery-work.js';
 import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject,type ResolveFormalWork} from './formal-review-controls.js';
@@ -254,7 +255,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const formal=plan.formalReview?await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,p.sources,selectedSources,dependencies?.formalSourceReader,verify,project,readPreferences,readInbox,
       scope&&p.projectWork?async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement):undefined,
       scope&&p.projectWork?async (...args)=>(await openProjectWork()).recoverFormalCombination(scope,...args):undefined,p.projectWork):null;
-    const receptions=plan.receptionControls?await ReceptionControls.load(plan.receptionControls.path,plan.receptionControls.sha256,p.sources,selectedSources,readPreferences,formal??undefined):null;
+    const receptions=plan.receptionControls?await ReceptionControls.load(plan.receptionControls.path,plan.receptionControls.sha256,p.sources,selectedSources,readPreferences,formal??undefined,
+      verify,()=>{if(scope)github!.assertSelection(scope);},scope?.repository.id):null;
     return {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions};
   };
   type Local=Awaited<ReturnType<typeof loadLocal>>;
@@ -689,7 +691,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const owned=await locals.get(github?'project:'+repository:'legacy')?.value,formal=owned?.formal??await FormalReviewControls.load(p.formalReview.path,p.formalReview.sha256,p.sources);
         json(res,200,await formal.stop(formalStop[1]!,body.operation,github?{account,repository}:undefined,legacyProject));return;
       }
-      const selection=github?await github.confirmSelection(Number(req.headers['x-tongxu-account']),Number(req.headers['x-tongxu-project'])):null;
+      const receptionAction=/^\/api\/reception\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/(check|start|review-prepare|review-owner-apply|review-start|review-resume|review-stop)$/.exec(url.pathname);
+      const localGroupStop=req.method==='POST'&&receptionAction?.[2]==='review-stop';
+      const accountId=Number(req.headers['x-tongxu-account']),projectId=Number(req.headers['x-tongxu-project']);
+      const selection=github?(localGroupStop?github.selection(accountId,projectId):await github.confirmSelection(accountId,projectId)):null;
       const withAI=<T>(fn:()=>T)=>ai&&selection?withAIPreferences(ai.snapshot(selection),fn):fn();
       if(url.pathname.startsWith('/api/project-work')){
         if(!selection)throw new Error('project_work_requires_project');
@@ -964,15 +969,23 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const overallBaseline=/^\/api\/overall-baseline\/([a-z0-9-]{1,64})\/prepare$/.exec(url.pathname);
         const retrospective=/^\/api\/overall-review\/([a-z0-9-]{1,64})\/(prepare|run|reconcile|close-unstarted)$/.exec(url.pathname);
         const queueAction=/^\/api\/queue-action\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/run$/.exec(url.pathname);
-        const receptionAction=/^\/api\/reception\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/(check|start)$/.exec(url.pathname);
         const returnAction=/^\/api\/return-work\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(start|reconcile|close-unstarted)$/.exec(url.pathname);
         const secretaryAction=/^\/api\/secretary\/([a-z0-9-]{1,64})\/(ask|close-unstarted)$/.exec(url.pathname);
         if(req.method!=='POST'||!(controls&&(action||scope)||deliveryControls?.writable&&(delivery||batchPreparation)||deliveryExecution&&deliveryWork||ownerControls&&owner||scopeFollowups&&followup||organization&&arrangement||overall&&(retrospective||overallBaseline)||queueActions&&queueAction||secretary&&secretaryAction||returns&&returnAction||receptions&&receptionAction)){json(res,405,{error:'task_control_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){const bytes=Buffer.from(chunk);size+=bytes.length;if(size>(owner||followup||batchPreparation||deliveryWork?98304:delivery||secretaryAction?16384:1024)){json(res,413,{error:'task_control_body_limit'});return;}chunks.push(bytes);}
         let body:any;try{body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));}catch{json(res,400,{error:'task_control_invalid_json'});return;}
-        if(selection){await github!.confirmSelection(selection.account.id,selection.repository.id);github!.assertSelection(selection);}
-        if(receptionAction){if(receptionAction[2]==='check'){if(!exactKeys(body,[]))throw new Error('reception_request_invalid');json(res,200,await receptions!.check(receptionAction[1]!));}else json(res,202,await receptions!.begin(receptionAction[1]!,body));return;}
+        if(selection){if(!localGroupStop)await github!.confirmSelection(selection.account.id,selection.repository.id);github!.assertSelection(selection);}
+        if(receptionAction){
+          const id=receptionAction[1]!,requested=receptionAction[2]!;
+          if(requested==='check'){if(!exactKeys(body,[]))throw new Error('reception_request_invalid');json(res,200,await receptions!.check(id));}
+          else if(requested==='start')json(res,202,await receptions!.begin(id,body));
+          else{
+            const reviewAction=requested.slice('review-'.length) as CompositionReviewAction;
+            json(res,reviewAction==='start'||reviewAction==='resume'?202:200,await receptions!.review(id,reviewAction,body));
+          }
+          return;
+        }
         if(returnAction){json(res,202,await withAI(()=>returns!.begin(returnAction[1]!,returnAction[2]!,body)));return;}
         if(secretaryAction){if(secretaryAction[2]==='ask')json(res,202,await withAI(()=>secretary!.begin(secretaryAction[1]!,body)));else{if(!exactKeys(body,['requestId']))throw new Error('secretary_question_invalid');json(res,200,await secretary!.closeUnstarted(secretaryAction[1]!,body.requestId));}return;}
         if(queueAction){if(!exactKeys(body,['requestId']))throw new Error('event_control_request_id_invalid');json(res,200,await queueActions!.execute(queueAction[1]!,body.requestId));return;}

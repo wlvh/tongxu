@@ -53,15 +53,16 @@ export class OwnerControls{
       });
     }finally{q.close();}
   }
-  async apply(id:string,body:any){
+  async apply(id:string,body:any,assertCurrent?:(queue:QueueStore)=>void){
     if(!exactKeys(body,['proposalSha256','sourceUrl'])||!isAuthorityDigest(body.proposalSha256)||typeof body.sourceUrl!=='string')throw new Error('owner_control_source_invalid');
     const s=this.source(id),state=await QueueStore.observeOwnerTask(s.store,s.item),request=state.requests.find(r=>r.proposalSha256===body.proposalSha256);if(!request)throw new Error('owner_control_proposal_outside_task');
     const prefix=`https://github.com/${state.repository}/issues/${state.issue}#issuecomment-`;if(!body.sourceUrl.startsWith(prefix)||!/^[1-9]\d*$/.test(body.sourceUrl.slice(prefix.length)))throw new Error('owner_control_exact_source_url_required');const commentId=Number(body.sourceUrl.slice(prefix.length));if(!Number.isSafeInteger(commentId))throw new Error('owner_control_source_invalid');
     const q=await QueueStore.open(s.store);try{const a=q.authority(),{profile}=a.configuration();
-      if(request.applied){const original=a.inspectRecordedDecision(body.proposalSha256);if(original.source.commentId!==commentId)throw new Error('owner_decision_source_is_fixed');return {duplicate:true,originalDecisionRecorded:true,externalStateRechecked:false};}
+      if(request.applied){assertCurrent?.(q);const original=a.inspectRecordedDecision(body.proposalSha256);if(original.source.commentId!==commentId)throw new Error('owner_decision_source_is_fixed');return {duplicate:true,originalDecisionRecorded:true,externalStateRechecked:false};}
       const root=join(s.store,'workbench-owner-sources');await mkdir(root,{recursive:true,mode:0o700});const observation=await readOwnerSource(profile,body.proposalSha256,commentId,join(root,randomUUID())),dependencies:OwnerObservation[]=[];
       if(request.proposal.kind==='accept_baseline')for(const ref of a.sourceRequests(request.proposal.adoption))dependencies.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,randomUUID())));
       return q.withOwnerTask(s.item,state.scopeId,state.target,records=>{
+        assertCurrent?.(q);
         const latest=records.forScope(state.scopeId,{item:s.item,target:state.target});
         if(!latest.requests.some(r=>r.proposalSha256===body.proposalSha256))throw new Error('owner_control_proposal_outside_task');
         const prepared=records.proposal(body.proposalSha256),p=prepared.proposal;

@@ -258,11 +258,26 @@ export class QueueStore {
       }
       const status={state,reason,executionKind:saved?.record.executionKind,holdsTarget:saved?.holdsTarget??false,
         sourceFreshness:'recorded_only_recheck_before_use' as const};
-      if(!operation)return {...status,packet:current,reports};
+      if(!operation)return {...status,packet:current,operation:saved?.record.operation??null,reports};
       const {record,result}=saved!;
       return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
         originalsVerified,workSha256:record.workSha256,result};
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  static async observeCompositionReviewOwner(directory:string,item:string,prefix:string){
+    const q=await this.connect(directory,true);
+    try{q.db.exec('BEGIN');return q.compositionReviewOwner(item,prefix);}
+    finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  compositionReviewOwner(item:string,prefix:string){
+    const read=()=>{
+      const selected=this.authorityItem(item),authority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id));
+      const owner=authority.forScope(selected.context.scope.id,{item,target:selected.candidate.targetRef});
+      const requests=owner.requests.filter(request=>request.proposal.kind==='confirm_action'&&
+        request.proposal.performerRole==='background'&&authority.proposal(request.proposalSha256).requestId.startsWith(prefix));
+      return {requests,adoption:owner.currentAdoption};
+    };
+    return this.db.isTransaction?read():this.transaction(read);
   }
   static async observeTaskEventSource(directory:string,itemId:string){
     const q=await this.connect(directory,true);

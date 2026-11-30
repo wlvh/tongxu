@@ -47,6 +47,13 @@ async function readCompositionIssue(source:CompositionReviewSource,c:Composition
   return {number:issue.number,body:issue.body,bodySha256:ref.bodySha256,url:issue.url};
 }
 
+export async function observeCompositionReviewIssue(q:QueueStore,basis:CompositionReviewBasis,number:number){
+  const first=basis.sources[0]!,c=basis.composition.subject.members[first.index]!.candidate;
+  const issue=await readFormalIssue(first.profile,{repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},number,
+    join(q.directory,'composition-review-issue-'+randomUUID()));
+  return {number,bodySha256:hash(issue.body)};
+}
+
 /** The synthetic merge head never participates in a remote member read. */
 export async function readCompositionMembers(directory:string,composition:Composition,sources:CompositionReviewSource[],checks?:Array<()=>void>){
   await privateDirectory(directory,true);
@@ -215,21 +222,33 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
   });
 }
 
-export async function runCompositionReview(q:QueueStore,plan:CompositionReviewPlan){
+type WorkbenchReviewGate={refresh:()=>Promise<void>;admit:()=>void;checkBasis:(basis:CompositionReviewBasis)=>void};
+
+export async function reconcileCompositionReview(q:QueueStore,record:CompositionReviewRecord){
+  return withCompositionReviewLock(q,record.plan.packet,()=>{
+    const saved=q.compositionReviewState(record.plan.item,record.plan.packet);
+    if(saved?.record.operation!==record.operation)throw new Error('formal_composition_review_original_required');
+    return recoverCompositionReview(q,saved).then(result=>result??publicCompositionReview(saved));
+  });
+}
+
+export async function runCompositionReview(q:QueueStore,plan:CompositionReviewPlan,gate?:WorkbenchReviewGate){
   if(!plan.authorization)throw new Error('formal_composition_review_exact_authority_required');
   if(q.directory!==plan.store)throw new Error('formal_composition_review_candidate_changed');
   const authorization=plan.authorization;
-  return withCompositionReviewLock(q,plan.packet,()=>runOriginalCompositionReview(q,plan,authorization));
+  return withCompositionReviewLock(q,plan.packet,()=>runOriginalCompositionReview(q,plan,authorization,gate));
 }
 
-async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewPlan,authorization:string){
+async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewPlan,authorization:string,gate?:WorkbenchReviewGate){
   const previous=q.compositionReviewState(plan.item,plan.packet);
   if(previous&&canonical(previous.record.plan)!==canonical(plan))throw new Error('formal_composition_review_original_is_fixed');
   if(previous){
     const recovered=await recoverCompositionReview(q,previous);
     if(recovered)return recovered;
   }
+  await gate?.refresh();
   const {config,executionKind,basis,material,sourceSha256,memberWorkSha256,workSha256,workflowPackageSha256,executables,action}=await prepareCompositionReview(q,plan);
+  gate?.checkBasis(basis);
   if(previous&&(previous.record.workSha256!==workSha256||previous.record.sourceSha256!==sourceSha256))
     throw new Error('formal_composition_review_original_is_fixed');
   const authority=q.authority(),profile=authority.configuration().profile;
@@ -242,6 +261,7 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     return observations;
   };
   let observations=await observeOwner();
+  gate?.admit();
   const begun=q.begin(plan.item,'formal-composition-review');
   if(!begun.operation)throw new Error(begun.blocked?.[0]??'formal_composition_review_shadow_evaluation_required');
   if(!begun.duplicate)q.evaluate(begun.operation);
@@ -255,6 +275,7 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
   const stores=compositionSourceStores(basis.sources);
   let sourceChecks:Array<()=>void>=[];
   const checkOriginal=()=>{
+    gate?.admit();
     fixedConfig(plan);
     for(const executable of executables)assertExternalExecutable(executable);
     assertCompositionGit(basis.git,basis.composition);
@@ -268,10 +289,12 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
   }
   let captureStarted=false;
   const verify=async()=>{
+    await gate?.refresh();
     if(q.compositionReviewState(plan.item,plan.packet)?.stopped)throw new Error('formal_composition_review_stopped_or_unresolved');
     observations=await observeOwner();
     for(const ref of resources)await resourceAction(q.directory,resourceRequestHash(ref),'lookup',ref.role);
     const latest=sameBasis(q,record);
+    gate?.checkBasis(latest);
     const checks:Array<()=>void>=[];
     if(canonical(await refreshSources(q,plan,latest,checks))!==canonical({issue:material.issue,members:material.orderedComposition!.sources}))
       throw new Error('formal_composition_review_requirements_changed');
@@ -279,6 +302,7 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     if(!captureStarted){q.beginCompositionReviewCapture(record);captureStarted=true;}
   };
   const admit=()=>{
+    gate?.admit();
     if(q.compositionReviewState(plan.item,plan.packet)?.stopped)throw new Error('formal_composition_review_stopped_or_unresolved');
   };
   await runProjectIssueReview(record.directory,material,plan.peer,config,verify,admit,()=>{},()=>{},basis.git.objects,
