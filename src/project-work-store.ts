@@ -23,7 +23,7 @@ export type ProjectIssue={number:number;title:string;body:string;url:string;defa
 type WorkPreparation={verification?:DockerConfig;preparationVersion?:number;issueReviewRequired?:boolean;workflowPrompt?:CodingWorkflowPrompt;
   workflowActive?:true;workflowProblem?:string;directory:string;H:string;repositoryPath:string;inputSha256:string;proposal?:WorkProposal;
   captureSha256?:string;pid?:number;observedAt?:string;registeredDevelopment?:ProjectDevelopment;registeredValidation?:RegisteredWorkValidation};
-export type ProjectWorkDraft={id:string;issue:ProjectIssue&{bodySha256:string};conversationId:string;goal:string;workflowRevision?:string;draftGoal?:string;issueReviewRequired?:true;issueReviewGoal?:string;issueReviewSourceWork?:string;issueRevisions?:IssueRevisionContext[];issueFacts?:IssueFactRevision[];createdAt:string;updatedAt:string;revision:number;version:number;requestId:string;stage:string;problem:string|null;stopRequested?:boolean;projectDevelopment?:true;currentCheck?:CurrentCheckRef;checking?:{directory:string;implementationAI?:import('./implementation-ai.js').ImplementationAI};restart?:{predecessor:{version:number;source:string;requestId:string;operation:string;requestSha256:string;planSha256:string;failureSha256:string;failureKind?:'ended_readonly_timeout'|typeof import('./implementation-rejected-edit.js').rejectedEditKind;project?:{store:string;adoption:string;delegation:string}};successor:{version:number;requestId:string}};preparation?:WorkPreparation;catalog?:{path:string;sha256:string};source?:string;delivery?:{H:string;requestId?:string;previous:string|null;branch:string;workspace:string;status:'pending'|'received';problem:string|null};prior?:Array<Pick<ProjectWorkDraft,'version'|'requestId'|'source'|'catalog'|'preparation'|'delivery'|'issueFacts'>&{issue?:ProjectWorkDraft['issue']}>;events:Array<{at:string;kind:string;detail:string}>};
+export type ProjectWorkDraft={id:string;issue:ProjectIssue&{bodySha256:string};conversationId:string;goal:string;workflowRevision?:string;draftGoal?:string;issueReviewRequired?:true;issueReviewGoal?:string;issueReviewSourceWork?:string;issueRevisions?:IssueRevisionContext[];issueFacts?:IssueFactRevision[];createdAt:string;updatedAt:string;revision:number;version:number;requestId:string;stage:string;problem:string|null;stopRequested?:boolean;projectDevelopment?:true;currentCheck?:CurrentCheckRef;checking?:{directory:string;implementationAI?:import('./implementation-ai.js').ImplementationAI};restart?:{predecessor:{version:number;source:string;requestId:string;operation:string;requestSha256:string;planSha256:string;failureSha256:string;failureKind?:'ended_readonly_timeout'|typeof import('./implementation-rejected-edit.js').rejectedEditKind;project?:{store:string;adoption:string;delegation:string}};successor:{version:number;requestId:string}};preparation?:WorkPreparation;catalog?:{path:string;sha256:string};source?:string;sourceStore?:string;delivery?:{H:string;requestId?:string;previous:string|null;branch:string;workspace:string;status:'pending'|'received';problem:string|null};prior?:Array<Pick<ProjectWorkDraft,'version'|'requestId'|'source'|'sourceStore'|'catalog'|'preparation'|'delivery'|'issueFacts'>&{issue?:ProjectWorkDraft['issue']}>;events:Array<{at:string;kind:string;detail:string}>};
 export const workProjectKey=(scope:ProjectChatScope)=>canonical([scope.account.id,scope.repository.id,scope.repository.nodeId,scope.repository.fullName.toLowerCase()]);
 export type ProjectDevelopment={work:string;version:number;issue:number;expiresAt:string;approval?:{adoption:string;delegation:string}};
 /** Only preparation/settings and references live here. Execution, authority,
@@ -69,7 +69,10 @@ export class ProjectWorkStore{
       throw new Error('formal_delivery_current_work_source_required');
     const db=new DatabaseSync(path,{readOnly:true});
     try{
+      db.exec('BEGIN');
       const canReadRefs=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_refs'").get();
+      const development=db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='development'").get()
+        ?db.prepare('SELECT body FROM development WHERE project=?'):undefined;
       const rows=db.prepare(`SELECT id,project,body FROM drafts WHERE json_extract(project,'$[3]')=?
         AND (issue=? OR json_extract(body,'$.delivery.H')=? OR EXISTS
           (SELECT 1 FROM json_each(json_extract(body,'$.prior')) w WHERE json_extract(w.value,'$.delivery.H')=?)
@@ -82,7 +85,9 @@ export class ProjectWorkStore{
             if(hash(row.body as string)!==row.sha256)throw new Error('formal_original_project_work_changed');
             return JSON.parse(row.body as string) as FormalCombinationBinding;
           }):[];
-        return {account,repositoryId,nodeId,draft:JSON.parse(body as string) as ProjectWorkDraft,combinations};
+        const grant=development?.get(project as string);
+        return {root,account,repositoryId,nodeId,draft:JSON.parse(body as string) as ProjectWorkDraft,combinations,
+          development:grant?JSON.parse(grant.body as string) as ProjectDevelopment:undefined};
       });
     }finally{db.close();}
   }

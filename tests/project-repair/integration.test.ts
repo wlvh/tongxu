@@ -516,6 +516,7 @@ test('normal preparation freezes a switched workflow for new work and retains pr
 test('normal linked work keeps its adopted workflow through draft history and a legacy formal directory',t=>firstUseProjectWork(t,'workflow-adoption-binding'));
 test('both ordinary review pages bind the same work and gate reception and merge in a legacy formal directory',t=>firstUseProjectWork(t,'ordinary-delivery-binding'));
 test('both formal review pages and an independent receiver use the accepted factual Issue version',t=>firstUseProjectWork(t,'ordinary-factual-revision'));
+test('both formal review entries and reception follow the exact linked work past unrelated history',t=>firstUseProjectWork(t,'ordinary-historical-directory'));
 test('normal project work reuses reviewed validation and starts after a separate preparation interruption',t=>firstUseProjectWork(t,'project-new-file-registered-validation'));
 test('first reviewed Issues run linked or project validation with one engineering owner each',t=>firstUseProjectWork(t,'project-new-file-first-validation'));
 test('first reviewed TypeScript work waits for its registered environment and builds the actual tested candidate',async t=>{

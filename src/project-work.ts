@@ -82,8 +82,8 @@ export class ProjectWork{
   private active=new Map<string,Job>();private explanations=new Map<string,Job>();private issueProposals=new Map<string,Job>();private issueReviews=new Map<string,Job>();private receiving=new Map<string,Promise<unknown>>();private accepting=true;
   private readWorkflow?:typeof readCodingWorkflowRevision;
   private supplementReads=new Map<string,ReturnType<typeof readReviewedSupplement>>();
-  private constructor(private config:ProjectWorkConfiguration,private store:ProjectWorkStore,private readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,private verify:(scope:ProjectChatScope)=>Promise<void>,private controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,private workflowRevision?:(scope:ProjectChatScope)=>string|undefined,private assertIntegrationTarget?:AssertIntegrationTarget,private readOnly=false,private sharedSource?:{root:string;formalMember?:SharedMemberLookup}){}
-  static async open(reference:{path:string;sha256:string},readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,verify:(scope:ProjectChatScope)=>Promise<void>,controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,workflowRevision?:(scope:ProjectChatScope)=>string|undefined,assertIntegrationTarget?:AssertIntegrationTarget,readOnly=false,sharedSource?:{root:string;formalMember?:SharedMemberLookup}){
+  private constructor(private config:ProjectWorkConfiguration,private store:ProjectWorkStore,private readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,private verify:(scope:ProjectChatScope)=>Promise<void>,private controls:(scope:ProjectChatScope,source?:string)=>Promise<IssueImplementationControls>,private workflowRevision?:(scope:ProjectChatScope)=>string|undefined,private assertIntegrationTarget?:AssertIntegrationTarget,private readOnly=false,private sharedSource?:{root:string;formalMember?:SharedMemberLookup}){}
+  static async open(reference:{path:string;sha256:string},readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,verify:(scope:ProjectChatScope)=>Promise<void>,controls:(scope:ProjectChatScope,source?:string)=>Promise<IssueImplementationControls>,workflowRevision?:(scope:ProjectChatScope)=>string|undefined,assertIntegrationTarget?:AssertIntegrationTarget,readOnly=false,sharedSource?:{root:string;formalMember?:SharedMemberLookup}){
     const bytes=await regular(reference.path,128*1024);if(hash(bytes)!==reference.sha256)throw new Error('project_work_configuration_changed');const c=JSON.parse(bytes.toString()) as ProjectWorkConfiguration;
     if(!exactKeys(c,['root','executor','verification','owner',...(c.preparationTimeoutMs!==undefined?['preparationTimeoutMs']:[]),...(c.projectTests!==undefined?['projectTests']:[])])||typeof c.root!=='string'||resolve(c.root)!==c.root||!exactKeys(c.executor,['path','sha256'])||resolve(c.executor.path)!==c.executor.path||!isAuthorityDigest(c.executor.sha256))throw new Error('project_work_configuration_invalid');
     if(c.projectTests!==undefined&&(!Array.isArray(c.projectTests)||c.projectTests.length>32||c.projectTests.some(r=>
@@ -417,7 +417,9 @@ export class ProjectWork{
     return {path,bytes,sha256:hash(bytes)};
   }
   async emptyCatalog(){const {path,bytes,sha256}=this.emptyCatalogReference();await writeFixed(path,bytes);return {path,sha256};}
-  catalogs(scope:ProjectChatScope){return this.store.list(scope).flatMap(d=>[...(d as Row).prior??[],d].flatMap(v=>v.catalog?[v.catalog]:[])) as Array<{path:string;sha256:string}>;}
+  catalogs(scope:ProjectChatScope,source?:string){
+    return this.store.list(scope).flatMap(d=>[...d.prior??[],d].flatMap(v=>v.catalog&&(source===undefined||v.source===source)?[v.catalog]:[]));
+  }
   currentSources(scope:ProjectChatScope){return new Set(this.store.list(scope).flatMap(d=>d.source&&!d.stopRequested?[d.source]:[]));}
   private save(scope:ProjectChatScope,d:ProjectWorkDraft,kind:string,detail:string){d.events.push({at:now(),kind,detail});if(d.events.length>256)throw new Error('project_work_history_limit');return this.store.save(scope,d,d.revision);}
   private issueDraftRoot(scope:ProjectChatScope){
@@ -965,15 +967,21 @@ export class ProjectWork{
   }
   async state(scope:ProjectChatScope){
     const works=[];for(const d of this.store.list(scope))works.push(await this.recover(scope,d));
-    const entries=works.some(d=>d.catalog)?await(await this.controls(scope)).state():[];
+    const entries=await Promise.all(works.map(async work=>{
+      if(!work.catalog||!work.source)return {requests:[]};
+      try{
+        const state=await(await this.controls(scope,work.source)).state(work.source);
+        return {requests:state.find(entry=>entry.id===work.source)?.requests??[]};
+      }catch(error){return {requests:[],problem:problem(error)};}
+    }));
     const development=this.activeDevelopment(scope);
-    return {available:true,settings:this.store.settings(scope),issueProposal:await this.issueDraftState(scope),issueDraftAvailable:!!this.selectedWorkflow(scope),development:development&&{issue:development.issue,expiresAt:development.expiresAt},works:works.map(d=>{
-      const requests=entries.find(e=>e.id===d.source)?.requests??[],root=requests.find(r=>r.id===d.requestId);
+    return {available:true,settings:this.store.settings(scope),issueProposal:await this.issueDraftState(scope),issueDraftAvailable:!!this.selectedWorkflow(scope),development:development&&{issue:development.issue,expiresAt:development.expiresAt},works:works.map((d,index)=>{
+      const {requests,problem:sourceProblem}=entries[index]!,root=requests.find(r=>r.id===d.requestId);
       const execution=d.projectDevelopment&&root?requests.findLast(r=>r.logicalOwner===root.task&&r.status!=='cancelled_unstarted'):root;
       const material=this.requiresIssueReview(scope,d)?this.issueReviewMaterial(scope,d):null;
       const path=material&&this.issueReviewPath(material);
       const review=material&&path&&(this.issueReviews.get(path)??[path,this.issueReviewPath(material,'fixture'),this.issueReviewPath(material,'native_capture')].map(p=>this.issueReviews.get(p+'-revision')).find(Boolean));
-      return {id:d.id,issue:{number:d.issue.number,title:d.issue.title,url:d.issue.url},conversationId:d.conversationId,version:d.version,stage:d.stage,problem:d.problem,hasImplementation:!!d.catalog,stopRequested:!!d.stopRequested,delivery:d.delivery,createdAt:d.createdAt,updatedAt:d.updatedAt,active:this.active.has(d.id),issueReviewActive:!!review,ownsIssueReview:!!review&&review.ownerWork===d.id,execution:execution??null};
+      return {id:d.id,issue:{number:d.issue.number,title:d.issue.title,url:d.issue.url},conversationId:d.conversationId,version:d.version,stage:d.stage,problem:sourceProblem??d.problem,hasImplementation:!!d.catalog,stopRequested:!!d.stopRequested,delivery:d.delivery,createdAt:d.createdAt,updatedAt:d.updatedAt,active:this.active.has(d.id),issueReviewActive:!!review,ownsIssueReview:!!review&&review.ownerWork===d.id,execution:execution??null};
     }),supported:'Registered Docker Node validation; separate result branch; no automatic merge',newModelInputs:0};
   }
   async detail(scope:ProjectChatScope,id:string){
@@ -1009,7 +1017,7 @@ export class ProjectWork{
     const history=[];for(const previous of draft.prior??[]){const old={...draft,...previous,issueFacts:previous.issueFacts};history.push({version:previous.version,delivery:previous.delivery,issueVersion:workIssueFactView(old),execution:previous.catalog?await this.implementationState(scope,old):null,preparationDiagnostic:await diagnostic(old)});}
     let validationFailure=null,validationRecovery=null;
     if(draft.catalog&&draft.source&&result?.requests.length){
-      const controls=await this.controls(scope),request=await controls.validationRequest(draft.source,draft.requestId);
+      const controls=await this.controls(scope,draft.source),request=await controls.validationRequest(draft.source,draft.requestId);
       validationFailure=await controls.validationState(draft.source,request);
       if(!validationFailure)validationRecovery=await controls.validationRecovery(draft.source,request);
       if(validationFailure||validationRecovery){
@@ -1084,7 +1092,7 @@ export class ProjectWork{
         :await this.readExplanation(factWork,explanationHead,explanationTarget,clarification,directCriteria)}:{}),
       preparationDiagnostic:await diagnostic(draft),validationFailure,validationRecovery,
       firstInputContinuation:draft.source&&resultStatus.latest?{requestId:resultStatus.latest.requestId,
-        ...await(await this.controls(scope)).firstInputContinuation(draft.source,resultStatus.latest.requestId)}:null,newModelInputs:0};
+        ...await(await this.controls(scope,draft.source)).firstInputContinuation(draft.source,resultStatus.latest.requestId)}:null,newModelInputs:0};
   }
   private integrationCriteria(result:Awaited<ReturnType<ProjectWork['implementationState']>>|null,requestId?:string){
     const report=result?.reports.find(row=>row.id===requestId);
@@ -1125,7 +1133,7 @@ export class ProjectWork{
     const {draft,formalCriteria}=work,H=draft.delivery?.H;
     if(!work.resultStatus.current||!draft.source||!H||!formalCriteria)return [];
     const producers=work.execution?.reports.filter(row=>row.status==='completed'&&row.H1===H).map(row=>row.id)??[];
-    return (await this.controls(scope)).formalCandidateLinks(draft.source,[formalCriteria.requestId,...producers],H);
+    return (await this.controls(scope,draft.source)).formalCandidateLinks(draft.source,[formalCriteria.requestId,...producers],H);
   }
   storedDeliveryScope(work:FormalProjectWork,repository:string){
     const scope=this.store.cleanupScope(work.account,work.repository,work.id);
@@ -1134,7 +1142,7 @@ export class ProjectWork{
     return {...scope,repository:{...scope.repository,fullName:repository}};
   }
   async storedDeliveryCheckpoint(scope:ProjectChatScope,work:FormalProjectWork,binding:FormalCombinationBinding):Promise<(()=>void)&{test?:FormalWorkTest}>{
-    const draft=this.store.get(scope,work.id),controls=await this.controls(scope);
+    const draft=this.store.get(scope,work.id),controls=await this.controls(scope,work.target.source);
     if(binding.workId!==work.id||draft.source!==work.target.source||draft.requestId!==work.target.requestId||
        !await controls.matchesOriginalTarget(work.target))
       throw new Error('formal_original_project_work_changed');
@@ -1159,8 +1167,8 @@ export class ProjectWork{
        candidate.repository!==scope.repository.fullName||d.issue.number!==issue.number||d.issue.url!==issue.url||
        d.issue.bodySha256!==hash(issue.body)||d.source!==work.target.source||d.requestId!==work.target.requestId||
        delivery?.status!=='received'||!H0)throw new Error('formal_original_project_work_changed');
-    const controls=await this.controls(scope);
-    if(!(await controls.supplementTargets()).some(({title:_,...target})=>canonical(target)===canonical(work.target)))
+    const controls=await this.controls(scope,work.target.source);
+    if(!await controls.matchesOriginalTarget(work.target))
       throw new Error('formal_original_project_work_changed');
     const source={repository:candidate.repository,H0,H:delivery.H,B:candidate.B,target:candidate.target};
     if(delivery.H===candidate.H){
@@ -1192,8 +1200,9 @@ export class ProjectWork{
          scope.repository.fullName!==source.repository)throw new Error('formal_original_project_work_changed');
       return d;
     };
-    const d=work(),controls=await this.controls(scope);
+    const d=work();
     if(!d.source)throw new Error('formal_original_project_work_changed');
+    const controls=await this.controls(scope,d.source);
     const draftCheckpoint=this.store.deliveryCheckpoint(scope,workId),checkpoint=controls.formalCriteriaCheckpoint(d.source);
     const directory=this.integrationDirectory(d,source),equivalent=kind==='direct'&&source.B!==source.H0;
     if(equivalent&&!integration)throw new Error('project_work_integration_review_evidence_required');
@@ -1403,7 +1412,7 @@ export class ProjectWork{
       const source:FixedRepository={path:repositoryPath,H,repository:scope.repository.fullName};
       await ensureWorkCommit(source,workAuthorityProfile(this.config.owner,scope,d.issue.number));if(job.stop||!this.accepting)throw new Error('project_work_preparation_stopped');
       const version=d.version+1,directory=join(this.config.root,'works',d.id,'version-'+version,'preparation');await mkdir(join(directory,'..'),{recursive:true,mode:0o700});
-      const prior=d.version?[...(d.prior??[]),{version:d.version,requestId:d.requestId,source:d.source,catalog:d.catalog,preparation:d.preparation,delivery:d.delivery,issue:d.issue,issueFacts:d.issueFacts}]:d.prior;
+      const prior=d.version?[...(d.prior??[]),{version:d.version,requestId:d.requestId,source:d.source,sourceStore:d.sourceStore,catalog:d.catalog,preparation:d.preparation,delivery:d.delivery,issue:d.issue,issueFacts:d.issueFacts}]:d.prior;
       if((prior?.length??0)>32)throw new Error('project_work_history_limit');
       // Only the immediately preceding version obtained through this scoped
       // store may contribute data. Never search older works or caller paths.
@@ -1432,7 +1441,7 @@ export class ProjectWork{
       }
       const verification=(registered&&'verification' in registered?registered.verification:undefined)??this.config.verification;
       try{
-        d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},issueFacts:undefined,...(issueReviewRequired||registered?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),...(registered?{registeredDevelopment:registered.grant}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started',registered?'Host checks for a fixed registered validation':'Explicit read-only engineering preparation');
+        d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,sourceStore:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},issueFacts:undefined,...(issueReviewRequired||registered?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),...(registered?{registeredDevelopment:registered.grant}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started',registered?'Host checks for a fixed registered validation':'Explicit read-only engineering preparation');
       }catch(error){
         if(reuseValidation&&problem(error)==='project_work_revision_changed')return;
         throw error;
@@ -1594,8 +1603,8 @@ export class ProjectWork{
         this.save(scope,{...d,restart:undefined,stage:'execution',problem:null},'expired_grant_failure_closed',d.requestId);
         return;
       }
-      const prior=[...(d.prior??[]),{version:d.version,requestId:d.requestId,source:d.source,catalog:d.catalog,preparation:d.preparation,delivery:d.delivery,issue:d.issue,issueFacts:d.issueFacts}];if(prior.length>32)throw new Error('project_work_history_limit');
-      d=this.save(scope,{...d,prior,version:intent.successor.version,requestId:intent.successor.requestId,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,stage:'prepared',problem:null},'failed_work_successor_prepared','Original failed/H1=null and own release verified; same work new version starts clean H0, one initial context and zero further corrections');
+      const prior=[...(d.prior??[]),{version:d.version,requestId:d.requestId,source:d.source,sourceStore:d.sourceStore,catalog:d.catalog,preparation:d.preparation,delivery:d.delivery,issue:d.issue,issueFacts:d.issueFacts}];if(prior.length>32)throw new Error('project_work_history_limit');
+      d=this.save(scope,{...d,prior,version:intent.successor.version,requestId:intent.successor.requestId,catalog:undefined,source:undefined,sourceStore:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,stage:'prepared',problem:null},'failed_work_successor_prepared','Original failed/H1=null and own release verified; same work new version starts clean H0, one initial context and zero further corrections');
       await this.buildCurrent(scope,id);
     });
   }
@@ -1725,12 +1734,12 @@ export class ProjectWork{
       const bytes=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[entry]}),path=join(this.directory(draft),'implementation.json');await writeFixed(path,bytes);
       beforePost();
       issueApproval?.assertCurrent();
-      draft=this.store.get(scope,id);draft=this.save(scope,{...draft,source,catalog:{path,sha256:hash(bytes)},stage:'execution',problem:null},'implementation_linked','Immutable original consumer input; execution state remains in original queue');
+      draft=this.store.get(scope,id);draft=this.save(scope,{...draft,source,sourceStore:store,catalog:{path,sha256:hash(bytes)},stage:'execution',problem:null},'implementation_linked','Immutable original consumer input; execution state remains in original queue');
       const controls=await this.controls(scope);await controls.prepare(source,{requestId:draft.requestId,issueNumber:draft.issue.number});if(job.stop)throw new Error('project_work_preparation_stopped');await controls.begin(source,draft.requestId);
     });
   }
   private async implementationState(scope:ProjectChatScope,d:ProjectWorkDraft){
-    const controls=await this.controls(scope),entry=(await controls.state()).find(e=>e.id===d.source),requests=entry?.requests??[];
+    const controls=await this.controls(scope,d.source),entry=(await controls.state(d.source)).find(e=>e.id===d.source),requests=entry?.requests??[];
     const reports=[],reportGaps=[];
     for(const r of requests){
       if(!r.completeCapture&&!r.hostEvidenceComplete)continue;

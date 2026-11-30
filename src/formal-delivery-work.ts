@@ -1,11 +1,12 @@
 import {canonical} from './comparison.js';
+import {dirname,join} from 'node:path';
 import {formalWorkCriteria,ProjectWork} from './project-work.js';
 import {IssueImplementationControls} from './issue-implementation-controls.js';
 import {assertFormalDeliveryFile,sameFormalPR,type FixedDeliveryFile,type FormalPRCoordinates} from './formal-delivery-context.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
 import type {FormalProjectWork} from './formal-repair-inbox.js';
 import type {FormalCombinationBinding} from './project-work.js';
-import {ProjectWorkStore,type ProjectIssue,type ProjectWorkDraft} from './project-work-store.js';
+import {ProjectWorkStore,type ProjectDevelopment,type ProjectIssue,type ProjectWorkDraft} from './project-work-store.js';
 import {matchesWorkIssue,withSharedIssueFacts,workIssueFactView} from './project-issue-facts.js';
 import {hash} from './snapshot.js';
 import type {ProjectChatScope} from './project-chat.js';
@@ -15,6 +16,17 @@ import type {FormalDeliveryContext} from './formal-delivery-context.js';
 
 type WorkAssociation={work:FormalProjectWork;version:number;workflowRevision?:string;current:boolean;linked:boolean;combinations:FormalCombinationBinding[];
   issueFacts?:Pick<ProjectWorkDraft,'issue'|'issueFacts'>};
+type WorkVersion=ProjectWorkDraft|NonNullable<ProjectWorkDraft['prior']>[number];
+
+function workQueueHints(root:string,version:WorkVersion,development?:ProjectDevelopment){
+ if(version.sourceStore)return [version.sourceStore];
+ const directory=dirname(version.catalog!.path),stores=[join(directory,'queue'),join(directory,'development','queue')];
+ // Older work kept the project grant in its preparation or the project store.
+ for(const grant of [version.preparation?.registeredDevelopment,development])
+  if(grant&&/^[0-9a-f-]{36}$/.test(grant.work)&&Number.isSafeInteger(grant.version)&&grant.version>0)
+   stores.push(join(root,'works',grant.work,'version-'+grant.version,'development','queue'));
+ return [...new Set(stores)];
+}
 
 /** Locate the original ordinary work before any formal request exists. A
  * retained task link takes precedence over the original unique Issue/head
@@ -25,7 +37,7 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
  try{drafts=ProjectWorkStore.formalDrafts(configuration,candidate.repository,issue.number,candidate.H);}
  catch(error){throw new Error('formal_delivery_current_work_source_required',{cause:error});}
  const matches:WorkAssociation[]=[];
- for(const {account,repositoryId,nodeId,draft,combinations} of drafts)for(const version of [draft,...draft.prior??[]]){
+ for(const {root,account,repositoryId,nodeId,draft,combinations,development} of drafts)for(const version of [draft,...draft.prior??[]]){
   const refs=combinations.filter(binding=>binding.version===version.version);
   const workHead=version.delivery?.H===candidate.H;
   const candidateHead=workHead||refs.length>0;
@@ -33,10 +45,25 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
    if(candidateHead)throw new Error('formal_original_project_work_changed');
    continue;
   }
+  const originalIssue=version.issue??draft.issue;
+  if(!candidateHead&&version.delivery?.status==='received'){
+   const originals=[];
+   for(const store of workQueueHints(root,version,development)){
+    try{
+     const original=QueueStore.ordinaryFormalTarget(store,version.source,version.requestId);
+     if(original?.catalogSha256===version.catalog.sha256&&original.issue===originalIssue.number)originals.push(original);
+    }catch{/* These are locators. Absence or a failed read establishes no relationship. */}
+   }
+   if(originals.length>1)throw new Error('project_work_multiple_current_prs');
+   const retained=originals[0];
+   if(retained?.settled&&retained.links.length&&retained.links.every(link=>
+      link.repository.toLowerCase()===candidate.repository.toLowerCase()&&!sameFormalPR(link,candidate)&&link.H!==candidate.H))continue;
+  }
   const catalog=JSON.parse(assertFormalDeliveryFile(version.catalog).toString()),entry=catalog.entries?.[0];
   if(catalog.kind!=='tongxu-issue-implementation-catalog'||catalog.entries?.length!==1||entry?.id!==version.source||
      typeof entry.repository!=='string'||entry.repository.toLowerCase()!==candidate.repository.toLowerCase()||
-     entry.workRequestId&&entry.workRequestId!==version.requestId)
+     entry.workRequestId&&entry.workRequestId!==version.requestId||
+     version.sourceStore&&entry.store!==version.sourceStore)
    throw new Error('formal_original_project_work_changed');
   const original=QueueStore.ordinaryFormalTarget(entry.store,version.source,version.requestId);
   if(!original){
@@ -50,7 +77,6 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
   if(exact.length&&links.some(link=>link.current&&link.H===candidate.H&&
      (!sameFormalPR(link,candidate)||link.B!==candidate.B||link.target!==candidate.target)))
    throw new Error('project_work_multiple_current_prs');
-  const originalIssue=version.issue??draft.issue;
   if(originalIssue.number!==issue.number||originalIssue.bodySha256!==issue.bodySha256)
    throw new Error('formal_original_project_work_changed');
   const workflowRevision=workflow?.executionContract==='coding-loop-v2'?workflow.revision:undefined;

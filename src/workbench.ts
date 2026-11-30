@@ -324,7 +324,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
   };
   const implementations=new Map<string,Promise<IssueImplementationControls>>();
-  const openImplementation=async(scope:NonNullable<Awaited<ReturnType<GitHubProjects['confirmSelection']>>>):Promise<IssueImplementationControls>=>{
+  const openImplementation=async(scope:NonNullable<Awaited<ReturnType<GitHubProjects['confirmSelection']>>>,source?:string):Promise<IssueImplementationControls>=>{
     if((!p.issueImplementation&&!p.projectWork)||!github)throw new Error('implementation_not_configured');
     const key=scope.account.id+':'+scope.repository.id;let selected=implementations.get(key);
     if(!selected){const ref=p.issueImplementation??await(await openProjectWork()).emptyCatalog();selected=IssueImplementationControls.load(ref.path,ref.sha256,scope.repository.fullName,async number=>{
@@ -348,7 +348,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       controls.setWorkIssue((source,basis,issue)=>work.implementationIssueBasis(scope,source,basis,issue));
       controls.setSupplementReview((input,kind)=>approvedSupplement(scope,input,kind),input=>work.supplementReviewState(input));
       controls.setEndedRepair(async(target,id,text,operation,onPublished,supplement)=>(await formalForSupplement(scope,target,id,text,operation,onPublished,supplement))?.endedRepair);
-      await controls.includeGenerated(work.catalogs(scope));
+      await controls.includeGenerated(work.catalogs(scope,source));
       controls.markGeneratedCurrent(work.currentSources(scope));
     }
     return controls;

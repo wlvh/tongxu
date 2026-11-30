@@ -17,7 +17,7 @@ export async function setup(t: test.TestContext, mode = 'complete', seats = 1, c
   await writeFile(join(objects, 'sample.js'), '// explicit test fixture; no real model\nexport const value=2;\n'); git(['add', '.']); git(['-c', 'user.name=fixture', '-c', 'user.email=fixture@localhost', 'commit', '-m', 'fixture candidate']);
   const H = git(['rev-parse', 'HEAD']);
   const store = join(root, 'queue'), q = await QueueStore.create(store, repository, seats); if (mode !== 'no-enable') q.enableReceiver(); t.after(() => q.close()); let index = 0;
-  async function packet(options: { incomplete?: boolean; target?: string; pr?: number; requires?: any[]; H?: string; B?: string; sourceAt?: string; executionAt?: string; scopeId?: string; scopeVersion?: string; arrangementVersion?: string; artifactIndex?: number } = {}) {
+  async function packet(options: { incomplete?: boolean; target?: string; pr?: number; requires?: any[]; H?: string; B?: string; sourceAt?: string; executionAt?: string; scopeId?: string; scopeVersion?: string; scopeSource?: string; arrangementVersion?: string; artifactIndex?: number; mirror?:QueueStore } = {}) {
     ++index;
     const at = options.executionAt ?? new Date(Date.parse('2026-10-19T00:00:00Z') + index * 2000).toISOString(), pr = options.pr ?? 1;
     const selectedH = options.H ?? H, selectedB = options.B ?? B, selectedTree = git(['rev-parse', `${selectedH}^{tree}`]), selectedBaseTree = git(['rev-parse', `${selectedB}^{tree}`]);
@@ -30,10 +30,12 @@ export async function setup(t: test.TestContext, mode = 'complete', seats = 1, c
     const stages = await Promise.all([0, 1].map(async i => ({ index: i, inputHead: i ? selectedH : selectedB, parent: selectedB, head: i ? selectedH : selectedB, tree: i ? selectedTree : selectedBaseTree, status: 'complete', gaps: [], comparisons: [], ...(i ? { mergeOutput: await blob(Buffer.from(selectedTree + '\n')) } : {}), tools: [{ id: 'fixture', argv, status: 'completed', exitCode: 0, inputUnchanged: true, dependenciesUnchanged: true, gaps: [], stdout: output, stderr: output }] })));
     const report = { schemaVersion: 1, kind: 'tongxu-verification', id: `fixture-${index}`, repository: candidate.repository, targetRef: candidate.targetRef, startedAt: at, finishedAt: at, status: options.incomplete ? 'partial' : 'complete', executionComplete: !options.incomplete, comparisonComplete: null, observedSampleFailures: 0, businessCorrectness: 'unverified', dependencyHash: null, plan, planHash: plan.sha256, judgmentRefs: [], inputs: [{ candidate, manifestHash: hash(manifest), manifest: await blob(manifest), sourceGaps: [] }], stages, gaps: options.incomplete ? ['fixture_missing_evidence'] : [] };
     await writeFile(join(verification, 'verification.json'), JSON.stringify(report), { mode: 0o600 });
-    const context = join(root, `context-${index}.json`); await writeFile(context, JSON.stringify({ schemaVersion: 1, scope: { id: options.scopeId ?? 'scope', version: options.scopeVersion ?? 'S1', source: 'fixture:scope' }, arrangement: { id: 'team', version: options.arrangementVersion ?? 'r1', source: 'fixture:arrangement' }, decisionKind: 'fact', requires: options.requires ?? [] }), { mode: 0o600 });
+    const context = join(root, `context-${index}.json`); await writeFile(context, JSON.stringify({ schemaVersion: 1, scope: { id: options.scopeId ?? 'scope', version: options.scopeVersion ?? 'S1', source: options.scopeSource ?? 'fixture:scope' }, arrangement: { id: 'team', version: options.arrangementVersion ?? 'r1', source: 'fixture:arrangement' }, decisionKind: 'fact', requires: options.requires ?? [] }), { mode: 0o600 });
     const loaded = await readPacket(snapshot, verification, context);
     if (!options.incomplete) assert.equal(loaded.summary.evidenceComplete, true, JSON.stringify(loaded.summary));
-    return q.import(loaded);
+    const imported=q.import(loaded);
+    if(options.mirror)assert.equal(options.mirror.import(loaded).item,imported.item);
+    return imported;
   }
   const item = await packet(), trace = join(root, 'trace.txt'), executable = join(root, 'claude-fixture.mjs'); await writeFile(trace, '');
   const code = `#!${process.execPath}

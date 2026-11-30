@@ -370,10 +370,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const records=q.issueImplementationRecords(fn=>fn()),root=records.findState(source,requestId);
       if(!root?.operation)return null;
       if(root.supplement)throw new Error('formal_original_project_work_changed');
-      const tasks=new Set([root.task,...records.requests(source).filter(row=>row.logicalOwner===root.task&&
-        row.result?.completeCapture&&row.result.tests?.passed&&['completed','no_change'].includes(row.result.status)).map(row=>row.task)]);
+      const family=records.requests(source).filter(row=>row.logicalOwner===root.task);
+      const tasks=new Set([root.task,...family.filter(row=>row.result?.completeCapture&&row.result.tests?.passed&&
+        ['completed','no_change'].includes(row.result.status)).map(row=>row.task)]);
       const linkRecords=q.taskLinkRecords(fn=>fn());
       return {target:{source,requestId,task:root.task,operation:root.operation},issue:root.issue,workflow:root.workflow,stopped:root.stopped,
+        catalogSha256:root.plan?.catalogSha256,settled:root.phase==='returned'&&family.every(row=>row.phase==='returned'),
         links:[...tasks].flatMap(task=>linkRecords.state(task))};
     }finally{q.close();}
   }

@@ -15,9 +15,11 @@ import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
 import {resourceRequestHash} from '../../src/resource-contract.js';
 import {git} from '../../src/repair-workspace.js';
+import type {QueueStore} from '../../src/queue-store.js';
 
 export async function formalFixture(t:test.TestContext,mode='pass',withLedger=false,divergentBase=false,
-  project?:{workspace:string;H:string;B:string;issue:{number:number;body:string;url:string}},ledgerMode='normal'){
+  project?:{workspace:string;H:string;B:string;issue:{number:number;body:string;url:string};target?:string;pr?:number;
+    scope?:{id:string;version:string;source:string};mirror?:QueueStore},ledgerMode='normal'){
  // Join both controller instances before fixture storage and executables are removed.
  let drain=async()=>{};
  t.after(()=>drain());
@@ -39,11 +41,13 @@ export async function formalFixture(t:test.TestContext,mode='pass',withLedger=fa
   await git(objects,['fetch','--no-tags',project.workspace,project.B,project.H]);
   await git(objects,['checkout','--detach',project.H]);
  }
- const imported=await f.packet({H:project?.H??H,...((project?.B??B)?{B:project?.B??B}:{})}),item=imported.item;
+ const scope=project?.scope;
+ const imported=await f.packet({H:project?.H??H,...((project?.B??B)?{B:project?.B??B}:{}),target:project?.target,pr:project?.pr,
+   ...(scope?{scopeId:scope.id,scopeVersion:scope.version,scopeSource:scope.source}:{}),mirror:project?.mirror}),item=imported.item;
  // The original fixture's logical item changes with candidate H. Bind the
  // authority helper to this current actual fixture packet.
  const ledger=withLedger?await ledgerFixture(t,ledgerMode,true):null;ledgerRoot=ledger?.root;if(ledger){const db=new DatabaseSync(join(ledger.root,'original-fixture.sqlite'));db.prepare('UPDATE capacity SET n=2').run();db.close();}const owner=await messageAuthority({...f,item});if(ledger)f.q.resources().configure(Buffer.from(canonical(ledger.profile)));owner.a.enableGovernedReceiver();owner.a.enableFormalReviewResources();
- const grant=await owner.adopt({kind:'delegate',adoption:owner.scope.sha,roles:['background'],targets:['fixture'],actions:['receive','implement','test'],paths:['sample.js','test.mjs','AGENTS.md','SOP.md'],resourceRefs:ledger?[ledger.profile.resources[0]!.ref]:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
+ const grant=await owner.adopt({kind:'delegate',adoption:owner.scope.sha,roles:['background'],targets:[project?.target??'fixture'],actions:['receive','implement','test'],paths:['sample.js','test.mjs','AGENTS.md','SOP.md'],resourceRefs:ledger?[ledger.profile.resources[0]!.ref]:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
  let code=await readFile(n.config.codexExecutable,'utf8');
  code=code.replace("repairing=text.startsWith('The host has now explicitly');","repairing=text.startsWith('The host has now explicitly')||text.startsWith('The HOST now explicitly');");
  code=code.replace("log({kind:'model-input',role:m.params", "context.candidate??=context.material.candidate;log({kind:'model-input',role:m.params");

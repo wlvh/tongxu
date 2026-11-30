@@ -182,7 +182,7 @@ test('legacy formal recovery distinguishes original direct delivery from missing
   const work={id:draft.id,account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target};
   f.store.create(scope,{...draft,source,preparation:{directory:f.root,repositoryPath:f.root,H:B,inputSha256:hash('preparation')},
     delivery:{H,previous:null,branch:'fixture-work',workspace:f.root,status:'received',problem:null}});
-  f.work.controls=async()=>({supplementTargets:async()=>[{...target,title:'Original responsibility'}]});
+  f.work.controls=async()=>({matchesOriginalTarget:async (original:typeof target)=>canonical(original)===canonical(target)});
   f.work.implementationState=async()=>({requests:[{id:draft.requestId,status:'completed',H1:H}],
     reports:[{id:draft.requestId,H1:H,tests:{passed:true}}]});
   const candidate={repository:scope.repository.fullName,H,B,target:'explicit-release',pr:7,requirementsSha256:hash('scope and issue')};
