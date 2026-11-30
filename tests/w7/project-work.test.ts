@@ -720,9 +720,11 @@ async function preparationCapture(t:any,kind:'complete'|'questions'|'unknown'|'v
 }
 test('known V1 full capture retains detail, confirmation and start preflight after V2 prompt introduction',async t=>{
   const f=await preparationCapture(t),{readWorkProposal}=await import('../../src/project-work-preparation.js'),read=await readWorkProposal(f.directory,f.source),at=new Date().toISOString(),trace=await readFile(f.trace);
-  assert.equal(read.ready,true);const id=randomUUID(),draft={id,issue:{number:1,title:'Synthetic V1',body:'fixed',bodySha256:hash('fixed')},version:1,stage:'prepared',goal:'exact',revision:0,events:[],preparation:{directory:f.directory,H:f.H,repositoryPath:f.source.path,...read,observedAt:at}};
+  assert.equal(read.ready,true);const draft={...openingDraft('prepared'),issue:{number:1,title:'Synthetic V1',body:'fixed',bodySha256:hash('fixed'),
+    url:'https://github.com/fixture/project/issues/1'},goal:'exact',preparation:{directory:f.directory,H:f.H,repositoryPath:f.source.path,...read,observedAt:at}};
+  const {id}=draft,store=await ProjectWorkStore.open(join(f.root,'saved-work'));t.after(()=>store.close());store.create(scope,draft);
   const owner={ownerId:1,executorId:1,ghExecutable:'/usr/bin/unused-gh',ghSha256:'a'.repeat(64),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'a'.repeat(64)}}};
-  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined,matchingIssueProposals:()=>[]},active:new Map(),config:{owner,root:f.root},verify:async()=>{},readIssue:async()=>({...draft.issue,defaultHead:f.H}),save:(_scope:any,d:any)=>d,initializeQueue:async()=>{throw Error('synthetic_start_preflight_passed');},job:(_scope:any,_id:any,fn:any)=>fn({stop:false})});
+  const work=Object.assign(Object.create(ProjectWork.prototype),{store,active:new Map(),config:{owner,root:f.root},verify:async()=>{},readIssue:async()=>({...draft.issue,defaultHead:f.H}),save:(_scope:any,d:any)=>d,initializeQueue:async()=>{throw Error('synthetic_start_preflight_passed');},job:(_scope:any,_id:any,fn:any)=>fn({stop:false})});
   const detail=await work.detail(scope,id);assert.equal(detail.draft.preparation.proposalDigest,read.proposalDigest);
   const payload={version:1,proposalSha256:read.proposalDigest};assert.deepEqual((await work.confirmation(scope,id,payload)).allowedPaths,['code.mjs']);
   await assert.rejects(work.start(scope,id,payload),/synthetic_start_preflight_passed/);assert.deepEqual(await readFile(f.trace),trace);assert.equal(await exists(join(f.directory,'environment')),false);
@@ -734,8 +736,10 @@ test('ended rejected V1 questions are cold readable as unaccepted diagnostics wi
   const f=await preparationCapture(t,'questions'),{readWorkPreparationDiagnostic,readWorkProposal}=await import('../../src/project-work-preparation.js'),before=await readFile(join(f.directory,'native','stdout.ndjson')),trace=await readFile(f.trace);
   await assert.rejects(readWorkProposal(f.directory,f.source),/ENOENT|controlled/);
   const diagnostic=await readWorkPreparationDiagnostic(f.directory,f.source);assert.equal(diagnostic?.accepted,false);assert.deepEqual(diagnostic?.questions,f.proposal.questions);assert.equal((diagnostic as any).proposal,undefined);assert.equal((diagnostic as any).ready,undefined);assert.equal(await exists(join(f.directory,'native','completed.json')),false);
-  const draft={...openingDraft(),id:'fixture',stage:'needs_input',version:1,problem:'controlled_result_not_final:non_terminal_agent_message',preparation:{directory:f.directory,repositoryPath:f.source.path,H:f.H}};
-  const work=Object.assign(Object.create(ProjectWork.prototype),{store:{get:()=>structuredClone(draft),issueReviewOwner:()=>undefined,issueProposalAssociation:()=>undefined,pendingIssueRevision:()=>undefined,matchingIssueProposals:()=>[]}});
+  const draft={...openingDraft(),id:'fixture',stage:'needs_input',version:1,problem:'controlled_result_not_final:non_terminal_agent_message',
+    preparation:{directory:f.directory,repositoryPath:f.source.path,H:f.H,inputSha256:''}};
+  const store=await ProjectWorkStore.open(join(f.root,'saved-work'));t.after(()=>store.close());store.create(scope,draft);
+  const work=Object.assign(Object.create(ProjectWork.prototype),{store});
   assert.deepEqual((await work.detail(scope,'fixture')).preparationDiagnostic,diagnostic);assert.deepEqual((await work.detail(scope,'fixture')).preparationDiagnostic,diagnostic);assert.deepEqual(await readFile(f.trace),trace);assert.deepEqual(await readFile(join(f.directory,'native','stdout.ndjson')),before);
   const bindingPath=join(f.directory,'native','binding.json'),original=await readFile(bindingPath),binding=JSON.parse(original.toString());await writeFile(bindingPath,canonical({...binding,role:'reviewer'}));assert.equal(await readWorkPreparationDiagnostic(f.directory,f.source),null);await writeFile(bindingPath,original);
   assert.equal(await readWorkPreparationDiagnostic(f.directory,{...f.source,H:'f'.repeat(40)}),null);await writeFile(bindingPath,canonical({...binding,turnIds:['wrong-original-turn']}));assert.equal(await readWorkPreparationDiagnostic(f.directory,f.source),null);await writeFile(bindingPath,original);
@@ -934,7 +938,7 @@ test('direct formal currentness rejects old criteria only when both original and
  const adopted={...next,formalCriteria:{...next.formalCriteria,requestId:next.id}};
  let requests:Array<typeof original|typeof adopted>=[original],reports=requests,revision=0;
  const target={source,requestId:draft.requestId,task:randomUUID(),operation:randomUUID()};
- f.work.controls=async()=>({supplementTargets:async()=>[{...target,title:'fixture original'}],formalCriteriaCheckpoint:()=>{
+ f.work.controls=async()=>({matchesOriginalTarget:async (original:typeof target)=>canonical(original)===canonical(target),formalCriteriaCheckpoint:()=>{
    const at=revision;
    return ()=>{if(at!==revision)throw new Error('formal_original_project_work_changed');};
  }});
