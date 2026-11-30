@@ -39,7 +39,7 @@ export async function receive(f:Fixture,item=f.item,scope=f.owner.scope){
   return {run:()=>receiverMain(['run','--plan',selected]),count:async()=>(await readFile(join(f.root,'trace.txt'),'utf8')).split('\n').filter(Boolean).length};
 }
 
-export async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awaited<ReturnType<typeof ledgerFixture>>,createMerge?:(binding:ManagedMergeBinding)=>Promise<string>){
+export async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awaited<ReturnType<typeof ledgerFixture>>,createMerge?:(binding:ManagedMergeBinding)=>Promise<string>,repositoryId=99){
   const resource=ledger?.profile.resources[0],item=f.item;
   const {intent,action}=await reserve(f,'merge',item,f.owner.scope,resource?[resource.ref]:[]);
   const read=f.q.receiverState(operation),e=f.q.receiverEvidence(operation),c=e.manifest.candidate;
@@ -47,7 +47,7 @@ export async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awa
     operation,authorityIntent:intent,resourceRef:resource.ref,unit:resource.unit,quantity:1,role:'background',actionSha256:hash(canonical(action))}]:[];
   assert.equal(read.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
   const binding:ManagedMergeBinding={schemaVersion:1,operation,item,packet:read.result.packet,
-    repository:c.repository,repositoryId:99,pr:c.pr,H:c.H,B:c.B,targetRef:c.targetRef,T:read.result.tree,
+    repository:c.repository,repositoryId,pr:c.pr,H:c.H,B:c.B,targetRef:c.targetRef,T:read.result.tree,
     receptionOperation:operation,judgmentId:read.receiver.judgmentId,receptionBindingHash:read.receiver.bindingHash,
     authorityIntent:intent,resourceRequests:resources.map(resourceRequestHash),scope:{id:action.scopeId,version:action.scopeVersion,bodySha256:action.scopeBodySha256},
     arrangement:{id:e.context.arrangement.id,version:e.context.arrangement.version},subjectSha256:null,

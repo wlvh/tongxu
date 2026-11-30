@@ -8,6 +8,7 @@ import type {Response} from './contract.js';
 
 type Row=Record<string,any>;
 type Account={id:number;login:string};
+type RegisteredRepository={account:{id:number};repository:{id:number;nodeId:string;fullName:string}};
 type ProjectQuery='projects'|'project'|'issues'|'pulls'|'issue'|'pull'|'issue_comments'|'pull_comments';
 export type GitHubProjectReader={query:(operation:ProjectQuery,variables:Row,signal:AbortSignal)=>Promise<Response>};
 export type GitHubReaderFactory=(signal:AbortSignal)=>Promise<GitHubProjectReader>;
@@ -183,20 +184,35 @@ export class GitHubProjects{
   }
   /** Read a repository already bound by a local record. It does not become a
    * browser selection as a side effect of reading its evidence. */
-  confirmRegisteredRepository(saved:{account:{id:number};repository:{id:number;nodeId:string;fullName:string}}){
+  confirmRegisteredRepository(saved:RegisteredRepository){
+    return this.observe(async(signal,epoch)=>(await this.readRegistered(saved,signal,epoch)).scope);
+  }
+  /** The caller supplies a member from the original work record. */
+  readRegisteredIssue(saved:RegisteredRepository,number:number){
+    if(!positive(number)||number>2147483647)fail('github_query_invalid');
     return this.observe(async(signal,epoch)=>{
-      const expected=saved.repository;
-      if(this.identity?.id!==saved.account.id||!positive(saved.account.id)||!positive(expected.id)||
-         !bounded(expected.nodeId,512)||!expected.nodeId||!name.test(expected.fullName))fail('github_project_not_selected');
-      const reader=await this.reader(signal);if(signal.aborted)fail('github_read_cancelled');
-      const data=decode(await reader.query('project',{id:expected.nodeId},signal)),observed=account(data.account);
-      if(signal.aborted)fail('github_read_cancelled');
-      if(epoch!==this.epoch)fail('github_read_superseded');
-      if(observed.id!==saved.account.id)fail('github_account_changed');
-      const repo=repository(data.repository);
-      if(repo.id!==expected.id||repo.nodeId!==expected.nodeId||repo.fullName!==expected.fullName)fail('github_repository_identity_changed');
-      return {account:observed,repository:repo,generation:epoch};
+      const {scope,original}=await this.readRegistered(saved,signal,epoch,number);
+      if(!original)fail('github_repository_unavailable');
+      const body:unknown=original.body;
+      if(typeof body!=='string')return fail('github_response_invalid');
+      const item=entry(original,scope.repository.fullName,'issues',true);
+      if(item.number!==number)fail('github_response_invalid');
+      return {repository:scope.repository,item:{...item,body}};
     });
+  }
+  private async readRegistered(saved:RegisteredRepository,signal:AbortSignal,epoch:number,number?:number){
+    const expected=saved.repository;
+    if(this.identity?.id!==saved.account.id||!positive(saved.account.id)||!positive(expected.id)||
+       !bounded(expected.nodeId,512)||!expected.nodeId||!name.test(expected.fullName))fail('github_project_not_selected');
+    const reader=await this.reader(signal);if(signal.aborted)fail('github_read_cancelled');
+    const data=decode(await reader.query(number===undefined?'project':'issue',
+      {id:expected.nodeId,...(number===undefined?{}:{number})},signal)),observed=account(data.account);
+    if(signal.aborted)fail('github_read_cancelled');
+    if(epoch!==this.epoch)fail('github_read_superseded');
+    if(observed.id!==saved.account.id)fail('github_account_changed');
+    const repo=repository(data.repository);
+    if(repo.id!==expected.id||repo.nodeId!==expected.nodeId||repo.fullName!==expected.fullName)fail('github_repository_identity_changed');
+    return {scope:{account:observed,repository:repo,generation:epoch},original:data.repository.item};
   }
   assertSelection(selection:ReturnType<GitHubProjects['selection']>){
     const current=this.selection(selection.account.id,selection.repository.id);

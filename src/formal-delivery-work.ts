@@ -128,7 +128,7 @@ export function assertOrdinaryFormalWork(ordinary:WorkAssociation|null,request?:
 export function storedDeliveryWork(
   configuration:Pick<FormalDeliveryContext,'projectWork'|'implementation'>&Partial<Pick<FormalDeliveryContext,'plan'|'catalog'|'sources'>>,
   request:FormalFrozenRequest,issue:ProjectIssue,scopeProvider?:(scope:ProjectChatScope)=>Promise<ProjectChatScope>,
-  readMemberIssue?:(number:number)=>Promise<ProjectIssue>,verifiedReleaseBase?:string
+  readMemberIssue?:(number:number,scope:ProjectChatScope)=>Promise<ProjectIssue>,verifiedReleaseBase?:string
 ){
  const use=async<T>(repository:string,read:(work:ProjectWork,scope:ProjectChatScope,target:FormalProjectWork)=>Promise<T>)=>{
   const target=request.projectWork;
@@ -137,11 +137,12 @@ export function storedDeliveryWork(
   if(shared&&(!plan?.projectSecretary||typeof plan.projectSecretary.root!=='string'||!configuration.catalog||!configuration.sources))
     throw new Error('formal_delivery_current_work_source_required');
   let currentIssue=issue;
+  let memberScope:ProjectChatScope|undefined;
   let members:ReturnType<ProjectWork['storedSharedMembers']>=[];
   const reader=async(number:number)=>{
     if(number===issue.number)return currentIssue;
     const member=members.find(value=>value.issue.number===number)?.issue;
-    if(member&&readMemberIssue)return readMemberIssue(number);
+    if(member&&memberScope&&readMemberIssue)return readMemberIssue(number,memberScope);
     if(member&&request.executionKind==='fixture')return member;
     throw new Error('formal_delivery_requirements_changed');
   };
@@ -172,7 +173,10 @@ export function storedDeliveryWork(
        scope.repository.nodeId!==saved.repository.nodeId||scope.repository.fullName!==saved.repository.fullName)
       throw new Error('formal_original_project_work_changed');
     if(scopeProvider)currentIssue={...issue,defaultBranch:scope.repository.defaultBranch,defaultHead:verifiedReleaseBase??scope.repository.defaultHead};
-    if(shared)members=work.storedSharedMembers(scope,request.projectCombination!);
+    if(shared){
+      memberScope=scope;
+      members=work.storedSharedMembers(scope,request.projectCombination!);
+    }
     return await read(work,scope,target);
   }finally{await work.drain();await controls?.drain();}
  };

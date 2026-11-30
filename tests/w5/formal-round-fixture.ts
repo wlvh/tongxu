@@ -18,12 +18,12 @@ import {git} from '../../src/repair-workspace.js';
 import type {QueueStore} from '../../src/queue-store.js';
 
 export async function formalFixture(t:test.TestContext,mode='pass',withLedger=false,divergentBase=false,
-  project?:{workspace:string;H:string;B:string;issue:{number:number;body:string;url:string};target?:string;pr?:number;
+  project?:{workspace:string;H:string;B:string;issue:{number:number;body:string;url:string};target?:string;pr?:number;repository?:string;
     scope?:{id:string;version:string;source:string};mirror?:QueueStore},ledgerMode='normal'){
  // Join both controller instances before fixture storage and executables are removed.
  let drain=async()=>{};
  t.after(()=>drain());
- const f=await messageFixture(t,'complete',false,true),n=await nativeFixture(t,'',false);
+ const f=await messageFixture(t,'complete',false,true,project?.repository),n=await nativeFixture(t,'',false);
  let ledgerRoot:string|undefined;
  t.after(async()=>{
    if(t.passed){await rm(n.root,{recursive:true,force:true});return;}

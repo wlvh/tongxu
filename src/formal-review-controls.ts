@@ -262,6 +262,11 @@ export class FormalReviewControls{
      formal.requirementsSha256!==expected.requirementsSha256||formal.workflowRevision!==workflow.revision||formal.workflowPackageSha256!==workflow.packageSha256||
      (directory===store?(formal.sourceSha256!==undefined||formal.adoption!==adoption||formal.packet!==selected.packet):
        formal.sourceSha256!==hash(canonical([store,selected.item,selected.packet,adoption]))))return null;
+  const work=request.projectCombination as FormalCombinationBinding|undefined;
+  if(work?.shared&&(!work.integration||
+     (!request.previousOperation||work.H===expected.H)&&work.integration.tree!==tree||
+     canonical(formal.sharedCombination??null)!==canonical({H:expected.H,B:expected.B,target:expected.target,tree,
+       testedH:work.H,criteria:work.criteria,adopted:request.material.sourceEvidence?.projectSharedSupplement})))return null;
   // Either the provider already proved this target tip, or the local Git objects
   // prove the exact merge remains in the currently observed target history.
   const observedTip=live.candidate.B;
@@ -273,7 +278,7 @@ export class FormalReviewControls{
   return {basis,merge:{operation:proof.operation,commit:proof.commit,targetTip:observedTip}};
  }
  async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string,packageSha256?:string,
-   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'],merge?:InstalledMergeBasis)=>StoredWorkCheck):Promise<WorkflowActivationEvidence|null>{
+   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'],source:Source,merge?:InstalledMergeBasis)=>StoredWorkCheck):Promise<WorkflowActivationEvidence|null>{
   await this.catalog();
   for(const {entry,source} of this.entries){
    const q=await QueueStore.open(source.store);
@@ -315,6 +320,8 @@ export class FormalReviewControls{
        hash(live.issue.body)!==entry.issue.bodySha256)continue;
     const closed=live.observation?.result.candidate?.state==='closed';
     const published=closed?await this.installedMerge(live,q.directory,selected,tree,runtimeHead):null;
+    const shared=!!selected.request.projectCombination?.shared;
+    if(shared&&(!published||!installedWork))continue;
     if(closed){if(!published)continue;}
     else{
      if(runtimeHead!==expected.H||live.candidate.B!==expected.B)continue;
@@ -323,9 +330,14 @@ export class FormalReviewControls{
     }
     if(bound&&installedWork){
      try{
-      const work=installedWork(selected.request,live.observedIssue??live.issue,published?.basis),checked=await this.currentView(q,selected,work.recover);
+      const work=installedWork(selected.request,live.observedIssue??live.issue,source,published?.basis),checked=await this.currentView(q,selected,work.recover);
       if(checked.terminal?.result.status!=='pass')continue;
       (await this.checkReviewCriteria(q,checked,undefined,work))();
+      if(shared){
+       const current=records.state(selected.operation);
+       if(current.stopped||current.holdsTarget||!current.resourcesSettled||
+          canonical(current.terminal?.result)!==canonical(selected.terminal.result))continue;
+      }
      }
      catch{continue;}
     }

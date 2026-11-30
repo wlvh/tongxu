@@ -172,10 +172,10 @@ export async function workbenchMessageReport(p:WorkbenchPlan,source:string,run:s
 }
 async function registerFormalDeliverySources(path:string,bytes:Buffer,plan:WorkbenchPlan){
   const issuesBySource=new Map<string,Set<number>>();
-  if(!plan.formalReview)return issuesBySource;
+  if(!plan.formalReview)return {issuesBySource,context:null};
   const formal=await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,plan.sources);
   const entries=formal.configuredDeliverySources(!!plan.projectWork);
-  if(!entries.length)return issuesBySource;
+  if(!entries.length)return {issuesBySource,context:null};
   for(const {id,issue} of entries){
     if(!issuesBySource.has(id))issuesBySource.set(id,new Set());
     issuesBySource.get(id)!.add(issue);
@@ -198,20 +198,17 @@ async function registerFormalDeliverySources(path:string,bytes:Buffer,plan:Workb
       plan.sources.find(source=>source.id===id)!.formalPR=binding;
       return {entry,id,store,item,required,...binding};
     });
-    for(const queue of targets){
-      if(!queue)continue;
-      const context:FormalDeliveryContext={plan:{path,sha256:hash(bytes)},catalog:plan.formalReview,
-        ...(plan.projectWork?{projectWork:plan.projectWork}:{}),...(plan.issueImplementation?{implementation:plan.issueImplementation}:{}),
-        sources:anchors.flatMap(source=>source?[source]:[]),unresolved:anchors.some(source=>!source)};
-      queue.registerFormalDeliveryContext(context);
-    }
-    return issuesBySource;
+    const context:FormalDeliveryContext={plan:{path,sha256:hash(bytes)},catalog:plan.formalReview,
+      ...(plan.projectWork?{projectWork:plan.projectWork}:{}),...(plan.issueImplementation?{implementation:plan.issueImplementation}:{}),
+      sources:anchors.flatMap(source=>source?[source]:[]),unresolved:anchors.some(source=>!source)};
+    for(const queue of targets)queue?.registerFormalDeliveryContext(context);
+    return {issuesBySource,context};
   }finally{targets.forEach(q=>q?.close());}
 }
 export async function startWorkbench(planPath: string,runtimeIdentity?:WorkbenchRuntimeIdentity,dependencies?:{githubReader?:GitHubReaderFactory;aiProbe?:typeof inspectAIProvider;formalSourceReader?:FormalSourceReader;ownerWindowOpen?:(url:string)=>Promise<void>;workflowUpstream?:typeof import('./coding-workflow-source.js').readCodingWorkflowUpstream;workflowPackage?:typeof import('./coding-workflow-source.js').readCodingWorkflowRevision}) {
   const planBytes=await regular(planPath);if(runtimeIdentity&&hash(planBytes)!==runtimeIdentity.planSha256)throw new Error('workbench_runtime_plan_changed');
   const p = parseWorkbenchPlan(planBytes), token = randomBytes(32).toString('hex');
-  const formalSources=await registerFormalDeliverySources(planPath,planBytes,p);
+  const {issuesBySource:formalSources,context:formalDelivery}=await registerFormalDeliverySources(planPath,planBytes,p);
   const github=p.githubProjects?new GitHubProjects(dependencies?.githubReader):null;
   const ai=p.aiSettings?await AISettings.open(p.aiSettings,dependencies?.aiProbe,p.projectSecretary?.codexExecutable,dependencies?.workflowPackage):null;
   let closing=false,host='';
@@ -314,13 +311,26 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     // The installed build and the current business project have separate identities.
     const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(scope),p.projectWork);
     const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256,packageSha256,
-      (request,issue,merge)=>storedDeliveryWork({projectWork:p.projectWork,implementation:p.issueImplementation},request,{...issue,title:''},async saved=>{
-        const observed=await github!.confirmRegisteredRepository(saved);
-        const {repository}=observed;
-        if(merge&&(repository.id!==merge.repositoryId||repository.defaultBranch!==merge.target||repository.defaultHead!==merge.observedTip))
-          throw new Error('formal_delivery_source_changed');
-        return observed;
-      },undefined,merge?.reviewedBase));
+      (request,issue,source,merge)=>{
+        const shared=!!request.projectCombination?.shared;
+        if(shared&&(!merge||!formalDelivery||formalDelivery.unresolved||!formalDelivery.sources.some(anchor=>anchor.id===source.id&&anchor.entry===request.entry&&
+           anchor.store===source.store&&anchor.item===source.item&&sameFormalPR(anchor,request.candidate))))
+          throw new Error('formal_delivery_current_work_source_required');
+        const checkRepository=(repository:ProjectChatScope['repository'])=>{
+          if(merge&&(repository.id!==merge.repositoryId||repository.defaultBranch!==merge.target||repository.defaultHead!==merge.observedTip))
+            throw new Error('formal_delivery_source_changed');
+        };
+        return storedDeliveryWork(shared?formalDelivery!:{projectWork:p.projectWork,implementation:p.issueImplementation},
+          request,{...issue,title:''},async saved=>{
+            const observed=await github!.confirmRegisteredRepository(saved);
+            checkRepository(observed.repository);
+            return observed;
+          },shared?async(number,memberScope)=>{
+            const {repository,item}=await github!.readRegisteredIssue(memberScope,number);
+            checkRepository(repository);
+            return item;
+          }:undefined,merge?.reviewedBase);
+      });
     return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
   };
   const implementations=new Map<string,Promise<IssueImplementationControls>>();

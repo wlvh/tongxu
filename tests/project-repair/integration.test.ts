@@ -511,6 +511,7 @@ test('ordinary local combination review retries only the proven unsent attempt',
 test('ordinary formal review requires the actual integration tree and refuses a changed receipt at transport',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'formal-currentness'));
 for(const fault of ['shared-interface-fail','shared-interface-pass'])
  test('ordinary shared report interface uses one decision and executes the exact joint candidate '+fault,t=>firstUseProjectWork(t,fault));
+test('normal adoption uses the released shared acceptance of two original Issues',t=>firstUseProjectWork(t,'shared-installation'));
 test('normal sourced project preparation implements and tests a new-file-only proposal',t=>firstUseProjectWork(t,'project-new-file'));
 test('normal preparation freezes a switched workflow for new work and retains previously prepared inputs',t=>firstUseProjectWork(t,'workflow-default'));
 test('normal linked work keeps its adopted workflow through draft history and a legacy formal directory',t=>firstUseProjectWork(t,'workflow-adoption-binding'));
