@@ -727,11 +727,11 @@ export class FormalReviewControls{
         }
       }
       if(endedRepair?.published)onPublished?.({store:source.store,entry:entry.id});
-      let sharedCandidate:{H:string;workspace:string;sharedDecisionSha256:string;adoption:SharedFormalAdoption}|undefined;
+      let sharedCandidate:{H:string;workspace:string;sharedDecisionSha256:string;image:string;adoption:SharedFormalAdoption}|undefined;
       if(combining&&revision?.shared&&coveringCandidate&&!owned&&!s.stopped&&!conflictingRepair())try{
         const verified=await this.publishedRepairSupplement(q,s,requests,entry,source);
         if(verified.H===coveringCandidate&&verified.published)
-          sharedCandidate={H:verified.H,workspace:verified.published.workspace,sharedDecisionSha256:revision.shared.inputSha256,
+          sharedCandidate={H:verified.H,workspace:verified.published.workspace,sharedDecisionSha256:revision.shared.inputSha256,image:verified.published.image,
             adoption:{operation:s.operation,round,requirementSha256:revision.inputSha256,reviewRun:revision.reviewRun,
               testPlanSha256:fix.reviewFixRecord.supplementVerification.plan.project.testPlanSha256}};
       }catch{/* Local composition needs the current, proved formal handoff. */}

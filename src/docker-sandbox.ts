@@ -23,7 +23,7 @@ export function parseDockerConfig(value: unknown): DockerConfig {
 type Binding = { run: string; stage: number; tool: string; head: string; tree: string; planHash: string };
 type OutputMount = { source: string; path: string; writable: boolean };
 export type DockerStartIntent={id:string;containerId:string;directory:string;binding:Readonly<Binding>|null};
-export type DockerStartGate={refresh?:(intent?:DockerStartIntent)=>Promise<void>;start?:(effect:()=>void,intent?:DockerStartIntent)=>void;observationFailed?:()=>void};
+export type DockerStartGate={refresh?:(intent?:DockerStartIntent)=>Promise<void>;start?:(effect:()=>void,intent?:DockerStartIntent)=>void;observationFailed?:()=>void;expectedImage?:string};
 type Options = { directory: string; work?: string; resultDirectory?: string; dependencies?: string; readOnlyWork?: true; outputMounts?: OutputMount[]; argv: string[]; timeoutMs: number; maxBytes: number; binding?: Binding; onSpawn?: (pid: number) => Promise<void>;startGate?:DockerStartGate };
 type Connection = { config: DockerConfig; imageId?:string; clientSelection?:ExternalExecutable; clientSha256: string; engineId: string; serverVersion: string; imageEnv: string[]; uid: number; gid: number };
 type RecordData = {
@@ -116,22 +116,27 @@ async function validateMounts(o: Options) {
 
 export class DockerRuntime {
   constructor(readonly connection: Connection, readonly settings: string) {}
-  static async observe(value: unknown, directory: string): Promise<DockerRuntime> {
+  static async observe(value: unknown, directory: string,expectedImage?:string): Promise<DockerRuntime> {
     const config = parseDockerConfig(value),clientSelection=selectExternalExecutable(config.client),resolvedClient=clientSelection.realpath;
+    if(expectedImage!==undefined&&(!imagePattern.test(expectedImage)||imagePattern.test(config.image)&&config.image!==expectedImage))
+      throw new Error('docker_reviewed_image_changed');
     const client = await lstat(resolvedClient), socket = await lstat(config.endpoint.slice(7));
     if (!client.isFile() || !(client.mode & 0o111) || !socket.isSocket() || await realpath(config.endpoint.slice(7)) !== config.endpoint.slice(7)) throw new Error('invalid_local_docker_connection');
     const uid = process.getuid?.(), gid = process.getgid?.(); if (!uid || gid === undefined) throw new Error('docker_nonroot_controller_required');
     await privateDirectory(directory, true); const settings = join(directory, 'client-config'); await mkdir(settings, { mode: 0o700 });
-    const info = await call(config, settings, directory, ['info', '--format', '{{json .}}'],clientSelection), image = await call(config, settings, directory, ['image', 'inspect', config.image],clientSelection);
+    // The registered config remains part of the original capture. A previously
+    // reviewed image is resolved by ID, even when its original tag has moved.
+    const reference=expectedImage??config.image;
+    const info = await call(config, settings, directory, ['info', '--format', '{{json .}}'],clientSelection), image = await call(config, settings, directory, ['image', 'inspect', reference],clientSelection);
     if (info.exit || image.exit) throw new Error('docker_existing_runtime_unavailable');
     const engine = JSON.parse(info.stdout), images = JSON.parse(image.stdout), metadata = images[0];
-    if (engine.OSType !== 'linux' || typeof engine.ID !== 'string' || images.length !== 1 || !imagePattern.test(metadata?.Id??'') || imagePattern.test(config.image)&&metadata.Id!==config.image || metadata.Os !== 'linux' || Object.keys(metadata.Config.Volumes ?? {}).length) throw new Error('unsupported_docker_runtime');
+    if (engine.OSType !== 'linux' || typeof engine.ID !== 'string' || images.length !== 1 || !imagePattern.test(metadata?.Id??'') || imagePattern.test(reference)&&metadata.Id!==reference || metadata.Os !== 'linux' || Object.keys(metadata.Config.Volumes ?? {}).length) throw new Error('unsupported_docker_runtime');
     const connection: Connection = { config, imageId:metadata.Id,clientSelection, clientSha256:clientSelection.sha256, engineId: engine.ID, serverVersion: engine.ServerVersion, imageEnv: metadata.Config.Env ?? [], uid, gid };
     await atomic(directory, 'connection.json', connection);
     return new DockerRuntime(connection, settings);
   }
   static async prepare(value: unknown, directory: string,startGate?:DockerStartGate): Promise<DockerRuntime> {
-    const runtime=await DockerRuntime.observe(value,directory).catch(error=>{startGate?.observationFailed?.();throw error;});
+    const runtime=await DockerRuntime.observe(value,directory,startGate?.expectedImage).catch(error=>{startGate?.observationFailed?.();throw error;});
     const {config,uid}=runtime.connection;
     const probe = `const fs=require('node:fs'),cp=require('node:child_process');const lines=new Map(fs.readFileSync('/proc/self/status','utf8').split(String.fromCharCode(10)).map(l=>{const i=l.indexOf(':');return [l.slice(0,i),l.slice(i+1).trim()]}));console.log(JSON.stringify({node:process.version,sqliteTransactions:(()=>{const d=new(require('node:sqlite').DatabaseSync)(':memory:');try{d.exec('BEGIN');return d.isTransaction===true;}finally{d.close();}})(),git:cp.execFileSync('/usr/bin/git',['--version'],{encoding:'utf8'}).trim(),uid:process.getuid(),seccomp:lines.get('Seccomp')==='2',noNewPrivileges:lines.get('NoNewPrivs')==='1',capabilitiesEmpty:/^0+$/.test(lines.get('CapEff'))}));`;
     const r = await runtime.run({ directory: join(directory, 'probe'), argv: [config.node, '-e', probe], timeoutMs: 10_000, maxBytes: 16_384,startGate });

@@ -93,6 +93,7 @@ function appendSupplementReview(row,planning){
   else if(planning.state==='pending_or_unknown')row.append(el('p','原审查已登记，完整结论待核。','small'));
   else if(planning.state==='ready_to_retry')row.append(el('p','原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
+    if(planning.environmentChanged)row.append(el('p','原双审报告继续保留。请在原工作登记的验证环境中重新审查。','small'));
     for(const [company,report] of [['OpenAI',planning.openai],['Moonshot',planning.moonshot]]){
       if(!report)continue;
       const detail=append(el('details'),el('summary',company+' · '+report.verdict),el('p',report.report,'chat-text'));

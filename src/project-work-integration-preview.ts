@@ -123,7 +123,7 @@ async function readValidationSetup(directory:string,input:WorkIntegrationPreview
 }
 
 type ValidationSetup=Awaited<ReturnType<typeof readValidationSetup>>;
-async function readValidationTests(verification:string,{plan,binding,sealed}:ValidationSetup,startingFirstAttempt=false){
+async function readValidationTests(verification:string,{plan,binding,sealed}:ValidationSetup,startingFirstAttempt=false,expectedImage?:string){
   const files=new Set(await readdir(verification)),attempts=new Set<string>();
   for(const name of files){
     if(!/^tests(?:-|$)/.test(name))continue;
@@ -155,7 +155,7 @@ async function readValidationTests(verification:string,{plan,binding,sealed}:Val
       const {H,T,input,planSha256,sourceTreeSha256}=binding;
       const captures=(await readdir(directory)).filter(path=>path.startsWith('tool-')).sort();
       const expected=Array.from({length:original.result.tools.length},(_,i)=>'tool-'+i).sort();
-      if(original.result.T!==T||original.result.sourceInput.executionView!=='project_candidate_checkout'||
+      if(expectedImage&&original.imageId!==expectedImage||original.result.T!==T||original.result.sourceInput.executionView!=='project_candidate_checkout'||
          treeHash(original.tested)!==sourceTreeSha256||canonical(captures)!==canonical(expected))
         throw testsUnknown();
       const receipt={input,H,T,planSha256,resultSha256:hash(canonical(original.result))};
@@ -182,7 +182,7 @@ async function readValidationTests(verification:string,{plan,binding,sealed}:Val
   return {kind:'unstarted' as const,name,admission:admission(name),reason};
 }
 
-export async function readWorkIntegrationValidation(directory:string,input:WorkIntegrationPreviewInput,onTested?:(project:ProjectContract)=>void){
+export async function readWorkIntegrationValidation(directory:string,input:WorkIntegrationPreviewInput,onTested?:(project:ProjectContract)=>void,expectedImage?:string){
   const verification=join(directory,'validation');
   if(!await exists(verification))return null;
   try{
@@ -191,7 +191,7 @@ export async function readWorkIntegrationValidation(directory:string,input:WorkI
     const attempt=await validationAttempt(verification,candidateStep(directory,input,preview.tree));
     if(attempt.notStarted)return {state:'not_started' as const,B:input.B,reason:attempt.notStarted.reason};
     const setup=await readValidationSetup(directory,input,preview.tree,attempt.path);
-    const tests=await readValidationTests(verification,setup);
+    const tests=await readValidationTests(verification,setup,false,expectedImage);
     if(tests.kind==='unstarted')return {state:'not_started' as const,B:input.B,reason:tests.reason};
     if(tests.hasReceipt&&tests.result.state==='tested')onTested?.(setup.plan.project);
     return tests.hasReceipt?tests.result:{...tests.result,state:'receipt_pending' as const,outcome:tests.result.state};
@@ -199,7 +199,7 @@ export async function readWorkIntegrationValidation(directory:string,input:WorkI
 }
 
 export async function validateWorkIntegration(directory:string,input:WorkIntegrationPreviewInput,
-  project:ProjectContract,check:()=>Promise<void>,authorize:(workspace:string,H:string)=>Promise<DockerStartGate>){
+  project:ProjectContract,check:()=>Promise<void>,authorize:(workspace:string,H:string)=>Promise<DockerStartGate>,expectedImage?:string){
   const preview=await readWorkIntegrationPreview(directory,input);
   if(input.criteria&&project.testPlanSha256!==input.criteria.testPlanSha256)throw testsUnknown();
   if(preview?.state!=='clean'||!project.projectFiles)throw new Error('project_work_integration_clean_preview_required');
@@ -252,7 +252,7 @@ export async function validateWorkIntegration(directory:string,input:WorkIntegra
     });
     if(!setup)return pending(input);
     if(fresh){await put(join(verification,'setup.json'),setup.binding);setup.sealed=true;}
-    let tests=await readValidationTests(verification,setup,fresh).catch(error=>{if(fresh)throw error;return null;});
+    let tests=await readValidationTests(verification,setup,fresh,expectedImage).catch(error=>{if(fresh)throw error;return null;});
     if(!tests)return pending(input);
     if(tests.kind==='unstarted'){
       const testDirectory=join(verification,tests.name);
@@ -264,8 +264,8 @@ export async function validateWorkIntegration(directory:string,input:WorkIntegra
         await put(testDirectory+'-refusal.json',{admission:tests.admission,reason,testInvoked:false});
         throw error;
       }
-      await testProject(workspace,testDirectory,setup.plan.project,gate);
-      tests=await readValidationTests(verification,setup);
+      await testProject(workspace,testDirectory,setup.plan.project,{...gate,expectedImage:expectedImage??gate.expectedImage});
+      tests=await readValidationTests(verification,setup,false,expectedImage);
       if(tests.kind!=='result')throw testsUnknown();
     }
     if(!tests.hasReceipt){

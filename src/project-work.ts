@@ -54,7 +54,7 @@ type SharedMemberProof={workId:string;version:number;issueBodySha256:string;resu
 type SharedBinding={group:SupplementGroup;decisionSha256:string;reviewRun:string;members:SharedMemberProof[];
   validation:{testPlanSha256:string;passed:boolean;tools:Array<{id:string;status:string;successfulExit:boolean}>}};
 type TestedIntegration=Extract<NonNullable<Awaited<ReturnType<typeof readWorkIntegrationValidation>>>,{state:'tested'|'failed'}>;
-type SharedFormalMember={owned?:boolean;repairedH?:string;sharedCandidate?:{H:string;workspace:string;sharedDecisionSha256:string;adoption:SharedFormalAdoption}};
+type SharedFormalMember={owned?:boolean;repairedH?:string;sharedCandidate?:{H:string;workspace:string;sharedDecisionSha256:string;image:string;adoption:SharedFormalAdoption}};
 type SharedMemberLookup=(scope:ProjectChatScope,target:SupplementTarget,receipt:string,text:string,issue:number)=>Promise<SharedFormalMember|null>;
 // Legacy combinations keep their original source (also the directory key).
 // The formal criteria bind both direct results and combined results.
@@ -102,9 +102,9 @@ export class ProjectWork{
     this.supplementReads.set(key,read);
     try{return await read;}finally{this.supplementReads.delete(key);}
   }
-  supplementReviewState(input:SupplementReviewInput){
+  supplementReviewState(input:SupplementReviewInput,selected?:SupplementVerification){
     return this.issueReviews.has(supplementPlanningDirectory(this.config.root,input))
-      ?Promise.resolve({state:'running'}):supplementPlanningStatus(this.config.root,input,this.config.verification);
+      ?Promise.resolve({state:'running'}):supplementPlanningStatus(this.config.root,input,this.config.verification,selected);
   }
   async sharedSupplementPlanning(group:SupplementGroup,executionKind?:string){
     const requestId='supplement-'+group.id;
@@ -112,7 +112,14 @@ export class ProjectWork{
       return {input:null,source:null,status:{state:'running' as const},decision:null};
     return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture');
   }
+  private async sharedEnvironment(decision:SharedSupplementDecision){
+    const planning=await this.sharedSupplementPlanning(decision.group);
+    if(!planning?.decision||canonical(planning.decision)!==canonical(decision)||!planning.verification?.imageId)
+      throw new Error('project_shared_supplement_test_environment_changed');
+    return planning.verification as SupplementVerification&{imageId:string};
+  }
   async sharedMembers(scope:ProjectChatScope,decision:SharedSupplementDecision){
+    const selected=await this.sharedEnvironment(decision);
     const controls=await this.controls(scope);
     const members=await Promise.all(decision.group.members.map(async member=>{
       const {issue}=await controls.supplementMemberMaterial(member.target);
@@ -129,8 +136,7 @@ export class ProjectWork{
       }
       throw new Error('project_shared_supplement_member_pending');
     }));
-    const selected=members[decision.group.members.findIndex(member=>member.id===decision.group.anchor)]?.verification;
-    if(!selected||members.some(member=>!sameSupplementEnvironment(member.verification,selected)))
+    if(members.some(member=>!member.verification.imageId||!sameSupplementEnvironment(member.verification,selected)))
       throw new Error('project_shared_supplement_test_environment_incompatible');
     return members.map(({verification:_,...member})=>member);
   }
@@ -164,13 +170,14 @@ export class ProjectWork{
       source:{...inputs.binding,H,H0},integration:{tree:tested.T,evidenceSha256:hash(canonical(tested))}};
   }
   async sharedSupplementCombination(scope:ProjectChatScope,decision:SharedSupplementDecision,members:CoveredMember[],verifyMembers?:()=>Promise<CoveredMember[]>){
+    const {imageId}=await this.sharedEnvironment(decision);
     const inputs=this.sharedIntegrationInputs(scope,decision,members);
     const {resolved,repositories,baseRepository,authority,binding,directory,testPlan,testPlanSha256,bytes}=inputs,{B,target}=binding;
     if(!verifyMembers){
       if(!await exists(testPlan))return null;
       if(!(await regular(testPlan)).equals(Buffer.from(bytes)))throw new Error('project_shared_supplement_binding_changed');
       const combination=await sharedWorkIntegration(directory,binding,baseRepository,members);
-      const result=await readWorkIntegrationValidation(combination.directory,combination.input);
+      const result=await readWorkIntegrationValidation(combination.directory,combination.input,undefined,imageId);
       return result?{...result,B}:combination.preview;
     }
     const admit=()=>{
@@ -202,7 +209,7 @@ export class ProjectWork{
         if(plan.dependencyDirectory!==authority.dependencyDirectory||canonical(plan.executor)!==canonical(authority.executor))
           throw new Error('project_shared_supplement_test_environment_changed');
         return validateWorkIntegration(combination.directory,combination.input,{...project,testPlan,testPlanSha256},
-          check,(workspace,H)=>authorize(workspace,H,testPlanSha256));
+          check,(workspace,H)=>authorize(workspace,H,testPlanSha256),imageId);
       },members);
     if(result.state==='tested'||result.state==='failed'){
       await check();
@@ -226,6 +233,7 @@ export class ProjectWork{
     const decision=(await this.sharedSupplementPlanning(shared.group))?.decision;
     if(!decision||decision.inputSha256!==shared.decisionSha256||decision.reviewRun!==shared.reviewRun)
       throw new Error('project_shared_supplement_binding_changed');
+    const {imageId}=await this.sharedEnvironment(decision);
     const covered=await this.sharedMembers(scope,decision),inputs=this.sharedIntegrationInputs(currentScope,decision,covered);
     const steps=covered.map((_,i)=>integrationOriginals(join(inputs.directory,'member-'+(i+1)),i===covered.length-1));
     const plan=integrationOriginals(inputs.directory,false,['shared-tests.json']);
@@ -236,7 +244,7 @@ export class ProjectWork{
       const {testPlan,testPlanSha256,dependencyHash}=project;
       if(testPlan!==inputs.testPlan||testPlanSha256!==inputs.testPlanSha256)throw new Error('project_shared_supplement_binding_changed');
       test={testPlan,testPlanSha256,dependencyHash};
-    });
+    },imageId);
     if(verified?.state!=='tested'||!test||canonical(this.sharedReviewBinding(decision,covered,inputs,verified))!==canonical(binding))
       throw new Error('project_shared_supplement_binding_changed');
     const check=()=>{
@@ -269,9 +277,10 @@ export class ProjectWork{
     const path=supplementPlanningDirectory(this.config.root,input);
     if(this.issueReviews.has(path))return {state:'running',requestId:input.requestId};
     const config=await this.executor(true),mode=config.executionKind??'native_capture';
-    if(await this.supplementReview(input,mode,source.context,source.verification))return {state:'returned',requestId:input.requestId};
+    const previous=await this.supplementReviewState(input,source.verification);
+    if(!(previous&&'environmentChanged' in previous&&previous.environmentChanged)&&
+       await this.supplementReview(input,mode,source.context,source.verification))return {state:'returned',requestId:input.requestId};
     if(await exists(path)){
-      const previous=await this.supplementReviewState(input);
       const revision=revise&&previous?.state==='returned'&&'canRevise' in previous&&previous.canRevise&&previous.reviewSha256===revise;
       if(!revision&&(revise||previous?.state!=='ready_to_retry'))return {state:previous?.state??'pending_or_unknown',requestId:input.requestId};
     }else if(revise){

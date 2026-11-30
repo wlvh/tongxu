@@ -24,7 +24,7 @@ import type {RepairPlan} from './repair.js';
 type Row=Record<string,any>;
 type PredecessorCandidate={H1:string;coveringCandidate?:never}|{H1:null;coveringCandidate:string};
 export type ImplementationRequest={schemaVersion:1;kind:'tongxu-issue-implementation';id:string;task:string;adoptedScope:{adoption:string;body:ScopeBody;bodySha256:string;source:string};issue:{number:number;body:string;bodySha256:string;adjudication:string};workspaceRequest:ProjectRequest;workflowPrompt?:CodingWorkflowPrompt;issueReviewSha256?:string;editProfile?:EditProfile;implementationAI?:ImplementationAI;origin?:ProjectWorkOrigin;continuation?:{logicalOwner:string;originalTarget:{source:string;requestId:string;task:string;operation:string};predecessor:{requestId:string;operation:string;resultSha256:string}&PredecessorCandidate;supplement:{id:string;text:string};amendment?:ReviewedSupplement;endedRepair?:EndedRepairSupplement;history:Array<{requestId:string;operation:string;H0:string;H1:string|null;coveringCandidate?:string;sessionId:string;report:Row;supplement?:{id:string;text:string}}>}};
-export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<void>;unsent():void;check(effect?:()=>void,sharedWriteTransaction?:boolean):void;dispatch():void;beforeFirstInput?():void;turnStarted?():void;dispatchGate?<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T;validationDefinition?:unknown};
+export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<void>;unsent():void;check(effect?:()=>void,sharedWriteTransaction?:boolean):void;dispatch():void;beforeFirstInput?():void;turnStarted?():void;dispatchGate?<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T;validationDefinition?:unknown;testImage?:string};
 type ValidationCorrectionGate=ImplementationGate&{beforeFirstInput():void;correctionBootstrapEnded(evidence:CorrectionBootstrapEvidence):void};
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
   // Keep intent durable if transport or the following commit fails. A second
@@ -118,8 +118,9 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   const lease=await acquireWorkspace(plan.workspace,operation,false,grant);
   let session:BoundedCodexSession|undefined;
   let projectValidationCallId:string|undefined,failedReplacement=false;
+  const testGate={refresh:()=>external.refresh(),start:(effect:()=>void)=>external.check(effect),expectedImage:external.testImage};
   const gate=new RepairTools(plan.workspace,operation,grant,lease,plan.nodeExecutable,structuredClone(initial),plan.candidate.H,
-    async directory=>{const result=await testProject(plan.workspace,directory,plan.project!,{refresh:()=>external.refresh(),start:effect=>external.check(effect)});if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(result);},
+    async directory=>{const result=await testProject(plan.workspace,directory,plan.project!,testGate);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(result);},
     effect=>external.check(effect),()=>external.refresh(),plan.project.materialView?{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]}:undefined,editProfile);
   try{
     const nativeDirectory=firstSend?.reference.nativeDirectory??join(operation,'implementer');
@@ -144,6 +145,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     const current=await gate.check(),changed=gate.writableChanges(current);
     const validation=grant.projectFiles&&exercised.includes('tongxu_run_tests')?await readLatestProjectToolValidation(operation,nativeDirectory,plan):null;
     if(validation){
+      if(external.testImage&&validation.imageId!==external.testImage)throw new Error('project_supplement_test_environment_changed');
       if(treeHash(current)!==treeHash(validation.tested))throw new Error('implementation_agent_did_not_test_current_tree');
       projectValidationCallId=validation.callId;
       if(report.decision!=='needs_owner'&&!validation.result.passed)throw new Error('implementation_registered_tests_failed');
@@ -165,7 +167,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     if(grant.projectFiles){
       if(!validation)throw new Error('implementation_actual_change_and_tests_required');
       tests=validation.result;
-    }else tests=await testProject(plan.workspace,join(operation,'attempt-1','post-repair-1'),plan.project,{refresh:()=>external.refresh(),start:effect=>external.check(effect)});
+    }else tests=await testProject(plan.workspace,join(operation,'attempt-1','post-repair-1'),plan.project,testGate);
     if(!tests.passed||!tests.executionHealthy)throw new Error('implementation_registered_tests_failed');
     if(!grant.projectFiles){
       const calls=await Promise.all((await readdir(join(operation,'calls'))).filter(name=>name.endsWith('.json')).map(async name=>JSON.parse((await regular(join(operation,'calls',name))).toString())));
@@ -225,7 +227,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const openWriter=async()=>{
    await admit?.();
    const lease=await acquireWorkspace(plan.workspace,operation,false,grant);
-   const gate=new RepairTools(plan.workspace,directory,grant,lease,plan.nodeExecutable,structuredClone(proof.current),plan.candidate.H,async d=>{const t=await testProject(plan.workspace,d,plan.project!,{refresh,start:effect=>external.check(effect)});if(!t.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(t);},effect=>external.check(effect),refresh,projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]},editProfile,proof.initial);
+   const gate=new RepairTools(plan.workspace,directory,grant,lease,plan.nodeExecutable,structuredClone(proof.current),plan.candidate.H,async d=>{const t=await testProject(plan.workspace,d,plan.project!,{refresh,start:effect=>external.check(effect),expectedImage:external.testImage});if(!t.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(t);},effect=>external.check(effect),refresh,projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]},editProfile,proof.initial);
    await gate.handoff(sessionId,'new_implementer_context');
    return {gate,lease};
   };
@@ -241,9 +243,10 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const capture=await readRepairSession(reference.nativeDirectory);await verifyImplementationModel(request,plan,proof.manifest,reference.nativeDirectory);if(capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(report))throw new Error('implementation_validation_complete_implemented_required');
   const current=await gate.check(),changed=gate.writableChanges(current);
   const latest=projectFiles?await readLatestProjectToolValidation(directory,reference.nativeDirectory,plan):null;
+  if(latest&&external.testImage&&latest.imageId!==external.testImage)throw new Error('project_supplement_test_environment_changed');
   if(latest&&treeHash(latest.tested)!==treeHash(current))throw new Error('implementation_agent_did_not_test_current_tree');
   const testsDirectory=latest?.directory??join(directory,'post-repair');
-  const tests=latest?.result??await testProject(plan.workspace,testsDirectory,plan.project!,{refresh,start:effect=>external.check(effect)});
+  const tests=latest?.result??await testProject(plan.workspace,testsDirectory,plan.project!,{refresh,start:effect=>external.check(effect),expectedImage:external.testImage});
   if(!tests.executionHealthy)throw new Error('project_test_environment_or_capture_failed');
   const common={requestId:request.id,task:request.task,H0:request.workspaceRequest.candidate.H,report,sessionId,completeCapture:true,newNativeContext:true,nativeSessionResumed:false,validationCorrection:reference,...(firstInputContinuation?{firstInputContinuation}:{}),testsDirectory,tests,modelTests:projectModelTestResult(tests),treeSha256:treeHash(current)};
   if(!tests.passed){await readFailedValidationTests(testsDirectory,plan);const result={...common,status:'failed' as const,H1:null};save(join(directory,'result.json'),result);gate.phase='closed';await releaseWorkspace(plan.workspace,lease,'failed');return result;}

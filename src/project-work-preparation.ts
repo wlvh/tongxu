@@ -245,7 +245,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   const checkCurrent=async(boundary?:'source')=>{assertRunning();await o.check(boundary);assertRunning();};
   const check=()=>checkCurrent(),checkSource=()=>checkCurrent('source');
   const T=(await fixedGit(o.source,['rev-parse',o.source.H+'^{tree}'])).toString().trim();
-  const validationEnvironment=await prepareWorkEnvironment(o.verification,join(o.directory,'environment'),o.source.H,T,{refresh:check,start:effect=>{if(o.stopped())throw new Error('project_work_preparation_stopped');effect();}});
+  const validationEnvironment=await prepareWorkEnvironment(o.verification,join(o.directory,'environment'),o.source.H,T,{refresh:check,expectedImage:o.expectedImage,start:effect=>{if(o.stopped())throw new Error('project_work_preparation_stopped');effect();}});
   if(o.expectedImage&&validationEnvironment.imageId!==o.expectedImage)throw new Error('project_supplement_test_environment_changed');
   await check();
   const previous=await previousPreparationContext(o.previous,o.source,o.issue,o.goal);

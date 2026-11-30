@@ -498,6 +498,7 @@ test('local revocation after validation correction registration prevents transpo
 test('validation correction resumes after a pre-launch billing read failure',t=>firstUseProjectWork(t,'project-development-failure',true,'billing-read'));
 test('ordinary project work reuses one Owner grant across independent A and B, stops only A, and implements a reviewed supplement after reopening',t=>firstUseProjectWork(t,'project-development'));
 test('ordinary project chat saves exact A and B receipts while the unselected C source is unavailable',t=>firstUseProjectWork(t,'project-development-receipt'));
+test('ordinary legacy receipt continues its exact operation after the old message controller releases',t=>firstUseProjectWork(t,'project-development-legacy-resume'));
 for(const recovery of ['authority','receipt-pass','receipt-fail'] as const)
  test('ordinary combination verification cold recovery '+recovery,t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,recovery));
 for(const boundary of ['stop-before-start','revoke-before-start','stop-at-start','revoke-at-start'] as const)
@@ -509,6 +510,8 @@ test('ordinary Issue double review resumes a proven zero-input attempt after col
 test('ordinary Issue double review reads a sent first seat without sending either seat again',t=>firstUseProjectWork(t,'review-recovery-sent'));
 test('ordinary supplement double review retries zero inputs then revises the same receipt from both original reports',t=>firstUseProjectWork(t,'supplement-review-revision'));
 test('ordinary supplement planning and cold recovery use the original registered Docker image despite an unusable default',t=>firstUseProjectWork(t,'supplement-work-environment'));
+test('ordinary project chat can re-review the same completed legacy receipt in the originally registered work environment',t=>firstUseProjectWork(t,'supplement-legacy-environment'));
+test('ordinary shared verification uses the reviewed image after an isolated Docker tag moves',t=>firstUseProjectWork(t,'shared-interface-retag'));
 test('ordinary shared supplement does not send when both members have passed in incompatible registered Docker images',t=>firstUseProjectWork(t,'shared-work-environment-mismatch'));
 test('ordinary local combination review retries only the proven unsent attempt',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'local-review'));
 test('ordinary formal review requires the actual integration tree and refuses a changed receipt at transport',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'formal-currentness'));

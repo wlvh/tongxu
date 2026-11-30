@@ -102,7 +102,8 @@ export type CompositionMemberProbe=(member:{
 
 export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery,compositionProbe?:CompositionMemberProbe){
  const receiptOnly=fault==='project-development-receipt';
- if(receiptOnly)fault='project-development';
+ const legacyResume=fault==='project-development-legacy-resume';
+ if(receiptOnly||legacyResume)fault='project-development';
  const factualDelivery=fault==='ordinary-factual-revision',historicalDirectory=fault==='ordinary-historical-directory';
  const materialChange=fault==='ordinary-formal-material-change';
  const deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery||historicalDirectory||materialChange;
@@ -111,11 +112,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
  const sharedPreviewRecovery=fault==='shared-verification-recover-init';
  const sharedInstallation=fault==='shared-installation';
+ const sharedRetag=fault==='shared-interface-retag';
  const sharedEnvironmentMismatch=fault==='shared-work-environment-mismatch';
- const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery||sharedEnvironmentMismatch;
+ const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery||sharedEnvironmentMismatch||sharedRetag;
  const projectRepository=sharedInstallation?'wlvh/tongxu':'fixture/reception';
  const supplementEnvironment=fault==='supplement-work-environment';
- const supplementRevision=fault==='supplement-review-revision'||supplementEnvironment;
+ const legacySupplementEnvironment=fault==='supplement-legacy-environment';
+ const supplementRevision=fault==='supplement-review-revision'||supplementEnvironment||legacySupplementEnvironment;
  const issueRecovery=fault==='review-recovery-issue'||fault==='review-recovery-sent';
  const expiresAfterClose=fault==='readonly-project-grant-expires-after-close';
  const expiredRestart=fault==='readonly-project-expired-grant'||expiresAfterClose;
@@ -352,7 +355,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        validation:{...proposal.validation,replaces:[]}}});return;
    }`+prepared);
    const review="if(context.material?.issue&&context.reviewedInputSha256){";
-   code=code.replace(review,`if(context.material?.issue.body.includes(${JSON.stringify(revisionText)})&&
+   if(!legacySupplementEnvironment)code=code.replace(review,`if(context.material?.issue.body.includes(${JSON.stringify(revisionText)})&&
      !context.material.issue.body.includes('Amend this supplement using both complete exchanged reviews')){
      finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:'REWORK_REQUIRED',
        report:'Cover nonblank input as well.',findings:[{id:'nonblank',priority:1,description:'Keep the nonblank behavior.',evidence:['Acceptance review']}],coverageGaps:[],ownerQuestions:[]});return;
@@ -454,8 +457,18 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    await writeFile(f.configPath,JSON.stringify({...executor,timeoutMs:600000}));
  }
  const registeredImage=process.env.TONGXU_TEST_COMPOSITION_ALTERNATE_IMAGE??'tongxu-linux-validation:20261019';
+ const dockerSettings=join(f.root,'test-image-config');
+ const dockerCommand=(...args:string[])=>childProcess.execFileSync(docker.client,['--host',docker.endpoint,'--config',dockerSettings,...args],{encoding:'utf8'}).trim();
+ const imageId=(image:string)=>dockerCommand('image','inspect','--format','{{.Id}}',image);
+ let tag:string|undefined;
+ if(supplementEnvironment||sharedRetag){
+   await mkdir(dockerSettings,{mode:0o700});
+   tag='tongxu-correctness-fixture:'+randomUUID();
+   dockerCommand('image','tag',supplementEnvironment?registeredImage:docker.image,tag);
+   t.after(()=>{dockerCommand('image','rm',tag!);});
+ }
  const verification=direct?(await (await import('../w2/docker-protocol-fixture.js')).dockerProtocolFixture(t,docker.endpoint)).config:
-   supplementEnvironment||sharedEnvironmentMismatch?{...docker,image:registeredImage}:docker;
+   tag||sharedEnvironmentMismatch||legacySupplementEnvironment?{...docker,image:tag??registeredImage}:docker;
  const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(ownerProgram),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:expiredRestart?120000:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
  const issuePeer=adoptedReview||issueRevisionCase?await additionalFixture(t,'kimi'):null;
  if(issuePeer){
@@ -1690,7 +1703,60 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await writeFile(planPath,canonical(plan));
      await reopen();
    };
+   const validationImage=async(work:typeof a,receipt:string)=>{
+     const q=await QueueStore.open(JSON.parse(await readFile(work.done.draft.catalog.path,'utf8')).entries[0].store);
+     try{
+       const state=q.issueImplementations().state(work.target.source,'supplement-'+receipt);
+       const directory=join(state.plan.operationRoot,'tests','tool-'+state.result.projectValidationCallId);
+       const probe=JSON.parse(await readFile(join(directory,'runtime/probe/execution.json'),'utf8'));
+       const test=JSON.parse(await readFile(join(directory,'tool-0/execution.json'),'utf8'));
+       assert.equal(test.before.Image,probe.connection.imageId);
+       assert.equal(probe.connection.config.image,verification.image);
+       return probe.connection.imageId as string;
+     }finally{q.close();}
+   };
    if(sharedEnvironmentMismatch){assert.notEqual(verification.image,docker.image);await switchDefault(docker);}
+   if(legacySupplementEnvironment){
+     const originalPlanning=IssueImplementationControls.prototype.supplementPlanningInput;
+     await switchDefault(docker);
+     const oldPlanner=t.mock.method(IssueImplementationControls.prototype,'supplementPlanningInput',async function(this:IssueImplementationControls,...args:Parameters<typeof originalPlanning>){
+       const {verification:_,...legacy}=await originalPlanning.apply(this,args);return legacy;
+     });
+     const path=join(config.root,'supplement-planning','supplement-'+id);
+     try{
+       assert.equal((await ask('supplement',{conversationId,requestId:id,target:a.target,text:revisionText})).status,202);
+       assert.equal((await ask('review-supplement',{requestId:id})).status,202);
+       await until(value=>value.supplements[0]?.original.planning?.environmentChanged);
+     }finally{oldPlanner.mock.restore();}
+     const original=await readFile(join(path,'request.json'));
+     assert.equal(JSON.parse(original.toString()).verification,undefined);
+     const oldReview=await readFile(join(path,'review','request.json'));
+     await reopen();
+     const old=(await get(conversation)).value.supplements[0];
+     assert.deepEqual([old.id,old.compiledRequest,old.original.ready,old.original.planning.approved,old.original.canRequestReview],
+       [id,null,false,false,true]);
+     assert.equal(old.original.planning.openai.verdict,'PASS');
+     assert.equal(old.original.planning.moonshot.verdict,'PASS');
+     const revise=old.original.planning.reviewSha256;
+     const before=await readFile(f.trace);
+     assert.equal((await ask('review-supplement',{requestId:id})).value.state,'returned');
+     assert.equal((await ask('review-supplement',{requestId:id,revise:'0'.repeat(64)})).value.state,'returned');
+     assert.equal((await ask('continue-supplements',{target:a.target})).status,202);
+     assert.equal(await exists(join(path,'requirement-2')),false);
+     assert.deepEqual(await readFile(f.trace),before);
+     assert.equal((await ask('review-supplement',{requestId:id,revise})).status,202);
+     const ready=(await until(value=>value.supplements[0]?.original.ready&&value.supplements[0]?.original.planning?.version===2)).supplements[0];
+     assert.deepEqual([ready.id,ready.original.planning.version,ready.original.planning.history[0].reviewSha256],[id,2,revise]);
+     const newEnvironment=JSON.parse(await readFile(join(path,'requirement-2','preparation','environment','observation.json'),'utf8'));
+     assert.equal(newEnvironment.configuration.image,verification.image);
+     assert.deepEqual(await readFile(join(path,'request.json')),original);
+     assert.deepEqual(await readFile(join(path,'review','request.json')),oldReview);
+     await reopen();
+     assert.equal((await ask('continue-supplements',{target:a.target})).status,202);
+     assert.ok((await until(value=>value.supplements[0]?.original.successful)).supplements[0].original.coveringCandidate);
+     assert.equal(await validationImage(a,id),newEnvironment.imageId);
+     return;
+   }
    if(supplementRevision){
      if(supplementEnvironment){
        assert.notEqual(verification.image,docker.image);
@@ -1737,10 +1803,20 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.deepEqual(await readFile(join(reviewRoot,'request.json')),original);
      await reopen();
      assert.equal((await get(conversation)).value.supplements[0].original.planning.reviewSha256,returned.original.planning.reviewSha256);
+     let originalImage:string|undefined;
+     if(supplementEnvironment){
+       originalImage=imageId(tag!);assert.notEqual(originalImage,imageId(docker.image));
+       dockerCommand('image','tag',docker.image,tag!);
+       assert.notEqual(imageId(tag!),originalImage);
+     }
      assert.equal((await ask('continue-supplements',{target:a.target})).status,202);
      const implemented=(await until(v=>v.supplements[0]?.original.successful)).supplements[0].original;
      const revisedRequest=JSON.parse(await readFile(join(dirname(reviewRoot),'requirement-2','review','request.json'),'utf8'));
      assert.equal(implemented.requirementSha256,revisedRequest.material.issue.bodySha256);
+     if(originalImage){
+       assert.equal(await validationImage(a,id),originalImage);
+       t.diagnostic(JSON.stringify({originalImage,retargeted:imageId(tag!),requestId:id,validationImage:originalImage}));
+     }
      return;
    }
    const b=await originalWork(202),beforeTrace=await readFile(f.trace),text=sharedText;
@@ -1791,6 +1867,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal((await group()).canVerify,true);
    const originalModel=await readFile(f.trace);
    const originals=join(config.root,'supplement-planning','supplement-'+id);
+   let originalImage:string|undefined;
+   if(sharedRetag){
+     originalImage=imageId(tag!);assert.notEqual(originalImage,imageId(registeredImage));
+     dockerCommand('image','tag',registeredImage,tag!);
+     assert.notEqual(imageId(tag!),originalImage);
+   }
    let refusedInit:{directory:string;files:string[];bytes:Buffer[]}|undefined;
    if(sharedPreviewRecovery){
      const sharedMembers=ProjectWork.prototype.sharedMembers;
@@ -1835,6 +1917,14 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.deepEqual(verified.members.map((row:any)=>row.H),members);
    assert.deepEqual((await ask('verify-shared-supplement',{requestId:id})).value,result.value);
    assert.deepEqual(await readFile(f.trace),originalModel);
+   if(originalImage){
+     const proof=JSON.parse(await readFile(join(dirname(checkout),'tests','tool-0','execution.json'),'utf8'));
+     assert.equal(proof.before.Image,originalImage);
+     await reopen();
+     assert.equal((await group()).validation.state,'tested');
+     t.diagnostic(JSON.stringify({originalImage,retargeted:imageId(tag!),combination:result.value.H,validationImage:proof.before.Image}));
+     return;
+   }
    if(refusedInit){
      const {directory,files,bytes}=refusedInit;
      assert.deepEqual(await Promise.all(files.map(name=>readFile(join(directory,name)))),bytes);
@@ -3402,6 +3492,41 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const approvedReceipt=(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements[0];
      assert.equal(approvedReceipt.original.ready,true,JSON.stringify(approvedReceipt.original));
      const priorInputs=(await readFile(f.trace,'utf8')).split('model-input').length-1;
+     let resumedOperation:string|undefined;
+     if(legacyResume){
+       const begin=IssueImplementationControls.prototype.begin;
+       const controller=new DatabaseSync(join(reviews.store,'messages-'+reviewed.run,'controller.sqlite'));
+       let locked=false;
+       const hold=t.mock.method(IssueImplementationControls.prototype,'begin',async function(this:IssueImplementationControls,...args:Parameters<typeof begin>){
+         if(args[1]===compiled&&!locked){controller.exec('BEGIN IMMEDIATE');locked=true;}
+         return begin.apply(this,args);
+       });
+       const continuation=()=>post('/api/project-secretary/continue-supplements',{target});
+       try{
+         assert.equal((await continuation()).status,202);
+         const waiting=await until(()=>detail(b),row=>row.execution?.requests.some((r:any)=>r.id===compiled&&r.reason==='message_controller_active'&&!r.controllerActive));
+         const reserved=waiting.execution.requests.find((r:any)=>r.id===compiled);
+         assert.equal(reserved.phase,'prepared');
+         const queue=await QueueStore.open(cb.store);
+         try{resumedOperation=queue.issueImplementations().state(cb.id,compiled).operation;}finally{queue.close();}
+         assert.ok(resumedOperation);
+         assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,priorInputs);
+       }finally{hold.mock.restore();if(controller.isTransaction)controller.exec('ROLLBACK');controller.close();}
+       const originalWorkflow=resultState.plan.request.workflowPrompt.revision;
+       const {upstreamRevision}=await import('../../src/role-prompts.js');
+       assert.equal(originalWorkflow,firstCodingWorkflowRevision);
+       assert.notEqual(originalWorkflow,upstreamRevision);
+       const activeWorkflow=AISettings.prototype.workflowRevision;
+       t.mock.method(AISettings.prototype,'workflowRevision',function(this:AISettings,scope:Parameters<typeof activeWorkflow>[0]){
+         return scope.repository.id===repository.id?upstreamRevision:activeWorkflow.call(this,scope);
+       });
+       await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
+       await get('/api/github/projects');
+       const reopened=(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements[0];
+       assert.equal(reopened.id,requestId);assert.equal(reopened.compiledRequest,compiled);assert.equal(reopened.original.resumable,true);
+       assert.equal(reopened.original.operation,resumedOperation);
+       assert.equal((await continuation()).status,202);
+     }
      const processSupplements=ProjectChat.prototype.processSupplements;
      let failedKick=false;
      let retryError:unknown;
@@ -3411,9 +3536,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        catch(error){if(args[1]?.source===target.source)retryError=error;throw error;}
      });
      const retry=()=>post('/api/project-secretary/supplement',{conversationId,requestId,target,text});
-     assert.equal((await retry()).value.duplicate,true);
-     await until(async()=>failedKick,Boolean);
-     assert.equal((await retry()).value.duplicate,true);
+     if(!legacyResume){
+       assert.equal((await retry()).value.duplicate,true);
+       await until(async()=>failedKick,Boolean);
+       assert.equal((await retry()).value.duplicate,true);
+     }
      const activeSupplement=await until(
        async()=>{
          if(retryError)throw retryError;
@@ -3470,6 +3597,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(before.toString().split('model-input').length-1,priorInputs+2);
      assert.equal((await post('/api/project-secretary/continue-supplements',{target})).status,202);
      assert.deepEqual(await readFile(f.trace),before);
+     if(legacyResume){
+       assert.equal(successor.operation,resumedOperation);
+       assert.equal(successorWire.filter((line:any)=>line.method==='turn/start').length,1);
+       t.diagnostic(JSON.stringify({requestId,operation:resumedOperation,first:'prepared/message_controller_active',
+         legacyReview:reviewed.run,implementationInputs:1,correctionInputs:1,extraInputsOnRepeat:0}));
+       return;
+     }
      const laterId=randomUUID(),laterCompiled='supplement-'+laterId,laterText='Also mark corrected downloads.';
      const markerScript="import assert from 'node:assert/strict';import {correctedDownload} from './src/normalize.mjs';assert.equal(correctedDownload,true);";
      const supplementReview=ProjectWork.prototype.supplementReview,begin=IssueImplementationControls.prototype.begin;

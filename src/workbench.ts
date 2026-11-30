@@ -366,7 +366,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       const work=await openProjectWork();
       controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
       controls.setWorkIssue((source,basis,issue)=>work.implementationIssueBasis(scope,source,basis,issue));
-      controls.setSupplementReview((input,kind,verification)=>approvedSupplement(scope,input,kind,verification),input=>work.supplementReviewState(input));
+      controls.setSupplementReview((input,kind,verification)=>approvedSupplement(scope,input,kind,verification),(input,verification)=>work.supplementReviewState(input,verification));
       controls.setEndedRepair(async(target,id,text,operation,onPublished,supplement)=>(await formalForSupplement(scope,target,id,text,operation,onPublished,supplement))?.endedRepair);
       await controls.includeGenerated(work.catalogs(scope,source));
       controls.markGeneratedCurrent(work.currentSources(scope));
@@ -431,8 +431,11 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     if(!group)return work.supplementReview(input,executionKind,undefined,verification);
     if(group.text!==input.text||!group.members.some(member=>member.id===input.requestId.slice('supplement-'.length)&&
        canonical(member.target)===canonical(input.target)))throw new Error('project_shared_supplement_binding_changed');
-    const decision=(await work.sharedSupplementPlanning(group,executionKind))?.decision;
-    return decision?work.supplementReview(input,executionKind,{kind:'member',decision},verification):null;
+    const planning=await work.sharedSupplementPlanning(group,executionKind);
+    if(!planning?.decision)return null;
+    if(verification&&(!planning.verification?.imageId||!verification.imageId||!sameSupplementEnvironment(verification,planning.verification)))
+      throw new Error('project_shared_supplement_test_environment_changed');
+    return work.supplementReview(input,executionKind,{kind:'member',decision:planning.decision},verification);
   };
   const sharedDeliveryView=async(scope:ProjectChatScope,receipt:string,H?:string,workId?:string)=>{
     const value=await (await openProjectWork()).sharedDelivery(scope,receipt,H,workId);
