@@ -2,7 +2,8 @@ import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
 import type {CurrentCheckRef} from './project-work-current.js';
 import {DatabaseSync} from 'node:sqlite';
 import {writeFile} from 'node:fs/promises';
-import {join} from 'node:path';
+import {lstatSync,realpathSync} from 'node:fs';
+import {join,resolve} from 'node:path';
 import {privateDirectory} from './snapshot.js';
 import {regular,exists} from './repair-workspace.js';
 import {canonical} from './comparison.js';
@@ -10,6 +11,7 @@ import type {ProjectChatScope} from './project-chat.js';
 import type {DockerConfig} from './docker-sandbox.js';
 import type {WorkProposal} from './project-work-contract.js';
 import type {IssueRevisionContext} from './project-issue-review.js';
+import {assertFormalDeliveryFile,type FixedDeliveryFile} from './formal-delivery-context.js';
 type Row=Record<string,any>;
 export type IssueProposalAssociation={proposalId:string;issueId:number;number:number;url:string;authorId:number;createdAt:string;observedBodySha256:string;
   proposalHead:string;proposalBodySha256:string;originalGoalSha256:string;workflowRevision:string;authorSession:string;plannerSession:string};
@@ -53,6 +55,24 @@ export class ProjectWorkStore{
     }catch(error){db.exec('ROLLBACK');db.close();throw error;}
     db.exec('CREATE INDEX IF NOT EXISTS issue_proposals_body ON issue_proposals(project,body_sha256)');
     return new ProjectWorkStore(db,path);
+  }
+  static formalDrafts(ref:FixedDeliveryFile,repository:string,issue:number,head:string){
+    const {root}=JSON.parse(assertFormalDeliveryFile(ref).toString());
+    if(typeof root!=='string'||resolve(root)!==root)throw new Error('formal_delivery_current_work_source_required');
+    const path=join(root,'preparations.sqlite'),stat=lstatSync(path);
+    if(!stat.isFile()||stat.nlink!==1||stat.size>64*1024*1024||realpathSync(path)!==path)
+      throw new Error('formal_delivery_current_work_source_required');
+    const db=new DatabaseSync(path,{readOnly:true});
+    try{
+      const rows=db.prepare(`SELECT project,body FROM drafts WHERE json_extract(project,'$[3]')=?
+        AND (issue=? OR json_extract(body,'$.delivery.H')=? OR EXISTS
+          (SELECT 1 FROM json_each(json_extract(body,'$.prior')) w WHERE json_extract(w.value,'$.delivery.H')=?))`)
+        .all(repository.toLowerCase(),issue,head,head);
+      return rows.map(({project,body})=>{
+        const [account,repositoryId,nodeId]=JSON.parse(project as string);
+        return {account,repositoryId,nodeId,draft:JSON.parse(body as string) as ProjectWorkDraft};
+      });
+    }finally{db.close();}
   }
   deliveryCheckpoint(scope:ProjectChatScope,id:string){
     const project=workProjectKey(scope),read=(db:DatabaseSync)=>

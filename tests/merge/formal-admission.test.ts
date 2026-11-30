@@ -1,16 +1,15 @@
 import assert from 'node:assert/strict';
 import test, {type TestContext} from 'node:test';
+import {renameSync} from 'node:fs';
 import {readFile,writeFile,rename} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {join} from 'node:path';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
-import {scopeBodyHash,type ActionRequest} from '../../src/authority-contract.js';
 import {canonical} from '../../src/comparison.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews} from '../../src/formal-review-store.js';
 import {MergeRecords} from '../../src/merge-store.js';
 import {mergeMain} from '../../src/merge-cli.js';
-import type {ManagedMergeBinding} from '../../src/merge-contract.js';
 import type {FormalProjectWork} from '../../src/formal-repair-inbox.js';
 import type {FormalWorkTest} from '../../src/formal-project-work-tests.js';
 import {ProjectWork,type FormalCombinationBinding} from '../../src/project-work.js';
@@ -19,7 +18,6 @@ import {checkFormalDelivery} from '../../src/formal-delivery.js';
 import {receiverMain} from '../../src/receiver-cli.js';
 import {readPacket} from '../../src/queue-evidence.js';
 import {resourceAction} from '../../src/resource-claims.js';
-import {resourceRequestHash,type ResourceRequest} from '../../src/resource-contract.js';
 import {Snapshot,hash} from '../../src/snapshot.js';
 import {verify} from '../../src/verification.js';
 import {startWorkbench} from '../../src/workbench.js';
@@ -29,7 +27,8 @@ import {additionalFixture} from '../w7/additional-cli-fixture.js';
 import {sourceFixture} from '../events/source-fixture.js';
 import {sourceTick} from '../../src/event-tick.js';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
-import {publisherFixture} from './provider-fixture.js';
+import {merge,receive,reserve} from './formal-delivery-fixture.js';
+import {ProjectWorkStore} from '../../src/project-work-store.js';
 
 type Fixture=Awaited<ReturnType<typeof formalFixture>>;
 type OrdinaryResult={work:FormalProjectWork;binding:FormalCombinationBinding;test:FormalWorkTest};
@@ -82,50 +81,6 @@ async function dualReview(t:TestContext,fixture:Fixture,options:{requestId?:stri
   assert.equal(result.holdsTarget,false,JSON.stringify(result.detail));
   assert.equal(result.resourcesSettled,true);
   return result;
-}
-
-async function reserve(f:Fixture,kind:'receive'|'merge',item:string,scope=f.owner.scope,resourceRefs:string[]=[],record=true){
-  const {candidate,context,packet,subjectSha256}=f.q.formalReviews().currentSource(item);
-  const proposal=f.owner.a.inspectRecordedDecision(scope.sha).proposal;
-  assert.equal(proposal.kind,'adopt_scope');
-  const action:ActionRequest={
-    schemaVersion:1,scopeId:context.scope.id,scopeVersion:context.scope.version,
-    scopeBodySha256:scopeBodyHash(proposal.body),repository:candidate.repository,target:candidate.targetRef,
-    action:kind,item,candidate:{H:candidate.H,B:candidate.B,subjectSha256},paths:[],resourceRefs
-  };
-  const role=kind==='receive'?'receiver':'background',intent='delivery-'+kind+'-'+item.slice(0,16)+'-'+packet;
-  const grant=await f.owner.adopt({kind:'confirm_action',adoption:scope.sha,performerRole:role,request:action,
-    expiresAt:new Date(Date.now()+3600000).toISOString()});
-  if(record)f.owner.a.reserveAction(intent,action,role,grant.sha,[scope.observation,grant.observation]);
-  return {intent,action,authorization:grant.sha};
-}
-
-async function receive(f:Fixture,item=f.item,scope=f.owner.scope){
-  const path=join(f.root,'plan.json'),plan=JSON.parse(await readFile(path,'utf8'));
-  const {intent}=await reserve(f,'receive',item,scope);
-  const selected=join(f.root,'receiver-'+item+'.json');
-  await writeFile(selected,canonical({...plan,item,governance:{authorityIntent:intent,resourceRequests:[]}}));
-  return {run:()=>receiverMain(['run','--plan',selected]),count:async()=>(await readFile(join(f.root,'trace.txt'),'utf8')).split('\n').filter(Boolean).length};
-}
-
-async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awaited<ReturnType<typeof ledgerFixture>>){
-  const resource=ledger?.profile.resources[0],item=f.item;
-  const {intent,action}=await reserve(f,'merge',item,f.owner.scope,resource?[resource.ref]:[]);
-  const read=f.q.receiverState(operation),e=f.q.receiverEvidence(operation),c=e.manifest.candidate;
-  const resources:ResourceRequest[]=ledger&&resource?[{schemaVersion:1,ledgerId:ledger.profile.ledgerId,repository:c.repository,
-    operation,authorityIntent:intent,resourceRef:resource.ref,unit:resource.unit,quantity:1,role:'background',actionSha256:hash(canonical(action))}]:[];
-  assert.equal(read.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
-  const binding:ManagedMergeBinding={schemaVersion:1,operation,item,packet:read.result.packet,
-    repository:c.repository,repositoryId:99,pr:c.pr,H:c.H,B:c.B,targetRef:c.targetRef,T:read.result.tree,
-    receptionOperation:operation,judgmentId:read.receiver.judgmentId,receptionBindingHash:read.receiver.bindingHash,
-    authorityIntent:intent,resourceRequests:resources.map(resourceRequestHash),scope:{id:action.scopeId,version:action.scopeVersion,bodySha256:action.scopeBodySha256},
-    arrangement:{id:e.context.arrangement.id,version:e.context.arrangement.version},subjectSha256:null,
-    integrationReference:read.receiver.integrationSha256??null,method:'merge'};
-  const publisher=await publisherFixture(t,binding),path=join(f.root,'merge-reception.json');
-  f.q.merges().configure(Buffer.from(canonical(publisher.profile)));
-  await writeFile(path,canonical({binding,resources}));
-  return {publisher,binding,prepare:()=>mergeMain(['prepare','--store',f.store,'--plan',path]),
-    run:()=>mergeMain(['run','--store',f.store,'--operation',operation])};
 }
 
 async function splitDelivery(t:TestContext,mode='pass'){
@@ -193,7 +148,7 @@ function stopFormalInOtherProcess(store:string,operation:string){
   return execFileSync(process.execPath,['--input-type=module','-e',code,store,operation],{encoding:'utf8',timeout:8000}).trim();
 }
 
-for(const consumer of ['receiver','publisher'] as const)for(const first of ['stop','send'] as const){
+for(const consumer of ['receiver','publisher'] as const)for(const first of ['stop','send','source unavailable'] as const){
   test(`split ${consumer} serializes ${first} at the original formal effect boundary`,async t=>{
     const review=await formalFixture(t),{H,B}=review.live.candidate;
     const delivery=await formalFixture(t,'pass',false,false,{workspace:review.entry.objects,H,B,issue:review.live.issue});
@@ -208,8 +163,13 @@ for(const consumer of ['receiver','publisher'] as const)for(const first of ['sto
     const checked=<T>(effect:()=>T)=>{
       // Both controllers did their last async source refresh before this point.
       if(first==='stop')actions.push(stop());
+      const database=join(review.store,'queue.sqlite'),missing=database+'.fixture-offline';
+      if(first==='source unavailable')renameSync(database,missing);
       finalRead=true;
-      try{return effect();}finally{finalRead=false;}
+      try{return effect();}finally{
+        finalRead=false;
+        if(first==='source unavailable')renameSync(missing,database);
+      }
     };
     if(managed){
       const effect=MergeRecords.prototype.effect;
@@ -228,21 +188,22 @@ for(const consumer of ['receiver','publisher'] as const)for(const first of ['sto
       if(finalRead&&first==='send'&&!actions.length&&proof?.reference.operation===accepted.operation)actions.push(stop());
       return proof;
     });
+    const refusal=first==='stop'?'formal_delivery_review_required':'formal_delivery_source_unavailable';
     if(managed){
-      if(first==='stop')await assert.rejects(managed.run,/formal_delivery_review_required/);
+      if(first!=='send')await assert.rejects(managed.run,new RegExp(refusal));
       else assert.equal((await managed.run()).merge.phase,'exact_merge_result_verified');
       assert.equal(managed.publisher.requests.filter(row=>row.method==='PUT').length,first==='send'?1:0);
     }else{
       const result=await receiver.run();
-      if(first==='stop'){
-        assert.equal(result.reason,'formal_delivery_review_required');
+      if(first!=='send'){
+        assert.equal(result.reason,refusal);
         assert.equal(result.newTaskSent,false);
       }else assert.equal(result.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
       assert.equal(await receiver.count(),first==='send'?1:0);
     }
-    assert.deepEqual(actions,[first==='stop'?'committed':'busy']);
+    assert.deepEqual(actions,first==='source unavailable'?[]:[first==='stop'?'committed':'busy']);
     if(first==='send')assert.equal(stop(),'committed');
-    assert.equal(review.q.formalReviews().state(accepted.operation).stopped,true);
+    assert.equal(review.q.formalReviews().state(accepted.operation).stopped,first!=='source unavailable');
   });
 }
 
@@ -335,7 +296,11 @@ test('the managed merge CLI consumes the configured original work reader for pre
       requirements:{goal:'Use the ordinary result',acceptance:['Test the same tree'],requirementSha256:hash('scope')}}};
   const review=await dualReview(t,f,{ordinary:{work,binding,test}});
   assert.equal(review.phase,'pass');
-  const path=join(f.root,'work-registered-merge.json'),projectWork={path:f.entry.config.path,sha256:f.entry.config.sha256};
+  const path=join(f.root,'work-registered-merge.json'),root=join(f.root,'project-work');
+  const store=await ProjectWorkStore.open(root);store.close();
+  const projectConfig=canonical({root,executor:f.entry.config});
+  const projectWork={path:join(f.root,'project-work.json'),sha256:hash(projectConfig)};
+  await writeFile(projectWork.path,projectConfig);
   await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Exact work and formal source',
     goal:'Read the recorded ordinary test at the standalone merge entry',sources:f.sources.map(source=>({...source,title:source.id})),
     githubProjects:true,projectWork,formalReview:{path:f.catalog,sha256:hash(await readFile(f.catalog))},

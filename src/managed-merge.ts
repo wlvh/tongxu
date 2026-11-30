@@ -73,7 +73,7 @@ export async function managedMergeAction(store:string,operation:string,action:'r
         const reply=await callMergeProvider(p,mergeCommand(state.binding,'merge'),capture,dir=>{
           m.dispatch(operation,preflight,observations,dir,action==='retry-refused',delivery);
           registered=true;
-        },preflight.records[0]!.observation.executableSelection,delivery?effect=>m.effect(operation,capture,observations,delivery,effect):undefined);
+        },preflight.records[0]!.observation.executableSelection,effect=>m.effect(operation,capture,observations,delivery,effect));
         newMergeCall=true;
         m.controllerReturned(operation,capture);m.response(operation,reply);
       }catch(e){m.problem(operation,e instanceof Error?e.message:'merge_request_unknown');throw e;}

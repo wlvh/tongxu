@@ -267,7 +267,7 @@ async function runFixedReception(bytes: Buffer,checkWork?:FormalDeliveryWorkChec
         await writeFile(join(r.directory,'role-prompt.json'),prepared.promptAssembly,{flag:'wx',mode:0o600});
         if(chosen.tool==='kimi')await runKimiReceiver({executionKind:p.executionKind,executable:chosen.executable,aiModel:chosen.aiModel!,directory:stage,system:prepared.system.toString(),input:prepared.input.toString(),timeoutMs:p.timeoutMs},refreshBeforeDispatch,()=>freshBilling(p),dispatch);
         else await runClaude({ executionKind:p.executionKind, executable:chosen.executable,aiModel:chosen.aiModel,directory:stage, system: prepared.system.toString(), input: prepared.input.toString(), timeoutMs: p.timeoutMs,
-          ...(p.governance||delivery?{refreshBeforeDispatch,dispatchGate:dispatch}:{beforeDispatch:()=>{freshBilling(p);q.receiverDispatch(operation,r.bindingHash);}}) });
+          refreshBeforeDispatch,dispatchGate:dispatch });
         return consume(q, operation);
       });
     } catch (e) {let attempted=q.receiverState(operation).receiver.phase==='dispatch_registered';const wire=join(stage,'stdin.ndjson');if(!attempted&&await exists(wire)){const bytes=await file(wire);if(chosen.tool==='claude')attempted=bytes.length>0;else try{attempted=bytes.toString().split('\n').filter(Boolean).some(line=>JSON.parse(line).method==='session/prompt');}catch{attempted=bytes.length>0;}}output={ operation, status: 'receiver_unknown', newTaskSent: attempted, delivery:attempted?'submitted_or_unknown':'not_submitted',productionActionAllowed: false, reason: e instanceof Error ? e.message : 'receiver_execution_unavailable', next: 'inspect_original_then_reconcile_no_resend' }; }

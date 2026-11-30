@@ -56,6 +56,8 @@ import {parseCoordinationPlan,coordinationPlanId,type CoordinationPlan} from './
 import { MessageResourceRecords } from './message-resource-store.js';
 import { TaskCandidateLinks } from './task-link-store.js';
 import {assertFormalDeliveryFile,sameFormalPR,type FormalDeliveryContext} from './formal-delivery-context.js';
+import {assertOrdinaryFormalWork,ordinaryFormalWork} from './formal-delivery-work.js';
+import type {FormalFrozenRequest} from './formal-review-host.js';
 import { observeTaskLinkSource,assertTaskLinkSourceCurrentSync } from './task-link-source.js';
 import { TaskInbox } from './task-inbox.js';
 import {TaskScopeFollowups} from './task-scope-followup-store.js';
@@ -356,6 +358,20 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private taskRecords(){return new TaskRecords(this.db,fn=>fn());}
   taskLinks(){return this.taskLinkRecords(fn=>this.transaction(fn));}
   private taskLinkRecords(transaction:<T>(f:()=>T)=>T){return new TaskCandidateLinks(this.db,transaction,this.taskRecords(),id=>{const item=this.item(id);if(parse(item,'candidate').kind==='development-task')throw new Error('task_link_requires_individual_pr_candidate');const packet=this.packet(item.current_packet),e=this.packetEvidence(packet);return {...this.authorityItem(id),manifestSha256:packet.manifest_hash,verificationSha256:packet.report_hash,collection:e.manifest,verification:e.report};});}
+  static ordinaryFormalTarget(store:string,source:string,requestId:string){
+    const q=this.connectStored(store,true);
+    try{
+      q.db.exec('BEGIN');
+      const records=q.issueImplementationRecords(fn=>fn()),root=records.findState(source,requestId);
+      if(!root?.operation)return null;
+      if(root.supplement)throw new Error('formal_original_project_work_changed');
+      const tasks=new Set([root.task,...records.requests(source).filter(row=>row.logicalOwner===root.task&&
+        row.result?.completeCapture&&row.result.tests?.passed&&['completed','no_change'].includes(row.result.status)).map(row=>row.task)]);
+      const linkRecords=q.taskLinkRecords(fn=>fn());
+      return {target:{source,requestId,task:root.task,operation:root.operation},workflow:root.workflow,stopped:root.stopped,
+        links:[...tasks].flatMap(task=>linkRecords.state(task))};
+    }finally{q.close();}
+  }
   async refreshTaskLinkSource(id:string){this.taskLinks().configuration();const p=this.tasks().definition(id),source=await observeTaskLinkSource(p);this.transaction(()=>{this.taskRecords().observe(p,source.observation);this.taskLinkRecords(fn=>fn()).observe(source);});return source;}
   formalReviews(){return this.formalReviewRecords(fn=>this.transaction(fn));}
   formalDeliveryAnchor(item:string){
@@ -411,6 +427,13 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     // consumer queue. The consumer rechecks the reference under both locks.
     try{return original.transaction(effect);}finally{original.close();}
   }
+  private ordinaryDeliveryWork(context:FormalDeliveryContext,source:FormalDeliveryContext['sources'][number],candidate:Row,catalogBytes:Buffer){
+    if(!context.projectWork)return null;
+    const catalog=JSON.parse(catalogBytes.toString());
+    const entry=catalog.entries?.find((entry:Row)=>entry.id===source.entry&&entry.source===source.id);
+    if(!entry?.issue)throw new Error('formal_delivery_configuration_changed');
+    return ordinaryFormalWork(context.projectWork,{...source,H:candidate.H,B:candidate.B,target:candidate.targetRef},entry.issue);
+  }
   private checkedFormalDeliveryReview(item:string,packet:number,executionKind:string):import('./formal-review-store.js').FormalDeliveryReview|null{
     const itemRow=this.item(item),candidate=parse(itemRow,'candidate');
     if(candidate.kind==='development-task')return null;
@@ -434,8 +457,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(members.length){
       for(const {source,context} of matches.values()){
         assertFormalDeliveryFile(context.plan);
-        assertFormalDeliveryFile(context.catalog);
-        if(source.required)throw new Error('formal_delivery_review_required');
+        const catalog=assertFormalDeliveryFile(context.catalog);
+        const subject=subjects.find(subject=>sameFormalPR(subject,source))!;
+        if(source.required||this.ordinaryDeliveryWork(context,source,subject,catalog)?.workflowRevision)
+          throw new Error('formal_delivery_review_required');
         if(source.store===this.directory){this.assertFormalDeliveryAnchor(source);continue;}
         const other=this.openFormalDeliverySource(source);
         try{
@@ -447,9 +472,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(matches.size!==1)throw new Error('formal_delivery_source_ambiguous');
     const {source,context}=matches.values().next().value!;
     assertFormalDeliveryFile(context.plan);
-    assertFormalDeliveryFile(context.catalog);
+    const catalog=assertFormalDeliveryFile(context.catalog);
+    const ordinary=this.ordinaryDeliveryWork(context,source,candidate,catalog);
     if(source.store===this.directory){
       this.assertFormalDeliveryAnchor(source);
+      assertOrdinaryFormalWork(ordinary,local?.request as FormalFrozenRequest|undefined);
       if(!local){
         if(!source.required)return null;
         throw new Error('formal_delivery_review_required');
@@ -464,7 +491,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const other=this.openFormalDeliverySource(source);
     try{
       const records=other.formalReviewRecords(fn=>fn());
-      if(!source.required&&!records.hasDualDeliveryReview(c))return null;
+      if(!source.required&&!ordinary?.workflowRevision&&!records.hasDualDeliveryReview(c))return null;
       const matching=(other.db.prepare(`SELECT id FROM items WHERE
         lower(json_extract(candidate,'$.repository'))=? AND json_extract(candidate,'$.pr')=?
         AND json_extract(candidate,'$.H')=? AND json_extract(candidate,'$.B')=? AND json_extract(candidate,'$.targetRef')=?
@@ -477,6 +504,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       // the receiving/merging decision, its scope, and separate grants.
       const proof=records.deliveryReview(selected,selected.packet,executionKind,[]);
       if(!proof||proof.request.entry!==source.entry)throw new Error('formal_delivery_review_required');
+      assertOrdinaryFormalWork(ordinary,proof.request as FormalFrozenRequest);
       const originAuthority=new AuthorityRecords(other.db,fn=>fn(),id=>other.authorityItem(id)),
         deliveryAuthority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id)),
         originProfile=originAuthority.configuration().profile,deliveryProfile=deliveryAuthority.configuration().profile,

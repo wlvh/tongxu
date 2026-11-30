@@ -41,6 +41,9 @@ export type FormalWorkbenchProject={account:number;repository:number;fullName:st
 export type FormalEntry={id:string;source:string;root:string;objects:string;config:{path:string;sha256:string};issue:{number:number;bodySha256:string;adjudication:string};requiredPaths:string[];contextPaths:string[];repair:Pick<ProjectRequest,'allowedPaths'|'materialPaths'|'protectedPaths'|'contract'|'testPlan'|'testPlanSha256'|'generatedDirectories'|'demonstrationFixture'>;authorization:FormalFrozenRequest['authorization'];budgets:FormalFrozenRequest['budgets'];workflowContract?:'coding-loop-v2';workflowRevision?:string};
 export type FormalSource={candidate:{repository:string;pr:number;H:string;B:string;target:string};issue:{number:number;body:string;url:string};evidence:unknown;observation?:EventSourceObservation};
 export type FormalSourceReader=(entry:FormalEntry,source:Source)=>Promise<FormalSource>;
+export type ResolveFormalWork=(candidate:FormalSource['candidate'],issue:{number:number;bodySha256:string})=>Promise<{
+ projectWork:FormalProjectWork;projectCombination:FormalCombinationBinding;workflowRevision?:string;
+}|undefined>;
 type VerifyCombination=(binding:FormalCombinationBinding,readTest?:boolean,supplement?:PublishedSupplementCheck)=>Promise<(()=>void)&{test?:FormalWorkTest}>;
 type RecoverCombination=(work:FormalProjectWork,candidate:FormalFrozenRequest['candidate'],issue:FormalSource['issue'],testPlanSha256?:string)=>Promise<FormalCombinationBinding|null>;
 type StoredWorkCheck={verify:VerifyCombination;recover:RecoverCombination};
@@ -774,17 +777,23 @@ export class FormalReviewControls{
      throw new Error('formal_project_work_test_capture_changed');
    return verifiedFormalWorkTests(work,proof,H,revisions,fix.workspace,published.request.project);
  }
- async prepare(id:string,requestId:string,previous?:Row,explicit=true,expected?:FormalSource['candidate'],requestedWork?:FormalProjectWork,requestedCombination?:FormalCombinationBinding|null,workflowRevision?:string){
+ async prepare(id:string,requestId:string,previous?:Row,explicit=true,expected?:FormalSource['candidate'],requestedWork?:FormalProjectWork,requestedCombination?:FormalCombinationBinding|null,workflowRevision?:string,resolveWork?:ResolveFormalWork){
   if(!this.accepting||!messageId(requestId))throw new Error('formal_request_invalid');await this.catalog();const {entry,source}=this.entry(id),q=await QueueStore.open(source.store);
   const checkCandidate=(candidate:FormalFrozenRequest['candidate']|FormalSource['candidate'])=>{
    if(expected&&canonical({repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target})!==canonical(expected))throw new Error('formal_candidate_or_requirements_changed');
+  };
+  const resolveBinding=async(candidate:FormalSource['candidate'])=>{
+   const binding=await resolveWork?.(candidate,entry.issue);
+   if(binding)({projectWork:requestedWork,projectCombination:requestedCombination,workflowRevision}=binding);
   };
   try{
    const records=q.formalReviews(),prior=records.forEntry(id).find(s=>s.request.id===requestId&&(!previous||s.request.round===previous.request.round+1));
    if(prior){
     checkCandidate(prior.request.candidate);
+    if(!prior.request.previousOperation&&!prior.terminal)await resolveBinding(prior.request.candidate);
     if(workflowRevision&&workflowRevision!==prior.request.workflowReview?.correctness.revision)throw new Error('formal_original_project_work_changed');
-    if(requestedWork&&canonical(prior.request.projectWork)!==canonical(requestedWork))throw new Error('formal_original_project_work_changed');
+    if(requestedWork&&(prior.request.workflowReview||workflowRevision)&&canonical(prior.request.projectWork)!==canonical(requestedWork))
+     throw new Error('formal_original_project_work_changed');
     if(!prior.terminal||requestedCombination!==undefined){
      const binding=await this.combination(q,prior);
      if(requestedCombination!==undefined&&canonical(binding)!==canonical(requestedCombination))throw new Error('formal_original_project_work_changed');
@@ -792,12 +801,14 @@ export class FormalReviewControls{
     }
     return this.public(await this.criteriaView(q,prior));
    }
+   if(expected)await resolveBinding(expected);
    let live=await this.read(entry,source);
    if(source.formalPR&&!sameFormalPR(live.candidate,source.formalPR))throw new Error('formal_delivery_source_changed');
    if(hash(live.issue.body)!==entry.issue.bodySha256)throw new Error('formal_adopted_issue_changed');
    checkCandidate(live.candidate);
    if(this.workbenchProject&&this.workbenchProject.fullName.toLowerCase()!==live.candidate.repository.toLowerCase())throw new Error('formal_entry_not_selected');
    const published=previous??records.forEntry(id).find(s=>!s.stopped&&s.terminal?.result.status==='awaiting_publication'&&s.terminal.result.fix.H1===live.candidate.H&&s.request.candidate.B===live.candidate.B&&s.request.candidate.target===live.candidate.target);
+   if(!published&&!expected)await resolveBinding(live.candidate);
    if(workflowRevision&&published&&workflowRevision!==published.request.workflowReview?.correctness.revision)
     throw new Error('formal_original_project_work_changed');
    const dual=published?!!published.request.workflowReview:!!workflowRevision||entry.workflowContract==='coding-loop-v2';
@@ -928,7 +939,19 @@ export class FormalReviewControls{
    const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest);return this.public(registered);
   }finally{q.close();}
  }
- async begin(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);let state:Row;try{state=q.formalReviews().state(operation);if(state.request.entry!==id)throw new Error('formal_entry_not_selected');if((state.terminal||state.stopped)&&!state.canCheckEndedFix)return this.public(state);}finally{q.close();}if(this.active.has(operation))return {...this.public(state),duplicate:true};if(!this.accepting)throw new Error('formal_controller_closing');const run=this.execute(id,operation);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));return {...this.public(state),controllerActive:true};}
+ async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void){
+  const {source}=this.entry(id),q=await QueueStore.open(source.store);let state:Row;
+  try{
+   state=q.formalReviews().state(operation);
+   if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
+   if((state.terminal||state.stopped)&&!state.canCheckEndedFix)return this.public(state);
+   if(!state.canCheckEndedFix)admit?.(state.request);
+  }finally{q.close();}
+  if(this.active.has(operation))return {...this.public(state),duplicate:true};
+  if(!this.accepting)throw new Error('formal_controller_closing');
+  const run=this.execute(id,operation);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
+  return {...this.public(state),controllerActive:true};
+ }
  private makeHost(q:QueueStore,operation:string,state:Row,entry:FormalEntry,source:Source){
    const request=state.request as FormalFrozenRequest;
    return new QueueFormalRoundHost(q,operation,request,async()=>{

@@ -25,6 +25,8 @@ import {firstCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/co
 import {AISettings} from '../../src/ai-settings.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from '../../src/project-issue-draft.js';
 import {formalFixture} from '../w5/formal-round-fixture.js';
+import {merge,receive} from '../merge/formal-delivery-fixture.js';
+import {page as workbenchPage} from '../w7/github-projects-ui-fixture.js';
 import {workPreparationInstructionsV3} from '../../src/project-work-contract.js';
 import {workValidationInvocation,workPreparationBudgets} from '../../src/work-validation-invocation.js';
 import {ProjectWorkStore,workProjectKey} from '../../src/project-work-store.js';
@@ -89,7 +91,8 @@ function changeCombinationAuthority(change:{workRoot:string;store:string;id:stri
   return childProcess.execFileSync(process.execPath,['--input-type=module','-e',script,JSON.stringify(change)],{encoding:'utf8',timeout:8000}).trim();
 }
 export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery){
- const adoptionBinding=fault==='workflow-adoption-binding',registeredStart=fault==='project-new-file-registered-validation';
+ const deliveryBinding=fault==='ordinary-delivery-binding';
+ const adoptionBinding=fault==='workflow-adoption-binding'||deliveryBinding,registeredStart=fault==='project-new-file-registered-validation';
  const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail';
  const supplementRevision=fault==='supplement-review-revision';
  const issueRecovery=fault==='review-recovery-issue'||fault==='review-recovery-sent';
@@ -883,23 +886,91 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await approveOwner();
      const current=await implementation(modern);
      assert.equal(current.state.plan.request.workflowPrompt.revision,firstCodingWorkflowRevision);
-     const formal=await formalFixture(t,'owner',false,false,{workspace:current.state.plan.workspace,H:current.draft.delivery.H,B:H,issue:current.draft.issue});
+     const subject={workspace:current.state.plan.workspace,H:current.draft.delivery.H,B:H,issue:current.draft.issue};
+     const formal=await formalFixture(t,deliveryBinding?'pass':'owner',false,false,subject);
      assert.equal(formal.entry.workflowContract,undefined);
      const plan=JSON.parse(await readFile(planPath,'utf8'));
      plan.sources=formal.sources.map(source=>({...source,title:'Exact ordinary work in legacy formal directory'}));
+     let deliveryChecks:{before:()=>Promise<void>;after:()=>Promise<void>}|undefined;
+     if(deliveryBinding){
+       const existing=await formalFixture(t,'pass',false,false,subject),fresh=await formalFixture(t,'pass',false,false,subject);
+       const before=await receive(existing),saved=await before.run(),oldMerge=await merge(t,existing,saved.operation);
+       const next=await receive(fresh);
+       const legacy=await formalFixture(t,'pass',false,false,{workspace:old.state.plan.workspace,H:old.draft.delivery.H,B:H,issue:old.draft.issue});
+       const legacyPR=await legacy.packet({pr:92,H:old.draft.delivery.H,B:H});
+       const legacySource={id:'legacy-work-pr',store:legacy.store,item:legacyPR.item,title:'Old ordinary workflow'};
+       const catalog=JSON.parse(await readFile(formal.catalog,'utf8'));
+       catalog.entries.push({...legacy.entry,id:'legacy-work-formal',source:legacySource.id});
+       await writeFile(formal.catalog,canonical(catalog));
+       plan.sources.push({...existing.sources[0]!,id:'previous-reception',title:'Original permitted reception'},
+         {...fresh.sources[0]!,id:'new-reception',title:'New independent reception'},legacySource);
+       deliveryChecks={before:async()=>{
+         await assert.rejects(oldMerge.prepare(),/formal_delivery_review_required/);
+         await assert.rejects(next.run(),/formal_delivery_review_required/);
+         assert.equal(await next.count(),0);
+         assert.equal(oldMerge.publisher.requests.length,0);
+         assert.equal((await before.run()).receiver.bindingHash,saved.receiver.bindingHash);
+         const oldPacket=legacy.q.formalReviews().currentSource(legacyPR.item).packet;
+         assert.equal(legacy.q.formalDeliveryReview(legacyPR.item,oldPacket,'fixture'),null);
+         const oldReceiver=await receive(legacy,legacyPR.item),received=await oldReceiver.run();
+         assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+         assert.equal(received.receiver.formalReview,undefined);
+         assert.equal(await oldReceiver.count(),1);
+       },after:async()=>{
+           const received=await next.run();
+           assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+           assert.equal(await next.count(),1);
+           await assert.rejects(oldMerge.prepare(),/formal_delivery_reception_scope_changed/);
+           const publisher=await merge(t,fresh,received.operation);
+           assert.equal((await publisher.prepare()).merge.phase,'resources_pending');
+           assert.equal((await publisher.run()).merge.phase,'exact_merge_result_verified');
+           assert.equal(publisher.publisher.requests.filter(row=>row.method==='PUT').length,1);
+       }};
+     }
      plan.formalReview={path:formal.catalog,sha256:hash(await readFile(formal.catalog))};
      await writeFile(planPath,canonical(plan));
      await reopen({formalSourceReader:async()=>formal.live});
-     const candidate=(await detail(modern)).formalWork?.candidate;
+     const deliveryView=await detail(modern),candidate=deliveryView.formalWork?.candidate;
      assert.deepEqual(candidate,formal.live.candidate);
      const formalRoute='/api/formal-review/'+formal.entry.id;
-     const registered=await post(formalRoute+'/prepare',{requestId:randomUUID(),projectWorkId:modern,expectedCandidate:candidate});
+     await deliveryChecks?.before();
+     let registered;
+     if(deliveryBinding){
+       const prepares:any[]=[],starts:any[]=[],id=randomUUID();
+       const page=await workbenchPage({hash:url.hash,fetch:async(path,options)=>{
+         const result=await fetch(url.origin+path,{...options,headers:{...options.headers,...(options.method==='POST'?{Origin:url.origin}:{})}});
+         if(path===formalRoute+'/prepare')prepares.push({body:JSON.parse(options.body),value:await result.clone().json(),status:result.status});
+         if(path===formalRoute+'/start')starts.push(JSON.parse(options.body));
+         return result;
+       }});
+       page.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));
+       page.run(`gh.account=${JSON.stringify(account)};gh.selected={id:${repository.id}};render=()=>{};crypto.randomUUID=()=>${JSON.stringify(id)}`);
+       const state=(await get('/api/formal-review')).value;
+       const choose=async(work?:unknown)=>{
+         page.run(`Object.assign(formalData(),${JSON.stringify({...state,loaded:true})})`);
+         const panel=page.run(`formalReviewPanel(${JSON.stringify(formal.entry.source)}${work?','+JSON.stringify(work):''})`);
+         const button=panel.children.find((node:{textContent:string})=>node.textContent==='启动正式审核');
+         assert.ok(button&&!button.disabled);
+         await button.onclick();
+       };
+       await choose();assert.equal(prepares[0]?.status,200,JSON.stringify(prepares));
+       const firstRequest=formal.q.formalReviews().state(prepares[0]!.value.operation).request;
+       await choose(deliveryView.formalWork);
+       assert.equal(prepares[1]?.status,200,JSON.stringify(prepares));
+       assert.deepEqual(prepares.map(({body})=>Object.keys(body).sort()),[['requestId'],['expectedCandidate','projectWorkId','requestId']]);
+       assert.equal(prepares[0]!.value.operation,prepares[1]!.value.operation);
+       assert.deepEqual(starts,[{operation:prepares[0]!.value.operation},{operation:prepares[0]!.value.operation}]);
+       assert.deepEqual(formal.q.formalReviews().state(prepares[1]!.value.operation).request,firstRequest);
+       assert.deepEqual(firstRequest.projectCombination.criteria,deliveryView.formalCriteria);
+       assert.deepEqual(firstRequest.material.sourceEvidence.projectWorkCriteria,deliveryView.formalCriteria);
+       registered=prepares[0]!;
+     }else registered=await post(formalRoute+'/prepare',{requestId:randomUUID(),projectWorkId:modern,expectedCandidate:candidate});
      assert.equal(registered.status,200,JSON.stringify(registered.value));
      const operation=registered.value.operation,request=formal.q.formalReviews().state(operation).request;
      assert.equal(request.workflowReview?.correctness.revision,firstCodingWorkflowRevision);
      assert.equal(request.projectWork?.id,modern);
      assert.equal(request.projectWorkTest?.testPlanSha256,current.entry.testPlanSha256);
-     assert.equal((await post(formalRoute+'/start',{operation})).status,202);
+     if(!deliveryBinding)assert.equal((await post(formalRoute+'/start',{operation})).status,202);
      const until=Date.now()+20000;
      let result;
      do{
@@ -907,13 +978,14 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        result=(await get('/api/formal-review-report/'+formal.entry.id+'/'+operation)).value;
        if(result.controllerActive)await new Promise(resolve=>setTimeout(resolve,40));
      }while(result.controllerActive);
-     assert.equal(result.phase,'owner_decision',JSON.stringify(result.detail));
+     assert.equal(result.phase,deliveryBinding?'pass':'owner_decision',JSON.stringify(result.detail));
      const initial=formal.q.formalReviews().state(operation).stages.filter((stage:any)=>stage.stage.key.endsWith('-initial'));
      assert.deepEqual(initial.map((stage:any)=>stage.stage.key),['round-1/correctness-initial','round-1/impact-initial']);
      assert.equal((await wire(initial[0]!.stage.directory)).filter(frame=>frame.method==='turn/start').length,2);
      assert.equal((await wire(initial[1]!.stage.directory)).filter(frame=>frame.method==='session/prompt').length,2);
      assert.ok(initial.every((stage:any)=>stage.dispatched&&stage.returned));
      assert.equal(formal.q.formalReviews().state(operation).stages.filter((stage:any)=>stage.stage.key.endsWith('-exchange')).length,2);
+     await deliveryChecks?.after();
      t.diagnostic(JSON.stringify({workflow:firstCodingWorkflowRevision,legacyHead:old.draft.delivery.H,H:current.draft.delivery.H,B:H,
        testPlanSha256:current.entry.testPlanSha256,formalOperation:operation,formalPhase:result.phase,formalInputs:[2,2]}));
      return;
