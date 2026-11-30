@@ -5,13 +5,16 @@ import {assertFormalDeliveryFile,sameFormalPR,type FixedDeliveryFile,type Formal
 import type {FormalFrozenRequest} from './formal-review-host.js';
 import type {FormalProjectWork} from './formal-repair-inbox.js';
 import type {FormalCombinationBinding} from './project-work.js';
-import {ProjectWorkStore,type ProjectIssue} from './project-work-store.js';
+import {ProjectWorkStore,type ProjectIssue,type ProjectWorkDraft} from './project-work-store.js';
+import {matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
+import {hash} from './snapshot.js';
 import type {ProjectChatScope} from './project-chat.js';
 import {QueueStore} from './queue-store.js';
 import {FormalReviewControls} from './formal-review-controls.js';
 import type {FormalDeliveryContext} from './formal-delivery-context.js';
 
-type WorkAssociation={work:FormalProjectWork;version:number;workflowRevision?:string;current:boolean;linked:boolean;combinations:FormalCombinationBinding[]};
+type WorkAssociation={work:FormalProjectWork;version:number;workflowRevision?:string;current:boolean;linked:boolean;combinations:FormalCombinationBinding[];
+  issueFacts?:Pick<ProjectWorkDraft,'issue'|'issueFacts'>};
 
 /** Locate the original ordinary work before any formal request exists. A
  * retained task link takes precedence over the original unique Issue/head
@@ -47,7 +50,8 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
   if(exact.length&&links.some(link=>link.current&&link.H===candidate.H&&
      (!sameFormalPR(link,candidate)||link.B!==candidate.B||link.target!==candidate.target)))
    throw new Error('project_work_multiple_current_prs');
-  if(draft.issue.number!==issue.number||draft.issue.bodySha256!==issue.bodySha256)
+  const originalIssue=version.issue??draft.issue;
+  if(originalIssue.number!==issue.number||originalIssue.bodySha256!==issue.bodySha256)
    throw new Error('formal_original_project_work_changed');
   const workflowRevision=workflow?.executionContract==='coding-loop-v2'?workflow.revision:undefined;
   if(workflowRevision!==version.preparation?.workflowPrompt?.revision)throw new Error('formal_original_project_work_changed');
@@ -57,13 +61,24 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
   // Contradictory links to this same new commit still require resolution.
   const current=version===draft&&!draft.stopRequested&&!original.stopped&&version.delivery?.status==='received'&&
     (workHead||registered)&&(exact.length>0||(!linked||registered)&&!links.some(link=>link.H===candidate.H));
-  matches.push({work:{id:draft.id,account,repository:repositoryId,nodeId,target},version:version.version,workflowRevision,current,linked,combinations:refs});
+  matches.push({work:{id:draft.id,account,repository:repositoryId,nodeId,target},version:version.version,workflowRevision,current,linked,combinations:refs,
+    ...(version===draft&&!draft.stopRequested&&!original.stopped&&draft.issueFacts?.length?{issueFacts:{issue:draft.issue,issueFacts:draft.issueFacts}}:{})});
  }
  const linked=matches.filter(match=>match.linked),selected=linked.length?linked:matches;
  const current=selected.filter(match=>match.current);
  if(current.length>1||(!linked.length||!current.length)&&selected.length>1||new Set(selected.map(match=>match.work.id)).size>1)
   throw new Error('project_work_multiple_current_prs');
  return current[0]??selected[0]??null;
+}
+
+/** Use the original reviewed requirements only after checking the freshly read
+ * bytes against the accepted fact revisions of this exact linked work. */
+export function projectFormalIssue(configuration:FixedDeliveryFile|undefined,candidate:FormalPRCoordinates,
+  basis:{number:number;bodySha256:string},observed:Pick<ProjectIssue,'number'|'url'|'body'>){
+ if(!configuration||hash(observed.body)===basis.bodySha256)return {issue:observed};
+ const work=ordinaryFormalWork(configuration,candidate,basis)?.issueFacts;
+ if(!work||!matchesWorkIssue(work,observed))return {issue:observed};
+ return {issue:{...observed,body:work.issue.body},issueVersion:workIssueFactView(work)};
 }
 
 export function assertOrdinaryFormalWork(ordinary:WorkAssociation|null,request?:FormalFrozenRequest){
@@ -103,6 +118,7 @@ export function storedDeliveryWork(
     if(!controls){
       const ref=configuration.implementation??work.emptyCatalogReference();
       controls=await IssueImplementationControls.load(ref.path,ref.sha256,scope.repository.fullName,reader,async()=>{});
+      controls.setWorkIssue((source,basis,observed)=>work.implementationIssueBasis(scope,source,basis,observed));
       await controls.includeGenerated(shared?members.map(({catalog})=>catalog):[work.storedDeliveryCatalog(scope,target.id)]);
     }
     return controls;
@@ -112,7 +128,7 @@ export function storedDeliveryWork(
     const catalog=configuration.catalog!,sources=configuration.sources!.filter(source=>source.repository.toLowerCase()===repository.toLowerCase());
     formal??=await FormalReviewControls.load(catalog.path,catalog.sha256,sources,new Set(sources.map(source=>source.id)),undefined,undefined,
       undefined,undefined,undefined,(binding,readTest,supplement)=>work.checkFormalCombination(scope,binding,readTest,supplement),
-      (...args)=>work.recoverFormalCombination(scope,...args));
+      (...args)=>work.recoverFormalCombination(scope,...args),configuration.projectWork);
     return formal.workRepairInbox(member,receipt,text,undefined,undefined,undefined,true,number);
   }:undefined;
   work=await ProjectWork.open(configuration.projectWork,(_scope,number)=>reader(number),async()=>{},openControls,undefined,undefined,true,

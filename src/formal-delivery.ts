@@ -4,7 +4,8 @@ import {canonical} from './comparison.js';
 import {privateDirectory} from './snapshot.js';
 import {readFormalIssue} from './formal-candidate.js';
 import {eventMaterialHash,readEventSource} from './event-source.js';
-import {storedDeliveryWork} from './formal-delivery-work.js';
+import {projectFormalIssue,storedDeliveryWork} from './formal-delivery-work.js';
+import {hash} from './snapshot.js';
 import {FormalReviewControls} from './formal-review-controls.js';
 import type {FormalDeliveryCheckpoint} from './formal-review-store.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
@@ -23,6 +24,7 @@ export async function checkFormalDelivery(q:QueueStore,item:string,packet:number
   const original=review.origin&&review.origin.store!==q.directory?await QueueStore.open(review.origin.store):q;
   try{
     let profile,issue:ProjectIssue={...material.issue,title:'',defaultBranch:candidate.target,defaultHead:candidate.B};
+    let issueVersion:FormalDeliveryCheckpoint['issueVersion'];
     let readMemberIssue:((number:number)=>Promise<ProjectIssue>)|undefined;
     try{profile=original.events().configuration();}
     catch(error){
@@ -42,7 +44,10 @@ export async function checkFormalDelivery(q:QueueStore,item:string,packet:number
          live.targetRef!==candidate.target||eventMaterialHash(source.result.semantic)!==material.sourceEvidence?.materialSha256)
         throw new Error('formal_delivery_source_changed');
       const liveIssue=await readFormalIssue(profile,candidate,material.issue.number,join(directory,'issue'));
-      if(canonical(liveIssue)!==canonical(material.issue))throw new Error('formal_delivery_requirements_changed');
+      const adopted=projectFormalIssue(review.origin?.context.projectWork,candidate,
+        {number:material.issue.number,bodySha256:hash(material.issue.body)},liveIssue);
+      if(canonical(adopted.issue)!==canonical(material.issue))throw new Error('formal_delivery_requirements_changed');
+      issueVersion=adopted.issueVersion;
       const pr=source.records.find(read=>read.kind==='pr');
       const defaultBranch=pr&&JSON.parse(pr.body.toString()).base?.repo?.default_branch;
       issue={...liveIssue,title:'',defaultBranch,defaultHead:defaultBranch===live.targetRef?live.B:null};
@@ -60,6 +65,6 @@ export async function checkFormalDelivery(q:QueueStore,item:string,packet:number
     }
     // All database consumers compare this same reference again at their
     // synchronous send gate, including the recorded source for a split queue.
-    return {reference,...(original!==q?{originStore:original.directory}:{}),assertCurrent};
+    return {reference,...(original!==q?{originStore:original.directory}:{}),...(issueVersion?{issueVersion}:{}),assertCurrent};
   }finally{if(original!==q)original.close();}
 }

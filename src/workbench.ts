@@ -248,7 +248,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     }:undefined;
     const formal=plan.formalReview?await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,p.sources,selectedSources,dependencies?.formalSourceReader,verify,project,readPreferences,readInbox,
       scope&&p.projectWork?async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement):undefined,
-      scope&&p.projectWork?async (...args)=>(await openProjectWork()).recoverFormalCombination(scope,...args):undefined):null;
+      scope&&p.projectWork?async (...args)=>(await openProjectWork()).recoverFormalCombination(scope,...args):undefined,p.projectWork):null;
     const receptions=plan.receptionControls?await ReceptionControls.load(plan.receptionControls.path,plan.receptionControls.sha256,p.sources,selectedSources,readPreferences,formal??undefined):null;
     return {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions};
   };
@@ -298,7 +298,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
        runtimeIdentity.reproducedRuntimeFilesSha256!==runtimeIdentity.runtimeFilesSha256||
        !p.projectWork||!p.projectSecretary||!p.formalReview)return null;
     // The installed build and the current business project have separate identities.
-    const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(scope));
+    const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(scope),p.projectWork);
     const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256,packageSha256,
       (request,issue,merge)=>storedDeliveryWork({projectWork:p.projectWork,implementation:p.issueImplementation},request,{...issue,title:''},async saved=>{
         const observed=await github!.confirmRegisteredRepository(saved);
@@ -331,6 +331,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     if(p.projectWork){
       const work=await openProjectWork();
       controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
+      controls.setWorkIssue((source,basis,issue)=>work.implementationIssueBasis(scope,source,basis,issue));
       controls.setSupplementReview((input,kind)=>approvedSupplement(scope,input,kind),input=>work.supplementReviewState(input));
       controls.setEndedRepair(async(target,id,text,operation,onPublished,supplement)=>(await formalForSupplement(scope,target,id,text,operation,onPublished,supplement))?.endedRepair);
       await controls.includeGenerated(work.catalogs(scope));
@@ -364,7 +365,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed,dependencies?.formalSourceReader,
       ()=>verifyProject(scope),undefined,undefined,undefined,
       async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement),
-      async (...original)=>(await openProjectWork()).recoverFormalCombination(scope,...original));
+      async (...original)=>(await openProjectWork()).recoverFormalCombination(scope,...original),p.projectWork);
     return formal.workRepairInbox(...args);
   };
   const memberGroup=async(scope:ProjectChatScope,id:string)=>p.projectSecretary?
@@ -664,7 +665,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }else json(res,404,{error:'route_not_found'});
           return;
         }
-        const action=/^\/api\/project-work\/([0-9a-f-]{36})\/(prepare|start|receive|continue-first-input|correct-validation|reconcile-validation|recheck|restart-failure|close-rejected-read|explain|review-issue|revise-issue|publish-issue-revision|close-unsent-issue-revision|integration-preview|integration-verify|integration-review)$/.exec(url.pathname);
+        const action=/^\/api\/project-work\/([0-9a-f-]{36})\/(prepare|start|receive|continue-first-input|correct-validation|reconcile-validation|recheck|restart-failure|close-rejected-read|explain|review-issue|revise-issue|check-issue-facts|accept-issue-facts|publish-issue-revision|close-unsent-issue-revision|integration-preview|integration-verify|integration-review)$/.exec(url.pathname);
         if(req.method!=='POST'||!action&&!['/api/project-work/settings','/api/project-work/create','/api/project-work/draft-issue','/api/project-work/issue-publication','/api/project-work/abandon-issue-publication'].includes(url.pathname)){json(res,405,{error:'project_work_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>16384)throw new Error('project_work_request_limit');chunks.push(Buffer.from(chunk));}
@@ -685,6 +686,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         }
         else if(action?.[2]==='review-issue')json(res,202,await withAI(()=>work.reviewIssue(selection,action[1]!,body)));
         else if(action?.[2]==='revise-issue')json(res,202,await work.reviseIssue(selection,action[1]!,body));
+        else if(action?.[2]==='check-issue-facts'||action?.[2]==='accept-issue-facts')
+          json(res,200,await work.checkIssueFacts(selection,action[1]!,body,action[2]==='accept-issue-facts'));
         else if(action?.[2]==='close-unsent-issue-revision')json(res,200,await work.closeUnsentIssueRevision(selection,action[1]!,body));
         else if(action?.[2]==='publish-issue-revision'){
           const id=action[1]!,preview=await work.issueRevisionConfirmation(selection,id,body);

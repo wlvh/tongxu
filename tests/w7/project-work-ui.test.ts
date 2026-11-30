@@ -46,6 +46,28 @@ test('action failure remains after subsequent successful reads and missing locat
   assert.match(p.run('projectWorkData().actionError'),/草案已经保留/);assert.equal(p.run('projectWorkData().works.length'),1);assert.equal(p.run('projectWorkData().selected'),summary.id);
 });
 
+test('the work page previews a factual appendix, accepts its exact digest and shows the saved version on reopen',async()=>{
+  const p=await workPage(),appendix='## 工程事实记录\n- 原登记验证失败。',before='a'.repeat(64),after='b'.repeat(64);
+  const draft={...detail.draft,stage:'execution',version:1,catalog:{path:'/fixture/implementation.json'}};
+  const readback={...detail,draft,canCheckIssueFacts:true};
+  const revision={beforeSha256:before,bodySha256:after,appendix,recordedAt:'2026-11-30T00:00:00Z'};
+  p.run(`Object.assign(projectWorkData(),{selected:${JSON.stringify(summary.id)},detail:${JSON.stringify(readback)},works:${JSON.stringify([summary])}});loadProjectChat=()=>{};render=()=>{};view='project-work';renderProjectWork()`);
+  const content=p.nodes.get('content'),check=find(content,'核对工程事实追加');assert.ok(check);
+  assert.equal(find(content,'接回这版事实记录'),undefined);
+  const preview=check.onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+summary.id+'/check-issue-facts');
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{});
+  respond(p,0,{state:'ready',appendix,revision});await flush();respond(p,1,list);await flush();respond(p,2,readback);await preview;
+  p.run('renderProjectWork()');assert.match(bodyText(content),/原审定要求、登记测试和既有执行记录继续适用/);
+  const accept=find(content,'接回这版事实记录');assert.ok(accept);
+  const saved=accept.onclick(),issueVersion={reviewedBodySha256:before,observedBodySha256:after,revisions:[revision]};
+  assert.equal(p.fetchCalls[3]!.path,'/api/project-work/'+summary.id+'/accept-issue-facts');
+  assert.deepEqual(JSON.parse(p.fetchCalls[3]!.options.body),{bodySha256:after});
+  respond(p,3,{state:'accepted',issueVersion});await flush();respond(p,4,list);await flush();respond(p,5,{...readback,issueVersion});await saved;
+  p.run('renderProjectWork()');assert.ok(bodyText(content).includes(after));assert.ok(bodyText(content).includes(appendix));
+  assert.equal(find(content,'接回这版事实记录'),undefined);
+});
+
 test('an explicit second Issue never inherits the prior work or goal; generic, same Issue, direct ID and new work keep their own selection',async()=>{
   const p=await workPage();p.run('projectWorkData().works='+JSON.stringify([summary])+';render=()=>{};openProjectWork(202);');
   p.fetchCalls[0]!.resolve({ok:true,status:200,json:async()=>list});await flush();

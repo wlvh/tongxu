@@ -486,6 +486,7 @@ test('first use normal HTTP receives the pending original result before its comp
 
 test('first use normal HTTP prepares two unconfigured works, preserves a missing-location draft, returns real branches and cold reads without duplicate inputs',t=>firstUseProjectWork(t));
 test('ordinary project work cold-corrects an actual failure in the same checkout without discarding its edits',t=>firstUseProjectWork(t,'project-development-failure'));
+test('an Issue fact about an observed failure resumes the same implementation after reopening',t=>firstUseProjectWork(t,'project-development-failure',false,'issue-facts'));
 for(const status of ['pass','fail'] as const)test('stopped ordinary project cold-records the original released correction '+status,
  t=>firstUseProjectWork(t,'project-development-failure',false,`cold-stopped-${status}`));
 test('validation correction refuses a late Issue edit and continues the original request after restoration',t=>firstUseProjectWork(t,'project-development-failure',true));
@@ -513,6 +514,7 @@ test('normal sourced project preparation implements and tests a new-file-only pr
 test('normal preparation freezes a switched workflow for new work and retains previously prepared inputs',t=>firstUseProjectWork(t,'workflow-default'));
 test('normal linked work keeps its adopted workflow through draft history and a legacy formal directory',t=>firstUseProjectWork(t,'workflow-adoption-binding'));
 test('both ordinary review pages bind the same work and gate reception and merge in a legacy formal directory',t=>firstUseProjectWork(t,'ordinary-delivery-binding'));
+test('both formal review pages and an independent receiver use the accepted factual Issue version',t=>firstUseProjectWork(t,'ordinary-factual-revision'));
 test('normal project work reuses reviewed validation and starts after a separate preparation interruption',t=>firstUseProjectWork(t,'project-new-file-registered-validation'));
 test('the first reviewed Issue uses its fixed project test and starts one engineering owner',t=>firstUseProjectWork(t,'project-new-file-first-validation'));
 test('frozen V4 work starts while newer V5 approval on the same Issue is unreadable',t=>firstUseProjectWork(t,'workflow-same-issue'));

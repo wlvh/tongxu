@@ -46,7 +46,7 @@ import {prepareWorkEnvironment} from '../../src/project-work-environment.js';
 import {docker, implementationProject, readonlyImplementationFixture, waitForTestThenTimeout, implementationClaim, endedTimeoutTest, stopImplementationInOtherProcess} from './fixture.js';
 
 type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration'|
-  'cold-stopped-pass'|'cold-stopped-fail';
+  'cold-stopped-pass'|'cold-stopped-fail'|'issue-facts';
 type PublishedRecovery='correction'|'first-input'|'revoked';
 type CombinationRecovery='authority'|'receipt-pass'|'receipt-fail'|'local-review'|'formal-currentness'|
   'stop-before-start'|'revoke-before-start'|'stop-at-start'|'revoke-at-start';
@@ -91,7 +91,7 @@ function changeCombinationAuthority(change:{workRoot:string;store:string;id:stri
   return childProcess.execFileSync(process.execPath,['--input-type=module','-e',script,JSON.stringify(change)],{encoding:'utf8',timeout:8000}).trim();
 }
 export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery){
- const deliveryBinding=fault==='ordinary-delivery-binding';
+ const factualDelivery=fault==='ordinary-factual-revision',deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery;
  const adoptionBinding=fault==='workflow-adoption-binding'||deliveryBinding,registeredStart=fault==='project-new-file-registered-validation';
  const registeredFirst=fault==='project-new-file-first-validation',registeredCase=registeredStart||registeredFirst;
  const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail';
@@ -899,6 +899,19 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(formal.entry.workflowContract,undefined);
      const plan=JSON.parse(await readFile(planPath,'utf8'));
      plan.sources=formal.sources.map(source=>({...source,title:'Exact ordinary work in legacy formal directory'}));
+     let updateFormalIssue:((body:string)=>Promise<void>)|undefined,factualVersion:any;
+     if(factualDelivery){
+       const remote=await (await import('../events/source-fixture.js')).sourceFixture(t,formal.live.candidate.repository,true);
+       const issue=formal.live.issue,issuePath='repos/'+formal.live.candidate.repository+'/issues/'+issue.number;
+       updateFormalIssue=async body=>{
+         publishedIssueBody=body;
+         await remote.change({related:{[issuePath]:{number:issue.number,body,html_url:issue.url}}});
+       };
+       await remote.change({H:subject.H,B:subject.B,target:formal.live.candidate.target,body:'Original reviewed PR discussion'});
+       await updateFormalIssue(issue.body);
+       formal.q.events().configure(Buffer.from(canonical(remote.profile)));
+       await (await import('../../src/event-tick.js')).sourceTick(formal.store);
+     }
      let deliveryChecks:{before:()=>Promise<void>;after:()=>Promise<void>}|undefined;
      if(deliveryBinding){
        const existing=await formalFixture(t,'pass',false,false,subject),fresh=await formalFixture(t,'pass',false,false,subject);
@@ -925,9 +938,20 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          assert.equal(received.receiver.formalReview,undefined);
          assert.equal(await oldReceiver.count(),1);
        },after:async()=>{
+           if(updateFormalIssue){
+             const accepted=publishedIssueBody!;
+             await updateFormalIssue(accepted.replace('fallback','replacement')+'\nThe acceptance now requires an empty label.');
+             await assert.rejects(next.run(),/formal_delivery_requirements_changed/);
+             assert.equal(await next.count(),0);
+             await updateFormalIssue(accepted);
+           }
            const received=await next.run();
            assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
            assert.equal(await next.count(),1);
+           if(factualVersion){
+             const savedInput=JSON.parse(await readFile(join(received.receiver.directory,'binding-input.json'),'utf8'));
+             assert.deepEqual(savedInput.data.projectIssueVersion,factualVersion);
+           }
            await assert.rejects(oldMerge.prepare(),/formal_delivery_reception_scope_changed/);
            const publisher=await merge(t,fresh,received.operation);
            assert.equal((await publisher.prepare()).merge.phase,'resources_pending');
@@ -937,10 +961,27 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }
      plan.formalReview={path:formal.catalog,sha256:hash(await readFile(formal.catalog))};
      await writeFile(planPath,canonical(plan));
-     await reopen({formalSourceReader:async()=>formal.live});
+     await reopen(factualDelivery?{}:{formalSourceReader:async()=>formal.live});
+     const formalRoute='/api/formal-review/'+formal.entry.id;
+     if(updateFormalIssue){
+       const routeId=route(modern),body=subject.issue.body;
+       const preview=await post(routeId+'/check-issue-facts',{});
+       assert.equal(preview.status,200,JSON.stringify(preview.value));
+       const edited=body+preview.value.appendix;
+       await updateFormalIssue(edited);
+       const before=await post(formalRoute+'/prepare',{requestId:randomUUID()});
+       assert.equal(before.value.error,'formal_adopted_issue_changed');
+       assert.deepEqual(await formal.calls(),[]);
+       const checked=await post(routeId+'/check-issue-facts',{});
+       assert.equal(checked.value.state,'ready');
+       const accepted=await post(routeId+'/accept-issue-facts',{bodySha256:hash(edited)});
+       assert.equal(accepted.status,200,JSON.stringify(accepted.value));
+       factualVersion=accepted.value.issueVersion;
+       await reopen();assert.deepEqual((await detail(modern)).issueVersion,factualVersion);
+       assert.equal((await detail(modern)).draft.delivery.H,subject.H);
+     }
      const deliveryView=await detail(modern),candidate=deliveryView.formalWork?.candidate;
      assert.deepEqual(candidate,formal.live.candidate);
-     const formalRoute='/api/formal-review/'+formal.entry.id;
      await deliveryChecks?.before();
      let registered;
      if(deliveryBinding){
@@ -971,6 +1012,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        assert.deepEqual(formal.q.formalReviews().state(prepares[1]!.value.operation).request,firstRequest);
        assert.deepEqual(firstRequest.projectCombination.criteria,deliveryView.formalCriteria);
        assert.deepEqual(firstRequest.material.sourceEvidence.projectWorkCriteria,deliveryView.formalCriteria);
+       if(factualVersion){
+         assert.deepEqual(firstRequest.material.sourceEvidence.projectIssueVersion,factualVersion);
+         assert.equal(firstRequest.material.issue.body,subject.issue.body);
+         assert.equal(firstRequest.projectCombination.issueBodySha256,factualVersion.reviewedBodySha256);
+       }
        registered=prepares[0]!;
      }else registered=await post(formalRoute+'/prepare',{requestId:randomUUID(),projectWorkId:modern,expectedCandidate:candidate});
      assert.equal(registered.status,200,JSON.stringify(registered.value));
@@ -994,6 +1040,17 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.ok(initial.every((stage:any)=>stage.dispatched&&stage.returned));
      assert.equal(formal.q.formalReviews().state(operation).stages.filter((stage:any)=>stage.stage.key.endsWith('-exchange')).length,2);
      await deliveryChecks?.after();
+     if(factualVersion){
+       const revised=subject.issue.body.replace('fallback','changed fallback')+'\n\nThe acceptance requires an empty default now.';
+       await updateFormalIssue!(revised);
+       const next=await create(subject.issue.number),newWork=await detail(next);
+       assert.equal(newWork.draft.issue.bodySha256,hash(revised));
+       assert.equal(newWork.draft.issueReviewRequired,true);
+       assert.ok(newWork.issueReview?.approved!==true);
+       assert.deepEqual((await detail(modern)).issueVersion,factualVersion);
+       t.diagnostic(JSON.stringify({recordedFacts:factualVersion.observedBodySha256,reviewedIssue:factualVersion.reviewedBodySha256,
+         substantiveIssue:hash(revised),newReviewPending:true}));
+     }
      t.diagnostic(JSON.stringify({workflow:firstCodingWorkflowRevision,legacyHead:old.draft.delivery.H,H:current.draft.delivery.H,B:H,
        testPlanSha256:current.entry.testPlanSha256,formalOperation:operation,formalPhase:result.phase,formalInputs:[2,2]}));
      return;
@@ -2204,6 +2261,61 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const originalCapture=await readFile(join(prior.validationFailure.nativeDirectory,'stdin.ndjson'));
    assert.equal(await git(prior.plan.workspace,['rev-parse','HEAD']),H);
    assert.equal(await exists(join(prior.plan.workspace,'src/retained-marker.mjs')),true);
+
+   if(correctionBoundary==='issue-facts'){
+     const route='/api/project-work/'+id,originalBody=failed.draft.issue.body,originalDigest=failed.draft.issue.bodySha256;
+     const revise=await post(route+'/revise-issue',{issueBodySha256:originalDigest});
+     assert.equal(revise.value.error,'project_issue_revision_rework_required');
+     const before=await readFile(f.trace);
+     const preview=await post(route+'/check-issue-facts',{});
+     t.diagnostic(JSON.stringify({oldRevision:revise.status,oldReason:revise.value.error,check:preview.status,checkReason:preview.value.error??null}));
+     assert.equal(preview.status,200,JSON.stringify(preview.value));
+     assert.equal(preview.value.state,'awaiting_issue_update');
+     assert.equal(preview.value.revision.fact.passed,false);
+     assert.equal(preview.value.revision.fact.resultSha256,hash(canonical(prior.validationFailure.tests)));
+     assert.equal(preview.value.revision.fact.tree,prior.validationFailure.tests.T);
+     const appendix=preview.value.appendix,confirmed={bodySha256:hash(originalBody+appendix)};
+     correctionIssueEdit=appendix+'\n- The expected default is now an empty string.';
+     assert.equal((await post(route+'/check-issue-facts',{})).value.error,'project_issue_substantive_change_requires_review');
+     assert.equal((await post(route+'/accept-issue-facts',{bodySha256:hash(originalBody+correctionIssueEdit)})).value.error,'project_issue_substantive_change_requires_review');
+     assert.deepEqual(await readFile(f.trace),before);
+     correctionIssueEdit=appendix;
+     const ready=await post(route+'/check-issue-facts',{});
+     assert.equal(ready.value.state,'ready');assert.equal(ready.value.revision.bodySha256,confirmed.bodySha256);
+     assert.equal((await post(route+'/accept-issue-facts',{bodySha256:originalDigest})).value.error,'project_issue_facts_source_changed');
+     const other=await fetch(url.origin+route+'/accept-issue-facts',{method:'POST',headers:{...headers,
+       'x-tongxu-account':'999',Origin:url.origin,'Content-Type':'application/json'},body:canonical(confirmed)});
+     assert.equal(other.status,503);
+     assert.equal((await other.json() as {error:string}).error,'github_project_not_selected');
+     const accepted=await post(route+'/accept-issue-facts',confirmed);
+     assert.equal(accepted.status,200,JSON.stringify(accepted.value));
+     assert.deepEqual((await post(route+'/accept-issue-facts',confirmed)).value,accepted.value);
+     await app.close();app=await startWorkbench(planPath,undefined,dependencies);
+     url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
+     const restored=await detail();assert.equal(restored.draft.issue.body,originalBody);
+     assert.deepEqual(restored.issueVersion,accepted.value.issueVersion);
+     assert.equal(restored.draft.requestId,failed.draft.requestId);
+     assert.deepEqual(await readFile(f.trace),before);
+     assert.equal((await post(route+'/correct-validation',{requestId:failed.draft.requestId})).status,202);
+     await wait(id,'delivered');
+     const done=await detail(),readQueue=await QueueStore.open(entry.store);
+     try{
+       const current=readQueue.issueImplementations().state(entry.id,failed.draft.requestId);
+       assert.equal(current.operation,prior.operation);assert.equal(current.requestSha256,prior.requestSha256);
+       assert.equal(current.plan.request.issue.body,originalBody);assert.equal(current.result.status,'completed');
+       assert.equal(current.result.tests.testPlanSha256,prior.validationFailure.tests.testPlanSha256);
+       assert.ok(current.validationCorrection);
+     }finally{readQueue.close();}
+     assert.equal(done.issueVersion.observedBodySha256,confirmed.bodySha256);
+     assert.deepEqual(await readFile(join(prior.validationFailure.nativeDirectory,'stdin.ndjson')),originalCapture);
+     assert.equal(ownerURLs.length,1);
+     const second=await post(route+'/check-issue-facts',{});assert.equal(second.value.state,'awaiting_issue_update');
+     const nextAppendix=second.value.appendix;correctionIssueEdit=appendix+nextAppendix;
+     assert.equal((await post(route+'/stop',{})).value.stopRequested,true);
+     assert.equal((await post(route+'/accept-issue-facts',{bodySha256:hash(originalBody+correctionIssueEdit)})).value.error,'project_work_stopped');
+     assert.deepEqual((await detail()).issueVersion,accepted.value.issueVersion);
+     return;
+   }
 
    await app.close();app=await startWorkbench(planPath,undefined,dependencies);
    url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};

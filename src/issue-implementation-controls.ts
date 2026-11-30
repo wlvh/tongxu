@@ -18,6 +18,8 @@ import {join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {QueueStore} from './queue-store.js';
 import {canonical} from './comparison.js';
+import {shaPattern} from './contract.js';
+import type {IssueExecutionFact} from './project-issue-facts.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {projectFilePath,regular,gitReadOnly as git,tree,treeHash,exists} from './repair-workspace.js';
 import {messageId} from './message-contract.js';
@@ -45,6 +47,7 @@ type CoveredCombinationMember={source:string;root:string;requestId:string;author
 type HistorySource={store:string;item:string};
 type Issue={number:number;title:string;body:string;url:string};
 type Reader=(number:number)=>Promise<Issue>;
+type IssueBasis=Pick<ImplementationRequest['issue'],'number'|'bodySha256'>;
 const supplementTestId=(amendment:ReviewedSupplement)=>'supplement-'+amendment.inputSha256.slice(0,20);
 type Continuation=NonNullable<ImplementationRequest['continuation']>;
 const predecessorHead=(p:Continuation['predecessor'])=>p.H1??p.coveringCandidate;
@@ -111,6 +114,8 @@ export class IssueImplementationControls{
   private supplementReviewStatus?: (input:SupplementReviewInput)=>Promise<Row|null>;
   private issueApproval?: (source:string,request:ImplementationRequest,kind:Entry['executionKind'])=>Promise<()=>void>;
   setIssueApproval(read:NonNullable<IssueImplementationControls['issueApproval']>){this.issueApproval=read;}
+  private workIssue?: (source:string,basis:IssueBasis,observed:Issue)=>Issue|false|undefined;
+  setWorkIssue(read:NonNullable<IssueImplementationControls['workIssue']>){this.workIssue=read;}
   private endedRepair?: (target:SupplementTarget,id:string,text:string,operation:string,onPublished?:(location:PublishedHandoffLocation)=>void,registered?:PublishedSupplementCheck)=>Promise<EndedRepairSupplement|undefined>;
   setSupplementReview(read:NonNullable<IssueImplementationControls['supplementReview']>,inspect?:IssueImplementationControls['supplementReviewStatus']){
     this.supplementReview=read;this.supplementReviewStatus=inspect;
@@ -238,7 +243,7 @@ export class IssueImplementationControls{
       if(original.continuation)entry={...entry,H0:original.workspaceRequest.candidate.H,objects:original.workspaceRequest.objects,materialPaths:original.workspaceRequest.materialPaths};
       const savedDefinition=previousQueue.tasks().definition(original.task);savedCriteria=savedDefinition;originalTitle=savedDefinition.title;originalPaths=savedDefinition.paths;
     }if(!original&&followup){const prior=previousQueue.issueImplementations().original(id,followup.continuation.originalTarget.requestId);inheritedAI=prior.implementationAI;inheritedPrompt=prior.workflowPrompt;inheritedEdit=prior.editProfile;}}finally{previousQueue.close();}
-    const issue=await this.read(adopted.number);if(issue.number!==adopted.number||hash(issue.body)!==adopted.bodySha256)throw new Error('implementation_issue_source_changed');
+    const issue=await this.readAdoptedIssue(entry.id,adopted);
     const continuation=original?.continuation??followup?.continuation;
     const amendment=continuation?.amendment;
     if(entry.projectFiles&&continuation&&(!amendment||!entry.workRequestId||!this.generated.has(id)))throw new Error('project_supplement_review_required');
@@ -394,7 +399,7 @@ export class IssueImplementationControls{
           const review=await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair);
           if(canonical(review)!==canonical(continuation.amendment))throw new Error('project_supplement_review_binding_changed');
         }
-        const refreshIssue=()=>this.refreshIssue(fixed.request.issue);
+        const refreshIssue=()=>this.readAdoptedIssue(id,fixed.request.issue).then(()=>{});
         const refresh=async()=>{
           if(this.retired.has(id))throw new Error('implementation_stopped');
           if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request,true,liveOperation?{liveOperation}:progress);await this.catalog();if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
@@ -451,10 +456,14 @@ export class IssueImplementationControls{
       throw error;
     }finally{handoff?.close();q.close();}
   }
-  private async refreshIssue(expected:ImplementationRequest['issue']){
-    const issue=await this.read(expected.number).catch(error=>implementationSourceReadError(error,'issue'));
-    if(issue.number!==expected.number||hash(issue.body)!==expected.bodySha256)
-      throw new ImplementationIssueSourceError('implementation_issue_source_changed');
+  private async readAdoptedIssue(source:string,expected:IssueBasis,changed='implementation_issue_source_changed'){
+    const observed=await this.read(expected.number).catch(error=>implementationSourceReadError(error,'issue'));
+    const issue=(this.generated.has(source)?this.workIssue?.(source,expected,observed):undefined)??observed;
+    if(!issue||issue.number!==expected.number||hash(issue.body)!==expected.bodySha256){
+      if(changed==='implementation_issue_source_changed')throw new ImplementationIssueSourceError(changed);
+      throw new Error(changed);
+    }
+    return issue;
   }
   private async persistValidationFailure(q:QueueStore,id:string,requestId:string,p:ValidationFailureProof){
     const path=join(p.record.operationRoot,'validation-failure.json'),bytes=canonical(p.record);try{await writeFile(path,bytes,{flag:'wx',mode:0o600});}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(path,32*1024*1024)).toString()!==bytes)throw e;}q.issueImplementations().recordValidationFailure(id,requestId,p);
@@ -474,7 +483,7 @@ export class IssueImplementationControls{
   private async knownFailureSource(q:QueueStore,s:Row){
     q.issueImplementations().requireFailureClosureBudget(s.source,s.id);
     if(s.validationCorrection||s.plan.resourceRequests.length||await exists(join(s.plan.operationRoot,'revoked.json')))throw new Error('implementation_known_failure_close_refused');
-    await this.catalog();await this.verify();if(hash((await this.read(s.issue)).body)!==s.plan.request.issue.bodySha256)throw new Error('implementation_issue_source_changed');
+    await this.catalog();await this.verify();await this.readAdoptedIssue(s.source,s.plan.request.issue);
     const a=q.authority(),status=a.status(),auth=[...new Set<string>(Object.values(s.plan.authorization) as string[])];
     if(status.revocations.some((r:Row)=>[...auth,s.plan.request.adoptedScope.adoption].includes(r.decision)))throw new Error('owner_decision_revoked');
     if(status.controls.some((r:Row)=>r.state==='stopped'&&['implementation','investment'].includes(r.control)))throw new Error('implementation_stopped');
@@ -715,7 +724,7 @@ export class IssueImplementationControls{
       let progress:PublishedHandoffProgress={recovery:{kind:'validation',proof:p}};
       handoff=await this.openPublishedHandoff(q,request,progress);
       if(continuation?.amendment&&canonical(await this.reviewAmendment(entry,continuation.originalTarget,supplementBase(continuation),continuation.supplement.id,continuation.supplement.text,continuation.endedRepair))!==canonical(continuation.amendment))throw new Error('project_supplement_review_binding_changed');
-      const refreshIssue=()=>this.refreshIssue(request.issue);
+      const refreshIssue=()=>this.readAdoptedIssue(id,request.issue).then(()=>{});
       const refresh=async()=>{if(!this.accepting)throw new Error('implementation_controller_closing');await this.catalog();if(current.plan.catalogSha256!==this.catalogHash(id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
         if(continuation)await this.checkSupplementPredecessor(entry,request,true,progress);
         const a=q.authority(),profile=a.configuration().profile,refs=new Map<string,ReturnType<typeof a.sourceRequests>[number]>(),s=q.issueImplementations().state(id,requestId);for(const auth of [...Object.values(current.plan.authorization),...(s.definitionConsent?[s.definitionConsent.baseline]:[])] as string[])for(const r of a.sourceRequests(auth))refs.set(r.proposalSha256,r);
@@ -917,6 +926,30 @@ export class IssueImplementationControls{
       return parent.id as string;
     }finally{q.close();}
   }
+  async issueExecutionFact(id:string,requestId:string,account:number,basis:IssueBasis,issueReviewSha256:string):Promise<IssueExecutionFact>{
+    await this.catalog();
+    const entry=this.entry(id),q=await QueueStore.open(entry.store);
+    try{
+      if(q.authority().configuration().profile.executorId!==account)throw new Error('project_issue_facts_engineering_owner_required');
+      const records=q.issueImplementations(),root=records.state(id,requestId),original=records.original(id,requestId);
+      if(!this.generated.has(id)||this.retired.has(id)||entry.workRequestId!==requestId||root.stopped||original.continuation||
+         original.issue.number!==basis.number||original.issue.bodySha256!==basis.bodySha256||original.issueReviewSha256!==issueReviewSha256)
+        throw new Error('project_issue_facts_original_changed');
+      const selected=records.requests(id).findLast(row=>row.logicalOwner===root.task&&row.result?.status!=='cancelled_unstarted');
+      if(!selected?.plan||selected.stopped||this.active.has(id+':'+selected.id)||
+         !selected.result&&(!selected.validationFailure||selected.validationCorrection))throw new Error('project_issue_facts_evidence_required');
+      const tests=selected.result?(await readImplementationResult(selected)).tests:(await observeValidationFailure(selected)).record.tests;
+      const workspace=selected.plan.request.workspaceRequest,raw=await regular(workspace.testPlan);
+      const image=JSON.parse(raw.toString()).executor?.image;
+      if(tests?.kind!=='registered-project-tests-v1'||tests.executionHealthy!==true||typeof tests.passed!=='boolean'||
+         !shaPattern.test(tests.H)||!shaPattern.test(tests.T)||tests.testPlanSha256!==workspace.testPlanSha256||
+         hash(raw)!==workspace.testPlanSha256||typeof image!=='string'||!/^sha256:[0-9a-f]{64}$/.test(image)||
+         !Number.isFinite(Date.parse(selected.lastRecordedAt)))throw new Error('project_issue_facts_evidence_required');
+      const {goal,acceptance}=q.tasks().definition(selected.task);
+      return {requestId:selected.id,date:selected.lastRecordedAt.slice(0,10),testedCommit:tests.H,tree:tests.T,
+        testPlanSha256:tests.testPlanSha256,resultSha256:hash(canonical(tests)),requirementsSha256:hash(canonical({goal,acceptance})),image,passed:tests.passed};
+    }finally{q.close();}
+  }
   async report(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
     const state=q.issueImplementations().state(id,requestId);
     if(state.result){
@@ -960,8 +993,8 @@ export class IssueImplementationControls{
   }
   async ownerFeedbackProof(store:string,target:ImplementationOwnerTarget):Promise<ImplementationOwnerProof>{
     await this.ownerFeedbackTarget(store,target);const q=await QueueStore.open(store);try{
-      const snapshot=q.implementationOwnerSnapshot(target),issue=await this.read(snapshot.request.issue.number);
-      if(hash(issue.body)!==snapshot.request.issue.bodySha256)throw new Error('owner_feedback_adopted_requirement_changed');
+      const snapshot=q.implementationOwnerSnapshot(target);
+      await this.readAdoptedIssue(target.source,snapshot.request.issue,'owner_feedback_adopted_requirement_changed');
       const proof=await readImplementationOwnerProof(snapshot);q.tasks().observe(proof.definition,proof.observation);return proof;
     }finally{q.close();}
   }
@@ -1062,8 +1095,7 @@ export class IssueImplementationControls{
       if(!this.generated.has(target.source)||!entry.projectFiles||this.retired.has(entry.id)||root.task!==target.task||
          root.operation!==target.operation||original.continuation)
         throw new Error('project_supplement_original_target_changed');
-      const issue=await this.read(root.issue);
-      if(hash(issue.body)!==original.issue.bodySha256)throw new Error('implementation_issue_source_changed');
+      const issue=await this.readAdoptedIssue(entry.id,original.issue);
       const latest=records.requests(entry.id).findLast(s=>s.logicalOwner===root.task&&!!provenHead(s.result)&&s.result?.completeCapture);
       return {issue:{number:root.issue,body:issue.body,bodySha256:original.issue.bodySha256,url:issue.url},head:provenHead(latest?.result)??null};
     }finally{q.close();}
@@ -1091,8 +1123,7 @@ export class IssueImplementationControls{
     const source=await this.supplementSource(target,true);
     if(!source.ready||!source.entry.projectFiles||!source.entry.workRequestId||!this.generated.has(source.entry.id))
       throw new Error(source.reason??'project_supplement_review_required');
-    const issue=await this.read(source.root.issue);
-    if(hash(issue.body)!==source.rootRequest.issue.bodySha256)throw new Error('implementation_issue_source_changed');
+    const issue=await this.readAdoptedIssue(source.entry.id,source.rootRequest.issue);
     const workflowPrompt=source.request.workflowPrompt;
     if(!workflowPrompt)throw new Error('coding_workflow_source_unavailable');
     const originalH=provenHead(source.latest.result)!,published=ended?.published;

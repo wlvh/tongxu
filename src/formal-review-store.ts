@@ -75,7 +75,7 @@ export type FormalDeliveryReference={operation:string;requestSha256:string;termi
     adopted:ReturnType<typeof import('./project-work.js').sharedCombinationEvidence>}};
 export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;
   origin?:{store:string;item:string;context:import('./formal-delivery-context.js').FormalDeliveryContext}};
-export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;originStore?:string;assertCurrent:()=>void};
+export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;originStore?:string;issueVersion?:import('./project-issue-facts.js').WorkIssueFactView;assertCurrent:()=>void};
 
 export function requireDeliveryCheckpoint(review:FormalDeliveryReview|null,checkpoint?:FormalDeliveryCheckpoint|null){
   const origin=review?.reference.sourceSha256?review.origin?.store:undefined;

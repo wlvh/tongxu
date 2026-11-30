@@ -1,5 +1,6 @@
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
-import {sameFormalPR,type FormalPRIdentity} from './formal-delivery-context.js';
+import {sameFormalPR,type FormalPRIdentity,type FixedDeliveryFile} from './formal-delivery-context.js';
+import {projectFormalIssue} from './formal-delivery-work.js';
 import {FormalWorkCriteriaChanged,formalWorkCriteria,sharedCombinationEvidence,type FormalCombinationBinding,type FormalCriteriaStaleness,type SharedFormalAdoption} from './project-work.js';
 import {sourceTick} from './event-tick.js';
 import {prepareFormalCandidate,readFormalIssue} from './formal-candidate.js';
@@ -40,7 +41,8 @@ type Source={id:string;store:string;item:string;formalPR?:FormalPRIdentity};
 export type PublishedHandoffLocation={store:string;entry:string};
 export type FormalWorkbenchProject={account:number;repository:number;fullName:string};
 export type FormalEntry={id:string;source:string;root:string;objects:string;config:{path:string;sha256:string};issue:{number:number;bodySha256:string;adjudication:string};requiredPaths:string[];contextPaths:string[];repair:Pick<ProjectRequest,'allowedPaths'|'materialPaths'|'protectedPaths'|'contract'|'testPlan'|'testPlanSha256'|'generatedDirectories'|'demonstrationFixture'>;authorization:FormalFrozenRequest['authorization'];budgets:FormalFrozenRequest['budgets'];workflowContract?:'coding-loop-v2';workflowRevision?:string};
-export type FormalSource={candidate:{repository:string;pr:number;H:string;B:string;target:string};issue:{number:number;body:string;url:string};evidence:unknown;observation?:EventSourceObservation};
+export type FormalSource={candidate:{repository:string;pr:number;H:string;B:string;target:string};issue:{number:number;body:string;url:string};evidence:unknown;
+  observation?:EventSourceObservation;observedIssue?:FormalSource['issue']};
 export type FormalSourceReader=(entry:FormalEntry,source:Source)=>Promise<FormalSource>;
 export type ResolveFormalWork=(candidate:FormalSource['candidate'],issue:{number:number;bodySha256:string})=>Promise<{
  projectWork:FormalProjectWork;projectCombination:FormalCombinationBinding;workflowRevision?:string;
@@ -97,19 +99,24 @@ export class FormalReviewControls{
  }
  private async foregroundCheck(){try{await this.advance(false);}catch{/* The original waiting record is updated by advance; no resend or inferred publication. */}}
 
- private constructor(private path:string,private sha256:string,private entries:Array<{entry:FormalEntry;source:Source}>,private sources:Source[],private read:FormalSourceReader,private verify:()=>Promise<void>,private workbenchProject?:FormalWorkbenchProject,private readPreferences?:()=>AIPreferenceSnapshot,private readWorkInbox?:ReadRepairInbox,private verifyCombination?:VerifyCombination,private recoverCombination?:RecoverCombination){}
- static async installedWorkflowCatalog(ref:{path:string;sha256:string},sources:Source[],read?:FormalSourceReader,verify?:()=>Promise<void>){
+ private constructor(private path:string,private sha256:string,private entries:Array<{entry:FormalEntry;source:Source}>,private sources:Source[],private readOriginal:FormalSourceReader,private verify:()=>Promise<void>,private workbenchProject?:FormalWorkbenchProject,private readPreferences?:()=>AIPreferenceSnapshot,private readWorkInbox?:ReadRepairInbox,private verifyCombination?:VerifyCombination,private recoverCombination?:RecoverCombination,private projectWork?:FixedDeliveryFile){}
+ static async installedWorkflowCatalog(ref:{path:string;sha256:string},sources:Source[],read?:FormalSourceReader,verify?:()=>Promise<void>,projectWork?:FixedDeliveryFile){
   const selected=new Set<string>();
   for(const source of sources){
    const repository=await QueueStore.observeWorkbenchRepository(source.store,[source.item]).catch(()=>null);
    if(repository==='wlvh/tongxu')selected.add(source.id);
   }
-  return this.load(ref.path,ref.sha256,sources.filter(source=>selected.has(source.id)),selected,read,verify);
+  return this.load(ref.path,ref.sha256,sources.filter(source=>selected.has(source.id)),selected,read,verify,undefined,undefined,undefined,undefined,undefined,projectWork);
  }
- static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,read:FormalSourceReader=readSource,verify:()=>Promise<void>=async()=>{},workbenchProject?:FormalWorkbenchProject,readPreferences?:()=>AIPreferenceSnapshot,readWorkInbox?:ReadRepairInbox,verifyCombination?:VerifyCombination,recoverCombination?:RecoverCombination){
+ static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,read:FormalSourceReader=readSource,verify:()=>Promise<void>=async()=>{},workbenchProject?:FormalWorkbenchProject,readPreferences?:()=>AIPreferenceSnapshot,readWorkInbox?:ReadRepairInbox,verifyCombination?:VerifyCombination,recoverCombination?:RecoverCombination,projectWork?:FixedDeliveryFile){
   const bytes=await regular(path,128*1024),p=JSON.parse(bytes.toString());if(hash(bytes)!==sha256||!exactKeys(p,['schemaVersion','kind','entries'])||p.schemaVersion!==1||p.kind!=='tongxu-formal-review-catalog'||!Array.isArray(p.entries)||p.entries.length>8)throw new Error('formal_catalog_invalid');
   const entries:Array<{entry:FormalEntry;source:Source}>=[];for(const e of p.entries as FormalEntry[]){if(selected&&!selected.has(e.source))continue;const source=sources.find(s=>s.id===e.source);if(!source||!exactKeys(e,['id','source','root','objects','config','issue','requiredPaths','contextPaths','repair','authorization','budgets',...(e.workflowContract!==undefined?['workflowContract']:[]),...(e.workflowRevision!==undefined?['workflowRevision']:[])])||e.workflowContract!==undefined&&e.workflowContract!=='coding-loop-v2'||e.workflowRevision!==undefined&&(e.workflowContract!=='coding-loop-v2'||!(/^[a-f0-9]{40}$/).test(e.workflowRevision))||!messageId(e.id)||![e.root,e.objects,e.config?.path,e.repair?.testPlan].every(p=>typeof p==='string'&&resolve(p)===p)||!exactKeys(e.config,['path','sha256'])||!isAuthorityDigest(e.config.sha256)||!exactKeys(e.issue,['number','bodySha256','adjudication'])||!Number.isSafeInteger(e.issue.number)||e.issue.number<1||!isAuthorityDigest(e.issue.bodySha256)||!e.issue.adjudication?.trim()||!paths(e.requiredPaths,32)||!paths(e.contextPaths,64)||!exactKeys(e.repair,['allowedPaths','materialPaths','protectedPaths','contract','testPlan','testPlanSha256','generatedDirectories','demonstrationFixture'])||!paths(e.repair.allowedPaths,32)||!paths(e.repair.materialPaths,64)||!paths(e.repair.protectedPaths,128)||!paths(e.repair.generatedDirectories,16)||!isAuthorityDigest(e.repair.testPlanSha256)||typeof e.repair.demonstrationFixture!=='boolean'||!e.repair.contract?.trim()||!exactKeys(e.authorization,['receive','implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['phase','ledgerId','resourceRef','unit','quantity'])||!['analysis','fix','candidate'].includes(b.phase)||!Number.isSafeInteger(b.quantity)||b.quantity<1))throw new Error('formal_entry_invalid');entries.push({entry:e,source});}
-  if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('formal_duplicate_entry');return new FormalReviewControls(path,sha256,entries,sources,read,verify,workbenchProject,readPreferences,readWorkInbox,verifyCombination,recoverCombination);
+  if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('formal_duplicate_entry');return new FormalReviewControls(path,sha256,entries,sources,read,verify,workbenchProject,readPreferences,readWorkInbox,verifyCombination,recoverCombination,projectWork);
+ }
+ private async read(entry:FormalEntry,source:Source):Promise<FormalSource>{
+  const live=await this.readOriginal(entry,source);
+  const {issue,issueVersion}=projectFormalIssue(this.projectWork,live.candidate,entry.issue,live.issue);
+  return issueVersion?{...live,issue,observedIssue:live.issue,evidence:{...(live.evidence as Row),projectIssueVersion:issueVersion}}:live;
  }
  private entry(id:string){const f=this.entries.find(f=>f.entry.id===id);if(!f)throw new Error('formal_entry_not_selected');return f;}
  configuredDeliverySources(ordinaryWork:boolean){
@@ -315,7 +322,7 @@ export class FormalReviewControls{
     }
     if(bound&&installedWork){
      try{
-      const work=installedWork(selected.request,live.issue,published?.basis),checked=await this.currentView(q,selected,work.recover);
+      const work=installedWork(selected.request,live.observedIssue??live.issue,published?.basis),checked=await this.currentView(q,selected,work.recover);
       if(checked.terminal?.result.status!=='pass')continue;
       (await this.checkReviewCriteria(q,checked,undefined,work))();
      }
