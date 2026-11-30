@@ -688,10 +688,23 @@ test('normal formal controller registers both original reviewers on the full PR 
  t.diagnostic('Full-candidate protocol fixture elapsed '+Math.round(performance.now()-start)+' ms');
 });
 
+async function testedCombinationPacket(f:Awaited<ReturnType<typeof formalFixture>>,item:string,candidate:typeof f.live.candidate){
+ const packet=f.q.status().items.find((row:{id:string})=>row.id===item);
+ assert.ok(packet?.summary.evidenceComplete);
+ const {repository,pr,H,B,targetRef}=packet.candidate;
+ assert.deepEqual(candidate,{repository,pr,H,B,target:targetRef});
+ const T=await git(f.entry.objects,['rev-parse',candidate.H+'^{tree}']);
+ assert.equal(T,packet.summary.tree);
+ return {state:'tested' as const,H,B,target:targetRef,T,item,packet:packet.currentPacket,reportId:packet.summary.reportId};
+}
+
 async function combinationFormalFixture(t:test.TestContext,mode='pass',executor?:DockerConfig,withLedger=false){
  const {f,peer}=await dualPrograms(t,mode,executor,undefined,withLedger),candidate={...f.live.candidate};
- const binding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H:candidate.H,
-   source:{repository:candidate.repository,target:candidate.target,B:candidate.B,H0:'a'.repeat(40),H:'b'.repeat(40)}};
+ const member=await git(f.entry.objects,['rev-parse',candidate.H+'^']);
+ assert.notEqual(member,candidate.B);
+ assert.equal(await git(f.entry.objects,['merge-base',member,candidate.B]),candidate.B);
+ const binding:FormalCombinationBinding={workId:randomUUID(),version:1,issueBodySha256:hash(f.live.issue.body),H:candidate.H,
+   source:{repository:candidate.repository,target:candidate.target,B:candidate.B,H0:candidate.B,H:member}};
  const work={id:binding.workId,account:7,repository:1,nodeId:'R_1',target:{source:'work-fixture',requestId:randomUUID(),task:'ordinary-work',operation:randomUUID()}};
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:candidate.repository}},roles:{
    verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
@@ -713,7 +726,16 @@ async function combinationFormalFixture(t:test.TestContext,mode='pass',executor?
      }:undefined);
    return controls;
  };
- return {f,peer,binding,work,candidate,observed,open};
+ const advanceBase=async()=>{
+   assert.notEqual(observed.B,binding.source.H0);
+   const next={...candidate,B:observed.B};
+   const imported=await f.packet(next),tested=await testedCombinationPacket(f,imported.item,next);
+   f.live.candidate=next;
+   const nextBinding={...binding,source:{...binding.source,B:observed.B},
+     integration:{tree:tested.T,evidenceSha256:hash(canonical(tested))}};
+   return {next,nextBinding};
+ };
+ return {f,peer,binding,work,candidate,observed,open,advanceBase};
 }
 
 for(const scenario of ['before start','between seats','legacy before start','legacy between seats','legacy unchanged','legacy direct','legacy unknown'])
@@ -751,7 +773,7 @@ test('work-associated formal dispatch checks the combination target '+scenario,a
 });
 
 test('stale zero-dispatch formal closeout preserves history and lets the same branch take a new candidate',async t=>{
- const {f,peer,candidate,binding,observed,open}=await combinationFormalFixture(t);
+ const {f,peer,candidate,binding,observed,open,advanceBase}=await combinationFormalFixture(t);
  const controls=await open();
  let cold:FormalReviewControls|undefined;
  try{
@@ -766,9 +788,7 @@ test('stale zero-dispatch formal closeout preserves history and lets the same br
    await controls.stop(f.entry.id,op);
    assert.equal((await read()).holdsTarget,true);
    await controls.drain();
-   const next={...candidate,B:observed.B};
-   await f.packet(next);f.live.candidate=next;
-   const nextBinding={...binding,source:{...binding.source,B:observed.B}};
+   const {next,nextBinding}=await advanceBase();
    cold=await open();
    await assert.rejects(cold.prepare(f.entry.id,'current-after-stale',undefined,true,next,undefined,nextBinding),/target_occupied_or_unknown/);
    const displaced=request.directory+'-displaced';
@@ -782,6 +802,12 @@ test('stale zero-dispatch formal closeout preserves history and lets the same br
    await rm(possible);
    const closed=await cold.closeUnstarted(f.entry.id,op);
    assert.equal(closed.phase,'closed_unstarted');assert.equal(closed.holdsTarget,false);
+   await assert.rejects(cold.prepare(f.entry.id,'without-verified-tree',undefined,true,next,undefined,{...nextBinding,integration:undefined}),
+     /project_work_integration_review_evidence_required/);
+   const wrongTree=await git(f.entry.objects,['rev-parse',binding.source.H0+'^{tree}']);
+   assert.notEqual(wrongTree,nextBinding.integration.tree);
+   await assert.rejects(cold.prepare(f.entry.id,'different-verified-tree',undefined,true,next,undefined,
+     {...nextBinding,integration:{...nextBinding.integration,tree:wrongTree}}),/project_work_integration_review_evidence_changed/);
    const current=await cold.prepare(f.entry.id,'current-after-stale',undefined,true,next,undefined,nextBinding);
    assert.equal(current.holdsTarget,true);assert.notEqual(current.operation,op);
    assert.equal((await cold.closeUnstarted(f.entry.id,op)).phase,'closed_unstarted');
@@ -794,7 +820,7 @@ test('stale zero-dispatch formal closeout preserves history and lets the same br
 });
 
 for(const withLedger of [false,true])test('stale formal closeout checks the ended reviewer handshake with held resources='+withLedger,async t=>{
- const {f,peer,candidate,binding,observed,open}=await combinationFormalFixture(t,'pass',undefined,withLedger);
+ const {f,peer,candidate,binding,observed,open,advanceBase}=await combinationFormalFixture(t,'pass',undefined,withLedger);
  const controls=await open();
  let cold:FormalReviewControls|undefined;
  try{
@@ -816,7 +842,7 @@ for(const withLedger of [false,true])test('stale formal closeout checks the ende
    assert.equal(JSON.parse((await readFile(join(directory,'exit.json'))).toString()).code,0);
    assert.equal(JSON.parse((await readFile(join(directory,'capture-status.json'))).toString()).status,'complete');
    await controls.stop(f.entry.id,operation);await controls.drain();
-   const next={...candidate,B:base};await f.packet(next);f.live.candidate=next;
+   const {next,nextBinding}=await advanceBase();
    cold=await open();
    const attempt=()=>cold!.closeUnstarted(f.entry.id,operation);
    const blocked=async()=>{
@@ -844,7 +870,6 @@ for(const withLedger of [false,true])test('stale formal closeout checks the ende
    assert.equal(history.result.reviewer.key,'round-1/correctness-initial');
    assert.equal(history.result.reviewer.files['stdin.ndjson'].sha256,hash(wire));
    assert.deepEqual(f.q.formalReviews().state(operation).request,fixed.request);
-   const nextBinding={...binding,source:{...binding.source,B:base}};
    const current=await cold.prepare(f.entry.id,'after-stale-handshake',undefined,true,next,undefined,nextBinding);
    assert.equal(current.holdsTarget,true);
    assert.equal((await attempt()).phase,'closed_unstarted');
@@ -2029,6 +2054,16 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  const dockerConfig=process.env.TONGXU_TEST_DOCKER_CONFIG;
  const protocol=publishedLate&&!dockerConfig?await dockerProtocolFixture(t):null;
  const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config);
+ const ordinary={...f.live.candidate};
+ let tested:Awaited<ReturnType<typeof testedCombinationPacket>>|undefined;
+ if(combined){
+   const B=await git(f.entry.objects,['rev-parse',ordinary.H+'^']),T=await git(f.entry.objects,['rev-parse',ordinary.H+'^{tree}']);
+   assert.notEqual(B,ordinary.B);
+   const H=await git(f.entry.objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit-tree',T,'-p',B,'-p',ordinary.H,'-m','Explicitly tested work and target fixture']);
+   f.live.candidate={...ordinary,B,H};
+   const imported=await f.packet(f.live.candidate);
+   tested=await testedCombinationPacket(f,imported.item,f.live.candidate);
+ }
  const path=join(f.root,'dual-review-workbench.json'),account={id:7,login:'fixture'},repo={
    id:1,nodeId:'R_1',full_name:'fixture/reception',description:'Dual review fixture',private:true,archived:false,
    defaultBranchRef:{name:'fixture',target:{oid:f.live.candidate.B}},updated_at:new Date().toISOString()
@@ -2061,10 +2096,10 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    t.mock.method(ProjectWork.prototype,'detail',async(scope:Parameters<ProjectWork['detail']>[0],id:string)=>{
      assert.equal(id,workId);
      assert.equal(scope.account.id,account.id);assert.equal(scope.repository.nodeId,repo.nodeId);
-     const {H,B,target,repository}=received,workHead=combined?'a'.repeat(40):H;
-     return {draft:{id,version:1,source:a.source,requestId:a.requestId,issue:f.entry.issue,delivery:{H:workHead,status:'received'},preparation:{H:B}},
+     const {B,target,repository}=received;
+     return {draft:{id,version:1,source:a.source,requestId:a.requestId,issue:f.entry.issue,delivery:{H:ordinary.H,status:'received'},preparation:{H:ordinary.B}},
        resultStatus:{current:true},formalCriteria,
-       ...(combined?{integrationSource:{H:workHead,H0:'b'.repeat(40),B,target,repository},integrationValidation:{state:'tested',H,B,target}}:{})};
+       ...(tested?{integrationSource:{H:ordinary.H,H0:ordinary.B,B,target,repository},integrationValidation:tested}:{})};
    });
    if(!combined){
      // Supply the ordinary receipt's registration at the same boundary as
@@ -2086,7 +2121,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    }
    t.mock.method(ProjectWork.prototype,'checkFormalCombination',async function(this:ProjectWork,scope:Parameters<ProjectWork['checkFormalCombination']>[0],binding:FormalCombinationBinding,readTest=false){
      assert.equal(binding.workId,workId);assert.equal(binding.H,received.H);
-     assert.equal(binding.source.H,combined?'a'.repeat(40):received.H);
+     assert.equal(binding.source.H,ordinary.H);
      const check=()=>{if(combined)this['assertIntegrationTarget']!(scope,binding.source);};check();return Object.assign(check,readTest?{test:ordinaryTest}:{});
    });
    t.mock.method(IssueImplementationControls.prototype,'supplementTargets',async()=>[{...a,title:'A'},{...b,title:'B'}]);
@@ -2204,6 +2239,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    const frozen=f.q.formalReviews().state(operation).request;
    assert.deepEqual(frozen.projectWork,{id:workId,account:account.id,repository:repo.id,nodeId:repo.nodeId,target:a});
    assert.equal(frozen.projectWorkTest.testPlanSha256,frozen.projectCombination.criteria.testPlanSha256);
+   if(tested)assert.deepEqual(frozen.material.sourceEvidence.projectIntegration,{H:tested.H,tree:tested.T,evidenceSha256:hash(canonical(tested))});
  }
  if(combined){
    assert.equal(repo.defaultBranchRef.name,f.live.candidate.target);
