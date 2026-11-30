@@ -725,7 +725,7 @@ export class FormalReviews{
   });}
   requireCurrentHandoffReview(reviewed:Row){
     const {repository,pr,H,B,target}=reviewed.request.candidate,current=this.source(reviewed.item);
-    if(reviewed.stopped||!reviewed.resourcesSettled||reviewed.terminal?.result.status!=='pass'||
+    if(reviewed.stopped||!reviewed.resourcesSettled||reviewed.terminal?.result.status!=='pass'||reviewed.request.peerMode||reviewed.terminal.result.formalPeer||
        !current.current||current.packet!==reviewed.packet||current.prerequisites.length||current.candidate.H!==H||current.candidate.B!==B||
        current.candidate.targetRef!==target||current.candidate.repository!==repository||current.candidate.pr!==pr)
       throw new Error('formal_repair_supplement_current_base_required');

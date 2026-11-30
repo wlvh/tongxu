@@ -132,6 +132,12 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  const original=await read(),handoff=original?.endedRepair;
  assert.ok(checkedCriteria>0);
  assert.equal(handoff?.H,candidate.H);
+ const emergency={...reviewed,operation:'emergency-H2',request:{...reviewed.request,peerMode:'codex-impact'}};
+ history[2]=emergency;
+ try{
+   assert.equal((await read())?.endedRepair,undefined);
+   assert.throws(()=>f.q.formalReviews().requireCurrentHandoffReview(emergency),/formal_repair_supplement_current_base_required/);
+ }finally{history.push(reviewed);}
  assert.equal((await controls.workRepairInbox(target,randomUUID(),text))?.endedRepair?.H,candidate.H);
  assert.deepEqual(handoff?.published?.ancestors?.map(step=>[step.previousH,step.H]),[[H0,H1]]);
  assert.ok(original&&'recipient' in original);assert.equal(original.recipient?.sessionId,'fixture-session-1');

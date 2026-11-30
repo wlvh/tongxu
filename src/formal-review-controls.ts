@@ -626,12 +626,14 @@ export class FormalReviewControls{
    },revalidated);
  }
  private async publishedRepairSupplement(q:QueueStore,s:Row,requests:Row[],entry:FormalEntry,source:Source,supplement?:PublishedSupplementCheck){
+   // The ordinary inbox supplies newest-first requests, including retained history.
    const records=q.formalReviews(),latest=requests.find(next=>next.request.previousOperation===s.operation);
    if(!latest)throw new Error('formal_repair_supplement_review_current_required');
    const current=await this.currentView(q,latest);
    const successor=supplement?current:await this.criteriaView(q,current),material=successor.request.material;
    const {repository,pr,H,B,target}=successor.request.candidate,fix=s.terminal.result.fix;
-   if(successor.terminal?.result.status!=='pass'||successor.projectCriteriaStatus&&successor.projectCriteriaStatus!=='current'||successor.stages.some((stage:Row)=>stage.stage.role==='fix'&&stage.dispatched))
+   if(successor.terminal?.result.status!=='pass'||successor.request.peerMode||successor.terminal.result.formalPeer||
+      successor.projectCriteriaStatus&&successor.projectCriteriaStatus!=='current'||successor.stages.some((stage:Row)=>stage.stage.role==='fix'&&stage.dispatched))
      throw new Error('formal_repair_supplement_review_current_required');
    let assertWorkCurrent:(()=>void)|undefined;
    if(supplement){
