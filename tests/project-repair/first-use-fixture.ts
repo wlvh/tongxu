@@ -2030,6 +2030,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    if(sharedInstallation)assert.equal(reviewed?.controllerActive,false,'the original shared installation review is still active');
    assert.equal(reviewed?.phase,'pass',JSON.stringify(reviewed?.detail));
    const {checkFormalDelivery}=await import('../../src/formal-delivery.js');
+   if(!renewal)await sourceTick(delivery.store);
    const deliveryPacket=delivery.q.formalReviews().currentSource(delivery.item).packet;
    const cold=await checkFormalDelivery(delivery.q,delivery.item,deliveryPacket,'fixture');
    assert.ok(cold);cold.assertCurrent();
@@ -2058,6 +2059,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal((await get(c.work.route)).value.sharedRequests,undefined);
    if(sharedInstallation){
      const {FormalReviews}=await import('../../src/formal-review-store.js');
+     const {MergeRecords}=await import('../../src/merge-store.js');
      const {mergePayload}=await import('../../src/merge-contract.js');
      const {interpretEventSource}=await import('../../src/event-source.js');
      const tree=result.value.T as string,originalReview=formal.q.formalReviews().state(operation);
@@ -2096,6 +2098,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const closed={...formal.live,candidate:{...formal.live.candidate,B:M},evidence:{materialSha256:eventMaterialHash(event.semantic)},observation};
      assert.equal(closed.evidence.materialSha256,(formal.live.evidence as {materialSha256:string}).materialSha256);
      const business={...repository,id:941,nodeId:'R_BUSINESS_ONLY',full_name:'fixture/business-only'};
+     const otherBusiness={...business,id:942,nodeId:'R_BUSINESS_SECOND',full_name:'fixture/business-second'};
      const issueReads:Array<{node:string;number:number}>=[];let missingB=false;
      const revision=request.workflowReview.correctness.revision,checkRequestId=randomUUID();
      await app.close();
@@ -2110,9 +2113,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
              data.data.repository.defaultBranchRef={name:target,target:{oid:M}};
              return {...reply,body:JSON.stringify(data)};
            }
-           assert.ok(op==='projects'||op==='project'&&args.id===business.nodeId);
+           assert.ok(op==='projects'||op==='project'&&[business.nodeId,otherBusiness.nodeId].includes(args.id));
            return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'
-             ?{account:{...account,projects:{nodes:[business],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:business}})};
+             ?{account:{...account,projects:{nodes:[business,otherBusiness],pageInfo:{hasNextPage:false,endCursor:null}}}}:
+              {account,repository:args.id===business.nodeId?business:otherBusiness}})};
          }};
        }});
      url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1),'x-tongxu-project':String(business.id)};
@@ -2134,14 +2138,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await awaitingEvidence();
      // Expose only the classified producer boundaries to the install caller.
      // Shared work, Git, retained validation, reception and merge remain real local originals.
-     const byEntry=FormalReviews.prototype.forEntry;
+     const byOperation=FormalReviews.prototype.state,readManaged=MergeRecords.prototype.releaseProof;
      const installRequest={...request,executionKind:'native_capture',project:{...request.project,demonstrationFixture:false}};
      const installSha=hash(canonical(installRequest));
-     t.mock.method(FormalReviews.prototype,'forEntry',function(this:InstanceType<typeof FormalReviews>,...args:Parameters<typeof byEntry>){
-       return byEntry.apply(this,args).map(state=>state.operation===operation?{...state,request:installRequest,requestSha256:installSha}:state);
+     t.mock.method(FormalReviews.prototype,'state',function(this:InstanceType<typeof FormalReviews>,...args:Parameters<typeof byOperation>){
+       const saved=byOperation.apply(this,args);
+       return saved.operation===operation?{...saved,request:installRequest,requestSha256:installSha}:saved;
      });
-     t.mock.method(QueueStore,'observeManagedRelease',async(directory:string,query:Parameters<typeof readRelease>[1])=>{
-       const saved=await readRelease(directory,query);
+     t.mock.method(MergeRecords.prototype,'releaseProof',function(this:InstanceType<typeof MergeRecords>,query:Parameters<typeof readManaged>[0]){
+       const saved=readManaged.call(this,query);
        if(!saved||saved.operation!==accepted.operation)return saved;
        return {...saved,executionKind:'external',formal:{...saved.formal,requestSha256:installSha}};
      });
@@ -2158,14 +2163,44 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }finally{missingB=false;sharedMemberIssueEdit='';}
      await writeFile(planPath,Buffer.concat([freshBytes,Buffer.from('\n')]));
      try{await awaitingEvidence();}finally{await writeFile(planPath,freshBytes);}
+     const ordinaryStore=JSON.parse(await readFile(b.done.draft.catalog.path,'utf8')).entries[0].store as string;
+     const databases=[join(config.root,'preparations.sqlite'),join(ordinaryStore,'queue.sqlite'),
+       join(formal.store,'queue.sqlite'),join(delivery.store,'queue.sqlite')];
+     const assertWriteLocks=()=>{
+       const probe=`const {DatabaseSync}=require('node:sqlite');for(const path of process.argv.slice(1)){const db=new DatabaseSync(path);\n`+
+         `try{db.exec('PRAGMA busy_timeout=0;BEGIN IMMEDIATE');throw Error('unlocked: '+path);}catch(e){if(e.errcode!==5)throw e;}finally{db.close();}}`;
+       childProcess.execFileSync(process.execPath,['-e',probe,...databases],{timeout:10000});
+     };
+     const releaseProof=FormalReviewControls.prototype.workflowReleaseProof;
+     const readLocks=t.mock.method(FormalReviewControls.prototype,'workflowReleaseProof',async function(this:FormalReviewControls,...args:Parameters<typeof releaseProof>){
+       const evidence=await releaseProof.apply(this,args);
+       return evidence?{...evidence,withCurrent:<T>(commit:()=>T)=>evidence.withCurrent(()=>{assertWriteLocks();return commit();})}:null;
+     });
      const adoption=await activate();
+     readLocks.mock.restore();
      assert.equal(adoption.status,200,JSON.stringify(adoption.value));
      assert.deepEqual(adoption.value.evidence.release,release);
      assert.equal(adoption.value.evidence.operation,operation);
      assert.deepEqual(await readFile(f.trace),afterExplanation);
      assert.equal(await jointCount(),1);
      assert.equal(action.publisher.requests.filter(row=>row.method==='PUT').length,1);
-     t.diagnostic(JSON.stringify({sharedInstallation:adoption.value.evidence,issueReads,missingChangedAndUntrustedSettingsRefused:true,receiverInputs:1,localMergeCalls:1}));
+     const secondCheck=randomUUID();headers={...headers,'x-tongxu-project':String(otherBusiness.id)};
+     assert.equal((await post(settings+'/check',{requestId:secondCheck,mode:'first-adoption'})).status,200);
+     const stopBeforeWrite=t.mock.method(FormalReviewControls.prototype,'workflowReleaseProof',async function(this:FormalReviewControls,...args:Parameters<typeof releaseProof>){
+       const evidence=await releaseProof.apply(this,args);assert.ok(evidence);
+       const stopped=await fetch(url.origin+b.route+'/stop',{method:'POST',headers:{...headers,Origin:url.origin,
+         'Content-Type':'application/json','x-tongxu-project':String(repository.id)},body:'{}'});
+       assert.equal(stopped.status,200);
+       return evidence;
+     });
+     try{assert.deepEqual(await post(settings+'/activate',{checkRequestId:secondCheck,revision}),
+       {status:503,value:{error:'coding_workflow_activation_evidence_required'}});}
+     finally{stopBeforeWrite.mock.restore();}
+     assert.equal((await preview()).value.installationEvidence,null);
+     headers={...headers,'x-tongxu-project':String(business.id)};
+     assert.deepEqual((await activate()).value,adoption.value);
+     t.diagnostic(JSON.stringify({sharedInstallation:adoption.value.evidence,issueReads,missingChangedAndUntrustedSettingsRefused:true,
+       heldDatabaseLocks:databases.length,stopBeforeSecondWriteRefused:true,firstAdoptionRetained:true,receiverInputs:1,localMergeCalls:1}));
    }
    t.diagnostic(JSON.stringify({group:id,decision:decision.sha256,members,combination:result.value.H,tree:result.value.T,outcome:expected}));
    return;

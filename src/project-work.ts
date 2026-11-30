@@ -1203,7 +1203,7 @@ export class ProjectWork{
     if(binding.shared){
       if(supplement)throw new Error('project_shared_supplement_binding_changed');
       const {check,test,stores}=await this.checkedSharedIntegration(scope,binding);
-      return Object.assign(check,readTest?{test,stores}:{});
+      return Object.assign(check,{stores,preparations:this.store.databasePath,...(readTest?{test}:{})});
     }
     const {workId,version,issueBodySha256,source,H,kind,integration}=binding;
     const work=()=>{
@@ -1216,7 +1216,7 @@ export class ProjectWork{
     const d=work();
     if(!d.source)throw new Error('formal_original_project_work_changed');
     const controls=await this.controls(scope,d.source);
-    const draftCheckpoint=this.store.deliveryCheckpoint(scope,workId),checkpoint=controls.formalCriteriaCheckpoint(d.source);
+    const draftCheckpoint=this.store.deliveryCheckpoint(scope,workId,d),checkpoint=controls.formalCriteriaCheckpoint(d.source);
     const directory=this.integrationDirectory(d,source),equivalent=kind==='direct'&&source.B!==source.H0;
     if(equivalent&&!integration)throw new Error('project_work_integration_review_evidence_required');
     const materialCheckpoint=integration?integrationOriginals(directory,!equivalent):undefined;
@@ -1255,19 +1255,21 @@ export class ProjectWork{
       throw new Error('formal_original_project_work_changed');
     if((kind!=='direct'||equivalent)&&(issue.defaultBranch!==source.target||issue.defaultHead!==source.B))
       throw new Error('project_work_integration_preview_changed');
+    let testOriginals:(()=>void)|undefined;
     const assertCurrent=()=>{
       if(!this.readOnly&&!this.accepting)throw new Error('project_work_closing');
-      draftCheckpoint();checkpoint();materialCheckpoint?.();
+      draftCheckpoint();checkpoint();materialCheckpoint?.();testOriginals?.();
       if(kind!=='direct'||equivalent)this.assertIntegrationTarget?.(scope,source);
     };
     assertCurrent();
     if(canonical(current)!==canonical(original.formalCriteria))throw new FormalWorkCriteriaChanged({
       reason:'formal_project_work_criteria_changed',originalCombination:binding,originalCriteria:original.formalCriteria,currentCriteria:current
     });
-    if(!readTest)return assertCurrent;
-    const test=await controls.formalWorkTest(d.source,d.requestId,current.requestId,source.H,current.testPlanSha256);
+    const sources={stores:[checkpoint.store],preparations:this.store.databasePath};
+    if(!readTest)return Object.assign(assertCurrent,sources);
+    const test=await controls.formalWorkTest(d.source,d.requestId,current.requestId,source.H,current.testPlanSha256,check=>{testOriginals=check;});
     assertCurrent();
-    return Object.assign(assertCurrent,{test,stores:[checkpoint.store]});
+    return Object.assign(assertCurrent,{test,...sources});
   }
   private combinationIsCurrent(d:ProjectWorkDraft,result:Awaited<ReturnType<ProjectWork['implementationState']>>,input:WorkIntegrationPreviewInput){
     const status=this.resultStatus(d,result);

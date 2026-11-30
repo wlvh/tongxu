@@ -3793,6 +3793,16 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
      const mount=async(id:string)=>JSON.parse(await readFile(join(directory,'tool-'+continued.tools.findIndex((tool:any)=>tool.id===id),'execution.json'),'utf8')).paths.outputMounts;
      assert.deepEqual((await mount('build')).map(({path,writable}:any)=>[path,writable]),[['dist',true]]);
      assert.deepEqual((await mount('supplement-current')).map(({path,writable}:any)=>[path,writable]),[['dist',false]]);
+     const current=f.q.formalReviews().state(successor.operation);
+     for(const original of [fix.reviewFixRecord.projectWorkVerification,fix.reviewFixRecord.supplementVerification]){
+       const assertOriginals:Array<(q:QueueStore)=>void>=[];
+       assert.equal((await f.controls['currentView'](f.q,current,undefined,assertOriginals)).terminal.result.status,'pass');
+       assert.ok(assertOriginals.length>=2);
+       const resultPath=join(original.directory,'result.json'),unavailable=resultPath+'.held-for-late-read';
+       await rename(resultPath,unavailable);
+       try{assert.throws(()=>assertOriginals.forEach(assertOriginal=>assertOriginal(f.q)),/formal_historical_work_test_capture_changed/);}
+       finally{await rename(unavailable,resultPath);}
+     }
      t.diagnostic(JSON.stringify({H2:fix.H1,ordinaryImage:continued.executor.image,testedTree:checked.T,buildSteps:1,localProtocolReviewOnly:true}));
    }
    return;

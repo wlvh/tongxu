@@ -91,6 +91,20 @@ export class ProjectWorkStore{
       });
     }finally{db.close();}
   }
+  get databasePath(){return this.path;}
+  static withReleaseSnapshot<T>(path:string|undefined,effect:(assertFile:()=>void)=>T):T{
+    if(!path)return effect(()=>{});
+    const identity=()=>{
+      const s=lstatSync(path,{bigint:true});
+      if(!s.isFile()||s.nlink!==1n||realpathSync(path)!==path)throw new Error('formal_original_project_work_changed');
+      return `${s.dev}:${s.ino}`;
+    };
+    const original=identity(),db=new DatabaseSync(path);
+    try{
+      db.exec('PRAGMA busy_timeout=5000; BEGIN IMMEDIATE');
+      return effect(()=>{if(identity()!==original)throw new Error('formal_original_project_work_changed');});
+    }finally{if(db.isTransaction)db.exec('ROLLBACK');db.close();}
+  }
   registerIntegration(scope:ProjectChatScope,binding:FormalCombinationBinding){
     const d=this.get(scope,binding.workId),body=canonical(binding);
     if(!binding.integration||d.version!==binding.version||d.stopRequested||d.delivery?.status!=='received'||
@@ -109,7 +123,7 @@ export class ProjectWorkStore{
       return JSON.parse(row.body as string) as FormalCombinationBinding;
     });
   }
-  deliveryCheckpoint(scope:ProjectChatScope,id:string){
+  deliveryCheckpoint(scope:ProjectChatScope,id:string,original?:ProjectWorkDraft){
     const project=workProjectKey(scope),read=(db:DatabaseSync)=>{
       const row=db.prepare('SELECT revision,body FROM drafts WHERE id=? AND project=?').get(id,project);
       if(!row)return undefined;
@@ -117,7 +131,8 @@ export class ProjectWorkStore{
       return {row,observedIssue:currentWorkIssue(this.withIssueFacts(scope,work,db)).bodySha256};
     };
     const expected=read(this.db);
-    if(!expected)throw new Error('formal_original_project_work_changed');
+    if(!expected||original&&canonical(JSON.parse(expected.row.body as string))!==canonical(original))
+      throw new Error('formal_original_project_work_changed');
     return ()=>{
       const db=new DatabaseSync(this.path,{readOnly:true});
       try{if(canonical(read(db))!==canonical(expected))throw new Error('formal_original_project_work_changed');}

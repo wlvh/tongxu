@@ -13,6 +13,7 @@ import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,ch
 import {workValidationDefinition,definitionConsentContents,definitionScopeAllows} from './work-validation-definition.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {readRepairSession} from './repair-native.js';
+import {historicalWorkOriginals} from './formal-project-work-tests.js';
 import {mkdir,readdir,stat,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -864,7 +865,7 @@ export class IssueImplementationControls{
       return await run(project,authorize);
     }finally{for(const queue of queues.values())queue.close();}
   }
-  async formalWorkTest(source:string,owner:string,requestId:string,H:string,sha256:string){
+  async formalWorkTest(source:string,owner:string,requestId:string,H:string,sha256:string,seal?:(check:()=>void)=>void){
     const entry=this.entry(source),q=await QueueStore.open(entry.store);
     try{
       const records=q.issueImplementations(),root=records.state(source,owner),state=records.state(source,requestId),fixed=state.plan;
@@ -883,6 +884,12 @@ export class IssueImplementationControls{
          project.testPlanSha256!==sha256||hash(await read(registered.testPlan))!==sha256||
          hash(await read(project.testPlan))!==sha256)
         throw new Error('formal_project_work_test_plan_changed');
+      if(seal){
+        let original:(()=>void)|undefined;
+        await readImplementationResult(state,(_image,capture)=>{original=historicalWorkOriginals(capture);});
+        if(!original)throw new Error('formal_project_work_test_source_unverified');
+        seal(original);
+      }
       return {testPlan:project.testPlan,testPlanSha256:sha256,dependencyHash:project.dependencyHash,
         ...(project.generatedDirectories.length?{generatedDirectories:project.generatedDirectories}:{})};
     }finally{q.close();}

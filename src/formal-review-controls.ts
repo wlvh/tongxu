@@ -2,6 +2,7 @@ import type {WorkIntegrationCriteria} from './project-work-integration-preview.j
 import {assertFormalDeliveryFile,sameFormalPR,type FormalPRIdentity,type FixedDeliveryFile} from './formal-delivery-context.js';
 import {projectFormalIssue} from './formal-delivery-work.js';
 import {FormalWorkCriteriaChanged,formalWorkCriteria,sharedCombinationEvidence,type FormalCombinationBinding,type FormalCriteriaStaleness,type SharedFormalAdoption} from './project-work.js';
+import {ProjectWorkStore} from './project-work-store.js';
 import {sourceTick} from './event-tick.js';
 import {prepareFormalCandidate,readFormalIssue} from './formal-candidate.js';
 import {mkdir,readdir} from 'node:fs/promises';
@@ -48,7 +49,8 @@ export type FormalSourceReader=(entry:FormalEntry,source:Source)=>Promise<Formal
 export type ResolveFormalWork=(candidate:FormalSource['candidate'],issue:{number:number;bodySha256:string})=>Promise<{
  projectWork:FormalProjectWork;projectCombination:FormalCombinationBinding;workflowRevision?:string;
 }|undefined>;
-type VerifyCombination=(binding:FormalCombinationBinding,readTest?:boolean,supplement?:PublishedSupplementCheck)=>Promise<(()=>void)&{test?:FormalWorkTest;stores?:string[]}>;
+type VerifyCombination=(binding:FormalCombinationBinding,readTest?:boolean,supplement?:PublishedSupplementCheck)=>Promise<(()=>void)&{test?:FormalWorkTest;stores?:string[];preparations?:string}>;
+type ReleaseOriginal=(q:QueueStore)=>void;
 type RecoverCombination=(work:FormalProjectWork,candidate:FormalFrozenRequest['candidate'],issue:FormalSource['issue'],testPlanSha256?:string)=>Promise<FormalCombinationBinding|null>;
 type StoredWorkCheck={verify:VerifyCombination;recover:RecoverCombination};
 type InstalledMergeBasis={repositoryId:number;target:string;reviewedBase:string;observedTip:string};
@@ -143,7 +145,8 @@ export class FormalReviewControls{
    await verifiedFormalWorkTests(request.projectWorkTest!,undefined,request.candidate.H,revisions,workspace);
    return undefined;
   }
-  const assertSource=()=>{
+  const assertSource=(queue:QueueStore)=>{
+   const records=queue.formalReviews();
    const current=records.state(source.operation);
    assertRepairNotRevoked(s.request.directory);
    assertRepairNotRevoked(current.request.directory);
@@ -153,7 +156,7 @@ export class FormalReviewControls{
     throw new Error('formal_historical_work_test_capture_changed');
    records.assertHistoricalWorkAuthority(source.operation,original?.stage.authorization);
   };
-  assertSource();
+  assertSource(q);
   if(!proof||!original.dispatched||canonical(original.stage.candidate)!==canonical(request.candidate)||
      original.stage.action.payloadSha256!==proof.binding.testPlanSha256||
      request.historicalWorkTestSource&&canonical(proof)!==canonical(request.projectWorkVerification))
@@ -163,16 +166,23 @@ export class FormalReviewControls{
   if(original.returned.proof.originals['result.json']?.sha256!==hash(result))
    throw new Error('formal_historical_work_test_capture_changed');
   await verifiedFormalWorkTests(request.projectWorkTest!,proof,request.candidate.H,revisions,workspace);
-  const check=()=>{assertSource();checkOriginals();};
+  const check=(queue=q)=>{assertSource(queue);checkOriginals();};
   check();
   return {proof,check,operation:source.operation as string};
  }
- private async currentView(q:QueueStore,s:Row,recover?:RecoverCombination){
+ private async currentView(q:QueueStore,s:Row,recover?:RecoverCombination,releaseOriginals?:ReleaseOriginal[]){
   if(s.terminal?.result.status==='pass'&&s.request.previousOperation){
    try{
-    if(s.request.historicalWorkRevalidation)await this.verifyHistoricalWork(q,s);
-    else if(s.request.projectWorkTest)await verifiedFormalWorkTests(s.request.projectWorkTest,s.request.projectWorkVerification,s.request.candidate.H,
-     s.request.material.sourceEvidence?.adoptedProjectSupplements,undefined,s.request.project);
+    if(s.request.historicalWorkRevalidation){
+     const historical=await this.verifyHistoricalWork(q,s);
+     if(historical)releaseOriginals?.push(historical.check);
+    }else if(s.request.projectWorkTest){
+     const original=releaseOriginals&&s.request.projectWorkVerification?
+      historicalWorkOriginals(s.request.projectWorkVerification):undefined;
+     await verifiedFormalWorkTests(s.request.projectWorkTest,s.request.projectWorkVerification,s.request.candidate.H,
+      s.request.material.sourceEvidence?.adoptedProjectSupplements,undefined,s.request.project);
+     if(original){original();releaseOriginals!.push(original);}
+    }
     else if(formalWorkCriteria(await this.combination(q,s,false,recover)))throw new Error('formal_project_work_test_capture_changed');
    }
    catch{return {...s,terminal:{result:{...s.terminal.result,status:'needs_evidence',recordedStatus:'pass',reason:'formal_project_work_test_capture_changed'}}};}
@@ -180,7 +190,9 @@ export class FormalReviewControls{
   if(s.terminal?.result.status==='pass'&&s.request.material?.sourceEvidence?.adoptedProjectSupplements?.length){
    try{
     if(!s.request.supplementVerification)throw new Error('formal_fixed_supplement_test_capture_changed');
+    const original=releaseOriginals?historicalWorkOriginals(s.request.supplementVerification):undefined;
     await verifiedRepairSupplementTests(s.request.supplementVerification,s.request.candidate.H);
+    if(original){original();releaseOriginals!.push(original);}
    }
    catch{return {...s,terminal:{result:{...s.terminal.result,status:'needs_evidence',recordedStatus:'pass',reason:'formal_fixed_supplement_test_capture_changed'}}};}
   }
@@ -303,12 +315,6 @@ export class FormalReviewControls{
     const snapshot=q.workflowReleaseSnapshot(entry.id,selected.item,selected.operation);
     if(!snapshot.applicable)continue;
     const bound=!!(selected.request.projectWork||selected.request.projectCombination||selected.request.projectWorkTest);
-    if(!installedWork||!bound){
-     const current=await this.currentView(q,selected);
-     if(current.terminal?.result.status!=='pass')continue;
-     const criteriaStatus=(await this.criteriaView(q,current)).projectCriteriaStatus;
-     if(criteriaStatus&&criteriaStatus!=='current')continue;
-    }
     const report=q.status().items.find((item:Row)=>item.id===selected.item);
     if(!report?.summary.evidenceComplete||!report.summary.reportId||snapshot.reportId!==report.summary.reportId)continue;
     const expected=selected.request.candidate,tree=await gitReadOnly(selected.request.project.objects,['rev-parse',expected.H+'^{tree}']);
@@ -330,34 +336,46 @@ export class FormalReviewControls{
      if(!current.current||current.prerequisites.length)continue;
     }
     let checkWork:Awaited<ReturnType<VerifyCombination>>|undefined;
-    if(bound&&installedWork){
-     try{
-      const work=installedWork(selected.request,live.observedIssue??live.issue,source,published?.basis),checked=await this.currentView(q,selected,work.recover);
-      if(checked.terminal?.result.status!=='pass')continue;
+    const releaseOriginals:ReleaseOriginal[]=[];
+    try{
+     const work=bound?installedWork?.(selected.request,live.observedIssue??live.issue,source,published?.basis):undefined;
+     const checked=await this.currentView(q,selected,work?.recover,releaseOriginals);
+     if(checked.terminal?.result.status!=='pass')continue;
+     if(bound){
+      if(!work&&!formalWorkCriteria(selected.request.projectCombination))continue;
       checkWork=await this.checkReviewCriteria(q,checked,undefined,work);
       checkWork();
-      if(shared){
-       const current=records.state(selected.operation);
-       if(current.stopped||current.holdsTarget||!current.resourcesSettled||
-          canonical(current.terminal?.result)!==canonical(selected.terminal.result))continue;
-      }
      }
-     catch{continue;}
-    }
-    const original=published?.original,stores=[...(checkWork?.stores??[]),...(original?[original.directory]:[])];
-    const withCurrent=<T>(commit:()=>T)=>QueueStore.withWorkflowReleaseSources(source.store,stores,(locked,assertFiles)=>{
-      try{
+    }catch{continue;}
+    const original=published?.original,stores=[...(checkWork?.stores??[]),...(original?releaseStores:[])];
+    const withCurrent=<T>(commit:()=>T)=>{
+     let committing=false;
+     try{
+      // Same order as ordinary validation startup: preparation, queues, settings.
+      return ProjectWorkStore.withReleaseSnapshot(checkWork?.preparations,assertPreparation=>
+       QueueStore.withWorkflowReleaseSources(source.store,stores,(locked,assertFiles)=>{
         assertFormalDeliveryFile({path:this.path,sha256:this.sha256});
-        const current=locked.get(source.store)!.workflowReleaseSnapshot(entry.id,selected.item,selected.operation);
-        if(!current.applicable||current.sha256!==snapshot.sha256||original&&
-           hash(canonical(locked.get(original.directory)!.merges().releaseProof(original.lookup)))!==original.sha256)
-          throw new Error('coding_workflow_activation_evidence_required');
+        const formal=locked.get(source.store)!,current=formal.workflowReleaseSnapshot(entry.id,selected.item,selected.operation);
+        if(!current.applicable||current.sha256!==snapshot.sha256)throw new Error('formal_release_changed');
+        if(original){
+         const receipts=releaseStores.flatMap(store=>{
+          const receipt=locked.get(store)!.merges().releaseProof(original.lookup);
+          return receipt?[{store,receipt}]:[];
+         });
+         if(receipts.length!==1||receipts[0]!.store!==original.directory||hash(canonical(receipts[0]!.receipt))!==original.sha256)
+          throw new Error('formal_release_changed');
+        }
         checkWork?.();
-        if(checkWork?.test)assertFormalTestPlan(checkWork.test,'coding_workflow_activation_evidence_required');
-        assertFiles();
-      }catch(error){throw new Error('coding_workflow_activation_evidence_required',{cause:error});}
-      return commit();
-    });
+        for(const assertOriginal of releaseOriginals)assertOriginal(formal);
+        assertPreparation();assertFiles();
+        committing=true;
+        return commit();
+       }));
+     }catch(error){
+      if(committing)throw error;
+      throw new Error('coding_workflow_activation_evidence_required',{cause:error});
+     }
+    };
     proofs.push({runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:report.summary.reportId,
      release:{repository:expected.repository,pr:expected.pr,H:expected.H,B:expected.B,target:expected.target,tree,...(published?{merge:published.merge}:{})},withCurrent});
    }finally{q.close();}
@@ -788,7 +806,7 @@ export class FormalReviewControls{
    if(test)assertFormalTestPlan(test,'formal_project_work_test_plan_changed');
   };
   check();
-  return {test,check:Object.assign(check,test?{workTest:test}:{})};
+  return {test,check:Object.assign(check,{stores:current.stores,preparations:current.preparations,...(test?{test,workTest:test}:{})})};
  }
  private async combination(q:QueueStore,state:Row,retain=false,recover=this.recoverCombination):Promise<FormalCombinationBinding|null|undefined>{
   const request=state.request as FormalFrozenRequest;

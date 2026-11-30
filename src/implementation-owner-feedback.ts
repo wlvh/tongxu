@@ -1,4 +1,4 @@
-import {bindProjectTestToCandidate} from './project-repair.js';
+import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {verifyImplementationEdits} from './implementation-edits.js';
 import {verifyImplementationModel} from './implementation-ai.js';
 import {readEndedHostReport,isEndedHostFailure} from './implementation-readonly-failure.js';
@@ -52,7 +52,7 @@ export function implementationFormalCriteria(request:ImplementationRequest,task:
 
 /** The original implementation result is checked against its actual ended
  * native capture. Its SQLite result remains authoritative; no new model runs. */
-export async function readImplementationResult(state:Row,inspectTestImage?:(imageId:string)=>void){
+export async function readImplementationResult(state:Row,inspectTestImage?:(imageId:string,capture:{directory:string;plan:{project:ProjectContract};tests:ReturnType<typeof projectModelTestResult>})=>void){
  if(!state.result)throw new Error('implementation_original_report_not_available');
  const validationCallId=state.result.projectValidationCallId;
  const covered=state.result.coveringCandidate!==undefined;
@@ -70,16 +70,17 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');
   if((covered||state.result.status==='completed')&&manifest.request.workspaceRequest.projectFiles){
    try{
+    const postRepair=state.result.validationCorrection?join(root,'validation-correction','post-repair'):join(root,'attempt-1','post-repair-1');
     const validation=validationCallId===undefined
-     ? await readFailedValidationTests(state.result.validationCorrection?join(root,'validation-correction','post-repair'):
-        join(root,'attempt-1','post-repair-1'),plan,false)
+     ? await readFailedValidationTests(postRepair,plan,false)
      : await readLatestProjectToolValidation(state.result.validationCorrection?join(root,'validation-correction'):root,native,plan);
     if(covered&&(plan.candidate.H!==state.H0||!validation.result.tools.some((tool:Row)=>tool.id==='supplement-'+manifest.request.continuation.amendment.inputSha256.slice(0,20)&&tool.exitCode===0)||
        canonical(await bindProjectTestToCandidate(plan.workspace,plan.candidate,validation.result))!==canonical(state.result.testCandidateBinding)))throw new Error('implementation_validation_capture_changed');
     if(validationCallId!==undefined&&(!('callId' in validation)||validation.callId!==validationCallId)||
        !validation.result.passed||canonical(validation.result)!==canonical(state.result.tests)||
        hash(canonical(validation.result))!==state.result.testCandidateBinding?.testResultCanonicalSha256)throw new Error('implementation_validation_capture_changed');
-    inspectTestImage?.(validation.imageId);
+    inspectTestImage?.(validation.imageId,{directory:'directory' in validation?validation.directory as string:postRepair,
+      plan:{project:plan.project},tests:projectModelTestResult(validation.result)});
    }catch{throw new Error('implementation_validation_capture_changed');}
   }
  }

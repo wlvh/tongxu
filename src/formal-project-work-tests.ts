@@ -125,7 +125,7 @@ export async function verifiedFormalWorkTests(work:FormalWorkTest,proof:FormalWo
 
 // Keep the result and Docker originals checked before the synchronous
 // registration transaction. Their identities must still match at admission.
-export function historicalWorkOriginals(proof:FormalWorkVerification){
+export function historicalWorkOriginals(proof:{directory:string;plan:{project:Pick<ProjectContract,'testPlan'>};tests:FormalWorkVerification['tests']}){
   const {directory,plan}=proof;
   const paths=[plan.project.testPlan,...['result.json','test-intent.json','test-progress.json','input.json'].map(name=>join(directory,name))];
   for(const dir of [join(directory,'runtime','probe'),...proof.tests.tools.map((_:unknown,i:number)=>join(directory,'tool-'+i))])
