@@ -104,6 +104,13 @@ test('a shared supplement exposes its own reviewed contract, exact revision acti
   const groupText=p.nodes.get('project-chat-supplements')!.children[0]!.children.map(el=>el.textContent);
   assert.ok(groupText.includes('组合登记测试失败：tested-head'));
   assert.equal(buttons().some(el=>el.textContent==='验证各项工作的共同场景'),false);
+  const historical={...group,anchor:B,state:'returned',historicalDecision:{...accepted.decision,sha256:'old'},
+    planning:{state:'returned',environmentRecheck:true,canRevise:true,reviewSha256:revise}};
+  p.run(`chatData().sharedSupplements=[${JSON.stringify(historical)}];renderProjectChat()`);
+  const recheck=buttons().find(el=>el.textContent==='补审原共同约定的验证环境')!.onclick();
+  assert.equal(p.sends[3]!.path,'/api/project-secretary/review-shared-supplement');
+  assert.deepEqual(JSON.parse(p.sends[3]!.options.body),{requestId:A,member:B,revise});
+  await finish(3,recheck,historical);
 });
 test('the real conversation selector queues a new read and never paints a delayed A reply under B',async()=>{
   const p=await page();p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:messages(A)})});renderProjectChat()`);

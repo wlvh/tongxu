@@ -22,7 +22,10 @@ import type {GitHubReaderFactory} from '../../src/github-projects.js';
 import {canonical} from '../../src/comparison.js';
 import {BoundedCodexSession,findingSchema} from '../../src/repair-native.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
-import {AISettings} from '../../src/ai-settings.js';
+import {AISettings,currentAIChoice} from '../../src/ai-settings.js';
+import {prepareWorkProposal} from '../../src/project-work-preparation.js';
+import {runProjectIssueReview} from '../../src/project-issue-review.js';
+import type {SupplementVerification} from '../../src/project-supplement-planning.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from '../../src/project-issue-draft.js';
 import {formalFixture} from '../w5/formal-round-fixture.js';
 import {merge,receive} from '../merge/formal-delivery-fixture.js';
@@ -114,7 +117,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const sharedInstallation=fault==='shared-installation';
  const sharedRetag=fault==='shared-interface-retag';
  const sharedEnvironmentMismatch=fault==='shared-work-environment-mismatch';
- const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery||sharedEnvironmentMismatch||sharedRetag;
+ const sharedLegacy=fault==='shared-legacy-no-config'||fault==='shared-legacy-old-envelope';
+ const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery||sharedEnvironmentMismatch||sharedRetag||sharedLegacy;
  const projectRepository=sharedInstallation?'wlvh/tongxu':'fixture/reception';
  const supplementEnvironment=fault==='supplement-work-environment';
  const legacySupplementEnvironment=fault==='supplement-legacy-environment';
@@ -1689,7 +1693,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const until=async(test:(result:any)=>boolean)=>{
      // Installation reads both complete work histories and their Docker originals.
      // Poll at the page's rate so the test runner does not compete with finalization.
-     const deadline=Date.now()+(sharedInstallation?120000:45000);
+     const deadline=Date.now()+(sharedInstallation||sharedLegacy?120000:45000);
      while(Date.now()<deadline){
        const got=await get(conversation);assert.equal(got.status,200,JSON.stringify(got));
        last=got.value;if(test(last))return last;
@@ -1839,6 +1843,122 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.deepEqual(await readFile(f.trace),beforeTrace);
      return;
    }
+   let legacyOriginals:{files:Map<string,Buffer>;group:any;members:any[]}|undefined;
+   if(sharedLegacy){
+     const base=join(config.root,'supplement-planning');
+     let historicalVerification:SupplementVerification|undefined;
+     const historical=t.mock.method(ProjectWork.prototype,'reviewSupplement',async function(this:ProjectWork,...args:Parameters<ProjectWork['reviewSupplement']>){
+       const [_scope,current,check,verify]=args,peer=currentAIChoice('verifier_impact');
+       assert.ok(peer);assert.ok(current.verification?.imageId);
+       const dir=join(base,current.input.requestId),shared=current.context?.kind==='shared';
+       const {verification:registered,...unbound}=current;
+       if(shared)historicalVerification=registered;
+       const source=shared&&fault==='shared-legacy-no-config'?unbound:current;
+       await mkdir(dir,{recursive:true,mode:0o700});
+       await writeFile(join(dir,'request.json'),canonical(source),{mode:0o600,flag:'wx'});
+       const assertCurrent=async()=>{check();await verify?.();check();};
+       const prepared=await prepareWorkProposal({source:source.source,issue:source.issue,goal:source.input.text,
+         directory:join(dir,'preparation'),config:f.config,verification:registered.executor,expectedImage:registered.imageId,
+         check:assertCurrent,stopped:()=>false,onSession:()=>{},workflowPrompt:source.workflowPrompt,previousValidations:source.previousValidations});
+       assert.equal(prepared.ready,true);
+       const {goal,acceptance,validation}=prepared.proposal;
+       // This is the pre-image-binding input format. Execute both original
+       // turns and their exchange on the protocol programs with these bytes.
+       const body=source.issue.body+'\n\n## 追加要求和验收版本\n\n'+canonical({input:source.input,
+         ...(source.previousValidations?{previousValidations:source.previousValidations}:{}),requirement:goal,acceptance,validation});
+       await runProjectIssueReview(join(dir,'review'),{work:source.input.target.source,repository:source.input.repository,
+         head:source.input.H1,goal:source.input.text,issue:{number:source.issue.number,url:source.issue.url,body,bodySha256:hash(body)}},
+         peer,f.config,assertCurrent,check,()=>{},()=>{});
+       return {state:'returned',requestId:source.input.requestId};
+     });
+     const actualRead=ProjectWork.prototype.sharedSupplementPlanning;
+     try{
+       assert.equal((await ask('review-shared-supplement',{requestId:id,member:anchor})).status,202);
+       const projection=await group();
+       assert.equal(projection.planning.environmentRecheck,true);
+       assert.equal(projection.decision,undefined);
+       const replacement=t.mock.method(ProjectWork.prototype,'sharedSupplementPlanning',async function(this:ProjectWork,...args:Parameters<typeof actualRead>){
+         const saved=await actualRead.apply(this,args);
+         if(!saved?.historicalDecision||!saved.source)return saved;
+         // Seed member reviews using the original decision, before requiring
+         // the newer common image binding in this fixture.
+         return {...saved,decision:saved.historicalDecision,verification:historicalVerification};
+       });
+       try{
+         for(const member of projection.members)assert.equal((await ask('review-supplement',{requestId:member.id})).status,202);
+       }finally{replacement.mock.restore();}
+     }finally{historical.mock.restore();}
+     await reopen();
+     const view=(await get(conversation)).value,original=view.sharedSupplements[0],members=view.supplements;
+     assert.equal(original.planning.recordedApproved,true);
+     assert.equal(original.planning.approved,false);
+     assert.equal(original.planning.openai.verdict,'PASS');
+     assert.equal(original.planning.moonshot.verdict,'PASS');
+     assert.ok(original.historicalDecision);
+     assert.deepEqual(members.map((row:any)=>[row.originalRequestId,row.compiledRequest,row.original.ready,row.original.planning.recordedApproved]),
+       [[id,null,false,true],[id,null,false,true]]);
+     assert.notEqual(members[0].original.planning.candidateH,members[1].original.planning.candidateH);
+     const roots=[id,...members.map((row:any)=>row.id)].map(receipt=>join(base,'supplement-'+receipt));
+     const path=roots[0]!,files=new Map<string,Buffer>();
+     for(const root of roots)for(const name of ['request.json','review/request.json','review/correctness/stdin.ndjson','review/minimality/stdin.ndjson']){
+       const file=join(root,name);files.set(file,await readFile(file));
+     }
+     const prior=JSON.parse(files.get(join(path,'request.json'))!.toString());
+     assert.equal(!!prior.verification,fault==='shared-legacy-old-envelope');
+     const oldReview=JSON.parse(files.get(join(path,'review/request.json'))!.toString());
+     const oldInput=JSON.parse(oldReview.material.issue.body.trim().split('\n').at(-1)!);
+     assert.equal(oldInput.validationEnvironment,undefined);
+     const before=await readFile(f.trace);
+     const revise=original.planning.reviewSha256,review={requestId:id,member:anchor,revise};
+     assert.equal((await ask('review-shared-supplement',{...review,revise:'0'.repeat(64)})).value.error,'project_shared_supplement_original_review_required');
+     assert.equal((await ask('verify-shared-supplement',{requestId:id})).status,503);
+     for(const target of [a.target,b.target])assert.equal((await ask('continue-supplements',{target})).status,202);
+     const unavailable=join(roots[2]!,'review','correctness','completed.json');
+     await rename(unavailable,unavailable+'.isolated');
+     try{assert.equal((await ask('review-shared-supplement',review)).value.error,'project_shared_supplement_member_pending');}
+     finally{await rename(unavailable+'.isolated',unavailable);}
+     const chats=new DatabaseSync(join(f.root,'conversations','conversations.sqlite'));
+     try{
+       const originalMember=members[1].id;
+       // Fixture-only fault at the receipt claim boundary, before any writer.
+       chats.prepare('UPDATE task_supplements SET compiled=? WHERE id=?').run('supplement-'+originalMember,originalMember);
+       try{assert.equal((await ask('review-shared-supplement',review)).value.error,'project_shared_supplement_member_already_bound');}
+       finally{chats.prepare('UPDATE task_supplements SET compiled=NULL WHERE id=?').run(originalMember);}
+     }finally{chats.close();}
+     assert.equal(await exists(join(path,'requirement-2')),false);
+     assert.deepEqual(await readFile(f.trace),before);
+     assert.equal((await ask('review-shared-supplement',review)).status,202);
+     const migrated=(await until(v=>v.sharedSupplements?.[0]?.state==='reviewed')).sharedSupplements[0];
+     assert.equal(migrated.planning.history[0].reviewSha256,revise);
+     assert.equal(migrated.historicalDecision.sha256,original.historicalDecision.sha256);
+     assert.notEqual(migrated.decision.sha256,original.historicalDecision.sha256);
+     assert.equal(migrated.decision.requirement,original.historicalDecision.requirement);
+     assert.deepEqual(migrated.decision.acceptance,original.historicalDecision.acceptance);
+     assert.equal(await exists(join(path,'requirement-2','preparation')),false);
+     const newReview=JSON.parse(await readFile(join(path,'requirement-2','review','request.json'),'utf8'));
+     const reviewed=JSON.parse(newReview.material.issue.body.trim().split('\n').at(-1)!);
+     assert.deepEqual(reviewed.validation,oldInput.validation);
+     assert.equal(reviewed.validationEnvironment.imageId,imageId(verification.image));
+     assert.deepEqual(reviewed.sharedValidationMembers.map((row:any)=>[row.id,row.head,row.imageId]),
+       members.map((row:any)=>[row.id,row.original.planning.candidateH,reviewed.validationEnvironment.imageId]));
+     assert.ok(reviewed.sharedValidationMembers.every((row:any)=>row.configurationSha256===hash(canonical(verification))&&!row.executor));
+     await reopen();
+     const memberViews=(await get(conversation)).value.supplements;
+     for(const member of memberViews){
+       assert.equal(member.original.ready,false);
+       assert.equal(member.original.planning.environmentRecheck,true);
+       assert.equal(member.original.canRequestReview,true);
+       const before=members.find((row:any)=>row.id===member.id).original.planning;
+       assert.equal(member.original.planning.reviewSha256,before.reviewSha256);
+       assert.equal((await ask('review-supplement',{requestId:member.id,revise:before.reviewSha256})).status,202);
+       const current=(await until(v=>v.supplements.find((row:any)=>row.id===member.id)?.original.ready)).supplements.find((row:any)=>row.id===member.id);
+       assert.deepEqual([current.original.planning.version,current.original.planning.history[0].reviewSha256,current.original.planning.candidateH],
+         [2,before.reviewSha256,before.candidateH]);
+       assert.notEqual(current.original.planning.reviewSha256,before.reviewSha256);
+       assert.equal(await exists(join(base,'supplement-'+member.id,'requirement-2','preparation')),false);
+     }
+     legacyOriginals={files,group:original,members};
+   }
    assert.equal((await ask('review-shared-supplement',{requestId:id,member:anchor})).status,202);
    const decided=await until(v=>v.sharedSupplements?.[0]?.state==='reviewed');
    const decision=decided.sharedSupplements[0].decision;
@@ -1919,6 +2039,18 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.deepEqual(verified.members.map((row:any)=>row.H),members);
    assert.deepEqual((await ask('verify-shared-supplement',{requestId:id})).value,result.value);
    assert.deepEqual(await readFile(f.trace),originalModel);
+   if(legacyOriginals){
+     const before=await readFile(f.trace);
+     assert.equal((await ask('review-shared-supplement',{requestId:id,member:anchor,revise:legacyOriginals.group.planning.reviewSha256})).value.state,'returned');
+     for(const [path,bytes] of legacyOriginals.files)assert.deepEqual(await readFile(path),bytes,path);
+     assert.deepEqual(await readFile(f.trace),before);
+     assert.deepEqual(verified.members.map((row:any)=>row.H),members);
+     assert.equal(verified.historicalDecision.sha256,legacyOriginals.group.historicalDecision.sha256);
+     t.diagnostic(JSON.stringify({format:fault,receipt:id,oldDecision:verified.historicalDecision.sha256,decision:decision.sha256,
+       originalMemberHeads:legacyOriginals.members.map(row=>row.original.planning.candidateH),members,
+       testedHead:result.value.H,testedTree:result.value.T,validationImage:imageId(verification.image),realExternalEffects:0}));
+     return;
+   }
    if(originalImage){
      const proof=JSON.parse(await readFile(join(dirname(checkout),'tests','tool-0','execution.json'),'utf8'));
      assert.equal(proof.before.Image,originalImage);

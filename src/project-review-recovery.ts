@@ -159,6 +159,20 @@ export async function reviewAttempt(directory:string){
     if(!allowPreparedInput)return proof;
     return {sha256:hash(canonical([...histories.map(({proof})=>proof.sha256),proof.sha256])),
       assertCurrent:()=>{assertHistory();proof.assertCurrent();}};
+  },assertReturnedEnded:()=>{
+    assertHistory();
+    const controller=json(optional(join(path,'review-controller.json')));
+    const closed=json(optional(join(path,'review-controller-ended.json')));
+    if(!controller||canonical(controller)!==canonical({requestSha256:hash(request),pid:controller.pid})||
+       !Number.isSafeInteger(controller.pid)||controller.pid<2||
+       (closed?canonical(closed)!==canonical(controller):processState(controller.pid)!=='ended'))throw fail();
+    for(const seat of seats){
+      const intent=json(optional(join(path,seat+'-launch-intent.json')));
+      const child=json(optional(join(path,seat,'process.json')));
+      const exit=json(optional(join(path,seat,'exit.json')));
+      if(canonical(intent)!==canonical({requestSha256:hash(request),seat})||child?.status!=='spawn_attempted'||
+         !Number.isSafeInteger(child.pid)||child.pid<2||!childrenEnded(child.pid)||exit?.code!==0||exit.signal!==null)throw fail();
+    }
   },proveFirstReturned:()=>{
     const proof=reviewClosure(path,request,'first-returned');
     const files:ReviewCaptureFiles=[...histories,{path,proof}].flatMap(({path,proof},index)=>{

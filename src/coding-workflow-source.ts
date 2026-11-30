@@ -114,6 +114,10 @@ function readPackage(root:string,revision:string,packageSha256:string){
     adoption,
     sources: ordered.map(reference),
     manifest: [...roles].map(([use, promptPaths]) => ({ use, promptPaths: [...promptPaths] })),
+    source(path: string) {
+      const file = files.get(path);
+      return file && { ...file };
+    },
     prompt(use: string) {
       const promptPaths = roles.get(use as CodingWorkflowUse);
       if (!promptPaths) throw new Error('coding_workflow_use_invalid');

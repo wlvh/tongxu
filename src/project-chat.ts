@@ -47,7 +47,8 @@ export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<Suppleme
   read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
   group?:{
     state(scope:ProjectChatScope,group:SupplementGroup,results:Row[]):Promise<Row>;
-    review(scope:ProjectChatScope,group:SupplementGroup,anchor:SupplementGroup['members'][number],claim:()=>SupplementGroup,check:()=>void,revise?:string):Promise<Row>;
+    review(scope:ProjectChatScope,group:SupplementGroup,anchor:SupplementGroup['members'][number],claim:()=>SupplementGroup,check:()=>void,
+      checkUnclaimed:()=>void,revise?:string):Promise<Row>;
     verify(scope:ProjectChatScope,group:SupplementGroup,results:Row[],check:()=>void):Promise<Row>;
   };
 };
@@ -210,7 +211,7 @@ export class ProjectChat{
     const c=this.conversationRow(scope,id);for(const row of this.rows(id))await this.recover(row);
     const messages=[];for(const r of this.rows(id)){let answer=r.report,receipt=r.receipt?JSON.parse(r.receipt):null,status=r.phase,problem=r.problem;if(status==='completed')try{const checked=await this.verified(r.id);if(checked.report!==answer||canonical(checked.receipt)!==canonical(receipt))throw new Error('project_chat_saved_answer_changed');}catch(e){answer=null;receipt=null;status='unavailable';problem=reason(e);}messages.push({id:r.id,parent:r.parent,question:r.question,status,createdAt:r.created_at,finishedAt:r.finished_at,problem,answer,receipt,active:activePhase(r.phase)&&!!(this.active.has(r.id)||r.phase!=='unknown'&&r.pid&&alive(r.pid)),owned:this.active.has(r.id)});}
     const supplements=await this.supplementState(scope,id);
-    const sharedSupplements=this.supplements?.group?await Promise.all((this.db.prepare('SELECT id FROM task_supplement_groups WHERE conversation=? AND coordination IS NOT NULL').all(id) as Row[])
+    const sharedSupplements:Row[]=this.supplements?.group?await Promise.all((this.db.prepare('SELECT id FROM task_supplement_groups WHERE conversation=? AND coordination IS NOT NULL').all(id) as Row[])
       .map(async row=>{
         try{
           const group=this.supplementGroup(scope,row.id)!;
@@ -219,6 +220,15 @@ export class ProjectChat{
             ...(members.some(receipt=>receipt.cancelled)?{state:'cancelled'}:await this.supplements!.group!.state(scope,group,members))};
         }catch(error){return {id:row.id,state:'pending_or_unknown',reason:reason(error)};}
       })):[];
+    const groups=new Map(sharedSupplements.map(group=>[group.id,group]));
+    for(const receipt of supplements){
+      const group=groups.get(receipt.originalRequestId),planning=receipt.original.planning;
+      if(!group||!planning?.approved||!planning.memberDecisionSha256||group.decision?.sha256===planning.memberDecisionSha256)continue;
+      const canRevise=!!group.decision&&group.historicalDecision?.sha256===planning.memberDecisionSha256&&
+        !receipt.compiledRequest&&!receipt.cancelled&&!this.inRepairInbox(receipt.id);
+      receipt.original={...receipt.original,canRequestReview:canRevise,planning:{...planning,approved:false,recordedApproved:true,canRevise,
+        ...(canRevise?{environmentRecheck:true}:{})}};
+    }
     return {id:c.id,title:c.title,project:scope.repository,messages,supplements,...(sharedSupplements.length?{sharedSupplements}:{}),workRequests:await this.workState(scope,id),newModelInputs:0,continuation:'saved_history_in_new_native_context'};
   }
   async begin(scope:ProjectChatScope,body:unknown){
@@ -392,7 +402,14 @@ export class ProjectChat{
       }
       return group;
     });
-    return this.supplements.group.review(scope,group,anchor,claim,()=>this.checkGroup(scope,group),revise);
+    const check=()=>this.checkGroup(scope,group);
+    const checkUnclaimed=()=>{
+      check();
+      const receipts=savedSupplementGroup(this.db,scope,group.id)!.receipts;
+      if(receipts.some(row=>row.compiled||this.inRepairInbox(row.id)))
+        throw new Error('project_shared_supplement_member_already_bound');
+    };
+    return this.supplements.group.review(scope,group,anchor,claim,check,checkUnclaimed,revise);
   }
   async verifySupplementGroup(scope:ProjectChatScope,id:string){
     const group=chatId(id)?this.supplementGroup(scope,id):null;

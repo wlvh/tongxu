@@ -55,6 +55,8 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
  await cp(join(packages,revision),join(packages,next),{recursive:true});
  const file='zh/prompts/engineering_owner.md',candidateFile=join(packages,next,file);
  await writeFile(candidateFile,(await readFile(candidateFile,'utf8'))+'\nCompatible candidate fixture.\n');
+ const adoptionDoc=join(packages,next,initial.adoption);
+ await writeFile(adoptionDoc,(await readFile(adoptionDoc,'utf8'))+'\nExplain the candidate release boundary.\n');
  const files=await Promise.all(initial.sources.map(async entry=>[entry.path,hash(await readFile(join(packages,next,entry.path)))]));
  const nextDigest=hash(canonical(files));
  await writeFile(join(packages,'releases.json'),canonical({[next]:nextDigest}));
@@ -96,6 +98,13 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
    assert.notEqual(settings.workflowRevision(scope(1)),settings.workflowRevision(businessScope));
    const nextRequest=randomUUID();
    await settings.checkWorkflow(businessScope,{requestId:nextRequest,mode:'upstream-main'},async()=>{},async()=>({main:next,firstMerged:true}));
+   const activeFile=join(packages,revision,file),activeBytes=await readFile(activeFile);
+   await writeFile(activeFile,'changed active source');
+   try{
+     const unreadable=await settings.workflow('engineering_owner',businessScope);
+     assert.deepEqual(unreadable.comparison,{status:'unavailable',side:'active',reason:'coding_workflow_source_digest_mismatch'});
+     assert.equal(unreadable.candidate!.identity.revision,next);
+   }finally{await writeFile(activeFile,activeBytes);}
    const checkedProof=(releaseRevision:string,digest:string)=>catalog.workflowReleaseProof(releaseRevision,c.H,hash('runtime'),digest);
    const activateNext=()=>settings.activateWorkflow(businessScope,{checkRequestId:nextRequest,revision:next},async()=>{},checkedProof);
    await assert.rejects(activateNext(),/activation_evidence_required/);
@@ -126,9 +135,20 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
  const install={...repo,id:1,nodeId:projectWork.nodeId,full_name:c.repository,description:'Installed Tongxu',
    defaultBranchRef:{name:c.targetRef,target:{oid:c.B}}};
  let installedReads=0,installationPages=0,installationProblem:'denied'|'account'|'repo'|null=null;
- const app=await startWorkbench(workbenchPath,runtime,{formalSourceReader:async()=>live,workflowUpstream:async()=>({main,firstMerged:true}),workflowPackage,
+ let failNextPackage=false,failBusinessVerification=false;
+ const observedUpstream:string[]=[],readPackages:string[]=[];
+ const dependencies:NonNullable<Parameters<typeof startWorkbench>[2]>={formalSourceReader:async()=>live,
+   workflowUpstream:async()=>{observedUpstream.push(main);return {main,firstMerged:true};},
+   workflowPackage:async(selected=revision)=>{
+     readPackages.push(selected);
+     if(selected===next&&failNextPackage){failNextPackage=false;failBusinessVerification=true;throw new Error('coding_workflow_candidate_package_unavailable');}
+     return workflowPackage(selected);
+   },
    githubReader:async()=>({query:async (op,variables)=>{
      const installation=op==='project'&&variables.id===install.nodeId;
+     if(op==='project'&&variables.id===repo.nodeId&&failBusinessVerification){
+       failBusinessVerification=false;return {status:503,headers:{},provenance:'gh-http-body',body:'{}'};
+     }
      if(installation){
        installedReads++;
        if(installationProblem==='denied')return {status:403,headers:{},provenance:'gh-http-body',body:'{}'};
@@ -140,9 +160,11 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
        body:JSON.stringify({data:op==='projects'?{account:{...account,projects:pages}}:
          {account:installation&&installationProblem==='account'?{...account,id:8}:account,
           repository:installation?(installationProblem==='repo'?{...install,id:71}:install):repo}})};
-   }})});
+   }})};
+ let app=await startWorkbench(workbenchPath,runtime,dependencies);
  t.after(()=>app.close());
- const url=new URL(app.url),request=async(route:string,body?:object,expected=200)=>{
+ const request=async(route:string,body?:object,expected=200)=>{
+   const url=new URL(app.url);
    const res=await fetch(url.origin+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'2',
      ...(body?{Origin:url.origin,'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});
    const data=await res.json() as any;assert.equal(res.status,expected,JSON.stringify(data));return data;
@@ -153,9 +175,28 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
  assert.equal(result.evidence.runtimeHead,c.H);assert.equal(result.evidence.operation,operation);assert.ok(checked>=3);
  const checkRoute='/api/ai-settings/workflow/check',activate='/api/ai-settings/workflow/activate';
  const preview='/api/ai-settings/workflow/engineering_owner';
- const nextRequest=randomUUID(); main=next;
- const choice=await request(checkRoute,{requestId:nextRequest,mode:'upstream-main'});
+ const nextRequest=randomUUID(),fixed={requestId:nextRequest,mode:'upstream-main'}; main=next;
+ if(mode==='listed'){
+   failNextPackage=true;
+   await request(checkRoute,fixed,503);
+   await app.close();app=await startWorkbench(workbenchPath,runtime,dependencies);
+   await request('/api/github/projects');
+   main='3'.repeat(40);
+   const reopened=await request(preview);
+   assert.equal(reopened.activeRevision,revision);
+   assert.equal(reopened.check.requestId,requestId);
+   assert.deepEqual(reopened.pendingChecks.map((row:any)=>[row.requestId,row.selectedRevision,row.observedMain,row.reason]),
+     [[nextRequest,next,next,'coding_workflow_check_incomplete']]);
+   const original=await request(preview+'?checkRequestId='+nextRequest);
+   assert.equal(original.candidate,null);
+   assert.deepEqual(original.comparison,{status:'unavailable',side:'candidate',reason:'coding_workflow_check_incomplete'});
+   assert.deepEqual(observedUpstream,[revision,next]);
+ }
+ const beforeRetry=readPackages.length;
+ const choice=await request(checkRoute,fixed);
  assert.equal(choice.selectedRevision,next);assert.equal(choice.packageSha256,nextDigest);
+ assert.deepEqual(readPackages.slice(beforeRetry),[next]);
+ assert.deepEqual(observedUpstream,[revision,next]);
  const denied=await request(activate,{checkRequestId:nextRequest,revision:next},503);
  assert.equal(denied.error,'coding_workflow_activation_evidence_required');
  assert.equal((await request('/api/ai-settings/workflow')).activeRevision,revision);
@@ -201,6 +242,14 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
  assert.equal(ready.activeRevision,revision);
  assert.equal(ready.check.requestId,nextRequest);assert.equal(ready.candidate.identity.packageSha256,nextDigest);
  assert.equal(ready.installationEvidence.operation,operation);assert.equal(ready.installationEvidence.runtimeHead,c.H);
+ assert.deepEqual([ready.comparison.active.packageSha256,ready.comparison.candidate.packageSha256,ready.comparison.contract],
+   [initial.identity.packageSha256,nextDigest,'same_declared_contract']);
+ assert.deepEqual(ready.comparison.roles.map((role:any)=>role.use),['engineering_owner']);
+ assert.deepEqual(ready.comparison.roles[0].scenarios,['S1','S2','S3','S4']);
+ assert.deepEqual(ready.comparison.changes.map((entry:any)=>[entry.path,entry.kind,entry.after.trim()]),[
+   [initial.adoption,'documentation','Explain the candidate release boundary.'],
+   [file,'prompt','Compatible candidate fixture.']
+ ]);
  if(mode==='unlisted'){
    const undiscovered=await request('/api/github/repositories/1?account=7',undefined,503);
    assert.equal(undiscovered.error,'github_project_not_selected');
@@ -212,12 +261,18 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
  assert.equal(upgraded.previousRevision,revision);assert.equal(upgraded.revision,next);
  assert.equal(installedReads,before+2);assert.ok(workChecks>=2);
  assert.equal(installationPages,0);
- assert.equal((await request('/api/ai-settings/workflow/engineering_owner')).assembly.revision,next);
+ const latest=await request(preview);
+ assert.equal(latest.activeRevision,next);assert.equal(latest.candidate,null);
+ assert.equal(latest.comparison.side,'candidate');
+ assert.equal((await request(preview+'?checkRequestId='+nextRequest)).assembly.revision,next);
  assert.equal((await workflowPackage(revision)).prompt('engineering_owner').sha256,initial.prompt('engineering_owner').sha256);
  const checks=checked;
  assert.deepEqual(await request(activate,{checkRequestId:nextRequest,revision:next}),upgraded);
  assert.equal(checked,checks);
  await request(activate,{checkRequestId:requestId,revision},503);
+ if(mode==='listed')t.diagnostic(JSON.stringify({originalDefault:revision,originalPackage:initial.identity.packageSha256,
+   originalCheck:nextRequest,fixedRevision:choice.selectedRevision,observedMain:choice.observedMain,comparedPackage:nextDigest,
+   laterRevision:later.selectedRevision,changedSources:ready.comparison.changes.map((row:any)=>row.path),realExternalEffects:0}));
 
 });
 test('normal workflow adoption consumes the original authorized exact merge and its actual tree',async t=>{
@@ -401,6 +456,8 @@ test('overlapping workflow checks and cold retries keep the first observed main'
   await initial.close();
   const reopened=await AISettings.open(config);
   try{
+    assert.deepEqual((await reopened.workflow(undefined,scope(2))).pendingChecks,[]);
+    await assert.rejects(reopened.workflow('engineering_owner',scope(2),undefined,body.requestId),/coding_workflow_request_invalid/);
     const result=await reopened.checkWorkflow(scope(),body,async()=>{},async()=>{observations++;return {main:'c'.repeat(40),firstMerged:true};}) as {selectedRevision:string};
     assert.equal(result.selectedRevision,'a'.repeat(40));
     assert.equal(observations,1);
@@ -535,6 +592,10 @@ test('normal workflow check pins the first adoption even after upstream main mov
   const reopened=await http('/api/ai-settings/workflow/engineering_owner');
   assert.deepEqual(reopened.data.check,chosen.data);
   assert.equal(reopened.data.activeRevision,chosen.data.activeRevision);
+  assert.equal(reopened.data.comparison.contract,'changed_contract');
+  assert.equal(reopened.data.comparison.active.revision,chosen.data.activeRevision);
+  assert.ok(reopened.data.comparison.changes.some((change:any)=>change.kind==='host_preparation'&&change.before.includes('Prepare one bounded implementation')));
+  assert.ok(reopened.data.comparison.roles.find((role:any)=>role.use==='engineering_owner').before.parts.includes('tongxu:prompts/implementer.md'));
   assert.equal(observations,1);
   const followup={requestId:randomUUID(),mode:'upstream-main'},found=await http(route,followup);
   assert.equal(found.data.selectedRevision,main);

@@ -1287,7 +1287,8 @@ export class IssueImplementationControls{
         ?supplementReviewInput(original.entry.repository,target,ended?.H??H,'supplement-'+receivedId,text,ended):null;
       const verification=input?await supplementVerification(original.request.workspaceRequest,ended?.published,original.imageId):undefined;
       const planning=input?await this.supplementReviewStatus?.(input,verification):null;
-      const review=input&&!planning?.environmentChanged?await this.supplementReview?.(input,original.entry.executionKind,verification):null;
+      const review=input&&(!planning||planning.state==='returned'&&!planning.environmentChanged)?
+        await this.supplementReview?.(input,original.entry.executionKind,verification):null;
       const reviewRequired=original.ready&&original.entry.projectFiles&&!review;
       if(review&&(ended?.published||review.validation.replaces?.length)){
         try{

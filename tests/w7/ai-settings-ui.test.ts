@@ -41,7 +41,7 @@ test('the candidate report displays readable reasons for missing files and misma
   runInNewContext(source+'\nthis.openSource=openCodingWorkflowSource;',context);
   await context.openSource();
   assert.equal(get('report-meta').textContent,'来源核对未完成');
-  assert.match(get('report-body').textContent,/候选源文件缺失/);
+  assert.match(get('report-body').textContent,/本机源文件缺失/);
   error='coding_workflow_source_digest_mismatch';
   await context.openSource();
   assert.match(get('report-body').textContent,/摘要不一致/);
@@ -74,6 +74,52 @@ test('a cold workflow report can recheck the same selected request while its pac
   await button('核对上游 main 当前版本').onclick();
   assert.deepEqual(requests.at(-1),['/api/ai-settings/workflow/check',{requestId:'new-check',mode:check.mode}]);
   assert.equal(issued,1);
+});
+
+test('the settings report resumes a persisted observation and compares the actual current and selected sources',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8'),nodes=new Map<string,any>();
+  const el=(tag:string,textContent:string)=>({tag,textContent,children:[] as any[],open:false,append(...children:any[]){this.children.push(...children);},
+    replaceChildren(...children:any[]){this.children=[...children];}});
+  const get=(id:string)=>{if(!nodes.has(id))nodes.set(id,el('div',''));return nodes.get(id)!;};
+  const active='a'.repeat(40),X='b'.repeat(40),Y='c'.repeat(40),digest='d'.repeat(64),path='zh/prompts/engineering_owner.md';
+  const pending={requestId:'persisted-observation',mode:'upstream-main',selectedRevision:X,observedMain:X,reason:'coding_workflow_check_incomplete'};
+  const requests:unknown[]=[],reads:string[]=[];
+  const projection={activeRevision:active,candidate:null,check:null,pendingChecks:[pending]};
+  const compared={
+    activeRevision:active,
+    adopted:{revision:active,evidence:{runtimeHead:'current-install',operation:'current-review',testReport:'current-test'}},
+    candidate:{identity:{repository:'wlvh/coding-workflow',revision:X,packageSha256:digest},
+      entrypoint:'README.md',adoption:'adoption.md',manifest:[{use:'engineering_owner',promptPaths:[path]}]},
+    assembly:{system:'candidate system'},comparison:{status:'compared',contract:'same_declared_contract',
+      active:{revision:active,packageSha256:'e'.repeat(64)},candidate:{revision:X,packageSha256:digest,executionContract:'coding-loop-v2'},
+      roles:[{use:'engineering_owner',before:{parts:[path]},after:{parts:[path]},scenarios:['S1','S2']}],
+      changes:[{path,kind:'prompt',fromLine:12,beforeSha256:'old-digest',afterSha256:'new-digest',before:'old line',after:'new line'}]},
+    check:{...pending,packageSha256:digest,activeRevision:active},pendingChecks:[]
+  };
+  const context:any={el,$:get,key:'fixture',gh:{epoch:1},reportNonce:0,crypto:{randomUUID:()=> 'explicit-new-observation'},
+    document:{createTextNode:(text:string)=>el('text',text),querySelector:get},
+    api:async(route:string)=>{
+      reads.push(route);
+      return route.endsWith(pending.requestId)?compared:route.endsWith('explicit-new-observation')?
+        {...projection,pendingChecks:[],check:{...pending,selectedRevision:Y,observedMain:Y,packageSha256:null}}:projection;
+    },
+    showWorkbenchReport:()=>{get('report-dialog').open=true;},
+    workspaceFetch:async(route:string,init:any)=>{requests.push([route,JSON.parse(init.body)]);return {ok:true,json:async()=>({})};}};
+  runInNewContext(source+'\nthis.openSource=openCodingWorkflowSource;',context);
+  const button=(label:string)=>get('report-meta').children.find((child:any)=>child.textContent===label);
+  await context.openSource();
+  assert.equal(requests.length,0);
+  assert.match(get('report-body').textContent,/persisted-observation/);
+  await button('继续原检查 '+X.slice(0,12)).onclick();
+  assert.deepEqual(requests[0],['/api/ai-settings/workflow/check',{requestId:pending.requestId,mode:pending.mode}]);
+  assert.match(reads.at(-1)!,/checkRequestId=persisted-observation$/);
+  assert.match(get('report-body').textContent,/engineering_owner · S1、S2/);
+  assert.match(get('report-body').textContent,/适配与验证仍待候选安装依据确认/);
+  assert.match(get('report-raw').textContent,/old line\n候选 SHA-256 new-digest\nnew line/);
+  await button('核对上游 main 当前版本').onclick();
+  assert.deepEqual(requests[1],['/api/ai-settings/workflow/check',{requestId:'explicit-new-observation',mode:pending.mode}]);
+  assert.match(get('report-body').textContent,new RegExp(Y));
+  assert.equal(button('启用这个固定版本'),undefined);
 });
 
 test('formal PR peer preview distinguishes an explicit emergency choice from the inherited Kimi seat',async()=>{

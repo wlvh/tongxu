@@ -1,7 +1,7 @@
 import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,sameSupplementEnvironment,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningContext,type SupplementPlanningSource,type SupplementVerification} from './project-supplement-planning.js';
+import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,sameSupplementEnvironment,supplementPlanningDirectory,supplementPlanningStatus,type SupplementEnvironmentReview,type SupplementPlanningContext,type SupplementPlanningSource,type SupplementVerification} from './project-supplement-planning.js';
 import {hasIssueAcceptancePlan,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {currentWorkIssue,issueFactAppendix,matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
@@ -96,20 +96,21 @@ export class ProjectWork{
     return new ProjectWork(c,await ProjectWorkStore.open(c.root,readOnly),readIssue,verify,controls,workflowRevision,assertIntegrationTarget,readOnly,sharedSource);
   }
   async supplementReview(input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext,verification?:SupplementVerification){
+    if(this.issueReviews.has(supplementPlanningDirectory(this.config.root,input)))return null;
     const key=hash(canonical([input,executionKind,context??null,verification??null])),ongoing=this.supplementReads.get(key);
     if(ongoing)return ongoing;
     const read=(async()=> (context?null:await readReviewedSupplement(this.config.root,input,executionKind))??await readPlannedSupplement(this.config.root,input,executionKind,context,verification))();
     this.supplementReads.set(key,read);
     try{return await read;}finally{this.supplementReads.delete(key);}
   }
-  supplementReviewState(input:SupplementReviewInput,selected?:SupplementVerification){
+  supplementReviewState(input:SupplementReviewInput,selected?:SupplementVerification,recheck?:SupplementEnvironmentReview){
     return this.issueReviews.has(supplementPlanningDirectory(this.config.root,input))
-      ?Promise.resolve({state:'running'}):supplementPlanningStatus(this.config.root,input,this.config.verification,selected);
+      ?Promise.resolve({state:'running'}):supplementPlanningStatus(this.config.root,input,this.config.verification,selected,recheck);
   }
   async sharedSupplementPlanning(group:SupplementGroup,executionKind?:string){
     const requestId='supplement-'+group.id;
     if(this.issueReviews.has(supplementPlanningDirectory(this.config.root,{requestId})))
-      return {input:null,source:null,status:{state:'running' as const},decision:null};
+      return {input:null,source:null,status:{state:'running' as const},decision:null,historicalDecision:null,environmentReview:undefined};
     return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture');
   }
   private async sharedEnvironment(decision:SharedSupplementDecision){
@@ -273,14 +274,15 @@ export class ProjectWork{
       explanation:this.explanations.has(path)?{state:'running' as const,H:binding.H}:
         await this.readExplanation(anchor,binding.H,binding.source,undefined,undefined,binding.shared,directory)};
   }
-  async reviewSupplement(scope:ProjectChatScope,source:SupplementPlanningSource,checkReceived:()=>void,verifySource?:()=>Promise<void>,revise?:string){
+  async reviewSupplement(scope:ProjectChatScope,source:SupplementPlanningSource,checkReceived:()=>void,verifySource?:()=>Promise<void>,revise?:string,
+    recheck?:SupplementEnvironmentReview){
     const {input}=source,work=this.store.list(scope).find(d=>d.source===input.target.source);
     if(!work||work.stopRequested||work.requestId!==input.target.requestId)throw new Error('project_supplement_original_target_changed');
     const path=supplementPlanningDirectory(this.config.root,input);
     if(this.issueReviews.has(path))return {state:'running',requestId:input.requestId};
     const config=await this.executor(true),mode=config.executionKind??'native_capture';
-    const previous=await this.supplementReviewState(input,source.verification);
-    if(!(previous&&'environmentChanged' in previous&&previous.environmentChanged)&&
+    const previous=await this.supplementReviewState(input,source.verification,recheck);
+    if(!(previous&&('environmentChanged' in previous&&previous.environmentChanged||'environmentRecheck' in previous&&previous.environmentRecheck))&&
        await this.supplementReview(input,mode,source.context,source.verification))return {state:'returned',requestId:input.requestId};
     if(await exists(path)){
       const revision=revise&&previous?.state==='returned'&&'canRevise' in previous&&previous.canRevise&&previous.reviewSha256===revise;
@@ -305,7 +307,7 @@ export class ProjectWork{
     job.promise=(async()=>{
       await mkdir(join(this.config.root,'supplement-planning'),{recursive:true,mode:0o700});
       await planAndReviewSupplement(this.config.root,source,peer,config,source.verification?.executor??this.config.verification,check,admit,()=>job.stop,
-        session=>{job.session=session;},stop=>{job.stopPeer=stop;},revise);
+        session=>{job.session=session;},stop=>{job.stopPeer=stop;},revise,recheck);
     })().catch(()=>{/* The intent and any partial review stay available at the fixed original path. */}).finally(()=>this.issueReviews.delete(path));
     return {state:'running',requestId:input.requestId};
   }

@@ -4,10 +4,11 @@ import {readdir} from 'node:fs/promises';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {exists,regular,processState} from './repair-workspace.js';
-import {prepareWorkProposal,readWorkProposal,type FixedRepository} from './project-work-preparation.js';
-import {readProjectIssueReview,runProjectIssueReview} from './project-issue-review.js';
+import {fixedGit,prepareWorkProposal,readWorkProposal,type FixedRepository} from './project-work-preparation.js';
+import {readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview} from './project-issue-review.js';
+import {reviewAttempt} from './project-review-recovery.js';
 import {writeFixed} from './project-work-runtime.js';
-import {assertWorkEnvironmentEnded,type WorkEnvironment} from './project-work-environment.js';
+import {assertWorkEnvironmentEnded,prepareWorkEnvironment,readWorkEnvironment,type WorkEnvironment} from './project-work-environment.js';
 import {withQueueRepairLock} from './queue-repair.js';
 import type {SupplementReviewInput,ReviewedSupplement,SharedSupplementDecision} from './project-supplement-review.js';
 import type {SupplementGroup} from './project-chat.js';
@@ -30,11 +31,17 @@ export function sameSupplementEnvironment(a:SupplementVerification,b:SupplementV
 export type SupplementPlanningContext=
   {kind:'shared';group:SupplementGroup;material:Array<{issue:{number:number;body:string;bodySha256:string;url?:string};head:string|null}>}
   |{kind:'member';decision:SharedSupplementDecision};
-export function withSupplementContext(source:SupplementPlanningSource,context:SupplementPlanningContext):SupplementPlanningSource{
+export type SupplementEnvironmentReview=
+  {kind:'shared';members:Array<{id:string;head:string;verification:SupplementVerification}>}
+  |{kind:'member';previousDecision:SharedSupplementDecision};
+function contextSuffix(context:SupplementPlanningContext){
   const guide=context.kind==='shared'
     ?'Define the common interface and failure semantics once. The validation script runs with all selected work commits combined. It must exercise the actual interaction, including the important failure, without substituting implementations or requiring either isolated member to contain the other.'
     :'Use the already reviewed shared interface decision as a fixed requirement. Confirm the obligation of this work and plan a test that runs in this work alone. The shared validation will separately test the combined interaction and its failure.';
-  const body=source.issue.body+'\n\n## Shared supplement coordination\n\n'+guide+'\n\n'+canonical(context);
+  return '\n\n## Shared supplement coordination\n\n'+guide+'\n\n'+canonical(context);
+}
+export function withSupplementContext(source:SupplementPlanningSource,context:SupplementPlanningContext):SupplementPlanningSource{
+  const body=source.issue.body+contextSuffix(context);
   return {...source,context,issue:{...source.issue,body,bodySha256:hash(body)}};
 }
 type Requirement=Pick<ReviewedSupplement,'requirement'|'acceptance'|'validation'>;
@@ -89,30 +96,57 @@ async function unsentPreparation(path:string,verification:DockerConfig){
       processState(process.pid)==='ended'&&await exists(stdin)&&(Number.isInteger(exit.code)||typeof exit.signal==='string');
   }catch{return false;}
 }
-const reviewedMaterial=async(directory:string,source:SupplementPlanningSource,proposal:{goal:string;acceptance:string[];validation:WorkValidation},
-  environment?:WorkEnvironment,previous?:ReviewedVersion)=>{
+async function assertReviewedPreparation(directory:string,source:SupplementPlanningSource,previous?:ReviewedVersion){
   if(source.previousValidations||source.context||previous){
     const actual=JSON.parse((await regular(join(directory,'input.json'),512*1024)).toString());
     if(canonical(actual.previousValidations)!==canonical(source.previousValidations)||canonical(actual.issue)!==canonical(source.issue)||
        actual.userGoal!==source.input.text||canonical(actual.workflowPrompt)!==canonical(source.workflowPrompt))throw new Error('project_supplement_review_binding_changed');
   }
-  if(proposal.validation.replaces?.some(change=>!source.previousValidations?.definitions.some(def=>def.ref===change.ref)))throw new Error('project_supplement_validation_replacement_changed');
-  const revision={requirement:proposal.goal,acceptance:proposal.acceptance,validation:proposal.validation};
-  const selected=source.verification;
+}
+function reviewedMaterial(source:SupplementPlanningSource,revision:Requirement,environment?:WorkEnvironment,
+  historical=false,sharedMembers?:Extract<SupplementEnvironmentReview,{kind:'shared'}>['members']){
+  if(revision.validation.replaces?.some(change=>!source.previousValidations?.definitions.some(def=>def.ref===change.ref)))throw new Error('project_supplement_validation_replacement_changed');
+  const selected=historical?undefined:source.verification;
   if(selected&&(!environment||environment.configurationSha256!==hash(canonical(selected.executor))||selected.imageId&&environment.imageId!==selected.imageId))
     throw new Error('project_supplement_test_environment_changed');
   const validationEnvironment=selected&&environment?{registeredTestPlanSha256:selected.testPlanSha256,
     configurationSha256:environment.configurationSha256,imageId:environment.imageId,nodePath:selected.executor.node,
     dependencySha256:selected.dependencySha256??null,observed:environment.observed}:undefined;
+  const sharedValidationMembers=sharedMembers?.map(({id,head,verification})=>({id,head,imageId:verification.imageId,
+    registeredTestPlanSha256:verification.testPlanSha256,configurationSha256:hash(canonical(verification.executor)),
+    nodePath:verification.executor.node,dependencySha256:verification.dependencySha256??null}));
   const body=source.issue.body+'\n\n## 追加要求和验收版本\n\n'+canonical({input:source.input,
-    ...(source.previousValidations?{previousValidations:source.previousValidations}:{}),...(validationEnvironment?{validationEnvironment}:{}),...revision});
+    ...(source.previousValidations?{previousValidations:source.previousValidations}:{}),...(validationEnvironment?{validationEnvironment}:{}),
+    ...(sharedValidationMembers?{sharedValidationMembers}:{}),...revision});
   return {revision,...(selected&&environment?{verification:{...selected,imageId:environment.imageId}}:{}),
     material:{work:source.input.target.source,repository:source.input.repository,head:source.input.H1,goal:source.input.text,
     ...(source.workflowPrompt.revision!==firstCodingWorkflowRevision?{workflowRevision:source.workflowPrompt.revision}:{}),
     issue:{number:source.issue.number,body,bodySha256:hash(body),url:source.issue.url}}};
 };
-async function readVersion(directory:string,source:SupplementPlanningSource,verification?:DockerConfig,previous?:ReviewedVersion,changedEnvironment=false){
+async function readRequirementReview(directory:string,reviewed:Omit<ReviewedVersion,'review'>){
+  const review=await readProjectIssueReview(directory,reviewed.material);
+  if(review?.state!=='returned')return {state:review?.state??(await exists(directory)?'pending_or_unknown' as const:'ready_to_retry' as const)};
+  return {state:'returned' as const,...reviewed,review};
+}
+const requirement=(proposal:{goal:string;acceptance:string[];validation:WorkValidation}):Requirement=>
+  ({requirement:proposal.goal,acceptance:proposal.acceptance,validation:proposal.validation});
+async function environmentTree(source:SupplementPlanningSource){
+  const tree=(await fixedGit(source.source,['rev-parse','--verify',source.source.H+'^{tree}'])).toString().trim();
+  if(!/^[a-f0-9]{40}$/.test(tree))throw new Error('project_supplement_review_binding_changed');
+  return tree;
+}
+async function readVersion(directory:string,source:SupplementPlanningSource,verification?:DockerConfig,previous?:ReviewedVersion,
+  changedEnvironment=false,environmentReview?:SupplementEnvironmentReview){
   const request=revisionSource(source,previous,changedEnvironment);
+  const review=join(directory,'review');
+  if(environmentReview&&previous?.review.approved){
+    const path=join(directory,'environment');
+    if(!await exists(path))return {state:await exists(review)?'pending_or_unknown' as const:'ready_to_retry' as const};
+    const environment=await readWorkEnvironment(path,source.source.H,await environmentTree(source)).catch(()=>null);
+    if(!environment)return {state:'pending_or_unknown' as const};
+    return readRequirementReview(review,reviewedMaterial(request,previous.revision,environment,false,
+      environmentReview.kind==='shared'?environmentReview.members:undefined));
+  }
   const preparation=await preparationAttempt(directory),proposal=await readWorkProposal(preparation.path,request.source).catch(()=>null);
   const executor=source.verification?.executor??verification;
   if(!proposal){
@@ -120,34 +154,44 @@ async function readVersion(directory:string,source:SupplementPlanningSource,veri
     return {state:retry?'ready_to_retry' as const:'pending_or_unknown' as const};
   }
   if(!proposal.ready||proposal.validationProblem)return {state:'awaiting_requirements' as const};
-  const {revision,material,verification:observed}=await reviewedMaterial(preparation.path,request,proposal.proposal,proposal.validationEnvironment,previous);
+  await assertReviewedPreparation(preparation.path,request,previous);
+  const revision=requirement(proposal.proposal);
+  let reviewed=reviewedMaterial(request,revision,proposal.validationEnvironment);
   if(previous&&!changedEnvironment&&canonical(previous.revision)===canonical(revision))return {state:'awaiting_requirements' as const};
-  const review=await readProjectIssueReview(join(directory,'review'),material);
-  if(review?.state!=='returned')return {state:review?.state??(await exists(join(directory,'review'))?'pending_or_unknown' as const:'ready_to_retry' as const)};
-  return {state:'returned' as const,revision,material,review,verification:observed};
+  if(reviewed.verification&&await exists(review)){
+    // A registered Docker executor predates binding its image in both seats'
+    // inputs. Authenticate only the exact old envelope and its own captures.
+    const historical=reviewedMaterial(request,revision,undefined,true);
+    const recorded=await recordedIssueReviewMaterial(review).catch(()=>null);
+    if(canonical(recorded)===canonical(historical.material))reviewed=historical;
+  }
+  return readRequirementReview(review,reviewed);
 }
 async function requirementVersions(directory:string,source:SupplementPlanningSource,verification?:DockerConfig){
   const folders=(await readdir(directory)).filter(name=>name.startsWith('requirement-'));
-  let path=directory,previous:ReviewedVersion|undefined,changedEnvironment=false;
+  let path=directory,previous:ReviewedVersion|undefined,changedEnvironment=false,environmentReview:SupplementEnvironmentReview|undefined;
   const history:ReviewedVersion[]=[];
   for(let version=2;version<=folders.length+1;version++){
     const name='requirement-'+version;
     if(!folders.includes(name))throw new Error('project_supplement_review_binding_changed');
-    const observed=await legacyEnvironment(path,source),result=await readVersion(path,source,observed?.executor??verification,previous,changedEnvironment);
+    const observed=await legacyEnvironment(path,source),result=await readVersion(path,source,observed?.executor??verification,previous,changedEnvironment,environmentReview);
     if(result.state!=='returned')throw new Error('project_supplement_review_binding_changed');
     const next=join(directory,name);
     await privateDirectory(next,false);
     const raw=(await regular(join(next,'previous.json'),1024*1024)).toString(),saved=JSON.parse(raw),nextSource=saved.source as SupplementPlanningSource|undefined;
-    changedEnvironment=!!nextSource;
-    if(raw!==canonical({reviewSha256:reviewSha256(result),...(nextSource?{source:nextSource}:{})})||
-       (nextSource?!legacyEnvironmentChanged(source,observed,nextSource.verification)||!samePlanningSource(source,nextSource):!canRevise(result)))
+    if(environmentReview?.kind==='shared'||environmentReview&&saved.environmentReview)throw new Error('project_supplement_review_binding_changed');
+    environmentReview=saved.environmentReview;
+    changedEnvironment=!!nextSource&&(!environmentReview||result.review.approved);
+    if(raw!==canonical({reviewSha256:reviewSha256(result),...(nextSource?{source:nextSource}:{}),...(environmentReview?{environmentReview}:{})})||
+       (environmentReview?!(nextSource&&canReviewEnvironment(source,result,nextSource,environmentReview)):
+         nextSource?!legacyEnvironmentChanged(source,observed,nextSource.verification)||!samePlanningSource(source,nextSource):!canRevise(result)))
       throw new Error('project_supplement_review_binding_changed');
     history.push(result);previous=result;path=next;
     if(nextSource)source=nextSource;
   }
   const observed=await legacyEnvironment(path,source);
-  return {path,source,observed,changedEnvironment,previous,history,version:folders.length+1,
-    result:await readVersion(path,source,observed?.executor??verification,previous,changedEnvironment)};
+  return {path,source,observed,changedEnvironment,environmentReview,previous,history,version:folders.length+1,
+    result:await readVersion(path,source,observed?.executor??verification,previous,changedEnvironment,environmentReview)};
 }
 async function readPlanning(root:string,input:SupplementReviewInput,verification?:DockerConfig){
   const directory=supplementPlanningDirectory(root,input),ref=join(directory,'request.json');
@@ -174,19 +218,54 @@ function samePlanningSource(a:SupplementPlanningSource,b:SupplementPlanningSourc
   const {verification:av,previousValidations:ap,...left}=a,{verification:bv,previousValidations:bp,...right}=b;
   return canonical(left)===canonical(right)&&(!ap||canonical(ap)===canonical(bp));
 }
+function beforeContext(source:SupplementPlanningSource){
+  if(!source.context)return source;
+  const suffix=contextSuffix(source.context),{context:_,...base}=source;
+  if(!source.issue.body.endsWith(suffix)||hash(source.issue.body)!==source.issue.bodySha256)
+    throw new Error('project_supplement_review_binding_changed');
+  const body=source.issue.body.slice(0,-suffix.length);
+  return {...base,issue:{...source.issue,body,bodySha256:hash(body)}};
+}
+const fixedImage=(value:SupplementVerification|undefined)=>!!value&&/^sha256:[a-f0-9]{64}$/.test(value.imageId??'');
+function sameSharedRequirement(a:SharedSupplementDecision,b:SharedSupplementDecision){
+  return canonical([a.group,a.requirement,a.acceptance,a.validation])===canonical([b.group,b.requirement,b.acceptance,b.validation]);
+}
+function canReviewEnvironment(original:SupplementPlanningSource,result:ReviewedVersion,selected:SupplementPlanningSource,recheck:SupplementEnvironmentReview){
+  if(!selected.verification||!fixedImage(selected.verification))return false;
+  if(recheck.kind==='member')return (result.review.approved||canRevise(result))&&original.context?.kind==='member'&&selected.context?.kind==='member'&&
+    canonical(original.context.decision)===canonical(recheck.previousDecision)&&
+    selected.context.decision.inputSha256!==recheck.previousDecision.inputSha256&&
+    sameSharedRequirement(recheck.previousDecision,selected.context.decision)&&
+    samePlanningSource(beforeContext(original),beforeContext(selected));
+  if(recheck.kind!=='shared'||!result.review.approved||original.context?.kind!=='shared'||result.verification?.imageId||
+     !samePlanningSource(original,selected))return false;
+  const {group,material}=original.context;
+  return recheck.members.length===group.members.length&&recheck.members.every(({id,head,verification},index)=>
+    id===group.members[index]?.id&&/^[a-f0-9]{40}$/.test(head)&&(!material[index]?.head||head===material[index]?.head)&&
+    fixedImage(verification)&&sameSupplementEnvironment(verification,selected.verification!)&&
+    (id!==group.anchor||head===original.input.H1&&canonical(verification)===canonical(selected.verification)));
+}
 const reviewStatus=(result:ReviewedVersion)=>({state:'returned' as const,approved:result.review.approved,
   openai:result.review.correctness.exchanged,moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind,
-  reviewSha256:reviewSha256(result),canRevise:canRevise(result)});
-function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlanning>>>,selected?:SupplementVerification){
+  reviewSha256:reviewSha256(result),candidateH:result.material.head,canRevise:canRevise(result)});
+function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlanning>>>,selected?:SupplementVerification,
+  recheck?:SupplementEnvironmentReview){
   const {result,version,history}=versions;
   const environmentChanged=result.state==='returned'&&legacyEnvironmentChanged(versions.source,versions.observed,selected);
+  const requiresSharedEnvironment=result.state==='returned'&&result.review.approved&&versions.source.context?.kind==='shared'&&!result.verification?.imageId;
+  const requiresMemberReview=result.state==='returned'&&result.review.approved&&recheck?.kind==='member'&&
+    versions.source.context?.kind==='member'&&canonical(versions.source.context.decision)===canonical(recheck.previousDecision);
   return {...(result.state==='returned'?reviewStatus(result):{state:result.state}),version,
+    ...(versions.source.context?.kind==='member'?{memberDecisionSha256:versions.source.context.decision.inputSha256}:{}),
     ...(environmentChanged?{approved:false,canRevise:true,environmentChanged:true}:{}),
+    ...(requiresSharedEnvironment||requiresMemberReview?{approved:false,recordedApproved:true,canRevise:true,environmentRecheck:true}:{}),
+    ...(versions.environmentReview?.kind==='shared'?{canRevise:false}:{}),
     ...(history.length?{history:history.map(reviewStatus)}:{})};
 }
-export async function supplementPlanningStatus(root:string,input:SupplementReviewInput,verification:DockerConfig,selected?:SupplementVerification){
+export async function supplementPlanningStatus(root:string,input:SupplementReviewInput,verification:DockerConfig,selected?:SupplementVerification,
+  recheck?:SupplementEnvironmentReview){
   const versions=await readPlanning(root,input,verification);
-  return versions?planningStatus(versions,selected):null;
+  return versions?planningStatus(versions,selected,recheck):null;
 }
 function approvedRequirement(result:NonNullable<Awaited<ReturnType<typeof readPlanning>>>['result'],executionKind:string,shared?:SharedSupplementDecision):ReviewedSupplement|null{
   if(result.state!=='returned'||!result.review.approved||result.review.executionKind!==executionKind)return null;
@@ -200,11 +279,11 @@ function approvedRequirement(result:NonNullable<Awaited<ReturnType<typeof readPl
 }
 export async function readPlannedSupplement(root:string,input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext,verification?:SupplementVerification):Promise<ReviewedSupplement|null>{
   const planning=await readPlanning(root,input);
-  if(planning&&verification&&planning.source.verification&&canonical(verification)!==canonical(planning.source.verification))
+  if(!planning||canonical(planning.source.context??null)!==canonical(context??null))return null;
+  if(verification&&planning.source.verification&&canonical(verification)!==canonical(planning.source.verification))
     throw new Error('project_supplement_test_environment_changed');
-  if(planning&&legacyEnvironmentChanged(planning.source,planning.observed,verification))throw new Error('project_supplement_test_environment_changed');
-  return planning&&canonical(planning.source.context??null)===canonical(context??null)?
-    approvedRequirement(planning.result,executionKind,context?.kind==='member'?context.decision:undefined):null;
+  if(legacyEnvironmentChanged(planning.source,planning.observed,verification))throw new Error('project_supplement_test_environment_changed');
+  return approvedRequirement(planning.result,executionKind,context?.kind==='member'?context.decision:undefined);
 }
 export async function readSharedSupplementPlanning(root:string,group:SupplementGroup,verification:DockerConfig,executionKind:string){
   if(!group.anchor)return null;
@@ -218,11 +297,17 @@ export async function readSharedSupplementPlanning(root:string,group:SupplementG
   const versions=await requirementVersions(dirname(path),original,verification),status=planningStatus(versions);
   const approved=approvedRequirement(versions.result,executionKind);
   if(approved?.validation.replaces?.length)throw new Error('project_shared_supplement_binding_changed');
-  return {input:original.input,source:versions.source,status,verification:versions.result.state==='returned'?versions.result.verification:undefined,
-    decision:approved?{...approved,group} as SharedSupplementDecision:null};
+  const currentVerification=versions.result.state==='returned'?versions.result.verification:undefined;
+  const historical=versions.environmentReview?.kind==='shared'&&versions.previous?
+    approvedRequirement({state:'returned',...versions.previous},executionKind):!currentVerification?.imageId?approved:null;
+  return {input:original.input,source:versions.source,status,verification:currentVerification,
+    environmentReview:versions.environmentReview?.kind==='shared'?versions.environmentReview:undefined,
+    historicalDecision:historical?{...historical,group}:null,
+    decision:approved&&currentVerification?.imageId?{...approved,group} as SharedSupplementDecision:null};
 }
 export async function planAndReviewSupplement(root:string,source:SupplementPlanningSource,peer:AIRuntimeChoice,config:RepairConfig,verification:DockerConfig,
-  check:()=>Promise<void>,admit:()=>void,stopped:()=>boolean,onSession:(s:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,revise?:string){
+  check:()=>Promise<void>,admit:()=>void,stopped:()=>boolean,onSession:(s:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,
+  revise?:string,recheck?:SupplementEnvironmentReview){
   const directory=supplementPlanningDirectory(root,source.input);
   return withQueueRepairLock(join(root,'supplement-planning'),source.input.requestId.slice('supplement-'.length),async()=>{
     await check();await privateDirectory(directory,!await exists(directory));
@@ -232,20 +317,44 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     const versions=await requirementVersions(directory,saved,verification),original=versions.source;
     const proposed=source,selected=proposed.verification,executor=selected?.executor??verification;
     const mismatch=legacyEnvironmentChanged(original,versions.observed,selected);
-    if(!samePlanningSource(original,proposed))throw new Error('project_supplement_review_binding_changed');
-    if(original.verification&&canonical(original.verification)!==canonical(selected))throw new Error('project_supplement_test_environment_changed');
-    if(mismatch&&!revise)throw new Error('project_supplement_test_environment_changed');
+    const addingProof=!!revise&&!!recheck&&versions.result.state==='returned'&&
+      canReviewEnvironment(original,versions.result,proposed,recheck);
+    if(!addingProof){
+      if(!samePlanningSource(original,proposed))throw new Error('project_supplement_review_binding_changed');
+      if(original.verification&&canonical(original.verification)!==canonical(selected))throw new Error('project_supplement_test_environment_changed');
+      if(mismatch&&!revise)throw new Error('project_supplement_test_environment_changed');
+    }
     source=original;
-    let current=versions.path,prior=versions.previous,changedEnvironment=versions.changedEnvironment;
+    let current=versions.path,prior=versions.previous,changedEnvironment=versions.changedEnvironment,environmentReview=versions.environmentReview;
     if(revise){
-      if(versions.result.state!=='returned'||!mismatch&&!canRevise(versions.result)||reviewSha256(versions.result)!==revise)return {state:versions.result.state};
+      if(environmentReview?.kind==='shared'||versions.result.state!=='returned'||!addingProof&&!mismatch&&!canRevise(versions.result)||
+         reviewSha256(versions.result)!==revise)return {state:versions.result.state};
+      environmentReview=undefined;
+      if(addingProof){
+        const run=await reviewAttempt(join(current,'review'));
+        if(!run)throw new Error('project_issue_review_original_unknown');
+        run.assertReturnedEnded();
+        environmentReview=recheck;
+      }
       prior=versions.result;current=join(directory,'requirement-'+(versions.version+1));
       await privateDirectory(current,true);
-      changedEnvironment=mismatch;
-      if(mismatch)source=proposed;
-      await writeFixed(join(current,'previous.json'),canonical({reviewSha256:revise,...(mismatch?{source}: {})}));
+      changedEnvironment=mismatch||addingProof&&prior.review.approved;
+      if(addingProof||mismatch)source=proposed;
+      await writeFixed(join(current,'previous.json'),canonical({reviewSha256:revise,...(addingProof||mismatch?{source}:{}),
+        ...(environmentReview?{environmentReview}:{})}));
     }else if(versions.result.state!=='ready_to_retry')return {state:versions.result.state};
     source=revisionSource(source,prior,changedEnvironment);
+    if(environmentReview&&canonical(environmentReview)!==canonical(recheck))
+      throw new Error('project_supplement_review_binding_changed');
+    if(environmentReview&&prior?.review.approved){
+      const directory=join(current,'environment'),H=source.source.H,T=await environmentTree(source);
+      const environment=await exists(directory)?await readWorkEnvironment(directory,H,T):
+        await prepareWorkEnvironment(executor,directory,H,T,{refresh:check,expectedImage:selected!.imageId,start:effect=>{admit();effect();}});
+      const {material}=reviewedMaterial(source,prior.revision,environment,false,
+        environmentReview.kind==='shared'?environmentReview.members:undefined);
+      await runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer);
+      return {state:'returned'};
+    }
     const previous=await preparationAttempt(current);
     let preparedDirectory=previous.path;
     let prepared=await readWorkProposal(preparedDirectory,source.source).catch(()=>null);
@@ -257,7 +366,8 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
         config,verification:executor,expectedImage:selected?.imageId,check,stopped,onSession,workflowPrompt:source.workflowPrompt,previousValidations:source.previousValidations});
     }
     if(!prepared.ready||prepared.validationProblem)return {state:'awaiting_requirements'};
-    const {material,revision}=await reviewedMaterial(preparedDirectory,source,prepared.proposal,prepared.validationEnvironment,prior);
+    await assertReviewedPreparation(preparedDirectory,source,prior);
+    const revision=requirement(prepared.proposal),{material}=reviewedMaterial(source,revision,prepared.validationEnvironment);
     if(prior&&!changedEnvironment&&canonical(prior.revision)===canonical(revision))return {state:'awaiting_requirements'};
     await runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer);
     return {state:'returned'};

@@ -15,6 +15,7 @@ import {externalExecutableFamily} from './external-executable.js';
 import type {MessageParticipant} from './message-contract.js';
 import {assembleRolePrompt, upstreamRevision} from './role-prompts.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowUpstream} from './coding-workflow-source.js';
+import {compareCodingWorkflow} from './coding-workflow-comparison.js';
 
 export const aiRoles=[
   {id:'secretary',name:'工作秘书',need:'scopedTools',description:'读取项目原报告，或协调用户明确选定的已审定工作'},
@@ -47,6 +48,7 @@ export type AIPreferenceSnapshot={revision:number;scope:AISettingsScope;roles:Pa
 export type WorkflowActivationEvidence={runtimeHead:string;runtimeFilesSha256:string;operation:string;materialSha256:string;testReport:string;
   release?:{repository:string;pr:number;H:string;B:string;target:string;tree:string;merge?:{operation:string;commit:string;targetTip:string}}};
 export type WorkflowActivationProof=WorkflowActivationEvidence&{withCurrent:<T>(commit:()=>T)=>T};
+type WorkflowObservation={mode:'first-adoption'|'upstream-main';main:string;firstMerged:boolean;observedAt:string};
 const context=new AsyncLocalStorage<AIPreferenceSnapshot>();
 export const withAIPreferences=<T>(snapshot:AIPreferenceSnapshot,fn:()=>T):T=>context.run(structuredClone(snapshot),fn);
 export const currentAIPreferences=(roles?:AIRole[])=>{const snapshot=context.getStore();if(!snapshot)return null;const copy=structuredClone(snapshot);if(roles){copy.roles=Object.fromEntries(Object.entries(copy.roles).filter(([role])=>roles.includes(role as AIRole)));copy.errors=Object.fromEntries(Object.entries(copy.errors??{}).filter(([role])=>roles.includes(role as AIRole)));}return copy;};
@@ -128,6 +130,19 @@ export class AISettings{
       :this.db.prepare('SELECT body FROM workflow_checks WHERE scope=? ORDER BY rowid DESC LIMIT 1').get(key);
     return result?JSON.parse(result.body as string):null;
   }
+  private pendingWorkflowChecks(scope:AISettingsScope){
+    const rows=this.db.prepare(`SELECT o.request,o.body,c.body AS checked FROM workflow_observations o
+      LEFT JOIN workflow_checks c ON c.scope=o.scope AND c.request=o.request
+      WHERE o.scope=? AND (c.request IS NULL OR
+        (json_extract(c.body,'$.packageSha256') IS NULL AND json_extract(c.body,'$.reason')<>'coding_workflow_first_revision_not_merged'))
+      ORDER BY o.rowid DESC`).all(scopeKey(scope)) as {request:string;body:string;checked:string|null}[];
+    return rows.map(row=>{
+      const {mode,main,observedAt}=JSON.parse(row.body) as WorkflowObservation;
+      return {requestId:row.request,mode,observedMain:main,observedAt,
+        selectedRevision:mode==='first-adoption'?firstCodingWorkflowRevision:main,
+        reason:row.checked?JSON.parse(row.checked).reason as string:'coding_workflow_check_incomplete'};
+    });
+  }
   async checkWorkflow(scope:AISettingsScope,input:unknown,verify:()=>Promise<void>,observe=readCodingWorkflowUpstream){
     const b=input as {requestId:string;mode:string};
     if(!exactKeys(b,['requestId','mode'])||!chatId(b.requestId)||!['first-adoption','upstream-main'].includes(b.mode))throw new Error('coding_workflow_request_invalid');
@@ -152,7 +167,7 @@ export class AISettings{
     const observation=()=>{
       const row=this.db.prepare('SELECT body FROM workflow_observations WHERE scope=? AND request=?').get(scopeId,b.requestId);
       if(!row)return null;
-      const value=JSON.parse(row.body as string) as {mode:string;main:string;firstMerged:boolean;observedAt:string};
+      const value=JSON.parse(row.body as string) as WorkflowObservation;
       if(value.mode!==b.mode)throw new Error('coding_workflow_request_changed');
       return value;
     };
@@ -234,25 +249,48 @@ export class AISettings{
       }catch(error){this.db.exec('ROLLBACK');throw error;}
     });
   }
-  async workflow(use?: string,scope?:AISettingsScope,proof?:(revision:string,packageSha256:string)=>Promise<WorkflowActivationEvidence|null>) {
+  async workflow(use?: string,scope?:AISettingsScope,proof?:(revision:string,packageSha256:string)=>Promise<WorkflowActivationEvidence|null>,request?:string) {
+    if(request!==undefined&&(!scope||!chatId(request)))throw new Error('coding_workflow_request_invalid');
     const adopted=scope?this.adoptedWorkflow(scope):null;
-    const check=scope?this.workflowCheck(scope):null;
+    const check=scope?this.workflowCheck(scope,request):null,pendingChecks=scope?this.pendingWorkflowChecks(scope):[];
+    const pending=request?pendingChecks.find(row=>row.requestId===request):undefined;
+    if(request&&!check&&!pending)throw new Error('coding_workflow_request_invalid');
     const activeRevision=adopted?.revision??upstreamRevision;
-    const selected=check?.packageSha256?check.selectedRevision:adopted?.revision??firstCodingWorkflowRevision;
+    const selected=check?.selectedRevision||(pending?pending.selectedRevision:adopted?.revision??firstCodingWorkflowRevision);
     const state={activeRevision,status:adopted?'active':'controls_pending',
-      ...(adopted?{adopted}:{}),...(scope?{check}:{}),modelInputs:0};
-    const loaded=await this.workflowPackage(selected).catch(error=>{
-      if(check?.packageSha256!==null)throw error;
-      return null;
-    });
-    if(!loaded)return {...state,candidate:null,assembly:undefined};
-    const {prompt,entrypointSource:_,...source}=loaded;
+      ...(adopted?{adopted}:{}),...(scope?{check,pendingChecks}:{}),modelInputs:0};
+    type Side='active'|'candidate';
+    const unavailable=(side:Side,reason:string)=>({status:'unavailable' as const,side,reason});
+    const errorReason=(error:unknown)=>error instanceof Error?error.message:'coding_workflow_source_unavailable';
+    const load=async(revision:string,digest?:string)=>{
+      const pkg=await this.workflowPackage(revision);
+      if(pkg.identity.revision!==revision||(digest&&pkg.identity.packageSha256!==digest))
+        throw new Error('coding_workflow_source_digest_mismatch');
+      return pkg;
+    };
+    if(pending||check?.packageSha256===null)return {...state,candidate:null,assembly:undefined,
+      comparison:unavailable('candidate',pending?.reason??check.reason)};
+    let loaded;
+    try{loaded=await load(selected,check?.packageSha256??adopted?.packageSha256);}
+    catch(error){
+      if(!check&&!pendingChecks.length)throw error;
+      return {...state,candidate:null,assembly:undefined,comparison:unavailable('candidate',errorReason(error))};
+    }
+    const {prompt,source:_,entrypointSource:__,...source}=loaded;
     const identity=source.identity;
+    let comparison;
+    if(check&&use==='engineering_owner'){
+      try{
+        const active=adopted?(activeRevision===selected&&adopted.packageSha256===identity.packageSha256?
+          loaded:await load(activeRevision,adopted.packageSha256)):null;
+        comparison=await compareCodingWorkflow(active,loaded);
+      }catch(error){comparison=unavailable('active',errorReason(error));}
+    }
     const canAdopt=check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&
       check.activeRevision===activeRevision&&identity.revision!==activeRevision&&
       (adopted?check.mode==='upstream-main':check.mode==='first-adoption'&&identity.revision===firstCodingWorkflowRevision);
     const installationEvidence=canAdopt&&proof?await proof(identity.revision,identity.packageSha256).catch(()=>null):null;
-    return {...state,candidate:source,...(use?{assembly:prompt(use)}:{}),...(canAdopt&&proof?{installationEvidence}:{})};
+    return {...state,candidate:source,...(use?{assembly:prompt(use)}:{}),...(comparison?{comparison}:{}),...(canAdopt&&proof?{installationEvidence}:{})};
   }
   async scan(scope:AISettingsScope){if(!this.scanning){this.scanning=(async()=>{const entries=await discoverAIEntries(this.config.configured),out:AIProvider[]=[];for(const entry of entries){const directory=join(this.config.root,'discovery',randomUUID());await mkdir(join(this.config.root,'discovery'),{recursive:true,mode:0o700});out.push(await this.probe(entry.tool,entry.path,directory,this.config.disabledMcpServers));}for(const tool of additionalPrograms)if(!entries.some(e=>e.tool===tool))out.push({id:'missing-'+tool,tool,path:'',installed:false,version:null,available:false,reason:'ai_program_not_installed',authentication:'unknown',models:[],observedAt:new Date().toISOString(),capabilities:{readonlyMessages:false,scopedTools:false,ownedControl:false,controlledReports:false,impactReports:false},evidence:''});this.db.prepare('INSERT INTO catalogs(observed,body) VALUES (?,?)').run(new Date().toISOString(),canonical(out));return out;})().finally(()=>{this.scanning=undefined;});}await this.scanning;return this.state(scope);}
   async change(scope:AISettingsScope,body:unknown){

@@ -6,7 +6,7 @@ import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject
 import {IssueImplementationControls} from './issue-implementation-controls.js';
 import {ProjectChat,repairPredecessorMatches,type ProjectChatScope,type SupplementGroup,type SupplementTarget,type SupplementTargets} from './project-chat.js';
 import {ProjectWork} from './project-work.js';
-import {sameSupplementEnvironment,withSupplementContext,type SupplementVerification} from './project-supplement-planning.js';
+import {sameSupplementEnvironment,withSupplementContext,type SupplementEnvironmentReview,type SupplementVerification} from './project-supplement-planning.js';
 import type {SupplementReviewInput} from './project-supplement-review.js';
 import {ProjectWorkOwner,workOwnerPage} from './project-work-owner.js';
 import {AISettings,validateAISettingsConfig,withAIPreferences,type AISettingsConfig,type AIPreferenceSnapshot} from './ai-settings.js';
@@ -369,7 +369,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       const work=await openProjectWork();
       controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
       controls.setWorkIssue((source,basis,issue)=>work.implementationIssueBasis(scope,source,basis,issue));
-      controls.setSupplementReview((input,kind,verification)=>approvedSupplement(scope,input,kind,verification),(input,verification)=>work.supplementReviewState(input,verification));
+      controls.setSupplementReview((input,kind,verification)=>approvedSupplement(scope,input,kind,verification),
+        (input,verification)=>work.supplementReviewState(input,verification));
       controls.setEndedRepair(async(target,id,text,operation,onPublished,supplement)=>(await formalForSupplement(scope,target,id,text,operation,onPublished,supplement))?.endedRepair);
       await controls.includeGenerated(work.catalogs(scope,source));
       controls.markGeneratedCurrent(work.currentSources(scope));
@@ -429,6 +430,17 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   };
   const memberGroup=async(scope:ProjectChatScope,id:string)=>p.projectSecretary?
     (await openProjectChat()).supplementGroup(scope,id,true):null;
+  type SharedPlanning=Awaited<ReturnType<ProjectWork['sharedSupplementPlanning']>>;
+  const memberEnvironmentReview=(planning:SharedPlanning):SupplementEnvironmentReview|undefined=>
+    planning?.decision&&planning.historicalDecision?{kind:'member',previousDecision:planning.historicalDecision}:undefined;
+  const assertCoveredMemberEnvironment=async(scope:ProjectChatScope,planning:SharedPlanning,input:SupplementReviewInput,
+    verification?:SupplementVerification)=>{
+    if(!planning?.environmentReview)return;
+    const id=input.requestId.slice('supplement-'.length),member=planning.environmentReview.members.find(row=>row.id===id);
+    const current=verification??await (await openImplementation(scope,input.target.source)).supplementMemberVerification(input.target);
+    if(!member||input.H1!==member.head||canonical(member.verification)!==canonical(current))
+      throw new Error('project_shared_supplement_test_environment_changed');
+  };
   const approvedSupplement=async(scope:ProjectChatScope,input:SupplementReviewInput,executionKind:string,verification?:SupplementVerification)=>{
     const work=await openProjectWork(),group=await memberGroup(scope,input.requestId.slice('supplement-'.length));
     if(!group)return work.supplementReview(input,executionKind,undefined,verification);
@@ -438,6 +450,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     if(!planning?.decision)return null;
     if(verification&&(!planning.verification?.imageId||!verification.imageId||!sameSupplementEnvironment(verification,planning.verification)))
       throw new Error('project_shared_supplement_test_environment_changed');
+    await assertCoveredMemberEnvironment(scope,planning,input,verification);
     return work.supplementReview(input,executionKind,{kind:'member',decision:planning.decision},verification);
   };
   const sharedDeliveryView=async(scope:ProjectChatScope,receipt:string,H?:string,workId?:string)=>{
@@ -567,8 +580,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }else if(!ended&&('supersededBase' in repair||H!==repair.H1))throw new Error('formal_repair_supplement_current_base_required');
         }
         let prepared=await controls.supplementPlanningInput(target,id,text,published);
-        const work=await openProjectWork(),group=await memberGroup(scope,id),decision=group?(await work.sharedSupplementPlanning(group))?.decision:null;
+        const work=await openProjectWork(),group=await memberGroup(scope,id),planning=group?await work.sharedSupplementPlanning(group):null;
+        const decision=planning?.decision;
         if(group&&!decision)throw new Error('project_shared_supplement_review_required');
+        await assertCoveredMemberEnvironment(scope,planning,prepared.input,prepared.verification);
         if(decision)prepared=withSupplementContext(prepared,{kind:'member',decision});
         return work.reviewSupplement(scope,prepared,stillCurrent,async()=>{
           const current=await controls.supplementPlanningInput(target,id,text,published);
@@ -576,21 +591,56 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             throw new Error('project_supplement_test_environment_changed');
           if(decision){
             const latest=await memberGroup(scope,id);
-            if(!latest||canonical((await work.sharedSupplementPlanning(latest))?.decision)!==canonical(decision))
+            const currentPlanning=latest?await work.sharedSupplementPlanning(latest):null;
+            if(canonical(currentPlanning?.decision)!==canonical(decision))
               throw new Error('project_shared_supplement_binding_changed');
+            await assertCoveredMemberEnvironment(scope,currentPlanning,current.input,current.verification);
           }
           if(published){
             const proof=(await formalForSupplement(scope,target,id,text,published.operation))?.endedRepair;
             if(!proof||canonical(proof)!==canonical(published))throw new Error('formal_repair_supplement_current_base_required');
           }
-        },revise);
+        },revise,memberEnvironmentReview(planning));
       },group:{
-        async review(scope,saved,anchor,claim,check,revise){
+        async review(scope,saved,anchor,claim,check,checkUnclaimed,revise){
           const work=await openProjectWork(),previous=await work.sharedSupplementPlanning(saved);
           if(previous?.status?.state==='running'||previous?.decision)return {state:previous.status?.state??'returned'};
           const controls=await openImplementation(scope,anchor.target.source);
           const source=previous?.source;
           const prepared=await controls.supplementPlanningInput(anchor.target,saved.id,saved.text);
+          if(source&&previous?.historicalDecision){
+            const status=previous.status;
+            if(status.state==='returned'&&(!('reviewSha256' in status)||revise!==status.reviewSha256))
+              throw new Error('project_shared_supplement_original_review_required');
+            const readMembers=async(readOpinions=false)=>{
+              checkUnclaimed();
+              const members=await Promise.all(saved.members.map(async({target,id},index)=>{
+                const memberControls=await openImplementation(scope,target.source);
+                const member=await memberControls.supplementPlanningInput(target,id,saved.text);
+                const material=source.context?.kind==='shared'?source.context.material[index]:undefined;
+                if(!material||material.issue.number!==member.issue.number||material.issue.bodySha256!==member.issue.bodySha256||
+                   material.head&&material.head!==member.input.H1||!member.verification?.imageId||
+                   !sameSupplementEnvironment(member.verification,prepared.verification!))
+                  throw new Error('project_shared_supplement_test_environment_changed');
+                const repair=await formalForSupplement(scope,target,id,saved.text);
+                const opinion=readOpinions?await work.supplementReviewState(member.input,member.verification):null;
+                if(repair?.owned||repair?.delivered||repair?.adopted||opinion&&opinion.state!=='returned')
+                  throw new Error('project_shared_supplement_member_pending');
+                return {id,head:member.input.H1,verification:member.verification};
+              }));
+              checkUnclaimed();
+              return members;
+            };
+            const members=await readMembers(true);
+            if(canonical(source.input)!==canonical(prepared.input)||canonical(source.source)!==canonical(prepared.source)||
+               previous.environmentReview&&canonical(previous.environmentReview.members)!==canonical(members))
+              throw new Error('project_shared_supplement_binding_changed');
+            const checkMembers=async()=>{
+              if(canonical(await readMembers())!==canonical(members))
+                throw new Error('project_shared_supplement_test_environment_changed');
+            };
+            return work.reviewSupplement(scope,{...source,verification:prepared.verification},checkUnclaimed,checkMembers,revise,{kind:'shared',members});
+          }
           const checkEnvironments=async()=>{
             const selected=prepared.verification!;
             const environments=await Promise.all(saved.members.map(async({target})=>
@@ -610,8 +660,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         },
         async state(scope,group,receipts){
           const work=await openProjectWork(),planning=await work.sharedSupplementPlanning(group),decision=planning?.decision;
-          if(!decision)return {state:planning?.status?.state??'awaiting_shared_review',planning:planning?.status??null};
-          const value={state:'reviewed',decision:{requirement:decision.requirement,acceptance:decision.acceptance,sha256:decision.inputSha256,reviewRun:decision.reviewRun}};
+          const historical=planning?.historicalDecision;
+          const history=historical?{historicalDecision:{requirement:historical.requirement,acceptance:historical.acceptance,
+            sha256:historical.inputSha256,reviewRun:historical.reviewRun}}:{};
+          if(!decision)return {state:planning?.status?.state??'awaiting_shared_review',planning:planning?.status??null,...history};
+          const value={state:'reviewed',decision:{requirement:decision.requirement,acceptance:decision.acceptance,sha256:decision.inputSha256,reviewRun:decision.reviewRun},
+            ...(historical?{planning:planning.status}:{}),...history};
           if(receipts.length!==group.members.length||receipts.some(row=>!row.original.successful||row.original.sharedDecisionSha256!==decision.inputSha256))
             return value;
           try{
@@ -679,7 +733,11 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         json(res,200,await github.read(url));return;
       }
 
-      if (url.search&&!/^\/api\/judgment-feedback-report\/[a-z0-9-]{1,64}$/.test(url.pathname)) { json(res, 400, { error: 'query_not_supported' }); return; }
+      const workflowRead=req.method==='GET'&&/^\/api\/ai-settings\/workflow(?:\/([a-z_]+))?$/.exec(url.pathname);
+      if(url.search&&!/^\/api\/judgment-feedback-report\/[a-z0-9-]{1,64}$/.test(url.pathname)&&
+         !(workflowRead&&url.searchParams.size===1&&url.searchParams.has('checkRequestId'))){
+        json(res,400,{error:'query_not_supported'});return;
+      }
       const asset=assets.get(url.pathname);if(req.method==='GET'&&asset){reply(res,200,asset.type,asset.bytes);return;}
       if(!authorized(req)){json(res,401,{error:'viewer_key_required'});return;}
       // Stopping an already owned request is cleanup, not new investment. It
@@ -853,9 +911,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       }
       if(url.pathname.startsWith('/api/ai-settings')){
         if(!ai||!selection)throw new Error('ai_settings_not_configured');
-        const workflow=/^\/api\/ai-settings\/workflow(?:\/([a-z_]+))?$/.exec(url.pathname);
-        if(req.method==='GET'&&workflow){json(res,200,await ai.workflow(workflow[1],selection,workflow[1]==='engineering_owner'?
-          async(revision,digest)=>{await verifyProject(selection);return installedWorkflowProof(selection,revision,digest);}:undefined));return;}
+        if(workflowRead){json(res,200,await ai.workflow(workflowRead[1],selection,workflowRead[1]==='engineering_owner'?
+          async(revision,digest)=>{await verifyProject(selection);return installedWorkflowProof(selection,revision,digest);}:undefined,
+          url.searchParams.get('checkRequestId')??undefined));return;}
         const prompt=/^\/api\/ai-settings\/prompts\/([a-z_]+)$/.exec(url.pathname);if(req.method==='GET'&&prompt){json(res,200,await ai.prompt(prompt[1]!,selection));return;}
         if(req.method==='GET'&&url.pathname==='/api/ai-settings'){json(res,200,ai.state(selection));return;}
         if(req.method!=='POST'||!['/api/ai-settings/scan','/api/ai-settings/role','/api/ai-settings/workflow/check','/api/ai-settings/workflow/activate'].includes(url.pathname)){json(res,405,{error:'ai_settings_route_not_allowed'});return;}
