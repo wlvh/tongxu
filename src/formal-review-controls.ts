@@ -1,6 +1,6 @@
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {sameFormalPR,type FormalPRIdentity} from './formal-delivery-context.js';
-import {FormalWorkCriteriaChanged,formalWorkCriteria,type FormalCombinationBinding,type FormalCriteriaStaleness} from './project-work.js';
+import {FormalWorkCriteriaChanged,formalWorkCriteria,sharedCombinationEvidence,type FormalCombinationBinding,type FormalCriteriaStaleness} from './project-work.js';
 import {sourceTick} from './event-tick.js';
 import {prepareFormalCandidate,readFormalIssue} from './formal-candidate.js';
 import {mkdir,readdir} from 'node:fs/promises';
@@ -583,15 +583,19 @@ export class FormalReviewControls{
    }
    return {...frame,endedRepair:undefined,supersededBase:true,reason:'formal_repair_supplement_current_base_required'};
  }
- async workRepairInbox(target:SupplementTarget,receivedId?:string,text?:string,continuingOperation?:string,onPublished?:(location:PublishedHandoffLocation)=>void,supplement?:PublishedSupplementCheck,combining=false){
+ async workRepairInbox(target:SupplementTarget,receivedId?:string,text?:string,continuingOperation?:string,onPublished?:(location:PublishedHandoffLocation)=>void,supplement?:PublishedSupplementCheck,combining=false,memberIssue?:number){
   if(supplement&&(canonical(supplement.target)!==canonical(target)||supplement.requestId!=='supplement-'+receivedId||
      supplement.text!==text||supplement.ended.operation!==continuingOperation))
     throw new Error('formal_repair_inbox_binding_changed');
   for(const {entry,source} of this.entries){
+   if(memberIssue!==undefined&&entry.issue.number!==memberIssue)continue;
    const q=await QueueStore.open(source.store);
    try{
     const records=q.formalReviews();
-    const requests=records.forWorkTarget(entry.id,target).reverse();
+    // A review of the joint candidate consumes the member adoptions. It
+    // cannot itself be a prospective adoption for that same receipt.
+    const requests=records.forWorkTarget(entry.id,target).reverse().filter(s=>!receivedId||
+      !s.request.projectCombination?.shared?.group.members.some((member:Row)=>member.id===receivedId));
     const selected=continuingOperation?requests.findIndex(request=>request.operation===continuingOperation):0;
     if(selected<0)continue;
     if(continuingOperation&&canonical(requests[selected]?.request.projectWork?.target)!==canonical(target))continue;
@@ -889,6 +893,7 @@ export class FormalReviewControls{
    if(previousPeer)sourceEvidence={...(sourceEvidence as Row),previousFormalPeer:previousPeer};
    const integration=projectCombination?.integration;
    if(integration)sourceEvidence={...(sourceEvidence as Row),projectIntegration:{H:projectCombination.H,...integration}};
+   if(projectCombination?.shared)sourceEvidence={...(sourceEvidence as Row),projectSharedSupplement:sharedCombinationEvidence(projectCombination.shared)};
    const policies={reviewer:(await regular(config.prompts.reviewer)).toString(),fact:(await regular(config.prompts.fact)).toString(),impact:(await regular(config.prompts.impact)).toString()},prompts=await assemblePromptSet(policies,{reviewer:'reviewer',fact:'verifier_fact',impact:'verifier_impact'}),objects=fixed?.workspace??entry.objects;
    const material=await formalReviewMaterial({objects,candidate,issue:live.issue,adoptedScope,requiredPaths:entry.requiredPaths,
      contextPaths:[...new Set([...entry.contextPaths,...entry.repair.materialPaths])],

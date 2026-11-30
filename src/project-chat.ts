@@ -1,5 +1,5 @@
 import {DatabaseSync} from 'node:sqlite';
-import {renameSync} from 'node:fs';
+import {lstatSync,realpathSync,renameSync} from 'node:fs';
 import {writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -52,6 +52,22 @@ export type ProjectWorkRequest={origin:ProjectWorkOrigin;original:ProjectWorkLin
 export type ProjectWorkConsumer={options(scope:ProjectChatScope):Promise<Array<ProjectWorkTarget&{title:string}>>;coordinate(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest,checkpoint:(link?:ProjectWorkLink)=>void):Promise<ProjectWorkLink>;read(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row|null>;cancel(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row>;stop(scope:ProjectChatScope,target:ProjectWorkTarget,request:ProjectWorkRequest):Promise<Row>};
 type Active={promise:Promise<void>;session?:BoundedCodexSession;closePromise?:Promise<void>;stop:boolean;timedOut?:boolean};
 type ProjectChatIdentity={account:{id:number};repository:{id:number;nodeId:string}};
+
+function savedSupplementGroup(db:DatabaseSync,scope:ProjectChatIdentity,id:string,member=false){
+  const row=(member?db.prepare('SELECT g.* FROM task_supplement_members m JOIN task_supplement_groups g ON g.id=m.group_id WHERE m.member=?')
+    :db.prepare('SELECT * FROM task_supplement_groups WHERE id=?')).get(id) as Row|undefined;
+  if(!row?.coordination)return null;
+  if(!db.prepare('SELECT 1 FROM conversations WHERE id=? AND account=? AND repository=? AND node_id=?')
+    .get(row.conversation,scope.account.id,scope.repository.id,scope.repository.nodeId))throw new Error('project_chat_outside_project');
+  const {anchor}=JSON.parse(row.coordination);
+  const receipts=db.prepare(`SELECT s.id,s.target,s.compiled,s.cancelled FROM task_supplement_members m
+    JOIN task_supplements s ON s.id=m.member WHERE m.group_id=? AND s.conversation=? ORDER BY s.rowid`).all(row.id,row.conversation) as Row[];
+  const members=receipts.map(item=>({id:item.id as string,target:JSON.parse(item.target) as SupplementTarget}));
+  if(row.coordination!==canonical({anchor})||anchor!==null&&!members.some(item=>item.id===anchor)||
+     members.length<2||canonical(members.map(item=>canonical(item.target)).sort())!==row.targets)
+    throw new Error('project_shared_supplement_binding_changed');
+  return {group:{id:row.id,anchor,text:row.text,members} as SupplementGroup,receipts};
+}
 
 /** One durable conversation history. Existing task queues and native capture
  * contracts remain authoritative; opening or replaying a chat never sends. */
@@ -320,17 +336,25 @@ export class ProjectChat{
   }
   private supplementText(row:Row){return (row.original_text??row.text) as string;}
   supplementGroup(scope:ProjectChatScope,id:string,member=false):SupplementGroup|null{
-    const row=(member?this.db.prepare('SELECT g.* FROM task_supplement_members m JOIN task_supplement_groups g ON g.id=m.group_id WHERE m.member=?')
-      :this.db.prepare('SELECT * FROM task_supplement_groups WHERE id=?')).get(id) as Row|undefined;
-    if(!row?.coordination)return null;
-    this.conversationRow(scope,row.conversation);
-    const {anchor}=JSON.parse(row.coordination);
-    const members=this.supplementRows(row.conversation).filter(item=>item.original_id===row.id)
-      .map(item=>({id:item.id,target:JSON.parse(item.target) as SupplementTarget}));
-    if(row.coordination!==canonical({anchor})||anchor!==null&&!members.some(item=>item.id===anchor)||
-       members.length<2||canonical(members.map(item=>canonical(item.target)).sort())!==row.targets)
-      throw new Error('project_shared_supplement_binding_changed');
-    return {id:row.id,anchor,text:row.text,members};
+    return savedSupplementGroup(this.db,scope,id,member)?.group??null;
+  }
+  static sharedCombinationCheckpoint(root:string,scope:ProjectChatScope,group:SupplementGroup){
+    const path=join(root,'conversations.sqlite');
+    const read=()=>{
+      const st=lstatSync(path);
+      if(!st.isFile()||st.nlink!==1||st.size>64*1024*1024||realpathSync(path)!==path)
+        throw new Error('project_shared_supplement_binding_changed');
+      const db=new DatabaseSync(path,{readOnly:true});
+      try{
+        db.exec('BEGIN');
+        const original=savedSupplementGroup(db,scope,group.id);
+        if(!original||canonical(original.group)!==canonical(group)||original.receipts.some(row=>row.cancelled))
+          throw new Error('project_shared_supplement_binding_changed');
+        return canonical(original.receipts);
+      }finally{db.close();}
+    };
+    const expected=read();
+    return ()=>{if(read()!==expected)throw new Error('project_shared_supplement_binding_changed');};
   }
   sharedWorkReceipts(scope:ProjectChatScope,source:string,requestId:string){
     const rows=this.db.prepare(`SELECT g.id,g.conversation,s.id AS member,s.cancelled FROM task_supplements s
@@ -342,8 +366,8 @@ export class ProjectChat{
       .map(row=>({requestId:row.id,conversationId:row.conversation,memberId:row.member,cancelled:!!row.cancelled}));
   }
   private checkGroup(scope:ProjectChatScope,group:SupplementGroup){
-    if(!this.accepting||canonical(this.supplementGroup(scope,group.id))!==canonical(group)||
-       group.members.some(member=>(this.db.prepare('SELECT cancelled FROM task_supplements WHERE id=?').get(member.id) as Row).cancelled))
+    const saved=savedSupplementGroup(this.db,scope,group.id);
+    if(!this.accepting||!saved||canonical(saved.group)!==canonical(group)||saved.receipts.some(row=>row.cancelled))
       throw new Error('project_shared_supplement_binding_changed');
   }
   async reviewSupplementGroup(scope:ProjectChatScope,id:string,member:string,revise?:string){

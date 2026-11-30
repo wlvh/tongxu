@@ -198,6 +198,22 @@ test('delivery explanation sends the displayed combination commit, base and targ
   respond(p,0,{error:'project_work_integration_preview_changed'},503);await action;
 });
 
+test('either member page requests the same joint candidate and original receipt for explanation',async()=>{
+  const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),memberHead='c'.repeat(40),sharedRequestId=summary.conversationId;
+  const draft={...detail.draft,stage:'delivered',delivery:{status:'received',H:memberHead}};
+  const delivery={workId:'33333333-3333-4333-8333-333333333333',H,B,target:'release',T:'d'.repeat(40),criteria:{testPlanSha256:'e'.repeat(64)}};
+  const value={...detail,draft,resultStatus:{current:true},sharedRequests:[{requestId:sharedRequestId,conversationId:summary.conversationId,delivery}]};
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:draft.id,works:[summary],detail:value})+
+    ");view='project-work';renderProjectWork();render=()=>{};");
+  assert.equal(p.fetchCalls.length,0);
+  assert.ok(find(p.nodes.get('content'),'查看共同补充 '+sharedRequestId));
+  const explain=find(p.nodes.get('content'),'解读共同成果');assert.ok(explain);
+  const pending=explain.onclick();
+  assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+draft.id+'/explain');
+  assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H,B,target:'release',sharedRequestId});
+  respond(p,0,{error:'project_work_integration_preview_changed'},503);await pending;
+});
+
 test('ordinary combination opens only its target’s formal report and shows both seats’ structured evidence',async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),candidate={repository:'fixture/repo1',pr:7,H,B,target:'release'};
   p.run(await readFile(new URL('../../../web/workbench/formal-review.js',import.meta.url),'utf8'));

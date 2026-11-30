@@ -127,7 +127,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
   proposal.materialPaths.push(editorPath);
   proposal.protectedPaths.push(editorPath);
  }
- if(fault==='project-development'||adoptionBinding){
+ if(fault==='project-development'||adoptionBinding||sharedCase){
   await writeFile(join(f.objects,'src/AGENTS.md'),'Preserve the exact download boundary. This rule applies to this folder.\n');
   await writeFile(join(f.objects,'AGENTS.md'),'Explicit project fixture. Keep original reports and registered tests.\n');
   await writeFile(join(f.objects,'SOP.md'),'Verify behavior through the actual source.\n');
@@ -242,7 +242,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    if(correctionBoundary==='cold-stopped-fail')code=code.replace('stage=name;const serial=',
      "if(name==='tongxu_replace_file'&&context.originalReport)args.text='export function normalizeLabel(value){return value.trim() || \"Still wrong\";}\\n';stage=name;const serial=");
  }
- if(fault==='project-development')code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.technicalEvidence&&context.work){finish({candidateH:context.candidate.H,report:'Explicit fixture Tech Lead explanation: tested download retention, with review and publication still unobserved.'});return;}if(mode==='host-unavailable'&&turn===1)");
+ if(fault==='project-development'||sharedCase)code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.technicalEvidence&&context.work){finish({candidateH:context.candidate.H,report:'Explicit fixture Tech Lead explanation: tested download retention, with review and publication still unobserved.'});return;}if(mode==='host-unavailable'&&turn===1)");
  if(fault==='project-development'||adoptionBinding)code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.material?.issue&&context.reviewedInputSha256){const lookup=context.material.integration&&context.peer===null;finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:lookup?'REWORK_REQUIRED':'PASS',report:'Explicit fixture review of the exact acceptance material.',findings:[],coverageGaps:lookup?['source:src/caller.mjs']:[],ownerQuestions:[]});return;}if(m.params.outputSchema.properties.title){finish({candidateH:context.head,title:'Add download expiry',report:'Track the specified availability deadline for completed downloads.'});return;}if(context.draft&&context.issue){finish({candidateH:context.draft.head,report:'From Downloads, open a result before the deadline, at the deadline and afterward. Check that expired results are refused.'});return;}if(mode==='host-unavailable'&&turn===1)");
  if(fault==='project-development')code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'&&context.request?.continuation?.amendment){if(!context.validationDefinition?.supplement)throw Error('fixture_original_supplement_required');const amend=context.request.continuation.supplement.text,repaired=amend==='Also mark corrected downloads.',shared=amend==='Expose whether the report was queued before download.';if(!repaired&&!shared&&amend!=='Also add a retention deadline for the download.')throw Error('fixture_original_supplement_required');args.text+='\\nexport function downloadAvailableAt(createdAt,now){return now>=createdAt && now-createdAt'+(repaired||shared||context.request.issue.number!==202||context.originalReport?'<':'<=')+'86400000;}\\n';if(repaired||shared)args.text+='export const correctedDownload=true;\\n';if(shared)args.text+='export const reportQueued=true;\\n';}stage=name;const serial=");
  if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){", "const initialB=context.request?.issue?.number===202&&context.request.continuation?.supplement.text==='Also add a retention deadline for the download.'&&!context.originalReport;if(initialB&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(initialB&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The unchanged candidate failed the new download requirement.'});return;}if(stage==='tongxu_read_file'){");
@@ -378,7 +378,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  let failFinalRevisionRead:string|undefined;
  let holdFinalRevisionRead:{directory:string;entered:()=>void;release:Promise<void>}|undefined;
  let beforeCombinationIssueRead:(()=>Promise<void>)|undefined;
- let correctionIssueEdit='';
+ let correctionIssueEdit='',sharedMemberIssueEdit='';
  const repository={id:1,nodeId:'R_FIRST',full_name:'fixture/reception',description:'explicit first-use protocol fixture',private:false,archived:false,defaultBranchRef:{name:'main',target:{oid:H}},updated_at:new Date().toISOString()},account={id:101,login:'fixture'};
  const github:GitHubReaderFactory=async()=>({query:async(op,args)=>{
    if(op==='issue'&&args.number===202)await beforeCombinationIssueRead?.();
@@ -389,7 +389,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    if(op==='issue'&&args.number===204&&failFinalRevisionRead&&await exists(join(failFinalRevisionRead,'publish-intent.json'))&&!await exists(join(failFinalRevisionRead,'publish-dispatch.json'))){
      failFinalRevisionRead=undefined;return {status:503,headers:{},body:'{}',provenance:'gh-http-body'};
    }
-   const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+(args.number===201?correctionIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
+   const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+(args.number===201?correctionIssueEdit:args.number===202?sharedMemberIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
  const planPath=join(f.root,'first-use-plan.json');await writeFile(planPath,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'First use',goal:'Protocol end to end, not real user acceptance',sources:[],githubProjects:true,...(fault==='implementation-ai'||['workflow-default','project-new-file','project-new-file-unreviewed','project-development','project-development-failure'].includes(fault!)||projectReadonly||issuePeer?{aiSettings:{root:join(f.root,'ai-settings'),configured:issuePeer?[{tool:'kimi',path:issuePeer.binary}]:[{tool:'codex',path:f.config.codexExecutable}],disabledMcpServers:[]}}:{}),projectWork:{path:configPath,sha256:hash(await readFile(configPath))},projectSecretary:{root:join(f.root,'conversations'),codexExecutable:f.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:120000,billing:'existing_subscription_only',executionKind:'fixture'}}));
  const ownerURLs:string[]=[];const dependencies={githubReader:github,...(fault==='implementation-ai'?{aiProbe:async(tool:any,path:string,directory:string)=>({id:path===f.config.codexExecutable?'fixture-program':hash(path).slice(0,20),tool,path,version:'Explicit fixture',available:path===f.config.codexExecutable,reason:null,authentication:'subscription' as const,models:['fixture-astra','fixture-second','fixture-owner'].map(id=>({id,resolvedId:null,name:id,description:'Explicit model fixture',efforts:['max'],defaultEffort:'max',isDefault:id==='fixture-astra'})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:tool==='codex',ownedControl:true},evidence:directory})}:{}),...(issuePeer?{aiProbe:async(tool:any,path:string,directory:string)=>({
    id:hash(path),tool,path,version:'Explicit fixture',available:path===issuePeer.binary,reason:null,authentication:'subscription' as const,
@@ -1119,8 +1119,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    return;
  }
  if(sharedCase||supplementRevision){
-   const reopen=async()=>{
-     await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);
+   const reopen=async(override?:Parameters<typeof startWorkbench>[2])=>{
+     await app.close();app=await startWorkbench(planPath,undefined,{...dependencies,...override});url=new URL(app.url);
      headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');
    };
    const originalWork=async(issueNumber:number)=>{
@@ -1214,6 +1214,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    if('error' in c)throw c.error;
    assert.ok(c.work);assert.equal(c.work.done.execution.reports[0].tests.passed,true);
    assert.deepEqual((await get(b.route)).value.sharedRequests.map((row:any)=>[row.requestId,row.conversationId]),[[id,conversationId]]);
+   for(const work of [a,b]){
+     const want=covered.supplements.find((row:any)=>row.target.source===work.target.source).original.coveringCandidate;
+     for(let i=0;i<100&&(await get(work.route)).value.draft.delivery?.H!==want;i++)await new Promise(resolve=>setTimeout(resolve,35));
+     assert.equal((await get(work.route)).value.draft.delivery.H,want);
+   }
+   repository.defaultBranchRef.name='fixture';
    await reopen();
    assert.equal((await group()).canVerify,true);
    const originalModel=await readFile(f.trace);
@@ -1234,6 +1240,108 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.deepEqual(verified.members.map((row:any)=>row.H),members);
    assert.deepEqual((await ask('verify-shared-supplement',{requestId:id})).value,result.value);
    assert.deepEqual(await readFile(f.trace),originalModel);
+   const {receive,reserve}=await import('../merge/formal-delivery-fixture.js');
+   const subject={workspace:checkout,H:result.value.H,B:H,issue:a.done.draft.issue};
+   const formal=await formalFixture(t,'pass',false,false,subject);
+   const formalRoute='/api/formal-review/'+formal.entry.id;
+   const candidates=formal.sources.map(source=>({...source,title:'Exact joint candidate review'}));
+   const plan=JSON.parse(await readFile(planPath,'utf8'));
+   plan.formalReview={path:formal.catalog,sha256:hash(await readFile(formal.catalog))};
+   const formalReader={formalSourceReader:async()=>formal.live};
+   const explain={H:subject.H,B:H,target:'fixture',sharedRequestId:id};
+   if(expected==='failed'){
+     plan.sources=candidates;
+     await writeFile(planPath,canonical(plan));await reopen(formalReader);
+     assert.equal((await group()).delivery,null);
+     const blocked=await post(formalRoute+'/prepare',{requestId:randomUUID()});
+     assert.equal(blocked.value.error,'project_shared_supplement_binding_changed');
+     assert.equal((await post(b.route+'/explain',explain)).status,503);
+     const unreviewed=await receive(formal);
+     await assert.rejects(unreviewed.run,/formal_delivery_review_required/);
+     assert.equal(await unreviewed.count(),0);
+     t.diagnostic(JSON.stringify({group:id,decision:decision.sha256,combination:subject.H,failedJointTest:true,receiverInputs:0}));
+     return;
+   }
+
+   const delivery=await formalFixture(t,'pass',false,false,subject);
+   const {sourceFixture}=await import('../events/source-fixture.js'),{sourceTick}=await import('../../src/event-tick.js');
+   const remote=await sourceFixture(t,repository.full_name,true);
+   await remote.change({H:subject.H,B:H,target:'fixture'});
+   delivery.q.events().configure(Buffer.from(canonical(remote.profile)));await sourceTick(delivery.store);
+   const authorization=(await reserve(delivery,'receive',delivery.item,delivery.owner.scope,[],false)).authorization;
+   const receiverSource='shared-reception',receiverEngagement='joint-receiver';
+   const template=join(delivery.root,'joint-receiver.json'),templateBytes=canonical({...JSON.parse(await readFile(join(delivery.root,'plan.json'),'utf8')),item:delivery.item});
+   await writeFile(template,templateBytes);
+   const receptions=join(delivery.root,'reception-controls.json'),receiverBytes=canonical({schemaVersion:1,kind:'tongxu-reception-controls',entries:[{
+     id:receiverEngagement,source:receiverSource,template:{path:template,sha256:hash(templateBytes)},authorization,budgets:[]}]});
+   await writeFile(receptions,receiverBytes);
+   plan.sources=[...candidates,{...delivery.sources[0]!,id:receiverSource,title:'Exact joint candidate reception'}];
+   plan.receptionControls={path:receptions,sha256:hash(receiverBytes)};
+   await writeFile(planPath,canonical(plan));await reopen(formalReader);
+   const receiveJoint=async()=>{
+     const expectedPacket=delivery.q.formalReviews().currentSource(delivery.item).packet;
+     const request=await post('/api/reception/'+receiverEngagement+'/start',{expectedPacket});
+     assert.equal(request.status,202,JSON.stringify(request.value));
+     for(let i=0;i<400;i++){
+       const response=await get('/api/state'),status=response.value.receptions?.find((item:any)=>item.id===receiverEngagement);
+       if(status&&!status.controllerActive)return status;
+       await new Promise(resolve=>setTimeout(resolve,50));
+     }
+     return assert.fail('joint reception did not finish');
+   };
+   const jointCount=async()=>(await readFile(join(delivery.root,'trace.txt'),'utf8')).trim().split('\n').filter(Boolean).length;
+   const pending=await receiveJoint();
+   assert.equal(pending.problem,'formal_delivery_review_required');assert.equal(await jointCount(),0);
+   const comb=(await group()).delivery;
+   assert.deepEqual([comb.workId,comb.H,comb.B,comb.target,comb.T],[a.work.requestId,subject.H,H,'fixture',result.value.T]);
+   const pages=await Promise.all([a,b].map(async work=>(await get(work.route)).value.sharedRequests.find((row:any)=>row.requestId===id).delivery));
+   assert.deepEqual(pages,[comb,comb]);
+   const reviewKey=randomUUID(),prepared=await post(formalRoute+'/prepare',{requestId:reviewKey,projectWorkId:comb.workId,expectedCandidate:comb.formalWork.candidate});
+   assert.equal(prepared.status,200,JSON.stringify(prepared.value));
+   const ordinary=await post(formalRoute+'/prepare',{requestId:reviewKey});
+   const operation=prepared.value.operation;
+   assert.equal(ordinary.value.operation,operation);
+   const request=formal.q.formalReviews().state(operation).request;
+   const shared=request.material.sourceEvidence.projectSharedSupplement;
+   assert.deepEqual([shared.receiptId,shared.decisionSha256,shared.members.map((row:any)=>row.H)],[id,decision.sha256,members]);
+   assert.equal(request.projectWorkTest.testPlanSha256,result.value.tests.testPlanSha256);
+   assert.deepEqual(shared.validation.tools,[{id:'shared-acceptance',status:'completed',successfulExit:true}]);
+   assert.equal((await post(formalRoute+'/start',{operation})).status,202);
+   const reportRoute=formalRoute.replace('/api/formal-review/','/api/formal-review-report/')+'/'+operation;
+   let reviewed;
+   for(let i=0;i<450;i++){
+     reviewed=(await get(reportRoute)).value;
+     if(!reviewed.controllerActive)break;
+     await new Promise(resolve=>setTimeout(resolve,50));
+   }
+   assert.equal(reviewed?.phase,'pass',JSON.stringify(reviewed?.detail));
+   const {checkFormalDelivery}=await import('../../src/formal-delivery.js');
+   const deliveryPacket=delivery.q.formalReviews().currentSource(delivery.item).packet;
+   const cold=await checkFormalDelivery(delivery.q,delivery.item,deliveryPacket,'fixture');
+   assert.ok(cold);cold.assertCurrent();
+   assert.deepEqual(cold.reference.sharedCombination?.adopted,shared);
+   try{
+     sharedMemberIssueEdit='\nChanged member requirements after the exact shared review.';
+     const stale=await receiveJoint();
+     assert.match(stale.problem,/implementation_issue_source_changed|project_shared_supplement_binding_changed/);
+     assert.equal(await jointCount(),0);
+   }finally{sharedMemberIssueEdit='';}
+   const accepted=await receiveJoint();assert.equal(accepted.verdict,'ACCEPT_WITHIN_SCOPE',JSON.stringify(accepted));
+   const native=delivery.q.receiverState(accepted.operation),wire=JSON.parse(native.input.toString());
+   assert.equal(wire.data.formalReview.sharedCombination.H,subject.H);
+   assert.equal(wire.data.formalReview.sharedCombination.tree,result.value.T);
+   assert.deepEqual(wire.data.formalReview.sharedCombination.adopted,shared);
+   assert.equal(await jointCount(),1);
+   assert.equal((await post(b.route+'/explain',explain)).status,202);
+   const explained=await until(v=>v.sharedSupplements?.[0]?.delivery?.explanation?.state==='returned');
+   const output=explained.sharedSupplements[0].delivery.explanation;
+   assert.equal(output.H,subject.H);
+   const afterExplanation=await readFile(f.trace);
+   await reopen(formalReader);
+   assert.equal((await receiveJoint()).operation,accepted.operation);
+   assert.equal((await post(a.route+'/explain',explain)).value.sessionId,output.sessionId);
+   assert.equal(await jointCount(),1);assert.deepEqual(await readFile(f.trace),afterExplanation);
+   assert.equal((await get(c.work.route)).value.sharedRequests,undefined);
    t.diagnostic(JSON.stringify({group:id,decision:decision.sha256,members,combination:result.value.H,tree:result.value.T,outcome:expected}));
    return;
  }

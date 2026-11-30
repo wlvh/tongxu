@@ -16,7 +16,7 @@ type Material={
   candidate:Candidate;goal:string;workflowRevision:string;technicalEvidence:unknown;criteria?:WorkIntegrationCriteria;
 };
 type ExplanationTarget={issue:Pick<Material['issue'],'number'|'url'|'bodySha256'>;B?:string;target?:string;
-  criteria?:WorkIntegrationCriteria;directCriteria?:WorkIntegrationCriteria};
+  criteria?:WorkIntegrationCriteria;directCriteria?:WorkIntegrationCriteria;shared?:unknown};
 
 function explanationRequest(material:Material,boundOutput?:true){
   return {input:canonical(boundOutput?{...material,candidateH:material.candidate.H}:material),
@@ -44,6 +44,8 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
          evidence?.tested?.testPlanSha256!==expected.criteria.testPlanSha256||evidence.tested.passed!==true)
         throw new Error('project_delivery_explanation_capture_changed');
     }
+    if(expected?.shared&&canonical(material.technicalEvidence?.combination?.shared)!==canonical(expected.shared))
+      throw new Error('project_delivery_explanation_capture_changed');
     const direct=expected?.directCriteria??(material.criteria as WorkIntegrationCriteria|undefined);
     if(direct){
       const evidence=material.technicalEvidence,binding=evidence?.testCandidateBinding;

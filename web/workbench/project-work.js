@@ -9,7 +9,8 @@ async function projectWorkPost(path,body){const r=await workspaceFetch('/api/pro
 function projectWorkDetailRunning(d){
   const detail=d.detail;
   return detail?.draft&&detail.draft.id===d.selected&&
-    [detail.explanation,detail.issueReview,detail.issueRevision,detail.integrationReview].some(job=>job?.state==='running');
+    [detail.explanation,detail.issueReview,detail.issueRevision,detail.integrationReview,
+      ...(detail.sharedRequests||[]).map(receipt=>receipt.delivery?.explanation)].some(job=>job?.state==='running');
 }
 async function loadProjectWorks(detail=false){
   const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;
@@ -167,6 +168,33 @@ function renderProjectWork(){
       const open=el('button',(receipt.cancelled?'已撤回的共同补充 ':'查看共同补充 ')+receipt.requestId,'outline');
       open.onclick=()=>chooseProjectConversation(receipt.conversationId);
       section.append(open);
+      const result=receipt.delivery;
+      if(!result)continue;
+      const shared=append(el('section',null,'collaboration'),el('h3','共同组合成果'),
+        el('p','受测提交 '+result.H+' · 目标 '+result.target+' '+result.B,'small'),
+        el('p','受测树 '+result.T+' · 登记计划 '+result.criteria.testPlanSha256,'small'));
+      if(result.formalWork){
+        shared.append(formalReviewPanel(result.formalWork.source,result.formalWork));
+        const candidate=result.formalWork.candidate;
+        const sources=new Set((state.receptions||[]).filter(entry=>{
+          const c=entry.candidate;
+          return c?.repository===candidate.repository&&c.pr===candidate.pr&&c.H===result.H&&c.B===result.B&&c.targetRef===result.target;
+        }).map(entry=>entry.source));
+        for(const task of state.tasks||[])if(sources.has(task.id)){
+          const reception=receptionPanel(task);
+          if(reception)shared.append(reception);
+        }
+      }
+      const explanation=result.explanation;
+      if(explanation?.state==='returned')shared.append(el('div',explanation.report,'chat-text'));
+      else if(explanation)shared.append(el('p',explanation.state==='running'?'正在解读共同成果。':'原解读结果待核。','small'));
+      else{
+        const explain=el('button','解读共同成果','outline');explain.disabled=d.pending;
+        explain.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/explain',
+          {H:result.H,B:result.B,target:result.target,sharedRequestId:receipt.requestId}));
+        shared.append(explain);
+      }
+      section.append(shared);
     }
     if(canReviewIssue){
       const source=el('a','打开 GitHub 上的 Issue 和验收计划');

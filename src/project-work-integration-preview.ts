@@ -19,7 +19,7 @@ type IntegrationPlan={workspace:string;candidate:ProjectContract['sourceCandidat
 
 // Capture the original requests, receipts and tool output around their full
 // read. The final transport gate can then detect replacements synchronously.
-export function integrationOriginals(directory:string,validated:boolean){
+export function integrationOriginals(directory:string,validated:boolean,include?:readonly string[]){
   const changed=()=>new Error('project_work_integration_review_evidence_changed');
   const read=(path:string,files:readonly string[]|null=null,depth=0):unknown=>{
     if(depth>20)throw changed();
@@ -30,7 +30,7 @@ export function integrationOriginals(directory:string,validated:boolean){
     const names=files??readdirSync(path).sort().filter(name=>!['worktree','candidate-checkout','work','.git'].includes(name));
     return [stat.ino.toString(),stat.dev.toString(),...names.map(name=>[name,read(join(path,name),null,depth+1)])];
   };
-  const names=['request.json','merge',...(validated?['validation']:[])];
+  const names=include??['request.json','merge','prefix-commit',...(validated?['validation']:[])];
   const original=canonical(read(directory,names));
   return ()=>{if(canonical(read(directory,names))!==original)throw changed();};
 }
@@ -178,7 +178,7 @@ async function readValidationTests(verification:string,{plan,binding,sealed}:Val
   return {kind:'unstarted' as const,name,admission:admission(name),reason};
 }
 
-export async function readWorkIntegrationValidation(directory:string,input:WorkIntegrationPreviewInput){
+export async function readWorkIntegrationValidation(directory:string,input:WorkIntegrationPreviewInput,onTested?:(project:ProjectContract)=>void){
   const verification=join(directory,'validation');
   if(!await exists(verification))return null;
   try{
@@ -189,6 +189,7 @@ export async function readWorkIntegrationValidation(directory:string,input:WorkI
     const setup=await readValidationSetup(directory,input,preview.tree,attempt.path);
     const tests=await readValidationTests(verification,setup);
     if(tests.kind==='unstarted')return {state:'not_started' as const,B:input.B,reason:tests.reason};
+    if(tests.hasReceipt&&tests.result.state==='tested')onTested?.(setup.plan.project);
     return tests.hasReceipt?tests.result:{...tests.result,state:'receipt_pending' as const,outcome:tests.result.state};
   }catch{return pending(input);}
 }

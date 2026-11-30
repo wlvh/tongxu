@@ -115,6 +115,10 @@ function appendSharedSupplement(host,group,receipts){
     else if(validation?.state==='git_failed')row.append(el('p','Git 未形成可验证的组合，请查看原记录。','github-error'));
     else if(validation?.state==='pending_or_unknown')row.append(el('p','原组合验证待核。','small'));
     else if(!group.canVerify)row.append(el('p',group.reason?chatError(group.reason):'等待各项工作采用并验证同一约定。','small'));
+    if(group.delivery){
+      const open=el('button','打开共同组合成果','outline');
+      open.onclick=()=>openProjectWork(null,group.delivery.workId);row.append(open);
+    }
     if(group.canVerify){
       const button=el('button',validation?.state==='receipt_pending'?'补记共同验收结果':'验证各项工作的共同场景','outline');
       button.onclick=()=>projectSupplementAction('verify-shared-supplement',{requestId:group.id});row.append(button);

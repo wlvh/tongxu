@@ -92,6 +92,16 @@ export class ProjectWorkStore{
     // These references locate the original receipts. They do not constitute a validation result.
     this.db.prepare('INSERT OR IGNORE INTO integration_refs VALUES (?,?,?,?)').run(hash(body),d.id,binding.H,body);
   }
+  sharedIntegrations(scope:ProjectChatScope,receipt:string,head?:string){
+    const rows=this.db.prepare(`SELECT r.body,r.sha256 FROM integration_refs r JOIN drafts d ON d.id=r.work
+      WHERE d.project=? AND json_extract(r.body,'$.shared.group.id')=? AND (? IS NULL OR r.head=?) LIMIT 33`)
+      .all(workProjectKey(scope),receipt,head??null,head??null);
+    if(rows.length>32)throw new Error('project_shared_supplement_history_limit');
+    return rows.map(row=>{
+      if(hash(row.body as string)!==row.sha256)throw new Error('project_shared_supplement_binding_changed');
+      return JSON.parse(row.body as string) as FormalCombinationBinding;
+    });
+  }
   deliveryCheckpoint(scope:ProjectChatScope,id:string){
     const project=workProjectKey(scope),read=(db:DatabaseSync)=>
       db.prepare('SELECT revision,body FROM drafts WHERE id=? AND project=?').get(id,project);

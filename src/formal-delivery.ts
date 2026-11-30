@@ -22,7 +22,8 @@ export async function checkFormalDelivery(q:QueueStore,item:string,packet:number
   const {reference,request}=review,{candidate,material}=request;
   const original=review.origin&&review.origin.store!==q.directory?await QueueStore.open(review.origin.store):q;
   try{
-    let profile,issue:ProjectIssue={...material.issue,title:''};
+    let profile,issue:ProjectIssue={...material.issue,title:'',defaultBranch:candidate.target,defaultHead:candidate.B};
+    let readMemberIssue:((number:number)=>Promise<ProjectIssue>)|undefined;
     try{profile=original.events().configuration();}
     catch(error){
       if(executionKind!=='fixture'||(error as Error).message!=='bounded_event_source_not_configured')throw error;
@@ -32,6 +33,8 @@ export async function checkFormalDelivery(q:QueueStore,item:string,packet:number
          (profile.executionKind==='fixture')!==(executionKind==='fixture'))
         throw new Error('formal_delivery_source_changed');
       const directory=join(q.directory,'formal-delivery-source-'+randomUUID());
+      const selected=profile;
+      readMemberIssue=async number=>({...await readFormalIssue(selected,candidate,number,join(directory,'issue-'+number+'-'+randomUUID())),title:''});
       await privateDirectory(directory,true);
       const source=await readEventSource(profile,candidate.pr,join(directory,'pr'));
       const live=source.result.candidate;
@@ -52,7 +55,7 @@ export async function checkFormalDelivery(q:QueueStore,item:string,packet:number
         if(!context?.projectWork||!source)throw new Error('formal_delivery_current_work_source_required');
         const {path,sha256}=context.catalog;
         const controls=await FormalReviewControls.load(path,sha256,[source],new Set([source.id]));
-        assertCurrent=await controls.deliveryWorkCheckpoint(original,reference.operation,storedDeliveryWork(context,request as FormalFrozenRequest,issue));
+        assertCurrent=await controls.deliveryWorkCheckpoint(original,reference.operation,storedDeliveryWork(context,request as FormalFrozenRequest,issue,undefined,readMemberIssue));
       }
     }
     // All database consumers compare this same reference again at their

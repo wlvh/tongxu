@@ -504,6 +504,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       // the receiving/merging decision, its scope, and separate grants.
       const proof=records.deliveryReview(selected,selected.packet,executionKind,[]);
       if(!proof||proof.request.entry!==source.entry)throw new Error('formal_delivery_review_required');
+      if(proof.request.projectCombination?.integration&&selected.tree!==current.tree)
+        throw new Error('project_work_integration_review_evidence_changed');
       assertOrdinaryFormalWork(ordinary,proof.request as FormalFrozenRequest);
       const originAuthority=new AuthorityRecords(other.db,fn=>fn(),id=>other.authorityItem(id)),
         deliveryAuthority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id)),
@@ -520,7 +522,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         sourceSha256:hash(canonical([source.store,selected.item,selected.packet,proof.reference.adoption]))},
         origin:{store:source.store,item:selected.item,context}};
     }catch(error){
-      if(error instanceof Error&&/^formal_delivery_[a-z_]+$/.test(error.message))throw error;
+      if(error instanceof Error&&(/^formal_delivery_[a-z_]+$/.test(error.message)||
+         error.message==='project_work_integration_review_evidence_changed'))throw error;
       throw new Error('formal_delivery_source_unavailable',{cause:error});
     }finally{if(other.db.isTransaction)other.db.exec('ROLLBACK');other.close();}
   }

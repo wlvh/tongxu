@@ -70,7 +70,9 @@ export type FormalCaptureGap={
     files:Record<string,{sha256:string;bytes:number}>}>;
 };
 export type FormalDeliveryReference={operation:string;requestSha256:string;terminalSha256:string;packet:number;
-  materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string;sourceSha256?:string};
+  materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string;sourceSha256?:string;
+  sharedCombination?:{H:string;B:string;target:string;tree:string;testedH:string;criteria:FormalCombinationBinding['criteria'];
+    adopted:ReturnType<typeof import('./project-work.js').sharedCombinationEvidence>}};
 export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;
   origin?:{store:string;item:string;context:import('./formal-delivery-context.js').FormalDeliveryContext}};
 export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;originStore?:string;assertCurrent:()=>void};
@@ -451,9 +453,12 @@ export class FormalReviews{
        primary.stage.materialSha256!==request.material.sha256||peer.stage.materialSha256!==request.material.sha256)throw blocked();
     const adoption=this.recordedRequirements(request,scope);
     if(this.authority.forScope(scope.id,{item,target:candidate.targetRef}).currentAdoption!==adoption)throw blocked();
+    const bound=request.projectCombination as FormalCombinationBinding|undefined;
+    const sharedCombination=bound?.shared&&bound.integration?{H:request.candidate.H,B:request.candidate.B,target:request.candidate.target,
+      tree:source.tree,testedH:bound.H,criteria:bound.criteria,adopted:request.material.sourceEvidence.projectSharedSupplement}:null;
     return {request,reference:{operation:newest.object,requestSha256:original.registration.requestSha256,
       terminalSha256:hash(canonical(result)),packet,materialSha256:request.material.sha256,requirementsSha256:request.candidate.requirementsSha256,
-      adoption,workflowRevision:workflow.revision,workflowPackageSha256:workflow.packageSha256}};
+      adoption,workflowRevision:workflow.revision,workflowPackageSha256:workflow.packageSha256,...(sharedCombination?{sharedCombination}:{})}};
   }
   assertHistoricalWorkAuthority(id:string,authorization:string){
     const {registration,request}=this.fixed(id);

@@ -8,6 +8,8 @@ import type {FormalCombinationBinding} from './project-work.js';
 import {ProjectWorkStore,type ProjectIssue} from './project-work-store.js';
 import type {ProjectChatScope} from './project-chat.js';
 import {QueueStore} from './queue-store.js';
+import {FormalReviewControls} from './formal-review-controls.js';
+import type {FormalDeliveryContext} from './formal-delivery-context.js';
 
 type WorkAssociation={work:FormalProjectWork;version:number;workflowRevision?:string;current:boolean;linked:boolean;combinations:FormalCombinationBinding[]};
 
@@ -22,7 +24,8 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
  const matches:WorkAssociation[]=[];
  for(const {account,repositoryId,nodeId,draft,combinations} of drafts)for(const version of [draft,...draft.prior??[]]){
   const refs=combinations.filter(binding=>binding.version===version.version);
-  const candidateHead=version.delivery?.H===candidate.H||refs.length>0;
+  const workHead=version.delivery?.H===candidate.H;
+  const candidateHead=workHead||refs.length>0;
   if(!version.catalog||!version.source){
    if(candidateHead)throw new Error('formal_original_project_work_changed');
    continue;
@@ -48,8 +51,12 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
    throw new Error('formal_original_project_work_changed');
   const workflowRevision=workflow?.executionContract==='coding-loop-v2'?workflow.revision:undefined;
   if(workflowRevision!==version.preparation?.workflowPrompt?.revision)throw new Error('formal_original_project_work_changed');
+  const registered=refs.some(ref=>ref.source.repository.toLowerCase()===candidate.repository.toLowerCase()&&
+    ref.source.B===candidate.B&&ref.source.target===candidate.target);
+  // A validated combination can advance the PR already linked to the work.
+  // Contradictory links to this same new commit still require resolution.
   const current=version===draft&&!draft.stopRequested&&!original.stopped&&version.delivery?.status==='received'&&
-    (linked?exact.length>0:!links.some(link=>link.H===candidate.H));
+    (workHead||registered)&&(exact.length>0||(!linked||registered)&&!links.some(link=>link.H===candidate.H));
   matches.push({work:{id:draft.id,account,repository:repositoryId,nodeId,target},version:version.version,workflowRevision,current,linked,combinations:refs});
  }
  const linked=matches.filter(match=>match.linked),selected=linked.length?linked:matches;
@@ -72,27 +79,44 @@ export function assertOrdinaryFormalWork(ordinary:WorkAssociation|null,request?:
 /** The work reference is taken from the original formal request and the
  * settings stored by the operator. A merge command supplies no work paths. */
 export function storedDeliveryWork(
-  configuration:{projectWork?:FixedDeliveryFile;implementation?:FixedDeliveryFile},
-  request:FormalFrozenRequest,issue:ProjectIssue,scopeProvider?:(scope:ProjectChatScope)=>Promise<ProjectChatScope>
+  configuration:Pick<FormalDeliveryContext,'projectWork'|'implementation'>&Partial<Pick<FormalDeliveryContext,'plan'|'catalog'|'sources'>>,
+  request:FormalFrozenRequest,issue:ProjectIssue,scopeProvider?:(scope:ProjectChatScope)=>Promise<ProjectChatScope>,
+  readMemberIssue?:(number:number)=>Promise<ProjectIssue>
 ){
  const use=async<T>(repository:string,read:(work:ProjectWork,scope:ProjectChatScope,target:FormalProjectWork)=>Promise<T>)=>{
   const target=request.projectWork;
   if(!configuration.projectWork||!target)throw new Error('formal_delivery_current_work_source_required');
+  const shared=request.projectCombination?.shared,plan=shared&&configuration.plan?JSON.parse(assertFormalDeliveryFile(configuration.plan).toString()):null;
+  if(shared&&(!plan?.projectSecretary||typeof plan.projectSecretary.root!=='string'||!configuration.catalog||!configuration.sources))
+    throw new Error('formal_delivery_current_work_source_required');
   let currentIssue=issue;
+  let members:ReturnType<ProjectWork['storedSharedMembers']>=[];
   const reader=async(number:number)=>{
-    if(number!==issue.number)throw new Error('formal_delivery_requirements_changed');
-    return currentIssue;
+    if(number===issue.number)return currentIssue;
+    const member=members.find(value=>value.issue.number===number)?.issue;
+    if(member&&readMemberIssue)return readMemberIssue(number);
+    if(member&&request.executionKind==='fixture')return member;
+    throw new Error('formal_delivery_requirements_changed');
   };
   let work:ProjectWork,controls:IssueImplementationControls|undefined;
   const openControls=async(scope:ProjectChatScope)=>{
     if(!controls){
       const ref=configuration.implementation??work.emptyCatalogReference();
       controls=await IssueImplementationControls.load(ref.path,ref.sha256,scope.repository.fullName,reader,async()=>{});
-      await controls.includeGenerated([work.storedDeliveryCatalog(scope,target.id)]);
+      await controls.includeGenerated(shared?members.map(({catalog})=>catalog):[work.storedDeliveryCatalog(scope,target.id)]);
     }
     return controls;
   };
-  work=await ProjectWork.open(configuration.projectWork,(_scope,number)=>reader(number),async()=>{},openControls,undefined,undefined,true);
+  let formal:FormalReviewControls|undefined;
+  const formalMember=shared?async(scope:ProjectChatScope,member:FormalProjectWork['target'],receipt:string,text:string,number:number)=>{
+    const catalog=configuration.catalog!,sources=configuration.sources!.filter(source=>source.repository.toLowerCase()===repository.toLowerCase());
+    formal??=await FormalReviewControls.load(catalog.path,catalog.sha256,sources,new Set(sources.map(source=>source.id)),undefined,undefined,
+      undefined,undefined,undefined,(binding,readTest,supplement)=>work.checkFormalCombination(scope,binding,readTest,supplement),
+      (...args)=>work.recoverFormalCombination(scope,...args));
+    return formal.workRepairInbox(member,receipt,text,undefined,undefined,undefined,true,number);
+  }:undefined;
+  work=await ProjectWork.open(configuration.projectWork,(_scope,number)=>reader(number),async()=>{},openControls,undefined,undefined,true,
+    shared?{root:plan.projectSecretary.root,formalMember}:undefined);
   try{
     const saved=work.storedDeliveryScope(target,repository);
     const scope=scopeProvider?await scopeProvider(saved):saved;
@@ -100,6 +124,7 @@ export function storedDeliveryWork(
        scope.repository.nodeId!==saved.repository.nodeId||scope.repository.fullName!==saved.repository.fullName)
       throw new Error('formal_original_project_work_changed');
     if(scopeProvider)currentIssue={...issue,defaultBranch:scope.repository.defaultBranch,defaultHead:scope.repository.defaultHead};
+    if(shared)members=work.storedSharedMembers(scope,request.projectCombination!);
     return await read(work,scope,target);
   }finally{await work.drain();await controls?.drain();}
  };
