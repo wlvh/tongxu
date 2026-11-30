@@ -592,7 +592,7 @@ export class FormalReviewControls{
        throw new Error('formal_repair_supplement_evidence_missing');
      testPlans.push({path:verification.plan.project.testPlan,sha256:verification.plan.project.testPlanSha256});
    }else if(revisions.length)throw new Error('formal_repair_supplement_evidence_missing');
-   if(s.request.project.generatedDirectories.length||!original)throw new Error('formal_repair_supplement_evidence_missing');
+   if(!original)throw new Error('formal_repair_supplement_evidence_missing');
    return this.endedRepairSupplement(s,original,entry,source,{
      previousH:s.request.candidate.H,workspace:fix.workspace,reviewOperation:successor.operation,reviewMaterialSha256:material.sha256,requirementsSha256,
      publicationSha256:published.captureSha256,fixSha256:fix.recordSha256,testPlans,protectedPaths:s.request.project.protectedPaths,

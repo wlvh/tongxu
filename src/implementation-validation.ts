@@ -45,6 +45,10 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
   const stdoutOriginal={bytes:out.length,sha256:hash(out),previewTruncated:stdout.length>16000};
   const stderrOriginal={bytes:err.length,sha256:hash(err),previewTruncated:stderr.length>16000};
   const tool=fixed.plan.tools[i]!,ids=tool.expectedSampleIds??[];
+  const generated=plan.project.generatedDirectories.map((path:string,index:number)=>({path,source:join(directory,'generated-'+index),
+    writable:tool.writableOutputs?.includes(path)??false}));
+  if(generated.length&&(r.paths?.readOnlyWork!==true||canonical(r.paths.outputMounts)!==canonical(generated)))
+    throw new Error('implementation_validation_test_unknown');
   let sampleSet;
   if(ids.length){
    const resultPath=join(directory,'output',String(i),'result.json');

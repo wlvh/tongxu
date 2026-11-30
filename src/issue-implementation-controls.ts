@@ -57,7 +57,7 @@ const formalRequirements=(ended:EndedRepairSupplement)=>[ended.published!.contra
 function supplementReviewInput(repository:string,target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement):SupplementReviewInput{
   return {repository,target,H1,requestId,text,...(ended?.published?{formalBase:hash(canonical(ended.published))}:{})};
 }
-type OrdinaryTestSource=Pick<ProjectRequest,'testPlan'|'testPlanSha256'|'dependencyHash'>;
+type OrdinaryTestSource=Pick<ProjectRequest,'testPlan'|'testPlanSha256'|'dependencyHash'>&Partial<Pick<ProjectRequest,'generatedDirectories'>>;
 async function ordinaryTestPlan(original:OrdinaryTestSource){
   const registered=await regular(original.testPlan).catch(()=>{throw new Error('implementation_original_plan_changed');});
   if(hash(registered)!==original.testPlanSha256)throw new Error('implementation_original_plan_changed');
@@ -114,8 +114,14 @@ export async function supplementTestPlan(original:OrdinaryTestSource,amendment:R
     for(const tool of formalTools){
       const prior=tools.find(item=>item.id===tool.id);
       if(replacements.has(validationRef(tool)))throw new Error('formal_repair_supplement_test_still_required');
-      if(tool.writableOutputs?.length||prior&&canonical(prior)!==canonical(tool))throw new Error('formal_repair_supplement_test_config_changed');
-      if(!prior)tools.push(tool);
+      if(prior){
+        if(canonical(prior)!==canonical(tool))throw new Error('formal_repair_supplement_test_config_changed');
+        continue;
+      }
+      if(tool.writableOutputs?.some((output:string)=>!original.generatedDirectories?.includes(output)||
+         tools.some(existing=>existing.writableOutputs?.includes(output))))
+        throw new Error('formal_repair_supplement_test_config_changed');
+      tools.push(tool);
     }
   }
   const executor=ordinarySupplementExecutor(ordinaryConfig,published);

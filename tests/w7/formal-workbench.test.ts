@@ -3390,13 +3390,15 @@ test('direct PR preserves the dual result on its original criteria and freezes t
 });
 
 for(const scenario of ['both','same-issue-regression','replacement','shared replacement','shared same mount','shared different mount fails','shared independent fails','supplement fails',
- 'interrupted success','interrupted emergency success','interrupted independent failure','interrupted ordinary failure','interrupted supplement failure'] as const)test('formal repair runs the independent and adopted work plans on its own tree '+scenario,async t=>{
+ 'shared registered build','interrupted success','interrupted emergency success','interrupted independent failure','interrupted ordinary failure','interrupted supplement failure'] as const)test('formal repair runs the independent and adopted work plans on its own tree '+scenario,
+ {skip:scenario==='shared registered build'&&!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const configured:DockerConfig|undefined=process.env.TONGXU_TEST_DOCKER_CONFIG?
    JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')):undefined;
  const interrupted=scenario.startsWith('interrupted '),emergency=scenario==='interrupted emergency success',completed=scenario==='interrupted success'||emergency;
  const checkLiveWriter=completed&&!emergency;
  const independentFails=scenario==='interrupted independent failure';
- const realDocker=interrupted||['both','same-issue-regression','shared independent fails','supplement fails'].includes(scenario);
+ const generated=scenario==='shared registered build',generatedDirectories=generated?['dist']:[];
+ const realDocker=interrupted||generated||['both','same-issue-regression','shared independent fails','supplement fails'].includes(scenario);
  const docker=realDocker&&configured?{config:configured}:await dockerProtocolFixture(t,configured?.endpoint);
  const {f,peer}=await dualPrograms(t,'fix',docker.config,undefined,independentFails);
  const candidate=f.live.candidate,formalPlan=JSON.parse(await readFile(f.entry.repair.testPlan,'utf8'));
@@ -3417,7 +3419,9 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
      "import {value} from './sample.js';if(![1,2,4].includes(value))process.exit(9);":passes&&!replaces?
      "import {value} from './sample.js';if(value!==4)process.exit(9);":
      "import {value} from './sample.js';if(value!==1)process.exit(7);"],timeoutMs:2000},
-   {id:'supplement-current',argv:[docker.config.node,'--input-type=module','--eval',differentMountFailure?
+   ...(generated?[{id:'build',argv:[docker.config.node,'--input-type=module','--eval',"import{writeFileSync}from'node:fs';import{value}from'./sample.js';writeFileSync('dist/value.txt',String(value));"],timeoutMs:30000,writableOutputs:['dist']}]:[]),
+   {id:'supplement-current',argv:[docker.config.node,'--input-type=module','--eval',generated?
+     "import{readFileSync}from'node:fs';import{value}from'./sample.js';if(readFileSync('dist/value.txt','utf8')!==String(value))process.exit(6);":differentMountFailure?
      "import { value } from './sample.js';import { existsSync } from 'node:fs';if(value===4&&!existsSync('.git'))process.exit(7);":
      "console.log('current supplement executed')"],timeoutMs:2000}
  ];
@@ -3427,11 +3431,12 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    const catalog=JSON.parse(await readFile(f.catalog,'utf8'));
    await writeFile(f.entry.repair.testPlan,bytes);
    catalog.entries[0].repair.testPlanSha256=testPlanSha256;
-   if(sameMount){
+   if(sameMount||generated){
      const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],actions:['implement','test'],
        projectFiles:true,paths:[],targets:[],resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
      catalog.entries[0].authorization.implement=catalog.entries[0].authorization.test=grant.sha;
      catalog.entries[0].repair.allowedPaths=[];
+     catalog.entries[0].repair.generatedDirectories=generatedDirectories;
    }
    await writeFile(f.catalog,canonical(catalog));
  }
@@ -3454,7 +3459,7 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    async()=>f.live,async()=>{},undefined,()=>snapshot,replaces?async(_work,operation)=>operation.endsWith('/after-repair')?[]:
      [{requestId,originalRequestId:requestId,text:revision.requirement,receivedAt:new Date().toISOString(),revision}]:undefined,async (actual,readTest)=>{
      assert.deepEqual(actual,binding);
-     return Object.assign(()=>{},readTest?{test:{testPlan,testPlanSha256,dependencyHash:null}}:{});
+     return Object.assign(()=>{},readTest?{test:{testPlan,testPlanSha256,dependencyHash:null,...(generated?{generatedDirectories}:{})}}:{});
    });
  f.controls=await openSource();
  const action=await f.controls.prepare(f.entry.id,'joined-formal-fix',undefined,true,candidate,replaces?projectWork:undefined,binding);
@@ -3543,7 +3548,9 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    assert.equal(processState(writer),'ended');
    t.diagnostic('The original formal repair controller exited before the cold HTTP close.');
  }else await f.controls.begin(f.entry.id,action.operation);
- let final=await ended(f,action.operation);
+ // The generated-output scenario runs separate full Git/Docker validations
+ // for the independent, ordinary and supplemental plans before closing.
+ let final=await ended(f,action.operation,generated?180000:undefined);
  crash?.mock.restore();
  if(interrupted){
    const {validation,fix}=JSON.parse(await readFile(boundaryPath!,'utf8'));
@@ -3736,17 +3743,39 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    await f.controls.advance(true,f.entry.id);
    const successor=f.q.formalReviews().forEntry(f.entry.id).find(s=>s.request.previousOperation===action.operation);
    assert.ok(successor);
-   assert.equal((await ended(f,successor.operation)).phase,'pass');
+   assert.equal((await ended(f,successor.operation,generated?180000:undefined)).phase,'pass');
    const handoff=(await f.controls.workRepairInbox(target,randomUUID(),'Read the current formal handoff for this supplement'))?.endedRepair?.published;
    assert.ok(handoff);
    const next={...revision,inputSha256:hash('later ordinary amendment'),validation:{description:'Later test',script:'void 0'}};
-   const continued=JSON.parse(await supplementTestPlan({testPlan,testPlanSha256},next,handoff));
+   const registered={testPlan,testPlanSha256,generatedDirectories};
+   const continued=JSON.parse(await supplementTestPlan(registered,next,handoff));
    assert.equal(continued.tools.filter((tool:any)=>tool.id==='work-acceptance').length,1);
    assert.ok(continued.tools.some((tool:any)=>canonical(tool)===canonical(tools[0])));
-   assert.equal(continued.tools.length,4);
+   assert.equal(continued.tools.length,tools.length+2);
    // A subsequent attempt to remove a still-required independent obligation remains blocked.
-   await assert.rejects(supplementTestPlan({testPlan,testPlanSha256},revision,handoff,handoff.testPlans),
+   await assert.rejects(supplementTestPlan(registered,revision,handoff,handoff.testPlans),
      /formal_repair_supplement_test_still_required/);
+   if(generated){
+     const oldPlan=handoff.testPlans[0]!,planBytes=await readFile(oldPlan.path),altered=JSON.parse(planBytes.toString());
+     const conflictPlan=join(f.root,'wrong-build-plan.json');
+     for(const changer of [(p:any)=>p.tools.find((tool:any)=>tool.id==='build').writableOutputs=['unregistered'],
+       (p:any)=>p.executor.endpoint='unix:///different-engine.sock']){
+       const bad=structuredClone(altered);changer(bad);
+       const bytes=canonical(bad);await writeFile(conflictPlan,bytes);
+       await assert.rejects(supplementTestPlan(registered,next,{...handoff,testPlans:[{path:conflictPlan,sha256:hash(bytes)}]}),
+         /formal_repair_supplement_test_config_changed/);
+     }
+     const {testProject}=await import('../../src/project-repair.js');
+     const continuation=join(f.root,'ordinary-handoff-tests.json'),bytes=canonical(continued),directory=join(f.root,'ordinary-handoff-verification');
+     await writeFile(continuation,bytes);
+     const checked=await testProject(fix.workspace,directory,{...proof.plan.project,testPlan:continuation,testPlanSha256:hash(bytes)});
+     assert.equal(checked.passed,true,JSON.stringify(checked));
+     assert.equal(continued.tools.filter((tool:any)=>tool.id==='build').length,1);
+     const mount=async(id:string)=>JSON.parse(await readFile(join(directory,'tool-'+continued.tools.findIndex((tool:any)=>tool.id===id),'execution.json'),'utf8')).paths.outputMounts;
+     assert.deepEqual((await mount('build')).map(({path,writable}:any)=>[path,writable]),[['dist',true]]);
+     assert.deepEqual((await mount('supplement-current')).map(({path,writable}:any)=>[path,writable]),[['dist',false]]);
+     t.diagnostic(JSON.stringify({H2:fix.H1,ordinaryImage:continued.executor.image,testedTree:checked.T,buildSteps:1,localProtocolReviewOnly:true}));
+   }
    return;
  }
  assert.equal(fix.tested.testPlanSha256,hash(canonical(formalPlan)));
