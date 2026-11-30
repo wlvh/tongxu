@@ -709,9 +709,10 @@ for(const split of [false,true])test('a reviewed member cannot authorize recepti
   assert.equal(f.q.status().claims.length,0);
 });
 
-async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'separate'|'overwrite'|'disjoint'|'disjoint-config'|'disjoint-behavior'='stacked',groupSources=false){
+async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'stacked-observed'|'stacked-parent-behavior'|'separate'|'overwrite'|'disjoint'|'disjoint-config'|'disjoint-behavior'='stacked',groupSources=false){
   const initial=await formalFixture(t),issueA=initial.live.issue;
-  const structured=change==='disjoint'||change==='disjoint-behavior';
+  const stacked=change.startsWith('stacked');
+  const structured=change==='disjoint'||change==='disjoint-behavior'||stacked&&change!=='stacked';
   const scopedBehavior:ScopeBody|undefined=structured?{
     goals:['Expose each independent reference through the catalog API.'],
     nonGoals:['No authorization for deployment or production mode changes.'],
@@ -743,7 +744,7 @@ export function catalog(){
     first=await formalFixture(t,'pass',false,false,{workspace:objects,H,B,issue:structured?
       {...issueA,body:'Expose the first reference through the catalog while preserving the disabled operating mode.'}:issueA,scopeBody:scopedBehavior});
     objects=first.entry.objects;
-    git('checkout','--detach',B);
+    if(!stacked)git('checkout','--detach',B);
   }
   const {B,H,repository,target}=first.live.candidate;
   if(change==='separate'){
@@ -782,7 +783,10 @@ export function catalog(){
   const commonCheck="const fs=require('node:fs'),assert=require('node:assert');if(fs.existsSync('second-feature.json')) assert.equal(JSON.parse(fs.readFileSync('second-feature.json')).enabled,true); for(const [file,text] of [['A notes.txt','First reviewed reference.\\n'],['B 说明.txt','Second reviewed reference.\\n']]) if(fs.existsSync(file)){assert.equal(fs.readFileSync(file,'utf8'),text);console.log(file)}";
   const catalogCheck=`const fs=require('node:fs');
 import('./sample.js').then(({catalog})=>{
-  const {mode,entries}=catalog();
+  const {entries,mode:catalogMode}=catalog();
+  const mode=${change==='stacked-parent-behavior'? `
+    (()=>{const [head,parent]=require('node:child_process').execFileSync('/usr/bin/git',['rev-list','--parents','-1','HEAD'],{encoding:'utf8'}).trim().split(' ');
+      return head===${JSON.stringify(B)}||parent===${JSON.stringify(B)}?'standard':'new-route';})()`:'catalogMode'};
   console.log('runtime='+mode);
   const samples=[['operating-mode',mode],['first-reference',entries[0]],['second-reference',entries[1]]]
     .map(([id,content])=>({id,content,status:'ok',identity:id,source:'catalog()',sideEffects:[]}));
@@ -793,7 +797,7 @@ import('./sample.js').then(({catalog})=>{
     ...(structured?{expectedSampleIds:['operating-mode','first-reference','second-reference']}: {})}],
     ...(structured?{compositionCoverage:{scopeBodySha256:first.owner.request.scopeBodySha256}}:{})});
   await writeFile(tests,registered);
-  const standalone=structured?await Promise.all([first,second].map(async (member,index)=>{
+  const standalone=structured||stacked?await Promise.all([first,second].map(async (member,index)=>{
     const output=join(member.root,'reviewed-standalone-verification'),snapshot=snapshots[index]!;
     const result=await verify({snapshots:[snapshot],objects,output,plan:tests});
     assert.equal(result.exit,0,JSON.stringify(result.report.gaps));
@@ -1280,6 +1284,50 @@ test('a new verified common Issue revision reuses the tested group but needs its
     previous:{operation:original.operation,issue:plan.issue.bodySha256},current:{operation:result.operation,issue:next.issue.bodySha256},
     inputs:await x.modelInputs()}));
   await loop.drain();
+});
+
+for(const changesBehavior of [false,true])test('same reviewed prefix trees '+(changesBehavior?'cannot carry a new registered behavior':'reuse matching registered behavior'),realCompositionDocker,async t=>{
+  const f=await orderedFormalReception(t,false,changesBehavior?'stacked-parent-behavior':'stacked-observed');
+  const originals=f.standalone.map(({report})=>report);
+  if(!changesBehavior){
+    const plan=JSON.parse(await readFile(f.tests,'utf8')),differentPlan=join(f.delivery.root,'changed-definition.json');
+    await writeFile(differentPlan,canonical({...plan,tools:plan.tools.map((tool:any)=>({...tool,timeoutMs:tool.timeoutMs+1000}))}));
+    const different=await f.makeComposition('changed-definition',f.snapshots,differentPlan);
+    assert.deepEqual(different.report.stages.slice(1).map(stage=>stage.tree),originals.map(report=>report.stages.at(-1)!.tree));
+    await assert.rejects(different.run,/formal_delivery_composition_review_required/);
+    const alternate=process.env.TONGXU_TEST_COMPOSITION_ALTERNATE_IMAGE;
+    if(alternate){
+      const runtimePlan=join(f.delivery.root,'changed-runtime.json');
+      await writeFile(runtimePlan,canonical({...plan,executor:{...plan.executor,image:alternate}}));
+      const other=await f.makeComposition('changed-runtime',f.snapshots,runtimePlan);
+      const image=async(output:string)=>JSON.parse(await readFile(join(output,'docker-runtime','connection.json'),'utf8')).imageId;
+      assert.notEqual(await image(other.verification),await image(f.standalone[1]!.output));
+      assert.deepEqual(other.report.stages.at(-1)!.tools[0]!.sampleSet,originals[1]!.stages.at(-1)!.tools[0]!.sampleSet);
+      await assert.rejects(other.run,/formal_delivery_composition_review_required/);
+      t.diagnostic(JSON.stringify({reviewedImage:await image(f.standalone[1]!.output),combinedImage:await image(other.verification)}));
+    }
+    assert.equal(await f.delivery.count(),0);
+  }
+  const group=await f.makeComposition('exact-tree',f.snapshots),final=group.report.stages.at(-1)!;
+  assert.deepEqual(originals.map(report=>report.stages.at(-1)!.tree),group.report.stages.slice(1).map(stage=>stage.tree));
+  assert.notEqual(final.head,f.H2);
+  assert.ok([group.report,...originals].every(report=>report.planHash===group.report.planHash&&report.stages.every(stage=>stage.tools.every(tool=>tool.exitCode===0))));
+  const mode=(stage:typeof final)=>stage.tools[0]!.sampleSet!.samples.find(sample=>sample.id==='operating-mode')!.content;
+  t.diagnostic(JSON.stringify({trees:group.report.stages.slice(1).map(stage=>stage.tree),standalone:originals.map(report=>mode(report.stages.at(-1)!)),
+    combined:group.report.stages.slice(1).map(mode),verification:group.packet.reportHash,plan:group.report.planHash}));
+  if(changesBehavior){
+    assert.deepEqual(originals.map(report=>mode(report.stages.at(-1)!)),['standard','standard']);
+    assert.equal(mode(final),'new-route');
+    await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+    assert.equal(await f.delivery.count(),0);
+  }else{
+    const received=await group.run();
+    assert.equal(received.status,'receiver_evaluated',JSON.stringify(received));
+    const state=f.delivery.q.receiverState(received.operation),wire=await readFile(join(state.receiver.directory,'claude','stdin.ndjson'));
+    assert.deepEqual(wire,state.input);
+    assert.equal(JSON.parse(wire.toString()).data.formalCompositionReview.reference.git.reuse,'exact-reviewed-trees');
+    assert.equal(await f.delivery.count(),1);
+  }
 });
 
 for(const split of [false,true])test('current ordered formal member reports reach actual composition reception in '+(split?'split queues':'one queue'),realCompositionDocker,async t=>{

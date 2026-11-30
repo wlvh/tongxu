@@ -5,7 +5,7 @@ import {registeredReceiverMetadata} from './receiver-metadata.js';
 import {FormalReviews,type FormalDeliveryCheckpoint,type FormalDeliveryReview} from './formal-review-store.js';
 import {compositionReviewReports,requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
 import {assertCompositionGit,compositionGitProof,compositionPrefixes,sameCompositionGit,type CompositionGitOriginal} from './composition-git.js';
-import {compositionObservations,reviewedCompositionCoverage,type CompositionObservations} from './composition-coverage.js';
+import {compositionObservations,compositionVerification,matchesReviewedPrefix,reviewedCompositionCoverage,type CompositionObservations} from './composition-coverage.js';
 import {readCompositionReviewOriginal} from './composition-review.js';
 import {compositionReviewSourcesSha,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewState} from './composition-review-contract.js';
 import {eventMaterialHash} from './event-source.js';
@@ -865,6 +865,9 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(git&&git.proof.reuse!=='exact-reviewed-trees'&&git.proof.reuse!=='independent-deltas')throw needed();
       const memberObservations:CompositionObservations[]=[];
       let coveredScope:ScopeBody|undefined,groupObservations:CompositionObservations|undefined;
+      const exact=git?.proof.reuse!=='independent-deltas';
+      const groupVerification=exact?compositionVerification(report,sha=>this.blob(sha)):undefined;
+      if(exact&&!groupVerification)throw needed();
       if(git?.proof.reuse==='independent-deltas'){
         const authority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id));
         const {currentScope}=authority.forScope(selected.context.scope.id,{item,target:composition.subject.targetRef});
@@ -898,11 +901,16 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         const memberReport=original.packetEvidence(original.packet(current.packet)).report;
         if((git?.proof.members[index]?.tree??prefixes[index+1]!.tree)!==proof.reports.tree||proof.request.material.mergeBase!==candidate.B||
            memberReport.dependencyHash!==report.dependencyHash)throw needed();
+        const registered=link&&JSON.parse(link.catalog.toString()).entries
+          .find((entry:Row)=>entry.id===link.source.entry&&entry.source===link.source.id)?.repair?.testPlanSha256;
+        if(link&&registered!==proof.request.project?.testPlanSha256)throw needed();
+        if(groupVerification){
+          const verified=compositionVerification(memberReport,sha=>original.blob(sha));
+          if(!verified||!matchesReviewedPrefix(groupVerification,verified,index))throw needed();
+        }
         if(coveredScope){
           if(!link)throw needed();
-          const registered=JSON.parse(link.catalog.toString()).entries
-            .find((entry:Row)=>entry.id===link.source.entry&&entry.source===link.source.id)?.repair?.testPlanSha256;
-          if(registered!==report.planHash||proof.request.project?.testPlanSha256!==registered||
+          if(registered!==report.planHash||
              proof.reports.scope.id!==selected.context.scope.id||proof.reports.scope.version!==selected.context.scope.version||
              canonical(proof.reports.scope.body)!==canonical(coveredScope))throw needed();
           const observed=original.memberCompositionObservations(current.item,current.packet,registered,coveredScope);
