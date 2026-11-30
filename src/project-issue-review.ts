@@ -16,6 +16,8 @@ import {registerReviewController,reviewAttempt,withProjectReviewLock} from './pr
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
 import type {IssueProposalAssociation} from './project-work-store.js';
+import type {Composition} from './composition.js';
+import type {CompositionGitProof} from './composition-git.js';
 
 export type IssueRevisionContext={previousBody:string;previousBodySha256:string;proposalSha256:string;correctness:FormalReview;minimality:FormalReview};
 export type ReviewMaterial={work:string;repository:string;issue:{number:number;body:string;bodySha256:string;url:string};goal:string;head:string;
@@ -24,15 +26,18 @@ export type ReviewMaterial={work:string;repository:string;issue:{number:number;b
   revision?:IssueRevisionContext;
   integration?:{previousWorkHead:string;originalBase:string;base:string;tree:string;target:string;diff:string;baseChanges:string;
     registeredTests:unknown;criteria?:WorkIntegrationCriteria;projectRules:Array<{path:string;text:string}>;affectedFiles:Array<{path:string;text:string}>;reviewPages?:ReviewPages};
+  orderedComposition?:{subject:Composition['subject'];git:CompositionGitProof;adoptedScope:unknown;sources:unknown};
   additionalSources?:Awaited<ReturnType<typeof readFormalSource>>[]};
-type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:AIRuntimeChoice;executionKind:'fixture'|'native_capture';verdictProtocol?:1;pageQueue?:ReviewPageQueue;integrationObjects?:string};
+type ReviewPeer=Pick<AIRuntimeChoice,'tool'|'executable'|'model'|'effort'>;
+type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:ReviewPeer;executionKind:'fixture'|'native_capture';verdictProtocol?:1;pageQueue?:ReviewPageQueue;integrationObjects?:string};
 export type IssueReviewApproval={sha256:string;assertCurrent:()=>void};
-const subject=(m:ReviewMaterial)=>({kind:'local-git' as const,repository:m.integration?'local/project-integration-review':'local/project-issue-review',pr:null,
+const subject=(m:ReviewMaterial)=>({kind:'local-git' as const,repository:m.orderedComposition?'local/ordered-composition-review':m.integration?'local/project-integration-review':'local/project-issue-review',pr:null,
   H:m.head,B:m.integration?.base??m.head,target:m.integration?.target??'issue-review'});
 const verdictProtocol={PASS:'Return PASS only with an empty coverageGaps and ownerQuestions array and zero priority 0 or 1 findings. Keep transferable nonblocking observations in priority 2 findings, if applicable.',
   REWORK_REQUIRED:'Use for any blocking defect or missing acceptance coverage.',OWNER_DECISION_REQUIRED:'Use for a decision that only the Owner can make. Include at least one concrete owner question.'};
 const envelope=(request:ReviewRequest,peer:unknown,material=request.material)=>{
   return canonical({material,reviewedInputSha256:hash(canonical(material)),peer,responseShape:formalReviewSchema,
+    ...(material.orderedComposition?{subjectInstruction:'Review the exact local tested composition, its complete delta, all ordered members and current requirements. The member PRs are source evidence. An independent group verdict must cover the effects of their combination.'}:{}),
     ...(request.verdictProtocol===1?{verdictProtocol}:{}),
     ...reviewPageProtocol(material.integration?.reviewPages,request.pageQueue),
     ...(request.integrationObjects&&!material.integration?.reviewPages?{sourceLookup:peer===null?
@@ -163,6 +168,8 @@ async function peerCapture(directory:string,request:ReviewRequest){
 function issueApprovalOriginals(directory:string,request:ReviewRequest){
   const common=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json','capture-failure.json'];
   const names=['request.json',
+    ...(request.material.orderedComposition?['integration-sources.json','review-controller.json','review-controller-ended.json',
+      'correctness-launch-intent.json','minimality-launch-intent.json','correctness/launch.json','correctness/process.json','minimality/process.json']:[]),
     ...[...common,'completed.json','binding.json','reconciled-tools.json','expected-requests.json','inputs.json','native-tool-transports.json'].map(name=>'correctness/'+name),
     ...[...common,'prompt-boundaries.ndjson','session.json','launch.json','selection.json',
       ...(request.executionKind==='native_capture'?['profile.json','profile-observed.json','kimi-home/config.toml',
@@ -223,7 +230,7 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
     const correctness=parse(gpt.turns[a]!.final!.text,reviewed),minimality=parse(kimi.turns[b]!.final,reviewed);
     const passed=correctness.verdict==='PASS'&&minimality.verdict==='PASS';
     const legacyPagedPass=passed&&!legacyCoverageComplete;
-    if(bindApproval&&approvalSha256&&passed&&!legacyPagedPass){
+    if(bindApproval&&approvalSha256&&(passed||material.orderedComposition)&&!legacyPagedPass){
       const assertCurrent=()=>{
         try{if(issueApprovalOriginals(directory,request)===approvalSha256)return;}catch{/* Evidence is no longer readable. */}
         throw new Error('project_issue_review_approval_pending');
@@ -275,7 +282,8 @@ export async function readCombinationReview(parent:string,material:ReviewMateria
   return {directory,review:fresh?{...fresh,historical:original}:original,canStartFresh:!fresh};
 }
 
-export async function runProjectIssueReview(directory:string,material:ReviewMaterial,peer:AIRuntimeChoice,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,integrationObjects?:string){
+type ReviewDispatchGate=<T>(seat:'correctness'|'impact',effect:()=>T)=>T;
+export async function runProjectIssueReview(directory:string,material:ReviewMaterial,peer:ReviewPeer,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,integrationObjects?:string,dispatch?:ReviewDispatchGate){
   if(peer.tool!=='kimi')throw new Error('project_issue_review_second_company_required');
   const source=await readCodingWorkflowRevision(material.workflowRevision),correctness=source.prompt(material.integration?'pr_review_correctness':'issue_review_completion'),
     minimality=source.prompt(material.integration?'pr_review_impact':'issue_review_minimality');
@@ -292,15 +300,17 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
     const attempt=original?await original.next():directory;
     if(!original)await privateDirectory(attempt,true);
     await writeFixed(join(attempt,'request.json'),canonical(request));
-    await runReviewAttempt(attempt,request,config,verify,admit,onSession,onPeer);
+    await runReviewAttempt(attempt,request,config,verify,admit,onSession,onPeer,dispatch);
   });
 }
 
 async function runReviewAttempt(directory:string,request:ReviewRequest,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,
-  onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void){
+  onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,dispatch?:ReviewDispatchGate){
   const {material,correctness,minimality,peer,integrationObjects}=request,candidate=subject(material);
   const controller=registerReviewController(directory,hash(canonical(request)));
   const beforeLaunch=(seat:'correctness'|'minimality')=>()=>{admit();controller.launch(seat);};
+  const send=dispatch?<T>(effect:()=>T)=>dispatch('correctness',effect):undefined;
+  const sendPeer=dispatch?<T>(effect:()=>T)=>dispatch('impact',effect):undefined;
   let gpt:BoundedCodexSession|undefined,kimi:ExtraCliSession|undefined;
   try{
     gpt=await BoundedCodexSession.start({
@@ -311,6 +321,7 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
       disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
       timeoutMs:config.timeoutMs,executionKind:request.executionKind,beforeTurn:verify,beforeSendSync:admit,
       beforeNativeLaunch:beforeLaunch('correctness'),
+      ...(send?{dispatchGate:send}:{}),
       ...(material.integration?.reviewPages?{formalMaterialPaging:true as const}:{})
     });
     onSession(gpt);
@@ -320,7 +331,7 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
     const check=(result:unknown)=>validateFormalReview(result,material.head,hash(canonical(material)));
     const initial=envelope(request,null);
     let a=check(await gpt.turn(initial,candidate,formalReviewSchema));
-    let b=parse((await kimi.prompt(initial,config.timeoutMs,admit,verify)).final,material);
+    let b=parse((await kimi.prompt(initial,config.timeoutMs,admit,verify,sendPeer)).final,material);
     const pages=material.integration?.reviewPages;
     if(pages){
       if(!integrationObjects)throw new Error('project_integration_review_sources_changed');
@@ -328,11 +339,11 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
       a=await continueReviewPages(integrationObjects,material.head,pages,a,async page=>
         check(await correctness.turn(integrationPageInput(request,page),candidate,formalReviewSchema)));
       b=await continueReviewPages(integrationObjects,material.head,pages,b,async page=>
-        parse((await impact.prompt(integrationPageInput(request,page),config.timeoutMs,admit,verify)).final,material));
+        parse((await impact.prompt(integrationPageInput(request,page),config.timeoutMs,admit,verify,sendPeer)).final,material));
     }
     const reviewed=integrationObjects&&!pages?await exchangeSources(directory,request,requestedPaths(a,b),true):material;
     validateFormalReview(await gpt.turn(envelope(request,b,reviewed),candidate,formalReviewSchema),reviewed.head,hash(canonical(reviewed)));
-    parse((await kimi.prompt(envelope(request,a,reviewed),config.timeoutMs,admit,verify)).final,reviewed);
+    parse((await kimi.prompt(envelope(request,a,reviewed),config.timeoutMs,admit,verify,sendPeer)).final,reviewed);
   }catch(error){
     const reason=error instanceof Error&&/^[a-z0-9_:,-]{1,160}$/.test(error.message)?error.message:'project_issue_review_capture_unknown';
     await writeFixed(join(directory,'review-diagnostic.json'),canonical({requestSha256:hash(canonical(request)),reason}));

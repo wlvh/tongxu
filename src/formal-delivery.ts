@@ -14,6 +14,7 @@ import type {ProjectIssue} from './project-work-store.js';
 import {QueueStore} from './queue-store.js';
 import {gitReadOnly} from './repair-workspace.js';
 import {assertCompositionGit} from './composition-git.js';
+import {checkOwnCompositionReview} from './composition-review.js';
 
 export type FormalDeliveryWorkCheck=(q:QueueStore,operation:string)=>Promise<()=>void>;
 
@@ -30,6 +31,10 @@ export async function checkFormalReception(q:QueueStore,item:string,packet:numbe
   const review=q.formalReceptionReview(item,packet,executionKind);
   if(!review)return null;
   if(!('composition' in review))return checkFormalReport(q,review,executionKind,checkWork);
+  if('own' in review){
+    const {record,result}=review.own,assertCurrent=await checkOwnCompositionReview(q,record,result);
+    return {composition:review.composition,reports:[result],issueVersions:[],originStores:compositionReviewStores(review),assertCurrent};
+  }
   const git=review.git;
   if(git)assertCompositionGit(git.original,git.subject);
   else await checkReviewedTrees(review,objects);
@@ -45,7 +50,7 @@ export async function checkFormalReception(q:QueueStore,item:string,packet:numbe
     }};
 }
 
-async function checkReviewedTrees(review:FormalCompositionReview,objects:string){
+async function checkReviewedTrees(review:Extract<FormalCompositionReview,{members:unknown}>,objects:string){
   const needed=()=>new Error('formal_delivery_composition_review_required');
   if(await realpath(objects)!==objects)throw needed();
   const readGit=async(args:string[])=>{

@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import test, {type TestContext} from 'node:test';
 import {renameSync} from 'node:fs';
 import {readFile,writeFile,rename} from 'node:fs/promises';
-import {execFileSync} from 'node:child_process';
+import {execFile,execFileSync} from 'node:child_process';
+import {promisify} from 'node:util';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {canonical} from '../../src/comparison.js';
+import type {CompositionReviewPlan} from '../../src/composition-review-contract.js';
+import {firstCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews} from '../../src/formal-review-store.js';
 import {MergeRecords} from '../../src/merge-store.js';
@@ -29,6 +32,7 @@ import {ended,formalFixture} from '../w5/formal-round-fixture.js';
 import {additionalFixture} from '../w7/additional-cli-fixture.js';
 import {sourceFixture} from '../events/source-fixture.js';
 import {sourceTick} from '../../src/event-tick.js';
+import {SourceTickLoop} from '../../src/event-loop.js';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
 import {merge,receive,reserve} from './formal-delivery-fixture.js';
 import {ProjectWorkStore} from '../../src/project-work-store.js';
@@ -702,7 +706,7 @@ for(const split of [false,true])test('a reviewed member cannot authorize recepti
   assert.equal(f.q.status().claims.length,0);
 });
 
-async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'separate'|'overwrite'|'disjoint'|'disjoint-config'='stacked'){
+async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'separate'|'overwrite'|'disjoint'|'disjoint-config'='stacked',groupSources=false){
   const initial=await formalFixture(t),issueA=initial.live.issue;
   let first=initial,objects=initial.entry.objects;
   const git=(...args:string[])=>execFileSync('/usr/bin/git',['-c','core.hooksPath=/dev/null','-C',objects,...args],{encoding:'utf8'});
@@ -734,14 +738,23 @@ async function orderedFormalReception(t:TestContext,split:boolean,change:'stacke
     sources:[{id:'second-pr',store:split?secondFixture.store:first.store,item:secondFixture.item}]};
   t.after(()=>second.controls.drain());
   const reports:[string,string][]=[['A correctness full original','A impact full original'],['B correctness full original','B impact full original']];
-  const remote=split?await sourceFixture(t,repository):null,originalBody='Original scoped member discussion';
+  const remote=split?await sourceFixture(t,repository):null,remoteB=groupSources?await sourceFixture(t,repository,true,2):null;
+  const originalBody='Original scoped member discussion';
   if(remote){
     const {issue}=first.live;
+    if(groupSources)remote.profile.pollIntervalMs=10000;
     await remote.change({H,B,target,body:originalBody,
       related:{[`repos/${repository}/issues/${issue.number}`]:{number:issue.number,body:issue.body,html_url:issue.url}}});
     first.q.events().configure(Buffer.from(canonical(remote.profile)));
   }
-  const reviewA=await dualReview(t,first,{reportTexts:reports[0]!,registeredSource:!!remote}),reviewB=await dualReview(t,second,{reportTexts:reports[1]!});
+  if(remoteB){
+    remoteB.profile.pollIntervalMs=10000;
+    await remoteB.change({H:H2,B,target,body:originalBody,
+      related:{[`repos/${repository}/issues/${issue.number}`]:{number:issue.number,body:issue.body,html_url:issue.url}}});
+    second.q.events().configure(Buffer.from(canonical(remoteB.profile)));
+  }
+  const reviewA=await dualReview(t,first,{reportTexts:reports[0]!,registeredSource:!!remote}),
+    reviewB=await dualReview(t,second,{reportTexts:reports[1]!,registeredSource:!!remoteB});
   assert.deepEqual([reviewA.phase,reviewB.phase],['pass','pass']);
   const delivery=split?await formalFixture(t,'pass',false,false,{workspace:objects,H:H2,B,pr:2,issue}):first;
   const scope=delivery.q.formalReviews().currentSource(delivery.item).context;
@@ -762,23 +775,24 @@ async function orderedFormalReception(t:TestContext,split:boolean,change:'stacke
   await writeFile(context,canonical(scope));
   await writeFile(tests,canonical({schemaVersion:2,executor,tools:[{id:'registered-combination-check',
     argv:[executor.node,'-e',"const fs=require('node:fs'),assert=require('node:assert');if(fs.existsSync('second-feature.json')) assert.equal(JSON.parse(fs.readFileSync('second-feature.json')).enabled,true); for(const [file,text] of [['A notes.txt','First reviewed reference.\\n'],['B 说明.txt','Second reviewed reference.\\n']]) if(fs.existsSync(file)){assert.equal(fs.readFileSync(file,'utf8'),text);console.log(file)}"],timeoutMs:15000}]}));
-  const makeComposition=async(label:string,ordered:string[])=>{
+  const makeComposition=async(label:string,ordered:string[],verificationPlan=tests)=>{
     const verification=join(delivery.root,label+'-verification');
-    const run=await verify({snapshots:ordered,objects,output:verification,plan:tests});
+    const run=await verify({snapshots:ordered,objects,output:verification,plan:verificationPlan});
     assert.equal(run.exit,0,JSON.stringify(run.report.gaps));
     const packet=await readPacket(ordered.at(-1)!,verification,context,ordered),composition=packet.summary.composition!;
     assert.equal(packet.summary.evidenceComplete,true);
     const importPlan=join(delivery.root,label+'-import.json');
     await writeFile(importPlan,canonical({schemaVersion:1,kind:'tongxu-composition-import',store:delivery.store,snapshots:ordered,verification,context}));
-    const {item}=JSON.parse(execFileSync(process.execPath,[fileURLToPath(new URL('../../src/composition-cli.js',import.meta.url)),'import','--plan',importPlan],{encoding:'utf8'}));
+    const {item,packet:packetId}=JSON.parse(execFileSync(process.execPath,[fileURLToPath(new URL('../../src/composition-cli.js',import.meta.url)),'import','--plan',importPlan],{encoding:'utf8'}));
     const {intent}=await reserve(delivery,'receive',item),path=join(delivery.root,label+'-receiver.json');
     const memberSources=composition.subject.members.map(m=>({index:m.index,manifestHash:m.manifestHash,sourcePaths:['sample.js']}));
     const receiver:ReceiverPlan={...JSON.parse(await readFile(join(delivery.root,'plan.json'),'utf8')),schemaVersion:2,objects,item,sourcePaths:[],
       memberSources,
       governance:{authorityIntent:intent,resourceRequests:[]}};
     await writeFile(path,canonical(receiver));
-    return {path,receiver,memberSources,packet,composition,report:run.report,verification,item,run:async()=>{
+    return {path,receiver,memberSources,packet,packetId,composition,report:run.report,verification,item,run:async()=>{
       if(remote)await sourceTick(first.store);
+      if(remoteB)await sourceTick(second.store);
       return receiverMain(['run','--plan',path]);
     }};
   };
@@ -789,7 +803,7 @@ async function orderedFormalReception(t:TestContext,split:boolean,change:'stacke
     execFileSync('/usr/bin/git',['-C',secondFixture.entry.objects,'fetch','--no-tags',objects,newer]);
     return secondFixture.packet({pr:2,H:newer,B,sourceAt:new Date().toISOString(),...(split?{}:{mirror:first.q})});
   };
-  return {first,second,delivery,reviewA,reviewB,reports,snapshots,makeComposition,advanceSecond,git,H2,remote,originalBody};
+  return {first,second,delivery,reviewA,reviewB,reports,snapshots,makeComposition,advanceSecond,git,H2,remote,remoteB,originalBody,tests};
 }
 
 const realCompositionDocker={skip:!process.env.TONGXU_TEST_DOCKER_CONFIG,timeout:240000};
@@ -836,6 +850,159 @@ test('a disjoint Git original unavailable at the final effect prevents all input
   assert.equal(result.reason,'formal_delivery_composition_objects_unavailable');
   assert.equal(result.newTaskSent,false);
   assert.equal(await f.delivery.count(),0);
+});
+
+async function ownCompositionReviewFixture(t:TestContext,ledger=false){
+  const f=await orderedFormalReception(t,true,'disjoint-config',true),group=await f.makeComposition('formal-group',f.snapshots);
+  const scopeIssue={number:74,body:'Review the integration effects of the separately built scopes on the exact combined tree.',url:`https://github.com/${f.first.live.candidate.repository}/issues/74`};
+  for(const remote of [f.remote!,f.remoteB!]){
+    const source=await remote.get();
+    await remote.change({related:{...source.related,[`repos/${f.first.live.candidate.repository}/issues/74`]:{...scopeIssue,html_url:scopeIssue.url}}});
+  }
+  await sourceTick(f.first.store);await sourceTick(f.second.store);
+  const code=await readFile(f.delivery.n.config.codexExecutable,'utf8'),correctness='Independent group correctness complete original';
+  await writeFile(f.delivery.n.config.codexExecutable,code.replace('context.candidate??=context.material.candidate;',
+    'context.candidate??={H:context.material.head};').replace('reviewedInputSha256:context.material.sha256','reviewedInputSha256:context.reviewedInputSha256')
+    .replace('Explicit synthetic complete formal review; no official model.',correctness));
+  const impact='Independent group impact complete original',peer=await additionalFixture(t,'kimi','complete'),marker="if(responseKind==='message')output={messageId:envelope.messageId,consumed:envelope.replyReferences,report:'Explicit '+tool+' fixture complete material report '+turn};";
+  const peerCode=await readFile(peer.binary,'utf8');assert.ok(peerCode.includes(marker));
+  await writeFile(peer.binary,peerCode.replace(marker,`if(responseKind==='message')output={candidateH:envelope.material.head,
+    reviewedInputSha256:envelope.reviewedInputSha256,verdict:${JSON.stringify(ledger?'REWORK_REQUIRED':'PASS')},
+    report:${JSON.stringify(impact)},findings:[],coverageGaps:${JSON.stringify(ledger?['Still need interface coverage']:[])},ownerQuestions:[]};`));
+  const resource=ledger?await ledgerFixture(t):null;
+  if(resource)f.delivery.q.resources().configure(Buffer.from(canonical(resource.profile)));
+  const plan:CompositionReviewPlan={schemaVersion:1,kind:'tongxu-ordered-composition-review',store:f.delivery.store,
+    item:group.item,packet:group.packetId,subjectSha256:group.composition.sha256,config:f.delivery.entry.config,
+    issue:{number:scopeIssue.number,bodySha256:hash(scopeIssue.body)},workflowRevision:firstCodingWorkflowRevision,
+    peer:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth'},
+    budgets:resource?[{ledgerId:resource.profile.ledgerId,resourceRef:resource.profile.resources[0]!.ref,unit:resource.profile.resources[0]!.unit,quantity:1}]:[]};
+  const path=join(f.delivery.root,'fixed-group-review.json'),cli=fileURLToPath(new URL('../../src/composition-cli.js',import.meta.url));
+  const run=async(action:string,input:unknown=plan)=>{
+    await writeFile(path,canonical(input));
+    const {stdout}=await promisify(execFile)(process.execPath,[cli,action,'--plan',path],{timeout:120000,maxBuffer:4*1024*1024});
+    return JSON.parse(stdout);
+  };
+  const modelInputs=async()=>({correctness:(await f.delivery.calls()).length,
+    impact:(await readFile(peer.trace,'utf8')).trim().split('\n').filter(line=>line&&JSON.parse(line).kind==='input').length,
+    receiver:await f.delivery.count()});
+  const refresh=async()=>{
+    const sources=[f.first.sources[0]!,f.second.sources[0]!],loop=await SourceTickLoop.load(sources.map((s,i)=>({source:s.id,
+      profileSha256:hash(canonical(i?f.remoteB!.profile:f.remote!.profile)),maxTicks:12})),sources);
+    loop.start();t.after(()=>loop.drain());return loop;
+  };
+  const authorize=async()=>{
+    const prepared=await run('review-prepare');
+    const grant=await f.delivery.owner.adopt({kind:'confirm_action',adoption:f.delivery.owner.scope.sha,performerRole:'background',
+      request:prepared.action,expiresAt:new Date(Date.now()+3600000).toISOString()});
+    plan.authorization=grant.sha;
+    return prepared;
+  };
+  return {f,group,plan,run,modelInputs,refresh,authorize,correctness,impact,resource};
+}
+
+test('the exact local material combination receives both independent formal reports before reception',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t),{f,group,plan}=x;
+  assert.notEqual(group.composition.subject.testedHead,f.H2);
+  await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  await assert.rejects(x.run('review'),/formal_composition_review_exact_authority_required/);
+  await assert.rejects(x.run('review',{...plan,peer:{...plan.peer,tool:'codex'}}),/formal_composition_review_plan_invalid/);
+  const prepared=await x.authorize();
+  assert.equal(prepared.subject.testedHead,group.composition.subject.testedHead);
+  assert.equal(prepared.action.candidate.subjectSha256,group.composition.sha256);
+  await f.remoteB!.change({body:'Concurrent change before the original review starts'});
+  try{await assert.rejects(x.run('review'),/formal_composition_review_member_source_changed/);}
+  finally{await f.remoteB!.change({body:f.originalBody});}
+  assert.deepEqual(await x.modelInputs(),{correctness:0,impact:0,receiver:0});
+  const loop=await x.refresh(),completed=await x.run('review');
+  await loop.drain();
+  assert.equal(completed.state,'pass',JSON.stringify(completed));
+  assert.equal(completed.current,true);
+  assert.equal(completed.result.reviews.length,2);
+  assert.notEqual(completed.result.reviews[0].sessionId,completed.result.reviews[1].sessionId);
+  const original=f.delivery.q.compositionReviewState(group.item,group.packetId)!;
+  const read=async(directory:string,method:string)=> (await readFile(join(original.record.directory,directory,'stdin.ndjson'),'utf8')).trim().split('\n')
+    .map(line=>JSON.parse(line)).filter(frame=>frame.method===method).map(frame=>JSON.parse((frame.params.input??frame.params.prompt)[0].text));
+  const a=await read('correctness','turn/start'),b=await read('minimality','session/prompt');
+  assert.deepEqual([a.length,b.length],[2,2]);
+  assert.deepEqual(a[0],b[0]);assert.equal(a[0].peer,null);
+  assert.equal(a[0].material.head,group.composition.subject.testedHead);
+  assert.equal(a[0].material.integration.tree,group.composition.subject.testedTree);
+  assert.equal(a[0].material.integration.registeredTests.planSha256,group.report.planHash);
+  assert.deepEqual(a[0].material.integration.registeredTests.registeredTools[0].argv,group.report.stages[0]!.tools[0]!.argv);
+  assert.deepEqual(a[0].material.orderedComposition.subject.members,group.composition.subject.members);
+  assert.equal(a[0].material.orderedComposition.git.verificationSha256,group.packet.reportHash);
+  assert.equal(a[1].peer.report,x.impact);assert.equal(b[1].peer.report,x.correctness);
+  const notes=join(original.record.directory,'minimality','stdout.ndjson'),removed=notes+'-missing';
+  await rename(notes,removed);
+  try{await assert.rejects(group.run,/formal_composition_review_originals_unavailable/);}
+  finally{await rename(removed,notes);}
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
+  await f.remoteB!.change({body:'Changed member discussion after the complete report'});
+  try{
+    assert.equal((await x.run('review-status')).state,'historical');
+    await assert.rejects(receiverMain(['run','--plan',group.path]),/formal_composition_review_member_source_changed/);
+  }finally{await f.remoteB!.change({body:f.originalBody});}
+  const received=await group.run(),state=f.delivery.q.receiverState(received.operation),wire=JSON.parse(state.input.toString());
+  assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+  assert.equal(wire.data.formalCompositionReview.reference.kind,'ordered-composition-review');
+  assert.deepEqual(wire.data.formalCompositionReview.reports,[completed.result]);
+  assert.equal(received.receiver.judgment.consumedFormalComposition,wire.binding.formalCompositionSha256);
+
+  const reversed=await f.makeComposition('different-member-order',[...f.snapshots].reverse());
+  const replacement=(g:typeof group)=>({...plan,item:g.item,packet:g.packetId,subjectSha256:g.composition.sha256});
+  await sourceTick(f.first.store);await sourceTick(f.second.store);
+  await assert.rejects(x.run('review',replacement(reversed)),/owner_confirmation_exact_action_mismatch/);
+  await assert.rejects(reversed.run,/formal_delivery_composition_review_required/);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:1});
+
+  const w2=JSON.parse(await readFile(f.tests,'utf8')),newPlan=join(f.delivery.root,'changed-group-verifier.json');
+  w2.tools[0].id='updated-registered-check';await writeFile(newPlan,canonical(w2));
+  const rechecked=await f.makeComposition('different-verification',f.snapshots,newPlan);
+  assert.equal(rechecked.item,group.item);
+  assert.notEqual(rechecked.packetId,group.packetId);
+  assert.equal(rechecked.composition.subject.testedTree,group.composition.subject.testedTree);
+  assert.equal((await x.run('review-status')).state,'historical');
+  await sourceTick(f.first.store);await sourceTick(f.second.store);
+  await assert.rejects(x.run('review',replacement(rechecked)),/owner_confirmation_exact_action_mismatch/);
+  await assert.rejects(rechecked.run,/formal_delivery_composition_review_required/);
+  await x.run('review-stop');
+  assert.equal((await x.run('review-status')).state,'stopped');
+  assert.equal(f.delivery.q.receiverState(received.operation).result.receiver.currentMaterialMatches,false);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:1});
+});
+
+test('a group review with a blocking seat conclusion settles its own resource and leaves reception waiting',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t,true);
+  await x.authorize();const loop=await x.refresh();
+  const group=await x.run('review');await loop.drain();
+  assert.equal(group.state,'needs_evidence',JSON.stringify(group));
+  assert.deepEqual(group.result.reviews.map((seat:any)=>seat.report.verdict),['PASS','REWORK_REQUIRED']);
+  const ref=x.f.delivery.q.compositionReviewState(x.group.item,x.group.packetId)!.record.resources[0]!;
+  const {resourceRequestHash}=await import('../../src/resource-contract.js');
+  assert.equal(x.f.delivery.q.resources().status(resourceRequestHash(ref)).state,'consumed');
+  await assert.rejects(x.group.run,/formal_delivery_composition_review_required/);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
+});
+
+test('an original group stop committed at its review send boundary starts zero model inputs',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t),{f,group,plan}=x;
+  await x.authorize();const loop=await x.refresh();
+  const effect=QueueStore.prototype.compositionReviewEffect;
+  const boundary=t.mock.method(QueueStore.prototype,'compositionReviewEffect',function(this:QueueStore,...args:Parameters<typeof effect>){
+    const code=`import {QueueStore} from ${JSON.stringify(new URL('../../src/queue-store.js',import.meta.url).href)};
+      const [store,item,packet]=process.argv.slice(1),q=await QueueStore.open(store);
+      try{console.log(JSON.stringify(q.stopCompositionReview(item,Number(packet))));}finally{q.close();}`;
+    const stopped=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',code,f.delivery.store,group.item,String(group.packetId)],{encoding:'utf8',timeout:10000}));
+    assert.equal(stopped.stopped,true);
+    return effect.apply(this,args);
+  });
+  const {runCompositionReview}=await import('../../src/composition-review.js');
+  await assert.rejects(runCompositionReview(f.delivery.q,plan),/formal_composition_review_stopped_or_unresolved/);
+  await loop.drain();
+  assert.equal(boundary.mock.callCount(),1);
+  assert.equal((await x.run('review')).state,'stopped');
+  await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  assert.deepEqual(await x.modelInputs(),{correctness:0,impact:0,receiver:0});
 });
 
 for(const split of [false,true])test('current ordered formal member reports reach actual composition reception in '+(split?'split queues':'one queue'),realCompositionDocker,async t=>{

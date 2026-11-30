@@ -16,7 +16,8 @@ export type ResourceOutcome={state:'completed'|'failed'|'cancelled';source:strin
 export class ResourceRecords {
   constructor(private db:DatabaseSync,private transaction:<T>(f:()=>T)=>T,
     private authority:(id:string,fresh:OwnerObservation[]|null)=>Row,
-    private execution:(operation:string,action:Row,claimedAt:string)=>ResourceOutcome,private newClaimGate?:(action:Row,request:ResourceRequest,dispatch:boolean)=>void,private outcomeGate?:(request:ResourceRequest,record:Row,dispatch:boolean)=>void){}
+    private execution:(operation:string,action:Row,claimedAt:string)=>ResourceOutcome,private newClaimGate?:(action:Row,request:ResourceRequest,dispatch:boolean)=>void,
+    private outcomeGate?:(request:ResourceRequest,record:Row,dispatch:boolean)=>void,private matchesComposition?:(action:Row,request:ResourceRequest)=>boolean){}
   private event(kind:string,object:string,data:unknown){this.db.prepare('INSERT INTO events(kind,object,data,observed_at) VALUES(?,?,?,?)').run(kind,object,JSON.stringify(data),now());}
   private events(key:string):Row[]{return (this.db.prepare("SELECT * FROM events WHERE object=? AND kind LIKE 'resource_%' ORDER BY id").all('resource:'+key) as Row[]).map(e=>({...e,data:JSON.parse(e.data)}));}
   private blob(b:Buffer){const h=hash(b);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(h,b);this.bytes(h);return h;}
@@ -88,6 +89,13 @@ export class ResourceRecords {
     const op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(request.operation) as Row;
     const result=op&&JSON.parse(op.result??'null'),claim=op&&this.db.prepare('SELECT * FROM claims WHERE target=?').get(op.target) as Row|undefined;
     if(action.request.formalWorkSha256!==undefined){
+      if(this.matchesComposition?.(action,request)){
+        if(!op||op.status!=='complete'||claim?.operation!==op.id||claim?.generation!==op.generation||
+           action.request.item!==op.item||action.binding?.packet!==op.packet||action.role!==request.role||
+           action.requestSha256!==request.actionSha256||action.request.repository.toLowerCase()!==request.repository.toLowerCase())
+          throw new Error('formal_resource_exact_consumer_required');
+        return;
+      }
       const prepared=this.db.prepare("SELECT data FROM events WHERE kind='formal_review_stage_prepared' AND object=? AND json_extract(data,'$.value.stage.authorityIntent')=?").get(op.id,request.authorityIntent) as Row|undefined,stage=prepared&&JSON.parse(prepared.data).value.stage;
       if(!result?.formalReview||op.status!=='running'||claim?.operation!==op.id||claim?.generation!==op.generation||action.request.item!==op.item||action.binding?.packet!==op.packet||action.role!==request.role||stage?.actorRole!==action.role||action.requestSha256!==request.actionSha256||action.request.repository.toLowerCase()!==request.repository.toLowerCase()||!stage||canonical(stage.action)!==canonical(action.request)||!stage.resources.some((r:ResourceRequest)=>resourceRequestHash(r)===resourceRequestHash(request)))throw new Error('formal_resource_exact_consumer_required');return;
     }

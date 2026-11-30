@@ -225,7 +225,7 @@ export async function readFormalSource(objects:string,H:string,path:string){
   if(!source)throw new Error('formal_source_path_not_regular_at_head');
   return source;
 }
-export async function formalCombinationEvidence(objects:string,H0:string,B:string,H:string){
+export async function formalCombinationEvidence(objects:string,H0:string,B:string,H:string,ordered=false){
   if(![H0,B,H].every(commit)||resolve(objects)!==objects||await realpath(objects)!==objects)
     throw new Error('formal_source_read_invalid');
   const [diff,baseChanges,workPaths,basePaths]=await Promise.all([
@@ -239,7 +239,12 @@ export async function formalCombinationEvidence(objects:string,H0:string,B:strin
   const readFiles=async(paths:Iterable<string>)=>{
     const rows=[];
     for(const path of paths){
-      const row=await sourceAt(objects,H,path);
+      const row=await sourceAt(objects,H,path).catch(error=>{
+        // The complete object diff still carries the mode and content of a
+        // changed link. There is no filesystem read of its destination.
+        if(ordered&&error instanceof Error&&error.message==='formal_selected_path_not_regular'&&!rules.has(path))return null;
+        throw error;
+      });
       if(row){
         if((sourceBytes+=row.bytes)>projectWorkspaceTreeLimit)throw new Error('formal_complete_material_limit');
         rows.push(row);
@@ -253,7 +258,7 @@ export async function formalCombinationEvidence(objects:string,H0:string,B:strin
   const legacyDiff=(from:string,to:string)=>git(objects,['diff','--no-ext-diff','--no-textconv',from,to,'--']).then(bytes=>decode(bytes).trim());
   const [inlineDiff,inlineBase]=await Promise.all([legacyDiff(B,H),legacyDiff(H0,B)]);
   const legacyText=(file:typeof affectedFiles[number])=>({...file,text:file.text.replace(/^\uFEFF/,'')});
-  return {inline:{diff:inlineDiff,baseChanges:inlineBase,projectRules:projectRules.map(legacyText),affectedFiles:affectedFiles.map(legacyText)},
+  return {inline:{diff:ordered?diff:inlineDiff,baseChanges:ordered?baseChanges:inlineBase,projectRules:projectRules.map(legacyText),affectedFiles:affectedFiles.map(legacyText)},
     paged:{projectRules,diff:'',baseChanges:'',affectedFiles:[],reviewPages:{
       diffs:[{from:B,to:H,...reference(diff)},{from:H0,to:B,...reference(baseChanges)}],sources:affectedFiles.map(sourceReference)
     } satisfies ReviewPages}};

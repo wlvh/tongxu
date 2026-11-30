@@ -35,6 +35,8 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 同一入口另核两个从共同基线分别增加参考文本文件的 PR。组合最终树与单成员树不同，实际应用的 Git 模式和 blob 差异逐字节一致。同库和分库均经过登记 Docker 验证并取得组合接收回执。另一组加入实际启用配置，逐路径差异仍一致，保持待组审；发送事务中暂时拿不到 W2 原 Git 对象时核零输入。
 
+组合自身审核场景从 `composition-cli review-prepare`、`review` 到 `receiver-cli run`。核两种实际协议输入均绑定同一无 PR 编号的合成 H／树、完整成员顺序和真实登记验证，两席的首个输入独立，交换各保留原全文。核受管账本结算、原件缺失、来源变化、换序、换验证和发送事务前停止，分别检查正式两席或独立接收的实际输入数。长夹具沿现有 `SourceTickLoop` 续读自己的来源，原观察有效期判据沿用产品规则。
+
 `tests/coordination/receiver-currentness.test.ts` 复用原接收与消息 fixture，覆盖同一上游H的证据失效、登记未消费/已消费、旧式和命名阶段消费预备未发、runtime启动后的最后输入门、初次调查携历史未来产物、已发后的完整回复与原run零新增恢复，以及报告SHA不变时的声明依赖传播。断言实际协议输入数量、原产物与消费出处、历史全文和独立A3。Git、SQLite、CLI及子进程真实执行，验证材料和模型为明确协议样例。
 
 `tests/integration/conditional-report-revisions.test.ts` 复用同一 integration/message fixture，验证正常 CLI 中 R1→R2→R3 的报告自身固定输入、新完整回复与原 output 版本、已消费旧报告的下游有限接续，以及旧准备未发的配额等待。分别核显式允许刷新后首次实际输入收到新报告、未允许刷新时具体等待、正常 ownerFeedback callback 发布新版本、历史全文、重复零新增与原三批接收限制。`receiver-currentness` 还核 `refreshUnsent` 下已发原 run 的源失效恢复、完整回复在源失效时不发布新报告，以及无关变化不替换独立未发选择。模型与外部服务为协议样例，Git/SQLite/CLI/子进程和所需 Docker 隔离真实执行。

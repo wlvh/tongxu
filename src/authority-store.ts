@@ -1,6 +1,6 @@
 import {upgradeFormalPublicationGuard} from './publication-guards.js';
 import {queueFeatureVersion,setQueueFeatureVersion} from './queue-format.js';
-import {formalReviewResourceKey,formalResourceAdmission} from './formal-review-format.js';
+import {compositionReviewResourceAdmission,compositionReviewResourceKey,formalReviewResourceKey,formalResourceAdmission} from './formal-review-format.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { canonical } from './comparison.js';
 import { hash } from './snapshot.js';
@@ -22,6 +22,7 @@ const receiverResourceGuard=`CREATE TRIGGER authority_receiver_resource_guard BE
 WHEN NEW.kind='resource_claim_dispatched' AND EXISTS(SELECT 1 FROM events p JOIN events a ON a.object='authority-intent:'||json_extract(p.data,'$.authorityIntent') AND a.kind='authority_action_reserved' WHERE p.kind='resource_request_prepared' AND p.object=NEW.object AND json_extract(a.data,'$.request.action')='receive')
 BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM events a JOIN events b ON b.kind='authority_receiver_bound' AND b.object=json_extract(NEW.data,'$.originalOperation') WHERE a.kind='member_resource_claim_admitted' AND a.object=NEW.object AND a.id=(SELECT MAX(id) FROM events) AND json_extract(a.data,'$.requestSha256')=json_extract(NEW.data,'$.requestSha256') AND json_extract(a.data,'$.operation')=json_extract(NEW.data,'$.originalOperation') AND json_extract(a.data,'$.receiverPlanSha256')=json_extract(b.data,'$.planSha256') AND json_extract(a.data,'$.receiverAuthorityIntent')=json_extract(b.data,'$.authorityIntent') AND EXISTS(SELECT 1 FROM json_each(b.data,'$.resourceRequests') WHERE value=json_extract(NEW.data,'$.requestSha256'))) THEN RAISE(ABORT,'receiver_resource_binding_required') END; END`;
 const formalReceiverResourceGuard=receiverResourceGuard.replace("THEN RAISE(ABORT,'receiver_resource_binding_required')","AND NOT "+formalResourceAdmission+" THEN RAISE(ABORT,'receiver_resource_binding_required')");
+const compositionReceiverResourceGuard=formalReceiverResourceGuard.replace("THEN RAISE(ABORT,'receiver_resource_binding_required')","AND NOT "+compositionReviewResourceAdmission+" THEN RAISE(ABORT,'receiver_resource_binding_required')");
 const ownerStopPredicate=`EXISTS(SELECT 1 FROM events a WHERE a.kind='authority_control_applied' AND a.object=NEW.scope AND json_extract(a.data,'$.control')=NEW.kind AND json_extract(a.data,'$.state')='stopped' AND NOT EXISTS(SELECT 1 FROM events b WHERE b.kind='authority_control_applied' AND b.object=a.object AND json_extract(b.data,'$.control')=NEW.kind AND b.id>a.id))`;
 const guards=[
   ...['INSERT','UPDATE'].map(verb=>({name:'authority_control_'+verb.toLowerCase(),sql:`CREATE TRIGGER authority_control_${verb.toLowerCase()} BEFORE ${verb} ON controls WHEN NEW.stopped=0 AND ${ownerStopPredicate} BEGIN SELECT RAISE(ABORT,'verified_owner_stop_requires_verified_resume'); END`})),
@@ -42,7 +43,23 @@ export class AuthorityRecords {
   private all(kind:string):Row[]{return (this.db.prepare('SELECT * FROM events WHERE kind=? ORDER BY id').all(kind) as Row[]).map(e=>({...e,data:JSON.parse(e.data)}));}
   private blob(b:Buffer){const h=hash(b);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(h,b);this.bytes(h);return h;}
   private bytes(h:string){const r=this.db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(h) as Row;const b=r&&Buffer.from(r.bytes);if(!b||hash(b)!==h)throw new Error('authority_original_changed');return b;}
-  private mode(){const overall=this.db.prepare('SELECT value FROM meta WHERE key=?').get(overallConsumerKey) as Row|undefined;if(overall&&overall.value!==hash(overallAdmission))throw new Error('owner_overall_consumer_contract_changed');const publication=Boolean(this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(publicationConsumerKey));if(publication&&!publicationGuardsCurrent(this.db))throw new Error('owner_publication_consumer_contract_changed');const repair=this.db.prepare('SELECT value FROM meta WHERE key=?').get(repairConsumerKey) as Row|undefined,receiver=this.db.prepare('SELECT value FROM meta WHERE key=?').get(receiverConsumerKey) as Row|undefined;if(repair&&repair.value!==hash(governedRepairGuard))throw new Error('owner_repair_consumer_contract_changed');if(receiver&&receiver.value!==hash(admittedReceiver))throw new Error('owner_receiver_consumer_contract_changed');const formal=this.db.prepare('SELECT value FROM meta WHERE key=?').get(formalReviewResourceKey) as Row|undefined;if(formal&&(formal.value!==hash(formalReceiverResourceGuard)||!receiver))throw new Error('owner_formal_review_resource_guard_changed');if(receiver&&(this.db.prepare("SELECT sql FROM sqlite_schema WHERE name='authority_receiver_resource_guard'").get() as Row|undefined)?.sql!==(formal?formalReceiverResourceGuard:receiverResourceGuard))throw new Error('owner_receiver_resource_guard_changed');if(![12,13,14,15,16].includes(queueFeatureVersion(this.db))||!guards.every(g=>(this.db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(g.name) as Row)?.sql===(g.name==='authority_legacy_native_guard'?(receiver?governedReceiverGuard(Boolean(repair)):repair?governedRepairGuard:g.sql):g.name==='authority_legacy_effect_guard'?expectedEffectGuard(this.db,publication):g.sql)))throw new Error('owner_authority_not_enabled');}
+  private mode(){
+    const meta=(key:string)=>(this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as Row|undefined)?.value;
+    const overall=meta(overallConsumerKey),publication=Boolean(meta(publicationConsumerKey));
+    const repair=meta(repairConsumerKey),receiver=meta(receiverConsumerKey),formal=meta(formalReviewResourceKey),composition=meta(compositionReviewResourceKey);
+    if(overall&&overall!==hash(overallAdmission))throw new Error('owner_overall_consumer_contract_changed');
+    if(publication&&!publicationGuardsCurrent(this.db))throw new Error('owner_publication_consumer_contract_changed');
+    if(repair&&repair!==hash(governedRepairGuard))throw new Error('owner_repair_consumer_contract_changed');
+    if(receiver&&receiver!==hash(admittedReceiver))throw new Error('owner_receiver_consumer_contract_changed');
+    if(formal&&(formal!==hash(formalReceiverResourceGuard)||!receiver))throw new Error('owner_formal_review_resource_guard_changed');
+    if(composition&&(composition!==hash(compositionReceiverResourceGuard)||!formal))throw new Error('owner_composition_review_resource_guard_changed');
+    const resourceGuard=composition?compositionReceiverResourceGuard:formal?formalReceiverResourceGuard:receiverResourceGuard;
+    if(receiver&&(this.db.prepare("SELECT sql FROM sqlite_schema WHERE name='authority_receiver_resource_guard'").get() as Row|undefined)?.sql!==resourceGuard)
+      throw new Error('owner_receiver_resource_guard_changed');
+    if(![12,13,14,15,16].includes(queueFeatureVersion(this.db))||!guards.every(g=>(this.db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(g.name) as Row)?.sql===
+      (g.name==='authority_legacy_native_guard'?(receiver?governedReceiverGuard(Boolean(repair)):repair?governedRepairGuard:g.sql):
+        g.name==='authority_legacy_effect_guard'?expectedEffectGuard(this.db,publication):g.sql)))throw new Error('owner_authority_not_enabled');
+  }
   private profile(){this.mode();const ref=(this.db.prepare('SELECT value FROM meta WHERE key=?').get(profileKey) as Row)?.value;if(!isAuthorityDigest(ref))throw new Error('owner_authority_profile_missing');const p=parseAuthorityProfile(this.bytes(ref));if(hash(canonical(p))!==ref)throw new Error('authority_profile_changed');return {profile:p,profileSha256:ref};}
   configure(raw:Buffer){return this.transaction(()=>{
     const p=parseAuthorityProfile(raw),encoded=Buffer.from(canonical(p)),profileSha256=hash(encoded),version=queueFeatureVersion(this.db);
@@ -77,6 +94,15 @@ export class AuthorityRecords {
     if(!this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(receiverConsumerKey))throw new Error('enable_governed_receiver_before_formal_review');
     if(this.db.prepare('SELECT 1 FROM claims').get()||this.db.prepare("SELECT 1 FROM operations WHERE status!='complete'").get())throw new Error('queue_has_active_or_unknown_operation');
     this.db.exec('DROP TRIGGER authority_receiver_resource_guard;'+formalReceiverResourceGuard+';');this.db.prepare('INSERT INTO meta VALUES(?,?)').run(formalReviewResourceKey,hash(formalReceiverResourceGuard));upgradeFormalPublicationGuard(this.db);this.event('authority_formal_review_consumer_enabled','authority-profile',{previousGuardSha256:this.blob(Buffer.from(receiverResourceGuard)),guardSha256:this.blob(Buffer.from(formalReceiverResourceGuard)),executionGranted:false});return {enabled:true,duplicate:false,executionGranted:false};
+  });}
+  enableCompositionReviewResources(){return this.transaction(()=>{
+    this.profile();if(this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(compositionReviewResourceKey))return;
+    if(!this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(formalReviewResourceKey))throw new Error('enable_formal_review_resources_before_composition');
+    if(this.db.prepare('SELECT 1 FROM claims').get()||this.db.prepare("SELECT 1 FROM operations WHERE status!='complete'").get())
+      throw new Error('queue_has_active_or_unknown_operation');
+    this.db.exec('DROP TRIGGER authority_receiver_resource_guard;'+compositionReceiverResourceGuard+';');
+    this.db.prepare('INSERT INTO meta VALUES(?,?)').run(compositionReviewResourceKey,hash(compositionReceiverResourceGuard));
+    this.event('authority_composition_review_consumer_enabled','authority-profile',{guardSha256:this.blob(Buffer.from(compositionReceiverResourceGuard)),executionGranted:false});
   });}
   enableGovernedPublication(){return this.transaction(()=>{
     this.profile();if(this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(publicationConsumerKey)){installPublicationGuards(this.db);return {enabled:true,duplicate:true,executionGranted:false};}

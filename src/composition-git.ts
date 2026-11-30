@@ -74,8 +74,10 @@ export function compositionGitProof(objects:string,composition:Composition,prefi
   const {B,members,testedHead}=composition.subject;
   const revision=(oid:string)=>git(objects,['rev-parse','--verify',oid+'^{tree}']).toString('ascii').trim();
   for(const prefix of prefixes){
-    if(revision(prefix.head)!==prefix.tree||prefix.index>0&&git(objects,['rev-list','--parents','-n','1',prefix.head]).toString('ascii').trim()!==
-       `${prefix.head} ${prefix.parent} ${prefix.inputHead}`)throw new Error('formal_delivery_composition_verification_changed');
+    const object=git(objects,['cat-file','commit',prefix.head]),end=object.indexOf('\n\n');
+    const header=end<0?[]:object.toString('ascii',0,end).split('\n');
+    if(header[0]!==`tree ${prefix.tree}`||prefix.index>0&&canonical(header.filter(line=>line.startsWith('parent ')))!==
+       canonical([`parent ${prefix.parent}`,`parent ${prefix.inputHead}`]))throw new Error('formal_delivery_composition_verification_changed');
   }
   const final=changes(objects,B,testedHead!).rows,seen=new Set<string>();
   let exact=true,disjoint=true,preserved=true;
