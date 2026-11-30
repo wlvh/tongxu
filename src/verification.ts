@@ -14,7 +14,7 @@ import type { DockerConfig,DockerStartGate } from './docker-sandbox.js';
 import type {W2ExecutionIntent} from './w2-execution-contract.js';
 
 const exec = promisify(execFile);
-type Tool = { id: string; argv: string[]; timeoutMs: number; expectedSampleIds?: string[] };
+type Tool = { id: string; argv: string[]; timeoutMs: number; expectedSampleIds?: string[]; writableOutputs?: string[] };
 type Plan = { schemaVersion: 1 | 2; tools: Tool[]; dependencyDirectory?: string; judgmentRefs?: string[]; executor?: DockerConfig };
 type Blob = { path: string; sha256: string; bytes: number };
 type Input = { candidate: Candidate; manifestHash: string; sourceGaps: string[]; manifest: Blob };

@@ -28,13 +28,17 @@ export type ProjectRequest = {
   allowedPaths: string[]; materialPaths: string[]; protectedPaths: string[]; contract: string;
   testPlan: string; testPlanSha256: string; findings: Array<{ id: string; description: string }>;
   authorization: { source: string; allowRepair: boolean; allowReconcileEnded: boolean; maxRepairRounds: number };
-  demonstrationFixture: boolean; generatedDirectories: string[];
+  demonstrationFixture: boolean; generatedDirectories: string[]; dependencyHash?: string | null;
   priorReview?: ProjectContract['priorReview'];
   queueOperation?: ProjectContract['queueOperation'];
   materialView?: 'selected_files';
   projectFiles?:true;
   formalProjectFileTools?:typeof projectFileMovesVersion;
 };
+export function validProjectOutputDirectories(value:unknown):value is string[] {
+  return Array.isArray(value) && value.length <= 16 && value.every(relative) && new Set(value).size === value.length &&
+    !value.some(x => value.some(y => y !== x && x.startsWith(y + '/')));
+}
 export function validateProjectContract(p: ProjectContract, grant: Grant) {
   if(p.materialView!==undefined&&p.materialView!=='selected_files')throw new Error('invalid_project_material_view');
   const c = p?.sourceCandidate;
@@ -44,7 +48,7 @@ export function validateProjectContract(p: ProjectContract, grant: Grant) {
   if(!p.projectFiles&&grant.projectFiles)throw new Error('invalid_project_file_scope');
   const validProtection=Array.isArray(p.protectedPaths)&&(p.protectedPaths.length===0||paths(p.protectedPaths,128));
   if (!paths(p.materialPaths, 64) || !validProtection || (!p.projectFiles&&!paths(grant.allowedPaths, 32)) || grant.profile !== 'project-v1' || JSON.stringify(grant.materialPaths) !== JSON.stringify(p.materialPaths) || grant.allowedPaths.some(x => !p.materialPaths.includes(x) || p.protectedPaths.includes(x)) || typeof p.contract !== 'string' || !p.contract.trim() || p.contract.length > 16000 || !digest.test(p.testPlanSha256) || p.dependencyHash !== null && !digest.test(p.dependencyHash)) throw new Error('invalid_project_repair_scope');
-  if (!Array.isArray(p.generatedDirectories) || p.generatedDirectories.length > 16 || p.generatedDirectories.some(x => !relative(x) || p.generatedDirectories.some(y => y !== x && (x.startsWith(y + '/') || y.startsWith(x + '/')))) || new Set(p.generatedDirectories).size !== p.generatedDirectories.length) throw new Error('invalid_project_output_directories');
+  if (!validProjectOutputDirectories(p.generatedDirectories)) throw new Error('invalid_project_output_directories');
   if (p.priorReview && (!digest.test(p.priorReview.bindingHash) || !digest.test(p.priorReview.inputSha256) || typeof p.priorReview.report !== 'string' || Buffer.byteLength(JSON.stringify(p.priorReview)) > 192 * 1024)) throw new Error('invalid_project_prior_review');
   if (p.queueOperation && (resolve(p.queueOperation.store) !== p.queueOperation.store || (p.queueOperation.sourceReviewOperation??p.queueOperation.operation) !== p.priorReview?.operation || (p.queueOperation.sourceReviewOperation!==undefined||p.queueOperation.memberReturnSha256!==undefined||p.priorReview?.integrationMember!==undefined)&&(!/^[a-f0-9-]{36}$/.test(p.queueOperation.sourceReviewOperation??'')||!digest.test(p.queueOperation.memberReturnSha256??'')||!p.priorReview?.integrationMember))) throw new Error('invalid_project_queue_binding');
 }
@@ -60,19 +64,21 @@ async function selectMaterialView(workspace:string,p:ProjectContract,mutate:(arg
   await mkdir(join(workspace,'.git','info'),{recursive:true,mode:0o700});
   await writeFile(join(workspace,'.git','info','sparse-checkout'),selected.map(path=>'/'+path).join('\n')+'\n',{flag:'wx',mode:0o600});
 }
-export async function projectTestPlan(p: Pick<ProjectContract,'testPlan'|'testPlanSha256'|'generatedDirectories'|'dependencyHash'>) {
+export async function projectTestPlan(p: Pick<ProjectContract,'testPlan'|'testPlanSha256'> & Partial<Pick<ProjectContract,'generatedDirectories'|'dependencyHash'>>) {
   const bytes = await regular(p.testPlan);
   if (hash(bytes) !== p.testPlanSha256) throw new Error('project_test_plan_changed');
   const plan = parsePlan(JSON.parse(bytes.toString()));
   if (plan.schemaVersion !== 2 || !plan.executor) throw new Error('project_test_requires_registered_docker');
-  for (const tool of plan.tools) {
-    const writable = (tool as any).writableOutputs ?? [];
-    if (!Array.isArray(writable) || new Set(writable).size !== writable.length || writable.some(x => !p.generatedDirectories.includes(x))) throw new Error('unregistered_project_output_write');
-  }
-  if ((plan.tools.at(-1) as any).writableOutputs?.length) throw new Error('project_verifier_requires_frozen_inputs');
+  const writes=plan.tools.map(tool=>tool.writableOutputs??[]);
+  if(writes.some(paths=>!validProjectOutputDirectories(paths)))throw new Error('unregistered_project_output_write');
+  const generatedDirectories=p.generatedDirectories??[...new Set(writes.flat())];
+  if(!validProjectOutputDirectories(generatedDirectories)||writes.some(paths=>paths.some(path=>!generatedDirectories.includes(path))))
+    throw new Error('unregistered_project_output_write');
+  if (writes.at(-1)?.length) throw new Error('project_verifier_requires_frozen_inputs');
   const dependencies = await validateDependencies(plan.dependencyDirectory);
-  if (await dependencyDigest(dependencies) !== p.dependencyHash) throw new Error('project_dependencies_changed');
-  return { plan, bytes, dependencies };
+  const dependencyHash=await dependencyDigest(dependencies);
+  if (p.dependencyHash!==undefined&&dependencyHash!==p.dependencyHash)throw new Error('project_dependencies_changed');
+  return { plan, bytes, dependencies, dependencyHash, generatedDirectories };
 }
 export function projectMaterial(source: Tree, p: ProjectContract): Tree {
   const selected: Tree = Object.create(null);
@@ -152,6 +158,7 @@ export async function prepareProjectRepair(configPath: string, requestPath: stri
   const test = parsePlan(JSON.parse(testBytes.toString()));
   if (test.schemaVersion !== 2 || !test.executor) throw new Error('project_test_requires_registered_docker');
   const dependencyHash = await dependencyDigest(await validateDependencies(test.dependencyDirectory));
+  if(r.dependencyHash!==undefined&&r.dependencyHash!==dependencyHash)throw new Error('project_dependencies_changed');
   const workspace = join(root, 'workspace');
   const grant: Grant = { id: randomUUID(), source: a.source, workspace, H: r.candidate.H, treeSha256: '', allowedPaths: r.allowedPaths, allowRepair: a.allowRepair, allowReconcileEnded: a.allowReconcileEnded, maxRepairRounds: a.maxRepairRounds, profile: 'project-v1', materialPaths: r.materialPaths, ...(r.projectFiles?{projectFiles:{protectedPaths:r.protectedPaths}}:{}) };
   const project: ProjectContract = { sourceCandidate: r.candidate, materialPaths: r.materialPaths, protectedPaths: r.protectedPaths, contract: r.contract, testPlan: join(root, 'test-plan.json'), testPlanSha256: hash(testBytes), dependencyHash, generatedDirectories: r.generatedDirectories, ...(r.priorReview ? { priorReview: r.priorReview } : {}), ...(r.queueOperation ? { queueOperation: r.queueOperation } : {}),...(r.materialView?{materialView:r.materialView}:{}),...(r.projectFiles?{projectFiles:true as const}:{}) };
@@ -305,7 +312,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
     }
     const resultDirectory = join(output, String(index)); await mkdir(resultDirectory, { mode: 0o700 });
     save(join(directory, 'test-progress.json'), { phase: 'tool_requested', toolIndex: index });
-    const writable: string[] = (tool as any).writableOutputs ?? [];
+    const writable=tool.writableOutputs??[];
     const r = await runtime.run({ directory: join(directory, 'tool-' + index), work:executionWork, readOnlyWork: true, outputMounts: generated.map(m => ({ ...m, writable: writable.includes(m.path) })), resultDirectory, dependencies: fixed.dependencies, argv: tool.argv, timeoutMs: tool.timeoutMs, maxBytes: 4 * 1024 * 1024, binding: { run: inputHash, stage: index, tool: tool.id, head: H, tree: T, planHash: p.testPlanSha256 },startGate });
     // Never invoke Git in a checkout after candidate-controlled commands.
     const artifacts = await generatedEvidence(generated);

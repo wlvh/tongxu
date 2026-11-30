@@ -370,7 +370,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const saved=JSON.parse((await regular(fixed.plan)).toString()) as RepairPlan;
   if(effective.bytes&&!previous?.dispatched)await writeFixed(effective.test.testPlan,effective.bytes);
   const plan={workspace:saved.workspace,candidate:saved.candidate,
-    project:{...saved.project!,...effective.test,generatedDirectories:[],projectFiles:true as const}};
+    project:{...saved.project!,...effective.test,generatedDirectories:effective.test.generatedDirectories??[],projectFiles:true as const}};
   const records=this.records(),initial=join(root,'registered-test');
   const attempts=records.progressHistory(this.operation,'historical_work_test_attempt');
   const last=attempts.at(-1);
@@ -479,7 +479,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   await check('independent',finalTest,plan.project!,tested,reused?.callId);
   const workDirectory=join(this.projectRoot(),'project-work-tests'),workTest=plans?plans.workTest:this.request.projectWorkTest;
   const workValidationPlan=workTest?{workspace:this.plan.workspace,candidate:this.plan.candidate,
-    project:{...this.plan.project!,...workTest,projectFiles:true as const,generatedDirectories:[]}}:null;
+    project:{...this.plan.project!,...workTest,projectFiles:true as const,generatedDirectories:workTest.generatedDirectories??[]}}:null;
   const independentPlan={workspace:this.plan.workspace,candidate:this.plan.candidate,project:this.plan.project!};
   const originalWork=this.request.projectWorkTest??this.checkCombination?.workTest;
   const shared=workValidationPlan&&originalWork?await equivalentFormalWorkExecution(originalWork,{plan:independentPlan,directory:finalTest}).catch(()=>undefined):undefined;

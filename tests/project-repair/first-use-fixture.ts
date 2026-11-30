@@ -33,7 +33,7 @@ import {ProjectWorkStore,workProjectKey} from '../../src/project-work-store.js';
 import {DatabaseSync} from 'node:sqlite';
 import { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, writeFile, readFile, readdir, rm, rename } from 'node:fs/promises';
+import { cp, mkdir, writeFile, readFile, readdir, rm, rename } from 'node:fs/promises';
 import { join, dirname } from 'node:path';
 import { revokeInOtherProcess } from '../w5/repair-fixture.js';
 import {prepareProjectRepair,projectModelTestResult} from '../../src/project-repair.js';
@@ -93,7 +93,8 @@ function changeCombinationAuthority(change:{workRoot:string;store:string;id:stri
 export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery){
  const factualDelivery=fault==='ordinary-factual-revision',deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery;
  const adoptionBinding=fault==='workflow-adoption-binding'||deliveryBinding,registeredStart=fault==='project-new-file-registered-validation';
- const registeredFirst=fault==='project-new-file-first-validation',registeredCase=registeredStart||registeredFirst;
+ const registeredFirst=fault==='project-new-file-first-validation',registeredBuild=fault==='project-new-file-registered-build';
+ const registeredCase=registeredStart||registeredFirst||registeredBuild;
  const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail';
  const supplementRevision=fault==='supplement-review-revision';
  const issueRecovery=fault==='review-recovery-issue'||fault==='review-recovery-sent';
@@ -153,6 +154,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const ordinaryTest='test/draft-label.test.mjs',ordinaryCase='the public draft label preserves text and supplies Draft for blanks';
  const ordinaryBody='Expose the draft label through the public project entry point.'+
    '\n\n## 用户视角验收计划与关闭条件\n- Invoke the public draft label with whitespace and expect Draft.\n- Invoke it with padded text and expect the trimmed value.\n- Existing normalization continues to supply Untitled without an explicit fallback.';
+ const typedCaller='src/api.ts',typedTest='test/draft-label.test.ts',typedModule='src/draft-label.ts';
+ if(registeredBuild){
+   await writeFile(join(f.objects,'package.json'),canonical({type:'module',scripts:{build:'tsc',test:'node --test dist/test/*.test.js'}}));
+   await writeFile(join(f.objects,'tsconfig.json'),canonical({compilerOptions:{rootDir:'.',outDir:'dist',target:'ES2023',module:'NodeNext',strict:true,skipLibCheck:true,types:['node']},
+     include:['src/**/*.ts','test/**/*.ts']}));
+   await writeFile(join(f.objects,typedCaller),"export const draftLabel = (s: string) => s.trim() || 'Untitled';\n");
+   await git(f.objects,['add','--','package.json','tsconfig.json',typedCaller]);
+   await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','add a source-only TypeScript service']);
+ }
  if(registeredFirst){
    await mkdir(join(f.objects,'verification'));
    await writeFile(join(f.objects,registeredPath),registeredScript);
@@ -380,6 +390,34 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      finish({candidateH:context.candidate.H,decision:'implemented',report:'Fixture engineering owner read the caller, wrote a failing behavior test and validated the new implementation.'});return;
    }`);
  }
+ if(registeredBuild){
+   const receiveReply="const v=JSON.parse(m.result.contentItems[0].text);";
+   assert.ok(code.includes(receiveReply));
+   const assertion="import test from 'node:test';\nimport assert from 'node:assert/strict';\nimport {draftLabel} from '../src/api.js';\n"+
+     "test('compiled public draft label',()=>{assert.equal(draftLabel(' '),'Draft');assert.equal(draftLabel(' a '),'a');});\n";
+   const module="export const formatDraft = (value: string) => value.trim() || 'Draft';\n";
+   code=code.replace(receiveReply,receiveReply+`if(context.request?.issue.number===203){
+     const step=globalThis.typedStep=(globalThis.typedStep??0)+1;
+     if(!m.result.success)throw Error('typed fixture rejected '+stage);
+     if(step===1){tool('tongxu_read_file',{path:${JSON.stringify(typedCaller)}});return;}
+     if(step===2){globalThis.typedCaller=v;tool('tongxu_create_file',{path:${JSON.stringify(typedTest)},mode:'100644',text:${JSON.stringify(assertion)}});return;}
+     if(step===3){tool('tongxu_run_tests',{});return;}
+     if(step===4){
+       if(!v.executionHealthy||v.passed||v.tools.length!==2||!v.tools[0].successfulExit||v.tools[1].successfulExit)
+         throw Error('behavior must fail only after the actual compilation');
+       tool('tongxu_create_file',{path:${JSON.stringify(typedModule)},mode:'100644',text:${JSON.stringify(module)}});return;
+     }
+     if(step===5){tool('tongxu_read_file',{path:${JSON.stringify(typedModule)}});return;}
+     if(step===6){
+       if(v.text!==${JSON.stringify(module)})throw Error('new tracked module was not read');
+       tool('tongxu_replace_file',{path:${JSON.stringify(typedCaller)},expectedSha256:globalThis.typedCaller.sha256,
+         text:"export {formatDraft as draftLabel} from './draft-label.js';\\n"});return;
+     }
+     if(step===7){tool('tongxu_run_tests',{});return;}
+     if(step!==8||!v.executionHealthy||!v.passed||v.tools.length!==2)throw Error('compiled behavior did not pass');
+     finish({candidateH:context.candidate.H,decision:'implemented',report:'Read the actual caller and new module, built the candidate and ran the registered behavioral assertion.'});return;
+   }`);
+ }
  await writeFile(f.config.codexExecutable,code);
  const originals=join(f.root,'work-owner-comments.json'),gh=join(f.root,'work-owner.mjs');await writeFile(originals,'[]');
  const ghCode=`#!${process.execPath}\nimport fs from 'node:fs';const a=process.argv.slice(2),file=${JSON.stringify(originals)},rows=JSON.parse(fs.readFileSync(file,'utf8')),out=x=>console.log(JSON.stringify(x));const fault=fs.existsSync(file+'.fault')?JSON.parse(fs.readFileSync(file+'.fault','utf8')):null,p=a.find(x=>x.startsWith('repos/')),point=a.at(-1)==='user'?'adopt-user':p?.includes('/comments?')?(rows.length?'delegate-comments':'adopt-comments'):null;if(fault?.hold===point&&fs.existsSync(file+'.hold')){fs.writeFileSync(file+'.waiting','1');while(fs.existsSync(file+'.hold'))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}if(a.includes('graphql')){const id=a.find(x=>x.startsWith('id=')).slice(3);out(rows.find(x=>x.comment.node_id===id).graph);}else if(a.at(-1)==='user')out({id:101});else{const p=a.find(x=>x.startsWith('repos/'));if(p.includes('/issues/comments/'))out(rows.find(x=>String(x.comment.id)===p.split('/').at(-1)).comment);else if(a.includes('POST')){const n=Number(p.split('/')[4]),id=7000000001+rows.length,node='IC_'+id,time=new Date().toISOString(),body=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1],'utf8')).body,url='https://github.com/fixture/reception/issues/'+n+'#issuecomment-'+id,comment={id,node_id:node,body,user:{id:101,type:'User'},created_at:time,updated_at:time,issue_url:'https://api.github.com/repos/fixture/reception/issues/'+n,html_url:url},graph={data:{viewer:{databaseId:101},node:{__typename:'IssueComment',id:node,fullDatabaseId:String(id),author:{__typename:'User',databaseId:101},editor:null,lastEditedAt:null,body,createdAt:time,updatedAt:time,url,issue:{number:n,repository:{nameWithOwner:'fixture/reception'}}}}};if(fault?.unknown){process.exit(17);}rows.push({comment,graph});fs.writeFileSync(file,JSON.stringify(rows));if(rows.length===fault?.lose){fs.unlinkSync(file+'.fault');process.exit(17);}out(comment);}else out(rows.filter(x=>x.comment.issue_url.endsWith('/'+Number(p.split('/')[4]))).map(x=>x.comment));}`;
@@ -423,7 +461,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      failFinalRevisionRead=undefined;return {status:503,headers:{},body:'{}',provenance:'gh-http-body'};
    }
    const testRef=registeredFirst&&[202,204].includes(Number(args.number))?'\n- [登记验证](https://github.com/fixture/reception/blob/'+(args.number===202?H:'1'.repeat(40))+'/'+registeredPath+')':'';
-   const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:registeredFirst&&args.number===203?ordinaryBody:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+testRef+(args.number===201?correctionIssueEdit:args.number===202?sharedMemberIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
+   const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:(registeredFirst||registeredBuild)&&args.number===203?ordinaryBody:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+testRef+(args.number===201?correctionIssueEdit:args.number===202?sharedMemberIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
  const planPath=join(f.root,'first-use-plan.json');await writeFile(planPath,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'First use',goal:'Protocol end to end, not real user acceptance',sources:[],githubProjects:true,...(fault==='implementation-ai'||['workflow-default','project-new-file','project-new-file-unreviewed','project-development','project-development-failure'].includes(fault!)||projectReadonly||issuePeer?{aiSettings:{root:join(f.root,'ai-settings'),configured:issuePeer?[{tool:'kimi',path:issuePeer.binary}]:[{tool:'codex',path:f.config.codexExecutable}],disabledMcpServers:[]}}:{}),projectWork:{path:configPath,sha256:hash(await readFile(configPath))},projectSecretary:{root:join(f.root,'conversations'),codexExecutable:f.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:120000,billing:'existing_subscription_only',executionKind:'fixture'}}));
  const ownerURLs:string[]=[];const dependencies={githubReader:github,...(fault==='implementation-ai'?{aiProbe:async(tool:any,path:string,directory:string)=>({id:path===f.config.codexExecutable?'fixture-program':hash(path).slice(0,20),tool,path,version:'Explicit fixture',available:path===f.config.codexExecutable,reason:null,authentication:'subscription' as const,models:['fixture-astra','fixture-second','fixture-owner'].map(id=>({id,resolvedId:null,name:id,description:'Explicit model fixture',efforts:['max'],defaultEffort:'max',isDefault:id==='fixture-astra'})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:tool==='codex',ownedControl:true},evidence:directory})}:{}),...(issuePeer?{aiProbe:async(tool:any,path:string,directory:string)=>({
    id:hash(path),tool,path,version:'Explicit fixture',available:path===issuePeer.binary,reason:null,authentication:'subscription' as const,
@@ -1098,6 +1136,76 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }
      return assert.fail('registered work Issue review did not return');
    };
+   if(registeredBuild){
+     assert.deepEqual((await get('/api/project-work')).value.works.map((row:any)=>row.issue.number),[201]);
+     const id=await create(203),approval=await review(id),before=await modelInputs();
+     assert.equal((await prepare(id,true,'needs_input')).problem,'project_work_registered_test_plan_required');
+     assert.deepEqual(await modelInputs(),before);
+
+     const deps=join(f.root,'registered-dependencies','node_modules'),path=join(f.root,'registered-project-tests.json');
+     const testPlan=canonical({schemaVersion:2,executor:verification,dependencyDirectory:deps,tools:[
+       {id:'build',argv:[verification.node,'/work/node_modules/typescript/bin/tsc','-p','tsconfig.json'],timeoutMs:30000,writableOutputs:['dist']},
+       {id:'compiled-behavior',argv:[verification.node,'--test','dist/test/draft-label.test.js'],timeoutMs:30000}
+     ]});
+     await writeFile(path,testPlan);
+     await writeFile(configPath,canonical({...config,projectTests:[{repository:repository.full_name,path,sha256:hash(testPlan)}]}));
+     const plan=JSON.parse(await readFile(planPath,'utf8'));
+     plan.projectWork.sha256=hash(await readFile(configPath));await writeFile(planPath,canonical(plan));
+     await reopen();
+     assert.equal((await prepare(id,true,'needs_input')).problem,'project_work_registered_test_dependencies_unavailable');
+     assert.deepEqual(await modelInputs(),before);
+     assert.equal(await exists(join(f.objects,'dist')),false);
+
+     // The compiler is executed by Docker. A host installation's native
+     // TypeScript package may target a different OS or architecture.
+     const configuredDependencies=process.env.TONGXU_TEST_REGISTERED_NODE_MODULES;
+     assert.ok(configuredDependencies);
+     await mkdir(dirname(deps),{recursive:true});
+     await cp(configuredDependencies,deps,{recursive:true,verbatimSymlinks:true});
+     const prepared=await prepare(id,true),registered=prepared.preparation.registeredValidation;
+     assert.equal(prepared.version,1);
+     assert.equal(prepared.preparation.H,H);
+     assert.equal(registered.kind,'project_registered_tests');
+     assert.deepEqual(registered.generatedDirectories,['dist']);
+     assert.match(registered.dependencyHash,/^[a-f0-9]{64}$/);
+     assert.equal(registered.testPlanSha256,hash(testPlan));
+     assert.equal(await exists(join(prepared.preparation.directory,'native')),false);
+     assert.ok(!prepared.preparation.proposal.materialPaths.includes(typedCaller));
+     assert.deepEqual(await modelInputs(),before);
+     await reopen();
+     assert.deepEqual((await detail(id)).draft.preparation.registeredValidation,registered);
+     assert.equal((await start(id,true)).status,202);
+     const done=await implementation(id),request=done.state.plan.request,finalH=done.draft.delivery.H;
+     assert.equal(request.issue.body,ordinaryBody);
+     assert.equal(request.issue.bodySha256,approval.issueBodySha256);
+     assert.equal(request.issueReviewSha256,registered.issueReviewSha256);
+     assert.deepEqual(request.workflowPrompt,(await readCodingWorkflowRevision(firstCodingWorkflowRevision)).prompt('engineering_owner'));
+     assert.deepEqual(done.entry.authorization,original.entry.authorization);
+     assert.equal(ownerURLs.length,1);
+     assert.equal((await modelInputs()).length,before.length+1);
+     assert.equal(await readFile(done.entry.testPlan,'utf8'),testPlan);
+     assert.equal(await exists(join(f.objects,'dist')),false);
+     const root=done.state.plan.operationRoot,pairs=JSON.parse(await readFile(join(root,'implementer','reconciled-tools.json'),'utf8'));
+     const calls=pairs.map((row:any)=>row.request.params);
+     const reads=calls.filter((call:any)=>call.tool==='tongxu_read_file').map((call:any)=>call.arguments.path);
+     assert.ok(reads.includes(typedCaller)&&reads.includes(typedModule));
+     const tests=calls.filter((call:any)=>call.tool==='tongxu_run_tests');
+     assert.equal(tests.length,2);
+     const runs=await Promise.all(tests.map(async(call:any)=>JSON.parse(await readFile(join(root,'tests','tool-'+call.callId,'result.json'),'utf8'))));
+     assert.deepEqual(runs.map(result=>result.tools.map((tool:any)=>[tool.id,tool.exitCode])),[
+       [['build',0],['compiled-behavior',1]],[['build',0],['compiled-behavior',0]]
+     ]);
+     assert.ok(runs.every(result=>result.executionHealthy&&result.testPlanSha256===registered.testPlanSha256));
+     assert.match(runs[0].tools[1].stdout,/Untitled/);
+     assert.match(runs[1].tools[1].stdout,/compiled public draft label/);
+     assert.equal(done.state.result.testCandidateBinding.testedTree,runs[1].T);
+     assert.equal(await git(f.objects,['rev-parse',finalH+'^{tree}']),runs[1].T);
+     t.diagnostic(JSON.stringify({newIssue:203,H0:H,H1:finalH,tree:runs[1].T,issue:approval.issueBodySha256,review:registered.issueReviewSha256,
+       testPlanSha256:registered.testPlanSha256,dependencyHash:registered.dependencyHash,testedTrees:runs.map(result=>result.T),
+       checks:runs.map(result=>result.tools.map((tool:any)=>({id:tool.id,exit:tool.exitCode,original:tool.dockerRecordSha256}))),
+       reads,separatePreparationInputs:0,implementationInputs:1,ownerApprovals:ownerURLs.length}));
+     return;
+   }
    if(registeredFirst){
      assert.deepEqual((await get('/api/project-work')).value.works.map((work:any)=>work.issue.number),[201]);
      const id=await create(202),approval=await review(id),before=await modelInputs();

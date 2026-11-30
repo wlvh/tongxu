@@ -31,7 +31,7 @@ import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {withQueueRepairLock} from './queue-repair.js';
 import {prepareIssueImplementation,runIssueImplementation,runValidationCorrection,validationCorrectionInput,type ImplementationRequest} from './issue-implementation.js';
-import {bindProjectTestToCandidate,type ProjectContract,type ProjectRequest} from './project-repair.js';
+import {bindProjectTestToCandidate,validProjectOutputDirectories,type ProjectContract,type ProjectRequest} from './project-repair.js';
 import type {DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
 import type {PublishedHandoffLocation} from './formal-review-controls.js';
@@ -40,7 +40,7 @@ import {assertFirstSendCurrent,implementationSourceReadError,ImplementationIssue
 import {releaseWorkspace} from './repair-workspace.js';
 import {implementationResultHead as provenHead,readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
-export type ImplementationEntry={id:string;repository:string;store:string;root:string;objects:string;H0:string;base:string;target:string;context:QueueContext;config:{path:string;sha256:string};allowedPaths:string[];materialPaths:string[];protectedPaths:string[];testPlan:string;testPlanSha256:string;approvedIssues:Array<{number:number;bodySha256:string;adjudication:string;goal:string;acceptance:string[]}>;authorization:{implement:string;test:string};budgets:Array<{action:'implement'|'test';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;executionKind:'fixture'|'native_capture';demonstrationFixture:boolean;materialView?:'selected_files';projectFiles?:true;workflowPrompt?:CodingWorkflowPrompt;workRequestId?:string;issueReviewSha256?:string;currentCheck?:CurrentCheckRef;initialRepairRounds?:0};
+export type ImplementationEntry={id:string;repository:string;store:string;root:string;objects:string;H0:string;base:string;target:string;context:QueueContext;config:{path:string;sha256:string};allowedPaths:string[];materialPaths:string[];protectedPaths:string[];testPlan:string;testPlanSha256:string;testEnvironment?:Pick<ProjectContract,'dependencyHash'|'generatedDirectories'>;approvedIssues:Array<{number:number;bodySha256:string;adjudication:string;goal:string;acceptance:string[]}>;authorization:{implement:string;test:string};budgets:Array<{action:'implement'|'test';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;executionKind:'fixture'|'native_capture';demonstrationFixture:boolean;materialView?:'selected_files';projectFiles?:true;workflowPrompt?:CodingWorkflowPrompt;workRequestId?:string;issueReviewSha256?:string;currentCheck?:CurrentCheckRef;initialRepairRounds?:0};
 type Entry=ImplementationEntry;
 type ReadEntry=Pick<Entry,'id'|'repository'|'store'|'target'>;
 type CoveredCombinationMember={source:string;root:string;requestId:string;authorityHead:string;planSha256:string;store:string};
@@ -57,11 +57,13 @@ const formalRequirements=(ended:EndedRepairSupplement)=>[ended.published!.contra
 function supplementReviewInput(repository:string,target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement):SupplementReviewInput{
   return {repository,target,H1,requestId,text,...(ended?.published?{formalBase:hash(canonical(ended.published))}:{})};
 }
-async function ordinaryTestPlan(original:{testPlan:string;testPlanSha256:string}){
+type OrdinaryTestSource=Pick<ProjectRequest,'testPlan'|'testPlanSha256'|'dependencyHash'>;
+async function ordinaryTestPlan(original:OrdinaryTestSource){
   const registered=await regular(original.testPlan).catch(()=>{throw new Error('implementation_original_plan_changed');});
   if(hash(registered)!==original.testPlanSha256)throw new Error('implementation_original_plan_changed');
   const {tools:ordinaryTools,...ordinaryConfig}=JSON.parse(registered.toString());
-  if(!Array.isArray(ordinaryTools)||!ordinaryTools.some(tool=>ordinaryValidationId(tool.id)))throw new Error('project_supplement_validation_not_product_work');
+  if(!Array.isArray(ordinaryTools)||!ordinaryTools.length||
+     original.dependencyHash===undefined&&!ordinaryTools.some(tool=>ordinaryValidationId(tool.id)))throw new Error('project_supplement_validation_not_product_work');
   return {ordinaryTools:ordinaryTools as Row[],ordinaryConfig};
 }
 type FormalTestRef=PublishedRepairPredecessor['testPlans'][number];
@@ -76,7 +78,7 @@ function inheritedFormalPlans(records:ReturnType<QueueStore['issueImplementation
   for(const original of [...predecessors,request])for(const ref of original.continuation?.endedRepair?.published?.testPlans??[])refs.set(ref.sha256,ref);
   return [...refs.values()];
 }
-export async function supplementTestPlan(original:{testPlan:string;testPlanSha256:string},amendment:ReviewedSupplement,published?:PublishedRepairPredecessor,inherited:FormalTestRef[]=[]){
+export async function supplementTestPlan(original:OrdinaryTestSource,amendment:ReviewedSupplement,published?:PublishedRepairPredecessor,inherited:FormalTestRef[]=[]){
   const {ordinaryTools,ordinaryConfig}=await ordinaryTestPlan(original);
   const replacements=new Set((amendment.validation.replaces??[]).map(change=>change.ref));
   for(const ref of replacements)if(!ordinaryTools.some(tool=>ordinaryValidationId(tool.id)&&validationRef(tool)===ref))throw new Error('project_supplement_validation_replacement_changed');
@@ -128,7 +130,11 @@ export class IssueImplementationControls{
     if(hash(bytes)!==sha256||!exactKeys(p,['schemaVersion','kind','entries'])||p.schemaVersion!==1||p.kind!=='tongxu-issue-implementation-catalog'||!Array.isArray(p.entries)||p.entries.length>8)throw new Error('implementation_catalog_invalid');
     const entries=p.entries.filter((e:Entry)=>e.repository?.toLowerCase()===repository.toLowerCase()) as Entry[];
     for(const e of entries){
-      if(!exactKeys(e,['id','repository','store','root','objects','H0','base','target','context','config','allowedPaths','materialPaths','protectedPaths','testPlan','testPlanSha256','approvedIssues','authorization','budgets','executionKind','demonstrationFixture',...(e.materialView!==undefined?['materialView']:[]),...(e.projectFiles!==undefined?['projectFiles']:[]),...(e.workflowPrompt!==undefined?['workflowPrompt']:[]),...(e.workRequestId!==undefined?['workRequestId']:[]),...(e.issueReviewSha256!==undefined?['issueReviewSha256']:[]),...(e.currentCheck!==undefined?['currentCheck']:[]),...(e.initialRepairRounds!==undefined?['initialRepairRounds']:[])])||e.initialRepairRounds!==undefined&&e.initialRepairRounds!==0||e.currentCheck!==undefined&&(!exactKeys(e.currentCheck,['path','sha256'])||typeof e.currentCheck.path!=='string'||resolve(e.currentCheck.path)!==e.currentCheck.path||!isAuthorityDigest(e.currentCheck.sha256))||e.materialView!==undefined&&e.materialView!=='selected_files'||e.projectFiles!==undefined&&(e.projectFiles!==true||e.materialView!==undefined||!Array.isArray(e.allowedPaths)||e.allowedPaths.length!==0)||e.workRequestId!==undefined&&!messageId(e.workRequestId)||!messageId(e.id)||![e.store,e.root,e.objects,e.config?.path,e.testPlan].every(path=>typeof path==='string'&&resolve(path)===path)||!isAuthorityDigest(e.config.sha256)||!isAuthorityDigest(e.testPlanSha256)||![e.H0,e.base].every(x=>/^[a-f0-9]{40}$/.test(x))||typeof e.demonstrationFixture!=='boolean'||!['fixture','native_capture'].includes(e.executionKind)||!Array.isArray(e.approvedIssues)||!e.approvedIssues.length||e.approvedIssues.length>32||!exactKeys(e.authorization,['implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['action','ledgerId','resourceRef','unit','quantity'])||!['implement','test'].includes(b.action)))throw new Error('implementation_entry_invalid');
+      if(!exactKeys(e,['id','repository','store','root','objects','H0','base','target','context','config','allowedPaths','materialPaths','protectedPaths','testPlan','testPlanSha256',...(e.testEnvironment!==undefined?['testEnvironment']:[]),'approvedIssues','authorization','budgets','executionKind','demonstrationFixture',...(e.materialView!==undefined?['materialView']:[]),...(e.projectFiles!==undefined?['projectFiles']:[]),...(e.workflowPrompt!==undefined?['workflowPrompt']:[]),...(e.workRequestId!==undefined?['workRequestId']:[]),...(e.issueReviewSha256!==undefined?['issueReviewSha256']:[]),...(e.currentCheck!==undefined?['currentCheck']:[]),...(e.initialRepairRounds!==undefined?['initialRepairRounds']:[])])||e.initialRepairRounds!==undefined&&e.initialRepairRounds!==0||e.currentCheck!==undefined&&(!exactKeys(e.currentCheck,['path','sha256'])||typeof e.currentCheck.path!=='string'||resolve(e.currentCheck.path)!==e.currentCheck.path||!isAuthorityDigest(e.currentCheck.sha256))||e.materialView!==undefined&&e.materialView!=='selected_files'||e.projectFiles!==undefined&&(e.projectFiles!==true||e.materialView!==undefined||!Array.isArray(e.allowedPaths)||e.allowedPaths.length!==0)||e.workRequestId!==undefined&&!messageId(e.workRequestId)||!messageId(e.id)||![e.store,e.root,e.objects,e.config?.path,e.testPlan].every(path=>typeof path==='string'&&resolve(path)===path)||!isAuthorityDigest(e.config.sha256)||!isAuthorityDigest(e.testPlanSha256)||![e.H0,e.base].every(x=>/^[a-f0-9]{40}$/.test(x))||typeof e.demonstrationFixture!=='boolean'||!['fixture','native_capture'].includes(e.executionKind)||!Array.isArray(e.approvedIssues)||!e.approvedIssues.length||e.approvedIssues.length>32||!exactKeys(e.authorization,['implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['action','ledgerId','resourceRef','unit','quantity'])||!['implement','test'].includes(b.action)))throw new Error('implementation_entry_invalid');
+      if(e.testEnvironment!==undefined&&(!e.projectFiles||!e.workRequestId||!exactKeys(e.testEnvironment,['dependencyHash','generatedDirectories'])||
+         !validProjectOutputDirectories(e.testEnvironment.generatedDirectories)||
+         e.testEnvironment.dependencyHash!==null&&!isAuthorityDigest(e.testEnvironment.dependencyHash)))
+        throw new Error('implementation_registered_test_environment_invalid');
       if(e.issueReviewSha256!==undefined&&(!e.workRequestId||!isAuthorityDigest(e.issueReviewSha256)))throw new Error('implementation_issue_review_binding_invalid');
       if(e.workflowPrompt&&(!e.workRequestId||e.workflowPrompt.use!=='engineering_owner'||
         e.workflowPrompt.executionContract!=='coding-loop-v2'||!isAuthorityDigest(e.workflowPrompt.packageSha256)||
@@ -183,7 +189,7 @@ export class IssueImplementationControls{
     approvalSha256:string;store:string;adoption:string;delegation:string}) {
     await this.catalog();
     const entry=this.entry(id);
-    if(!this.generated.has(id)||this.retired.has(id)||!entry.projectFiles||entry.workRequestId!==requestId||
+    if(!this.generated.has(id)||this.retired.has(id)||!entry.projectFiles||entry.testEnvironment||entry.workRequestId!==requestId||
        entry.store!==basis.store||entry.objects!==basis.source.path||entry.H0!==basis.source.H||entry.base!==basis.source.H||
        entry.issueReviewSha256!==basis.approvalSha256||entry.authorization.test!==basis.delegation)
       return null;
@@ -279,7 +285,7 @@ export class IssueImplementationControls{
     const definition=parseDevelopmentTask(Buffer.from(canonical({schemaVersion:1,kind:'tongxu-development-task',id:'implementation-'+body.requestId,repository:entry.repository,title:originalTitle??issue.title,goal,acceptance,source:issue.url+' body sha256 '+adopted.bodySha256+(amendment?' reviewed revision '+amendment.inputSha256:''),issue:issue.number,context:entry.context,workspace,base:entry.base,target:entry.target,paths:observedPaths})));
     const task=developmentTaskId(definition);
     const scopeQueue=await QueueStore.open(entry.store);let adoptedScope:ImplementationRequest['adoptedScope'],executorAccount:number;try{const authority=scopeQueue.authority();executorAccount=authority.configuration().profile.executorId;const adoption=authority.forScope(entry.context.scope.id,{item:task,target:entry.target}).currentAdoption;if(!adoption)throw new Error('implementation_scope_adoption_required');const original=authority.inspectRecordedDecision(adoption);if(original.proposal.kind!=='adopt_scope')throw new Error('implementation_scope_adoption_required');adoptedScope={adoption,body:original.proposal.body,bodySha256:hash(canonical(original.proposal.body)),source:original.source.sourceUrl};}finally{scopeQueue.close();}
-    const workspaceRequest:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:root,objects:entry.objects,candidate:{kind:'local-git',repository:'local/issue-implementation-source',pr:null,H:entry.H0,B:entry.base,target:entry.target},allowedPaths:entry.allowedPaths,materialPaths:entry.materialPaths,protectedPaths:entry.protectedPaths,contract:goal,testPlan:entry.testPlan,testPlanSha256:entry.testPlanSha256,findings:[],authorization:{source:issue.url+' adopted requirement; actual implement/test permission checked by original authority consumer',allowRepair:true,allowReconcileEnded:false,maxRepairRounds:followup?1:entry.initialRepairRounds??1},demonstrationFixture:entry.demonstrationFixture,generatedDirectories:[],...(entry.materialView?{materialView:entry.materialView}:{}),...(entry.projectFiles?{projectFiles:true as const}:{})};
+    const workspaceRequest:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:root,objects:entry.objects,candidate:{kind:'local-git',repository:'local/issue-implementation-source',pr:null,H:entry.H0,B:entry.base,target:entry.target},allowedPaths:entry.allowedPaths,materialPaths:entry.materialPaths,protectedPaths:entry.protectedPaths,contract:goal,testPlan:entry.testPlan,testPlanSha256:entry.testPlanSha256,findings:[],authorization:{source:issue.url+' adopted requirement; actual implement/test permission checked by original authority consumer',allowRepair:true,allowReconcileEnded:false,maxRepairRounds:followup?1:entry.initialRepairRounds??1},demonstrationFixture:entry.demonstrationFixture,generatedDirectories:[],...entry.testEnvironment,...(entry.materialView?{materialView:entry.materialView}:{}),...(entry.projectFiles?{projectFiles:true as const}:{})};
     const checked=entry.currentCheck?assertWorkCurrent(entry.currentCheck):null,selectedAI=original?original.implementationAI:followup?inheritedAI:checked?checked.binding.implementationAI??undefined:captureImplementationAI(entry.repository);if(selectedAI){const snapshot=parseImplementationAI(selectedAI,entry.repository);if(snapshot.scope.account.id!==executorAccount)throw new Error('ai_settings_outside_project');}
     // Legacy standalone catalogs declared the project-tools contract directly.
     // ProjectWork catalogs must carry the prompt verified in their actual preparation.
@@ -601,7 +607,7 @@ export class IssueImplementationControls{
       const original=q.issueImplementations().original(entry.id,entry.workRequestId);
       const definition=await workValidationDefinition(entry,original);
       const {ordinaryTools}=await ordinaryTestPlan(state.plan.request.workspaceRequest);
-      return {...definition,...(ordinaryTools.some(t=>t.id==='work-acceptance')?{}:{originalDefinitionStatus:'superseded_by_reviewed_revision'}),
+      return {...definition,...(entry.testEnvironment||ordinaryTools.some(t=>t.id==='work-acceptance')?{}:{originalDefinitionStatus:'superseded_by_reviewed_revision'}),
         supplement:{...amendment.validation,requirementSha256:amendment.inputSha256,readOnly:true}};
     }finally{q.close();}
   }
@@ -854,11 +860,13 @@ export class IssueImplementationControls{
       if(hash(bytes)!==fixed.sha256)throw new Error('formal_project_work_test_plan_changed');
       const {project}=JSON.parse(bytes.toString()) as {project:ProjectContract};
       const registered=records.original(source,requestId).workspaceRequest;
-      if(!project.projectFiles||project.generatedDirectories.length||registered.testPlanSha256!==sha256||
+      if(!project.projectFiles||canonical(project.generatedDirectories)!==canonical(registered.generatedDirectories)||
+         registered.dependencyHash!==undefined&&project.dependencyHash!==registered.dependencyHash||registered.testPlanSha256!==sha256||
          project.testPlanSha256!==sha256||hash(await read(registered.testPlan))!==sha256||
          hash(await read(project.testPlan))!==sha256)
         throw new Error('formal_project_work_test_plan_changed');
-      return {testPlan:project.testPlan,testPlanSha256:sha256,dependencyHash:project.dependencyHash};
+      return {testPlan:project.testPlan,testPlanSha256:sha256,dependencyHash:project.dependencyHash,
+        ...(project.generatedDirectories.length?{generatedDirectories:project.generatedDirectories}:{})};
     }finally{q.close();}
   }
   formalCriteriaCheckpoint(id:string){

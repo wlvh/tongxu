@@ -517,6 +517,10 @@ test('both ordinary review pages bind the same work and gate reception and merge
 test('both formal review pages and an independent receiver use the accepted factual Issue version',t=>firstUseProjectWork(t,'ordinary-factual-revision'));
 test('normal project work reuses reviewed validation and starts after a separate preparation interruption',t=>firstUseProjectWork(t,'project-new-file-registered-validation'));
 test('first reviewed Issues run linked or project validation with one engineering owner each',t=>firstUseProjectWork(t,'project-new-file-first-validation'));
+test('first reviewed TypeScript work waits for its registered environment and builds the actual tested candidate',async t=>{
+ if(!process.env.TONGXU_TEST_REGISTERED_NODE_MODULES)return t.skip('Requires registered Node dependencies for the configured Docker platform');
+ return firstUseProjectWork(t,'project-new-file-registered-build');
+});
 test('frozen V4 work starts while newer V5 approval on the same Issue is unreadable',t=>firstUseProjectWork(t,'workflow-same-issue'));
 test('ordinary V5 catalog creation refuses approval lost during Owner authorization',t=>firstUseProjectWork(t,'project-new-file-approval-catalog'));
 test('both HTTP start routes refuse unreadable V5 approval before first native input',t=>firstUseProjectWork(t,'project-new-file-approval-first-send'));

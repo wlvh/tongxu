@@ -140,7 +140,8 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   if(passed&&effective.test){
     const directory=join(root,'project-work-tests');
     if(await exists(directory)){
-      const ordinaryPlan:TestPlan={...independentPlan,project:{...independentPlan.project,...effective.test,projectFiles:true,generatedDirectories:[]}};
+      const ordinaryPlan:TestPlan={...independentPlan,project:{...independentPlan.project,...effective.test,projectFiles:true,
+        generatedDirectories:effective.test.generatedDirectories??[]}};
       const ordinary=await readTest('ordinary',directory,ordinaryPlan.project);
       const connection=async(path:string)=>(await json(join(path,'runtime','probe','execution.json'))).connection;
       if(canonical(await connection(directory))!==canonical(await connection(finalTest)))unknown();

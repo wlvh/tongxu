@@ -20,7 +20,7 @@ import {randomUUID} from 'node:crypto';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import {ProjectWorkStore,workProjectKey,type ProjectWorkDraft,type ProjectDevelopment,type PendingIssueRevision,type ProjectIssue as Issue} from './project-work-store.js';
 import {prepareRegisteredWork,prepareWorkProposal,readWorkProposal,checkWorkMaterial,fixedGit,readWorkPreparationDiagnostic,
-  projectNodeValidation,reviewedIssueTest,workAcceptancePlan,type FixedRepository} from './project-work-preparation.js';
+  installedProjectValidation,projectNodeValidation,registeredPlanFile,requirePlainNodeValidation,reviewedIssueTest,workAcceptancePlan,type FixedRepository} from './project-work-preparation.js';
 import {projectNodeTestScript} from './project-node-tests.js';
 import {applyWorkOwnerProposal,receiveWorkResult,verifyRepositoryPath,ensureWorkCommit,workAuthorityProfile,writeFixed,publishWorkIssueRevision,issueRevisionIntentKind,assertIssueRevisionUnsent} from './project-work-runtime.js';
 import {exactKeys,isAuthorityDigest,type AuthorityProfile,type ScopeBody} from './authority-contract.js';
@@ -41,7 +41,9 @@ import {implementationResultHead} from './implementation-owner-feedback.js';
 import type {FormalProjectWork,PublishedSupplementCheck} from './formal-repair-inbox.js';
 import type {FormalCandidate} from './formal-review-contract.js';
 type Row=Record<string,any>;
-export type ProjectWorkConfiguration={root:string;executor:{path:string;sha256:string};verification:DockerConfig;preparationTimeoutMs?:number;owner:Omit<AuthorityProfile,'repository'|'issue'|'kind'|'schemaVersion'>};
+type ProjectTestRegistration={repository:string;path:string;sha256:string};
+export type ProjectWorkConfiguration={root:string;executor:{path:string;sha256:string};verification:DockerConfig;preparationTimeoutMs?:number;
+  projectTests?:ProjectTestRegistration[];owner:Omit<AuthorityProfile,'repository'|'issue'|'kind'|'schemaVersion'>};
 type ReviewExecutionKind = 'fixture' | 'native_capture';
 type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string};
 type IntegrationTarget=Pick<WorkIntegrationPreviewInput,'B'|'target'>;
@@ -83,7 +85,12 @@ export class ProjectWork{
   private constructor(private config:ProjectWorkConfiguration,private store:ProjectWorkStore,private readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,private verify:(scope:ProjectChatScope)=>Promise<void>,private controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,private workflowRevision?:(scope:ProjectChatScope)=>string|undefined,private assertIntegrationTarget?:AssertIntegrationTarget,private readOnly=false,private sharedSource?:{root:string;formalMember?:SharedMemberLookup}){}
   static async open(reference:{path:string;sha256:string},readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,verify:(scope:ProjectChatScope)=>Promise<void>,controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,workflowRevision?:(scope:ProjectChatScope)=>string|undefined,assertIntegrationTarget?:AssertIntegrationTarget,readOnly=false,sharedSource?:{root:string;formalMember?:SharedMemberLookup}){
     const bytes=await regular(reference.path,128*1024);if(hash(bytes)!==reference.sha256)throw new Error('project_work_configuration_changed');const c=JSON.parse(bytes.toString()) as ProjectWorkConfiguration;
-    if(!exactKeys(c,['root','executor','verification','owner',...(c.preparationTimeoutMs!==undefined?['preparationTimeoutMs']:[])])||typeof c.root!=='string'||resolve(c.root)!==c.root||!exactKeys(c.executor,['path','sha256'])||resolve(c.executor.path)!==c.executor.path||!isAuthorityDigest(c.executor.sha256))throw new Error('project_work_configuration_invalid');
+    if(!exactKeys(c,['root','executor','verification','owner',...(c.preparationTimeoutMs!==undefined?['preparationTimeoutMs']:[]),...(c.projectTests!==undefined?['projectTests']:[])])||typeof c.root!=='string'||resolve(c.root)!==c.root||!exactKeys(c.executor,['path','sha256'])||resolve(c.executor.path)!==c.executor.path||!isAuthorityDigest(c.executor.sha256))throw new Error('project_work_configuration_invalid');
+    if(c.projectTests!==undefined&&(!Array.isArray(c.projectTests)||c.projectTests.length>32||c.projectTests.some(r=>
+       !exactKeys(r,['repository','path','sha256'])||typeof r.repository!=='string'||!/^[-\w.]+\/[-\w.]+$/.test(r.repository)||
+       typeof r.path!=='string'||resolve(r.path)!==r.path||!isAuthorityDigest(r.sha256))||
+       new Set(c.projectTests.map(r=>r.repository.toLowerCase())).size!==c.projectTests.length))
+      throw new Error('project_work_registered_test_configuration_invalid');
     if(c.preparationTimeoutMs!==undefined&&(!Number.isSafeInteger(c.preparationTimeoutMs)||c.preparationTimeoutMs<1000||c.preparationTimeoutMs>900000))throw new Error('project_work_preparation_timeout_invalid');
     c.verification=parseDockerConfig(c.verification);workAuthorityProfile(c.owner,{account:{id:c.owner.ownerId,login:'configuration'},repository:{id:1,nodeId:'configuration',fullName:'local/configuration'}} as ProjectChatScope,1);
     return new ProjectWork(c,await ProjectWorkStore.open(c.root,readOnly),readIssue,verify,controls,workflowRevision,assertIntegrationTarget,readOnly,sharedSource);
@@ -342,7 +349,10 @@ export class ProjectWork{
         throw new Error('project_work_registered_validation_ambiguous');
       selected??=candidate;
     }
-    const validation=selected??await projectNodeValidation(source,draft.issue,draft.goal,this.config.verification,approval.sha256);
+    const reference=this.config.projectTests?.find(r=>r.repository.toLowerCase()===source.repository.toLowerCase());
+    if(!selected&&!reference)await requirePlainNodeValidation(source);
+    const validation=selected??(reference?await installedProjectValidation(source,draft.issue,draft.goal,this.config.verification,approval.sha256,reference):
+      await projectNodeValidation(source,draft.issue,draft.goal,this.config.verification,approval.sha256));
     this.assertRegisteredDevelopment(scope,grant);
     approval.assertCurrent();
     return {...validation,grant};
@@ -1416,7 +1426,8 @@ export class ProjectWork{
       }
       if(useSourcedWorkflow&&!workflowPrompt)throw new Error(workflowProblem??'coding_workflow_source_unavailable');
       if(registered&&workflowPrompt){
-        const result=await prepareRegisteredWork(directory,source,d.issue,workflowPrompt,this.config.verification,registered.proposal,registered.reference);
+        const result=await prepareRegisteredWork(directory,source,d.issue,workflowPrompt,this.config.verification,registered.proposal,registered.reference,
+          'testPlanBytes' in registered?registered.testPlanBytes:undefined);
         if(job.stop)throw new Error('project_work_stopped');
         this.currentGate(scope,d);
         this.save(scope,{...d,preparation:{...d.preparation!,...result}},'registered_validation_bound',
@@ -1516,8 +1527,11 @@ export class ProjectWork{
     if(nodeSuite&&(!observed.observed.childProcess||observed.observed.nodeTest!==true))throw new Error('project_work_node_test_capability_required');
     await this.unchanged(scope,d);const predecessorFiles=d.restart?await(await this.controls(scope)).failureRestartFiles(d.restart.predecessor.source,d.restart.predecessor.requestId,d.restart.predecessor):[];
     const directories=[billingDirectory,environment,...(d.preparation!.registeredDevelopment?[]:[join(d.preparation!.directory,'native')])];
+    const preparationFiles=[join(d.preparation!.directory,'input.json')];
+    const registered=d.preparation!.registeredValidation;
+    if(registered&&'kind' in registered&&registered.kind==='project_registered_tests')preparationFiles.push(join(d.preparation!.directory,registeredPlanFile));
     const ref=await sealWorkCurrent(path,binding,billing.observedAt,Math.min(this.config.owner.maxGrantDurationMs,86400000),directories,
-      [join(d.preparation!.directory,'input.json'),this.config.executor.path,...predecessorFiles]);
+      [...preparationFiles,this.config.executor.path,...predecessorFiles]);
     this.currentGate(scope,d);d=this.store.get(scope,id);return this.save(scope,{...d,currentCheck:ref,stage:'prepared',problem:null},'current_check_completed','Exact old proposal rechecked against current source/environment and official metadata; no preparation model input');
   }
   async recheck(scope:ProjectChatScope,id:string){return this.job(scope,id,async()=>{let d=this.store.get(scope,id);if(d.catalog||!d.preparation?.proposal||d.stopRequested)throw new Error('project_work_recheck_unavailable');if(d.stage==='authorizing')throw new Error('project_work_authorizing_current_check_fixed');if(!d.currentCheck&&d.checking&&await exists(join(d.checking.directory,'check.json'))){const ref={path:join(d.checking.directory,'check.json'),sha256:hash(await regular(join(d.checking.directory,'check.json')))};assertWorkCurrent(ref,this.currentBinding(d),true);d=this.save(scope,{...d,currentCheck:ref},'current_check_recovered','Recover exact finished check before explicit recheck');}if(d.currentCheck){const value=assertWorkCurrent(d.currentCheck,this.currentBinding(d),true);let fresh=Date.parse(value.expiresAt)<=Date.now()||canonical(d.checking?.implementationAI??null)!==canonical(captureImplementationAI(scope.repository.fullName)??null);if(!fresh){try{assertWorkCurrent(d.currentCheck,this.currentBinding(d));}catch(e){if((e as Error).message!=='external_executable_changed_during_operation')throw e;fresh=true;}}if(fresh)d=this.save(scope,{...d,currentCheck:undefined,checking:undefined},'current_check_expired','Explicit fresh check; prior immutable evidence '+d.currentCheck.sha256+' retained');}else if(d.checking&&!await exists(join(d.checking.directory,'check.json'))){await assertCurrentAttemptEnded(d.checking.directory,this.config.verification);d=this.save(scope,{...d,checking:undefined},'current_check_ended','Previous read-only attempt known ended; retained at '+d.checking.directory);}await this.buildCurrent(scope,id);});}
@@ -1682,7 +1696,8 @@ export class ProjectWork{
       config.billing=draft.currentCheck?{mode:'existing_subscription_only',usageCreditsEnabled:false,evidence:draft.currentCheck.path,evidenceSha256:draft.currentCheck.sha256,observedAt:assertWorkCurrent(draft.currentCheck,this.currentBinding(draft)).observedAt}:{mode:'existing_subscription_only',usageCreditsEnabled:false,evidence:billingEvidence,evidenceSha256:hash(await regular(billingEvidence)),observedAt:(draft.preparation as Row).observedAt};
       const configPath=join(this.directory(draft),'executor.json');await writeFixed(configPath,canonical(config));
       const issueApproval=await this.requireIssueReview(scope,draft,true);
-      const plan=canonical(workAcceptancePlan(this.config.verification,proposal.validation.script)),testPlanSha256=hash(plan);
+      const registered=verified.registeredValidation;
+      const plan=verified.testPlanBytes??canonical(workAcceptancePlan(this.config.verification,proposal.validation.script)),testPlanSha256=hash(plan);
       if(verified.registeredValidation&&(verified.registeredValidation.issueReviewSha256!==issueApproval?.sha256||
          verified.registeredValidation.testPlanSha256!==testPlanSha256))throw new Error('project_work_registered_validation_changed');
       const testPlan=join(this.directory(draft),'tests.json');await writeFixed(testPlan,plan);
@@ -1691,6 +1706,8 @@ export class ProjectWork{
       const adjudication=verified.registeredValidation?'Existing registered validation '+verified.registeredValidation.testPlanSha256:
         'User-confirmed engineering preparation '+verified.captureSha256;
       const entry:ImplementationEntry={id:source,repository:scope.repository.fullName,store,root:join(this.directory(draft),'executions'),objects:draft.preparation!.repositoryPath,H0:draft.preparation!.H,base:draft.preparation!.H,target,context:{schemaVersion:1,scope:{id:scopeId,version:scopeVersion,source:draft.issue.url+' adopted scope '+adoption},arrangement:{id:source,version:'1',source:draft.issue.url+' explicit project work'},decisionKind:'delegated_action',requires:[]},config:{path:configPath,sha256:hash(canonical(config))},allowedPaths:grant?[]:proposal.allowedPaths,materialPaths:proposal.materialPaths,protectedPaths:proposal.protectedPaths,testPlan,testPlanSha256,approvedIssues:[{number:draft.issue.number,bodySha256:draft.issue.bodySha256,adjudication:adjudication+(issueApproval?' · exchanged Issue review '+draft.issue.bodySha256:''),goal:proposal.goal,acceptance:proposal.acceptance}],authorization:{implement:delegation,test:delegation},budgets:[],executionKind:config.executionKind??'native_capture',demonstrationFixture:false,...(grant?{projectFiles:true as const}:{materialView:'selected_files' as const}),...(verified.workflowPrompt?{workflowPrompt:verified.workflowPrompt}:{}),workRequestId:draft.requestId,...(issueApproval?{issueReviewSha256:issueApproval.sha256}:{}),...(draft.currentCheck?{currentCheck:draft.currentCheck}:{}),...(draft.restart?{initialRepairRounds:0 as const}:{})};
+      if(registered&&'kind' in registered&&registered.kind==='project_registered_tests')
+        entry.testEnvironment={dependencyHash:registered.dependencyHash,generatedDirectories:registered.generatedDirectories};
       const bytes=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[entry]}),path=join(this.directory(draft),'implementation.json');await writeFixed(path,bytes);
       beforePost();
       issueApproval?.assertCurrent();

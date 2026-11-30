@@ -10,7 +10,7 @@ import {join,dirname} from 'node:path';
 import type {AdoptedRepairRevision} from './formal-repair-inbox.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 
-export type FormalWorkTest=Pick<ProjectContract,'testPlan'|'testPlanSha256'|'dependencyHash'>;
+export type FormalWorkTest=Pick<ProjectContract,'testPlan'|'testPlanSha256'|'dependencyHash'>&Partial<Pick<ProjectContract,'generatedDirectories'>>;
 type TestPlanRef=Pick<FormalWorkTest,'testPlan'|'testPlanSha256'>;
 export type FormalWorkVerification={
   directory:string;
@@ -42,7 +42,7 @@ export async function effectiveFormalWorkTest(work:FormalWorkTest|null|undefined
   const replacements=formalWorkReplacements(revisions);
   if(!replacements.length)return {test:work??null};
   if(!work)throw new Error('formal_project_work_test_replacement_unverified');
-  const {bytes,plan}=await projectTestPlan({...work,generatedDirectories:[]});
+  const {bytes,plan}=await projectTestPlan({generatedDirectories:[],...work});
   // Filter original definitions before parsing can normalize their shape.
   const original=JSON.parse(bytes.toString()) as {tools:typeof plan.tools};
   for(const ref of replacements)
@@ -87,7 +87,7 @@ export async function checkFormalWorkTests(independent:TestPlanRef,work:FormalWo
   const bytes=await regular(independent.testPlan).catch(()=>{throw new Error('formal_independent_test_plan_changed');});
   if(hash(bytes)!==independent.testPlanSha256)throw new Error('formal_independent_test_plan_changed');
   const formal=parsePlan(JSON.parse(bytes.toString()));
-  const {plan}=await projectTestPlan({...work,generatedDirectories:[]}).catch(()=>{throw new Error('formal_project_work_test_plan_changed');});
+  const {plan}=await projectTestPlan({generatedDirectories:[],...work}).catch(()=>{throw new Error('formal_project_work_test_plan_changed');});
   if(formal.schemaVersion!==2||canonical(formal.executor)!==canonical(plan.executor)||
      formal.dependencyDirectory!==plan.dependencyDirectory)
     throw new Error('formal_project_work_test_environment_incompatible');
@@ -110,6 +110,7 @@ export async function verifiedFormalWorkTests(work:FormalWorkTest,proof:FormalWo
     const registered=proof.independent?work:test;
     if(proof.binding.testPlanSha256!==registered.testPlanSha256||proof.plan.project.testPlanSha256!==registered.testPlanSha256||
        proof.plan.project.dependencyHash!==registered.dependencyHash||
+       canonical(proof.plan.project.generatedDirectories)!==canonical(registered.generatedDirectories??[])||
        (proof.independent?independent?.testPlanSha256!==work.testPlanSha256:proof.plan.project.testPlan!==test.testPlan))
       throw new Error('formal_project_work_test_capture_changed');
     const result=proof.independent?await equivalentFormalWorkExecution(work,proof):(await readFailedValidationTests(proof.directory,proof.plan,false)).result;
