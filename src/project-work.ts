@@ -242,7 +242,7 @@ export class ProjectWork{
       for(const verify of [...members,...steps])verify();
     };
     check();
-    return {check,test,validation:{...verified,B:source.B},directory:combination.directory,anchor};
+    return {check,test,stores:covered.map(member=>member.store),validation:{...verified,B:source.B},directory:combination.directory,anchor};
   }
   private sharedReference(scope:ProjectChatScope,receipt:string,H?:string,workId?:string){
     const candidates=this.store.sharedIntegrations(scope,receipt,H).filter(binding=>binding.source.B===scope.repository.defaultHead&&
@@ -1141,7 +1141,7 @@ export class ProjectWork{
       throw new Error('formal_original_project_work_changed');
     return {...scope,repository:{...scope.repository,fullName:repository}};
   }
-  async storedDeliveryCheckpoint(scope:ProjectChatScope,work:FormalProjectWork,binding:FormalCombinationBinding):Promise<(()=>void)&{test?:FormalWorkTest}>{
+  async storedDeliveryCheckpoint(scope:ProjectChatScope,work:FormalProjectWork,binding:FormalCombinationBinding):Promise<(()=>void)&{test?:FormalWorkTest;stores?:string[]}>{
     const draft=this.store.get(scope,work.id),controls=await this.controls(scope,work.target.source);
     if(binding.workId!==work.id||draft.source!==work.target.source||draft.requestId!==work.target.requestId||
        !await controls.matchesOriginalTarget(work.target))
@@ -1189,8 +1189,8 @@ export class ProjectWork{
   async checkFormalCombination(scope:ProjectChatScope,binding:FormalCombinationBinding,readTest=false,supplement?:PublishedSupplementCheck){
     if(binding.shared){
       if(supplement)throw new Error('project_shared_supplement_binding_changed');
-      const {check,test}=await this.checkedSharedIntegration(scope,binding);
-      return Object.assign(check,readTest?{test}:{});
+      const {check,test,stores}=await this.checkedSharedIntegration(scope,binding);
+      return Object.assign(check,readTest?{test,stores}:{});
     }
     const {workId,version,issueBodySha256,source,H,kind,integration}=binding;
     const work=()=>{
@@ -1254,7 +1254,7 @@ export class ProjectWork{
     if(!readTest)return assertCurrent;
     const test=await controls.formalWorkTest(d.source,d.requestId,current.requestId,source.H,current.testPlanSha256);
     assertCurrent();
-    return Object.assign(assertCurrent,{test});
+    return Object.assign(assertCurrent,{test,stores:[checkpoint.store]});
   }
   private combinationIsCurrent(d:ProjectWorkDraft,result:Awaited<ReturnType<ProjectWork['implementationState']>>,input:WorkIntegrationPreviewInput){
     const status=this.resultStatus(d,result);

@@ -880,7 +880,7 @@ export class IssueImplementationControls{
       finally{db.close();}
     };
     const before=read();
-    return ()=>{if(read()!==before)throw new Error('formal_original_project_work_changed');};
+    return Object.assign(()=>{if(read()!==before)throw new Error('formal_original_project_work_changed');},{store:entry.store});
   }
   async formalCandidateLinks(source:string,requestIds:readonly string[],H:string){
     const entry=this.entry(source),q=await QueueStore.open(entry.store);

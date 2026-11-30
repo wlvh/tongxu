@@ -851,7 +851,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await settings.checkWorkflow(scopedProject,{requestId,mode:'first-adoption'},async()=>{},async()=>({main:'e'.repeat(40),firstMerged:true}));
      await settings.activateWorkflow(scopedProject,{checkRequestId:requestId,revision},async()=>{},async()=>({
        runtimeHead:H,runtimeFilesSha256:hash('fixture runtime'),operation:randomUUID(),materialSha256:hash('fixture material'),
-       testReport:'Controlled adoption evidence for the workbench fixture'
+       testReport:'Controlled adoption evidence for the workbench fixture',withCurrent:<T>(commit:()=>T)=>commit()
      }));
    }finally{await settings.close();}
  };

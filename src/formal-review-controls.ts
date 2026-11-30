@@ -1,5 +1,5 @@
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
-import {sameFormalPR,type FormalPRIdentity,type FixedDeliveryFile} from './formal-delivery-context.js';
+import {assertFormalDeliveryFile,sameFormalPR,type FormalPRIdentity,type FixedDeliveryFile} from './formal-delivery-context.js';
 import {projectFormalIssue} from './formal-delivery-work.js';
 import {FormalWorkCriteriaChanged,formalWorkCriteria,sharedCombinationEvidence,type FormalCombinationBinding,type FormalCriteriaStaleness,type SharedFormalAdoption} from './project-work.js';
 import {sourceTick} from './event-tick.js';
@@ -21,7 +21,7 @@ import {shaPattern} from './contract.js';
 import {resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {assemblePromptSet} from './role-prompts.js';
-import {captureFormalReviewAI,captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationEvidence} from './ai-settings.js';
+import {captureFormalReviewAI,captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationProof} from './ai-settings.js';
 import {currentReviewPageQueue,formalReviewMaterial} from './formal-review-material.js';
 import {readFormalIntegrationReview} from './formal-integration-review.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
@@ -48,7 +48,7 @@ export type FormalSourceReader=(entry:FormalEntry,source:Source)=>Promise<Formal
 export type ResolveFormalWork=(candidate:FormalSource['candidate'],issue:{number:number;bodySha256:string})=>Promise<{
  projectWork:FormalProjectWork;projectCombination:FormalCombinationBinding;workflowRevision?:string;
 }|undefined>;
-type VerifyCombination=(binding:FormalCombinationBinding,readTest?:boolean,supplement?:PublishedSupplementCheck)=>Promise<(()=>void)&{test?:FormalWorkTest}>;
+type VerifyCombination=(binding:FormalCombinationBinding,readTest?:boolean,supplement?:PublishedSupplementCheck)=>Promise<(()=>void)&{test?:FormalWorkTest;stores?:string[]}>;
 type RecoverCombination=(work:FormalProjectWork,candidate:FormalFrozenRequest['candidate'],issue:FormalSource['issue'],testPlanSha256?:string)=>Promise<FormalCombinationBinding|null>;
 type StoredWorkCheck={verify:VerifyCombination;recover:RecoverCombination};
 type InstalledMergeBasis={repositoryId:number;target:string;reviewedBase:string;observedTip:string};
@@ -276,10 +276,12 @@ export class FormalReviewControls{
    catch{return null;}
   }
   const basis:InstalledMergeBasis={repositoryId:binding.repositoryId,target:binding.targetRef,reviewedBase:binding.B,observedTip};
-  return {basis,merge:{operation:proof.operation,commit:proof.commit,targetTip:observedTip}};
+  return {basis,merge:{operation:proof.operation,commit:proof.commit,targetTip:observedTip},
+    original:{directory,lookup:{repository:expected.repository,repositoryId:observed.repositoryId,pr:expected.pr,mergeCommit:commit},
+      sha256:hash(canonical(proof))}};
  }
  async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string,packageSha256?:string,
-   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'],source:Source,merge?:InstalledMergeBasis)=>StoredWorkCheck):Promise<WorkflowActivationEvidence|null>{
+   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'],source:Source,merge?:InstalledMergeBasis)=>StoredWorkCheck):Promise<WorkflowActivationProof|null>{
   await this.catalog();
   for(const {entry,source} of this.entries){
    const q=await QueueStore.open(source.store);
@@ -293,6 +295,8 @@ export class FormalReviewControls{
        selected.request.peerMode||selected.terminal?.result.formalPeer||selected.terminal?.result.status!=='pass')continue;
     // The selected operation owns its two complete sessions. Its predecessor
     // supplies repair provenance and inherited stops, not the release verdict.
+    const snapshot=q.workflowReleaseSnapshot(entry.id,selected.item,selected.operation);
+    if(!snapshot.applicable)continue;
     const bound=!!(selected.request.projectWork||selected.request.projectCombination||selected.request.projectWorkTest);
     if(!installedWork||!bound){
      const current=await this.currentView(q,selected);
@@ -301,7 +305,7 @@ export class FormalReviewControls{
      if(criteriaStatus&&criteriaStatus!=='current')continue;
     }
     const report=q.status().items.find((item:Row)=>item.id===selected.item);
-    if(!report?.summary.evidenceComplete||!report.summary.reportId)continue;
+    if(!report?.summary.evidenceComplete||!report.summary.reportId||snapshot.reportId!==report.summary.reportId)continue;
     const expected=selected.request.candidate,tree=await gitReadOnly(selected.request.project.objects,['rev-parse',expected.H+'^{tree}']);
     if(report.summary.tree!==tree||!selected.request.material.sourceEvidence?.candidateMaterial?.some((original:Row)=>
        original.item===selected.item&&original.summary?.evidenceComplete===true&&
@@ -320,11 +324,13 @@ export class FormalReviewControls{
      const current=records.currentSource(selected.item);
      if(!current.current||current.prerequisites.length)continue;
     }
+    let checkWork:Awaited<ReturnType<VerifyCombination>>|undefined;
     if(bound&&installedWork){
      try{
       const work=installedWork(selected.request,live.observedIssue??live.issue,source,published?.basis),checked=await this.currentView(q,selected,work.recover);
       if(checked.terminal?.result.status!=='pass')continue;
-      (await this.checkReviewCriteria(q,checked,undefined,work))();
+      checkWork=await this.checkReviewCriteria(q,checked,undefined,work);
+      checkWork();
       if(shared){
        const current=records.state(selected.operation);
        if(current.stopped||current.holdsTarget||!current.resourcesSettled||
@@ -333,8 +339,22 @@ export class FormalReviewControls{
      }
      catch{continue;}
     }
+    const original=published?.original,stores=[...(checkWork?.stores??[]),...(original?[original.directory]:[])];
+    const withCurrent=<T>(commit:()=>T)=>QueueStore.withWorkflowReleaseSources(source.store,stores,(locked,assertFiles)=>{
+      try{
+        assertFormalDeliveryFile({path:this.path,sha256:this.sha256});
+        const current=locked.get(source.store)!.workflowReleaseSnapshot(entry.id,selected.item,selected.operation);
+        if(!current.applicable||current.sha256!==snapshot.sha256||original&&
+           hash(canonical(locked.get(original.directory)!.merges().releaseProof(original.lookup)))!==original.sha256)
+          throw new Error('coding_workflow_activation_evidence_required');
+        checkWork?.();
+        if(checkWork?.test)assertFormalTestPlan(checkWork.test,'coding_workflow_activation_evidence_required');
+        assertFiles();
+      }catch(error){throw new Error('coding_workflow_activation_evidence_required',{cause:error});}
+      return commit();
+    });
     return {runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:report.summary.reportId,
-     release:{repository:expected.repository,pr:expected.pr,H:expected.H,B:expected.B,target:expected.target,tree,...(published?{merge:published.merge}:{})}};
+     release:{repository:expected.repository,pr:expected.pr,H:expected.H,B:expected.B,target:expected.target,tree,...(published?{merge:published.merge}:{})},withCurrent};
    }finally{q.close();}
   }
   return null;

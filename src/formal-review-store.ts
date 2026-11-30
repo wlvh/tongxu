@@ -397,6 +397,7 @@ export class FormalReviews{
       return state;
     });
   }
+  latestEntryOperation(entry:string){return this.entryRegistrations(entry).at(-1)?.object??null;}
   forWorkTarget(entry:string,target:SupplementTarget){
     const key=canonical(target);
     const registered=this.entryRegistrations(entry).map(({object,data})=>{

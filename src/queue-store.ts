@@ -507,7 +507,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     // consumer queue. The consumer rechecks the reference under both locks.
     try{return original.transaction(()=>effect(()=>{}));}finally{original.close();}
   }
-  private withFormalCompositionEffect<T>(stores:readonly string[],effect:(locked:ReadonlyMap<string,QueueStore>,assertFiles:()=>void)=>T):T{
+  private withFormalCompositionEffect<T>(stores:readonly string[],effect:(locked:ReadonlyMap<string,QueueStore>,assertFiles:()=>void)=>T,commit=true):T{
     if(this.db.isTransaction)throw new Error('formal_delivery_source_lock_order');
     const queues=new Map<string,QueueStore>();
     try{
@@ -524,7 +524,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         for(const q of queues.values())if(QueueStore.databaseFileId(join(q.directory,'queue.sqlite'))!==q.databaseFile)
           throw new Error('formal_delivery_source_changed');
       });
-      this.db.exec('COMMIT');
+      if(commit)this.db.exec('COMMIT');
       return result;
     }finally{
       for(const q of [...queues.values()].reverse()){
@@ -532,6 +532,29 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         if(q!==this)q.close();
       }
     }
+  }
+  static withWorkflowReleaseSources<T>(directory:string,stores:readonly string[],effect:(locked:ReadonlyMap<string,QueueStore>,assertFiles:()=>void)=>T){
+    const q=this.connectStored(directory,false);
+    try{return q.withFormalCompositionEffect(stores,effect,false);}finally{q.close();}
+  }
+  workflowReleaseSnapshot(entry:string,item:string,operation:string){
+    const read=()=>{
+      const records=this.formalReviewRecords(fn=>fn()),state=records.state(operation);
+      const row=this.item(item),packet=this.packet(row.current_packet),{context,report}=this.packetEvidence(packet);
+      const latest=records.latestEntryOperation(entry),result=state.terminal?.result;
+      const adoption=state.request.material.adoptedScope?.adoption;
+      const owner=adoption?new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id))
+        .forScope(context.scope.id,{item,target:state.request.candidate.target}):null;
+      const applicable=(!latest||latest===operation)&&!state.stopped&&!state.holdsTarget&&state.resourcesSettled&&
+        state.request.executionKind==='native_capture'&&!state.request.peerMode&&result?.status==='pass'&&!result.formalPeer&&
+        !row.observation_conflict&&(!owner||owner.currentAdoption===adoption);
+      const inputs={latest,request:state.requestSha256??hash(canonical(state.request)),terminal:hash(canonical(result??null)),packet:packet.id,
+        fingerprint:packet.fingerprint,report:packet.report_hash,adoption:owner?.currentAdoption,
+        sources:this.eventSourceStates(row).map(({registered,current,materialBound,state,index,profile,reason})=>({registered,current,materialBound,
+          candidate:state?.candidate,complete:state?.complete,material:index?.result?.semantic&&eventMaterialHash(index.result.semantic),profile,reason}))};
+      return {applicable,sha256:hash(canonical(inputs)),reportId:report.id};
+    };
+    return this.db.isTransaction?read():this.transaction(read);
   }
   private ordinaryDeliveryWork(context:FormalDeliveryContext,source:FormalDeliveryContext['sources'][number],candidate:Row,catalogBytes:Buffer){
     if(!context.projectWork)return null;

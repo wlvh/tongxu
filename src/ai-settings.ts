@@ -46,6 +46,7 @@ export type AISettingsScope={account:{id:number};repository:{id:number;nodeId:st
 export type AIPreferenceSnapshot={revision:number;scope:AISettingsScope;roles:Partial<Record<AIRole,AIRuntimeChoice>>;errors?:Partial<Record<AIRole,string>>};
 export type WorkflowActivationEvidence={runtimeHead:string;runtimeFilesSha256:string;operation:string;materialSha256:string;testReport:string;
   release?:{repository:string;pr:number;H:string;B:string;target:string;tree:string;merge?:{operation:string;commit:string;targetTip:string}}};
+export type WorkflowActivationProof=WorkflowActivationEvidence&{withCurrent:<T>(commit:()=>T)=>T};
 const context=new AsyncLocalStorage<AIPreferenceSnapshot>();
 export const withAIPreferences=<T>(snapshot:AIPreferenceSnapshot,fn:()=>T):T=>context.run(structuredClone(snapshot),fn);
 export const currentAIPreferences=(roles?:AIRole[])=>{const snapshot=context.getStore();if(!snapshot)return null;const copy=structuredClone(snapshot);if(roles){copy.roles=Object.fromEntries(Object.entries(copy.roles).filter(([role])=>roles.includes(role as AIRole)));copy.errors=Object.fromEntries(Object.entries(copy.errors??{}).filter(([role])=>roles.includes(role as AIRole)));}return copy;};
@@ -190,7 +191,7 @@ export class AISettings{
   }
   workflowRevision(scope:AISettingsScope){return (this.adoptedWorkflow(scope)?.revision??upstreamRevision) as string;}
   async activateWorkflow(scope:AISettingsScope,input:unknown,verify:()=>Promise<void>,
-    proof:(revision:string,packageSha256:string)=>Promise<WorkflowActivationEvidence|null>){
+    proof:(revision:string,packageSha256:string)=>Promise<WorkflowActivationProof|null>){
     const b=input as {checkRequestId:string;revision:string};
     if(!exactKeys(b,['checkRequestId','revision'])||!chatId(b.checkRequestId)||typeof b.revision!=='string'||!/^[a-f0-9]{40}$/.test(b.revision))
       throw new Error('coding_workflow_request_invalid');
@@ -206,8 +207,10 @@ export class AISettings{
        (priorRevision===upstreamRevision?(check.mode!=='first-adoption'||b.revision!==firstCodingWorkflowRevision):check.mode!=='upstream-main'))
       throw new Error('coding_workflow_checked_candidate_required');
     await verify();
-    const evidence=await proof(b.revision,identity.packageSha256);
-    if(!evidence||!/^[a-f0-9]{40}$/.test(evidence.runtimeHead)||!/^[a-f0-9]{64}$/.test(evidence.runtimeFilesSha256)||!chatId(evidence.operation)||
+    const observed=await proof(b.revision,identity.packageSha256);
+    if(!observed||typeof observed.withCurrent!=='function')throw new Error('coding_workflow_activation_evidence_required');
+    const {withCurrent,...evidence}=observed;
+    if(!/^[a-f0-9]{40}$/.test(evidence.runtimeHead)||!/^[a-f0-9]{64}$/.test(evidence.runtimeFilesSha256)||!chatId(evidence.operation)||
        !/^[a-f0-9]{64}$/.test(evidence.materialSha256)||typeof evidence.testReport!=='string'||!evidence.testReport)
       throw new Error('coding_workflow_activation_evidence_required');
     await verify();
@@ -217,17 +220,19 @@ export class AISettings{
     const adoption={revision:b.revision,previousRevision:priorRevision,packageSha256:identity.packageSha256,
       checkRequestId:b.checkRequestId,evidence,activatedAt:new Date().toISOString()};
     const key=scopeKey(scope);
-    this.db.exec('BEGIN IMMEDIATE');
-    try{
-      const current=this.adoptedWorkflow(scope);
-      if(current?.revision===b.revision&&current.packageSha256===identity.packageSha256){this.db.exec('COMMIT');return current;}
-      if(canonical(current)!==canonical(original))throw new Error('coding_workflow_checked_candidate_required');
-      this.db.exec('CREATE TABLE IF NOT EXISTS workflow_adoption_history(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request))');
-      if(current)this.db.prepare('INSERT OR IGNORE INTO workflow_adoption_history VALUES (?,?,?)').run(key,current.checkRequestId,canonical(current));
-      this.db.prepare('INSERT INTO workflow_adoption VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET body=excluded.body').run(key,canonical(adoption));
-      this.db.exec('COMMIT');
-      return adoption;
-    }catch(error){this.db.exec('ROLLBACK');throw error;}
+    return withCurrent(()=>{
+      this.db.exec('BEGIN IMMEDIATE');
+      try{
+        const current=this.adoptedWorkflow(scope);
+        if(current?.revision===b.revision&&current.packageSha256===identity.packageSha256){this.db.exec('COMMIT');return current;}
+        if(canonical(current)!==canonical(original))throw new Error('coding_workflow_checked_candidate_required');
+        this.db.exec('CREATE TABLE IF NOT EXISTS workflow_adoption_history(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request))');
+        if(current)this.db.prepare('INSERT OR IGNORE INTO workflow_adoption_history VALUES (?,?,?)').run(key,current.checkRequestId,canonical(current));
+        this.db.prepare('INSERT INTO workflow_adoption VALUES (?,?) ON CONFLICT(scope) DO UPDATE SET body=excluded.body').run(key,canonical(adoption));
+        this.db.exec('COMMIT');
+        return adoption;
+      }catch(error){this.db.exec('ROLLBACK');throw error;}
+    });
   }
   async workflow(use?: string,scope?:AISettingsScope,proof?:(revision:string,packageSha256:string)=>Promise<WorkflowActivationEvidence|null>) {
     const adopted=scope?this.adoptedWorkflow(scope):null;

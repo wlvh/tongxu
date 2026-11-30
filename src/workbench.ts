@@ -334,7 +334,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             return item;
           }:undefined,merge?.reviewedBase);
       });
-    return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
+    return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256,
+      withCurrent:<T>(commit:()=>T)=>evidence.withCurrent(()=>{
+        if(closing)throw new Error('workbench_closing');
+        github!.assertSelection(scope);
+        return commit();
+      })}:null;
   };
   const implementations=new Map<string,Promise<IssueImplementationControls>>();
   const openImplementation=async(scope:NonNullable<Awaited<ReturnType<GitHubProjects['confirmSelection']>>>,source?:string):Promise<IssueImplementationControls>=>{

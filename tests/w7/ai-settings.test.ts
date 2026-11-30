@@ -22,6 +22,7 @@ import {mergePayload} from '../../src/merge-contract.js';
 import type {ReceiverPlan} from '../../src/receiver.js';
 import {receiverMain} from '../../src/receiver-cli.js';
 import {managedMergeAction} from '../../src/managed-merge.js';
+import {MergeRecords} from '../../src/merge-store.js';
 import {messageFixture} from '../w6/message-fixture.js';
 import {messageAuthority} from '../w6/message-authority-fixture.js';
 import {merge,reserve} from '../merge/formal-delivery-fixture.js';
@@ -58,12 +59,17 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
  const nextDigest=hash(canonical(files));
  await writeFile(join(packages,'releases.json'),canonical({[next]:nextDigest}));
  const workflowPackage=(selected=revision)=>readCodingWorkflowRevision(selected,packages);
- t.mock.method(FormalReviews.prototype,'forEntry',(id:string)=>{
-   assert.equal(id,'installed');checked++;
-   return [{operation,item:release.item,resourcesSettled:true,terminal:{result:{status:'pass'}},
+ const releaseState=()=>({operation,item:release.item,resourcesSettled:true,terminal:{result:{status:'pass'}},
      request:{candidate,project:{objects:release.plan.objects,demonstrationFixture:false,...workTest},executionKind:kind,
        workflowReview:{correctness:{revision:provedRevision,packageSha256:provedRevision===next?nextDigest:initial.identity.packageSha256}},
-       material,...(linked?{projectWork,projectCombination:combination,projectWorkTest:workTest}:{})}}];
+       material,...(linked?{projectWork,projectCombination:combination,projectWorkTest:workTest}:{})}});
+ t.mock.method(FormalReviews.prototype,'forEntry',(id:string)=>{
+   assert.equal(id,'installed');checked++;
+   return [releaseState()];
+ });
+ const originalState=FormalReviews.prototype.state;
+ t.mock.method(FormalReviews.prototype,'state',function(this:FormalReviews,id:string){
+   return id===operation?releaseState():originalState.call(this,id);
  });
  const catalog=await FormalReviewControls.installedWorkflowCatalog(ref,sources,async()=>live);
  const proof=()=>catalog.workflowReleaseProof(revision,c.H,hash('runtime'));
@@ -334,8 +340,9 @@ test('normal workflow adoption consumes the original authorized exact merge and 
  assert.equal(record.executionKind,'fixture');assert.equal(await observe(f.store,{...lookup,repositoryId:71}),null);
  state='closed';merged=true;reportedMerge=M;tip=M;
  await waiting(); // The app must refuse the actual fixture receipt as a release credential.
- t.mock.method(QueueStore,'observeManagedRelease',async(directory:string,query:Parameters<typeof observe>[1])=>{
-   const proof=await observe(directory,query);return proof&&{...proof,executionKind:'external'};
+ const releaseProof=MergeRecords.prototype.releaseProof;
+ t.mock.method(MergeRecords.prototype,'releaseProof',function(this:MergeRecords,query:Parameters<typeof releaseProof>[0]){
+   const proof=releaseProof.call(this,query);return proof&&{...proof,executionKind:'external'};
  });
  // Change one original fact at a time. Only the presentation of external provenance is simulated.
  const otherTip=await commit([B,H],'different merge with the same tree');
@@ -432,7 +439,7 @@ test('a fixed workflow check can acquire its missing package after main advances
   assert.equal(newer.packageSha256,null);
   const configured=await left.activateWorkflow(project,activation,verify,async()=>({
     runtimeHead:'a'.repeat(40),runtimeFilesSha256:'b'.repeat(64),operation:randomUUID(),materialSha256:'c'.repeat(64),
-    testReport:'Only the settings proof contract is exercised here.'
+    testReport:'Only the settings proof contract is exercised here.',withCurrent:<T>(commit:()=>T)=>commit()
   }));
   assert.equal(configured.revision,X);
   assert.equal(configured.checkRequestId,request.requestId);
@@ -452,7 +459,9 @@ test('a verified workflow adoption sets the scoped default atomically and surviv
     await assert.rejects(settings.activateWorkflow(selected,input,current,missing),/activation_evidence_required/);
     assert.equal(settings.workflowRevision(selected),before);
     const evidence={runtimeHead:'b'.repeat(40),runtimeFilesSha256:'c'.repeat(64),operation:randomUUID(),materialSha256:'a'.repeat(64),testReport:'fixture accepted report reference'};
-    const adopted=await settings.activateWorkflow(selected,input,current,async revision=>{assert.equal(revision,input.revision);return evidence;});
+    const adopted=await settings.activateWorkflow(selected,input,current,async revision=>{
+      assert.equal(revision,input.revision);return {...evidence,withCurrent:<T>(commit:()=>T)=>commit()};
+    });
     assert.deepEqual(adopted.evidence,evidence);
     assert.equal(settings.workflowRevision(selected),firstCodingWorkflowRevision);
     assert.equal(settings.workflowRevision(scope(2)),before);

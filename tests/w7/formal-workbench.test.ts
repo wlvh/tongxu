@@ -3097,10 +3097,10 @@ test('formal peer Codex capture limit closes both owners with zero peer inputs',
  assert.equal((await f.calls()).length,1);assert.equal((await peer.calls()).length,0);
 });
 
-for(const mode of ['same peer','tamper','regular release'] as const)test(
- 'formal peer Codex repair '+({ 'same peer':'checks the original closed peer and reviews the published successor',tamper:'checks the original closed peer at write admission','regular release':'can release after an independent regular review of the published fix'}[mode]),
- {skip:mode==='regular release'&&!process.env.TONGXU_TEST_DOCKER_CONFIG,timeout:240000},async t=>{
- const tamper=mode==='tamper',regularRelease=mode==='regular release';
+for(const mode of ['same peer','tamper','regular release','late release gate'] as const)test(
+ 'formal peer Codex repair '+({ 'same peer':'checks the original closed peer and reviews the published successor',tamper:'checks the original closed peer at write admission','regular release':'can release after an independent regular review of the published fix','late release gate':'rechecks a committed stop or changed original at the final adoption write'}[mode]),
+ {skip:mode.endsWith('release')&&!process.env.TONGXU_TEST_DOCKER_CONFIG||mode==='late release gate'&&!process.env.TONGXU_TEST_DOCKER_CONFIG,timeout:240000},async t=>{
+ const tamper=mode==='tamper',regularRelease=mode==='regular release'||mode==='late release gate';
  const endpoint=process.env.TONGXU_TEST_DOCKER_CONFIG?
    JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')).endpoint:undefined;
  const docker: DockerConfig=regularRelease?JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')):
@@ -3201,6 +3201,87 @@ for(const mode of ['same peer','tamper','regular release'] as const)test(
    assert.equal(adopted.evidence.operation,child.operation);
    assert.equal(adopted.evidence.release.H,fix.H1);
    assert.equal(adopted.evidence.testReport,tested.report.id);
+   if(mode==='late release gate'){
+     const apps=new Set<Awaited<ReturnType<typeof startWorkbench>>>();
+     t.after(async()=>{for(const app of apps)await app.close();});
+     const common={schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Controlled release setting',
+       goal:'Recheck the exact original at the settings write',sources:f.sources.map(source=>({...source,title:source.id})),
+       formalReview:{path:f.catalog,sha256:hash(await readFile(f.catalog))}};
+     const openStop=join(f.root,'workflow-stop-view.json');await writeFile(openStop,canonical(common));
+     const stopView=await startWorkbench(openStop,undefined,{formalSourceReader:async()=>f.live});apps.add(stopView);
+     const request=async(app:Awaited<ReturnType<typeof startWorkbench>>,route:string,body?:object)=>{
+       const url=new URL(app.url),response=await fetch(url.origin+route,{method:body?'POST':'GET',
+         headers:{Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':String(scope.account.id),'X-Tongxu-Project':String(scope.repository.id),
+           ...(body?{Origin:url.origin,'Content-Type':'application/json'}:{})},body:body?JSON.stringify(body):undefined});
+       return {status:response.status,body:await response.json() as any};
+     };
+     t.mock.method(FormalReviewControls,'installedWorkflowCatalog',async()=>f.controls);
+     const reader=FormalReviewControls.prototype.workflowReleaseProof;
+     let beforeWrite:(()=>Promise<void>)|undefined,proofReads=0;
+     t.mock.method(FormalReviewControls.prototype,'workflowReleaseProof',async function(this:FormalReviewControls,...args:Parameters<typeof reader>){
+       const evidence=await reader.apply(this,args);proofReads++;
+       if(beforeWrite){assert.ok(evidence);const effect=beforeWrite;beforeWrite=undefined;await effect();}
+       return evidence;
+     });
+     const openSettings=async(suffix:string)=>{
+       const path=join(f.root,'workflow-view-'+suffix+'.json'),now=new Date().toISOString();
+       const bytes=canonical({...common,githubProjects:true,projectWork:f.entry.config,
+         projectSecretary:{root:join(f.root,'fixture-chats'),codexExecutable:f.n.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],
+           timeoutMs:30000,billing:'existing_subscription_only',executionKind:'fixture'},
+         aiSettings:{root:join(f.root,'fixture-settings-'+suffix),configured:[],disabledMcpServers:[]}});
+       const repository={id:scope.repository.id,nodeId:scope.repository.nodeId,full_name:f.live.candidate.repository,private:true,archived:false,description:'Controlled project',
+         defaultBranchRef:{name:fix.target??saved.request.candidate.target,target:{oid:fix.H1}},updated_at:now};
+       const runtime={sourceHead:fix.H1,nodeVersion:process.version,nodeExecutable:process.execPath,minimumNodeVersion:'24.0.0',buildNodeVersion:process.version,
+         planSha256:hash(bytes),runtimeFilesSha256:hash('fixture runtime files'),reproducedRuntimeFilesSha256:hash('fixture runtime files'),
+         buildProofKind:'tsc-complete-modules-v2' as const,emittedModulesSha256:hash('fixture modules'),verifiedAt:now};
+       await writeFile(path,bytes);
+       const app=await startWorkbench(path,runtime,{workflowUpstream:async()=>({main:revision,firstMerged:true}),githubReader:async()=>({
+         query:async op=>({status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{
+           account:{id:scope.account.id,login:'fixture',projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:
+           {account:{id:scope.account.id,login:'fixture'},repository}})})
+       })});
+       apps.add(app);assert.equal((await request(app,'/api/github/projects')).status,200);
+       return app;
+     };
+     const workflow='/api/ai-settings/workflow',prepareInstall=async(app:Awaited<ReturnType<typeof startWorkbench>>)=>{
+       const checkRequestId=randomUUID();
+       assert.equal((await request(app,workflow+'/check',{requestId:checkRequestId,mode:'first-adoption'})).status,200);
+       return {checkRequestId,revision};
+     };
+     const originalWork=await openSettings('positive'),install=await prepareInstall(originalWork);
+     const originalDefault=(await request(originalWork,workflow)).body.activeRevision;
+     const queuePath=join(f.store,'queue.sqlite'),originalDb=new DatabaseSync(queuePath);
+     let changed,changedDefault;
+     try{
+       const {bytes}=originalDb.prepare('SELECT bytes FROM blobs WHERE hash=?').get(closure) as {bytes:Uint8Array};
+       const retained=Buffer.from(bytes);
+       beforeWrite=async()=>{originalDb.prepare('DELETE FROM blobs WHERE hash=?').run(closure);};
+       try{
+         changed=await request(originalWork,workflow+'/activate',install);
+         changedDefault=(await request(originalWork,workflow)).body.activeRevision;
+       }finally{originalDb.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(closure,retained);}
+     }finally{originalDb.close();}
+     const release=await request(originalWork,workflow+'/activate',install);
+     assert.equal(release.status,200,JSON.stringify(release.body));assert.equal(release.body.revision,revision);
+     await originalWork.close();apps.delete(originalWork);
+     const cold=await openSettings('positive'),beforeReplay=proofReads;
+     assert.deepEqual(await request(cold,workflow+'/activate',install),release);
+     assert.equal(proofReads,beforeReplay);
+     const another=await openSettings('stopped'),requested=await prepareInstall(another);
+     beforeWrite=async()=>{
+       const stopped=await request(stopView,'/api/formal-review/'+f.entry.id+'/stop',{operation:child.operation});
+       assert.equal(stopped.status,200,JSON.stringify(stopped.body));
+       assert.equal(f.q.formalReviews().state(child.operation).stopped,true);
+     };
+     const stopped=await request(another,workflow+'/activate',requested);
+     const waiting=(await request(another,workflow)).body;
+     t.diagnostic(JSON.stringify({originalOperation:child.operation,stopRecorded:true,lateOriginalChangeStatus:changed.status,lateStopStatus:stopped.status,
+       oldDefault:originalDefault,changedDefault,stoppedDefault:waiting.activeRevision,reopenedReceipt:release.body.checkRequestId}));
+     assert.deepEqual(changed,{status:503,body:{error:'coding_workflow_activation_evidence_required'}});
+     assert.equal(changedDefault,originalDefault);
+     assert.deepEqual(stopped,{status:503,body:{error:'coding_workflow_activation_evidence_required'}});
+     assert.equal(waiting.activeRevision,originalDefault);assert.equal(waiting.adopted,undefined);
+   }
    t.diagnostic(JSON.stringify({parent:prepared.operation,regular:child.operation,head:fix.H1,tree:packet.summary.tree,
      testReport:tested.report.id,released:adopted.revision,actualCompanies:'fixture'}));
    return;
