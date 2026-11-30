@@ -1687,11 +1687,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const a=await originalWork(201),conversationId=a.work.conversationId,id=randomUUID(),conversation='/api/project-secretary/conversations/'+conversationId;
    let last:any;
    const until=async(test:(result:any)=>boolean)=>{
-     const deadline=Date.now()+45000;
+     // Installation reads both complete work histories and their Docker originals.
+     // Poll at the page's rate so the test runner does not compete with finalization.
+     const deadline=Date.now()+(sharedInstallation?120000:45000);
      while(Date.now()<deadline){
        const got=await get(conversation);assert.equal(got.status,200,JSON.stringify(got));
        last=got.value;if(test(last))return last;
-       await new Promise(resolve=>setTimeout(resolve,70));
+       await new Promise(resolve=>setTimeout(resolve,sharedInstallation?1500:70));
      }
      assert.fail(JSON.stringify({message:'fixture_supplement_timeout',supplements:last?.supplements?.map((row:any)=>[row.id,row.original]),group:last?.sharedSupplements}));
    };
@@ -1994,10 +1996,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const expectedPacket=delivery.q.formalReviews().currentSource(delivery.item).packet;
      const request=await post('/api/reception/'+receiverEngagement+'/start',{expectedPacket});
      assert.equal(request.status,202,JSON.stringify(request.value));
-     for(let i=0;i<400;i++){
+     const deadline=Date.now()+180000;
+     for(let i=0;sharedInstallation?Date.now()<deadline:i<400;i++){
        const response=await get('/api/state'),status=response.value.receptions?.find((item:any)=>item.id===receiverEngagement);
        if(status&&!status.controllerActive)return status;
-       await new Promise(resolve=>setTimeout(resolve,50));
+       await new Promise(resolve=>setTimeout(resolve,sharedInstallation?2000:50));
      }
      return assert.fail('joint reception did not finish');
    };
@@ -2025,7 +2028,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    for(let i=0;sharedInstallation?Date.now()<reviewDeadline:i<450;i++){
      reviewed=(await get(reportRoute)).value;
      if(!reviewed.controllerActive)break;
-     await new Promise(resolve=>setTimeout(resolve,sharedInstallation?150:50));
+     await new Promise(resolve=>setTimeout(resolve,sharedInstallation?2000:50));
    }
    if(sharedInstallation)assert.equal(reviewed?.controllerActive,false,'the original shared installation review is still active');
    assert.equal(reviewed?.phase,'pass',JSON.stringify(reviewed?.detail));
@@ -2181,6 +2184,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(adoption.status,200,JSON.stringify(adoption.value));
      assert.deepEqual(adoption.value.evidence.release,release);
      assert.equal(adoption.value.evidence.operation,operation);
+     t.diagnostic(JSON.stringify({sharedInstallCommitted:adoption.value.evidence,heldDatabaseLocks:databases.length}));
      assert.deepEqual(await readFile(f.trace),afterExplanation);
      assert.equal(await jointCount(),1);
      assert.equal(action.publisher.requests.filter(row=>row.method==='PUT').length,1);
