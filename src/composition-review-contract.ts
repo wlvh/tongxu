@@ -29,7 +29,7 @@ export type CompositionReviewBasis={item:string;packet:number;fingerprint:string
   sources:CompositionReviewSource[]};
 export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:string;sourceSha256:string;material:ReviewMaterial;
   operation:string;intent:string;directory:string;executionKind:'fixture'|'native_capture';workflowPackageSha256:string;resources:ResourceRequest[];
-  captureStartRequired?:true;memberWorkSha256?:string};
+  captureStartRequired?:true;memberWorkSha256?:string;workbenchProject?:{account:number;repository:number;fullName:string}};
 export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;
   reviews:Array<{company:'OpenAI'|'Moonshot';sessionId:string;report:FormalReview;reportSha256:string}>};
 export type CompositionReviewState={record:CompositionReviewRecord;result:CompositionReviewResult|null;stopped:boolean;holdsTarget:boolean;

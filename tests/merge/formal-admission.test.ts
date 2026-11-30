@@ -1108,21 +1108,24 @@ async function compositionWorkbench(f:Fixture,group:{item:string;packetId:number
   const bytes=canonical(template),entries=canonical({schemaVersion:1,kind:'tongxu-reception-controls',
     entries:[{id:'receive-group',source:'group',...receiver,...(compositionReview?{compositionReview}:{})}]});
   await writeFile(templatePath,bytes);await writeFile(config,entries);
-  await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Ordered reference catalog',
+  const workbench={schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Ordered reference catalog',
     goal:'Read the current group conclusion and receive the tested composition',
     sources:[{id:'group',title:'Combined catalog',store:f.store,item:group.item},{id:'member',title:'Anchor PR source',store:f.store,item:f.item}],
-    receptionControls:{path:config,sha256:hash(entries)},...(repositoryId?{githubProjects:true}:{})}));
+    receptionControls:{path:config,sha256:hash(entries)},...(repositoryId?{githubProjects:true}:{})};
   let offline=false,queries=0;
   const account={id:202,login:'fixture-executor'},repository={id:repositoryId,nodeId:'R_GROUP',full_name:f.live.candidate.repository,
     description:'Actual local composition with fixture remote',private:true,archived:false,
     defaultBranchRef:{name:f.live.candidate.target,target:{oid:f.live.candidate.B}},updated_at:'2026-11-05T00:00:00Z'};
-  const open=async()=>{
+  const open=async(select=true,includeOffline=false)=>{
+    const sources=[...workbench.sources,...(includeOffline?[{id:'offline-member',title:'Unrelated review source',store:join(f.root,'offline-member'),item:f.item,
+      formalPR:{repository:f.live.candidate.repository,pr:900}}]:[])];
+    await writeFile(path,canonical({...workbench,sources}));
     const app=await startWorkbench(path,undefined,repositoryId?{githubReader:async()=>({query:async op=>{
       queries++;if(offline)throw new Error('github_connection_unavailable');
       return {status:200,headers:{},provenance:'explicit local protocol fixture',body:JSON.stringify({data:op==='projects'?
         {account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository}})};
     }})}:undefined);
-    if(repositoryId){
+    if(repositoryId&&select){
       const url=new URL(app.url),loaded=await fetch(url.origin+'/api/github/projects',{headers:{Authorization:'Bearer '+url.hash.slice(1)}});
       if(!loaded.ok){await app.close();assert.fail(await loaded.text());}
     }
@@ -1143,7 +1146,7 @@ async function compositionWorkbench(f:Fixture,group:{item:string;packetId:number
       reception:result.receptions.find((row:any)=>row.id==='receive-group')};
   };
   return {state,request,report:(operation:string)=>request('/api/composition-review-report/group/'+operation),close:()=>app.close(),
-    reopen:async()=>{await app.close();app=await open();},setOffline:(value:boolean)=>{offline=value;},queries:()=>queries,
+    reopen:async(select=true,includeOffline=false)=>{await app.close();app=await open(select,includeOffline);},setOffline:(value:boolean)=>{offline=value;},queries:()=>queries,
     receive:async()=>{
       const queued=await request('/api/reception/receive-group/start',{expectedPacket:group.packetId},202);
       assert.equal(queued.registrationIsNotDispatch,true);
@@ -1205,7 +1208,7 @@ test('the normal composition task page prepares, authorizes and continues the or
     const deadline=Date.now()+90000;
     for(;;){const s=await page.state();if(predicate(s))return s;
       if(Date.now()>deadline||s.reception.review?.problem)assert.fail(JSON.stringify(s));
-      await delay(100);
+      await delay(2000);
     }
   };
   const queued=await page.request(route+'start',selected,202);
@@ -1234,8 +1237,9 @@ test('the normal composition task page prepares, authorizes and continues the or
     const pending=await settled(s=>s.review.state==='pending_or_unknown'&&!s.reception.review.active);
     assert.equal(pending.reception.review.problem,'fixture_pause_group_before_capture');
     const original={expectedPacket:renewed.packet,operation:pending.review.operation};
-    page.setOffline(true);const queries=page.queries();
+    page.setOffline(true);await page.reopen(false,true);const queries=page.queries();
     await page.request(route+'stop',original,503,{'X-Tongxu-Project':'999'});
+    await page.request(route+'stop',original,503,{'X-Tongxu-Account':'999'});
     assert.equal((await page.request(route+'stop',original)).stopped,true);
     assert.equal(page.queries(),queries);
     page.setOffline(false);
@@ -1246,9 +1250,30 @@ test('the normal composition task page prepares, authorizes and continues the or
   }finally{beforeInput.mock.restore();}
   assert.deepEqual(await x.modelInputs(),counts);
 
+  const retry=await page.request(route+'prepare',{expectedPacket:renewed.packet});
+  assert.ok(retry.packet>renewed.packet,JSON.stringify(retry));
+  assert.ok(retry.proposalSha256);
+  assert.equal(retry.newModelInputs,0);
+  const retryBase={expectedPacket:retry.packet};
+  const retried=await page.request(route+'prepare',retryBase);
+  assert.equal(retried.proposalSha256,retry.proposalSha256);
+  assert.equal((await page.request(route+'start',{...retryBase,proposalSha256:renewed.proposalSha256},503)).error,
+    'formal_composition_review_exact_authority_required');
+  const retryProof=await f.delivery.owner.publish(retry.proposalSha256);
+  const retryStart={...retryBase,proposalSha256:retry.proposalSha256};
+  await page.request(route+'owner-apply',{...retryStart,sourceUrl:retryProof.url});
+  await page.request(route+'start',retryStart,202);
+  const retriedPass=await settled(s=>s.review.state==='pass'&&!s.reception.review.active);
+  assert.notEqual(retriedPass.review.operation,(f.delivery.q.compositionReviewState(group.item,renewed.packet))!.record.operation);
+  const retryReport=await page.report(retriedPass.review.operation);
+  assert.deepEqual(retryReport.subject,finished.subject);
+  assert.equal(f.delivery.q.compositionReviewState(group.item,renewed.packet)!.unstarted?.originalsSha256,null);
+  const afterRetry=await x.modelInputs();
+  assert.deepEqual(afterRetry,{correctness:4,impact:4,receiver:0});
+
   await f.remote!.change({related:{...raw.related,[issueKey]:{...edited,body:edited.body+'\nKeep the import available after errors.'}}});
-  const third=await page.request(route+'prepare',{expectedPacket:renewed.packet});
-  assert.ok(third.packet>renewed.packet);
+  const third=await page.request(route+'prepare',retryBase);
+  assert.ok(third.packet>retry.packet);
   const unsure={expectedPacket:third.packet,proposalSha256:third.proposalSha256},decision=await f.delivery.owner.publish(third.proposalSha256);
   await page.request(route+'owner-apply',{...unsure,sourceUrl:decision.url});
   const beginCapture=QueueStore.prototype.beginCompositionReviewCapture;
@@ -1261,6 +1286,26 @@ test('the normal composition task page prepares, authorizes and continues the or
     const pending=await settled(s=>s.review.state==='pending_or_unknown'&&!s.reception.review.active);
     assert.equal(pending.reception.review.problem,'fixture_group_capture_registered_but_originals_unknown');
     const original={expectedPacket:third.packet,operation:pending.review.operation};
+    const newerPlan=join(f.delivery.root,'same-group-new-verification.json'),definition=JSON.parse(await readFile(f.tests,'utf8'));
+    await writeFile(newerPlan,canonical({...definition,tools:definition.tools.map((tool:any)=>({...tool,timeoutMs:tool.timeoutMs+1}))}));
+    const reimported=await f.makeComposition('same-group-new-verification',f.snapshots,newerPlan);
+    assert.equal(reimported.item,group.item);
+    assert.deepEqual(reimported.composition.subject.members,group.composition.subject.members);
+    assert.equal(reimported.composition.subject.testedTree,group.composition.subject.testedTree);
+    assert.notEqual(reimported.packet.reportHash,group.packet.reportHash);
+    assert.equal(f.delivery.q.formalReviews().currentSource(group.item).packet,reimported.packetId);
+    const {summary}=f.delivery.q.status().items.find((row:any)=>row.id===group.item)!;
+    assert.match(summary.compositionReviewRequirements.issue.bodySha256,/^[a-f0-9]{64}$/);
+    assert.throws(()=>f.delivery.q.formalReceptionReview(group.item,reimported.packetId,'fixture'),/formal_delivery_composition_review_required/);
+    const stillPending=await page.state();
+    assert.equal(stillPending.review.packet,reimported.packetId);
+    assert.equal(stillPending.review.operationPacket,third.packet);
+    assert.equal(stillPending.review.operation,original.operation);
+    assert.equal(stillPending.review.holdsTarget,true);
+    assert.equal((await page.request(route+'prepare',{expectedPacket:reimported.packetId},503)).error,
+      'formal_composition_review_original_active_or_unknown');
+    assert.equal((await page.request(route+'stop',{...original,expectedPacket:reimported.packetId},503)).error,
+      'formal_composition_review_original_required');
     await page.request(route+'stop',original);
     await page.reopen();
     await page.request(route+'resume',original,202);
@@ -1268,7 +1313,7 @@ test('the normal composition task page prepares, authorizes and continues the or
     assert.equal(unknown.review.holdsTarget,true);
     assert.equal(unknown.review.operation,original.operation);
   }finally{lost.mock.restore();}
-  assert.deepEqual(await x.modelInputs(),counts);
+  assert.deepEqual(await x.modelInputs(),afterRetry);
   const release=f.delivery.q.compositionReviewState(group.item,group.packetId)!;
   t.diagnostic(JSON.stringify({testedHead:finished.subject.testedHead,testedTree:finished.subject.testedTree,verification:group.packet.reportHash,
     operation:pass.review.operation,revisedPacket:renewed.packet,unknownPacket:third.packet,originalDirectory:release.record.directory,counts,reviewOnly:true}));

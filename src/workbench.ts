@@ -256,7 +256,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       scope&&p.projectWork?async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement):undefined,
       scope&&p.projectWork?async (...args)=>(await openProjectWork()).recoverFormalCombination(scope,...args):undefined,p.projectWork):null;
     const receptions=plan.receptionControls?await ReceptionControls.load(plan.receptionControls.path,plan.receptionControls.sha256,p.sources,selectedSources,readPreferences,formal??undefined,
-      verify,()=>{if(scope)github!.assertSelection(scope);},scope?.repository.id):null;
+      verify,()=>{if(scope)github!.assertSelection(scope);},project):null;
     return {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions};
   };
   type Local=Awaited<ReturnType<typeof loadLocal>>;
@@ -692,9 +692,18 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         json(res,200,await formal.stop(formalStop[1]!,body.operation,github?{account,repository}:undefined,legacyProject));return;
       }
       const receptionAction=/^\/api\/reception\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/(check|start|review-prepare|review-owner-apply|review-start|review-resume|review-stop)$/.exec(url.pathname);
-      const localGroupStop=req.method==='POST'&&receptionAction?.[2]==='review-stop';
       const accountId=Number(req.headers['x-tongxu-account']),projectId=Number(req.headers['x-tongxu-project']);
-      const selection=github?(localGroupStop?github.selection(accountId,projectId):await github.confirmSelection(accountId,projectId)):null;
+      if(req.method==='POST'&&receptionAction?.[2]==='review-stop'){
+        if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
+        const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>1024){json(res,413,{error:'task_control_body_limit'});return;}chunks.push(Buffer.from(chunk));}
+        const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
+        if(!p.receptionControls)throw new Error('reception_not_configured');
+        let legacyProject:FormalWorkbenchProject|undefined;
+        if(github)try{const s=github.selection(accountId,projectId);legacyProject={account:s.account.id,repository:s.repository.id,fullName:s.repository.fullName};}catch{/* New operations retain the original local project binding. */}
+        json(res,200,await ReceptionControls.stopOriginal(p.receptionControls.path,p.receptionControls.sha256,p.sources,receptionAction[1]!,body,
+          github?{account:accountId,repository:projectId}:undefined,legacyProject));return;
+      }
+      const selection=github?await github.confirmSelection(accountId,projectId):null;
       const withAI=<T>(fn:()=>T)=>ai&&selection?withAIPreferences(ai.snapshot(selection),fn):fn();
       if(url.pathname.startsWith('/api/project-work')){
         if(!selection)throw new Error('project_work_requires_project');
@@ -975,7 +984,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){const bytes=Buffer.from(chunk);size+=bytes.length;if(size>(owner||followup||batchPreparation||deliveryWork?98304:delivery||secretaryAction?16384:1024)){json(res,413,{error:'task_control_body_limit'});return;}chunks.push(bytes);}
         let body:any;try{body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));}catch{json(res,400,{error:'task_control_invalid_json'});return;}
-        if(selection){if(!localGroupStop)await github!.confirmSelection(selection.account.id,selection.repository.id);github!.assertSelection(selection);}
+        if(selection){await github!.confirmSelection(selection.account.id,selection.repository.id);github!.assertSelection(selection);}
         if(receptionAction){
           const id=receptionAction[1]!,requested=receptionAction[2]!;
           if(requested==='check'){if(!exactKeys(body,[]))throw new Error('reception_request_invalid');json(res,200,await receptions!.check(id));}

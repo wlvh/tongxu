@@ -220,7 +220,8 @@ export class QueueStore {
         WHERE o.item=? ORDER BY e.id DESC LIMIT 64`).all(item) as Array<{operation:string;packet:number}>;
       const report=operation?reports.find(r=>r.operation===operation):undefined;
       if(operation&&!report)throw new Error('report_not_found');
-      const saved=q.compositionReviewState(item,report?.packet??current);
+      const saved=report?q.compositionReviewState(item,report.packet):
+        q.holdingCompositionReview(item)??q.compositionReviewState(item,current);
       if(operation&&!saved?.result)throw new Error('report_not_found');
       let state='waiting',reason:string|undefined,originalsVerified=false;
       if(saved?.result&&(operation||!saved.stopped&&saved.result.approved)){
@@ -233,7 +234,7 @@ export class QueueStore {
         state='stopped';
         if(saved.holdsTarget)reason='formal_composition_review_stop_settlement_pending';
       }
-      else if(report&&report.packet!==current)state='historical';
+      else if(saved?.result&&saved.record.plan.packet!==current)state='historical';
       else if(saved&&!saved.result)state='pending_or_unknown';
       else if(saved?.result&&!saved.result.approved)state='needs_evidence';
       else try{
@@ -258,7 +259,8 @@ export class QueueStore {
       }
       const status={state,reason,executionKind:saved?.record.executionKind,holdsTarget:saved?.holdsTarget??false,
         sourceFreshness:'recorded_only_recheck_before_use' as const};
-      if(!operation)return {...status,packet:current,operation:saved?.record.operation??null,reports};
+      if(!operation)return {...status,packet:current,operation:saved?.record.operation??null,operationPacket:saved?.record.plan.packet??null,
+        stopped:saved?.stopped??false,reports};
       const {record,result}=saved!;
       return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
         originalsVerified,workSha256:record.workSha256,result};
@@ -679,6 +681,15 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       holdsTarget,...(closed?{unstarted:{at:closed.observed_at,originalsSha256:JSON.parse(closed.data).originalsSha256}}:{}),
       result:last?JSON.parse(this.blob(JSON.parse(last.data).sha256).toString()) as CompositionReviewResult:null};
   }
+  holdingCompositionReview(item:string):CompositionReviewState|null{
+    const row=this.db.prepare(`SELECT o.packet FROM claims c JOIN operations o ON o.id=c.operation AND o.generation=c.generation
+      WHERE o.item=? AND o.status='complete' AND json_extract(o.result,'$.status')='evaluated' AND json_extract(o.result,'$.receiver') IS NULL
+      AND EXISTS (SELECT 1 FROM events e WHERE e.object=o.id AND e.kind='composition_review_registered')`).get(item) as Row|undefined;
+    if(!row)return null;
+    const state=this.compositionReviewState(item,row.packet);
+    if(!state?.holdsTarget)throw new Error('formal_composition_review_original_changed');
+    return state;
+  }
   private compositionReviewRegistration(record:CompositionReviewRecord,sha256:string){
     return {sha256,packet:record.plan.packet,authorityIntent:record.intent,planSha256:hash(canonical(record.plan)),
       resourceRequests:record.resources.map(resourceRequestHash)};
@@ -686,10 +697,13 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   preparedCompositionReviewPacket(plan:CompositionReviewPlan){
     const current=this.packet(this.item(plan.item).current_packet),summary=parse(current,'summary');
     const revision=summary.compositionReviewRequirements;
-    return revision?.previousPacket===plan.packet&&summary.composition?.sha256===plan.subjectSha256&&
-      canonical(revision.issue)===canonical(plan.issue)?current.id as number:plan.packet;
+    if(revision?.previousPacket!==plan.packet||summary.composition?.sha256!==plan.subjectSha256||
+       canonical(revision.issue)!==canonical(plan.issue))return plan.packet;
+    const previous=this.packet(plan.packet);
+    return current.manifest_hash===previous.manifest_hash&&current.report_hash===previous.report_hash&&
+      current.context_hash===previous.context_hash?current.id as number:plan.packet;
   }
-  reviseCompositionReviewRequirements(record:CompositionReviewRecord,basis:CompositionReviewBasis,issue:CompositionReviewPlan['issue']){
+  reviseCompositionReviewRequirements(record:CompositionReviewRecord,basis:CompositionReviewBasis,issue:CompositionReviewPlan['issue'],retry:boolean){
     return this.transaction(()=>{
       const {item,packet}=record.plan,previous=this.compositionReviewState(item,packet);
       if(!previous||canonical(previous.record)!==canonical(record)||!previous.result&&!previous.unstarted||
@@ -702,7 +716,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const memberWorkSha256=compositionMemberWorkSha256(current.sources);
       const changedWork=memberWorkSha256!==undefined&&memberWorkSha256!==record.memberWorkSha256;
       const previousSources=record.material.orderedComposition?.sources as Array<{index:number;work?:{id:string}}>|undefined;
-      if(issue.number!==record.plan.issue.number||issue.bodySha256===record.plan.issue.bodySha256&&!changedWork||
+      const canRetry=retry&&!!(previous.unstarted||previous.result);
+      if(issue.number!==record.plan.issue.number||issue.bodySha256===record.plan.issue.bodySha256&&!changedWork&&!canRetry||
          previousSources?.some(previous=>previous.work&&!current.sources.some(source=>source.index===previous.index&&source.work?.work.id===previous.work!.id))||
          current.composition.sha256!==record.plan.subjectSha256||current.fingerprint!==basis.fingerprint||
          compositionReviewSourcesSha(current)!==compositionReviewSourcesSha(basis))
@@ -751,6 +766,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(revision&&revision.issue.number!==plan.issue.number||
          record.memberWorkSha256!==compositionMemberWorkSha256(basis.sources))
         throw new Error('formal_composition_review_requirements_changed');
+      const project=record.workbenchProject;
+      if(project&&(!Number.isSafeInteger(project.account)||project.account<1||
+         project.fullName.toLowerCase()!==basis.composition.subject.repository.toLowerCase()||
+         basis.sources.some(source=>source.profile.repositoryId!==project.repository)))
+        throw new Error('formal_composition_review_repository_changed');
       this.compositionReviewAuthority(record,basis,observations);
       const {op,result,receiver}=this.receiverOperation(operation);
       if(op.item!==plan.item||op.packet!==plan.packet||op.status!=='complete'||receiver||result?.status!=='evaluated'||
@@ -947,6 +967,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     });
   }
   private checkedFormalComposition(item:string,packet:number,executionKind:string,composition:Composition,locked?:ReadonlyMap<string,QueueStore>):FormalCompositionReview|null{
+    if(this.holdingCompositionReview(item))throw new Error('formal_delivery_composition_review_required');
     const own=this.compositionReviewState(item,packet);
     if(own){
       const {record,result}=own;
@@ -2483,7 +2504,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       // A fresh W1/W2 observation of this same candidate must not erase received
       // supplementary originals or reset the candidate's registered call budget.
       const supplement = priorSummary?.supplement, correction = priorSummary?.correction,eventSources=priorSummary?.eventSources,integration=priorSummary?.integration,memberRefutation=priorSummary?.memberRefutation;
-      const inherited={...(supplement?{supplement}:{}),...(correction?{correction}:{}),...(eventSources?{eventSources}:{}),...(integration?{integration}:{}),...(memberRefutation?{memberRefutation}:{})};
+      const compositionReviewRequirements=packet.summary.composition&&priorSummary?.compositionReviewRequirements;
+      const inherited={...(supplement?{supplement}:{}),...(correction?{correction}:{}),...(eventSources?{eventSources}:{}),...(integration?{integration}:{}),...(memberRefutation?{memberRefutation}:{}),...(compositionReviewRequirements?{compositionReviewRequirements}:{})};
       const fingerprint = Object.keys(inherited).length ? hash(canonical({ base: packet.fingerprint,...inherited })) : packet.fingerprint;
       const summary = Object.keys(inherited).length ? { ...packet.summary, baseFingerprint: packet.fingerprint,...inherited } : packet.summary;
       const inserted = this.db.prepare('INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at) VALUES(?,?,?,?,?,?,?)').run(id, fingerprint, packet.manifestHash, packet.reportHash, packet.contextHash, JSON.stringify(summary), now());

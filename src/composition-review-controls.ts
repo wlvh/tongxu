@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {canonical} from './comparison.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
-import {compositionReviewSourcesSha,parseCompositionReviewPlan,type CompositionReviewBasis,type CompositionReviewPlan} from './composition-review-contract.js';
+import {compositionReviewSourcesSha,parseCompositionReviewPlan,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord} from './composition-review-contract.js';
 import {observeCompositionReviewIssue,prepareCompositionReview,prepareCompositionReviewAction,reconcileCompositionReview,runCompositionReview} from './composition-review.js';
 import {assertFormalDeliveryFile} from './formal-delivery-context.js';
 import {OwnerControls} from './owner-controls.js';
@@ -9,10 +9,11 @@ import type {QueueStore} from './queue-store.js';
 import {hash} from './snapshot.js';
 
 export type CompositionReviewProfile=Pick<CompositionReviewPlan,'config'|'workflowRevision'|'peer'|'budgets'>&{scopeIssue:number};
-export type CompositionReviewAction='prepare'|'owner-apply'|'start'|'resume'|'stop';
+export type CompositionReviewAction='prepare'|'owner-apply'|'start'|'resume';
 type Source={id:string;store:string;item:string};
+type Project=NonNullable<CompositionReviewRecord['workbenchProject']>;
 type Context={source:Source;profile:CompositionReviewProfile;fixed:()=>Promise<void>;assertFixed:()=>void;admit:()=>void;
-  refresh:(q:QueueStore,packet:number)=>Promise<void>;catalog:string;repositoryId?:number};
+  refresh:(q:QueueStore,packet:number)=>Promise<void>;catalog:string;project?:Project};
 type Body=Record<string,any>;
 
 function planFor(source:Source,profile:CompositionReviewProfile,packet:number,subjectSha256:string,bodySha256:string){
@@ -28,13 +29,31 @@ export function compositionReviewProposalPrefix(source:Source,catalog:string,pac
   return 'workbench-composition-'+hash(canonical([catalog,source.id,source.item,packet])).slice(0,40)+'-';
 }
 
+function originalReview(q:QueueStore,source:Source,body:Body){
+  const {expectedPacket:packet,operation}=body??{};
+  if(!exactKeys(body,['expectedPacket','operation'])||!Number.isSafeInteger(packet)||packet<1||
+     typeof operation!=='string'||!/^[a-f0-9-]{36}$/.test(operation))throw new Error('formal_composition_review_form_invalid');
+  const review=q.compositionReviewState(source.item,packet);
+  if(!review||review.record.operation!==operation)throw new Error('formal_composition_review_original_required');
+  return review;
+}
+
+export function stopOriginalCompositionReview(q:QueueStore,source:Source,body:Body,project?:Pick<Project,'account'|'repository'>,legacyProject?:Project){
+  const {record}=originalReview(q,source,body),bound=record.workbenchProject??legacyProject;
+  if(project||bound){
+    if(!project||!bound||project.account!==bound.account||project.repository!==bound.repository||
+       bound.fullName.toLowerCase()!==record.material.repository.toLowerCase())throw new Error('formal_composition_review_stop_outside_project');
+  }
+  return q.stopCompositionReview(source.item,record.plan.packet);
+}
+
 export async function controlCompositionReview(q:QueueStore,c:Context,action:CompositionReviewAction,body:Body,
   queue:(run:()=>Promise<unknown>)=>unknown){
   const {source,profile,catalog,admit,refresh,fixed,assertFixed}=c;
-  const {expectedPacket:packet,operation,proposalSha256,sourceUrl}=body??{};
-  const keys=action==='stop'||action==='resume'?['operation']:action==='prepare'?[]:action==='start'?['proposalSha256']:['proposalSha256','sourceUrl'];
+  const {expectedPacket:packet,proposalSha256,sourceUrl,retry}=body??{};
+  const keys=action==='resume'?['operation']:action==='prepare'?(retry===undefined?[]:['retry']):action==='start'?['proposalSha256']:['proposalSha256','sourceUrl'];
   if(!exactKeys(body,['expectedPacket',...keys])||!Number.isSafeInteger(packet)||packet<1||
-     keys.includes('operation')&&(typeof operation!=='string'||!/^[a-f0-9-]{36}$/.test(operation))||
+     keys.includes('retry')&&retry!==true||
      keys.includes('proposalSha256')&&!isAuthorityDigest(proposalSha256))throw new Error('formal_composition_review_form_invalid');
   const current=(original=q)=>{
     admit();
@@ -46,22 +65,25 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
   const review=q.compositionReviewState(source.item,packet);
   const refreshSelected=async(selectedPacket:number)=>{await fixed();await refresh(q,selectedPacket);admit();};
   const checkBasis=(basis:CompositionReviewBasis)=>{
-    if(c.repositoryId!==undefined&&basis.sources.some(source=>source.profile.repositoryId!==c.repositoryId))
+    if(c.project&&(basis.composition.subject.repository.toLowerCase()!==c.project.fullName.toLowerCase()||
+       basis.sources.some(source=>source.profile.repositoryId!==c.project!.repository)))
       throw new Error('formal_composition_review_repository_changed');
   };
-  const gateFor=(plan:CompositionReviewPlan)=>({refresh:fixed,checkBasis,admit:()=>{
+  const gateFor=(plan:CompositionReviewPlan)=>({refresh:fixed,checkBasis,project:c.project,admit:()=>{
     admit();assertFixed();
     if(q.formalReviews().currentSource(source.item).packet!==plan.packet)throw new Error('formal_composition_review_candidate_changed');
   }});
-  if(action==='stop'||action==='resume'){
-    if(!review||review.record.operation!==operation)throw new Error('formal_composition_review_original_required');
-    if(action==='stop'){admit();return q.stopCompositionReview(source.item,packet);}
-    const {plan}=review.record;
+  if(action==='resume'){
+    const original=originalReview(q,source,body),{plan}=original.record;
     // Older, stopped and already returned rounds can only settle or read back.
-    if(review.stopped||review.result||q.formalReviews().currentSource(source.item).packet!==packet)
-      return queue(()=>reconcileCompositionReview(q,review.record));
+    if(original.stopped||original.result||q.formalReviews().currentSource(source.item).packet!==packet)
+      return queue(()=>reconcileCompositionReview(q,original.record));
     return queue(()=>runCompositionReview(q,plan,gateFor(plan)));
   }
+  const assertNoOlderReview=(selectedPacket:number)=>{
+    const original=q.holdingCompositionReview(source.item);
+    if(original&&original.record.plan.packet!==selectedPacket)throw new Error('formal_composition_review_original_active_or_unknown');
+  };
   const authorized=(original:QueueStore,expectedPacket:number)=>original.compositionReviewOwner(source.item,
     compositionReviewProposalPrefix(source,catalog,expectedPacket));
   if(action==='owner-apply'){
@@ -75,6 +97,7 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
     return new OwnerControls([source.id],[source]).apply(source.id,{proposalSha256,sourceUrl},check);
   }
   current();
+  assertNoOlderReview(packet);
   const owner=action==='start'?authorized(q,packet):null;
   const confirmed=owner?.requests.find(r=>r.proposalSha256===proposalSha256&&r.applied&&!r.revoked&&r.proposal.kind==='confirm_action'&&
     r.proposal.adoption===owner.adoption&&Date.parse(r.proposal.expiresAt)>Date.now());
@@ -89,7 +112,7 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
   checkBasis(basis);
   const issue=await observeCompositionReviewIssue(q,basis,profile.scopeIssue);
   const plan=planFor(source,profile,packet,selected.subjectSha256!,issue.bodySha256);
-  const prepared=action==='prepare'?await prepareCompositionReviewAction(q,plan):{...await prepareCompositionReview(q,plan),plan};
+  const prepared=action==='prepare'?await prepareCompositionReviewAction(q,plan,retry===true):{...await prepareCompositionReview(q,plan),plan};
   const assertPrepared=gateFor(prepared.plan).admit;
   if(action==='start'){
     const proposal=confirmed!.proposal;
@@ -102,6 +125,7 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
   const {basis:checked,action:request,workSha256}=prepared;
   const result=q.withOwnerTask(source.item,request.scopeId,request.target,authority=>{
     assertPrepared();
+    assertNoOlderReview(prepared.plan.packet);
     const latest=q.compositionReviewBasis(source.item,prepared.plan.packet,kind);
     if(latest.fingerprint!==checked.fingerprint||compositionReviewSourcesSha(latest)!==prepared.sourceSha256)
       throw new Error('formal_composition_review_candidate_changed');

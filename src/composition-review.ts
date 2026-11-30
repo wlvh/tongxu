@@ -161,16 +161,19 @@ function withCompositionReviewLock<T>(q:QueueStore,packet:number,action:()=>Prom
   return withProjectReviewLock(join(q.directory,'composition-review-packet-'+packet),action);
 }
 
-export async function prepareCompositionReviewAction(q:QueueStore,plan:CompositionReviewPlan){
+export async function prepareCompositionReviewAction(q:QueueStore,plan:CompositionReviewPlan,retry=false){
   if(q.directory!==plan.store)throw new Error('formal_composition_review_candidate_changed');
   const packet=q.preparedCompositionReviewPacket(plan);
   return withCompositionReviewLock(q,packet,async()=>{
+    const holding=q.holdingCompositionReview(plan.item);
+    if(holding&&holding.record.plan.packet!==packet)throw new Error('formal_composition_review_original_active_or_unknown');
     const selected={...plan,packet},prepared=await prepareCompositionReview(q,selected);
     const previous=q.compositionReviewState(plan.item,packet);
-    if(!previous||canonical(previous.record.plan.issue)===canonical(selected.issue)&&previous.record.memberWorkSha256===prepared.memberWorkSha256)
+    const newRound=!!(previous?.unstarted&&!previous.holdsTarget||retry&&previous?.result);
+    if(!previous||!newRound&&canonical(previous.record.plan.issue)===canonical(selected.issue)&&previous.record.memberWorkSha256===prepared.memberWorkSha256)
       return {...prepared,plan:selected};
     if(plan.authorization)throw new Error('formal_composition_review_exact_authority_required');
-    const next=q.reviseCompositionReviewRequirements(previous.record,prepared.basis,selected.issue);
+    const next=q.reviseCompositionReviewRequirements(previous.record,prepared.basis,selected.issue,newRound);
     const revised={...selected,packet:next};
     return {...await prepareCompositionReview(q,revised),plan:revised};
   });
@@ -222,7 +225,8 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
   });
 }
 
-type WorkbenchReviewGate={refresh:()=>Promise<void>;admit:()=>void;checkBasis:(basis:CompositionReviewBasis)=>void};
+type WorkbenchReviewGate={refresh:()=>Promise<void>;admit:()=>void;checkBasis:(basis:CompositionReviewBasis)=>void;
+  project?:CompositionReviewRecord['workbenchProject']};
 
 export async function reconcileCompositionReview(q:QueueStore,record:CompositionReviewRecord){
   return withCompositionReviewLock(q,record.plan.packet,()=>{
@@ -271,7 +275,8 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     authorityIntent:intent,role:'background',actionSha256:reserved.requestSha256}));
   if(resources.length){authority.enableGovernedReceiver();authority.enableFormalReviewResources();authority.enableCompositionReviewResources();}
   const record:CompositionReviewRecord=previous?.record??{plan,workSha256,sourceSha256,material,operation,intent,executionKind,workflowPackageSha256,resources,
-    directory:join(q.directory,'composition-review-'+operation),captureStartRequired:true,...(memberWorkSha256?{memberWorkSha256}:{})};
+    directory:join(q.directory,'composition-review-'+operation),captureStartRequired:true,...(memberWorkSha256?{memberWorkSha256}:{}),
+    ...(gate?.project?{workbenchProject:gate.project}:{})};
   const stores=compositionSourceStores(basis.sources);
   let sourceChecks:Array<()=>void>=[];
   const checkOriginal=()=>{

@@ -8,6 +8,7 @@ const receptionReason=value=>({
   formal_composition_review_requirements_changed:'组合采用的 Issue 正文已发生变化，待核对适用范围。',
   formal_composition_review_exact_authority_required:'当前组合材料需要对应的本人确认。请重新准备，核回适用于这份材料的原决定。',
   formal_composition_review_original_active_or_unknown:'原组审核仍在执行或效果待核。请继续核对原操作。',
+  formal_composition_review_stop_outside_project:'该原操作的项目身份未核对，停止请求未登记。',
   formal_delivery_composition_historical_member_requires_review:'同一 PR 的历史前缀仍缺适用依据，需要组合审核。',
   formal_delivery_source_unavailable:'组合的原成员来源不可读，待核对。',
   formal_delivery_composition_objects_unavailable:'受测组合的原 Git 对象不可读，待核对。',
@@ -46,15 +47,17 @@ function compositionReviewPanel(task){
     };
     if(problem)panel.append(el('p',receptionReason(problem),'small'));
     if(active)panel.append(el('p','原组审请求正在办理。','small'));
-    if(review.operation&&['pending_or_unknown','stopped','needs_evidence','historical','pass'].includes(review.state)){
-      const original={...base,operation:review.operation};
-      if(!['stopped','pass','needs_evidence','historical'].includes(review.state))action('停止原组审','stop',()=>original);
+    if(review.operation){
+      const original={expectedPacket:review.operationPacket??entry.packet,operation:review.operation};
+      if(original.expectedPacket!==entry.packet)panel.append(el('p','原材料包 '+original.expectedPacket+' · 原操作 '+original.operation,'small'));
+      if(!review.stopped&&(review.holdsTarget||review.state==='pending_or_unknown'))action('停止原组审','stop',()=>original);
       if(review.state==='pending_or_unknown'||review.holdsTarget)action('继续核对原操作','resume',()=>original,active);
     }
     const canPrepare=['waiting','historical','stopped','needs_evidence','pass'].includes(review.state)&&!review.holdsTarget;
     if(canPrepare){
       if(!adopted)panel.append(el('p','请先核回当前范围的本人决定。','small'));
-      action(review.state==='pass'?'核对当前组审材料':'准备组合正式审核','prepare',()=>base,active||entry.investmentStopped||!adopted);
+      action(review.state==='pass'?'核对当前组审材料':'准备组合正式审核','prepare',
+        ()=>['historical','needs_evidence'].includes(review.state)?{...base,retry:true}:base,active||entry.investmentStopped||!adopted);
     }
     if(!review.operation&&proposal){
       if(!proposal.applied){

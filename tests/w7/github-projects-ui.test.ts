@@ -346,6 +346,29 @@ test('composition review actions use only the selected task, packet and recorded
  p.run('state.receptions[1].packet=4');assert.equal(button('启动组合正式审核'),undefined);
 });
 
+test('the composition task keeps polling and stops the exact older packet after an import',async()=>{
+ const p=await page();
+ p.run(`chooseGithubProject({id:1,fullName:'fixture/repo1'});view='tasks';render=()=>{};
+   globalThis.scheduled=[];globalThis.setTimeout=(fn,ms)=>scheduled.push({fn,ms});
+   globalThis.task={id:'group',title:'Group',currentPacket:5,compositionReview:{state:'pending_or_unknown',
+     packet:5,operationPacket:3,operation:'original',holdsTarget:true,stopped:false,reports:[]}};
+   state={tasks:[task],receptions:[{id:'group-review',source:'group',packet:5,review:{active:true,adopted:true}}]};`);
+ const refresh=p.run('refresh()');
+ const snapshot=p.run('state');
+ assert.equal(p.fetchCalls[0]!.path,'/api/state');
+ p.fetchCalls[0]!.resolve({ok:true,json:async()=>snapshot});await refresh;
+ assert.equal(p.run('scheduled[0]?.ms'),2000);
+ p.run('state.receptions[0].review.active=false');
+ const panel=p.run('compositionReviewPanel(task)');
+ const button=panel.children.flatMap((n:any)=>n.children).find((n:any)=>n.textContent==='停止原组审');
+ assert.ok(button);
+ const stopping=button.onclick();
+ assert.equal(p.fetchCalls[1]!.path,'/api/reception/group-review/review-stop');
+ assert.deepEqual(JSON.parse(p.fetchCalls[1]!.options.body),{expectedPacket:3,operation:'original'});
+ p.fetchCalls[1]!.resolve({ok:true,json:async()=>({stopped:true})});
+ await flush();p.fetchCalls[2]!.resolve({ok:true,json:async()=>snapshot});await stopping;
+});
+
 for(const action of ['check','start'])for(const networkFailure of [false,true])test('reception '+action+' '+(networkFailure?'network':'HTTP')+' failure remains visible after its actual refresh',async()=>{
  const p=await page();p.run("gh.selected={id:1,fullName:'fixture/repo1'};view='tasks';state={tasks:[]};render=()=>{};globalThis.entry={id:'receive-current',packet:2}");
  const pending=p.run(`receptionAction(entry,'${action}')`);

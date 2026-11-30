@@ -10,13 +10,13 @@ import {messageId,messagePath} from './message-contract.js';
 import {freezeReceiverWorkflow,parseReceiverPlan,runReception,reconcileReception,type ReceiverPlan} from './receiver.js';
 import {checkFormalReception} from './formal-delivery.js';
 import {assertFormalDeliveryFile} from './formal-delivery-context.js';
-import {compositionReviewProposalPrefix,controlCompositionReview,validateCompositionReviewProfile,type CompositionReviewAction,type CompositionReviewProfile} from './composition-review-controls.js';
+import {compositionReviewProposalPrefix,controlCompositionReview,stopOriginalCompositionReview,validateCompositionReviewProfile,type CompositionReviewAction,type CompositionReviewProfile} from './composition-review-controls.js';
 import {sourceTick} from './event-tick.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {captureRoleAI,currentAIPreferences,withAIPreferences,type AIPreferenceSnapshot} from './ai-settings.js';
-import type {FormalReviewControls} from './formal-review-controls.js';
+import type {FormalReviewControls,FormalWorkbenchProject} from './formal-review-controls.js';
 type Row=Record<string,any>;
 type Source={id:string;store:string;item:string};
 type ReceiverSettings={template:{path:string;sha256:string};authorization:string;budgets:Array<{ledgerId:string;resourceRef:string;unit:string;quantity:number}>};
@@ -31,13 +31,16 @@ export class ReceptionControls{
   private active=new Map<string,Promise<unknown>>();private problems=new Map<string,string>();private accepting=true;
   private reviews=new Map<string,Promise<unknown>>();private reviewProblems=new Map<string,string>();
   private constructor(private path:string,private sha256:string,private entries:SelectedEntry[],private verify:()=>Promise<void>,
-    private assertSelection:()=>void,private repositoryId?:number,private readPreferences?:()=>AIPreferenceSnapshot,private formal?:FormalControls){ }
-  static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,readPreferences?:()=>AIPreferenceSnapshot,formal?:FormalControls,
-    verify:()=>Promise<void>=async()=>{},assertSelection:()=>void=()=>{},repositoryId?:number){
+    private assertSelection:()=>void,private project?:FormalWorkbenchProject,private readPreferences?:()=>AIPreferenceSnapshot,private formal?:FormalControls){ }
+  private static async catalog(path:string,sha256:string){
     const raw=await regular(path,128*1024),p=JSON.parse(raw.toString());
     if(hash(raw)!==sha256||!exactKeys(p,['schemaVersion','kind','entries'])||p.schemaVersion!==1||p.kind!=='tongxu-reception-controls'||!Array.isArray(p.entries)||p.entries.length>32)throw new Error('reception_controls_invalid');
+    return p.entries as Entry[];
+  }
+  static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,readPreferences?:()=>AIPreferenceSnapshot,formal?:FormalControls,
+    verify:()=>Promise<void>=async()=>{},assertSelection:()=>void=()=>{},project?:FormalWorkbenchProject){
     const entries=[];
-    for(const e of p.entries as Entry[]){
+    for(const e of await this.catalog(path,sha256)){
       const receiverKeys=['template','authorization','budgets'],hasReceiver=e&&receiverKeys.some(k=>Object.hasOwn(e,k));
       if(!exactKeys(e,['id','source',...(hasReceiver?receiverKeys:[]),...(e?.compositionReview!==undefined?['compositionReview']:[])])||
          !messageId(e.id)||!sources.some(s=>s.id===e.source)||!hasReceiver&&!e.compositionReview)
@@ -57,7 +60,15 @@ export class ReceptionControls{
       entries.push(control);
     }
     if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('reception_control_duplicate_id');
-    return new ReceptionControls(path,sha256,entries,verify,assertSelection,repositoryId,readPreferences,formal);
+    return new ReceptionControls(path,sha256,entries,verify,assertSelection,project,readPreferences,formal);
+  }
+  static async stopOriginal(path:string,sha256:string,sources:Source[],id:string,body:Row,
+    project?:Pick<FormalWorkbenchProject,'account'|'repository'>,legacyProject?:FormalWorkbenchProject){
+    const entries=(await this.catalog(path,sha256)).filter(e=>e?.id===id),entry=entries[0];
+    const source=entry&&sources.find(s=>s.id===entry.source);
+    if(entries.length!==1||!entry?.compositionReview||!source)throw new Error('reception_source_not_selected');
+    const q=await QueueStore.open(source.store);
+    try{return stopOriginalCompositionReview(q,source,body,project,legacyProject);}finally{q.close();}
   }
   private selected(id:string){const value=this.entries.find(e=>e.entry.id===id);if(!value)throw new Error('reception_source_not_selected');return value;}
   private async fixed(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('reception_control_catalog_changed');}
@@ -81,7 +92,7 @@ export class ReceptionControls{
     const admit=()=>{if(!this.accepting)throw new Error('reception_controls_closing');this.assertSelection();};
     const q=await QueueStore.open(source.store);let handedOff=false;
     try{
-      return await controlCompositionReview(q,{source,profile,catalog:this.sha256,repositoryId:this.repositoryId,admit,fixed:async()=>{await this.verify();await this.fixed();},
+      return await controlCompositionReview(q,{source,profile,catalog:this.sha256,project:this.project,admit,fixed:async()=>{await this.verify();await this.fixed();},
         refresh:(queue,packet)=>this.refreshSources(queue,source.item,packet).then(()=>{}),
         assertFixed:()=>{assertFormalDeliveryFile({path:this.path,sha256:this.sha256});}},action,body,run=>{
         admit();
