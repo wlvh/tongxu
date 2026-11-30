@@ -1,6 +1,6 @@
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {sameFormalPR,type FormalPRIdentity} from './formal-delivery-context.js';
-import {FormalWorkCriteriaChanged,formalWorkCriteria,sharedCombinationEvidence,type FormalCombinationBinding,type FormalCriteriaStaleness} from './project-work.js';
+import {FormalWorkCriteriaChanged,formalWorkCriteria,sharedCombinationEvidence,type FormalCombinationBinding,type FormalCriteriaStaleness,type SharedFormalAdoption} from './project-work.js';
 import {sourceTick} from './event-tick.js';
 import {prepareFormalCandidate,readFormalIssue} from './formal-candidate.js';
 import {mkdir,readdir} from 'node:fs/promises';
@@ -649,11 +649,13 @@ export class FormalReviewControls{
         }
       }
       if(endedRepair?.published)onPublished?.({store:source.store,entry:entry.id});
-      let sharedCandidate:{H:string;workspace:string;sharedDecisionSha256:string}|undefined;
+      let sharedCandidate:{H:string;workspace:string;sharedDecisionSha256:string;adoption:SharedFormalAdoption}|undefined;
       if(combining&&revision?.shared&&coveringCandidate&&!owned&&!s.stopped&&!conflictingRepair())try{
         const verified=await this.publishedRepairSupplement(q,s,requests,entry,source);
         if(verified.H===coveringCandidate&&verified.published)
-          sharedCandidate={H:verified.H,workspace:verified.published.workspace,sharedDecisionSha256:revision.shared.inputSha256};
+          sharedCandidate={H:verified.H,workspace:verified.published.workspace,sharedDecisionSha256:revision.shared.inputSha256,
+            adoption:{operation:s.operation,round,requirementSha256:revision.inputSha256,reviewRun:revision.reviewRun,
+              testPlanSha256:fix.reviewFixRecord.supplementVerification.plan.project.testPlanSha256}};
       }catch{/* Local composition needs the current, proved formal handoff. */}
       return {owned,formalRepair:true,ready:false,successful:!!coveringCandidate,issue:entry.issue.number,H1:s.request.candidate.H,
         endedRepair,changedBase:changedBase||!!currentRepair,reason:endedProblem??(verificationMissing?'formal_repair_supplement_evidence_missing':coveringCandidate?null:revision?

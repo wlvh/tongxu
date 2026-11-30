@@ -15,7 +15,7 @@ import {QueueStore} from '../../src/queue-store.js';
 import {hash} from '../../src/snapshot.js';
 import {canonical} from '../../src/comparison.js';
 import {ProjectWorkStore,type ProjectWorkDraft} from '../../src/project-work-store.js';
-import {FormalWorkCriteriaChanged,ProjectWork} from '../../src/project-work.js';
+import {FormalWorkCriteriaChanged,ProjectWork,sharedCombinationEvidence} from '../../src/project-work.js';
 import type {PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
@@ -945,6 +945,24 @@ test('direct formal currentness rejects old criteria only when both original and
  assert.equal(await f.work.formalReviewBinding({draft:saved,resultStatus:{current:true}},candidate),null);
  reports=[adopted];
  await assert.rejects(f.work.checkFormalCombination(scope,binding),{message:'formal_original_project_work_changed'});
+});
+
+test('joint evidence credits the actual formal adoption and the separate ordinary adoption',()=>{
+ const target=(work:string)=>({source:work,requestId:work+'-original',task:work+'-task',operation:work+'-operation'});
+ const group={id:'joint',text:'The shared scenario',anchor:'A-receipt',members:['A','B'].map(source=>({id:source+'-receipt',target:target(source)}))};
+ const executor={kind:'docker' as const,client:'/fixture/docker',endpoint:'unix:///fixture.sock',image:'sha256:'+hash('image'),node:'/fixture/node'};
+ const result=(source:string)=>({source,root:target(source).requestId,H:hash(source).slice(0,40),originalHead:'a'.repeat(40),authorityHead:'b'.repeat(40),
+   workspace:'/fixture/'+source,store:'/fixture/queue',requestId:source+'-ordinary',testPlanSha256:hash(source+'-ordinary-plan'),
+   planSha256:hash(source+'-execution-plan'),executor,dependencyDirectory:undefined});
+ const formalAdoption={operation:'A-formal-repair',round:2,requirementSha256:hash('A-adopted-change'),reviewRun:hash('A-review'),testPlanSha256:hash('A-formal-test')};
+ const validation={testPlanSha256:hash('joint-verification'),passed:true,tools:[{id:'shared-acceptance',status:'completed',successfulExit:true}]};
+ const evidence=sharedCombinationEvidence({group,decisionSha256:hash('joint-requirement'),reviewRun:hash('joint-review'),validation,
+   members:[{workId:'A',version:1,issueBodySha256:hash('A-issue'),result:{...result('A'),formalAdoption}},
+     {workId:'B',version:1,issueBodySha256:hash('B-issue'),result:result('B')}]});
+ assert.deepEqual(evidence.members.map(member=>'formalAdoption' in member?
+   [undefined,member.originalAuthorityRequest,member.formalAdoption]:[member.adoptedRequest,undefined,undefined]),
+   [[undefined,'A-ordinary',formalAdoption],['B-ordinary',undefined,undefined]]);
+ assert.deepEqual(evidence.validation,validation);
 });
 
 test('only the exact registered published supplement can recheck its received predecessor',async t=>{

@@ -44,12 +44,13 @@ type ReviewExecutionKind = 'fixture' | 'native_capture';
 type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string};
 type IntegrationTarget=Pick<WorkIntegrationPreviewInput,'B'|'target'>;
 type AssertIntegrationTarget=(scope:ProjectChatScope,input:IntegrationTarget)=>void;
-type CoveredMember=Awaited<ReturnType<IssueImplementationControls['sharedSupplementCandidate']>>;
+export type SharedFormalAdoption={operation:string;round:number;requirementSha256:string;reviewRun:string;testPlanSha256:string};
+type CoveredMember=Awaited<ReturnType<IssueImplementationControls['sharedSupplementCandidate']>>&{formalAdoption?:SharedFormalAdoption};
 type SharedMemberProof={workId:string;version:number;issueBodySha256:string;result:CoveredMember};
 type SharedBinding={group:SupplementGroup;decisionSha256:string;reviewRun:string;members:SharedMemberProof[];
   validation:{testPlanSha256:string;passed:boolean;tools:Array<{id:string;status:string;successfulExit:boolean}>}};
 type TestedIntegration=Extract<NonNullable<Awaited<ReturnType<typeof readWorkIntegrationValidation>>>,{state:'tested'|'failed'}>;
-type SharedFormalMember={owned?:boolean;repairedH?:string;sharedCandidate?:{H:string;workspace:string;sharedDecisionSha256:string}};
+type SharedFormalMember={owned?:boolean;repairedH?:string;sharedCandidate?:{H:string;workspace:string;sharedDecisionSha256:string;adoption:SharedFormalAdoption}};
 type SharedMemberLookup=(scope:ProjectChatScope,target:SupplementTarget,receipt:string,text:string,issue:number)=>Promise<SharedFormalMember|null>;
 // Legacy combinations keep their original source (also the directory key).
 // The formal criteria bind both direct results and combined results.
@@ -59,7 +60,8 @@ export function sharedCombinationEvidence(shared:SharedBinding){
   return {receiptId:shared.group.id,text:shared.group.text,decisionSha256:shared.decisionSha256,reviewRun:shared.reviewRun,validation:shared.validation,
     members:shared.members.map(({workId,version,issueBodySha256,result},i)=>({workId,version,issueBodySha256,
       receipt:shared.group.members[i]!.id,target:shared.group.members[i]!.target,H:result.H,
-      adoptedRequest:result.requestId,testPlanSha256:result.testPlanSha256}))};
+      ...(result.formalAdoption?{formalAdoption:result.formalAdoption,originalAuthorityRequest:result.requestId}:
+        {adoptedRequest:result.requestId,testPlanSha256:result.testPlanSha256})}))};
 }
 export type FormalCriteriaStaleness={reason:'formal_project_work_criteria_changed';originalCombination:FormalCombinationBinding;
   originalCriteria:WorkIntegrationCriteria;currentCriteria:WorkIntegrationCriteria};
@@ -112,7 +114,10 @@ export class ProjectWork{
         return null;
       });
       if(ordinary&&(!repair?.repairedH||await controls.ordinarySupplementContainsRepair(member.target,ordinary.H,repair.repairedH)))return ordinary;
-      if(repair?.sharedCandidate)return controls.sharedSupplementCandidate(member.target,member.id,decision.group.text,decision.inputSha256,repair.sharedCandidate);
+      if(repair?.sharedCandidate){
+        const {adoption,...candidate}=repair.sharedCandidate;
+        return {...await controls.sharedSupplementCandidate(member.target,member.id,decision.group.text,decision.inputSha256,candidate),formalAdoption:adoption};
+      }
       throw new Error('project_shared_supplement_member_pending');
     }));
   }
@@ -126,7 +131,7 @@ export class ProjectWork{
     const resolved=members.map(member=>works.find(work=>work.source===member.source&&work.requestId===member.root)!);
     if(resolved.some(work=>!work?.projectDevelopment||work.stopRequested||!work.preparation))throw new Error('project_shared_supplement_member_pending');
     const repositories=resolved.map(work=>work.preparation!.repositoryPath),baseRepository=repositories[0]!;
-    const snapshot={B,target,group:group.id,decision:decision.inputSha256,members},key=hash(canonical(snapshot));
+    const snapshot={B,target,group:group.id,decision:decision.inputSha256,members:members.map(({formalAdoption:_,...result})=>result)},key=hash(canonical(snapshot));
     const planning=supplementPlanningDirectory(this.config.root,{requestId:'supplement-'+group.id}),directory=join(planning,'combination-'+key);
     const tool={id:'shared-acceptance',argv:[authority.executor.node,'--input-type=module','--eval',decision.validation.script],timeoutMs:30000};
     const testPlan=join(directory,'shared-tests.json'),bytes=canonical({schemaVersion:2,executor:authority.executor,
