@@ -4,6 +4,7 @@ import {renameSync} from 'node:fs';
 import {readFile,writeFile,rename} from 'node:fs/promises';
 import {execFile,execFileSync} from 'node:child_process';
 import {promisify} from 'node:util';
+import {setTimeout as delay} from 'node:timers/promises';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
@@ -713,8 +714,8 @@ async function orderedFormalReception(t:TestContext,split:boolean,change:'stacke
   const structured=change==='disjoint'||change==='disjoint-behavior';
   const scopedBehavior:ScopeBody|undefined=structured?{
     goals:['Expose each independent reference through the catalog API.'],
-    nonGoals:['No new mode of operation from combining references.'],
-    preserve:['Existing catalog availability and selected operating mode.'],
+    nonGoals:['No authorization for deployment or production mode changes.'],
+    preserve:['Existing catalog availability.'],
     acceptance:['Read the ordinary catalog API for both references and the operating mode on the original baseline, every member and every tested prefix. Verify their values and observable effects.'],
     constraints:['Use the registered Docker plan with its fixed client request and declared result cases.']
   }:undefined;
@@ -966,6 +967,46 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false){
   return {f,group,plan,run,modelInputs,refresh,authorize,correctness,impact,resource};
 }
 
+async function compositionWorkbench(t:TestContext,f:Fixture,group:{item:string;packetId:number;receiver:ReceiverPlan}){
+  const {authorization}=await reserve(f,'receive',group.item,f.owner.scope,[],false);
+  const {governance:_intent,...template}=group.receiver,templatePath=join(f.root,'group-reception-template.json');
+  const config=join(f.root,'group-reception-controls.json'),path=join(f.root,'group-task-workbench.json');
+  const bytes=canonical(template),entries=canonical({schemaVersion:1,kind:'tongxu-reception-controls',
+    entries:[{id:'receive-group',source:'group',authorization,template:{path:templatePath,sha256:hash(bytes)},budgets:[]}]});
+  await writeFile(templatePath,bytes);await writeFile(config,entries);
+  await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Ordered reference catalog',
+    goal:'Read the current group conclusion and receive the tested composition',
+    sources:[{id:'group',title:'Combined catalog',store:f.store,item:group.item},{id:'member',title:'Anchor PR source',store:f.store,item:f.item}],
+    receptionControls:{path:config,sha256:hash(entries)}}));
+  let app=await startWorkbench(path);
+  t.after(()=>app.close());
+  const request=async(route:string,body?:unknown,status=200)=>{
+    const u=new URL(app.url),headers={Authorization:'Bearer '+u.hash.slice(1),Origin:u.origin,'Content-Type':'application/json'};
+    const response=await fetch(u.origin+route,body===undefined?{headers}:{method:'POST',headers,body:JSON.stringify(body)});
+    const result=await response.json() as any;
+    assert.equal(response.status,status,JSON.stringify(result));
+    return result;
+  };
+  const state=async()=>{
+    const result=await request('/api/state');
+    return {review:result.tasks.find((row:any)=>row.id==='group').compositionReview,
+      reception:result.receptions.find((row:any)=>row.id==='receive-group')};
+  };
+  return {state,request,report:(operation:string)=>request('/api/composition-review-report/group/'+operation),
+    reopen:async()=>{await app.close();app=await startWorkbench(path);},
+    receive:async()=>{
+      const queued=await request('/api/reception/receive-group/start',{expectedPacket:group.packetId},202);
+      assert.equal(queued.registrationIsNotDispatch,true);
+      const end=Date.now()+30000;
+      for(;;){
+        const seen=await state();
+        if(!seen.reception.controllerActive)return seen;
+        if(Date.now()>end)throw new Error('group_workbench_receiver_did_not_settle '+JSON.stringify(seen.reception));
+        await delay(100);
+      }
+    }};
+}
+
 test('the reference behavior change waits for both exact group reports before independent reception',realCompositionDocker,async t=>{
   const x=await ownCompositionReviewFixture(t),{f,group,plan}=x;
   assert.notEqual(group.composition.subject.testedHead,f.H2);
@@ -977,6 +1018,16 @@ test('the reference behavior change waits for both exact group reports before in
   assert.deepEqual(f.standalone.map(member=>mode(member.report)),[['disabled','disabled'],['disabled','disabled']]);
   assert.deepEqual(mode(group.report),['disabled','disabled','enabled']);
   await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  assert.deepEqual(await x.modelInputs(),{correctness:0,impact:0,receiver:0});
+  const page=await compositionWorkbench(t,f.delivery,group);
+  assert.equal((await page.state()).review.state,'waiting');
+  const checked=await page.request('/api/reception/receive-group/check',{});
+  assert.equal(checked.sourcesChecked,2);
+  assert.equal(checked.newModelInputs,0);
+  const beforeReview=await page.receive();
+  assert.equal(beforeReview.review.state,'waiting');
+  assert.deepEqual(beforeReview.review.reports,[]);
+  assert.equal(beforeReview.reception.problem,'formal_delivery_composition_review_required');
   assert.deepEqual(await x.modelInputs(),{correctness:0,impact:0,receiver:0});
   t.diagnostic(JSON.stringify({git:proof.reuse,standalone:f.standalone.map(member=>mode(member.report)),composition:mode(group.report),receiverInputs:0}));
   await assert.rejects(x.run('review'),/formal_composition_review_exact_authority_required/);
@@ -995,6 +1046,13 @@ test('the reference behavior change waits for both exact group reports before in
   assert.equal(completed.result.reviews.length,2);
   assert.notEqual(completed.result.reviews[0].sessionId,completed.result.reviews[1].sessionId);
   const original=f.delivery.q.compositionReviewState(group.item,group.packetId)!;
+  assert.equal((await page.state()).review.state,'pass');
+  const displayed=await page.report(original.record.operation);
+  assert.deepEqual(displayed.result,completed.result);
+  assert.equal(displayed.originalsVerified,true);
+  assert.equal(displayed.executionKind,'fixture');
+  assert.equal(JSON.stringify(displayed).includes(f.delivery.store),false);
+  await page.request('/api/composition-review-report/member/'+original.record.operation,undefined,404);
   const read=async(directory:string,method:string)=> (await readFile(join(original.record.directory,directory,'stdin.ndjson'),'utf8')).trim().split('\n')
     .map(line=>JSON.parse(line)).filter(frame=>frame.method===method).map(frame=>JSON.parse((frame.params.input??frame.params.prompt)[0].text));
   const a=await read('correctness','turn/start'),b=await read('minimality','session/prompt');
@@ -1011,7 +1069,13 @@ test('the reference behavior change waits for both exact group reports before in
   assert.equal(a[1].peer.report,x.impact);assert.equal(b[1].peer.report,x.correctness);
   const notes=join(original.record.directory,'minimality','stdout.ndjson'),removed=notes+'-missing';
   await rename(notes,removed);
-  try{await assert.rejects(group.run,/formal_composition_review_originals_unavailable/);}
+  try{
+    await assert.rejects(group.run,/formal_composition_review_originals_unavailable/);
+    const historical=await page.report(original.record.operation);
+    assert.equal(historical.state,'historical');
+    assert.equal(historical.originalsVerified,false);
+    assert.deepEqual(historical.result,completed.result);
+  }
   finally{await rename(removed,notes);}
   assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
   await f.remoteB!.change({body:'Changed member discussion after the complete report'});
@@ -1019,14 +1083,27 @@ test('the reference behavior change waits for both exact group reports before in
     assert.equal((await x.run('review-status')).state,'historical');
     await assert.rejects(receiverMain(['run','--plan',group.path]),/formal_composition_review_member_source_changed/);
   }finally{await f.remoteB!.change({body:f.originalBody});}
-  const received=await group.run(),state=f.delivery.q.receiverState(received.operation),wire=JSON.parse(state.input.toString());
-  assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+  const originalRequirements=await f.remote!.get(),groupIssueKey=`repos/${f.first.live.candidate.repository}/issues/${plan.issue.number}`;
+  await f.remote!.change({related:{...originalRequirements.related,[groupIssueKey]:{...originalRequirements.related[groupIssueKey],body:'Substantive change to integration acceptance'}}});
+  try{
+    assert.equal((await x.run('review-status')).state,'historical');
+    await assert.rejects(group.run,/formal_composition_review_requirements_changed/);
+    assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
+  }finally{await f.remote!.change({related:originalRequirements.related});}
+  const received=(await page.receive()).reception;
+  assert.equal(received.problem,null);
+  assert.equal(received.phase,'returned');
+  assert.equal(received.verdict,'ACCEPT_WITHIN_SCOPE');
+  const state=f.delivery.q.receiverState(received.operation),wire=JSON.parse(state.input.toString());
   assert.equal(wire.data.formalCompositionReview.reference.kind,'ordered-composition-review');
   assert.deepEqual(wire.data.formalCompositionReview.reports,[completed.result]);
   assert.deepEqual(await readFile(join(state.receiver.directory,'claude','stdin.ndjson')),state.input);
   t.diagnostic(JSON.stringify({head:group.composition.subject.testedHead,tree:group.composition.subject.testedTree,
     members:group.composition.subject.members.length,reports:completed.result.reviews.map((seat:any)=>seat.reportSha256),receiverInputs:await f.delivery.count()}));
-  assert.equal(received.receiver.judgment.consumedFormalComposition,wire.binding.formalCompositionSha256);
+  assert.equal(state.receiver.judgment.consumedFormalComposition,wire.binding.formalCompositionSha256);
+  await page.reopen();
+  assert.equal((await page.receive()).reception.operation,received.operation);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:1});
 
   const reversed=await f.makeComposition('different-member-order',[...f.snapshots].reverse());
   const replacement=(g:typeof group)=>({...plan,item:g.item,packet:g.packetId,subjectSha256:g.composition.sha256});
@@ -1042,6 +1119,10 @@ test('the reference behavior change waits for both exact group reports before in
   assert.notEqual(rechecked.packetId,group.packetId);
   assert.equal(rechecked.composition.subject.testedTree,group.composition.subject.testedTree);
   assert.equal((await x.run('review-status')).state,'historical');
+  const newView=(await page.state()).review;
+  assert.equal(newView.state,'waiting');
+  assert.ok(newView.reports.some((report:any)=>report.operation===original.record.operation&&report.packet===group.packetId));
+  assert.equal((await page.report(original.record.operation)).state,'historical');
   await sourceTick(f.first.store);await sourceTick(f.second.store);
   await assert.rejects(x.run('review',replacement(rechecked)),/owner_confirmation_exact_action_mismatch/);
   await assert.rejects(rechecked.run,/formal_delivery_composition_review_required/);

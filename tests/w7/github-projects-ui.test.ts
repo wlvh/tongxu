@@ -302,6 +302,29 @@ test('a reception waiting for formal originals or input capacity explains the wa
  assert.match(p.run("receptionReason('receiver_formal_review_input_limit')"),/超过 1 MiB.*原报告全文保留/);
 });
 
+test('the composition panel separates member evidence, a waiting group and its historical originals',async()=>{
+ const p=await page();
+ p.run("gh.selected={id:1,fullName:'fixture/repo1'};globalThis.task={id:'group',title:'Ordered references',currentPacket:2}");
+ const panel=(state:string,reports:unknown[]=[])=>p.run(`compositionReviewPanel({...task,compositionReview:${JSON.stringify({state,reports,executionKind:'fixture'})}})`);
+ const text=(node:any):string=>[node.textContent,...node.children.map(text)].join(' ');
+ assert.match(text(panel('waiting')),/组合等待适用的审核依据/);
+ assert.match(text(panel('pending_or_unknown')),/原结果待核/);
+ assert.match(text(panel('members_applicable')),/成员审核依据.*整组等待独立接收/);
+ assert.doesNotMatch(text(panel('members_applicable')),/组审核已通过/);
+ const history=panel('waiting',[{operation:'old-review',packet:1}]),button=history.children.find((node:any)=>node.tag==='button');
+ assert.equal(button.textContent,'查看历史组审核原报告');
+ const opening=button.onclick();
+ assert.equal(p.fetchCalls[0]!.path,'/api/composition-review-report/group/old-review');
+ const reply={state:'historical',executionKind:'fixture',subject:{testedHead:'original-head',testedTree:'original-tree'},
+  originalsVerified:false,result:{reviews:[{company:'OpenAI',report:{verdict:'PASS',report:'Correctness original full text'}},
+   {company:'Moonshot',report:{verdict:'PASS',report:'Impact original full text'}}]}};
+ p.fetchCalls[0]!.resolve({ok:true,json:async()=>reply});
+ await opening;
+ assert.match(p.nodes.get('report-meta')!.textContent,/历史记录.*明确协议样例.*original-tree.*原会话捕获待核/);
+ assert.match(p.nodes.get('report-body')!.textContent,/Correctness original full text[\s\S]*Impact original full text/);
+ assert.equal(p.fetchCalls.length,1);
+});
+
 for(const action of ['check','start'])for(const networkFailure of [false,true])test('reception '+action+' '+(networkFailure?'network':'HTTP')+' failure remains visible after its actual refresh',async()=>{
  const p=await page();p.run("gh.selected={id:1,fullName:'fixture/repo1'};view='tasks';state={tasks:[]};render=()=>{};globalThis.entry={id:'receive-current',packet:2}");
  const pending=p.run(`receptionAction(entry,'${action}')`);

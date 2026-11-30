@@ -4,8 +4,9 @@ import {exactKeys,scopeBodyHash,type ScopeBody} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
 import {FormalReviews,type FormalDeliveryCheckpoint,type FormalDeliveryReview} from './formal-review-store.js';
 import {compositionReviewReports,requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
-import {compositionGitProof,compositionPrefixes,sameCompositionGit,type CompositionGitOriginal} from './composition-git.js';
+import {assertCompositionGit,compositionGitProof,compositionPrefixes,sameCompositionGit,type CompositionGitOriginal} from './composition-git.js';
 import {compositionObservations,reviewedCompositionCoverage,type CompositionObservations} from './composition-coverage.js';
+import {readCompositionReviewOriginal} from './composition-review.js';
 import {compositionReviewSourcesSha,type CompositionReviewBasis,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewState} from './composition-review-contract.js';
 import {eventMaterialHash} from './event-source.js';
 import {validateFormalReview} from './formal-review-contract.js';
@@ -205,6 +206,57 @@ export class QueueStore {
       return JSON.parse(JSON.stringify({operation,judgmentId:invalid?null:j.judgmentId,verdict:invalid?'INVALID_RESULT':j.verdict,report,reportSha256:hash(report),findings:invalid?[]:j.findings,stage:invalid?'returned_invalid':r.currentMaterialMatches===false?'historical_result':'returned',nativeExecution:q.receiverMetadata(receiver),...(invalid?{invalidResult:invalid}:{}),...(receiver?.subject?{subject:receiver.subject,subjectSha256:receiver.subjectSha256}:{}),
         originalCandidate:e.manifest.candidate,scope:e.context.scope,arrangement:e.context.arrangement,packet:op.packet,currentPacket:item.current_packet,fingerprint:packet.fingerprint,manifestSha256:packet.manifest_hash,verificationSha256:packet.report_hash,inputSha256:receiver?.inputSha256,bindingHash:receiver?.bindingHash,materialMatchedAtReturn:r?.materialMatchedAtReturn,currentMaterialMatches:r?.currentMaterialMatches,
         supplement:material.supplement?{previousPacket:material.supplement.previousPacket,previousOperation:material.supplement.previousOperation,source:material.supplement.source,reason:material.supplement.reason,material:material.supplement.material}:null,sourceReferences:sources,productionActionAllowed:false}));
+    }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  static async observeCompositionReview(directory:string,item:string,operation?:string){
+    const q=await this.connect(directory,true);
+    try{
+      q.db.exec('BEGIN');
+      const current=q.item(item).current_packet,packet=q.packet(current);
+      if(!parse(packet,'summary').composition)throw new Error('report_not_found');
+      const reports=q.db.prepare(`SELECT o.id AS operation,o.packet FROM operations o
+        JOIN events e ON e.object=o.id AND e.kind='composition_review_returned'
+        WHERE o.item=? ORDER BY e.id DESC LIMIT 64`).all(item) as Array<{operation:string;packet:number}>;
+      const report=operation?reports.find(r=>r.operation===operation):undefined;
+      if(operation&&!report)throw new Error('report_not_found');
+      const saved=q.compositionReviewState(item,report?.packet??current);
+      if(operation&&!saved?.result)throw new Error('report_not_found');
+      let state='waiting',reason:string|undefined,originalsVerified=false;
+      if(saved?.result&&(operation||!saved.stopped&&saved.result.approved)){
+        try{
+          const original=await readCompositionReviewOriginal(saved.record);
+          if(original&&canonical(original.result)===canonical(saved.result)){original.assertOriginals();originalsVerified=true;}
+        }catch{/* The saved reports stay readable even if the capture cannot be verified. */}
+      }
+      if(saved?.stopped)state='stopped';
+      else if(report&&report.packet!==current)state='historical';
+      else if(saved&&!saved.result)state='pending_or_unknown';
+      else if(saved?.result&&!saved.result.approved)state='needs_evidence';
+      else try{
+        if(saved&&!originalsVerified)throw new Error('formal_composition_review_originals_unavailable');
+        const authority=new AuthorityRecords(q.db,fn=>fn(),id=>q.authorityItem(id));
+        const configured=q.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get();
+        const executionKind=saved?.record.executionKind??(configured&&authority.configuration().profile.executionKind==='fixture'?'fixture':'native_capture');
+        const review=q.formalReceptionReview(item,current,executionKind);
+        if(!review)state='not_required';
+        else if(!('composition' in review))throw new Error('formal_delivery_composition_review_required');
+        else if('own' in review){
+          const basis=q.compositionReviewBasis(item,current,executionKind);
+          assertCompositionGit(basis.git,basis.composition);
+          state='pass';
+        }else{
+          if(review.git)assertCompositionGit(review.git.original,review.git.subject);
+          state='members_applicable';
+        }
+      }catch(error){
+        state=saved?'historical':'waiting';
+        reason=error instanceof Error&&/^[a-z_]+$/.test(error.message)?error.message:'formal_delivery_composition_review_required';
+      }
+      const status={state,reason,executionKind:saved?.record.executionKind,sourceFreshness:'recorded_only_recheck_before_use' as const};
+      if(!operation)return {...status,packet:current,reports};
+      const {record,result}=saved!;
+      return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
+        originalsVerified,workSha256:record.workSha256,result};
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
   static async observeTaskEventSource(directory:string,itemId:string){
@@ -649,6 +701,24 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return composition?this.checkedFormalComposition(item,packet,executionKind,composition):this.formalDeliveryReview(item,packet,executionKind);
     };
     return this.db.isTransaction?read():this.transaction(read);
+  }
+  compositionReceptionSources(item:string,packet?:number){
+    return this.transaction(()=>{
+      const current=this.packet(this.item(item).current_packet);
+      if(packet!==undefined&&current.id!==packet)throw new Error('reception_material_changed_refresh_required');
+      const composition=parse(current,'summary').composition as Composition|undefined;
+      if(!composition)return null;
+      const matches=this.matchingFormalDeliverySources(this.formalDeliveryContexts(),currentMembers(composition));
+      for(const {source,context} of matches){
+        assertFormalDeliveryFile(context.plan);assertFormalDeliveryFile(context.catalog);
+        if(source.store===this.directory)this.assertFormalDeliveryAnchor(source);
+        else{
+          const q=this.openFormalDeliverySource(source);
+          try{q.assertFormalDeliveryAnchor(source);}finally{q.close();}
+        }
+      }
+      return [...new Set([this.directory,...matches.map(match=>match.source.store)])].sort();
+    });
   }
   memberCompositionObservations(item:string,packet:number,registeredPlan:string,scope:ScopeBody){
     const saved=this.packet(packet),summary=parse(saved,'summary'),selected=this.item(item);

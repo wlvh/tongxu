@@ -8,6 +8,7 @@ import {regular} from './repair-workspace.js';
 import {exactKeys,isAuthorityDigest,scopeBodyHash,type ActionRequest} from './authority-contract.js';
 import {messageId,messagePath} from './message-contract.js';
 import {freezeReceiverWorkflow,parseReceiverPlan,runReception,reconcileReception,type ReceiverPlan} from './receiver.js';
+import {checkFormalReception} from './formal-delivery.js';
 import {sourceTick} from './event-tick.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest} from './resource-claims.js';
@@ -47,7 +48,29 @@ export class ReceptionControls{
       return {id:f.entry.id,source:f.source.id,available:true,investmentStopped:snapshot.controls.some((c:Row)=>c.scope===item.context.scope.id&&c.kind==='investment'&&c.stopped),executionKind:f.plan.executionKind,packet:item.currentPacket,candidate:item.candidate,eventSource:item.eventSource,phase:receiver?.phase??'not_started',operation:operation?.id??null,currentMaterialMatches:receiver?.currentMaterialMatches??null,verdict:receiver?.judgment?.verdict??null,controllerActive:this.active.has(f.entry.id),problem:this.problems.get(f.entry.id)??null};
     }catch(error){return {id:f.entry.id,source:f.source.id,available:false,problem:error instanceof Error?error.message:'reception_unavailable',controllerActive:this.active.has(f.entry.id)};}
   }));}
-  async check(id:string){if(!this.accepting)throw new Error('reception_controls_closing');await this.fixed();const f=this.selected(id);const result=await sourceTick(f.source.store);return {...result,newModelInputs:0,meaning:'source_observation_not_reception'};}
+  private async refreshSources(q:QueueStore,item:string,packet?:number){
+    const stores=q.compositionReceptionSources(item,packet);
+    if(!stores)return sourceTick(q.directory);
+    let sourcesChecked=0;
+    for(const store of stores){
+      const original=store===q.directory?q:await QueueStore.open(store);
+      try{original.events().configuration();}
+      catch(error){if((error as Error).message==='bounded_event_source_not_configured')continue;throw error;}
+      finally{if(original!==q)original.close();}
+      await sourceTick(store);
+      sourcesChecked++;
+    }
+    return {sourcesChecked};
+  }
+  async check(id:string){
+    if(!this.accepting)throw new Error('reception_controls_closing');
+    await this.fixed();
+    const f=this.selected(id),q=await QueueStore.open(f.source.store);
+    try{
+      const result=await this.refreshSources(q,f.source.item);
+      return {...result,newModelInputs:0,meaning:'source_observation_not_reception'};
+    }finally{q.close();}
+  }
   async begin(id:string,body:Row){
     if(!this.accepting||!exactKeys(body,['expectedPacket'])||!Number.isSafeInteger(body.expectedPacket)||body.expectedPacket<1)throw new Error('reception_request_invalid');
     await this.fixed();if(!this.accepting)throw new Error('reception_controls_closing');this.selected(id);if(this.active.has(id))return {id,controllerActive:true,duplicate:true};
@@ -59,16 +82,23 @@ export class ReceptionControls{
       let snapshot=q.status(),item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
       const original=snapshot.operations.find((o:Row)=>o.item===f.source.item&&o.packet===expectedPacket);
       if(original?.result?.receiver)return await reconcileReception(f.source.store,original.id);
-      await sourceTick(f.source.store);snapshot=q.status();item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
-      if(!q.formalDeliveryReview(f.source.item,expectedPacket,f.plan.executionKind)&&
-         await this.formal?.hasConfiguredDualReview(f.source.store,f.source.item))
+      await this.refreshSources(q,f.source.item,expectedPacket);snapshot=q.status();item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
+      const composition=item.summary.composition;
+      if(composition&&(f.plan.schemaVersion!==2||!f.plan.memberSources||f.plan.memberSources.length!==composition.subject.members.length||
+         f.plan.memberSources.some((source,i)=>source.manifestHash!==composition.subject.members[i].manifestHash)))
+        throw new Error('reception_control_template_binding_invalid');
+      if(composition){
+        const current=await checkFormalReception(q,f.source.item,expectedPacket,f.plan.executionKind,f.plan.objects);
+        current?.assertCurrent();
+      }else if(!q.formalDeliveryReview(f.source.item,expectedPacket,f.plan.executionKind)&&
+        await this.formal?.hasConfiguredDualReview(f.source.store,f.source.item))
         throw new Error('formal_delivery_review_required');
       const a=q.authority(),profile=a.configuration().profile,observations:OwnerObservation[]=[],directory=join(f.source.store,'normal-reception-sources',randomUUID());await mkdir(directory,{recursive:true,mode:0o700});
       for(const ref of a.sourceRequests(f.entry.authorization))observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(directory,ref.proposalSha256)));
       const adoption=a.inspectRecordedDecision(f.entry.authorization).proposal;if(!('adoption' in adoption))throw new Error('reception_exact_authorization_required');
       const scope=a.inspectRecordedDecision(adoption.adoption).proposal;if(scope.kind!=='adopt_scope')throw new Error('reception_scope_adoption_required');
       const intent='normal-reception-'+hash(canonical([this.sha256,f.source.item,expectedPacket])).slice(0,44),candidate=item.candidate;
-      const action:ActionRequest={schemaVersion:1,scopeId:item.context.scope.id,scopeVersion:item.context.scope.version,scopeBodySha256:scopeBodyHash(scope.body),repository:candidate.repository,target:candidate.targetRef,action:'receive',item:f.source.item,candidate:{H:candidate.H,B:candidate.B,subjectSha256:null},paths:[],resourceRefs:f.entry.budgets.map(b=>b.resourceRef)};
+      const action:ActionRequest={schemaVersion:1,scopeId:item.context.scope.id,scopeVersion:item.context.scope.version,scopeBodySha256:scopeBodyHash(scope.body),repository:candidate.repository,target:candidate.targetRef,action:'receive',item:f.source.item,candidate:{H:candidate.H,B:candidate.B,subjectSha256:composition?.sha256??null},paths:[],resourceRefs:f.entry.budgets.map(b=>b.resourceRef)};
       if(q.status().items.find((i:Row)=>i.id===f.source.item)?.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
       a.reserveAction(intent,action,'receiver',f.entry.authorization,observations);
       const begun=q.begin(f.source.item,'normal-independent-reception');if(begun.blocked)throw new Error(begun.blocked.join(', '));

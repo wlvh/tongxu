@@ -60,6 +60,10 @@ export function parseReceiverPlan(bytes: Buffer): ReceiverPlan {
 }
 /** Called only when the normal entry creates a new plan. Reentry consumes its saved bytes. */
 export async function freezeReceiverWorkflow(p:ReceiverPlan,q:QueueStore,packet:number):Promise<ReceiverPlan>{
+  if(p.schemaVersion===2){
+    const review=q.formalReceptionReview(p.item,packet,p.executionKind);
+    return frozenReceiverWorkflow(p,review&&'composition' in review?review.composition:undefined);
+  }
   return frozenReceiverWorkflow(p,q.formalReviews().receiverWorkflow(p.item,packet));
 }
 async function frozenReceiverWorkflow(p:ReceiverPlan,formal?:Pick<FormalDeliveryReference,'workflowRevision'|'workflowPackageSha256'>):Promise<ReceiverPlan>{

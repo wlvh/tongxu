@@ -83,8 +83,8 @@ export function compositionGitProof(objects:string,composition:Composition,prefi
 }
 
 export function sameCompositionGit(saved:CompositionGitProof,observed:CompositionGitProof){
-  if(saved.reuse==='exact-reviewed-trees'||saved.reuse==='independent-deltas')return canonical(saved)===canonical(observed);
-  return canonical({...saved,reuse:observed.reuse})===canonical(observed);
+  const historical=saved.reuse==='disjoint-text-additions'||saved.reuse===null;
+  return canonical(historical?{...saved,reuse:observed.reuse}:saved)===canonical(observed);
 }
 
 export function assertCompositionGit(original:CompositionGitOriginal,composition:Composition){

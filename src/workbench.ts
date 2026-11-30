@@ -143,7 +143,10 @@ export async function workbenchState(p: WorkbenchPlan) {
       recovery: o.recovery, productionActionAllowed: false
     }));
     let judgmentFeedback:Row;try{judgmentFeedback={available:true,...await QueueStore.observeJudgmentFeedback(s.store,s.item)};}catch(e){judgmentFeedback={available:false,reason:safeError(e)};}
-    tasks.push({ ...base, available: true, judgmentFeedback,candidate: item.candidate, ...(item.developmentTask?{developmentTask:item.developmentTask}:{}), ...(item.summary.composition?{composition:item.summary.composition,compositionCurrent:item.compositionCurrent}:{}), currentPacket: item.currentPacket,
+    const compositionReview=item.summary.composition?await QueueStore.observeCompositionReview(s.store,s.item)
+      .then(view=>view.packet===item.currentPacket?view:{state:'waiting',reason:'reception_material_changed_refresh_required',reports:[]})
+      .catch(error=>({state:'waiting',reason:safeError(error),reports:[]})):null;
+    tasks.push({ ...base, available: true, judgmentFeedback,candidate: item.candidate, ...(item.developmentTask?{developmentTask:item.developmentTask}:{}), ...(item.summary.composition?{composition:item.summary.composition,compositionCurrent:item.compositionCurrent,compositionReview}:{}), currentPacket: item.currentPacket,
       observationConflict: item.observationConflict, evidenceComplete: item.summary.evidenceComplete,
       sourceObservedAt: item.latestSourceObservation, executionObservedAt: item.latestObservation,
       scope: item.context.scope, arrangement: item.context.arrangement, dependencyGaps: item.dependencyGaps,
@@ -985,6 +988,14 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       const feedback=/^\/api\/judgment-feedback-report\/([a-z0-9-]{1,64})$/.exec(url.pathname);
       if(feedback){const source=plan.sources.find(s=>s.id===feedback[1]),keys=[...url.searchParams.keys()].sort();if(!source||keys.join()!=='feedback,judgment'||!text(url.searchParams.get('judgment'),128)||!text(url.searchParams.get('feedback'),128))throw new Error('judgment_feedback_not_selected');json(res,200,await QueueStore.observeJudgmentFeedback(source.store,source.item,{judgment:url.searchParams.get('judgment')!,feedback:url.searchParams.get('feedback')!}));return;}
       const baseline=/^\/api\/owner-baseline\/([a-z0-9-]{1,64})\/([a-f0-9]{64})$/.exec(url.pathname);if(baseline){if(!ownerControls)throw new Error('baseline_not_selected');json(res,200,await ownerControls.baseline(baseline[1]!,baseline[2]!));return;}
+      const compositionReport=/^\/api\/composition-review-report\/([a-z0-9-]{1,64})\/([a-f0-9-]{36})$/.exec(url.pathname);
+      if(compositionReport){
+        const source=plan.sources.find(s=>s.id===compositionReport[1]);
+        if(!source)throw new Error('report_not_found');
+        const report=await QueueStore.observeCompositionReview(source.store,source.item,compositionReport[2]);
+        if(selection)github!.assertSelection(selection);
+        json(res,200,report);return;
+      }
       const match = /^\/api\/report\/([a-z0-9-]{1,64})\/([a-f0-9-]{36})$/.exec(url.pathname);
       if (match) { json(res, 200, await workbenchReport(plan, match[1]!, match[2]!)); return; }
       json(res, 404, { error: 'route_not_found' });
