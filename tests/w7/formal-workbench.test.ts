@@ -25,7 +25,7 @@ import {formalBatch,formalReviewSchema,validateFormalReview,validateFormalVerifi
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews,type FormalCaptureGap} from '../../src/formal-review-store.js';
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
-import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
+import {AISettings,type AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
 import {formalCombinationEvidence,readFormalMaterialPage,reviewPageProtocol} from '../../src/formal-review-material.js';
 import {readCombinationReview,readProjectIssueReview,runProjectIssueReview} from '../../src/project-issue-review.js';
@@ -2789,14 +2789,14 @@ test('explicit Codex formal peer freezes a distinct read-only session and can la
  assert.notEqual(JSON.parse(await readFile(join(lane('correctness'),'binding.json'),'utf8')).threadId,
    JSON.parse(await readFile(join(lane('impact'),'binding.json'),'utf8')).threadId);
  assert.equal((await peer.calls()).length,0);
- // The release consumer must stop before reading an otherwise qualifying
- // candidate packet, including when a later child has ordinary seats.
+ // A current emergency result, including one copied into a later operation,
+ // cannot qualify even if the later request claims to use ordinary seats.
  const forEntry=FormalReviews.prototype.forEntry;
  const nativeState={...state,request:{...state.request,executionKind:'native_capture',
    candidate:{...state.request.candidate,repository:'wlvh/tongxu'},project:{...state.request.project,demonstrationFixture:false}}};
  let releaseHistory=[nativeState];
  const fakeHistory=t.mock.method(FormalReviews.prototype,'forEntry',()=>releaseHistory);
- const status=t.mock.method(QueueStore.prototype,'status',()=>assert.fail('emergency lineage reached the release packet check'));
+ const status=t.mock.method(QueueStore.prototype,'status',()=>assert.fail('current emergency result reached the release packet check'));
  try{
    const revision=nativeState.request.workflowReview.correctness.revision;
    assert.equal(await f.controls.workflowReleaseProof(revision,nativeState.request.candidate.H,hash('fixed runtime')),null);
@@ -3097,10 +3097,23 @@ test('formal peer Codex capture limit closes both owners with zero peer inputs',
  assert.equal((await f.calls()).length,1);assert.equal((await peer.calls()).length,0);
 });
 
-for(const tamper of [false,true])test('formal peer Codex repair checks the original closed peer '+(tamper?'at write admission':'and reviews the published successor'),async t=>{
+for(const mode of ['same peer','tamper','regular release'] as const)test(
+ 'formal peer Codex repair '+({ 'same peer':'checks the original closed peer and reviews the published successor',tamper:'checks the original closed peer at write admission','regular release':'can release after an independent regular review of the published fix'}[mode]),
+ {skip:mode==='regular release'&&!process.env.TONGXU_TEST_DOCKER_CONFIG,timeout:240000},async t=>{
+ const tamper=mode==='tamper',regularRelease=mode==='regular release';
  const endpoint=process.env.TONGXU_TEST_DOCKER_CONFIG?
    JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG,'utf8')).endpoint:undefined;
- const docker=await dockerProtocolFixture(t,endpoint),{f,peer}=await dualPrograms(t,'fix',docker.config),{snapshot}=await emergencyReviewSettings(f);
+ const docker: DockerConfig=regularRelease?JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')):
+   (await dockerProtocolFixture(t,endpoint)).config;
+ const {f,peer}=await dualPrograms(t,'fix',docker),{snapshot,project,catalogObservedAt}=await emergencyReviewSettings(f);
+ if(regularRelease){
+   const plan=JSON.parse(await readFile(f.entry.repair.testPlan,'utf8'));
+   plan.tools[0].argv=[docker.node,'--input-type=module','--eval',
+     "import fs from 'node:fs';import assert from 'node:assert/strict';if(fs.existsSync('test.mjs'))await import('./test.mjs');else assert.ok(fs.existsSync('sample.js'));"];
+   const bytes=canonical(plan),catalog=JSON.parse(await readFile(f.catalog,'utf8'));
+   catalog.entries[0].repair.testPlanSha256=hash(bytes);
+   await writeFile(f.entry.repair.testPlan,bytes);await writeFile(f.catalog,canonical(catalog));
+ }
  f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
    undefined,undefined,()=>snapshot);
  const prepared=await f.controls.prepare(f.entry.id,'codex-peer-repair');
@@ -3132,6 +3145,66 @@ for(const tamper of [false,true])test('formal peer Codex repair checks the origi
  assert.equal(fix.reviewFixRecord.formalPeer.crossCompany,false);
  assert.equal(fix.sessionId,stages[0]!.returned?.proof.native.sessionId);
  await publishFixtureRepair(t,f,fix);
+ if(regularRelease){
+   const {verify}=await import('../../src/verification.js'),{readPacket}=await import('../../src/queue-evidence.js');
+   const {eventMaterialHash}=await import('../../src/event-source.js'),{sourceTick}=await import('../../src/event-tick.js');
+   const source=join(f.root,'snapshot-3'),verification=join(f.root,'published-own-w2');
+   const tested=await verify({snapshots:[source],objects:f.entry.objects,output:verification,plan:f.entry.repair.testPlan});
+   assert.equal(tested.exit,0,JSON.stringify(tested.report.gaps));
+   const packet=await readPacket(source,verification,join(f.root,'context-3.json')),verified=f.q.import(packet);
+   await sourceTick(f.store);
+   const verifiedItem=f.q.status().items.find((row:any)=>row.id===verified.item);
+   assert.equal(verifiedItem.summary.evidenceComplete,true);
+   f.live.evidence={materialSha256:eventMaterialHash(f.live.observation!.result.semantic),
+     candidateMaterial:[{item:verified.item,summary:verifiedItem.summary}]};
+   delete snapshot.roles.formal_peer;
+   snapshot.roles.verifier_impact={tool:'kimi',role:'verifier_impact',executable:peer.binary,model:'fixture/model-next',
+     effort:'future-depth',project,catalogObservedAt,resolvedModel:null,settingsRevision:0};
+   const child=await f.controls.prepare(f.entry.id,'ordinary-after-published-emergency');
+   await f.controls.begin(f.entry.id,child.operation);
+   const reviewed=await ended(f,child.operation);
+   assert.equal(reviewed.phase,'pass',JSON.stringify(reviewed.detail));
+   const records=f.q.formalReviews(),saved=records.state(child.operation);
+   assert.equal(saved.request.previousOperation,prepared.operation);
+   assert.equal(saved.request.candidate.H,fix.H1);
+   assert.equal(saved.request.peerMode,undefined);assert.equal(reviewed.result.formalPeer,undefined);
+   assert.deepEqual(Object.keys(reviewed.result.originalClosure).sort(),['moonshot','openai']);
+   assert.notEqual(reviewed.result.originalClosure.openai.sessionId,fix.sessionId);
+   assert.deepEqual(reviewed.material.sourceEvidence.previousFormalPeer,prepared.formalPeer);
+   // Exercise the production release consumer with actual immutable fixture
+   // captures. Only the installation trust classification is substituted.
+   const readState=FormalReviews.prototype.state;
+   t.mock.method(FormalReviews.prototype,'state',function(this:FormalReviews,id:string){
+     const value=readState.call(this,id);
+     return [prepared.operation,child.operation].includes(id)?{...value,request:{...value.request,executionKind:'native_capture',
+       project:{...value.request.project,demonstrationFixture:false}}}:value;
+   });
+   const revision=saved.request.workflowReview.correctness.revision;
+   const settings=await AISettings.open({root:join(f.root,'release-setting'),configured:[],disabledMcpServers:[]});
+   t.after(()=>settings.close());
+   const scope=snapshot.scope,checkRequestId=randomUUID(),check=async()=>{};
+   await settings.checkWorkflow(scope,{requestId:checkRequestId,mode:'first-adoption'},check,async()=>({main:revision,firstMerged:true}));
+   const proof=(r=revision,digest?:string)=>f.controls.workflowReleaseProof(r,fix.H1,hash('fixture runtime'),digest);
+   const originalEvidence=f.live.evidence;
+   f.live.evidence={materialSha256:hash('different publication'),candidateMaterial:[{item:verified.item,summary:verifiedItem.summary}]};
+   assert.equal(await proof(),null);
+   f.live.evidence=originalEvidence;
+   const closure=reviewed.result.originalClosure.moonshot.files['exit.json'];
+   const db=new DatabaseSync(join(f.store,'queue.sqlite'));
+   try{
+     const {bytes}=db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(closure) as {bytes:Uint8Array};
+     const restore=Buffer.from(bytes);
+     db.prepare('DELETE FROM blobs WHERE hash=?').run(closure);
+     try{assert.equal(await proof(),null);}finally{db.prepare('INSERT INTO blobs VALUES(?,?)').run(closure,restore);}
+   }finally{db.close();}
+   const adopted=await settings.activateWorkflow(scope,{checkRequestId,revision},check,proof);
+   assert.equal(adopted.evidence.operation,child.operation);
+   assert.equal(adopted.evidence.release.H,fix.H1);
+   assert.equal(adopted.evidence.testReport,tested.report.id);
+   t.diagnostic(JSON.stringify({parent:prepared.operation,regular:child.operation,head:fix.H1,tree:packet.summary.tree,
+     testReport:tested.report.id,released:adopted.revision,actualCompanies:'fixture'}));
+   return;
+ }
  await Promise.all([f.controls.advance(false,f.entry.id),f.controls.advance(true,f.entry.id)]);
  assert.equal(f.q.formalReviews().forEntry(f.entry.id).filter(row=>row.request.previousOperation===prepared.operation).length,1);
  const child=f.q.formalReviews().forEntry(f.entry.id).find(row=>row.request.previousOperation===prepared.operation);

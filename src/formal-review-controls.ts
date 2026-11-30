@@ -290,18 +290,9 @@ export class FormalReviewControls{
     if(!selected||selected.stopped||selected.holdsTarget||selected.request.executionKind!=='native_capture'||selected.request.project.demonstrationFixture||
        selected.request.workflowReview?.correctness.revision!==revision||
        packageSha256!==undefined&&selected.request.workflowReview?.correctness.packageSha256!==packageSha256||!selected.resourcesSettled||
-       selected.terminal?.result.status!=='pass')continue;
-    // An emergency record and its published repair lineage do not qualify as
-    // ordinary cross-company release evidence.
-    let ancestor:Row|undefined=selected,eligible=true;
-    for(let depth=0;ancestor;depth++){
-     if(depth>=32||ancestor.request.peerMode){eligible=false;break;}
-     const parent=ancestor.request.previousOperation;
-     if(!parent)break;
-     ancestor=all.find(state=>state.operation===parent);
-     if(!ancestor){eligible=false;break;}
-    }
-    if(!eligible)continue;
+       selected.request.peerMode||selected.terminal?.result.formalPeer||selected.terminal?.result.status!=='pass')continue;
+    // The selected operation owns its two complete sessions. Its predecessor
+    // supplies repair provenance and inherited stops, not the release verdict.
     const bound=!!(selected.request.projectWork||selected.request.projectCombination||selected.request.projectWorkTest);
     if(!installedWork||!bound){
      const current=await this.currentView(q,selected);
