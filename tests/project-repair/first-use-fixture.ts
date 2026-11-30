@@ -9,7 +9,7 @@ import {assertWorkCurrent} from '../../src/project-work-current.js';
 import {runValidationCorrection} from '../../src/issue-implementation.js';
 import {observeValidationFailure,checkValidationWorkspace} from '../../src/implementation-validation.js';
 import {AuthorityRecords} from '../../src/authority-store.js';
-import {DockerRuntime} from '../../src/docker-sandbox.js';
+import {DockerRuntime,parseDockerConfig} from '../../src/docker-sandbox.js';
 import {ExtraCliSession} from '../../src/additional-cli.js';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
@@ -163,7 +163,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    await git(f.objects,['add','--','package.json','tsconfig.json',typedCaller]);
    await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','add a source-only TypeScript service']);
  }
- if(registeredFirst){
+ if(registeredFirst||registeredBuild){
    await mkdir(join(f.objects,'verification'));
    await writeFile(join(f.objects,registeredPath),registeredScript);
    await git(f.objects,['add','--',registeredPath]);
@@ -460,7 +460,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    if(op==='issue'&&args.number===204&&failFinalRevisionRead&&await exists(join(failFinalRevisionRead,'publish-intent.json'))&&!await exists(join(failFinalRevisionRead,'publish-dispatch.json'))){
      failFinalRevisionRead=undefined;return {status:503,headers:{},body:'{}',provenance:'gh-http-body'};
    }
-   const testRef=registeredFirst&&[202,204].includes(Number(args.number))?'\n- [登记验证](https://github.com/fixture/reception/blob/'+(args.number===202?H:'1'.repeat(40))+'/'+registeredPath+')':'';
+   const testRef=(registeredFirst||registeredBuild)&&[202,204].includes(Number(args.number))?'\n- [登记验证](https://github.com/fixture/reception/blob/'+(args.number===202?H:'1'.repeat(40))+'/'+registeredPath+')':'';
    const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:(registeredFirst||registeredBuild)&&args.number===203?ordinaryBody:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+testRef+(args.number===201?correctionIssueEdit:args.number===202?sharedMemberIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
  const planPath=join(f.root,'first-use-plan.json');await writeFile(planPath,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'First use',goal:'Protocol end to end, not real user acceptance',sources:[],githubProjects:true,...(fault==='implementation-ai'||['workflow-default','project-new-file','project-new-file-unreviewed','project-development','project-development-failure'].includes(fault!)||projectReadonly||issuePeer?{aiSettings:{root:join(f.root,'ai-settings'),configured:issuePeer?[{tool:'kimi',path:issuePeer.binary}]:[{tool:'codex',path:f.config.codexExecutable}],disabledMcpServers:[]}}:{}),projectWork:{path:configPath,sha256:hash(await readFile(configPath))},projectSecretary:{root:join(f.root,'conversations'),codexExecutable:f.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:120000,billing:'existing_subscription_only',executionKind:'fixture'}}));
  const ownerURLs:string[]=[];const dependencies={githubReader:github,...(fault==='implementation-ai'?{aiProbe:async(tool:any,path:string,directory:string)=>({id:path===f.config.codexExecutable?'fixture-program':hash(path).slice(0,20),tool,path,version:'Explicit fixture',available:path===f.config.codexExecutable,reason:null,authentication:'subscription' as const,models:['fixture-astra','fixture-second','fixture-owner'].map(id=>({id,resolvedId:null,name:id,description:'Explicit model fixture',efforts:['max'],defaultEffort:'max',isDefault:id==='fixture-astra'})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:tool==='codex',ownedControl:true},evidence:directory})}:{}),...(issuePeer?{aiProbe:async(tool:any,path:string,directory:string)=>({
@@ -1138,14 +1138,22 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    };
    if(registeredBuild){
      assert.deepEqual((await get('/api/project-work')).value.works.map((row:any)=>row.issue.number),[201]);
+     const legacy=await create(202);
+     await review(legacy);
+     const oldPrepared=await prepare(legacy,true);
+     const oldCurrent=await readFile(oldPrepared.currentCheck.path);
+     assert.equal(oldPrepared.preparation.registeredValidation.kind,'reviewed_issue_test');
+     assert.deepEqual(oldPrepared.preparation.verification,verification);
      const id=await create(203),approval=await review(id),before=await modelInputs();
      assert.equal((await prepare(id,true,'needs_input')).problem,'project_work_registered_test_plan_required');
      assert.deepEqual(await modelInputs(),before);
 
+     const executorPath=process.env.TONGXU_TEST_REGISTERED_DOCKER_CONFIG;
+     const projectVerification=executorPath?parseDockerConfig(JSON.parse(await readFile(executorPath,'utf8'))):verification;
      const deps=join(f.root,'registered-dependencies','node_modules'),path=join(f.root,'registered-project-tests.json');
-     const testPlan=canonical({schemaVersion:2,executor:verification,dependencyDirectory:deps,tools:[
-       {id:'build',argv:[verification.node,'/work/node_modules/typescript/bin/tsc','-p','tsconfig.json'],timeoutMs:30000,writableOutputs:['dist']},
-       {id:'compiled-behavior',argv:[verification.node,'--test','dist/test/draft-label.test.js'],timeoutMs:30000}
+     const testPlan=canonical({schemaVersion:2,executor:projectVerification,dependencyDirectory:deps,tools:[
+       {id:'build',argv:[projectVerification.node,'/work/node_modules/typescript/bin/tsc','-p','tsconfig.json'],timeoutMs:30000,writableOutputs:['dist']},
+       {id:'compiled-behavior',argv:[projectVerification.node,'--test','dist/test/draft-label.test.js'],timeoutMs:30000}
      ]});
      await writeFile(path,testPlan);
      await writeFile(configPath,canonical({...config,projectTests:[{repository:repository.full_name,path,sha256:hash(testPlan)}]}));
@@ -1163,8 +1171,14 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await mkdir(dirname(deps),{recursive:true});
      await cp(configuredDependencies,deps,{recursive:true,verbatimSymlinks:true});
      const prepared=await prepare(id,true),registered=prepared.preparation.registeredValidation;
+     const current=JSON.parse(await readFile(prepared.currentCheck.path,'utf8'));
+     const environment=JSON.parse(await readFile(join(prepared.checking.directory,'environment','observation.json'),'utf8'));
      assert.equal(prepared.version,1);
      assert.equal(prepared.preparation.H,H);
+     assert.deepEqual(prepared.preparation.verification,projectVerification);
+     assert.deepEqual(environment.configuration,projectVerification);
+     assert.equal(current.binding.configurationSha256,hash(canonical(projectVerification)));
+     assert.equal(current.binding.configurationSha256,environment.binding.planHash);
      assert.equal(registered.kind,'project_registered_tests');
      assert.deepEqual(registered.generatedDirectories,['dist']);
      assert.match(registered.dependencyHash,/^[a-f0-9]{64}$/);
@@ -1172,10 +1186,16 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(await exists(join(prepared.preparation.directory,'native')),false);
      assert.ok(!prepared.preparation.proposal.materialPaths.includes(typedCaller));
      assert.deepEqual(await modelInputs(),before);
-     await reopen();
-     assert.deepEqual((await detail(id)).draft.preparation.registeredValidation,registered);
-     assert.equal((await start(id,true)).status,202);
-     const done=await implementation(id),request=done.state.plan.request,finalH=done.draft.delivery.H;
+     let done:Awaited<ReturnType<typeof implementation>>;
+     await rename(path,path+'.unavailable');
+     try{
+       await reopen();
+       assert.deepEqual((await detail(id)).draft.preparation.registeredValidation,registered);
+       assert.deepEqual((await detail(id)).draft.currentCheck,prepared.currentCheck);
+       assert.equal((await start(id,true)).status,202);
+       done=await implementation(id);
+     }finally{await rename(path+'.unavailable',path);}
+     const request=done.state.plan.request,finalH=done.draft.delivery.H;
      assert.equal(request.issue.body,ordinaryBody);
      assert.equal(request.issue.bodySha256,approval.issueBodySha256);
      assert.equal(request.issueReviewSha256,registered.issueReviewSha256);
@@ -1191,7 +1211,16 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.ok(reads.includes(typedCaller)&&reads.includes(typedModule));
      const tests=calls.filter((call:any)=>call.tool==='tongxu_run_tests');
      assert.equal(tests.length,2);
-     const runs=await Promise.all(tests.map(async(call:any)=>JSON.parse(await readFile(join(root,'tests','tool-'+call.callId,'result.json'),'utf8'))));
+     const runs=await Promise.all(tests.map(async(call:any)=>{
+       const directory=join(root,'tests','tool-'+call.callId);
+       const result=JSON.parse(await readFile(join(directory,'result.json'),'utf8'));
+       for(const [index,tool] of result.tools.entries()){
+         const bytes=await readFile(join(directory,'tool-'+index,'execution.json'));
+         assert.equal(hash(bytes),tool.dockerRecordSha256);
+         assert.equal(JSON.parse(bytes.toString()).connection.imageId,environment.imageId);
+       }
+       return result;
+     }));
      assert.deepEqual(runs.map(result=>result.tools.map((tool:any)=>[tool.id,tool.exitCode])),[
        [['build',0],['compiled-behavior',1]],[['build',0],['compiled-behavior',0]]
      ]);
@@ -1200,8 +1229,16 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.match(runs[1].tools[1].stdout,/compiled public draft label/);
      assert.equal(done.state.result.testCandidateBinding.testedTree,runs[1].T);
      assert.equal(await git(f.objects,['rev-parse',finalH+'^{tree}']),runs[1].T);
+     assert.deepEqual(await readFile(oldPrepared.currentCheck.path),oldCurrent);
+     assert.equal((await start(legacy,true)).status,202);
+     const old=await implementation(legacy);
+     assert.deepEqual(JSON.parse(await readFile(old.entry.testPlan,'utf8')).executor,verification);
+     assert.deepEqual(old.entry.authorization,done.entry.authorization);
+     assert.equal(ownerURLs.length,1);
+     assert.equal((await modelInputs()).length,before.length+2);
      t.diagnostic(JSON.stringify({newIssue:203,H0:H,H1:finalH,tree:runs[1].T,issue:approval.issueBodySha256,review:registered.issueReviewSha256,
        testPlanSha256:registered.testPlanSha256,dependencyHash:registered.dependencyHash,testedTrees:runs.map(result=>result.T),
+       registeredImage:environment.imageId,defaultImage:verification.image,legacyIssue:202,legacyPlan:old.entry.testPlanSha256,
        checks:runs.map(result=>result.tools.map((tool:any)=>({id:tool.id,exit:tool.exitCode,original:tool.dockerRecordSha256}))),
        reads,separatePreparationInputs:0,implementationInputs:1,ownerApprovals:ownerURLs.length}));
      return;

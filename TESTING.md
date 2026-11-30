@@ -178,7 +178,7 @@ V5 首次发送的本地控制器用例还核原进程已正常退出、捕获�
 
 `tests/w7/project-work.test.ts` 核设置／草案冷重开、项目隔离、固定Git读取、脏工作目录不覆盖、完整成果分支及接回恢复、本机确认短期能力不泄露和单次消费；`project-work-ui.test.ts` 核三个入口、重复点击、项目切换迟到响应及失败提示。原 `tests/project-repair/integration.test.ts` 的 selected material / first use normal HTTP 场景使用真实 Docker、Git、SQLite 与显式协议模型，完成两条未登记工作及一次原责任补充、Owner窗口批准、完整树与冷读零新增输入。它们不是正常浏览器或真实模型验收；Issue114 AC1—AC5 必须在合并主干正常入口另行记录。
 
-首项登记 TypeScript 场景还需将 `TONGXU_TEST_REGISTERED_NODE_MODULES` 指向与登记 Docker 平台匹配、已含 TypeScript 和 Node 类型的实际依赖目录。用例覆盖无计划和缺依赖时等待、冷开固定计划、同会话补读与构建、编译后断言先失败后通过，以及最终 Git 树与受测树一致。使用真实 Docker 和协议模型。
+首项登记 TypeScript 场景还需将 `TONGXU_TEST_REGISTERED_NODE_MODULES` 指向与登记 Docker 平台匹配、已含 TypeScript 和 Node 类型的实际依赖目录。用 `TONGXU_TEST_REGISTERED_DOCKER_CONFIG` 可给新工作指定与默认验证不同的本地镜像。用例覆盖无计划和缺依赖时等待、冷开固定计划、核对及实跑使用同一登记镜像、旧准备仍沿原计划开工、同会话补读与构建、编译后断言先失败后通过，以及最终 Git 树与受测树一致。使用真实 Docker 和协议模型。
 
 普通打开的回归沿上述两套测试：已完成／取消／无改动记录复用、两实际SQLite连接的创建竞争及Issue读取期间出现终态、原请求失回执查回、明确新建例外、项目／Issue边界和失败后继普通prepare拒绝；页面核失败保留createId、成功轮换及明确newWork动作。合成Issue与受控页面网络不代替主干正常入口复验，不发送真实模型输入。
 

@@ -164,14 +164,13 @@ export async function projectNodeValidation(source:FixedRepository,issue:Reviewe
 }
 
 export async function installedProjectValidation(source:FixedRepository,issue:ReviewedWorkIssue,goal:string,
-  verification:DockerConfig,issueReviewSha256:string,ref:{path:string;sha256:string}){
+  issueReviewSha256:string,ref:{path:string;sha256:string}){
   await regular(ref.path).catch(error=>{throw new Error('project_work_registered_test_plan_unavailable',{cause:error});});
   const {plan,bytes,dependencyHash,generatedDirectories}=await projectTestPlan({testPlan:ref.path,testPlanSha256:ref.sha256}).catch(error=>{
     if(error.code==='ENOENT'||['invalid_dependency_directory','dependency_snapshot_limit'].includes(error.message))
       throw new Error('project_work_registered_test_dependencies_unavailable',{cause:error});
     throw error;
   });
-  if(canonical(plan.executor)!==canonical(verification))throw new Error('project_work_registered_test_environment_changed');
   // This text is the readable definition. The host executes the frozen plan's
   // argv entries through the existing project verifier, including its mounts.
   const {proposal,files}=await projectValidationProposal(source,issue,goal,{
@@ -181,7 +180,7 @@ export async function installedProjectValidation(source:FixedRepository,issue:Re
   if(files.some(file=>generatedDirectories.some(path=>file.path===path||file.path.startsWith(path+'/')||path.startsWith(file.path+'/'))||
      dependencyHash!==null&&(file.path==='node_modules'||file.path.startsWith('node_modules/'))))throw new Error('project_output_overlaps_source');
   const reference:RegisteredWorkValidation={kind:'project_registered_tests',testPlanSha256:ref.sha256,issueReviewSha256,generatedDirectories,dependencyHash};
-  return {proposal,reference,testPlanBytes:bytes.toString()};
+  return {proposal,reference,testPlanBytes:bytes.toString(),verification:plan.executor};
 }
 async function readWholeTrackedFile(source:FixedRepository,path:string,maxBytes:number){
   if(!readable(path))throw new Error('project_work_file_not_readable');
@@ -328,13 +327,15 @@ export async function readWorkProposal(directory:string,source:FixedRepository,s
        proposal.allowedPaths.length||proposal.questions.length||
        ![registeredValidation?.testPlanSha256,registeredValidation?.issueReviewSha256].every(isAuthorityDigest))
       throw new Error('project_work_registered_validation_changed');
-    let testPlanBytes:string|undefined;
+    let testPlanBytes:string|undefined,registeredVerification:DockerConfig|undefined;
     if(registeredValidation.kind==='project_registered_tests'){
-      const fresh=await installedProjectValidation(source,issue,proposal.goal,config,registeredValidation.issueReviewSha256,
+      const fresh=await installedProjectValidation(source,issue,proposal.goal,registeredValidation.issueReviewSha256,
         {path:join(directory,registeredPlanFile),sha256:registeredValidation.testPlanSha256});
+      if(canonical(fresh.verification)!==canonical(config))throw new Error('project_work_registered_test_environment_changed');
       if(canonical(fresh.reference)!==canonical(registeredValidation)||canonical(fresh.proposal)!==canonical(proposal))
         throw new Error('project_work_registered_validation_changed');
       testPlanBytes=fresh.testPlanBytes;
+      registeredVerification=fresh.verification;
     }else if(hash(canonical(workAcceptancePlan(config,proposal.validation.script)))!==registeredValidation.testPlanSha256){
       throw new Error('project_work_registered_validation_changed');
     }else if(['reviewed_issue_test','project_node_tests'].includes(registeredValidation.kind)){
@@ -352,7 +353,7 @@ export async function readWorkProposal(directory:string,source:FixedRepository,s
     return {proposal,workflowPrompt:workflowPrompt as CodingWorkflowPrompt,issueBodySha256:issue.bodySha256 as string,
       fileScopedProblem:'project_work_registered_validation_project_required',validationProblem:undefined,
       proposalDigest:hash(canonical(proposal)),inputSha256,captureSha256:inputSha256,ready:true,preparationVersion:5,
-      validationEnvironment:undefined,registeredValidation:registeredValidation as RegisteredWorkValidation,testPlanBytes};
+      validationEnvironment:undefined,registeredValidation:registeredValidation as RegisteredWorkValidation,testPlanBytes,registeredVerification};
   }
   const {bytes,input,version,capture,result}=await readPreparationFinal(directory,source,inputBytes);
   let value;if(version>=4)value=result.proposal;else try{value=JSON.parse(result.report);}catch{throw new Error('project_work_proposal_json_invalid');}
@@ -374,7 +375,7 @@ export async function prepareRegisteredWork(directory:string,source:FixedReposit
   await privateDirectory(directory,true);
   if(testPlanBytes!==undefined)await writeFile(join(directory,registeredPlanFile),testPlanBytes,{flag:'wx',mode:0o600});
   await writeFile(join(directory,'input.json'),bytes,{flag:'wx',mode:0o600});
-  const {testPlanBytes:_,...result}=await readWorkProposal(directory,source);
+  const {testPlanBytes:_,registeredVerification:__,...result}=await readWorkProposal(directory,source);
   return result;
 }
 
