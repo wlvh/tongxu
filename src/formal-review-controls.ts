@@ -1,4 +1,5 @@
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
+import {sameFormalPR,type FormalPRIdentity} from './formal-delivery-context.js';
 import {FormalWorkCriteriaChanged,formalWorkCriteria,type FormalCombinationBinding,type FormalCriteriaStaleness} from './project-work.js';
 import {sourceTick} from './event-tick.js';
 import {prepareFormalCandidate,readFormalIssue} from './formal-candidate.js';
@@ -34,7 +35,7 @@ import {bindProjectTestToCandidate,projectModelTestResult} from './project-repai
 import {assertFormalTestPlan,checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,formalWorkReplacements,historicalWorkOriginals,mayRevalidatePublishedWorkTest,missingHistoricalWorkTest,needsFormalWorkTest,verifiedFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
 import {closedFormalCodexPeer,formalPeerNative,formalPeerSelection,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 type Row=Record<string,any>;
-type Source={id:string;store:string;item:string};
+type Source={id:string;store:string;item:string;formalPR?:FormalPRIdentity};
 export type PublishedHandoffLocation={store:string;entry:string};
 export type FormalWorkbenchProject={account:number;repository:number;fullName:string};
 export type FormalEntry={id:string;source:string;root:string;objects:string;config:{path:string;sha256:string};issue:{number:number;bodySha256:string;adjudication:string};requiredPaths:string[];contextPaths:string[];repair:Pick<ProjectRequest,'allowedPaths'|'materialPaths'|'protectedPaths'|'contract'|'testPlan'|'testPlanSha256'|'generatedDirectories'|'demonstrationFixture'>;authorization:FormalFrozenRequest['authorization'];budgets:FormalFrozenRequest['budgets'];workflowContract?:'coding-loop-v2';workflowRevision?:string};
@@ -288,9 +289,11 @@ export class FormalReviewControls{
     tested?:{report:string;tree:string}}>=[];
   for(const {entry,source} of this.entries){
    if(entry.issue.number!==issue.number||entry.issue.bodySha256!==issue.bodySha256)continue;
+   if(linked&&source.formalPR&&!sameFormalPR(linked,source.formalPR))continue;
    const q=await QueueStore.open(source.store);
    try{
     const records=q.formalReviews(),configured=records.currentSource(source.item);
+    if(source.formalPR&&!sameFormalPR(configured.candidate,source.formalPR))throw new Error('formal_delivery_source_changed');
     const items=q.status().items.filter((item:Row)=>item.candidate.kind!=='development-task'&&item.candidate.pr===configured.candidate.pr&&
        item.candidate.repository===configured.candidate.repository&&item.candidate.targetRef===configured.candidate.targetRef&&
        item.candidate.H===H&&canonical(item.context.scope)===canonical(configured.context.scope));
@@ -790,6 +793,7 @@ export class FormalReviewControls{
     return this.public(await this.criteriaView(q,prior));
    }
    let live=await this.read(entry,source);
+   if(source.formalPR&&!sameFormalPR(live.candidate,source.formalPR))throw new Error('formal_delivery_source_changed');
    if(hash(live.issue.body)!==entry.issue.bodySha256)throw new Error('formal_adopted_issue_changed');
    checkCandidate(live.candidate);
    if(this.workbenchProject&&this.workbenchProject.fullName.toLowerCase()!==live.candidate.repository.toLowerCase())throw new Error('formal_entry_not_selected');

@@ -69,6 +69,8 @@ H、B、target、采用的 Issue/范围或材料改变时，原报告保持原�
 
 在私人 WorkbenchPlan 增加 `formalReview: {path: ABS_CATALOG, sha256: SHA256}`。目录只由安装者配置，页面只能选已有入口和请求 ID。
 
+可在正式入口对应的 `sources` 条目配置 `formalPR: {repository, pr}`，声明原库对应的仓库及 PR 编号。宿主将它与原队列可读时的身份核对。首次打开时来源若暂时不可读，已有可核身份的其他 PR 可以继续，所声明的 PR 等待来源恢复。没有已登记依据或明确身份时，仍等待核清这个来源的适用范围。
+
 catalog 为 `schemaVersion: 1`、`kind: "tongxu-formal-review-catalog"`、`entries`。每项包含：
 
 - `id`、原 `source`、私有 `root`、固定对象源 `objects`、`config` 路径和摘要。

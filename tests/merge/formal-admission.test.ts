@@ -135,17 +135,49 @@ async function splitDelivery(t:TestContext,mode='pass'){
   return {review,delivery,receiver,receipt,mergeAction};
 }
 
-async function registerSplitDelivery(review:Fixture,delivery:Fixture){
+async function registerSplitDelivery(review:Fixture,delivery:Fixture,extra?:{id:string;title:string;store:string;item:string;formalPR?:{repository:string;pr:number}}){
+  if(extra){
+    const contents=JSON.parse(await readFile(review.catalog,'utf8'));
+    contents.entries.push({...contents.entries[0],id:extra.id,source:extra.id});
+    await writeFile(review.catalog,canonical(contents));
+  }
   const path=join(delivery.root,'split-workbench.json'),catalogSha256=hash(await readFile(review.catalog));
   const catalog={path:review.catalog,sha256:catalogSha256};
   const sources=[{...review.sources[0]!,title:'Review source'},
-    {...delivery.sources[0]!,id:'delivery-source',title:'Delivery source'}];
+    {...delivery.sources[0]!,id:'delivery-source',title:'Delivery source'},...(extra?[extra]:[])];
   await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Test exact split delivery',
     goal:'Reuse configured reviews with independently authorized reception and merge',sources,formalReview:catalog}));
   const app=await startWorkbench(path,undefined,{formalSourceReader:async()=>review.live});
   await app.close();
   return path;
 }
+
+test('an unavailable first-time source with a fixed PR does not block delivery of another PR',async t=>{
+  const {review,delivery,mergeAction}=await splitDelivery(t);
+  const approved=await dualReview(t,review),{repository}=approved.candidate;
+  const unavailable={id:'offline-review',title:'Offline formal source',store:join(review.root,'never-opened'),item:hash('missing formal item')};
+  const plan=await registerSplitDelivery(review,delivery,{...unavailable,formalPR:{repository,pr:92}});
+  const config=JSON.parse(await readFile(plan,'utf8'));
+  const formal=await FormalReviewControls.load(config.formalReview.path,config.formalReview.sha256,config.sources);
+  const {H,B,target,pr}=approved.candidate,scope=review.q.formalReviews().currentSource(review.item).context.scope;
+  const linked=await formal.resolveWork(review.entry.issue,H,undefined,[{repository,pr,H,B,target,scope,current:true}]);
+  assert.equal(linked.match?.candidate.pr,pr);
+  const {item,packet}=mergeAction.binding;
+  assert.equal((await checkFormalDelivery(delivery.q,item,packet,'fixture'))?.reference.operation,approved.operation);
+  const other=await delivery.packet({pr:92});
+  await assert.rejects(checkFormalDelivery(delivery.q,other.item,delivery.q.formalReviews().currentSource(other.item).packet,'fixture'),/formal_delivery_source_unavailable/);
+  assert.equal((await mergeAction.prepare()).merge.phase,'resources_pending');
+
+  // Without either a fixed identity or a prior verified one, the original
+  // could apply. A new installation cannot infer irrelevance from an outage.
+  delete config.sources.find((source:{id:string})=>source.id===unavailable.id).formalPR;
+  const newPlan=join(delivery.root,'split-workbench-unknown.json');
+  await writeFile(newPlan,canonical(config));
+  const app=await startWorkbench(newPlan,undefined,{formalSourceReader:async()=>review.live});
+  await app.close();
+  await assert.rejects(checkFormalDelivery(delivery.q,item,packet,'fixture'),/formal_delivery_source_unavailable/);
+  assert.equal(mergeAction.publisher.requests.filter(row=>row.method==='PUT').length,0);
+});
 
 function stopFormalInOtherProcess(store:string,operation:string){
   const code=`

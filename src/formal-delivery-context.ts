@@ -2,7 +2,9 @@ import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {hash} from './snapshot.js';
 
 export type FixedDeliveryFile={path:string;sha256:string};
-export type FormalDeliverySource={entry:string;id:string;store:string;item:string;repository:string;pr:number;required:boolean};
+export type FormalPRIdentity={repository:string;pr:number};
+export const sameFormalPR=(a:FormalPRIdentity,b:FormalPRIdentity)=>a.repository.toLowerCase()===b.repository.toLowerCase()&&a.pr===b.pr;
+export type FormalDeliverySource=FormalPRIdentity&{entry:string;id:string;store:string;item:string;required:boolean};
 export type FormalDeliveryContext={
   plan:FixedDeliveryFile;
   catalog:FixedDeliveryFile;

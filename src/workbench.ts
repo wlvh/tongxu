@@ -1,5 +1,5 @@
 import {ReceptionControls} from './reception-controls.js';
-import type {FormalDeliveryContext} from './formal-delivery-context.js';
+import {sameFormalPR,type FormalDeliveryContext,type FormalPRIdentity} from './formal-delivery-context.js';
 import {storedDeliveryWork} from './formal-delivery-work.js';
 import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject} from './formal-review-controls.js';
 import {IssueImplementationControls} from './issue-implementation-controls.js';
@@ -20,6 +20,7 @@ import { QueueStore } from './queue-store.js';
 import { regular } from './repair-workspace.js';
 import { hash } from './snapshot.js';
 import {canonical} from './comparison.js';
+import {repoPattern} from './contract.js';
 import type {OriginalImplementationContactHost} from './task-contact-choice.js';
 import type {FormalProjectWork,ReadRepairInbox} from './formal-repair-inbox.js';
 import {TaskControls,TaskControlRegistrationError} from './task-controls.js';
@@ -42,7 +43,7 @@ type Row = Record<string, any>;
 const supplementLineagePending='formal_repair_supplement_lineage_pending';
 export type WorkbenchPlan = {
   schemaVersion: 1; kind: 'tongxu-local-workbench'|'tongxu-controlled-workbench'; title: string; goal: string;
-  sources: Array<{ id: string; title: string; store: string; item: string }>;
+  sources: Array<{ id: string; title: string; store: string; item: string; formalPR?:FormalPRIdentity }>;
   controls?:{path:string;sha256:string};
   deliveries?:DeliverySelection[];
   deliveryExecutions?:{path:string;sha256:string};
@@ -81,13 +82,15 @@ export function parseWorkbenchPlan(bytes: Buffer): WorkbenchPlan {
   const ids = new Set(), tasks = new Set();
   for (const s of p.sources) {
     if (!s || typeof s.id !== 'string' || !/^[a-z0-9-]{1,64}$/.test(s.id) || !text(s.title, 100) || !/^[a-f0-9]{64}$/.test(s.item) || typeof s.store !== 'string' || !isAbsolute(s.store) || resolve(s.store) !== s.store || ids.has(s.id) || tasks.has(s.store + ':' + s.item)) throw new Error('invalid_workbench_source');
+    if(Object.hasOwn(s,'formalPR')&&(!exactKeys(s.formalPR,['repository','pr'])||typeof s.formalPR.repository!=='string'||
+      !repoPattern.test(s.formalPR.repository)||!Number.isSafeInteger(s.formalPR.pr)||s.formalPR.pr<1))throw new Error('invalid_workbench_formal_pr');
     ids.add(s.id); tasks.add(s.store + ':' + s.item);
   }
   if(Object.hasOwn(p,'deliveries')){if(!Array.isArray(p.deliveries)||!p.deliveries.length||p.deliveries.length>8)throw new Error('invalid_workbench_deliveries');const entries=new Set(),batches=new Set();for(const d of p.deliveries){if(!exactKeys(d,['id','source','batchSha256'])||typeof d.id!=='string'||!/^[a-z0-9-]{1,64}$/.test(d.id)||entries.has(d.id)||!ids.has(d.source)||!isAuthorityDigest(d.batchSha256)||batches.has(d.source+':'+d.batchSha256))throw new Error('invalid_workbench_delivery');entries.add(d.id);batches.add(d.source+':'+d.batchSha256);}}
   if(Object.hasOwn(p,'ownerControls')&&(!Array.isArray(p.ownerControls)||!p.ownerControls.length||p.ownerControls.length>8||new Set(p.ownerControls).size!==p.ownerControls.length||p.ownerControls.some((id:unknown)=>!ids.has(id))))throw new Error('invalid_workbench_owner_controls');
   if(Object.hasOwn(p,'overallReviews'))validateOverallSelections(p.overallReviews,[...ids] as string[]);
   if(Object.hasOwn(p,'eventPolling'))validateEventPolling(p.eventPolling,p.sources);
-  return { schemaVersion: 1, kind: p.kind, title: p.title, goal: p.goal, sources: p.sources.map((s: Row) => ({ id: s.id, title: s.title, store: s.store, item: s.item })),...(p.controls?{controls:p.controls}:{}),...(p.deliveries?{deliveries:p.deliveries}:{}),...(p.deliveryExecutions?{deliveryExecutions:p.deliveryExecutions}:{}),...(p.ownerControls?{ownerControls:p.ownerControls}:{}),...(p.organization?{organization:p.organization}:{}),...(p.overallReviews?{overallReviews:p.overallReviews}:{}),...(p.eventControls?{eventControls:p.eventControls}:{}),...(p.eventPolling?{eventPolling:p.eventPolling}:{}),...(p.secretary?{secretary:p.secretary}:{}),...(p.returnControls?{returnControls:p.returnControls}:{}),...(p.githubProjects?{githubProjects:true as const}:{}),...(p.projectSecretary?{projectSecretary:p.projectSecretary}:{}),...(p.aiSettings?{aiSettings:p.aiSettings}:{}),...(p.issueImplementation?{issueImplementation:p.issueImplementation}:{}),...(p.projectWork?{projectWork:p.projectWork}:{}),...(p.formalReview?{formalReview:p.formalReview}:{}),...(p.receptionControls?{receptionControls:p.receptionControls}:{}) };
+  return { schemaVersion: 1, kind: p.kind, title: p.title, goal: p.goal, sources: p.sources.map((s: Row) => ({ id: s.id, title: s.title, store: s.store, item: s.item,...(s.formalPR?{formalPR:s.formalPR}:{}) })),...(p.controls?{controls:p.controls}:{}),...(p.deliveries?{deliveries:p.deliveries}:{}),...(p.deliveryExecutions?{deliveryExecutions:p.deliveryExecutions}:{}),...(p.ownerControls?{ownerControls:p.ownerControls}:{}),...(p.organization?{organization:p.organization}:{}),...(p.overallReviews?{overallReviews:p.overallReviews}:{}),...(p.eventControls?{eventControls:p.eventControls}:{}),...(p.eventPolling?{eventPolling:p.eventPolling}:{}),...(p.secretary?{secretary:p.secretary}:{}),...(p.returnControls?{returnControls:p.returnControls}:{}),...(p.githubProjects?{githubProjects:true as const}:{}),...(p.projectSecretary?{projectSecretary:p.projectSecretary}:{}),...(p.aiSettings?{aiSettings:p.aiSettings}:{}),...(p.issueImplementation?{issueImplementation:p.issueImplementation}:{}),...(p.projectWork?{projectWork:p.projectWork}:{}),...(p.formalReview?{formalReview:p.formalReview}:{}),...(p.receptionControls?{receptionControls:p.receptionControls}:{}) };
 }
 export function receptionStage(o: Row) {
   const r = o.result?.receiver;
@@ -165,38 +168,42 @@ export async function workbenchMessageReport(p:WorkbenchPlan,source:string,run:s
   return QueueStore.observeMessageReport(selected.store,selected.item,run,messageId);
 }
 async function registerFormalDeliverySources(path:string,bytes:Buffer,plan:WorkbenchPlan){
-  if(!plan.formalReview)return;
+  if(!plan.formalReview)return new Set<string>();
   const formal=await FormalReviewControls.load(plan.formalReview.path,plan.formalReview.sha256,plan.sources);
   const entries=formal.configuredDeliverySources(!!plan.projectWork);
-  if(!entries.length)return;
+  if(!entries.length)return new Set<string>();
   const targets=await Promise.all([...new Set(plan.sources.map(source=>source.store))].map(async store=>{
     try{return await QueueStore.open(store);}catch{return null;}
   }));
   try{
-    const anchors=entries.map(({entry,id,store,item,required})=>{
+    const prior=targets.flatMap(q=>q?.formalDeliveryContexts().filter(context=>context.plan.path===path).flatMap(context=>context.sources)??[]);
+    const anchors=entries.map(({entry,id,store,item,required,formalPR})=>{
       const queue=targets.find(q=>q?.directory===store);
-      try{return queue?{entry,id,store,item,required,...queue.formalDeliveryAnchor(item)}:null;}
-      catch{return null;}
+      let observed:FormalPRIdentity|undefined;
+      try{observed=queue?.formalDeliveryAnchor(item);}catch{/* Missing originals fall back to trusted identity only. */}
+      const saved=prior.filter(source=>source.id===id&&source.entry===entry&&source.store===store&&source.item===item);
+      const identity=observed??formalPR??saved[0];
+      if(!identity)return null;
+      if(formalPR&&!sameFormalPR(identity,formalPR)||!observed&&saved.some(source=>!sameFormalPR(identity,source)))
+        throw new Error('formal_delivery_source_changed');
+      const binding={repository:identity.repository,pr:identity.pr};
+      plan.sources.find(source=>source.id===id)!.formalPR=binding;
+      return {entry,id,store,item,required,...binding};
     });
     for(const queue of targets){
       if(!queue)continue;
-      const prior=queue.formalDeliveryContexts().find(context=>context.plan.path===path);
-      const resolved=anchors.map((source,i)=>source??prior?.sources.find(old=>{
-        const candidate=entries[i]!;
-        return old.store===candidate.store&&old.item===candidate.item&&old.entry===candidate.entry&&
-          old.id===candidate.id&&old.required===candidate.required;
-      }));
       const context:FormalDeliveryContext={plan:{path,sha256:hash(bytes)},catalog:plan.formalReview,
         ...(plan.projectWork?{projectWork:plan.projectWork}:{}),...(plan.issueImplementation?{implementation:plan.issueImplementation}:{}),
-        sources:resolved.flatMap(source=>source?[source]:[]),unresolved:resolved.some(source=>!source)};
+        sources:anchors.flatMap(source=>source?[source]:[]),unresolved:anchors.some(source=>!source)};
       queue.registerFormalDeliveryContext(context);
     }
+    return new Set(entries.map(source=>source.id));
   }finally{targets.forEach(q=>q?.close());}
 }
 export async function startWorkbench(planPath: string,runtimeIdentity?:WorkbenchRuntimeIdentity,dependencies?:{githubReader?:GitHubReaderFactory;aiProbe?:typeof inspectAIProvider;formalSourceReader?:FormalSourceReader;ownerWindowOpen?:(url:string)=>Promise<void>;workflowUpstream?:typeof import('./coding-workflow-source.js').readCodingWorkflowUpstream;workflowPackage?:typeof import('./coding-workflow-source.js').readCodingWorkflowRevision}) {
   const planBytes=await regular(planPath);if(runtimeIdentity&&hash(planBytes)!==runtimeIdentity.planSha256)throw new Error('workbench_runtime_plan_changed');
   const p = parseWorkbenchPlan(planBytes), token = randomBytes(32).toString('hex');
-  await registerFormalDeliverySources(planPath,planBytes,p);
+  const formalSources=await registerFormalDeliverySources(planPath,planBytes,p);
   const github=p.githubProjects?new GitHubProjects(dependencies?.githubReader):null;
   const ai=p.aiSettings?await AISettings.open(p.aiSettings,dependencies?.aiProbe,p.projectSecretary?.codexExecutable,dependencies?.workflowPackage):null;
   let closing=false,host='';
@@ -254,11 +261,20 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const entry={sources,value:loadLocal(plan,selectedSources,verify,project,readPreferences,contactContext).then(value=>{if(host&&!closing){value.polling?.start();value.formal?.start();}return value;}).catch(error=>{locals.delete(key);throw error;})};locals.set(key,entry);return entry.value;
   };
   const projectPlan=async(selection:ReturnType<GitHubProjects['selection']>)=>{
-    const repository=selection.repository.fullName.toLowerCase(),allowed=new Set<string>();let unresolvedSourceCount=0,selectedSourcesUnknown=false;
+    const repository=selection.repository.fullName.toLowerCase(),allowed=new Set<string>();
+    let unresolvedSourceCount=0,unclassifiedSource=false,selectedSourcesUnknown=false,formalSourcesUnknown=false;
     for(const store of new Set(p.sources.map(s=>s.store))){
       const sources=p.sources.filter(s=>s.store===store);
       try{const name=await QueueStore.observeWorkbenchRepository(store,sources.map(s=>s.item));for(const source of sources){knownRepositories.set(source.id,name);if(name===repository)allowed.add(source.id);}}
-      catch{for(const source of sources){const known=knownRepositories.get(source.id);if(known===repository){allowed.add(source.id);selectedSourcesUnknown=true;}if(!known||known===repository)unresolvedSourceCount++;}}
+      catch{for(const source of sources){
+        const known=knownRepositories.get(source.id)??source.formalPR?.repository.toLowerCase();
+        if(known===repository){allowed.add(source.id);selectedSourcesUnknown=true;}
+        if(!known||known===repository){
+          unresolvedSourceCount++;
+          if(!known)unclassifiedSource=true;
+          if(formalSources.has(source.id)&&!source.formalPR)formalSourcesUnknown=true;
+        }
+      }}
     }
     const readOnlySources=p.sources.filter(source=>allowed.has(source.id));
     let implementationSources:WorkbenchPlan['sources']=[];if(p.issueImplementation||p.projectWork)try{implementationSources=await(await openImplementation(selection)).taskSources();for(const source of implementationSources)allowed.add(source.id);}catch{unresolvedSourceCount++;}
@@ -271,7 +287,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(plan.overallReviews){plan.overallReviews=plan.overallReviews.filter(r=>allowed.has(r.source));if(!plan.overallReviews.length)delete plan.overallReviews;}
       if(plan.eventPolling){plan.eventPolling=plan.eventPolling.filter(r=>allowed.has(r.source));if(!plan.eventPolling.length)delete plan.eventPolling;}
     }
-    return {plan,allowed,selectedSourcesUnknown,readOnlySources,project:{account:selection.account,repository:selection.repository,unresolvedSourceCount}};
+    return {plan,allowed,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown,readOnlySources,project:{account:selection.account,repository:selection.repository,unresolvedSourceCount}};
   };
   const verifyProject=async(scope:ReturnType<GitHubProjects['selection']>)=>{if(closing)throw new Error('workbench_closing');await github!.confirmSelection(scope.account.id,scope.repository.id);github!.assertSelection(scope);};
   const implementations=new Map<string,Promise<IssueImplementationControls>>();
@@ -600,8 +616,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               const links=await work.formalCandidateLinks(selection,result);
               const linkedPRs=[...new Map(links.filter(link=>link.current).map(({repository,pr,H,B,target})=>
                 [canonical([repository,pr,H,B,target]),{repository,pr,H,B,target}])).values()];
-              if(!ref||context.selectedSourcesUnknown)return {work:null,combined:null,linkedPRs,
-                problem:context.selectedSourcesUnknown?'project_work_formal_source_unavailable':'project_work_formal_source_required'};
+              if(!ref||context.formalSourcesUnknown)return {work:null,combined:null,linkedPRs,
+                problem:context.formalSourcesUnknown?'project_work_formal_source_unavailable':'project_work_formal_source_required'};
               const formal=await FormalReviewControls.load(ref.path,ref.sha256,p.sources,context.allowed);
               const [direct,combined]=await Promise.all([
                 result.formalCriteria?formal.resolveWork(result.draft.issue,delivery!.H,result.formalCriteria,links):{match:null,problem:'project_work_formal_test_evidence_required'},
@@ -770,8 +786,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         json(res,202,await withAI(()=>chat.begin(selection,body)));return;
       }
       const context=selection?await projectPlan(selection):null,plan=context?.plan??p;
-      const deferred=!!context?.project.unresolvedSourceCount&&!locals.has('project:'+selection?.repository.id);
-      if(req.method!=='GET'&&(context?.selectedSourcesUnknown||deferred))throw new Error('workbench_project_sources_unknown');
+      const formalRoute=url.pathname.startsWith('/api/formal-review');
+      const deferred=!!(formalRoute?context?.unclassifiedSource:context?.project.unresolvedSourceCount)&&!locals.has('project:'+selection?.repository.id);
+      if(req.method!=='GET'&&((formalRoute?context?.formalSourcesUnknown:context?.selectedSourcesUnknown)||deferred))throw new Error('workbench_project_sources_unknown');
       const localPlan:WorkbenchPlan={...plan,sources:plan.sources.filter(source=>p.sources.some(original=>original.id===source.id))};
       const {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions}=await openLocal(localPlan,selection?'project:'+selection.repository.id:'legacy',context?.allowed,!deferred,selection?()=>verifyProject(selection):async()=>{},selection?{account:selection.account.id,repository:selection.repository.id,fullName:selection.repository.fullName}:undefined,ai&&selection?()=>ai.snapshot(selection):undefined,{sources:plan.sources,scope:selection??undefined,...(selection&&(p.issueImplementation||p.projectWork)?{originalImplementation:{
         target:async(store,target)=>(await openImplementation(selection)).ownerFeedbackTarget(store,target),

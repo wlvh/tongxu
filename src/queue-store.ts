@@ -55,7 +55,7 @@ import { CoordinationRecords } from './coordination-store.js';
 import {parseCoordinationPlan,coordinationPlanId,type CoordinationPlan} from './coordination-contract.js';
 import { MessageResourceRecords } from './message-resource-store.js';
 import { TaskCandidateLinks } from './task-link-store.js';
-import {assertFormalDeliveryFile,type FormalDeliveryContext} from './formal-delivery-context.js';
+import {assertFormalDeliveryFile,sameFormalPR,type FormalDeliveryContext} from './formal-delivery-context.js';
 import { observeTaskLinkSource,assertTaskLinkSourceCurrentSync } from './task-link-source.js';
 import { TaskInbox } from './task-inbox.js';
 import {TaskScopeFollowups} from './task-scope-followup-store.js';
@@ -363,6 +363,9 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(c.kind==='development-task'||!Number.isSafeInteger(c.pr))throw new Error('formal_delivery_source_unavailable');
     return {repository:c.repository as string,pr:c.pr as number};
   }
+  private assertFormalDeliveryAnchor(source:FormalDeliveryContext['sources'][number]){
+    if(!sameFormalPR(this.formalDeliveryAnchor(source.item),source))throw new Error('formal_delivery_source_changed');
+  }
   formalDeliveryContexts(){
     return (this.db.prepare("SELECT value FROM meta WHERE key LIKE 'formal-delivery-context:%'").all() as Row[])
       .map(row=>JSON.parse(this.blob(row.value).toString()) as FormalDeliveryContext);
@@ -385,9 +388,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     catch{throw new Error('formal_delivery_source_unavailable');}
     try{
       other.db.exec('BEGIN');
-      const anchor=other.formalDeliveryAnchor(source.item);
-      if(anchor.repository.toLowerCase()!==source.repository.toLowerCase()||anchor.pr!==source.pr)
-        throw new Error('formal_delivery_source_changed');
+      other.assertFormalDeliveryAnchor(source);
       return other;
     }catch(error){
       other.close();
@@ -435,7 +436,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         assertFormalDeliveryFile(context.plan);
         assertFormalDeliveryFile(context.catalog);
         if(source.required)throw new Error('formal_delivery_review_required');
-        if(source.store===this.directory)continue;
+        if(source.store===this.directory){this.assertFormalDeliveryAnchor(source);continue;}
         const other=this.openFormalDeliverySource(source);
         try{
           if(other.formalReviewRecords(fn=>fn()).hasDualDeliveryReview(source))throw new Error('formal_delivery_review_required');
@@ -448,6 +449,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     assertFormalDeliveryFile(context.plan);
     assertFormalDeliveryFile(context.catalog);
     if(source.store===this.directory){
+      this.assertFormalDeliveryAnchor(source);
       if(!local){
         if(!source.required)return null;
         throw new Error('formal_delivery_review_required');
