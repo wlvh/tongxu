@@ -1974,7 +1974,7 @@ for(const mode of ['current','legacy-partial','legacy-complete'])test(
 });
 
 async function publishFixtureRepair(t:test.TestContext,f:Awaited<ReturnType<typeof formalFixture>>,fix:any,collect=false,
- existing?:Awaited<ReturnType<typeof import('../events/source-fixture.js').sourceFixture>>){
+ existing?:Awaited<ReturnType<typeof import('../events/source-fixture.js').sourceFixture>>,publishedObjects?:string){
  const {sourceFixture}=await import('../events/source-fixture.js');
  const {readEventSource}=await import('../../src/event-source.js');
  const {sourceTick}=await import('../../src/event-tick.js');
@@ -1998,7 +1998,8 @@ async function publishFixtureRepair(t:test.TestContext,f:Awaited<ReturnType<type
    }});
  }else{
    await remote.change(published);
-   await git(f.entry.objects,['fetch','--no-tags',fix.workspace,fix.H1]);
+   await git(f.entry.objects,['fetch','--no-tags',publishedObjects??fix.workspace,publishedObjects?'refs/heads/fixture-pr':fix.H1]);
+   if(publishedObjects)assert.equal(await git(f.entry.objects,['rev-parse','FETCH_HEAD']),fix.H1);
    await f.packet({H:fix.H1,B:f.live.candidate.B,sourceAt:new Date().toISOString(),executionAt:new Date().toISOString()});
  }
  await sourceTick(f.store);f.live.candidate.H=fix.H1;
@@ -3144,7 +3145,15 @@ for(const mode of ['same peer','tamper','regular release','late release gate'] a
  assert.match(fix.publicRecord,/临时应急 · 同公司不同提示/);
  assert.equal(fix.reviewFixRecord.formalPeer.crossCompany,false);
  assert.equal(fix.sessionId,stages[0]!.returned?.proof.native.sessionId);
- await publishFixtureRepair(t,f,fix);
+ let publishedObjects:string|undefined;
+ if(regularRelease){
+   publishedObjects=join(f.root,'released-fixture.git');await mkdir(publishedObjects,{mode:0o700});
+   await git(publishedObjects,['init','--bare']);
+   const pushed=await git(fix.workspace,['-c','core.hooksPath=/dev/null','push','--porcelain',publishedObjects,fix.H1+':refs/heads/fixture-pr']);
+   assert.equal(await git(publishedObjects,['rev-parse','refs/heads/fixture-pr']),fix.H1);
+   await writeFile(join(f.root,'local-git-publication.json'),canonical({repository:publishedObjects,ref:'refs/heads/fixture-pr',H:fix.H1,pushed}));
+ }
+ await publishFixtureRepair(t,f,fix,false,undefined,publishedObjects);
  if(regularRelease){
    const {verify}=await import('../../src/verification.js'),{readPacket}=await import('../../src/queue-evidence.js');
    const {eventMaterialHash}=await import('../../src/event-source.js'),{sourceTick}=await import('../../src/event-tick.js');
