@@ -94,7 +94,13 @@ function changeCombinationAuthority(change:{workRoot:string;store:string;id:stri
   `;
   return childProcess.execFileSync(process.execPath,['--input-type=module','-e',script,JSON.stringify(change)],{encoding:'utf8',timeout:8000}).trim();
 }
-export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery){
+export type CompositionMemberProbe=(member:{
+  workspace:string;H:string;B:string;target:string;store:string;task:string;projectWork:{path:string;sha256:string};
+  issue:import('../../src/project-work-store.js').ProjectWorkDraft['issue'];
+  scope:import('../../src/queue-evidence.js').QueueContext['scope'];
+})=>Promise<{pending:()=>Promise<void>;settled:(criterion:import('../../src/project-work-integration-preview.js').WorkIntegrationCriteria)=>Promise<void>}>;
+
+export async function firstUseProjectWork(t:TestContext,fault?:string,direct=false,correctionBoundary?:CorrectionBoundary,publishedRecovery?:PublishedRecovery,combinationRecovery?:CombinationRecovery,compositionProbe?:CompositionMemberProbe){
  const factualDelivery=fault==='ordinary-factual-revision',historicalDirectory=fault==='ordinary-historical-directory';
  const materialChange=fault==='ordinary-formal-material-change';
  const deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery||historicalDirectory||materialChange;
@@ -3402,9 +3408,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        return {inputSha256:hash(laterText),reviewRun:reviewed.run,requirement:laterText,acceptance:['The marker is exported.'],
          validation:{description:'Check the marker',script:markerScript},replies:[]};
      });
-     let pause=true;
+     let pause=true,pausedCompositionNote:string|undefined;
      t.mock.method(IssueImplementationControls.prototype,'begin',async function(this:IssueImplementationControls,...args:Parameters<IssueImplementationControls['begin']>){
        if(args[1]===laterCompiled&&pause){pause=false;throw new Error('fixture_stopped_before_supplement_dispatch');}
+       if(args[1]===pausedCompositionNote)throw new Error('fixture_stop_after_adoption_before_input');
        return begin.apply(this,args);
      });
      assert.equal((await post('/api/project-secretary/supplement',{conversationId,requestId:laterId,target,text:laterText})).status,202);
@@ -3427,9 +3434,34 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const lastNoteId='supplement-'+notes[1]!.id;
      const beforeClarifications=(await readFile(f.trace,'utf8')).split('model-input').length-1;
      const submitNote=async (note:typeof notes[number])=>assert.equal((await post('/api/project-secretary/supplement',{conversationId,requestId:note.id,target,text:note.text})).status,202);
+     const markerState=compositionProbe?await QueueStore.open(cb.store):null;
+     let composition;
+     if(markerState)try{
+       const member=markerState.issueImplementations().state(cb.id,laterCompiled);
+       composition=await compositionProbe!({workspace:member.plan.workspace,H:workHead,B:H,target:cb.target,store:cb.store,
+         task:member.task,projectWork:{path:configPath,sha256:hash(await readFile(configPath))},issue:marked.draft.issue,scope:cb.context.scope});
+       pausedCompositionNote='supplement-'+notes[0]!.id;
+     }finally{markerState.close();}
      await submitNote(notes[0]!);
      const progress=async()=>(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements;
+     if(composition){
+       const pending=await until(progress,rows=>rows.find((row:any)=>row.id===notes[0]!.id)?.original.adopted);
+       const {original}=pending.find((row:any)=>row.id===notes[0]!.id);
+       assert.equal(original.coveringCandidate,null);
+       assert.equal((await detail(b)).draft.delivery.H,workHead);
+       await composition.pending();
+       pausedCompositionNote=undefined;
+       assert.equal((await post('/api/project-secretary/continue-supplements',{target})).status,202);
+     }
      await until(progress,rows=>rows.find((row:any)=>row.id===notes[0]!.id)?.original.successful);
+     if(composition){
+       const requestId='supplement-'+notes[0]!.id,work=await detail(b);
+       const report=work.execution.reports.find((row:any)=>row.id===requestId);
+       assert.equal(report.coveringCandidate,workHead);
+       assert.equal(work.draft.delivery.H,workHead);
+       await composition.settled(report.formalCriteria);
+       return;
+     }
      const explanationRoute='/api/project-work/'+b+'/explain';
      const compareExplanation=async(n:number)=>{
        const id='supplement-'+notes[n]!.id,send=await post(explanationRoute,{H:workHead});

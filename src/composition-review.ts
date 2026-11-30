@@ -5,12 +5,15 @@ import {readOwnerSource} from './authority-source.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {canonical} from './comparison.js';
 import {assertCompositionGit} from './composition-git.js';
-import {compositionReviewSourcesSha,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
+import {compositionMemberWorkSha256,compositionReviewSourcesSha,compositionSourceStores,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
 import type {Composition} from './composition.js';
 import {eventMaterialHash,readEventSource} from './event-source.js';
 import {assertExternalExecutable,selectExternalExecutable} from './external-executable.js';
 import {readFormalIssue} from './formal-candidate.js';
 import {assertFormalDeliveryFile} from './formal-delivery-context.js';
+import {projectFormalIssue,storedDeliveryWork} from './formal-delivery-work.js';
+import {assertFormalTestPlan} from './formal-project-work-tests.js';
+import {formalWorkCriteria} from './project-work.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {readProjectIssueReview,runProjectIssueReview,type IssueReviewApproval,type ReviewMaterial} from './project-issue-review.js';
 import {reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
@@ -19,6 +22,8 @@ import type {RepairConfig} from './repair.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {hash,privateDirectory} from './snapshot.js';
+import {regular} from './repair-workspace.js';
+import {parsePlan} from './verification.js';
 
 function fixedConfig(plan:CompositionReviewPlan){
   const config=JSON.parse(assertFormalDeliveryFile(plan.config).toString()) as RepairConfig;
@@ -43,7 +48,7 @@ async function readCompositionIssue(source:CompositionReviewSource,c:Composition
 }
 
 /** The synthetic merge head never participates in a remote member read. */
-export async function readCompositionMembers(directory:string,composition:Composition,sources:CompositionReviewSource[]){
+export async function readCompositionMembers(directory:string,composition:Composition,sources:CompositionReviewSource[],checks?:Array<()=>void>){
   await privateDirectory(directory,true);
   const members=[];
   for(const source of sources){
@@ -52,15 +57,40 @@ export async function readCompositionMembers(directory:string,composition:Compos
     const latest=live.result.candidate;
     if(!live.result.complete||latest?.state!=='open'||latest.H!==c.H||latest.B!==c.B||latest.targetRef!==c.targetRef||
        eventMaterialHash(live.result.semantic)!==source.materialSha256)throw new Error('formal_composition_review_member_source_changed');
+    const candidate={repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef};
+    const observed=source.issue?await readFormalIssue(source.profile,candidate,source.issue.number,join(directory,'issue-'+source.index)):null;
+    const adopted=observed&&projectFormalIssue(source.work?.context.projectWork,candidate,source.issue!,observed);
+    if(adopted&&hash(adopted.issue.body)!==source.issue!.bodySha256)throw new Error('formal_composition_review_requirements_changed');
+    let work;
+    if(source.work){
+      if(!observed)throw new Error('formal_composition_work_verification_pending');
+      const {context,work:original,binding,workflowRevision}=source.work;
+      const pr=live.records.find(record=>record.kind==='pr');
+      const defaultBranch=pr&&JSON.parse(pr.body.toString()).base?.repo?.default_branch;
+      const read=storedDeliveryWork(context,{projectWork:original,projectCombination:binding,candidate,previousOperation:null,
+        executionKind:source.profile.executionKind==='fixture'?'fixture':'native_capture'},
+      {...observed,title:'',defaultBranch,defaultHead:defaultBranch===candidate.target?candidate.B:null});
+      const checkpoint=await read.verify(binding),criteria=formalWorkCriteria(binding),test=checkpoint.test;
+      if(!test||!criteria||test.testPlanSha256!==criteria.testPlanSha256)
+        throw new Error('formal_composition_work_verification_pending');
+      const bytes=await regular(test.testPlan);
+      if(hash(bytes)!==criteria.testPlanSha256)throw new Error('formal_composition_work_verification_pending');
+      const definition=parsePlan(JSON.parse(bytes.toString()));
+      const check=()=>{checkpoint();assertFormalTestPlan(test,'formal_composition_work_verification_pending');};
+      check();checks?.push(check);
+      work={id:original.id,version:binding.version,head:binding.H,workflowRevision,criteria,
+        verification:{dependencySha256:test.dependencyHash,tools:definition.tools}};
+    }
     members.push({index:source.index,materialSha256:source.materialSha256,source:live.result.semantic,
-      issue:source.issue?await readCompositionIssue(source,c,source.issue,join(directory,'issue-'+source.index)):null});
+      issue:adopted?{...adopted.issue,bodySha256:source.issue!.bodySha256}:null,
+      ...(adopted?.issueVersion?{issueVersion:adopted.issueVersion}:{}),...(work?{work}:{})});
   }
   return members;
 }
 
-async function refreshSources(q:QueueStore,plan:CompositionReviewPlan,basis:CompositionReviewBasis){
+async function refreshSources(q:QueueStore,plan:CompositionReviewPlan,basis:CompositionReviewBasis,checks?:Array<()=>void>){
   const directory=join(q.directory,'composition-review-source-'+randomUUID());
-  const members=await readCompositionMembers(directory,basis.composition,basis.sources),first=basis.sources[0]!;
+  const members=await readCompositionMembers(directory,basis.composition,basis.sources,checks),first=basis.sources[0]!;
   return {issue:await readCompositionIssue(first,basis.composition.subject.members[first.index]!.candidate,plan.issue,join(directory,'scope-issue')),members};
 }
 
@@ -84,11 +114,11 @@ export async function readCompositionReviewOriginal(record:CompositionReviewReco
 }
 
 export async function checkOwnCompositionReview(q:QueueStore,record:CompositionReviewRecord,result:CompositionReviewResult){
-  const basis=sameBasis(q,record),{plan}=record;
-  const live=await refreshSources(q,plan,basis),original=await readCompositionReviewOriginal(record);
+  const basis=sameBasis(q,record),{plan}=record,checks:Array<()=>void>=[];
+  const live=await refreshSources(q,plan,basis,checks),original=await readCompositionReviewOriginal(record);
   if(!result.approved||canonical(live)!==canonical({issue:record.material.issue,members:record.material.orderedComposition?.sources})||
      !original||canonical(original.result)!==canonical(result))throw new Error('formal_composition_review_originals_unavailable');
-  return ()=>{assertCompositionGit(basis.git,basis.composition);original.assertOriginals();};
+  return ()=>{assertCompositionGit(basis.git,basis.composition);original.assertOriginals();for(const check of checks)check();};
 }
 
 export async function prepareCompositionReview(q:QueueStore,plan:CompositionReviewPlan){
@@ -109,7 +139,7 @@ export async function prepareCompositionReview(q:QueueStore,plan:CompositionRevi
   const material:ReviewMaterial=!paged.reviewPages.sources.some(file=>file.bytes>256*1024)&&Buffer.byteLength(canonical(full))<=1024*1024?
     full:{...base,integration:{...integration,...paged}};
   if(Buffer.byteLength(canonical(material))>1024*1024)throw new Error('formal_complete_material_limit');
-  const sourceSha256=compositionReviewSourcesSha(basis),workSha256=hash(canonical({material,sourceSha256,
+  const sourceSha256=compositionReviewSourcesSha(basis),memberWorkSha256=compositionMemberWorkSha256(basis.sources),workSha256=hash(canonical({material,sourceSha256,
     config:plan.config.sha256,peer:plan.peer,executables,budgets:plan.budgets,packet:basis.packet,fingerprint:basis.fingerprint,workflowPackageSha256,executionKind}));
   // The action is anchored on the queue's immutable member-backed item. Its
   // subject and work digests bind the actual synthetic head, not a PR head.
@@ -117,7 +147,7 @@ export async function prepareCompositionReview(q:QueueStore,plan:CompositionRevi
   const action:ActionRequest={schemaVersion:1,scopeId:scope.id,scopeVersion:scope.version,scopeBodySha256:scopeBodyHash(owner.proposal.body),
     repository,target:targetRef,action:'receive',item:plan.item,candidate:{H:c.H,B,subjectSha256:plan.subjectSha256},paths:[],
     resourceRefs:plan.budgets.map(b=>b.resourceRef),formalWorkSha256:workSha256};
-  return {config,executionKind,basis,material,sourceSha256,workSha256,workflowPackageSha256,executables,action};
+  return {config,executionKind,basis,material,sourceSha256,memberWorkSha256,workSha256,workflowPackageSha256,executables,action};
 }
 
 function withCompositionReviewLock<T>(q:QueueStore,packet:number,action:()=>Promise<T>){
@@ -130,7 +160,8 @@ export async function prepareCompositionReviewAction(q:QueueStore,plan:Compositi
   return withCompositionReviewLock(q,packet,async()=>{
     const selected={...plan,packet},prepared=await prepareCompositionReview(q,selected);
     const previous=q.compositionReviewState(plan.item,packet);
-    if(!previous||canonical(previous.record.plan.issue)===canonical(selected.issue))return {...prepared,plan:selected};
+    if(!previous||canonical(previous.record.plan.issue)===canonical(selected.issue)&&previous.record.memberWorkSha256===prepared.memberWorkSha256)
+      return {...prepared,plan:selected};
     if(plan.authorization)throw new Error('formal_composition_review_exact_authority_required');
     const next=q.reviseCompositionReviewRequirements(previous.record,prepared.basis,selected.issue);
     const revised={...selected,packet:next};
@@ -198,7 +229,7 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     const recovered=await recoverCompositionReview(q,previous);
     if(recovered)return recovered;
   }
-  const {config,executionKind,basis,material,sourceSha256,workSha256,workflowPackageSha256,executables,action}=await prepareCompositionReview(q,plan);
+  const {config,executionKind,basis,material,sourceSha256,memberWorkSha256,workSha256,workflowPackageSha256,executables,action}=await prepareCompositionReview(q,plan);
   if(previous&&(previous.record.workSha256!==workSha256||previous.record.sourceSha256!==sourceSha256))
     throw new Error('formal_composition_review_original_is_fixed');
   const authority=q.authority(),profile=authority.configuration().profile;
@@ -220,12 +251,14 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     authorityIntent:intent,role:'background',actionSha256:reserved.requestSha256}));
   if(resources.length){authority.enableGovernedReceiver();authority.enableFormalReviewResources();authority.enableCompositionReviewResources();}
   const record:CompositionReviewRecord=previous?.record??{plan,workSha256,sourceSha256,material,operation,intent,executionKind,workflowPackageSha256,resources,
-    directory:join(q.directory,'composition-review-'+operation),captureStartRequired:true};
-  const stores=basis.sources.map(source=>source.store);
+    directory:join(q.directory,'composition-review-'+operation),captureStartRequired:true,...(memberWorkSha256?{memberWorkSha256}:{})};
+  const stores=compositionSourceStores(basis.sources);
+  let sourceChecks:Array<()=>void>=[];
   const checkOriginal=()=>{
     fixedConfig(plan);
     for(const executable of executables)assertExternalExecutable(executable);
     assertCompositionGit(basis.git,basis.composition);
+    for(const check of sourceChecks)check();
   };
   q.registerCompositionReview(record,stores,observations,checkOriginal);
   for(const resource of resources){
@@ -239,8 +272,10 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     observations=await observeOwner();
     for(const ref of resources)await resourceAction(q.directory,resourceRequestHash(ref),'lookup',ref.role);
     const latest=sameBasis(q,record);
-    if(canonical(await refreshSources(q,plan,latest))!==canonical({issue:material.issue,members:material.orderedComposition!.sources}))
+    const checks:Array<()=>void>=[];
+    if(canonical(await refreshSources(q,plan,latest,checks))!==canonical({issue:material.issue,members:material.orderedComposition!.sources}))
       throw new Error('formal_composition_review_requirements_changed');
+    sourceChecks=checks;
     if(!captureStarted){q.beginCompositionReviewCapture(record);captureStarted=true;}
   };
   const admit=()=>{

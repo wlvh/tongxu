@@ -13,8 +13,10 @@ import type {ProjectChatScope} from './project-chat.js';
 import {QueueStore} from './queue-store.js';
 import {FormalReviewControls} from './formal-review-controls.js';
 import type {FormalDeliveryContext} from './formal-delivery-context.js';
+import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 
 type WorkAssociation={work:FormalProjectWork;version:number;workflowRevision?:string;current:boolean;linked:boolean;combinations:FormalCombinationBinding[];
+  originalStore:string;H0?:string;receivedHead?:string;criteria?:WorkIntegrationCriteria;
   issueFacts?:Pick<ProjectWorkDraft,'issue'|'issueFacts'>};
 type WorkVersion=ProjectWorkDraft|NonNullable<ProjectWorkDraft['prior']>[number];
 
@@ -88,6 +90,8 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
   const current=version===draft&&!draft.stopRequested&&!original.stopped&&version.delivery?.status==='received'&&
     (workHead||registered)&&(exact.length>0||(!linked||registered)&&!links.some(link=>link.H===candidate.H));
   matches.push({work:{id:draft.id,account,repository:repositoryId,nodeId,target},version:version.version,workflowRevision,current,linked,combinations:refs,
+    originalStore:entry.store,H0:version.preparation?.H,receivedHead:version.delivery?.H,
+    ...(original.coverage?.H===version.delivery?.H?{criteria:original.coverage?.criteria}:{}),
     ...(version===draft&&!draft.stopRequested&&!original.stopped?{issueFacts:{issue:draft.issue,issueFacts:draft.issueFacts}}:{})});
  }
  const linked=matches.filter(match=>match.linked),selected=linked.length?linked:matches;
@@ -123,11 +127,32 @@ export function assertOrdinaryFormalWork(ordinary:WorkAssociation|null,request?:
   throw new Error('formal_delivery_review_required');
 }
 
+export type OrdinaryCompositionWork={context:FormalDeliveryContext;store:string;work:FormalProjectWork;
+  workflowRevision?:string;binding:FormalCombinationBinding};
+
+/** Only a retained PR link or a registered combination locates a member work.
+ * The most recent accepted requirement must be covered by the stated candidate. */
+export function ordinaryCompositionWork(context:FormalDeliveryContext,ordinary:WorkAssociation|null,candidate:FormalPRCoordinates,
+  issue:{number:number;bodySha256:string}):OrdinaryCompositionWork|undefined{
+ if(!ordinary||!ordinary.linked&&!ordinary.combinations.length)return;
+ const {work,criteria,H0,receivedHead,version}=ordinary;
+ if(!ordinary.current||!criteria||!H0||!receivedHead)throw new Error('formal_composition_work_verification_pending');
+ const matching=ordinary.combinations.filter(binding=>binding.H===candidate.H&&binding.source.B===candidate.B&&binding.source.target===candidate.target&&
+   binding.source.repository.toLowerCase()===candidate.repository.toLowerCase()&&canonical(formalWorkCriteria(binding))===canonical(criteria));
+ const binding=matching.length===1?matching[0]:matching.length===0&&receivedHead===candidate.H&&H0===candidate.B?
+   {workId:work.id,version,issueBodySha256:issue.bodySha256,H:candidate.H,kind:'direct' as const,criteria,
+     source:{repository:candidate.repository,target:candidate.target,H0,H:receivedHead,B:candidate.B}}:undefined;
+ if(!binding)throw new Error('formal_composition_work_verification_pending');
+ return {context,store:ordinary.originalStore,work,workflowRevision:ordinary.workflowRevision,binding};
+}
+
 /** The work reference is taken from the original formal request and the
  * settings stored by the operator. A merge command supplies no work paths. */
 export function storedDeliveryWork(
   configuration:Pick<FormalDeliveryContext,'projectWork'|'implementation'>&Partial<Pick<FormalDeliveryContext,'plan'|'catalog'|'sources'>>,
-  request:FormalFrozenRequest,issue:ProjectIssue,scopeProvider?:(scope:ProjectChatScope)=>Promise<ProjectChatScope>,
+  request:Pick<FormalFrozenRequest,'projectWork'|'projectCombination'|'previousOperation'|'executionKind'>&
+    {candidate:Pick<FormalFrozenRequest['candidate'],'repository'|'H'|'B'|'target'>},issue:ProjectIssue,
+  scopeProvider?:(scope:ProjectChatScope)=>Promise<ProjectChatScope>,
   readMemberIssue?:(number:number,scope:ProjectChatScope)=>Promise<ProjectIssue>,verifiedReleaseBase?:string
 ){
  const use=async<T>(repository:string,read:(work:ProjectWork,scope:ProjectChatScope,target:FormalProjectWork)=>Promise<T>)=>{

@@ -38,7 +38,7 @@ import type {PublishedHandoffLocation} from './formal-review-controls.js';
 import type {PublishedHandoffProgress,PublishedSupplementCheck} from './formal-repair-inbox.js';
 import {assertFirstSendCurrent,implementationSourceReadError,ImplementationIssueSourceError,readFirstSendProof,requireFirstSendProof,retainFirstSendReplacement} from './implementation-first-send.js';
 import {releaseWorkspace} from './repair-workspace.js';
-import {implementationResultHead as provenHead,readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
+import {implementationFormalCriteria,implementationResultHead as provenHead,readImplementationResult,readImplementationOwnerProof,implementationOwnerTarget,type ImplementationOwnerTarget,type ImplementationOwnerProof} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
 export type ImplementationEntry={id:string;repository:string;store:string;root:string;objects:string;H0:string;base:string;target:string;context:QueueContext;config:{path:string;sha256:string};allowedPaths:string[];materialPaths:string[];protectedPaths:string[];testPlan:string;testPlanSha256:string;testEnvironment?:Pick<ProjectContract,'dependencyHash'|'generatedDirectories'>;approvedIssues:Array<{number:number;bodySha256:string;adjudication:string;goal:string;acceptance:string[]}>;authorization:{implement:string;test:string};budgets:Array<{action:'implement'|'test';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;executionKind:'fixture'|'native_capture';demonstrationFixture:boolean;materialView?:'selected_files';projectFiles?:true;workflowPrompt?:CodingWorkflowPrompt;workRequestId?:string;issueReviewSha256?:string;currentCheck?:CurrentCheckRef;initialRepairRounds?:0};
 type Entry=ImplementationEntry;
@@ -972,11 +972,7 @@ export class IssueImplementationControls{
       if(!request||!H||report.tests?.passed!==true)return report;
       const {goal,acceptance}=q.tasks().definition(state.task),amendment=request.continuation?.amendment;
       const requirements={goal,acceptance,requirementSha256:amendment?.inputSha256??request.issue.bodySha256};
-      const testPlanSha256=report.tests.testPlanSha256;
-      const formalCriteria=report.completeCapture===true&&isAuthorityDigest(testPlanSha256)&&
-        testPlanSha256===request.workspaceRequest.testPlanSha256&&report.testCandidateBinding?.candidate?.H===H&&
-        report.testCandidateBinding.testPlanSha256===testPlanSha256
-        ?{requestId:state.id,testPlanSha256,requirements}:undefined;
+      const formalCriteria=implementationFormalCriteria(request,{goal,acceptance},report);
       const shared=amendment?.shared;
       return {...report,...(amendment?{effectiveRequirements:requirements}:{}),...(formalCriteria?{formalCriteria}:{}),
         ...(shared?{sharedRequirement:{receiptId:shared.group.id,sha256:shared.inputSha256,requirement:shared.requirement,

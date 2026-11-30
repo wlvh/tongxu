@@ -77,8 +77,8 @@ async function checkFormalReport(q:QueueStore,review:FormalDeliveryReview,execut
   const {reference,request}=review,{candidate,material}=request;
   const original=review.origin&&review.origin.store!==q.directory?await QueueStore.open(review.origin.store):q;
   try{
-    const integration=review.integration;
-    if(integration&&canonical(await readFormalIntegrationReview(q.directory,integration))!==canonical(material.sourceEvidence?.integrationReview))
+    const integration=review.integration,memberChecks:Array<()=>void>=[];
+    if(integration&&canonical(await readFormalIntegrationReview(q.directory,integration,memberChecks))!==canonical(material.sourceEvidence?.integrationReview))
       throw new Error('formal_integration_review_material_changed');
     let profile,issue:ProjectIssue={...material.issue,title:'',defaultBranch:candidate.target,defaultHead:candidate.B};
     let issueVersion:FormalDeliveryCheckpoint['issueVersion'];
@@ -124,6 +124,7 @@ async function checkFormalReport(q:QueueStore,review:FormalDeliveryReview,execut
     // synchronous send gate, including the recorded source for a split queue.
     const originStore=original!==q?original.directory:undefined;
     return {reference,reports:review.reports,...(originStore?{originStore}:{}),...(issueVersion?{issueVersion}:{}),
-      ...(integration?{integrationStores:formalIntegrationStores(integration,originStore)}:{}),assertCurrent};
+      ...(integration?{integrationStores:formalIntegrationStores(integration,originStore)}:{}),
+      assertCurrent:()=>{assertCurrent();for(const check of memberChecks)check();}};
   }finally{if(original!==q)original.close();}
 }

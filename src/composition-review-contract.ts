@@ -12,6 +12,7 @@ import type {ReviewMaterial} from './project-issue-review.js';
 import type {QueueContext} from './queue-evidence.js';
 import type {ResourceRequest} from './resource-contract.js';
 import {hash} from './snapshot.js';
+import type {OrdinaryCompositionWork} from './formal-delivery-work.js';
 
 type Peer=Pick<AIRuntimeChoice,'tool'|'executable'|'model'|'effort'>;
 type Budget=Pick<ResourceRequest,'ledgerId'|'resourceRef'|'unit'|'quantity'>;
@@ -19,7 +20,7 @@ export type CompositionReviewPlan={schemaVersion:1;kind:'tongxu-ordered-composit
   packet:number;subjectSha256:string;config:FixedDeliveryFile;issue:{number:number;bodySha256:string};workflowRevision:string;
   peer:Peer;budgets:Budget[];authorization?:string};
 export type CompositionReviewSource={index:number;store:string;item:string;packet:number;materialSha256:string;profile:EventProfile;
-  issue:{number:number;bodySha256:string}|null;knownPublished:Array<{id:number;bodySha256:string}>};
+  issue:{number:number;bodySha256:string}|null;knownPublished:Array<{id:number;bodySha256:string}>;work?:OrdinaryCompositionWork};
 export type CompositionReviewBasis={item:string;packet:number;fingerprint:string;composition:Composition;git:CompositionGitOriginal;
   context:QueueContext;scope:string;verification:{planSha256:string;dependencySha256:string|null;runtime:Record<string,string>;
     registeredTools:Array<{id:string;argv:string[];timeoutMs:number;expectedSampleIds?:string[]}>;
@@ -28,7 +29,7 @@ export type CompositionReviewBasis={item:string;packet:number;fingerprint:string
   sources:CompositionReviewSource[]};
 export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:string;sourceSha256:string;material:ReviewMaterial;
   operation:string;intent:string;directory:string;executionKind:'fixture'|'native_capture';workflowPackageSha256:string;resources:ResourceRequest[];
-  captureStartRequired?:true};
+  captureStartRequired?:true;memberWorkSha256?:string};
 export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;
   reviews:Array<{company:'OpenAI'|'Moonshot';sessionId:string;report:FormalReview;reportSha256:string}>};
 export type CompositionReviewState={record:CompositionReviewRecord;result:CompositionReviewResult|null;stopped:boolean;holdsTarget:boolean;
@@ -54,5 +55,20 @@ export function parseCompositionReviewPlan(raw:Buffer):CompositionReviewPlan{
 }
 
 export function compositionReviewSourcesSha(basis:CompositionReviewBasis){
-  return hash(canonical({subject:basis.composition.sha256,scope:basis.scope,sources:basis.sources.map(({knownPublished:_publications,...source})=>source)}));
+  return hash(canonical({subject:basis.composition.sha256,scope:basis.scope,sources:compositionSourceBindings(basis.sources)}));
+}
+export function compositionSourceBindings(sources:CompositionReviewSource[]){
+  return sources.map(({knownPublished:_publications,work,...source})=>{
+    if(!work)return source;
+    const {context,...binding}=work;
+    return {...source,work:{...binding,projectWork:context.projectWork,implementation:context.implementation}};
+  });
+}
+export function compositionSourceStores(sources:CompositionReviewSource[]){
+  return [...new Set(sources.flatMap(source=>source.work?[source.store,source.work.store]:[source.store]))].sort();
+}
+export function compositionMemberWorkSha256(sources:CompositionReviewSource[]){
+  const work=sources.flatMap(source=>source.work?[{index:source.index,work:source.work.work,binding:source.work.binding,
+    workflowRevision:source.work.workflowRevision}]:[]);
+  return work.length?hash(canonical(work)):undefined;
 }

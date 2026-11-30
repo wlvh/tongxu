@@ -43,6 +43,8 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 有序组合产生新 PR 的用例走实际整合 Git、独立登记 Docker 测试和 `integration-cli observe-candidate`。远端身份和模型是协议夹具。两席冻结新 PR、原组合验证与成员原来源，核工作台登记、CLI 接收的实际输入及受管合并准备。成员讨论、成员采用范围、最终头和原组合验证变化分别挡住新的接收或合并调用。
 
+普通工作采用变化的组审用例从工作台继续原承办，保留不变的 PR、Issue、Git 提交及原组审。补充要求登记后暂停在首发前，核旧组审只供历史读回、接收零发送。原工作对同一提交完成新增登记验证后，核同一受测组合用新授权登记双审，两席输入带新要求及原计划，随后独立接收。
+
 `tests/coordination/receiver-currentness.test.ts` 复用原接收与消息 fixture，覆盖同一上游H的证据失效、登记未消费/已消费、旧式和命名阶段消费预备未发、runtime启动后的最后输入门、初次调查携历史未来产物、已发后的完整回复与原run零新增恢复，以及报告SHA不变时的声明依赖传播。断言实际协议输入数量、原产物与消费出处、历史全文和独立A3。Git、SQLite、CLI及子进程真实执行，验证材料和模型为明确协议样例。
 
 `tests/integration/conditional-report-revisions.test.ts` 复用同一 integration/message fixture，验证正常 CLI 中 R1→R2→R3 的报告自身固定输入、新完整回复与原 output 版本、已消费旧报告的下游有限接续，以及旧准备未发的配额等待。分别核显式允许刷新后首次实际输入收到新报告、未允许刷新时具体等待、正常 ownerFeedback callback 发布新版本、历史全文、重复零新增与原三批接收限制。`receiver-currentness` 还核 `refreshUnsent` 下已发原 run 的源失效恢复、完整回复在源失效时不发布新报告，以及无关变化不替换独立未发选择。模型与外部服务为协议样例，Git/SQLite/CLI/子进程和所需 Docker 隔离真实执行。

@@ -7,7 +7,7 @@ import {compositionReviewReports,requireReceiverFormalCheckpoint,type FormalComp
 import {assertCompositionGit,compositionGitProof,compositionPrefixes,sameCompositionGit,type CompositionGitOriginal} from './composition-git.js';
 import {compositionObservations,compositionVerification,matchesReviewedPrefix,reviewedCompositionCoverage,type CompositionObservations} from './composition-coverage.js';
 import {readCompositionReviewOriginal} from './composition-review.js';
-import {compositionReviewSourcesSha,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
+import {compositionMemberWorkSha256,compositionReviewSourcesSha,compositionSourceBindings,compositionSourceStores,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
 import {eventMaterialHash} from './event-source.js';
 import {validateFormalReview} from './formal-review-contract.js';
 import {IssueImplementations} from './issue-implementation-store.js';
@@ -63,7 +63,8 @@ import {parseCoordinationPlan,coordinationPlanId,type CoordinationPlan} from './
 import { MessageResourceRecords } from './message-resource-store.js';
 import { TaskCandidateLinks } from './task-link-store.js';
 import {assertFormalDeliveryFile,sameFormalPR,type FormalDeliveryContext} from './formal-delivery-context.js';
-import {assertOrdinaryFormalWork,ordinaryFormalWork} from './formal-delivery-work.js';
+import {assertOrdinaryFormalWork,ordinaryCompositionWork,ordinaryFormalWork,type OrdinaryCompositionWork} from './formal-delivery-work.js';
+import {implementationFormalCriteria,implementationResultHead} from './implementation-owner-feedback.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
 import { observeTaskLinkSource,assertTaskLinkSourceCurrentSync } from './task-link-source.js';
 import { TaskInbox } from './task-inbox.js';
@@ -438,11 +439,15 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(!root?.operation)return null;
       if(root.supplement)throw new Error('formal_original_project_work_changed');
       const family=records.requests(source).filter(row=>row.logicalOwner===root.task);
+      const latest=family.findLast(row=>row.result?.status!=='cancelled_unstarted');
+      const criteria=latest?.result&&!latest.stopped&&implementationFormalCriteria(records.original(source,latest.id),
+        q.tasks().definition(latest.task),latest.result);
       const tasks=new Set([root.task,...family.filter(row=>row.result?.completeCapture&&row.result.tests?.passed&&
         ['completed','no_change'].includes(row.result.status)).map(row=>row.task)]);
       const linkRecords=q.taskLinkRecords(fn=>fn());
       return {target:{source,requestId,task:root.task,operation:root.operation},issue:root.issue,workflow:root.workflow,stopped:root.stopped,
         catalogSha256:root.plan?.catalogSha256,settled:root.phase==='returned'&&family.every(row=>row.phase==='returned'),
+        ...(criteria?{coverage:{H:implementationResultHead(latest!.result!),criteria}}:{}),
         links:[...tasks].flatMap(task=>linkRecords.state(task))};
     }finally{q.close();}
   }
@@ -585,18 +590,24 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
           if(links.length>1)throw new Error('formal_delivery_source_ambiguous');
           const link=links[0],store=link?.source.store??this.directory;
           let origin=locked?.get(store)??opened.get(store),issue:CompositionReviewBasis['sources'][number]['issue']=null;
+          let work:OrdinaryCompositionWork|undefined;
           if(locked&&!origin)throw new Error('formal_delivery_source_changed');
           if(link){
             assertFormalDeliveryFile(link.context.plan);
-            const catalog=JSON.parse(assertFormalDeliveryFile(link.context.catalog).toString()),entry=catalog.entries.find((e:Row)=>e.id===link.source.entry&&e.source===link.source.id);
+            const bytes=assertFormalDeliveryFile(link.context.catalog),catalog=JSON.parse(bytes.toString());
+            const entry=catalog.entries.find((e:Row)=>e.id===link.source.entry&&e.source===link.source.id);
             if(!entry?.issue)throw new Error('formal_delivery_configuration_changed');
-            issue={number:entry.issue.number,bodySha256:entry.issue.bodySha256};
+            const ref={number:entry.issue.number,bodySha256:entry.issue.bodySha256};
+            issue=ref;
+            work=ordinaryCompositionWork(link.context,this.ordinaryDeliveryWork(link.context,link.source,candidate,bytes),
+              {...candidate,target:candidate.targetRef},ref);
+            if(work&&locked&&!locked.has(work.store))throw new Error('formal_delivery_source_changed');
             if(!origin){origin=this.openFormalDeliverySource(link.source);opened.set(store,origin);}
             origin.assertFormalDeliveryAnchor(link.source);
           }
           origin??=this;
           const scopeId=link?parse(origin.item(link.source.item),'context').scope.id:selected.context.scope.id;
-          return origin.compositionMemberSource(member,scopeId,executionKind,issue,link?undefined:item);
+          return {...origin.compositionMemberSource(member,scopeId,executionKind,issue,link?undefined:item),...(work?{work}:{})};
         });
         if(new Set(sources.map(s=>s.profile.repositoryId)).size!==1)throw new Error('formal_composition_review_repository_changed');
         return {item,packet,fingerprint:selected.fingerprint,composition,git,context:selected.context,scope,sources,
@@ -650,13 +661,17 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(op.status!=='complete'||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))
         throw new Error('formal_composition_review_original_active_or_unknown');
       const current=this.compositionReviewBasis(item,packet,record.executionKind);
-      if(issue.number!==record.plan.issue.number||issue.bodySha256===record.plan.issue.bodySha256||
+      const memberWorkSha256=compositionMemberWorkSha256(current.sources);
+      const changedWork=memberWorkSha256!==undefined&&memberWorkSha256!==record.memberWorkSha256;
+      const previousSources=record.material.orderedComposition?.sources as Array<{index:number;work?:{id:string}}>|undefined;
+      if(issue.number!==record.plan.issue.number||issue.bodySha256===record.plan.issue.bodySha256&&!changedWork||
+         previousSources?.some(previous=>previous.work&&!current.sources.some(source=>source.index===previous.index&&source.work?.work.id===previous.work!.id))||
          current.composition.sha256!==record.plan.subjectSha256||current.fingerprint!==basis.fingerprint||
          compositionReviewSourcesSha(current)!==compositionReviewSourcesSha(basis))
         throw new Error('formal_composition_review_requirements_changed');
       // Only the effective requirements advance. Keep the original verification
       // and both audit operations on their respective immutable packets.
-      const revision={previousPacket:packet,previousOperation:record.operation,issue};
+      const revision={previousPacket:packet,previousOperation:record.operation,issue,...(memberWorkSha256?{memberWorkSha256}:{})};
       const summary={...parse(original,'summary'),baseFingerprint:this.basePacketFingerprint(original),compositionReviewRequirements:revision};
       const fingerprint=hash(canonical({previous:original.fingerprint,compositionReviewRequirements:revision}));
       const inserted=this.db.prepare(`INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at)
@@ -695,7 +710,9 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(old){if(canonical(old.record)!==canonical(record))throw new Error('formal_composition_review_original_is_fixed');return old;}
       const basis=this.compositionReviewBasis(plan.item,plan.packet,record.executionKind,locked);
       const revision=parse(this.packet(plan.packet),'summary').compositionReviewRequirements;
-      if(revision&&revision.issue.number!==plan.issue.number)throw new Error('formal_composition_review_requirements_changed');
+      if(revision&&revision.issue.number!==plan.issue.number||
+         record.memberWorkSha256!==compositionMemberWorkSha256(basis.sources))
+        throw new Error('formal_composition_review_requirements_changed');
       this.compositionReviewAuthority(record,basis,observations);
       const {op,result,receiver}=this.receiverOperation(operation);
       if(op.item!==plan.item||op.packet!==plan.packet||op.status!=='complete'||receiver||result?.status!=='evaluated'||
@@ -832,7 +849,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const records=this.formalReviewRecords(fn=>fn()),opened=new Map<string,QueueStore>([[this.directory,this]]);
       try{
         const selectedMembers=subjects.flatMap<{candidate:Candidate;origin:QueueStore;scopeId:string;issue:CompositionReviewSource['issue'];
-          required:boolean;testPlanSha256:string|null}>(candidate=>{
+          required:boolean;testPlanSha256:string|null;work?:OrdinaryCompositionWork}>(candidate=>{
           const links=matches.filter(({source})=>sameFormalPR(source,candidate));
           if(links.length>1)throw new Error('formal_delivery_source_ambiguous');
           const link=links[0];
@@ -844,7 +861,9 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
             const ordinary=this.ordinaryDeliveryWork(context,source,candidate,catalog);
             const entry=JSON.parse(catalog.toString()).entries?.find((entry:Row)=>entry.id===source.entry&&entry.source===source.id);
             if(!entry?.issue)throw new Error('formal_delivery_configuration_changed');
-            return [{candidate,origin,scopeId:parse(origin.item(source.item),'context').scope.id,issue:{number:entry.issue.number,bodySha256:entry.issue.bodySha256},
+            const issue={number:entry.issue.number,bodySha256:entry.issue.bodySha256};
+            const work=ordinaryCompositionWork(context,ordinary,{...candidate,target:candidate.targetRef},issue);
+            return [{candidate,origin,scopeId:parse(origin.item(source.item),'context').scope.id,issue,work,
               required:!!(source.required||ordinary?.workflowRevision||origin.formalReviewRecords(fn=>fn()).hasDualDeliveryReview(candidate)),
               testPlanSha256:entry.repair?.testPlanSha256??null}];
           }
@@ -853,7 +872,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         });
         if(!selectedMembers.some(member=>member.required))return null;
         const sources=[],memberScopes=[];
-        for(const {candidate,origin,scopeId,issue,testPlanSha256} of selectedMembers){
+        for(const {candidate,origin,scopeId,issue,testPlanSha256,work} of selectedMembers){
           const member=composition.subject.members.findLast(value=>sameFormalPR(value.candidate,candidate))!;
           const source=origin.compositionMemberSource(member,scopeId,executionKind,issue);
           const scope=new AuthorityRecords(origin.db,fn=>fn(),id=>origin.authorityItem(id));
@@ -861,7 +880,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
           const proposal=adoption&&scope.inspectRecordedDecision(adoption).proposal;
           if(!proposal||proposal.kind!=='adopt_scope'||proposal.scopeVersion!==parse(origin.item(source.item),'context').scope.version)
             throw new Error('formal_integration_member_scope_changed');
-          sources.push(source);
+          sources.push({...source,...(work?{work}:{})});
           memberScopes.push({index:member.index,adoption,proposal,testPlanSha256});
         }
         const final=this.packetEvidence(saved),projection=(report:Row,verificationSha256:string)=>({verificationSha256,
@@ -871,7 +890,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         const evidence={associationSha256:material.sha256,composition,memberScopes,
           original:projection(material.source.report,material.source.reportSha256),
           final:{candidate:final.manifest.candidate,tree:material.candidate.T,verification:projection(final.report,saved.report_hash)}};
-        const sha256=hash(canonical({evidence,sources:sources.map(({knownPublished:_known,...source})=>source)}));
+        const sha256=hash(canonical({evidence,sources:compositionSourceBindings(sources)}));
         return {sha256,evidence,sources};
       }finally{
         for(const q of opened.values())if(q!==this){if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
@@ -884,7 +903,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const current=()=>this.formalIntegrationBasis(item,packet,request.executionKind);
     const basis=current();
     if(!basis||basis.sha256!==expected)throw new Error('formal_integration_review_material_changed');
-    return this.withFormalCompositionEffect(basis.sources.map(source=>source.store),(_locked,assertFiles)=>{
+    return this.withFormalCompositionEffect(compositionSourceStores(basis.sources),(_locked,assertFiles)=>{
       if(current()?.sha256!==expected)throw new Error('formal_integration_review_material_changed');
       return this.formalReviewRecords(fn=>fn()).effect(operation,key,observations,()=>{assertFiles();return effect();},firstInput);
     });
@@ -905,7 +924,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         verificationSha256:git.verificationSha256,testedHead:testedHead!,testedTree:testedTree!,prefixes:git.prefixes,git,
         workflowRevision:record.plan.workflowRevision,workflowPackageSha256:record.workflowPackageSha256,
         review:{workSha256:record.workSha256,originalsSha256:result.originalsSha256,materialSha256:result.materialSha256,sourceSha256:record.sourceSha256}};
-      return {composition:reference,own:{record,result},stores:basis.sources.map(source=>source.store)};
+      return {composition:reference,own:{record,result},stores:compositionSourceStores(basis.sources)};
     }
     if(parse(this.packet(packet),'summary').compositionReviewRequirements)
       throw new Error('formal_delivery_composition_review_required');

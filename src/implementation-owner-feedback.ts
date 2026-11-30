@@ -15,6 +15,8 @@ import {regular,tree,treeHash,projectWorkspaceFileLimit,projectWorkspaceTreeLimi
 import {readRepairSession} from './repair-native.js';
 import {observeTaskWorkspace,taskGitReadSync,type TaskObservation} from './task-source.js';
 import type {DevelopmentTask} from './task-contract.js';
+import type {ImplementationRequest} from './issue-implementation.js';
+import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 
 type Row=Record<string,any>;
 export type ImplementationOwnerTarget={source:string;requestId:string;task:string;operation:string;requestSha256:string};
@@ -36,6 +38,16 @@ export function ownerContactReference(value:unknown):value is OwnerContactRefere
 export function implementationResultHead(result:Row|undefined):string|null{
  if(result?.status==='completed'&&typeof result.H1==='string')return result.H1;
  return result?.status==='no_change'&&result.H1===null&&typeof result.H0==='string'&&result.coveringCandidate===result.H0?result.H0:null;
+}
+
+export function implementationFormalCriteria(request:ImplementationRequest,task:Pick<DevelopmentTask,'goal'|'acceptance'>,report:Row):WorkIntegrationCriteria|undefined{
+  const H=implementationResultHead(report),testPlanSha256=report.tests?.testPlanSha256;
+  if(!H||report.tests?.passed!==true||report.completeCapture!==true||!isAuthorityDigest(testPlanSha256)||
+     testPlanSha256!==request.workspaceRequest.testPlanSha256||report.testCandidateBinding?.candidate?.H!==H||
+     report.testCandidateBinding.testPlanSha256!==testPlanSha256)return;
+  const {goal,acceptance}=task;
+  return {requestId:request.id,testPlanSha256,requirements:{goal,acceptance,
+    requirementSha256:request.continuation?.amendment?.inputSha256??request.issue.bodySha256}};
 }
 
 /** The original implementation result is checked against its actual ended
