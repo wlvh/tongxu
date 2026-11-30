@@ -1548,13 +1548,15 @@ test('the normal task page closes a stopped group with exactly one proved return
   assert.equal(JSON.parse(settlements[0]!.body as string).state,'failed');
   await page.request(route+'resume',{...base,operation},202);await wait();
   assert.deepEqual(x.resource!.state().settlements,settlements);
+  // This reception attempt refreshes the source itself. Drain the fixture's
+  // background reader before checking the review admission result.
+  await loop.drain();
   await assert.rejects(group.run,/formal_delivery_composition_review_required/);
   const fresh=await page.request(route+'prepare',{...base,retry:true});
   assert.ok(fresh.packet>base.expectedPacket&&fresh.proposalSha256);
   assert.notEqual(fresh.proposalSha256,prepared.proposalSha256);
   assert.deepEqual(await page.report(operation),old);
   assert.deepEqual(await x.modelInputs(),{correctness:1,impact:0,receiver:0});
-  await loop.drain();
 });
 
 test('an original group stop at its review send boundary settles verified zero inputs after reopening',realCompositionDocker,async t=>{
