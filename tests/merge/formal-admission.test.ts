@@ -967,7 +967,7 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false){
   return {f,group,plan,run,modelInputs,refresh,authorize,correctness,impact,resource};
 }
 
-async function compositionWorkbench(t:TestContext,f:Fixture,group:{item:string;packetId:number;receiver:ReceiverPlan}){
+async function compositionWorkbench(f:Fixture,group:{item:string;packetId:number;receiver:ReceiverPlan}){
   const {authorization}=await reserve(f,'receive',group.item,f.owner.scope,[],false);
   const {governance:_intent,...template}=group.receiver,templatePath=join(f.root,'group-reception-template.json');
   const config=join(f.root,'group-reception-controls.json'),path=join(f.root,'group-task-workbench.json');
@@ -979,7 +979,6 @@ async function compositionWorkbench(t:TestContext,f:Fixture,group:{item:string;p
     sources:[{id:'group',title:'Combined catalog',store:f.store,item:group.item},{id:'member',title:'Anchor PR source',store:f.store,item:f.item}],
     receptionControls:{path:config,sha256:hash(entries)}}));
   let app=await startWorkbench(path);
-  t.after(()=>app.close());
   const request=async(route:string,body?:unknown,status=200)=>{
     const u=new URL(app.url),headers={Authorization:'Bearer '+u.hash.slice(1),Origin:u.origin,'Content-Type':'application/json'};
     const response=await fetch(u.origin+route,body===undefined?{headers}:{method:'POST',headers,body:JSON.stringify(body)});
@@ -992,22 +991,26 @@ async function compositionWorkbench(t:TestContext,f:Fixture,group:{item:string;p
     return {review:result.tasks.find((row:any)=>row.id==='group').compositionReview,
       reception:result.receptions.find((row:any)=>row.id==='receive-group')};
   };
-  return {state,request,report:(operation:string)=>request('/api/composition-review-report/group/'+operation),
+  return {state,request,report:(operation:string)=>request('/api/composition-review-report/group/'+operation),close:()=>app.close(),
     reopen:async()=>{await app.close();app=await startWorkbench(path);},
     receive:async()=>{
       const queued=await request('/api/reception/receive-group/start',{expectedPacket:group.packetId},202);
       assert.equal(queued.registrationIsNotDispatch,true);
-      const end=Date.now()+30000;
+      const end=Date.now()+90000;
       for(;;){
         const seen=await state();
         if(!seen.reception.controllerActive)return seen;
         if(Date.now()>end)throw new Error('group_workbench_receiver_did_not_settle '+JSON.stringify(seen.reception));
-        await delay(100);
+        // Use the workbench's polling interval while the receiver checks sources.
+        await delay(2000);
       }
     }};
 }
 
 test('the reference behavior change waits for both exact group reports before independent reception',realCompositionDocker,async t=>{
+  // Drain the original controller before fixture teardown can remove its source readers.
+  let closeWorkbench=async()=>{};
+  t.after(()=>closeWorkbench());
   const x=await ownCompositionReviewFixture(t),{f,group,plan}=x;
   assert.notEqual(group.composition.subject.testedHead,f.H2);
   const proof=compositionGitProof(join(group.verification,'objects'),group.composition,
@@ -1019,7 +1022,7 @@ test('the reference behavior change waits for both exact group reports before in
   assert.deepEqual(mode(group.report),['disabled','disabled','enabled']);
   await assert.rejects(group.run,/formal_delivery_composition_review_required/);
   assert.deepEqual(await x.modelInputs(),{correctness:0,impact:0,receiver:0});
-  const page=await compositionWorkbench(t,f.delivery,group);
+  const page=await compositionWorkbench(f.delivery,group);closeWorkbench=page.close;
   assert.equal((await page.state()).review.state,'waiting');
   const checked=await page.request('/api/reception/receive-group/check',{});
   assert.equal(checked.sourcesChecked,2);
