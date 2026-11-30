@@ -1719,6 +1719,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        const started=JSON.parse(await readFile(join(dirname(reviewRoot),'preparation','environment','observation.json'),'utf8'));
        assert.deepEqual(started.configuration,verification);
        assert.match(started.imageId,/^sha256:[a-f0-9]{64}$/);
+       const reviewed=JSON.parse(JSON.parse(original.toString()).material.issue.body.trim().split('\n').at(-1)!);
+       assert.equal(reviewed.validationEnvironment.imageId,started.imageId);
+       assert.equal(reviewed.validationEnvironment.nodePath,verification.node);
+       assert.equal(reviewed.validationEnvironment.configurationSha256,hash(canonical(verification)));
+       assert.equal(rejected.original.planning.openai.reviewedInputSha256,rejected.original.planning.moonshot.reviewedInputSha256);
      }
      assert.equal((await ask('review-supplement',{requestId:id,revise:'0'.repeat(64)})).value.state,'returned');
      assert.equal((await ask('review-supplement',{requestId:id,revise})).status,202);
