@@ -295,6 +295,7 @@ function renderProjectWork(){
       }else if(d.detail.formalWorkProblem){
         const waiting={project_work_multiple_current_prs:'有多条当前 PR，须核清原成果对应哪一条。',
           project_work_pr_link_historical:'原 PR 链接已成为历史，当前候选仍待核对。',
+          project_work_integration_review_evidence_required:'目标基线已前进。请先确认整合树，或验证准确的整合候选。',
           project_work_formal_test_evidence_required:'当前成果的正式测试依据待核。',
           project_work_formal_source_unavailable:'当前成果的正式来源暂不可核对。',
           project_work_formal_source_required:'当前成果尚缺匹配的正式 PR 来源。'};

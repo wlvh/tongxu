@@ -911,7 +911,7 @@ test('the project default upgrade leaves prepared and already saved work pinned'
 });
 
 test('direct formal currentness rejects old criteria only when both original and adopted receipts are proved',async t=>{
- const f=await openingFixture(t),draft=openingDraft('delivered'),H='a'.repeat(40),B='b'.repeat(40),H0='c'.repeat(40);
+ const f=await openingFixture(t),draft=openingDraft('delivered'),H='a'.repeat(40),H0='c'.repeat(40),B=H0;
  const source='A',saved:ProjectWorkDraft={...draft,source,preparation:{directory:f.root,repositoryPath:f.root,H:H0,inputSha256:hash('preparation')},
    delivery:{H,previous:null,branch:'result',workspace:f.root,status:'received',problem:null}};
  f.store.create(scope,saved);
@@ -930,7 +930,7 @@ test('direct formal currentness rejects old criteria only when both original and
  }});
  f.work.implementationState=async()=>({requests,reports});
  const work={id:draft.id,account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target};
- const binding=f.work.formalReviewBinding({draft:saved,resultStatus:{current:true},formalCriteria:criteria},candidate);
+ const binding=await f.work.formalReviewBinding({draft:saved,resultStatus:{current:true},formalCriteria:criteria},candidate);
  assert.equal(binding.kind,'direct');
  assert.deepEqual(await f.work.recoverFormalCombination(scope,work,candidate,draft.issue,criteria.testPlanSha256),binding);
  const effect=await f.work.checkFormalCombination(scope,binding);effect();
@@ -940,9 +940,9 @@ test('direct formal currentness rejects old criteria only when both original and
  await assert.rejects(f.work.checkFormalCombination(scope,binding),(err:unknown)=>{
    assert.ok(err instanceof FormalWorkCriteriaChanged);assert.deepEqual(err.evidence.currentCriteria,adopted.formalCriteria);return true;
  });
- const fresh=f.work.formalReviewBinding({draft:saved,resultStatus:{current:true},formalCriteria:adopted.formalCriteria},candidate);
+ const fresh=await f.work.formalReviewBinding({draft:saved,resultStatus:{current:true},formalCriteria:adopted.formalCriteria},candidate);
  (await f.work.checkFormalCombination(scope,fresh))();
- assert.equal(f.work.formalReviewBinding({draft:saved,resultStatus:{current:true}},candidate),null);
+ assert.equal(await f.work.formalReviewBinding({draft:saved,resultStatus:{current:true}},candidate),null);
  reports=[adopted];
  await assert.rejects(f.work.checkFormalCombination(scope,binding),{message:'formal_original_project_work_changed'});
 });

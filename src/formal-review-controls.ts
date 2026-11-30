@@ -887,7 +887,14 @@ export class FormalReviewControls{
      projectWorkTests:{candidate:live.candidate.H,tests:projectWorkVerification.tests,binding:projectWorkVerification.binding}};
    const previousPeer=published&&formalPeerSummary(published.request);
    if(previousPeer)sourceEvidence={...(sourceEvidence as Row),previousFormalPeer:previousPeer};
-   const policies={reviewer:(await regular(config.prompts.reviewer)).toString(),fact:(await regular(config.prompts.fact)).toString(),impact:(await regular(config.prompts.impact)).toString()},prompts=await assemblePromptSet(policies,{reviewer:'reviewer',fact:'verifier_fact',impact:'verifier_impact'}),objects=fixed?.workspace??entry.objects,material=await formalReviewMaterial({objects,candidate,issue:live.issue,adoptedScope,requiredPaths:entry.requiredPaths,contextPaths:[...new Set([...entry.contextPaths,...entry.repair.materialPaths])],sourceEvidence:criteria?{...(sourceEvidence as Row),...(projectCombination?.criteria?{projectWorkCriteria:criteria}:{combinationCriteria:criteria})}:sourceEvidence}),round=published?published.request.round+1:1;
+   const integration=projectCombination?.integration;
+   if(integration)sourceEvidence={...(sourceEvidence as Row),projectIntegration:{H:projectCombination.H,...integration}};
+   const policies={reviewer:(await regular(config.prompts.reviewer)).toString(),fact:(await regular(config.prompts.fact)).toString(),impact:(await regular(config.prompts.impact)).toString()},prompts=await assemblePromptSet(policies,{reviewer:'reviewer',fact:'verifier_fact',impact:'verifier_impact'}),objects=fixed?.workspace??entry.objects;
+   const material=await formalReviewMaterial({objects,candidate,issue:live.issue,adoptedScope,requiredPaths:entry.requiredPaths,
+     contextPaths:[...new Set([...entry.contextPaths,...entry.repair.materialPaths])],
+     ...(integration?{originalBase:projectCombination.source.H0}:{}),
+     sourceEvidence:criteria?{...(sourceEvidence as Row),...(projectCombination?.criteria?{projectWorkCriteria:criteria}:{combinationCriteria:criteria})}:sourceEvidence});
+   const round=published?published.request.round+1:1;
    if(!dual&&material.reviewPages)throw new Error('formal_legacy_paged_material_unsupported');
    if(round>32)throw new Error('formal_foreground_round_bound');await mkdir(entry.root,{recursive:true,mode:0o700});await privateDirectory(entry.root,false);const directory=join(entry.root,hash(canonical([id,requestId,round])).slice(0,48));if(await exists(directory)){await privateDirectory(directory,false);if((await readdir(directory)).length)throw new Error('formal_unregistered_original_directory_not_empty');}else await mkdir(directory,{mode:0o700});
    const aiSelections=dualSelections??preferences();
@@ -935,8 +942,8 @@ export class FormalReviewControls{
    const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{})}));
    const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{})};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);
-   if(projectCombination)await this.checkWorkTest(projectCombination,project,projectWorkTest,undefined,dual);
-   const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest);return this.public(registered);
+   const workCheck=projectCombination?(await this.checkWorkTest(projectCombination,project,projectWorkTest,undefined,dual)).check:undefined;
+   const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest,workCheck);return this.public(registered);
   }finally{q.close();}
  }
  async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void){

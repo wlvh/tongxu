@@ -7,7 +7,7 @@ import {formalCombinationEvidence} from './formal-review-material.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
 import {readProjectExplanation,runProjectExplanation} from './project-delivery-explanation.js';
 import {projectModelTestResult,projectTestPlan} from './project-repair.js';
-import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
+import {integrationOriginals,previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
 import {readReviewedSupplement,type SharedSupplementDecision,type SupplementReviewInput} from './project-supplement-review.js';
 import {currentAIChoice,selectedProviderOptions} from './ai-settings.js';
 import {assertWorkCurrent,assertCurrentAttemptEnded,captureWorkBilling,sealWorkCurrent} from './project-work-current.js';
@@ -47,7 +47,8 @@ type AssertIntegrationTarget=(scope:ProjectChatScope,input:IntegrationTarget)=>v
 type CoveredMember=Awaited<ReturnType<IssueImplementationControls['sharedSupplementCandidate']>>;
 // Legacy combinations keep their original source (also the directory key).
 // The formal criteria bind both direct results and combined results.
-export type FormalCombinationBinding={workId:string;version:number;issueBodySha256:string;source:WorkIntegrationPreviewInput;H:string;kind?:'direct';criteria?:WorkIntegrationCriteria};
+export type FormalCombinationBinding={workId:string;version:number;issueBodySha256:string;source:WorkIntegrationPreviewInput;H:string;kind?:'direct';criteria?:WorkIntegrationCriteria;
+  integration?:{tree:string;evidenceSha256:string}};
 export type FormalCriteriaStaleness={reason:'formal_project_work_criteria_changed';originalCombination:FormalCombinationBinding;
   originalCriteria:WorkIntegrationCriteria;currentCriteria:WorkIntegrationCriteria};
 export class FormalWorkCriteriaChanged extends Error{
@@ -63,13 +64,13 @@ export class ProjectWork{
   private active=new Map<string,Job>();private explanations=new Map<string,Job>();private issueProposals=new Map<string,Job>();private issueReviews=new Map<string,Job>();private receiving=new Map<string,Promise<unknown>>();private accepting=true;
   private readWorkflow?:typeof readCodingWorkflowRevision;
   private supplementReads=new Map<string,ReturnType<typeof readReviewedSupplement>>();
-  private constructor(private config:ProjectWorkConfiguration,private store:ProjectWorkStore,private readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,private verify:(scope:ProjectChatScope)=>Promise<void>,private controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,private workflowRevision?:(scope:ProjectChatScope)=>string|undefined,private assertIntegrationTarget?:AssertIntegrationTarget){}
+  private constructor(private config:ProjectWorkConfiguration,private store:ProjectWorkStore,private readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,private verify:(scope:ProjectChatScope)=>Promise<void>,private controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,private workflowRevision?:(scope:ProjectChatScope)=>string|undefined,private assertIntegrationTarget?:AssertIntegrationTarget,private readOnly=false){}
   static async open(reference:{path:string;sha256:string},readIssue:(scope:ProjectChatScope,n:number)=>Promise<Issue>,verify:(scope:ProjectChatScope)=>Promise<void>,controls:(scope:ProjectChatScope)=>Promise<IssueImplementationControls>,workflowRevision?:(scope:ProjectChatScope)=>string|undefined,assertIntegrationTarget?:AssertIntegrationTarget,readOnly=false){
     const bytes=await regular(reference.path,128*1024);if(hash(bytes)!==reference.sha256)throw new Error('project_work_configuration_changed');const c=JSON.parse(bytes.toString()) as ProjectWorkConfiguration;
     if(!exactKeys(c,['root','executor','verification','owner',...(c.preparationTimeoutMs!==undefined?['preparationTimeoutMs']:[])])||typeof c.root!=='string'||resolve(c.root)!==c.root||!exactKeys(c.executor,['path','sha256'])||resolve(c.executor.path)!==c.executor.path||!isAuthorityDigest(c.executor.sha256))throw new Error('project_work_configuration_invalid');
     if(c.preparationTimeoutMs!==undefined&&(!Number.isSafeInteger(c.preparationTimeoutMs)||c.preparationTimeoutMs<1000||c.preparationTimeoutMs>900000))throw new Error('project_work_preparation_timeout_invalid');
     c.verification=parseDockerConfig(c.verification);workAuthorityProfile(c.owner,{account:{id:c.owner.ownerId,login:'configuration'},repository:{id:1,nodeId:'configuration',fullName:'local/configuration'}} as ProjectChatScope,1);
-    return new ProjectWork(c,await ProjectWorkStore.open(c.root,readOnly),readIssue,verify,controls,workflowRevision,assertIntegrationTarget);
+    return new ProjectWork(c,await ProjectWorkStore.open(c.root,readOnly),readIssue,verify,controls,workflowRevision,assertIntegrationTarget,readOnly);
   }
   async supplementReview(input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext){
     const key=hash(canonical([input,executionKind,context??null])),ongoing=this.supplementReads.get(key);
@@ -911,14 +912,19 @@ export class ProjectWork{
     if(issue.defaultBranch!==input.target||issue.defaultHead!==input.B||hash(issue.body)!==d.issue.bodySha256)
       throw new Error('project_work_integration_preview_changed');
   }
-  formalReviewBinding(work:Awaited<ReturnType<ProjectWork['detail']>>,candidate:Pick<FormalCandidate,'repository'|'H'|'B'|'target'>):FormalCombinationBinding|null{
-    const {draft,resultStatus,formalCriteria:criteria,integrationValidation:combined,integrationSource}=work;
+  async formalReviewBinding(work:Awaited<ReturnType<ProjectWork['detail']>>,candidate:Pick<FormalCandidate,'repository'|'H'|'B'|'target'>):Promise<FormalCombinationBinding|null>{
+    const {draft,resultStatus,formalCriteria:criteria,integrationValidation:combined,integrationSource,integrationPreview:preview}=work;
     const H0=draft.preparation?.H;
     if(!resultStatus.current||!criteria||!H0)return null;
     const base={workId:draft.id,version:draft.version,issueBodySha256:draft.issue.bodySha256,H:candidate.H,criteria};
-    if(combined?.state==='tested'&&combined.H===candidate.H&&combined.B===candidate.B&&combined.target===candidate.target&&integrationSource)
-      return {...base,source:integrationSource};
+    const currentBase=integrationSource?.repository===candidate.repository&&integrationSource.B===candidate.B&&integrationSource.target===candidate.target;
+    if(currentBase&&combined?.state==='tested'&&combined.H===candidate.H)
+      return {...base,source:integrationSource,integration:{tree:combined.T,evidenceSha256:hash(canonical(combined))}};
     if(draft.delivery?.H!==candidate.H)return null;
+    if(candidate.B!==H0){
+      if(!currentBase||preview?.state!=='clean'||preview.tree!==await gitReadOnly(draft.delivery.workspace,['rev-parse',candidate.H+'^{tree}']))return null;
+      return {...base,kind:'direct',source:integrationSource,integration:{tree:preview.tree,evidenceSha256:hash(canonical(preview))}};
+    }
     return {...base,kind:'direct',source:{repository:candidate.repository,H0,H:candidate.H,B:candidate.B,target:candidate.target}};
   }
   async formalCandidateLinks(scope:ProjectChatScope,work:Awaited<ReturnType<ProjectWork['detail']>>){
@@ -934,16 +940,11 @@ export class ProjectWork{
     return {...scope,repository:{...scope.repository,fullName:repository}};
   }
   async storedDeliveryCheckpoint(scope:ProjectChatScope,work:FormalProjectWork,binding:FormalCombinationBinding):Promise<(()=>void)&{test?:FormalWorkTest}>{
-    const draft=this.store.get(scope,work.id),original=this.store.deliveryCheckpoint(scope,work.id),controls=await this.controls(scope);
+    const draft=this.store.get(scope,work.id),controls=await this.controls(scope);
     if(binding.workId!==work.id||draft.source!==work.target.source||draft.requestId!==work.target.requestId||
        !await controls.matchesOriginalTarget(work.target))
       throw new Error('formal_original_project_work_changed');
-    const checkpoint=controls.formalCriteriaCheckpoint(work.target.source);
-    const checked=await this.checkFormalCombination(scope,binding,true);
-    checked();
-    const check=()=>{original();checkpoint();};
-    check();
-    return Object.assign(check,'test' in checked?{test:checked.test as FormalWorkTest}:{});
+    return this.checkFormalCombination(scope,binding,true);
   }
   storedDeliveryCatalog(scope:ProjectChatScope,id:string){
     const draft=this.store.get(scope,id);
@@ -976,7 +977,7 @@ export class ProjectWork{
     return {workId:d.id,version:d.version,issueBodySha256:d.issue.bodySha256,source,H:proof.H};
   }
   async checkFormalCombination(scope:ProjectChatScope,binding:FormalCombinationBinding,readTest=false,supplement?:PublishedSupplementCheck){
-    const {workId,version,issueBodySha256,source,H,kind}=binding;
+    const {workId,version,issueBodySha256,source,H,kind,integration}=binding;
     const work=()=>{
       const d=this.store.get(scope,workId);
       if(!this.accepting||d.stopRequested||d.version!==version||d.issue.bodySha256!==issueBodySha256||
@@ -986,10 +987,20 @@ export class ProjectWork{
     };
     const d=work(),controls=await this.controls(scope);
     if(!d.source)throw new Error('formal_original_project_work_changed');
-    const checkpoint=controls.formalCriteriaCheckpoint(d.source);
-    const proof=kind==='direct'?null:await readWorkIntegrationValidation(this.integrationDirectory(d,source),source);
+    const draftCheckpoint=this.store.deliveryCheckpoint(scope,workId),checkpoint=controls.formalCriteriaCheckpoint(d.source);
+    const directory=this.integrationDirectory(d,source),equivalent=kind==='direct'&&source.B!==source.H0;
+    if(equivalent&&!integration)throw new Error('project_work_integration_review_evidence_required');
+    const materialCheckpoint=integration?integrationOriginals(directory,!equivalent):undefined;
+    const proof=kind==='direct'?null:await readWorkIntegrationValidation(directory,source);
     if(kind==='direct'?H!==source.H:proof?.state!=='tested'||proof.H!==H)
       throw new Error('formal_original_project_work_changed');
+    if(integration){
+      const evidence=equivalent?await readWorkIntegrationPreview(directory,source):proof;
+      const tree=evidence?.state==='clean'?evidence.tree:evidence?.state==='tested'?evidence.T:null;
+      if(tree!==integration.tree||hash(canonical(evidence))!==integration.evidenceSha256||
+         equivalent&&tree!==await gitReadOnly(d.delivery!.workspace,['rev-parse',H+'^{tree}']))
+        throw new Error('project_work_integration_review_evidence_changed');
+    }
     let result=await this.implementationState(scope,d);
     if(supplement){
       const predecessor=await controls.formalHandoffPredecessor(d.source,d.requestId,supplement);
@@ -1013,9 +1024,13 @@ export class ProjectWork{
     const issue=await this.readIssue(scope,d.issue.number);
     if(issue.number!==d.issue.number||issue.url!==d.issue.url||hash(issue.body)!==d.issue.bodySha256)
       throw new Error('formal_original_project_work_changed');
-    if(kind!=='direct'&&(issue.defaultBranch!==source.target||issue.defaultHead!==source.B))
+    if((kind!=='direct'||equivalent)&&(issue.defaultBranch!==source.target||issue.defaultHead!==source.B))
       throw new Error('project_work_integration_preview_changed');
-    const assertCurrent=()=>{work();checkpoint();if(kind!=='direct')this.assertIntegrationTarget?.(scope,source);};
+    const assertCurrent=()=>{
+      if(!this.readOnly&&!this.accepting)throw new Error('project_work_closing');
+      draftCheckpoint();checkpoint();materialCheckpoint?.();
+      if(kind!=='direct'||equivalent)this.assertIntegrationTarget?.(scope,source);
+    };
     assertCurrent();
     if(canonical(current)!==canonical(original.formalCriteria))throw new FormalWorkCriteriaChanged({
       reason:'formal_project_work_criteria_changed',originalCombination:binding,originalCriteria:original.formalCriteria,currentCriteria:current
@@ -1121,9 +1136,16 @@ export class ProjectWork{
       if(!d.projectDevelopment||!d.source)throw new Error('project_work_integration_test_authority_required');
       const latest=this.resultStatus(d,results).latest;
       if(!latest)throw new Error('project_work_integration_preview_evidence_required');
-      return (await this.controls(scope)).testIntegration(d.source,latest.requestId,input,check,stillCurrent,
+      const verification=await (await this.controls(scope)).testIntegration(d.source,latest.requestId,input,check,stillCurrent,
         effect=>this.store.withIntegrationStart(effect),
         (project,authorize)=>validateWorkIntegration(directory,input,project,check,authorize));
+      if(verification.state==='tested'||verification.state==='failed'){
+        await check();
+        const report=results.reports.find(row=>row.id===latest.requestId);
+        this.store.registerIntegration(scope,{workId:id,version:d.version,issueBodySha256:d.issue.bodySha256,
+          source:input,H:verification.H,criteria:report?.formalCriteria,integration:{tree:verification.T,evidenceSha256:hash(canonical(verification))}});
+      }
+      return verification;
     }
     const repositoryPath=d.preparation!.repositoryPath;
     await ensureWorkCommit({path:repositoryPath,H:input.B,repository:input.repository},workAuthorityProfile(this.config.owner,scope,d.issue.number));

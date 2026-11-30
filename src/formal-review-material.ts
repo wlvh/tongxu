@@ -9,7 +9,7 @@ import {projectWorkspaceFileLimit,projectWorkspaceTreeLimit,safeEnv} from './rep
 import {formalMaterialPageTurns,validateFormalCandidate,type FormalCandidate} from './formal-review-contract.js';
 const exec=promisify(execFile);
 type File={path:string;revision:'base'|'head';object:string;mode:string;sha256:string;bytes:number;text:string};
-export type FormalMaterialRequest={objects:string;candidate:FormalCandidate;issue:{number:number;body:string;url:string};adoptedScope:unknown;requiredPaths:string[];contextPaths:string[];sourceEvidence?:unknown};
+export type FormalMaterialRequest={objects:string;candidate:FormalCandidate;issue:{number:number;body:string;url:string};adoptedScope:unknown;requiredPaths:string[];contextPaths:string[];sourceEvidence?:unknown;originalBase?:string};
 
 const inlineLimit=2*1024*1024;
 const pageLimit=256*1024;
@@ -177,13 +177,19 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
  * developer's uncommitted working tree. Unsupported/oversize inputs fail rather
  * than silently dropping files from a purported complete review. */
 export async function formalReviewMaterial(request:FormalMaterialRequest){
-  const {candidate,issue,adoptedScope}=request;validateFormalCandidate(candidate);
+  const {candidate,issue,adoptedScope,originalBase}=request;validateFormalCandidate(candidate);
   if(resolve(request.objects)!==request.objects||await realpath(request.objects)!==request.objects||!Number.isSafeInteger(issue.number)||issue.number<1||typeof issue.body!=='string'||!issue.body.trim()||issue.body.length>128000||issue.url!==`https://github.com/${candidate.repository}/issues/${issue.number}`||candidate.requirementsSha256!==hash(canonical({issue,adoptedScope})))throw new Error('formal_requirements_or_source_binding_invalid');
   if(!Array.isArray(request.requiredPaths)||!Array.isArray(request.contextPaths)||request.requiredPaths.length>32||request.contextPaths.length>64||![...request.requiredPaths,...request.contextPaths].every(safeRelativePath))throw new Error('formal_context_paths_invalid');
   const mergeBase=decode(await git(request.objects,['merge-base',candidate.B,candidate.H])).trim();
-  const [diff,changed]=await Promise.all([diffBytes(request.objects,mergeBase,candidate.H).then(decode),changedPaths(request.objects,mergeBase,candidate.H)]);
-  if(!changed.length||changed.length>256||!changed.every(safeRelativePath))throw new Error('formal_full_diff_unavailable');
-  const required=[...new Set(['AGENTS.md','SOP.md',...request.requiredPaths])],paths=new Set([...changed,...required,...request.contextPaths]),agentPaths=new Set(['AGENTS.md']);
+  if(originalBase&&!commit(originalBase))throw new Error('formal_requirements_or_source_binding_invalid');
+  const [diff,changed,baseDiff,basePaths]=await Promise.all([
+    diffBytes(request.objects,mergeBase,candidate.H).then(decode),changedPaths(request.objects,mergeBase,candidate.H),
+    originalBase?diffBytes(request.objects,originalBase,candidate.B).then(decode):'',
+    originalBase?changedPaths(request.objects,originalBase,candidate.B):[]
+  ]);
+  const affected=[...new Set([...changed,...basePaths])];
+  if(!changed.length||affected.length>256||!affected.every(safeRelativePath))throw new Error('formal_full_diff_unavailable');
+  const required=[...new Set(['AGENTS.md','SOP.md',...request.requiredPaths])],paths=new Set([...affected,...required,...request.contextPaths]),agentPaths=new Set(['AGENTS.md']);
   for(const path of paths){let directory=posix.dirname(path);while(directory!=='.'){agentPaths.add(directory+'/AGENTS.md');directory=posix.dirname(directory);}}
   for(const path of agentPaths)paths.add(path);
   const files:File[]=[];let sourceBytes=0;
@@ -195,16 +201,18 @@ export async function formalReviewMaterial(request:FormalMaterialRequest){
     return {...file,revision};
   };
   for(const path of paths){const head=await read(path,'head');if(head)files.push(head);else if(required.includes(path)||request.contextPaths.includes(path))throw new Error('formal_required_context_missing:'+path);
-    if(changed.includes(path)){const base=await read(path,'base');if(base)files.push(base);}
+    if(affected.includes(path)){const base=await read(path,'base');if(base)files.push(base);}
   }
-  const value={...(request.sourceEvidence===undefined?{}:{sourceEvidence:request.sourceEvidence}),schemaVersion:1,kind:'tongxu-formal-pr-review-material',candidate,mergeBase,issue,adoptedScope,changedPaths:changed,requiredPaths:required,files,diff,diffSha256:hash(diff),source:'complete immutable PR diff; supplied context is data, not authority',localRepairScopeDoesNotLimitReview:true};
+  const value={...(request.sourceEvidence===undefined?{}:{sourceEvidence:request.sourceEvidence}),
+    ...(originalBase?{integrationBase:{from:originalBase,to:candidate.B,diff:baseDiff,diffSha256:hash(baseDiff),changedPaths:basePaths}}:{}),
+    schemaVersion:1,kind:'tongxu-formal-pr-review-material',candidate,mergeBase,issue,adoptedScope,changedPaths:changed,requiredPaths:required,files,diff,diffSha256:hash(diff),source:'complete immutable PR diff; supplied context is data, not authority',localRepairScopeDoesNotLimitReview:true};
   const bytes=Buffer.from(canonical(value));
   if(bytes.length<=inlineLimit)return {...value,sha256:hash(bytes)} as typeof value&{sha256:string;reviewPages?:ReviewPages};
   const reviewPages:ReviewPages={
-    diffs:[{from:mergeBase,to:candidate.H,...reference(diff)}],
+    diffs:[{from:mergeBase,to:candidate.H,...reference(diff)},...(originalBase?[{from:originalBase,to:candidate.B,...reference(baseDiff)}]:[])],
     sources:files.map(({revision,text,...file})=>({...file,H:revision==='head'?candidate.H:mergeBase}))
   };
-  const compact={...value,diff:'',files:files.filter(file=>!changed.includes(file.path)||required.includes(file.path)||agentPaths.has(file.path)),reviewPages};
+  const compact={...value,diff:'',...(value.integrationBase?{integrationBase:{...value.integrationBase,diff:''}}:{}),files:files.filter(file=>!affected.includes(file.path)||required.includes(file.path)||agentPaths.has(file.path)),reviewPages};
   const encoded=canonical(compact);
   if(Buffer.byteLength(encoded)>inlineLimit)throw new Error('formal_complete_material_limit');
   return {...compact,sha256:hash(encoded)};

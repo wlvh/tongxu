@@ -9,7 +9,7 @@ import {ProjectWorkStore,type ProjectIssue} from './project-work-store.js';
 import type {ProjectChatScope} from './project-chat.js';
 import {QueueStore} from './queue-store.js';
 
-type WorkAssociation={work:FormalProjectWork;version:number;workflowRevision?:string;current:boolean;linked:boolean};
+type WorkAssociation={work:FormalProjectWork;version:number;workflowRevision?:string;current:boolean;linked:boolean;combinations:FormalCombinationBinding[]};
 
 /** Locate the original ordinary work before any formal request exists. A
  * retained task link takes precedence over the original unique Issue/head
@@ -20,8 +20,9 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
  try{drafts=ProjectWorkStore.formalDrafts(configuration,candidate.repository,issue.number,candidate.H);}
  catch(error){throw new Error('formal_delivery_current_work_source_required',{cause:error});}
  const matches:WorkAssociation[]=[];
- for(const {account,repositoryId,nodeId,draft} of drafts)for(const version of [draft,...draft.prior??[]]){
-  const candidateHead=version.delivery?.H===candidate.H;
+ for(const {account,repositoryId,nodeId,draft,combinations} of drafts)for(const version of [draft,...draft.prior??[]]){
+  const refs=combinations.filter(binding=>binding.version===version.version);
+  const candidateHead=version.delivery?.H===candidate.H||refs.length>0;
   if(!version.catalog||!version.source){
    if(candidateHead)throw new Error('formal_original_project_work_changed');
    continue;
@@ -49,7 +50,7 @@ export function ordinaryFormalWork(configuration:FixedDeliveryFile,candidate:For
   if(workflowRevision!==version.preparation?.workflowPrompt?.revision)throw new Error('formal_original_project_work_changed');
   const current=version===draft&&!draft.stopRequested&&!original.stopped&&version.delivery?.status==='received'&&
     (linked?exact.length>0:!links.some(link=>link.H===candidate.H));
-  matches.push({work:{id:draft.id,account,repository:repositoryId,nodeId,target},version:version.version,workflowRevision,current,linked});
+  matches.push({work:{id:draft.id,account,repository:repositoryId,nodeId,target},version:version.version,workflowRevision,current,linked,combinations:refs});
  }
  const linked=matches.filter(match=>match.linked),selected=linked.length?linked:matches;
  const current=selected.filter(match=>match.current);
@@ -63,7 +64,8 @@ export function assertOrdinaryFormalWork(ordinary:WorkAssociation|null,request?:
  const binding=request?.projectCombination,criteria=formalWorkCriteria(binding);
  if(!request||request.workflowReview?.correctness.revision!==ordinary.workflowRevision||
     canonical(request.projectWork)!==canonical(ordinary.work)||binding?.workId!==ordinary.work.id||binding.version!==ordinary.version||
-    !criteria||request.projectWorkTest?.testPlanSha256!==criteria.testPlanSha256||!ordinary.current&&!request.previousOperation)
+    !criteria||request.projectWorkTest?.testPlanSha256!==criteria.testPlanSha256||!ordinary.current&&!request.previousOperation||
+    ordinary.combinations.length>0&&!ordinary.combinations.some(ref=>canonical(ref)===canonical(binding)))
   throw new Error('formal_delivery_review_required');
 }
 

@@ -48,7 +48,7 @@ import {docker, implementationProject, readonlyImplementationFixture, waitForTes
 type CorrectionBoundary='billing-read'|'after-registration'|'failure-after-registration'|'workspace-after-registration'|'revoke-after-registration'|
   'cold-stopped-pass'|'cold-stopped-fail';
 type PublishedRecovery='correction'|'first-input'|'revoked';
-type CombinationRecovery='authority'|'receipt-pass'|'receipt-fail'|'local-review'|
+type CombinationRecovery='authority'|'receipt-pass'|'receipt-fail'|'local-review'|'formal-currentness'|
   'stop-before-start'|'revoke-before-start'|'stop-at-start'|'revoke-at-start';
 function changeCombinationAuthority(change:{workRoot:string;store:string;id:string;account:unknown;repository:unknown;
     kind:'stop'|'revoke';authorization:string}){
@@ -1255,6 +1255,106 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    await wait(id,'delivered');
    const delivered=await detail(),workHead=delivered.draft.delivery.H;
    assert.ok(workHead&&delivered.execution.reports[0].tests.passed);
+   if(combinationRecovery==='formal-currentness'){
+     const {FormalReviews}=await import('../../src/formal-review-store.js');
+     const {receive}=await import('../merge/formal-delivery-fixture.js');
+     const author=['-c','user.name=fixture','-c','user.email=fixture@local'];
+     const refreshBase=async()=>{
+       const B=await git(f.objects,['rev-parse','HEAD']);
+       repository.defaultBranchRef={name:'fixture',target:{oid:B}};
+       await get('/api/github/projects');return B;
+     };
+     const openFormal=async(candidateH:string,B:string,workspace:string)=>{
+       const formal=await formalFixture(t,'pass',false,false,{workspace,H:candidateH,B,issue:delivered.draft.issue});
+       const plan=JSON.parse(await readFile(planPath,'utf8'));
+       plan.sources=formal.sources.map(source=>({...source,title:'Exact integration review fixture'}));
+       plan.formalReview={path:formal.catalog,sha256:hash(await readFile(formal.catalog))};
+       await writeFile(planPath,canonical(plan));await app.close();
+       app=await startWorkbench(planPath,undefined,{...dependencies,formalSourceReader:async()=>formal.live});
+       url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
+       await get('/api/github/projects');
+       return {formal,route:'/api/formal-review/'+formal.entry.id,prepare:()=>post('/api/formal-review/'+formal.entry.id+'/prepare',{requestId:randomUUID()})};
+     };
+     const waitForFormal=async(path:string,operation:string)=>{
+       const report=path.replace('/api/formal-review/','/api/formal-review-report/')+'/'+operation;
+       for(let i=0;i<400;i++){
+         const value=(await get(report)).value;
+         if(!value.controllerActive)return value;
+         await new Promise(resolve=>setTimeout(resolve,50));
+       }
+       return assert.fail('formal integration did not return');
+     };
+     await git(f.objects,[...author,'commit','--allow-empty','-m','Advance base without changing its tree']);
+     const equivalent=await refreshBase(),direct=await openFormal(workHead,equivalent,f.objects);
+     assert.equal((await direct.prepare()).value.error,'project_work_integration_review_evidence_required');
+     const originalTrace=await readFile(f.trace);
+     const previewRoute=route+'/integration-preview';
+     const clean=await post(previewRoute,{H:workHead,B:equivalent,target:'fixture'});
+     assert.equal(clean.value.state,'clean');
+     assert.equal(clean.value.tree,await git(f.objects,['rev-parse',workHead+'^{tree}']));
+     const accepted=await direct.prepare();assert.equal(accepted.status,200,JSON.stringify(accepted.value));
+     const saved=direct.formal.q.formalReviews().state(accepted.value.operation).request;
+     assert.equal(saved.projectCombination.kind,'direct');
+     assert.equal(saved.projectWorkTest.testPlanSha256,delivered.formalCriteria.testPlanSha256);
+     assert.equal(saved.projectCombination.integration.tree,clean.value.tree);
+     assert.deepEqual(await readFile(f.trace),originalTrace);
+     assert.equal((await post(direct.route+'/start',{operation:accepted.value.operation})).status,202);
+     assert.equal((await waitForFormal(direct.route,accepted.value.operation)).phase,'pass');
+
+     await writeFile(join(f.objects,'upstream.md'),'Actual independent base change with an impact on the delivery view.\n');
+     await git(f.objects,['add','--','upstream.md']);await git(f.objects,[...author,'commit','-m','Advance fixture upstream']);
+     const B=await refreshBase(),diverged=await openFormal(workHead,B,f.objects);
+     const work={H:workHead,B,target:'fixture'};
+     const preview=await post(previewRoute,work);assert.equal(preview.value.state,'clean');
+     assert.notEqual(preview.value.tree,clean.value.tree);
+     assert.equal((await diverged.prepare()).value.error,'project_work_integration_review_evidence_required');
+     const unreviewed=await receive(diverged.formal);
+     await assert.rejects(unreviewed.run,/formal_delivery_review_required/);assert.equal(await unreviewed.count(),0);
+     const source=(await detail()).integrationSource;
+     const validated=await post(testRoute,work);assert.equal(validated.value.state,'tested',JSON.stringify(validated.value));
+     const combined=validated.value;
+     const directory=join(config.root,'works',id,'version-1','integration-preview-'+hash(canonical(source)).slice(0,32),'validation');
+     const integrated=await openFormal(combined.H,B,join(directory,'worktree'));
+     const registered=await integrated.prepare();assert.equal(registered.status,200,JSON.stringify(registered.value));
+     const operation=registered.value.operation,review=integrated.formal.q.formalReviews().state(operation).request;
+     assert.equal(review.projectCombination.integration.tree,combined.T);
+     assert.equal(review.projectWorkTest.testPlanSha256,combined.tests.testPlanSha256);
+     assert.match(review.material.integrationBase.diff,/Actual independent base change/);
+     assert.match(review.material.files.find((file:any)=>file.revision==='head'&&file.path==='upstream.md').text,/Actual independent base change/);
+     const receipt=join(directory,'receipt.json'),bytes=await readFile(receipt);
+     let attempted=false;
+     const effect=FormalReviews.prototype.effect;
+     const replaced=t.mock.method(FormalReviews.prototype,'effect',function(this:InstanceType<typeof FormalReviews>,...args:Parameters<typeof effect>){
+       if(args[0]!==operation||args[4]!==true||attempted)return effect.apply(this,args);
+       attempted=true;
+       fsSync.writeFileSync(receipt,'{}');
+       try{return effect.apply(this,args);}finally{fsSync.writeFileSync(receipt,bytes);}
+     });
+     try{
+       assert.equal((await post(integrated.route+'/start',{operation})).status,202);
+       const refused=await waitForFormal(integrated.route,operation);
+       assert.equal(attempted,true);assert.notEqual(refused.phase,'pass');
+       assert.equal((await integrated.formal.calls()).length,0);
+     }finally{replaced.mock.restore();}
+     const positive=await openFormal(combined.H,B,join(directory,'worktree'));
+     const prepared=await positive.prepare();assert.equal(prepared.status,200,JSON.stringify(prepared.value));
+     const positiveId=prepared.value.operation;
+     assert.equal((await post(positive.route+'/start',{operation:positiveId})).status,202);
+     const returned=await waitForFormal(positive.route,positiveId);
+     assert.equal(returned.phase,'pass',JSON.stringify(returned.detail));
+     assert.equal((await positive.formal.calls()).length,2);
+     const observedIssue=correctionIssueEdit;
+     correctionIssueEdit='\nNew requirements need the original work decision.';
+     try{
+       const stale=await get(positive.route.replace('/api/formal-review/','/api/formal-review-report/')+'/'+positiveId);
+       assert.notEqual(stale.value.projectCriteriaStatus,'current');
+       assert.notEqual((await positive.prepare()).status,200);
+     }finally{correctionIssueEdit=observedIssue;}
+     assert.equal(positive.formal.q.formalReviews().state(positiveId).terminal.result.status,'pass');
+     assert.equal(direct.formal.q.formalReviews().state(accepted.value.operation).terminal.result.status,'pass');
+     t.diagnostic(JSON.stringify({originalHead:workHead,equivalent,divergedBase:B,reviewedTree:combined.T,reviewedHead:combined.H,materialRefusalInputs:0}));
+     return;
+   }
    await writeFile(join(f.objects,'upstream.md'),'Independent upstream change.\n');
    await git(f.objects,['add','--','upstream.md']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','Advance fixture upstream']);
    const B=await git(f.objects,['rev-parse','HEAD']);repository.defaultBranchRef.target.oid=B;

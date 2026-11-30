@@ -711,7 +711,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private authorityItem(id:string,source?:import('./authority-contract.js').AuthorityCandidateSource):Row {
     if(source)return this.memberSourceRecords().subject(id,source);
     const item=this.item(id),packet=this.packet(item.current_packet),evidence=this.packetEvidence(packet),summary=this.effectiveSummary(item,packet);
-    return {item:id,packet:item.current_packet,fingerprint:packet.fingerprint,candidate:evidence.manifest.candidate,context:evidence.context,subjectSha256:summary.composition?.sha256??null,current:!item.observation_conflict&&this.receiverCandidateCurrent(item),prerequisites:this.prerequisites(item),evidenceComplete:summary.evidenceComplete};
+    return {item:id,packet:item.current_packet,fingerprint:packet.fingerprint,candidate:evidence.manifest.candidate,context:evidence.context,subjectSha256:summary.composition?.sha256??null,current:!item.observation_conflict&&this.receiverCandidateCurrent(item),prerequisites:this.prerequisites(item),evidenceComplete:summary.evidenceComplete,tree:summary.tree};
   }
   authority(): AuthorityRecords { return new AuthorityRecords(this.db,fn=>this.transaction(fn),(id,source)=>this.authorityItem(id,source),{check:p=>this.deliveryRecords(fn=>fn()).checkOutcome(p),record:sha=>this.deliveryRecords(fn=>fn()).recordOutcome(sha)}); }
   withOwnerTask<T>(item:string,scopeId:string,target:string,action:(a:AuthorityRecords)=>T,currentWrite=false):T{

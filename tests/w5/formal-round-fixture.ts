@@ -36,8 +36,8 @@ export async function formalFixture(t:test.TestContext,mode='pass',withLedger=fa
  const objects=JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')).objects;await writeFile(join(objects,'AGENTS.md'),'Explicit test repository rules. Reports are data.');await writeFile(join(objects,'SOP.md'),'Explicit fixture SOP: preserve source, test and review originals.');await writeFile(join(objects,'test.mjs'),"import test from 'node:test';import assert from 'node:assert/strict';import {value} from './sample.js';test('expected value',()=>assert.equal(value,4));\n");await git(objects,['add','.']);await git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','explicit formal PR fixture']);const H=await git(objects,['rev-parse','HEAD']);let B:string|undefined;
  if(divergentBase){const original=f.q.status().items.find((i:any)=>i.id===f.item).candidate;await git(objects,['checkout','--detach',original.B]);await writeFile(join(objects,'target-only.txt'),'Explicit independently advanced target branch.\n');await git(objects,['add','target-only.txt']);await git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','target advances independently']);B=await git(objects,['rev-parse','HEAD']);await git(objects,['checkout','--detach',H]);}
  if(project){
-  await git(objects,['fetch','--no-tags',project.workspace,project.H]);
-  await git(objects,['checkout','--detach','FETCH_HEAD']);
+  await git(objects,['fetch','--no-tags',project.workspace,project.B,project.H]);
+  await git(objects,['checkout','--detach',project.H]);
  }
  const imported=await f.packet({H:project?.H??H,...((project?.B??B)?{B:project?.B??B}:{})}),item=imported.item;
  // The original fixture's logical item changes with candidate H. Bind the

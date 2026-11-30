@@ -4,13 +4,14 @@ import {DatabaseSync} from 'node:sqlite';
 import {writeFile} from 'node:fs/promises';
 import {lstatSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
-import {privateDirectory} from './snapshot.js';
+import {hash,privateDirectory} from './snapshot.js';
 import {regular,exists} from './repair-workspace.js';
 import {canonical} from './comparison.js';
 import type {ProjectChatScope} from './project-chat.js';
 import type {DockerConfig} from './docker-sandbox.js';
 import type {WorkProposal} from './project-work-contract.js';
 import type {IssueRevisionContext} from './project-issue-review.js';
+import type {FormalCombinationBinding} from './project-work.js';
 import {assertFormalDeliveryFile,type FixedDeliveryFile} from './formal-delivery-context.js';
 type Row=Record<string,any>;
 export type IssueProposalAssociation={proposalId:string;issueId:number;number:number;url:string;authorId:number;createdAt:string;observedBodySha256:string;
@@ -43,6 +44,8 @@ export class ProjectWorkStore{
       CREATE TABLE IF NOT EXISTS issue_proposal_publications(project TEXT NOT NULL,proposal TEXT NOT NULL,started_at TEXT NOT NULL,issue INTEGER,source TEXT,PRIMARY KEY(project,proposal),UNIQUE(project,issue));
       CREATE TABLE IF NOT EXISTS issue_revision_pending(project TEXT NOT NULL,issue INTEGER NOT NULL,work TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(project,issue));
       CREATE TABLE IF NOT EXISTS drafts(id TEXT PRIMARY KEY,project TEXT NOT NULL,issue INTEGER NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS integration_refs(sha256 TEXT PRIMARY KEY,work TEXT NOT NULL REFERENCES drafts(id),head TEXT NOT NULL,body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS integration_ref_head ON integration_refs(head,work);
       CREATE INDEX IF NOT EXISTS project_work_drafts ON drafts(project,issue);`);
     const issueColumns=db.prepare('PRAGMA table_info(issue_proposals)').all();
     if(!issueColumns.some(column=>column.name==='head'))db.exec('ALTER TABLE issue_proposals ADD COLUMN head TEXT');
@@ -64,15 +67,30 @@ export class ProjectWorkStore{
       throw new Error('formal_delivery_current_work_source_required');
     const db=new DatabaseSync(path,{readOnly:true});
     try{
-      const rows=db.prepare(`SELECT project,body FROM drafts WHERE json_extract(project,'$[3]')=?
+      const canReadRefs=!!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_refs'").get();
+      const rows=db.prepare(`SELECT id,project,body FROM drafts WHERE json_extract(project,'$[3]')=?
         AND (issue=? OR json_extract(body,'$.delivery.H')=? OR EXISTS
-          (SELECT 1 FROM json_each(json_extract(body,'$.prior')) w WHERE json_extract(w.value,'$.delivery.H')=?))`)
-        .all(repository.toLowerCase(),issue,head,head);
-      return rows.map(({project,body})=>{
+          (SELECT 1 FROM json_each(json_extract(body,'$.prior')) w WHERE json_extract(w.value,'$.delivery.H')=?)
+          ${canReadRefs?'OR id IN (SELECT work FROM integration_refs WHERE head=?)':''})`)
+        .all(repository.toLowerCase(),issue,head,head,...(canReadRefs?[head]:[]));
+      return rows.map(({id,project,body})=>{
         const [account,repositoryId,nodeId]=JSON.parse(project as string);
-        return {account,repositoryId,nodeId,draft:JSON.parse(body as string) as ProjectWorkDraft};
+        const combinations=canReadRefs?db.prepare('SELECT body,sha256 FROM integration_refs WHERE work=? AND head=?').all(id as string,head)
+          .map(row=>{
+            if(hash(row.body as string)!==row.sha256)throw new Error('formal_original_project_work_changed');
+            return JSON.parse(row.body as string) as FormalCombinationBinding;
+          }):[];
+        return {account,repositoryId,nodeId,draft:JSON.parse(body as string) as ProjectWorkDraft,combinations};
       });
     }finally{db.close();}
+  }
+  registerIntegration(scope:ProjectChatScope,binding:FormalCombinationBinding){
+    const d=this.get(scope,binding.workId),body=canonical(binding);
+    if(!binding.integration||d.version!==binding.version||d.stopRequested||d.delivery?.status!=='received'||
+       d.delivery.H!==binding.source.H||d.issue.bodySha256!==binding.issueBodySha256)
+      throw new Error('formal_original_project_work_changed');
+    // These references locate the original receipts. They do not constitute a validation result.
+    this.db.prepare('INSERT OR IGNORE INTO integration_refs VALUES (?,?,?,?)').run(hash(body),d.id,binding.H,body);
   }
   deliveryCheckpoint(scope:ProjectChatScope,id:string){
     const project=workProjectKey(scope),read=(db:DatabaseSync)=>

@@ -1,4 +1,5 @@
 import {mkdir,readdir,writeFile} from 'node:fs/promises';
+import {lstatSync,readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
@@ -15,6 +16,24 @@ import type {DockerStartGate} from './docker-sandbox.js';
 export type WorkIntegrationCriteria={requestId:string;testPlanSha256:string;requirements:{goal:string;acceptance:string[];requirementSha256:string}};
 export type WorkIntegrationPreviewInput={repository:string;target:string;H0:string;H:string;B:string;criteria?:WorkIntegrationCriteria};
 type IntegrationPlan={workspace:string;candidate:ProjectContract['sourceCandidate'];project:ProjectContract};
+
+// Capture the original requests, receipts and tool output around their full
+// read. The final transport gate can then detect replacements synchronously.
+export function integrationOriginals(directory:string,validated:boolean){
+  const changed=()=>new Error('project_work_integration_review_evidence_changed');
+  const read=(path:string,files:readonly string[]|null=null,depth=0):unknown=>{
+    if(depth>20)throw changed();
+    const stat=lstatSync(path,{bigint:true,throwIfNoEntry:false});
+    if(!stat)return null;
+    if(stat.isFile()&&stat.nlink===1n)return [stat.ino,stat.dev,stat.size,stat.mtimeNs,stat.ctimeNs].map(String);
+    if(!stat.isDirectory())throw changed();
+    const names=files??readdirSync(path).sort().filter(name=>!['worktree','candidate-checkout','work','.git'].includes(name));
+    return [stat.ino.toString(),stat.dev.toString(),...names.map(name=>[name,read(join(path,name),null,depth+1)])];
+  };
+  const names=['request.json','merge',...(validated?['validation']:[])];
+  const original=canonical(read(directory,names));
+  return ()=>{if(canonical(read(directory,names))!==original)throw changed();};
+}
 
 const candidateStep=(directory:string,input:WorkIntegrationPreviewInput,tree:string):GitStep=>({
   cwd:join(directory,'objects.git'),args:['hash-object','-t','commit','-w','--stdin'],

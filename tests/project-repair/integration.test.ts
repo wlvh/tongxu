@@ -506,6 +506,7 @@ test('ordinary Issue double review resumes a proven zero-input attempt after col
 test('ordinary Issue double review reads a sent first seat without sending either seat again',t=>firstUseProjectWork(t,'review-recovery-sent'));
 test('ordinary supplement double review retries zero inputs then revises the same receipt from both original reports',t=>firstUseProjectWork(t,'supplement-review-revision'));
 test('ordinary local combination review retries only the proven unsent attempt',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'local-review'));
+test('ordinary formal review requires the actual integration tree and refuses a changed receipt at transport',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'formal-currentness'));
 for(const fault of ['shared-interface-fail','shared-interface-pass'])
  test('ordinary shared report interface uses one decision and executes the exact joint candidate '+fault,t=>firstUseProjectWork(t,fault));
 test('normal sourced project preparation implements and tests a new-file-only proposal',t=>firstUseProjectWork(t,'project-new-file'));

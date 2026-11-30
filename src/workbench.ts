@@ -623,7 +623,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
                 result.formalCriteria?formal.resolveWork(result.draft.issue,delivery!.H,result.formalCriteria,links):{match:null,problem:'project_work_formal_test_evidence_required'},
                 combination?.state==='tested'&&result.formalCriteria?formal.forWork(result.draft.issue,combination.H,result.formalCriteria):null
               ]);
-              return {work:direct.match,linkedPRs,problem:direct.problem,
+              const applicable=direct.match&&await work.formalReviewBinding(result,direct.match.candidate);
+              return {work:applicable?direct.match:null,linkedPRs,
+                problem:direct.match&&!applicable?'project_work_integration_review_evidence_required':direct.problem,
                 combined:combination?.state==='tested'&&combined?.candidate.B===combination.B&&combined.candidate.target===combination.target?combined:null};
             };
             const reviews=result.resultStatus.current?await formalWork().catch(()=>({work:null,combined:null,linkedPRs:[],problem:'project_work_formal_source_unavailable'})):null;
@@ -821,7 +823,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               throw new Error('formal_original_project_work_changed');
             const project=await openProjectWork(),work=await project.detail(selection,id);
             const workflowRevision=work.draft.preparation?.workflowPrompt?.revision;
-            const projectCombination=project.formalReviewBinding(work,candidate);
+            const projectCombination=await project.formalReviewBinding(work,candidate);
+            if(!projectCombination&&work.draft.delivery?.H===H&&work.draft.preparation?.H!==B)
+              throw new Error('project_work_integration_review_evidence_required');
             const links=projectCombination?.kind==='direct'?await project.formalCandidateLinks(selection,work):[];
             const found=projectCombination?await formal.resolveWork(work.draft.issue,H,projectCombination.criteria,links):null;
             if(found?.problem)throw new Error(found.problem);
