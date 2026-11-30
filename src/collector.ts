@@ -167,19 +167,25 @@ export async function collect(snapshot: Snapshot, transport: Transport, gitReade
     if (before && after && (before.updated_at !== after.updated_at || before.body !== after.body || before.comments !== after.comments)) gap(`${key}_changed_during_collection`);
   }
   const gitCoverage = coverage('git');
+  const gitDisagreements = () => [
+    ...(coverage('files').state === 'complete' && JSON.stringify(files.map(f => f.filename).sort()) !== JSON.stringify([...m.gitFiles].sort()) ? ['git_api_files_differ'] : []),
+    ...(coverage('commits').state === 'complete' && JSON.stringify(commits.map(c => c.sha).sort()) !== JSON.stringify([...m.gitCommits].sort()) ? ['git_api_commits_differ'] : [])
+  ];
   try {
-    if (!m.gitComplete) {
+    // Old rounds may have saved a shallow inventory as complete despite a mismatch.
+    if (!m.gitComplete || gitDisagreements().length) {
+      m.gitComplete = false;
       const result = await gitReader(m.candidate, join(snapshot.directory, `git-cache-${randomUUID()}`));
       m.candidate.mergeBase = result.mergeBase;
       m.gitFiles = result.files;
       m.gitCommits = result.commits;
       await snapshot.artifact(result.patch, { kind: 'git_patch', round: round.number, retrievedAt: now(), provenance: 'fixed_git_objects' }, 'patch');
       await snapshot.artifact(JSON.stringify({ H: m.candidate.H, B: m.candidate.B, mergeBase: result.mergeBase, files: result.files, commits: result.commits }), { kind: 'git_inventory', round: round.number, retrievedAt: now(), provenance: 'fixed_git_objects' }, 'git-json');
-      m.gitComplete = true;
     }
-    Object.assign(gitCoverage, { state: 'complete', pages: 1, records: m.gitFiles.length, ids: m.gitFiles, nextPage: null, termination: 'fixed_objects' });
-    if (coverage('files').state === 'complete' && JSON.stringify(files.map(f => f.filename).sort()) !== JSON.stringify([...m.gitFiles].sort())) gap('git_api_files_differ');
-    if (coverage('commits').state === 'complete' && JSON.stringify(commits.map(c => c.sha).sort()) !== JSON.stringify([...m.gitCommits].sort())) gap('git_api_commits_differ');
+    const disagreements = gitDisagreements();
+    m.gitComplete = !disagreements.length;
+    Object.assign(gitCoverage, { state: m.gitComplete ? 'complete' : 'partial', pages: 1, records: m.gitFiles.length, ids: m.gitFiles, nextPage: null, termination: m.gitComplete ? 'fixed_objects' : 'fixed_objects_api_differ' });
+    disagreements.forEach(gap);
   } catch { gitCoverage.errors.push('fixed_git_objects_unavailable'); gitCoverage.termination = 'failed'; gap('git_incomplete'); }
   await snapshot.save();
   const end = await single(`${prefix}/pulls/${m.pr}`, 'pr_verify');

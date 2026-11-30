@@ -196,6 +196,12 @@ test('missing fixed objects and Git/API differences are separate gaps', async t 
   assert.ok(s.manifest.rounds[0]!.gaps.includes('git_incomplete'));
   assert.equal(await collect(s, f, async () => ({ mergeBase: M, patch: Buffer.from('x'), files: ['different'], commits: [H] })), 2);
   assert.ok(s.manifest.rounds[1]!.gaps.includes('git_api_files_differ'));
+  const previous = s.manifest.artifacts.find(a => a.kind === 'git_inventory')!;
+  const original = await readFile(join(s.directory, previous.path));
+  assert.equal(await collect(s, f, git), 0);
+  assert.deepEqual(await readFile(join(s.directory, previous.path)), original);
+  assert.equal(s.manifest.rounds[1]!.coverage.git!.state, 'partial');
+  assert.equal(s.manifest.rounds[2]!.coverage.git!.state, 'complete');
 });
 
 test('new outputs refuse overwrite, repository paths and symlink parents', async t => {
