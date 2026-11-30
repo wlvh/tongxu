@@ -15,7 +15,8 @@ import type {W2ExecutionIntent} from './w2-execution-contract.js';
 
 const exec = promisify(execFile);
 type Tool = { id: string; argv: string[]; timeoutMs: number; expectedSampleIds?: string[]; writableOutputs?: string[] };
-type Plan = { schemaVersion: 1 | 2; tools: Tool[]; dependencyDirectory?: string; judgmentRefs?: string[]; executor?: DockerConfig };
+type Plan = { schemaVersion: 1 | 2; tools: Tool[]; dependencyDirectory?: string; judgmentRefs?: string[]; executor?: DockerConfig;
+  compositionCoverage?: {scopeBodySha256:string} };
 type Blob = { path: string; sha256: string; bytes: number };
 type Input = { candidate: Candidate; manifestHash: string; sourceGaps: string[]; manifest: Blob };
 type ToolResult = { id: string; argv: string[]; status: string; startedAt: string; finishedAt?: string; pid?: number; processGroup?: number; exitCode?: number | null; signal?: string | null; durationMs?: number; stdout?: Blob; stderr?: Blob; sandbox?: Blob; dockerExecutionDirectory?: string; inputUnchanged?: boolean; dependencyHash?: string | null; dependenciesUnchanged?: boolean; sampleSet?: SampleSet; result?: Blob; gaps: string[] };
@@ -55,6 +56,10 @@ export function parsePlan(value: unknown): Plan {
     if (t.expectedSampleIds && (!Array.isArray(t.expectedSampleIds) || !t.expectedSampleIds.length || t.expectedSampleIds.some(x => typeof x !== 'string' || !x) || new Set(t.expectedSampleIds).size !== t.expectedSampleIds.length)) throw new Error('invalid_expected_samples');
   }
   if (p.judgmentRefs && (!Array.isArray(p.judgmentRefs) || p.judgmentRefs.some(r => typeof r !== 'string'))) throw new Error('invalid_judgment_refs');
+  if(p.compositionCoverage!==undefined&&(!p.compositionCoverage||Object.keys(p.compositionCoverage).join()!=='scopeBodySha256'||
+     typeof p.compositionCoverage.scopeBodySha256!=='string'||!/^[a-f0-9]{64}$/.test(p.compositionCoverage.scopeBodySha256)||
+     p.schemaVersion!==2||!p.tools.some(t=>t.expectedSampleIds)))
+    throw new Error('invalid_composition_coverage');
   if (p.schemaVersion === 2) p.executor = parseDockerConfig(p.executor);
   else if (p.executor !== undefined) throw new Error('docker_requires_plan_v2');
   return p;

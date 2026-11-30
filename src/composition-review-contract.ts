@@ -1,7 +1,7 @@
 import {resolve} from 'node:path';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
-import {canonical} from './comparison.js';
+import {canonical,type SampleSet} from './comparison.js';
 import type {Composition} from './composition.js';
 import type {CompositionGitOriginal} from './composition-git.js';
 import {shaPattern} from './contract.js';
@@ -21,7 +21,8 @@ export type CompositionReviewPlan={schemaVersion:1;kind:'tongxu-ordered-composit
 export type CompositionReviewBasis={item:string;packet:number;fingerprint:string;composition:Composition;git:CompositionGitOriginal;
   context:QueueContext;scope:string;verification:{planSha256:string;dependencySha256:string|null;runtime:Record<string,string>;
     registeredTools:Array<{id:string;argv:string[];timeoutMs:number;expectedSampleIds?:string[]}>;
-    stages:Array<{index:number;tools:Array<{id:string;exitCode:number;stdoutSha256:string;stderrSha256:string;sandboxSha256:string}>}>};
+    stages:Array<{index:number;tools:Array<{id:string;exitCode:number;stdoutSha256:string;stderrSha256:string;sandboxSha256:string;
+      structured?:{sha256:string;observations:SampleSet}}>}>};
   sources:Array<{index:number;store:string;item:string;packet:number;materialSha256:string;profile:EventProfile;
     issue:{number:number;bodySha256:string}|null;knownPublished:Array<{id:number;bodySha256:string}>}>};
 export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:string;sourceSha256:string;material:ReviewMaterial;

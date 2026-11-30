@@ -951,8 +951,12 @@ export class FormalReviewControls{
    }
    const scopeAuthority=q.authority().forScope(current.context.scope.id,{item:selected.id,target:live.candidate.target}),adoption=scopeAuthority.currentAdoption;if(!adoption)throw new Error('formal_adopted_scope_required');const adopted=q.authority().inspectRecordedDecision(adoption),adoptedScope={adoption,proposal:adopted.proposal,source:adopted.source.sourceUrl},candidate={...live.candidate,requirementsSha256:hash(canonical({issue:live.issue,adoptedScope}))},configBytes=await regular(entry.config.path),config=JSON.parse(configBytes.toString());if(hash(configBytes)!==entry.config.sha256||!['fixture','native_capture',undefined].includes(config.executionKind)||!Number.isSafeInteger(config.timeoutMs)||config.timeoutMs<1000||config.timeoutMs>900000)throw new Error('formal_executor_configuration_invalid');
    let sourceEvidence=live.evidence;
+   if(sourceEvidence&&typeof sourceEvidence==='object'&&'compositionCoverage' in sourceEvidence){
+    const {compositionCoverage:_supplied,...observed}=sourceEvidence;
+    sourceEvidence=observed;
+   }
    if(supplementVerification&&adoptedSupplements.length){
-    sourceEvidence={...(live.evidence as Row),adoptedProjectSupplements:adoptedSupplements,
+    sourceEvidence={...(sourceEvidence as Row),adoptedProjectSupplements:adoptedSupplements,
       supplementTests:{candidate:fixed.H1,tests:supplementVerification.tests,binding:supplementVerification.binding}};
    }
    if(projectWorkVerification)sourceEvidence={...(sourceEvidence as Row),
@@ -962,6 +966,10 @@ export class FormalReviewControls{
    const integration=projectCombination?.integration;
    if(integration)sourceEvidence={...(sourceEvidence as Row),projectIntegration:{H:projectCombination.H,...integration}};
    if(projectCombination?.shared)sourceEvidence={...(sourceEvidence as Row),projectSharedSupplement:sharedCombinationEvidence(projectCombination.shared)};
+   if(dual&&!projectCombination&&adopted.proposal.kind==='adopt_scope'){
+    const coverage=q.memberCompositionObservations(selected.id,current.packet,entry.repair.testPlanSha256,adopted.proposal.body);
+    if(coverage&&Buffer.byteLength(canonical(coverage))<=128*1024)sourceEvidence={...(sourceEvidence as Row),compositionCoverage:coverage};
+   }
    const policies={reviewer:(await regular(config.prompts.reviewer)).toString(),fact:(await regular(config.prompts.fact)).toString(),impact:(await regular(config.prompts.impact)).toString()},prompts=await assemblePromptSet(policies,{reviewer:'reviewer',fact:'verifier_fact',impact:'verifier_impact'}),objects=fixed?.workspace??entry.objects;
    const material=await formalReviewMaterial({objects,candidate,issue:live.issue,adoptedScope,requiredPaths:entry.requiredPaths,
      contextPaths:[...new Set([...entry.contextPaths,...entry.repair.materialPaths])],

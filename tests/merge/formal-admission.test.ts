@@ -8,8 +8,10 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
+import type {ScopeBody} from '../../src/authority-contract.js';
 import {canonical} from '../../src/comparison.js';
 import type {CompositionReviewPlan} from '../../src/composition-review-contract.js';
+import {compositionGitProof,compositionPrefixes} from '../../src/composition-git.js';
 import {firstCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews} from '../../src/formal-review-store.js';
@@ -706,19 +708,39 @@ for(const split of [false,true])test('a reviewed member cannot authorize recepti
   assert.equal(f.q.status().claims.length,0);
 });
 
-async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'separate'|'overwrite'|'disjoint'|'disjoint-config'='stacked',groupSources=false){
+async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'separate'|'overwrite'|'disjoint'|'disjoint-config'|'disjoint-behavior'='stacked',groupSources=false){
   const initial=await formalFixture(t),issueA=initial.live.issue;
+  const structured=change==='disjoint'||change==='disjoint-behavior';
+  const scopedBehavior:ScopeBody|undefined=structured?{
+    goals:['Expose each independent reference through the catalog API.'],
+    nonGoals:['No new mode of operation from combining references.'],
+    preserve:['Existing catalog availability and selected operating mode.'],
+    acceptance:['Read the ordinary catalog API for both references and the operating mode on the original baseline, every member and every tested prefix. Verify their values and observable effects.'],
+    constraints:['Use the registered Docker plan with its fixed client request and declared result cases.']
+  }:undefined;
   let first=initial,objects=initial.entry.objects;
   const git=(...args:string[])=>execFileSync('/usr/bin/git',['-c','core.hooksPath=/dev/null','-C',objects,...args],{encoding:'utf8'});
   const commit=(message:string)=>{
     git('add','--all');git('-c','user.name=fixture','-c','user.email=fixture@local','commit','-m',message);
     return git('rev-parse','HEAD').trim();
   };
-  if(change==='disjoint'||change==='disjoint-config'){
+  if(structured||change==='disjoint-config'){
+    if(structured){
+      await writeFile(join(objects,'sample.js'),`import {existsSync,readFileSync} from 'node:fs';
+export function catalog(){
+  const names=['A notes.txt','B 说明.txt'];
+  const entries=names.map(path=>existsSync(path)?readFileSync(path,'utf8'):null);
+  const mode=${change==='disjoint-behavior'?"entries.every(Boolean)?'enabled':'disabled'":"'disabled'"};
+  return {mode,entries};
+}
+`);
+      commit('define the existing reference catalog behavior');
+    }
     const B=git('rev-parse','HEAD').trim();
     await writeFile(join(objects,'A notes.txt'),'First reviewed reference.\n');
     const H=commit('add first independent reference');
-    first=await formalFixture(t,'pass',false,false,{workspace:objects,H,B,issue:issueA});
+    first=await formalFixture(t,'pass',false,false,{workspace:objects,H,B,issue:structured?
+      {...issueA,body:'Expose the first reference through the catalog while preserving the disabled operating mode.'}:issueA,scopeBody:scopedBehavior});
     objects=first.entry.objects;
     git('checkout','--detach',B);
   }
@@ -728,10 +750,10 @@ async function orderedFormalReception(t:TestContext,split:boolean,change:'stacke
     for(const name of ['AGENTS.md','SOP.md','test.mjs'])await writeFile(join(objects,name),git('show',H+':'+name));
   }
   if(change==='overwrite')await writeFile(join(objects,'sample.js'),'export const value=3;\n');
-  if(change==='disjoint')await writeFile(join(objects,'B 说明.txt'),'Second reviewed reference.\n');
+  if(structured)await writeFile(join(objects,'B 说明.txt'),'Second reviewed reference.\n');
   else await writeFile(join(objects,'second-feature.json'),canonical({enabled:true,source:'sample.js'}));
-  const H2=commit('second reviewed PR'),issue={number:73,body:change==='disjoint'?'Include the second reference without enabling a feature.':'Enable the second scoped feature after testing.',url:`https://github.com/${repository}/issues/73`};
-  const secondFixture=await formalFixture(t,'pass',false,false,{workspace:objects,H:H2,B,pr:2,issue,...(split?{}:{mirror:first.q})});
+  const H2=commit('second reviewed PR'),issue={number:73,body:structured?'Expose the second reference through the catalog while preserving the disabled operating mode.':'Enable the second scoped feature after testing.',url:`https://github.com/${repository}/issues/73`};
+  const secondFixture=await formalFixture(t,'pass',false,false,{workspace:objects,H:H2,B,pr:2,issue,scopeBody:scopedBehavior,...(split?{}:{mirror:first.q})});
   const second:Fixture={...secondFixture,q:split?secondFixture.q:first.q,store:split?secondFixture.store:first.store,
     owner:split?secondFixture.owner:first.owner,entry:{...secondFixture.entry,id:'formal-second',source:'second-pr',
       authorization:split?secondFixture.entry.authorization:first.entry.authorization},
@@ -753,10 +775,39 @@ async function orderedFormalReception(t:TestContext,split:boolean,change:'stacke
       related:{[`repos/${repository}/issues/${issue.number}`]:{number:issue.number,body:issue.body,html_url:issue.url}}});
     second.q.events().configure(Buffer.from(canonical(remoteB.profile)));
   }
+  const snapshots=[join(first.root,'snapshot-2'),join(second.root,'snapshot-2')];
+  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+  const tests=join(first.root,'ordered-formal-tests.json');
+  const commonCheck="const fs=require('node:fs'),assert=require('node:assert');if(fs.existsSync('second-feature.json')) assert.equal(JSON.parse(fs.readFileSync('second-feature.json')).enabled,true); for(const [file,text] of [['A notes.txt','First reviewed reference.\\n'],['B 说明.txt','Second reviewed reference.\\n']]) if(fs.existsSync(file)){assert.equal(fs.readFileSync(file,'utf8'),text);console.log(file)}";
+  const catalogCheck=`const fs=require('node:fs');
+import('./sample.js').then(({catalog})=>{
+  const {mode,entries}=catalog();
+  console.log('runtime='+mode);
+  const samples=[['operating-mode',mode],['first-reference',entries[0]],['second-reference',entries[1]]]
+    .map(([id,content])=>({id,content,status:'ok',identity:id,source:'catalog()',sideEffects:[]}));
+  fs.writeFileSync(process.env.TONGXU_RESULT_FILE,JSON.stringify({samples}));
+}).catch(error=>{console.error(error);process.exitCode=1;});`;
+  const registered=canonical({schemaVersion:2,executor,tools:[{id:'registered-combination-check',
+    argv:[executor.node,'-e',structured?catalogCheck:commonCheck],timeoutMs:15000,
+    ...(structured?{expectedSampleIds:['operating-mode','first-reference','second-reference']}: {})}],
+    ...(structured?{compositionCoverage:{scopeBodySha256:first.owner.request.scopeBodySha256}}:{})});
+  await writeFile(tests,registered);
+  const standalone=structured?await Promise.all([first,second].map(async (member,index)=>{
+    const output=join(member.root,'reviewed-standalone-verification'),snapshot=snapshots[index]!;
+    const result=await verify({snapshots:[snapshot],objects,output,plan:tests});
+    assert.equal(result.exit,0,JSON.stringify(result.report.gaps));
+    const packet=await readPacket(snapshot,output,join(member.root,'context-2.json'));
+    assert.equal(packet.summary.evidenceComplete,true,JSON.stringify(packet.summary.gaps));
+    const imported=member.q.import(packet);
+    assert.equal(imported.item,member.item);
+    assert.equal(member.q.formalReviews().currentSource(member.item).packet,imported.packet);
+    member.entry.repair={...member.entry.repair,testPlan:tests,testPlanSha256:hash(registered)};
+    return {packet,report:result.report,output};
+  })):[];
   const reviewA=await dualReview(t,first,{reportTexts:reports[0]!,registeredSource:!!remote}),
     reviewB=await dualReview(t,second,{reportTexts:reports[1]!,registeredSource:!!remoteB});
   assert.deepEqual([reviewA.phase,reviewB.phase],['pass','pass']);
-  const delivery=split?await formalFixture(t,'pass',false,false,{workspace:objects,H:H2,B,pr:2,issue}):first;
+  const delivery=split?await formalFixture(t,'pass',false,false,{workspace:objects,H:H2,B,pr:2,issue,scopeBody:scopedBehavior}):first;
   const scope=delivery.q.formalReviews().currentSource(delivery.item).context;
   const sources=[...first.sources,...second.sources,...(split?[{id:'delivery',store:delivery.store,item:delivery.item}]:[])]
     .map(source=>({...source,title:source.id}));
@@ -769,12 +820,8 @@ async function orderedFormalReception(t:TestContext,split:boolean,change:'stacke
   const app=await startWorkbench(plan,undefined,{formalSourceReader:async entry=>entry.id===first.entry.id?first.live:second.live});
   await app.close();
 
-  const snapshots=[join(first.root,'snapshot-2'),join(second.root,'snapshot-2')];
-  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
-  const tests=join(delivery.root,'ordered-formal-tests.json'),context=join(delivery.root,'ordered-formal-context.json');
+  const context=join(delivery.root,'ordered-formal-context.json');
   await writeFile(context,canonical(scope));
-  await writeFile(tests,canonical({schemaVersion:2,executor,tools:[{id:'registered-combination-check',
-    argv:[executor.node,'-e',"const fs=require('node:fs'),assert=require('node:assert');if(fs.existsSync('second-feature.json')) assert.equal(JSON.parse(fs.readFileSync('second-feature.json')).enabled,true); for(const [file,text] of [['A notes.txt','First reviewed reference.\\n'],['B 说明.txt','Second reviewed reference.\\n']]) if(fs.existsSync(file)){assert.equal(fs.readFileSync(file,'utf8'),text);console.log(file)}"],timeoutMs:15000}]}));
   const makeComposition=async(label:string,ordered:string[],verificationPlan=tests)=>{
     const verification=join(delivery.root,label+'-verification');
     const run=await verify({snapshots:ordered,objects,output:verification,plan:verificationPlan});
@@ -803,37 +850,56 @@ async function orderedFormalReception(t:TestContext,split:boolean,change:'stacke
     execFileSync('/usr/bin/git',['-C',secondFixture.entry.objects,'fetch','--no-tags',objects,newer]);
     return secondFixture.packet({pr:2,H:newer,B,sourceAt:new Date().toISOString(),...(split?{}:{mirror:first.q})});
   };
-  return {first,second,delivery,reviewA,reviewB,reports,snapshots,makeComposition,advanceSecond,git,H2,remote,remoteB,originalBody,tests};
+  return {first,second,delivery,reviewA,reviewB,reports,snapshots,makeComposition,advanceSecond,git,H2,remote,remoteB,originalBody,tests,standalone};
 }
 
 const realCompositionDocker={skip:!process.env.TONGXU_TEST_DOCKER_CONFIG,timeout:240000};
-for(const split of [false,true])test('exact disjoint Git changes reach independent reception in '+(split?'split queues':'one queue'),realCompositionDocker,async t=>{
+for(const split of [false,true])test('registered scoped reference behavior reaches independent composition reception in '+(split?'split queues':'one queue'),realCompositionDocker,async t=>{
   const f=await orderedFormalReception(t,split,'disjoint'),group=await f.makeComposition('disjoint',f.snapshots);
   assert.notEqual(group.composition.subject.testedTree,f.git('rev-parse',f.H2+'^{tree}').trim());
   const result=await group.run(),state=f.delivery.q.receiverState(result.operation),wire=JSON.parse(state.input.toString());
   assert.deepEqual(await readFile(join(state.receiver.directory,'claude','stdin.ndjson')),state.input);
   const {reference,reports}=wire.data.formalCompositionReview,gitProof=reference.git;
-  assert.equal(gitProof.reuse,'disjoint-text-additions');
+  assert.equal(gitProof.reuse,'independent-deltas');
   assert.equal(gitProof.verificationSha256,group.packet.reportHash);
   assert.equal(gitProof.subjectSha256,group.composition.sha256);
   assert.equal(gitProof.prefixes.at(-1).head,group.composition.subject.testedHead);
   assert.equal(gitProof.prefixes.at(-1).tree,group.composition.subject.testedTree);
   assert.ok(gitProof.members.every((member:any)=>member.reviewedDeltaSha256===member.appliedDeltaSha256));
-  const final=group.report.stages.at(-1)!.tools[0]!.stdout!;
-  assert.equal((await readFile(join(group.verification,final.path))).toString(),'A notes.txt\nB 说明.txt\n');
+  assert.equal(reference.coverage.planSha256,group.report.planHash);
+  assert.equal(reference.coverage.scopeBodySha256,f.first.owner.request.scopeBodySha256);
+  assert.equal(reference.coverage.verificationSha256,group.packet.reportHash);
+  assert.deepEqual(reference.coverage.memberVerificationSha256,f.standalone.map(member=>member.packet.reportHash));
+  assert.equal(reference.coverage.prefixObservationsSha256.length,3);
+  const bindingSha256=reference.coverage.planSha256;
+  for(const [member,review] of [[f.first,f.reviewA],[f.second,f.reviewB]] as const){
+    const original=member.q.formalReviews().state(review.operation).request.material.sourceEvidence.compositionCoverage;
+    assert.equal(original.planSha256,bindingSha256);
+    assert.deepEqual(original.registeredCases[0].expectedSampleIds,['operating-mode','first-reference','second-reference']);
+  }
+  assert.deepEqual(group.report.stages.map(stage=>stage.tools[0]!.sampleSet!.samples.map(sample=>sample.content)),
+    [['disabled',null,null],['disabled','First reviewed reference.\n',null],['disabled','First reviewed reference.\n','Second reviewed reference.\n']]);
   assert.deepEqual(reports.map((r:any)=>r.reviews.map((s:any)=>s.report.report)),f.reports);
   assert.equal(result.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
   assert.equal(result.receiver.judgment.consumedFormalComposition,wire.binding.formalCompositionSha256);
   assert.equal(await f.delivery.count(),1);
+  if(!split){
+    const changed=JSON.parse(await readFile(f.tests,'utf8')),unregistered=join(f.delivery.root,'unregistered-same-output.json');
+    changed.tools[0].timeoutMs+=1;
+    await writeFile(unregistered,canonical(changed));
+    const sameBehavior=await f.makeComposition('unregistered-same-output',f.snapshots,unregistered);
+    assert.deepEqual(sameBehavior.report.stages.map(s=>s.tools[0]!.sampleSet),group.report.stages.map(s=>s.tools[0]!.sampleSet));
+    await assert.rejects(sameBehavior.run,/formal_delivery_composition_review_required/);
+    assert.equal(await f.delivery.count(),1);
+  }
 });
 
 test('matching disjoint object deltas that enable a feature still need group review',realCompositionDocker,async t=>{
   const f=await orderedFormalReception(t,false,'disjoint-config'),group=await f.makeComposition('disjoint-config',f.snapshots);
-  const {compositionGitProof,compositionPrefixes}=await import('../../src/composition-git.js');
   const proof=compositionGitProof(join(group.verification,'objects'),group.composition,
     compositionPrefixes(group.composition,group.report.stages as any),group.packet.reportHash);
   assert.ok(proof.members.every(member=>member.reviewedDeltaSha256===member.appliedDeltaSha256));
-  assert.equal(proof.reuse,null);
+  assert.equal(proof.reuse,'independent-deltas');
   await assert.rejects(group.run,/formal_delivery_composition_review_required/);
   assert.equal(await f.delivery.count(),0);
 });
@@ -853,7 +919,7 @@ test('a disjoint Git original unavailable at the final effect prevents all input
 });
 
 async function ownCompositionReviewFixture(t:TestContext,ledger=false){
-  const f=await orderedFormalReception(t,true,'disjoint-config',true),group=await f.makeComposition('formal-group',f.snapshots);
+  const f=await orderedFormalReception(t,true,'disjoint-behavior',true),group=await f.makeComposition('formal-group',f.snapshots);
   const scopeIssue={number:74,body:'Review the integration effects of the separately built scopes on the exact combined tree.',url:`https://github.com/${f.first.live.candidate.repository}/issues/74`};
   for(const remote of [f.remote!,f.remoteB!]){
     const source=await remote.get();
@@ -900,10 +966,19 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false){
   return {f,group,plan,run,modelInputs,refresh,authorize,correctness,impact,resource};
 }
 
-test('the exact local material combination receives both independent formal reports before reception',realCompositionDocker,async t=>{
+test('the reference behavior change waits for both exact group reports before independent reception',realCompositionDocker,async t=>{
   const x=await ownCompositionReviewFixture(t),{f,group,plan}=x;
   assert.notEqual(group.composition.subject.testedHead,f.H2);
+  const proof=compositionGitProof(join(group.verification,'objects'),group.composition,
+    compositionPrefixes(group.composition,group.report.stages as any),group.packet.reportHash);
+  assert.equal(proof.reuse,'independent-deltas');
+  assert.ok(proof.members.every(member=>member.reviewedDeltaSha256===member.appliedDeltaSha256));
+  const mode=(report:typeof group.report)=>report.stages.map(stage=>stage.tools[0]!.sampleSet!.samples.find(sample=>sample.id==='operating-mode')!.content);
+  assert.deepEqual(f.standalone.map(member=>mode(member.report)),[['disabled','disabled'],['disabled','disabled']]);
+  assert.deepEqual(mode(group.report),['disabled','disabled','enabled']);
   await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  assert.deepEqual(await x.modelInputs(),{correctness:0,impact:0,receiver:0});
+  t.diagnostic(JSON.stringify({git:proof.reuse,standalone:f.standalone.map(member=>mode(member.report)),composition:mode(group.report),receiverInputs:0}));
   await assert.rejects(x.run('review'),/formal_composition_review_exact_authority_required/);
   await assert.rejects(x.run('review',{...plan,peer:{...plan.peer,tool:'codex'}}),/formal_composition_review_plan_invalid/);
   const prepared=await x.authorize();
@@ -929,6 +1004,8 @@ test('the exact local material combination receives both independent formal repo
   assert.equal(a[0].material.integration.tree,group.composition.subject.testedTree);
   assert.equal(a[0].material.integration.registeredTests.planSha256,group.report.planHash);
   assert.deepEqual(a[0].material.integration.registeredTests.registeredTools[0].argv,group.report.stages[0]!.tools[0]!.argv);
+  assert.deepEqual(a[0].material.integration.registeredTests.stages.map((s:any)=>s.tools[0].structured),
+    group.report.stages.map(s=>({sha256:s.tools[0]!.result!.sha256,observations:s.tools[0]!.sampleSet!})));
   assert.deepEqual(a[0].material.orderedComposition.subject.members,group.composition.subject.members);
   assert.equal(a[0].material.orderedComposition.git.verificationSha256,group.packet.reportHash);
   assert.equal(a[1].peer.report,x.impact);assert.equal(b[1].peer.report,x.correctness);
@@ -946,6 +1023,9 @@ test('the exact local material combination receives both independent formal repo
   assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
   assert.equal(wire.data.formalCompositionReview.reference.kind,'ordered-composition-review');
   assert.deepEqual(wire.data.formalCompositionReview.reports,[completed.result]);
+  assert.deepEqual(await readFile(join(state.receiver.directory,'claude','stdin.ndjson')),state.input);
+  t.diagnostic(JSON.stringify({head:group.composition.subject.testedHead,tree:group.composition.subject.testedTree,
+    members:group.composition.subject.members.length,reports:completed.result.reviews.map((seat:any)=>seat.reportSha256),receiverInputs:await f.delivery.count()}));
   assert.equal(received.receiver.judgment.consumedFormalComposition,wire.binding.formalCompositionSha256);
 
   const reversed=await f.makeComposition('different-member-order',[...f.snapshots].reverse());

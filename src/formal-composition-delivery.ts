@@ -2,6 +2,7 @@ import {canonical} from './comparison.js';
 import type {FormalDeliveryCheckpoint,FormalDeliveryReference,FormalDeliveryReports,FormalDeliveryReview} from './formal-review-store.js';
 import {requireDeliveryCheckpoint} from './formal-review-store.js';
 import type {CompositionGitOriginal,CompositionGitProof,CompositionPrefix} from './composition-git.js';
+import type {CompositionCoverageReference} from './composition-coverage.js';
 import type {Composition} from './composition.js';
 import type {CompositionReviewRecord,CompositionReviewResult} from './composition-review-contract.js';
 
@@ -12,7 +13,7 @@ type CompositionReference={
   workflowRevision:string;workflowPackageSha256:string;
 };
 export type FormalCompositionReference=CompositionReference & (
-  {kind:'ordered-member-review-reuse';members:Array<{index:number;manifestSha256:string;sourceSha256:string;review:FormalDeliveryReference}>}|
+  {kind:'ordered-member-review-reuse';coverage?:CompositionCoverageReference;members:Array<{index:number;manifestSha256:string;sourceSha256:string;review:FormalDeliveryReference}>}|
   {kind:'ordered-composition-review';review:{workSha256:string;originalsSha256:string;materialSha256:string;sourceSha256:string}});
 type MemberReview={
   composition:FormalCompositionReference;

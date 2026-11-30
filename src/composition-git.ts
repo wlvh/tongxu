@@ -1,7 +1,6 @@
 import {execFileSync} from 'node:child_process';
 import {realpathSync} from 'node:fs';
 import {canonical} from './comparison.js';
-import {safeRelativePath} from './authority-contract.js';
 import type {Composition} from './composition.js';
 import {shaPattern} from './contract.js';
 import {safeEnv} from './repair-workspace.js';
@@ -10,7 +9,8 @@ import {hash} from './snapshot.js';
 export type CompositionPrefix={index:number;inputHead:string;parent:string;head:string;tree:string};
 export type CompositionGitProof={subjectSha256:string;verificationSha256:string;prefixes:CompositionPrefix[];
   members:Array<{tree:string;reviewedDeltaSha256:string;appliedDeltaSha256:string}>;
-  reuse:'exact-reviewed-trees'|'disjoint-text-additions'|null};
+  // Historical text classifications remain readable but have no admission value.
+  reuse:'exact-reviewed-trees'|'independent-deltas'|'disjoint-text-additions'|null};
 export type CompositionGitOriginal={objects:string;proof:CompositionGitProof};
 
 function git(objects:string,args:string[]){
@@ -34,7 +34,7 @@ export function compositionPrefixes(composition:Composition,stages:CompositionPr
   return prefixes;
 }
 
-type ChangedObject={path:Buffer;oldMode:string;newMode:string;after:string};
+type ChangedObject={newMode:string;after:string};
 function changes(objects:string,from:string,to:string){
   const raw=git(objects,['diff-tree','-r','--raw','-z','--no-commit-id','--no-renames','--no-abbrev','--no-ext-diff',
     '--ignore-submodules=none','-O/dev/null',from,to,'--']);
@@ -45,31 +45,15 @@ function changes(objects:string,from:string,to:string){
     if(!fields||end<=separator+1)throw new Error('formal_delivery_composition_git_delta_invalid');
     const path=raw.subarray(separator+1,end),key=path.toString('hex');
     if(rows.has(key))throw new Error('formal_delivery_composition_git_delta_invalid');
-    rows.set(key,{path,oldMode:fields[1]!,newMode:fields[2]!,after:fields[4]!});
+    rows.set(key,{newMode:fields[2]!,after:fields[4]!});
     offset=end+1;
   }
   return {raw,rows};
 }
 
-// A different final tree warrants conservative treatment of newly combined
-// behavior. This case is for added reference documents, not code, executable
-// files, links, build inputs or named policy/activation/contract files.
-function referenceAddition(objects:string,row:ChangedObject){
-  if(row.oldMode!=='000000'||row.newMode!=='100644')return false;
-  let path:string;
-  try{path=new TextDecoder('utf8',{fatal:true,ignoreBOM:true}).decode(row.path);}catch{return false;}
-  if(!safeRelativePath(path))return false;
-  const names=path.toLowerCase().split('/'),file=names.at(-1)!;
-  if(names.some(name=>!name||name.startsWith('.'))||!(/\.txt$/.test(file)||names[0]==='docs'&&/\.md$/.test(file)))return false;
-  if(names.length>1&&(names[0]!=='docs'||names.length!==2))return false;
-  if(/(agent|sop|cmakelists|requirement|constraint|manifest|config|polic|rules?|activat|enabl|deploy|feature|connect|interface|schema|depend|entrypoint|route|include|lock|setup)/.test(file))return false;
-  const contents=git(objects,['cat-file','blob',row.after]);
-  try{return contents.length<=256*1024&&!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(new TextDecoder('utf8',{fatal:true}).decode(contents));}
-  catch{return false;}
-}
-
 /** Read the actual W2 Git objects, including its synthetic commits. NUL
- * separators give a lossless comparison even for paths Git would quote. */
+ * separators give a lossless comparison even for paths Git would quote.
+ * Independent file deltas establish provenance only. */
 export function compositionGitProof(objects:string,composition:Composition,prefixes:CompositionPrefix[],verificationSha256:string):CompositionGitProof{
   const {B,members,testedHead}=composition.subject;
   const revision=(oid:string)=>git(objects,['rev-parse','--verify',oid+'^{tree}']).toString('ascii').trim();
@@ -84,7 +68,7 @@ export function compositionGitProof(objects:string,composition:Composition,prefi
   const proofs=members.map(({candidate,index})=>{
     const {H}=candidate,prefix=prefixes[index+1]!,tree=revision(H),reviewed=changes(objects,B,H),applied=changes(objects,prefix.parent,prefix.head);
     if(tree!==prefix.tree)exact=false;
-    if(disjoint&&(!reviewed.raw.equals(applied.raw)||!reviewed.rows.size||![...reviewed.rows.values()].every(row=>referenceAddition(objects,row))))disjoint=false;
+    if(!reviewed.raw.equals(applied.raw)||!reviewed.rows.size)disjoint=false;
     for(const [key,value] of reviewed.rows){
       if(seen.has(key))disjoint=false;
       seen.add(key);
@@ -94,12 +78,17 @@ export function compositionGitProof(objects:string,composition:Composition,prefi
     return {tree,reviewedDeltaSha256:hash(reviewed.raw),appliedDeltaSha256:hash(applied.raw)};
   });
   const unique=new Set(members.map(member=>member.candidate.pr)).size===members.length;
-  const reuse=unique&&preserved?(exact?'exact-reviewed-trees':disjoint?'disjoint-text-additions':null):null;
+  const reuse=unique&&preserved?(exact?'exact-reviewed-trees':disjoint&&seen.size===final.size?'independent-deltas':null):null;
   return {subjectSha256:composition.sha256,verificationSha256,prefixes,members:proofs,reuse};
+}
+
+export function sameCompositionGit(saved:CompositionGitProof,observed:CompositionGitProof){
+  if(saved.reuse==='exact-reviewed-trees'||saved.reuse==='independent-deltas')return canonical(saved)===canonical(observed);
+  return canonical({...saved,reuse:observed.reuse})===canonical(observed);
 }
 
 export function assertCompositionGit(original:CompositionGitOriginal,composition:Composition){
   const {proof,objects}=original;
-  if(canonical(compositionGitProof(objects,composition,proof.prefixes,proof.verificationSha256))!==canonical(proof))
+  if(!sameCompositionGit(proof,compositionGitProof(objects,composition,proof.prefixes,proof.verificationSha256)))
     throw new Error('formal_delivery_composition_verification_changed');
 }
