@@ -70,17 +70,27 @@ test('published repair planning reads the tested Git successor and retains the o
    const bytes=canonical(config);await writeFile(formal,bytes);return {...published,testPlans:[{path:formal,sha256:hash(bytes)}]};
  };
  const criteria={goal:issue.body,acceptance:['A works'],tools:new Map([['work-acceptance',{requirement:issue.body,acceptance:['A works']}]])};
- const controls={supplementSource:async()=>({ready:true,criteria,root:{issue:issue.number},rootRequest:{issue:{bodySha256:hash(issue.body)}},
-   entry:{id:'A',repository:'fixture/project',projectFiles:true,workRequestId:target.requestId},latest:{result:{status:'completed',H1:H0},plan:{workspace:repo}},request:{workflowPrompt:{},workspaceRequest:original}}),
-   generated:new Map([['A',{}]]),read:async()=>issue,checkEndedRepair:async(_target:unknown,_id:string,_text:string,H:string)=>assert.equal(H,H1)};
- const plan=await IssueImplementationControls.prototype.supplementPlanningInput.call(controls as any,target,id,'late change',ended);
+ let observedIssue=issue;
+ const controls:IssueImplementationControls=Object.assign(Object.create(IssueImplementationControls.prototype),{
+   supplementSource:async()=>({
+     ready:true,criteria,root:{issue:issue.number},rootRequest:{issue:{number:issue.number,bodySha256:hash(issue.body)}},
+     entry:{id:'A',repository:'fixture/project',projectFiles:true,workRequestId:target.requestId},
+     latest:{result:{status:'completed',H1:H0},plan:{workspace:repo}},request:{workflowPrompt:{},workspaceRequest:original}
+   }),
+   generated:new Map([['A',{}]]),
+   read:async(number:number)=>{assert.equal(number,issue.number);return observedIssue;},
+   checkEndedRepair:async(_target:unknown,_id:string,_text:string,H:string)=>assert.equal(H,H1)
+ });
+ const plan=await controls.supplementPlanningInput(target,id,'late change',ended);
  assert.equal(plan.input.requestId,'supplement-'+id);assert.equal(plan.input.H1,H1);
  assert.equal(plan.input.formalBase,hash(canonical(published)));
  assert.deepEqual(plan.previousValidations?.definitions,[{ref:'work-acceptance@'+hash(canonical(oldTest)),requirement:issue.body,acceptance:['A works']}]);
  assert.equal(await git(plan.source.path,['show',plan.source.H+':sample.txt']),'actual formal repair');
  assert.match(plan.issue.body,/Original adopted issue[\s\S]*Verified repair contract[\s\S]*A test remains applicable/);
- await assert.rejects(IssueImplementationControls.prototype.supplementPlanningInput.call(controls as any,target,id,'late change',
+ await assert.rejects(controls.supplementPlanningInput(target,id,'late change',
    {...ended,published:{...published,previousH:'0'.repeat(40)}}),/formal_repair_supplement_current_base_required/);
+ observedIssue={...issue,body:'Changed adopted issue'};
+ await assert.rejects(controls.supplementPlanningInput(target,id,'late change',ended),/implementation_issue_source_changed/);
  const proof=await writePlan({schemaVersion:2,executor,tools:[fixedTest]});
  const amendment={inputSha256:'f'.repeat(64),reviewRun:'a'.repeat(64),validation:{description:'late check',script:'0'},requirement:'late change',acceptance:['late check runs'],replies:[]};
  const merged=JSON.parse(await supplementTestPlan(original,amendment,proof));
