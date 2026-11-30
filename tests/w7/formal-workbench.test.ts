@@ -1980,7 +1980,7 @@ async function publishFixtureRepair(t:test.TestContext,f:Awaited<ReturnType<type
  const {sourceTick}=await import('../../src/event-tick.js');
  const remote=existing??await sourceFixture(t,'fixture/reception');
  if(!existing){
-   const source=(await readFile(remote.profile.ghExecutable,'utf8')).replace('value={number:1,body:s.body','value={id:101,number:1,body:s.body')
+   const source=(await readFile(remote.profile.ghExecutable,'utf8'))
      .replace('comments:s.comments.length','commits:(s.collectionCommits??[]).length,changed_files:(s.collectionFiles??[]).length,comments:s.comments.length');
    await writeFile(remote.profile.ghExecutable,source);remote.profile.ghSha256=hash(source);
    f.q.events().configure(Buffer.from(canonical(remote.profile)));

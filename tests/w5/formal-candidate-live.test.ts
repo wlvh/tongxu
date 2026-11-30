@@ -132,7 +132,6 @@ async function publishedFixture(t:test.TestContext,incompleteItem=false,beforeWo
   const fix=first.result.fix;
   const remote=await sourceFixture(t,'fixture/reception',true);
   const source=(await readFile(remote.profile.ghExecutable,'utf8'))
-    .replace('value={number:1,body:s.body','value={id:101,number:1,body:s.body')
     .replace('comments:s.comments.length','commits:s.collectionCommits.length,changed_files:s.collectionFiles.length,comments:s.comments.length');
   await writeFile(remote.profile.ghExecutable,source);
   remote.profile.ghSha256=hash(source);
