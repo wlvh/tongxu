@@ -26,10 +26,12 @@ export type CompositionReviewBasis={item:string;packet:number;fingerprint:string
   sources:Array<{index:number;store:string;item:string;packet:number;materialSha256:string;profile:EventProfile;
     issue:{number:number;bodySha256:string}|null;knownPublished:Array<{id:number;bodySha256:string}>}>};
 export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:string;sourceSha256:string;material:ReviewMaterial;
-  operation:string;intent:string;directory:string;executionKind:'fixture'|'native_capture';workflowPackageSha256:string;resources:ResourceRequest[]};
+  operation:string;intent:string;directory:string;executionKind:'fixture'|'native_capture';workflowPackageSha256:string;resources:ResourceRequest[];
+  captureStartRequired?:true};
 export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;
   reviews:Array<{company:'OpenAI'|'Moonshot';sessionId:string;report:FormalReview;reportSha256:string}>};
-export type CompositionReviewState={record:CompositionReviewRecord;result:CompositionReviewResult|null;stopped:boolean};
+export type CompositionReviewState={record:CompositionReviewRecord;result:CompositionReviewResult|null;stopped:boolean;holdsTarget:boolean;
+  unstarted?:{at:string;originalsSha256:string|null}};
 
 const absolute=(path:unknown):path is string=>typeof path==='string'&&resolve(path)===path&&!path.includes('\0');
 const text=(value:unknown):value is string=>typeof value==='string'&&value.trim().length>0&&value.length<=256&&!value.includes('\0');

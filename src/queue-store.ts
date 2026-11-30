@@ -228,7 +228,10 @@ export class QueueStore {
           if(original&&canonical(original.result)===canonical(saved.result)){original.assertOriginals();originalsVerified=true;}
         }catch{/* The saved reports stay readable even if the capture cannot be verified. */}
       }
-      if(saved?.stopped)state='stopped';
+      if(saved?.stopped){
+        state='stopped';
+        if(saved.holdsTarget)reason='formal_composition_review_stop_settlement_pending';
+      }
       else if(report&&report.packet!==current)state='historical';
       else if(saved&&!saved.result)state='pending_or_unknown';
       else if(saved?.result&&!saved.result.approved)state='needs_evidence';
@@ -252,7 +255,8 @@ export class QueueStore {
         state=saved?'historical':'waiting';
         reason=error instanceof Error&&/^[a-z_]+$/.test(error.message)?error.message:'formal_delivery_composition_review_required';
       }
-      const status={state,reason,executionKind:saved?.record.executionKind,sourceFreshness:'recorded_only_recheck_before_use' as const};
+      const status={state,reason,executionKind:saved?.record.executionKind,holdsTarget:saved?.holdsTarget??false,
+        sourceFreshness:'recorded_only_recheck_before_use' as const};
       if(!operation)return {...status,packet:current,reports};
       const {record,result}=saved!;
       return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
@@ -602,9 +606,9 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return this.db.isTransaction?read():this.transaction(read);
   }
   compositionReviewState(item:string,packet:number):CompositionReviewState|null{
-    const op=this.db.prepare('SELECT id FROM operations WHERE item=? AND packet=?').get(item,packet) as Row|undefined;
+    const op=this.db.prepare('SELECT * FROM operations WHERE item=? AND packet=?').get(item,packet) as Row|undefined;
     if(!op)return null;
-    const rows=this.db.prepare("SELECT kind,data FROM events WHERE object=? AND kind IN ('composition_review_registered','composition_review_returned','composition_review_stopped') ORDER BY id").all(op.id) as Row[];
+    const rows=this.db.prepare("SELECT kind,data,observed_at FROM events WHERE object=? AND kind IN ('composition_review_registered','composition_review_returned','composition_review_stopped','composition_review_closed_unstarted') ORDER BY id").all(op.id) as Row[];
     const first=rows.find(row=>row.kind==='composition_review_registered');
     if(!first)return null;
     const registration=JSON.parse(first.data),record=JSON.parse(this.blob(registration.sha256).toString()) as CompositionReviewRecord;
@@ -612,7 +616,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(canonical(registration)!==canonical(this.compositionReviewRegistration(record,registration.sha256)))
       throw new Error('formal_composition_review_original_changed');
     const last=rows.find(row=>row.kind==='composition_review_returned');
+    const closed=rows.find(row=>row.kind==='composition_review_closed_unstarted');
+    const operationResult=parse(op,'result');
+    const holdsTarget=op.status==='complete'&&operationResult?.status==='evaluated'&&!operationResult.receiver&&
+      !!this.db.prepare('SELECT 1 FROM claims WHERE target=? AND operation=? AND generation=?').get(op.target,op.id,op.generation);
     return {record,stopped:rows.some(row=>row.kind==='composition_review_stopped'),
+      holdsTarget,...(closed?{unstarted:{at:closed.observed_at,originalsSha256:JSON.parse(closed.data).originalsSha256}}:{}),
       result:last?JSON.parse(this.blob(JSON.parse(last.data).sha256).toString()) as CompositionReviewResult:null};
   }
   private compositionReviewRegistration(record:CompositionReviewRecord,sha256:string){
@@ -667,10 +676,17 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return effect();
     });
   }
+  beginCompositionReviewCapture(record:CompositionReviewRecord){return this.transaction(()=>{
+    const state=this.compositionReviewState(record.plan.item,record.plan.packet);
+    if(!state?.holdsTarget||state.stopped||state.result||canonical(state.record)!==canonical(record))
+      throw new Error('formal_composition_review_stopped_or_unresolved');
+    if(!this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind='composition_review_capture_started'").get(record.operation))
+      this.event('composition_review_capture_started',record.operation,{workSha256:record.workSha256});
+  });}
   finishCompositionReview(record:CompositionReviewRecord,result:CompositionReviewResult,assertOriginals:()=>void){
     return this.transaction(()=>{
       const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
-      if(!state||canonical(state.record)!==canonical(record))throw new Error('formal_composition_review_original_changed');
+      if(!state||state.unstarted||canonical(state.record)!==canonical(record))throw new Error('formal_composition_review_original_changed');
       if(state.result){if(canonical(state.result)!==canonical(result))throw new Error('formal_composition_review_original_changed');return state;}
       const op=this.receiverOperation(operation).op;this.receiverClaim(op);
       for(const seat of ['correctness','impact'])if((this.db.prepare("SELECT COUNT(*) AS n FROM events WHERE object=? AND kind='composition_review_dispatched' AND json_extract(data,'$.seat')=?").get(op.id,seat) as Row).n<2)
@@ -685,10 +701,46 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const bytes=Buffer.from(canonical(result)),sha256=hash(bytes);
       this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
       this.event('composition_review_returned',op.id,{sha256});
-      this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(op.id,op.generation);
       return this.compositionReviewState(plan.item,plan.packet)!;
     });
   }
+  closeUnstartedCompositionReview(record:CompositionReviewRecord,proof?:{sha256:string;assertCurrent:()=>void}){return this.transaction(()=>{
+    const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
+    if(!state?.stopped||state.result||canonical(state.record)!==canonical(record)||
+       this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind='composition_review_dispatched'").get(operation))
+      throw new Error('formal_composition_review_stopped_or_unresolved');
+    if(proof)proof.assertCurrent();
+    else if(!record.captureStartRequired||lstatSync(record.directory,{throwIfNoEntry:false})||
+       this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind='composition_review_capture_started'").get(operation))
+      throw new Error('formal_composition_review_stopped_or_unresolved');
+    const originalsSha256=proof?.sha256??null;
+    if(state.unstarted){
+      if(state.unstarted.originalsSha256!==originalsSha256)throw new Error('formal_composition_review_original_changed');
+      return state;
+    }
+    this.receiverClaim(this.receiverOperation(operation).op);
+    this.event('composition_review_closed_unstarted',operation,{originalsSha256});
+    return this.compositionReviewState(plan.item,plan.packet)!;
+  });}
+  private compositionReviewResourcesSettled(state:CompositionReviewState){
+    const {record,unstarted}=state,resources=this.resourceRecords(fn=>fn());
+    return record.resources.every(ref=>{
+      const id=resourceRequestHash(ref),original=resources.preparedStatus(id);
+      if(unstarted&&(!original||original.state==='prepared_not_sent'&&!original.claimAttempts))return true;
+      return !!original&&(resources.settledOutcome(id)||!!unstarted&&resources.unclaimedForCancellation(id,record.operation,record.intent,true));
+    });
+  }
+  releaseCompositionReview(record:CompositionReviewRecord,assertOriginals:()=>void){return this.transaction(()=>{
+    const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
+    if(!state||canonical(state.record)!==canonical(record)||!state.result&&!state.unstarted)
+      throw new Error('formal_composition_review_original_changed');
+    if(!state.holdsTarget)return state;
+    if(!this.compositionReviewResourcesSettled(state))throw new Error('formal_composition_review_resource_unresolved');
+    assertOriginals();
+    const {op}=this.receiverOperation(operation);
+    this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(operation,op.generation);
+    return this.compositionReviewState(plan.item,plan.packet)!;
+  });}
   stopCompositionReview(item:string,packet:number){return this.transaction(()=>{
     const state=this.compositionReviewState(item,packet);
     if(!state)throw new Error('formal_composition_review_original_required');
@@ -730,12 +782,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const own=this.compositionReviewState(item,packet);
     if(own){
       const {record,result}=own;
-      if(own.stopped||!result?.approved||record.executionKind!==executionKind)
+      if(own.stopped||own.holdsTarget||!result?.approved||record.executionKind!==executionKind)
         throw new Error('formal_delivery_composition_review_required');
       const basis=this.compositionReviewBasis(item,packet,executionKind,locked),git=basis.git.proof;
       if(compositionReviewSourcesSha(basis)!==record.sourceSha256||record.plan.subjectSha256!==composition.sha256||
          canonical(git)!==canonical(record.material.orderedComposition?.git)||
-         record.resources.some(resource=>!this.resourceRecords(fn=>fn()).settledOutcome(resourceRequestHash(resource))))
+         !this.compositionReviewResourcesSettled(own))
         throw new Error('formal_composition_review_candidate_changed');
       const {testedHead,testedTree}=composition.subject;
       const reference:FormalCompositionReference={kind:'ordered-composition-review',subjectSha256:composition.sha256,packet,
@@ -1647,7 +1699,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return state;
   }
   private compositionReviewResourceOutcome(state:CompositionReviewState,claimedAt:string):ResourceOutcome{
-    const {record,result}=state,first=this.db.prepare("SELECT observed_at FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id LIMIT 1").get(record.operation) as Row|undefined;
+    const {record,result,unstarted}=state,first=this.db.prepare("SELECT observed_at FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id LIMIT 1").get(record.operation) as Row|undefined;
+    if(state.stopped&&unstarted&&!first&&!result&&Date.parse(unstarted.at)>=Date.parse(claimedAt))
+      return {state:'cancelled',source:'verified_composition_review_capture',executionKind:record.executionKind==='fixture'?'fixture':'external',
+        proof:Buffer.from(canonical({operation:record.operation,workSha256:record.workSha256,intent:record.intent,unstarted}))};
     if(!result||!first||Date.parse(first.observed_at)<Date.parse(claimedAt))throw new Error('original_resource_execution_still_unknown');
     return {state:'completed',source:'verified_composition_review_capture',executionKind:record.executionKind==='fixture'?'fixture':'external',
       proof:Buffer.from(canonical({operation:record.operation,workSha256:record.workSha256,intent:record.intent,result}))};

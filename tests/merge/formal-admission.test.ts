@@ -919,7 +919,7 @@ test('a disjoint Git original unavailable at the final effect prevents all input
   assert.equal(await f.delivery.count(),0);
 });
 
-async function ownCompositionReviewFixture(t:TestContext,ledger=false){
+async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode='normal'){
   const f=await orderedFormalReception(t,true,'disjoint-behavior',true),group=await f.makeComposition('formal-group',f.snapshots);
   const scopeIssue={number:74,body:'Review the integration effects of the separately built scopes on the exact combined tree.',url:`https://github.com/${f.first.live.candidate.repository}/issues/74`};
   for(const remote of [f.remote!,f.remoteB!]){
@@ -936,7 +936,7 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false){
   await writeFile(peer.binary,peerCode.replace(marker,`if(responseKind==='message')output={candidateH:envelope.material.head,
     reviewedInputSha256:envelope.reviewedInputSha256,verdict:${JSON.stringify(ledger?'REWORK_REQUIRED':'PASS')},
     report:${JSON.stringify(impact)},findings:[],coverageGaps:${JSON.stringify(ledger?['Still need interface coverage']:[])},ownerQuestions:[]};`));
-  const resource=ledger?await ledgerFixture(t):null;
+  const resource=ledger?await ledgerFixture(t,ledgerMode,true):null;
   if(resource)f.delivery.q.resources().configure(Buffer.from(canonical(resource.profile)));
   const plan:CompositionReviewPlan={schemaVersion:1,kind:'tongxu-ordered-composition-review',store:f.delivery.store,
     item:group.item,packet:group.packetId,subjectSha256:group.composition.sha256,config:f.delivery.entry.config,
@@ -1148,23 +1148,65 @@ test('a group review with a blocking seat conclusion settles its own resource an
   assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
 });
 
-test('an original group stop committed at its review send boundary starts zero model inputs',realCompositionDocker,async t=>{
-  const x=await ownCompositionReviewFixture(t),{f,group,plan}=x;
+test('a stopped group recovers both ended reports and closes its original ledger after interruption',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t,true),{f,group,plan}=x;
   await x.authorize();const loop=await x.refresh();
+  const interrupted=t.mock.method(QueueStore.prototype,'finishCompositionReview',()=>{throw new Error('interrupted_before_original_group_result');});
+  const {runCompositionReview}=await import('../../src/composition-review.js');
+  await assert.rejects(runCompositionReview(f.delivery.q,plan),/interrupted_before_original_group_result/);
+  interrupted.mock.restore();
+  const pending=f.delivery.q.compositionReviewState(group.item,group.packetId)!;
+  assert.equal(pending.result,null);assert.equal(pending.holdsTarget,true);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
+  await x.run('review-stop');
+  const restored=await x.run('review');
+  assert.equal(restored.state,'stopped');assert.equal(restored.operation,pending.record.operation);
+  assert.equal(restored.knownUnsent,false);assert.equal(restored.holdsTarget,false);
+  assert.deepEqual(restored.result.reviews.map((seat:any)=>seat.report.verdict),['PASS','REWORK_REQUIRED']);
+  assert.equal(x.resource!.state().settlements.length,1);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
+  await loop.drain();
+});
+
+test('an original group stop at its review send boundary settles verified zero inputs after reopening',realCompositionDocker,async t=>{
+  let closeWorkbench=async()=>{};
+  t.after(()=>closeWorkbench());
+  const x=await ownCompositionReviewFixture(t,true,'release-cancelled'),{f,group,plan}=x;
+  await x.authorize();const loop=await x.refresh();
+  const page=await compositionWorkbench(f.delivery,group);closeWorkbench=page.close;
   const effect=QueueStore.prototype.compositionReviewEffect;
   const boundary=t.mock.method(QueueStore.prototype,'compositionReviewEffect',function(this:QueueStore,...args:Parameters<typeof effect>){
-    const code=`import {QueueStore} from ${JSON.stringify(new URL('../../src/queue-store.js',import.meta.url).href)};
-      const [store,item,packet]=process.argv.slice(1),q=await QueueStore.open(store);
-      try{console.log(JSON.stringify(q.stopCompositionReview(item,Number(packet))));}finally{q.close();}`;
-    const stopped=JSON.parse(execFileSync(process.execPath,['--input-type=module','-e',code,f.delivery.store,group.item,String(group.packetId)],{encoding:'utf8',timeout:10000}));
+    const stopped=JSON.parse(execFileSync(process.execPath,[fileURLToPath(new URL('../../src/composition-cli.js',import.meta.url)),
+      'review-stop','--plan',join(f.delivery.root,'fixed-group-review.json')],{encoding:'utf8',timeout:10000}));
     assert.equal(stopped.stopped,true);
     return effect.apply(this,args);
   });
   const {runCompositionReview}=await import('../../src/composition-review.js');
   await assert.rejects(runCompositionReview(f.delivery.q,plan),/formal_composition_review_stopped_or_unresolved/);
-  await loop.drain();
   assert.equal(boundary.mock.callCount(),1);
-  assert.equal((await x.run('review')).state,'stopped');
+  const original=f.delivery.q.compositionReviewState(group.item,group.packetId)!;
+  const originalCapture=join(original.record.directory,'correctness','stdin.ndjson'),held=x.resource!.state();
+  assert.equal(held.remaining,0);assert.equal(held.claims.length,1);assert.equal(held.settlements.length,0);
+  await page.reopen();
+  assert.equal((await page.state()).review.holdsTarget,true);
+  const other=await f.makeComposition('next-after-stop',[...f.snapshots].reverse());
+  await rename(originalCapture,originalCapture+'.missing');
+  try{
+    assert.equal((await x.run('review')).state,'stopped');
+    assert.deepEqual(f.delivery.q.begin(other.item,'verify-still-occupied').blocked,['target_occupied_or_unknown']);
+    assert.deepEqual(x.resource!.state(),held);
+  }finally{await rename(originalCapture+'.missing',originalCapture);}
+  const stopped=await x.run('review');
+  assert.equal(stopped.state,'stopped');assert.equal(stopped.operation,original.record.operation);
+  const settled=x.resource!.state();
+  assert.equal(settled.remaining,1);assert.equal(settled.claims.length,1);assert.equal(settled.settlements.length,1);
+  assert.equal(JSON.parse((settled.settlements[0] as {body:string}).body).state,'cancelled');
+  assert.equal((await x.run('review')).operation,original.record.operation);
+  assert.deepEqual(x.resource!.state(),settled);
+  assert.equal((await page.state()).review.holdsTarget,false);
+  const next=f.delivery.q.begin(other.item,'next-after-proven-stop');assert.ok(next.operation,JSON.stringify(next));
+  f.delivery.q.evaluate(next.operation);
+  await loop.drain();
   await assert.rejects(group.run,/formal_delivery_composition_review_required/);
   assert.deepEqual(await x.modelInputs(),{correctness:0,impact:0,receiver:0});
 });

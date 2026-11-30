@@ -45,7 +45,7 @@ const json=(bytes:Buffer|null)=>bytes&&JSON.parse(bytes.toString());
 
 /** Prove the original review inputs were never sent. Bootstrap/selection
  * traffic is distinguishable from turns, and missing capture is ambiguous. */
-function reviewNeverSent(directory:string,expected:Buffer){
+function reviewNeverSent(directory:string,expected:Buffer,allowPreparedInput=false){
   const proof=new Map<string,string|null>();
   const read=(name:string)=>{
     const data=optional(join(directory,name));proof.set(name,data?hash(data):null);
@@ -61,12 +61,22 @@ function reviewNeverSent(directory:string,expected:Buffer){
       const path=join(directory,seat);
       if(realpathSync(path)!==path)throw fail();
       const names=readdirSync(path);
-      if(names.some(name=>/^turn-[0-9]+-|^inputs\.json$|^completed\.json$|^native-boundary-failure\.json$/.test(name)))throw fail();
+      const prepared=(name:string)=>allowPreparedInput&&seat==='correctness'&&
+        ['inputs.json','turn-1-intent.json','native-boundary-failure.json'].includes(name);
+      if(names.some(name=>!prepared(name)&&/^turn-[0-9]+-|^inputs\.json$|^completed\.json$|^native-boundary-failure\.json$/.test(name)))throw fail();
       return names;
     }catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return [];throw error;}
   };
   for(const seat of seats){
     stageEntries(seat);
+    // A stopped composition may have prepared its first input before the
+    // send gate refused it. Seal the intent but judge delivery by the wire.
+    if(allowPreparedInput&&seat==='correctness'){
+      read(seat+'/inputs.json');read(seat+'/turn-1-intent.json');
+      const boundaryFailure=read(seat+'/native-boundary-failure.json');
+      if(boundaryFailure&&canonical(json(boundaryFailure))!==canonical({reason:'formal_composition_review_stopped_or_unresolved',stage:'turn_rejected',turnIds:[]}))
+        throw fail();
+    }
     const intent=json(read(seat+'-launch-intent.json'));
     if(intent&&(!controller||canonical(intent)!==canonical({requestSha256,seat})))throw fail();
     const launch=json(read(seat+'/launch.json')),child=json(read(seat+'/process.json')),exit=json(read(seat+'/exit.json'));
@@ -125,7 +135,12 @@ export async function reviewAttempt(directory:string){
     fixed(join(directory,'previous.json'),{sha256:proof.sha256});
     return directory;
   };
-  return {path,request,assertHistory,next,proveUnstarted:()=>reviewNeverSent(path,request)};
+  return {path,request,assertHistory,next,proveUnstarted:(allowPreparedInput=false)=>{
+    const proof=reviewNeverSent(path,request,allowPreparedInput);
+    if(!allowPreparedInput)return proof;
+    return {sha256:hash(canonical([...histories.map(history=>history.sha256),proof.sha256])),
+      assertCurrent:()=>{assertHistory();proof.assertCurrent();}};
+  }};
 }
 
 export function withProjectReviewLock<T>(directory:string,action:()=>Promise<T>){

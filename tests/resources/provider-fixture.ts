@@ -37,7 +37,9 @@ else{
  }else if(c.command==='record_result'){
   if(!previous)throw new Error('no original claim');result=JSON.parse(previous.result);if(result.claim.id!==c.outcome.claimId)throw new Error('wrong original claim');
   const old=db.prepare('SELECT body FROM settlements WHERE id=?').get(c.requestId);if(old&&old.body!==canonical(c.outcome))throw new Error('changed original settlement');
-  result.claim.state='consumed';result.claim.outcomeSha256=hash(canonical(c.outcome));db.prepare('INSERT OR IGNORE INTO settlements VALUES(?,?)').run(c.requestId,canonical(c.outcome));db.prepare('UPDATE requests SET result=? WHERE id=?').run(JSON.stringify(result),c.requestId);
+  const release=mode==='release-cancelled'&&c.outcome.state==='cancelled';
+  if(release&&!old)db.prepare('UPDATE capacity SET n=n+?').run(result.claim.quantity);
+  result.claim.state=release?'released':'consumed';result.claim.outcomeSha256=hash(canonical(c.outcome));db.prepare('INSERT OR IGNORE INTO settlements VALUES(?,?)').run(c.requestId,canonical(c.outcome));db.prepare('UPDATE requests SET result=? WHERE id=?').run(JSON.stringify(result),c.requestId);
  }
 }
 db.exec('COMMIT');db.close();

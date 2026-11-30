@@ -2,6 +2,7 @@ const pendingReceptions=new Set();
 const receptionReason=value=>({
   formal_delivery_composition_review_required:'当前受测组合缺少适用的正式依据。请核对原成员审核覆盖的行为，或取得组合自己的两席正式报告。',
   formal_composition_review_originals_unavailable:'组合原报告已保存，原会话捕获仍待核对。',
+  formal_composition_review_stop_settlement_pending:'组审核已停止，原目标仍在占用。请沿原操作核对实际派发、退出和资源结算。',
   formal_composition_review_candidate_changed:'原组审适用于另一份组合、验证或来源记录。',
   formal_composition_review_member_source_changed:'组合成员的来源或材料已变化，待核对。',
   formal_composition_review_requirements_changed:'组合采用的 Issue 正文已发生变化，待核对适用范围。',
