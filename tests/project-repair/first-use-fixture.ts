@@ -1880,6 +1880,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await new Promise(resolve=>setTimeout(resolve,50));
    }
    assert.equal(reviewed?.phase,'pass',JSON.stringify(reviewed?.detail));
+   // The workbench normally renews the reception source while the two seats
+   // review. Read that same registered fixture source before cold reception.
+   if(sharedInstallation)await sourceTick(delivery.store);
    const {checkFormalDelivery}=await import('../../src/formal-delivery.js');
    const deliveryPacket=delivery.q.formalReviews().currentSource(delivery.item).packet;
    const cold=await checkFormalDelivery(delivery.q,delivery.item,deliveryPacket,'fixture');
