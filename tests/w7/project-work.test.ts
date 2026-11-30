@@ -19,7 +19,7 @@ import {FormalWorkCriteriaChanged,ProjectWork,sharedCombinationEvidence} from '.
 import type {PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
-import {previewWorkIntegration,readWorkIntegrationValidation,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
+import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
 import {ProjectWorkOwner} from '../../src/project-work-owner.js';
 import {parseWorkProposal} from '../../src/project-work-contract.js';
 import {workPreparationSchema,workPreparationInstructions,workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3,workPreparationVersion,parseWorkPreparationOutput} from '../../src/project-work-contract.js';
@@ -313,6 +313,134 @@ test('a captured combination explanation keeps its local candidate and reads bac
   assert.equal(result?.state,'returned');
   assert.equal(result.report,'Captured combination explanation');
   assert.deepEqual(await readProjectExplanation(directory,draft.id,H,{issue:draft.issue,B,target:'main'}),{state:'pending_or_unknown',H});
+});
+
+for(const stage of ['init','merge'] as const)test('a refused preview '+stage+' is read-only on reopen and starts exactly one ordered continuation',async t=>{
+  const f=await repository(t),directory=join(f.root,'preview'),original=join(directory,stage),retry=join(directory,stage+'-2');
+  const input={repository:scope.repository.fullName,target:'main',H0:f.H,H:f.H,B:f.H};
+  const begin=(check:()=>Promise<void>=async()=>{})=>previewWorkIntegration(directory,input,f.source,check);
+  await assert.rejects(begin(async()=>{
+    if(await exists(join(original,'launch.json')))throw new Error('fixture_preview_last_guard_refused');
+  }),/fixture_preview_last_guard_refused/);
+  const files=['launch.json','stdin.bin','not-started.json'];
+  const saved=await Promise.all(files.map(name=>readFile(join(original,name))));
+  assert.deepEqual(JSON.parse(saved[2]!.toString()),{reason:'fixture_preview_last_guard_refused',spawnInvoked:false});
+  assert.deepEqual((await readdir(original)).sort(),files.slice().sort());
+  assert.equal((await readWorkIntegrationPreview(directory,input))?.state,'not_started');
+  assert.equal(await exists(retry),false);
+  const waiting=async()=>{
+    assert.equal((await begin())?.state,'pending_or_unknown');
+    assert.equal(await exists(retry),false);
+  };
+  for(const [name,bytes] of [['not-started.json',null],['launch.json',Buffer.from('{}')],['process.json',Buffer.from('{}')]] as const){
+    const path=join(original,name);
+    if(bytes===null)await rm(path);else await writeFile(path,bytes);
+    try{await waiting();}
+    finally{
+      const index=files.indexOf(name);
+      if(index>=0)await writeFile(path,saved[index]!);else await rm(path);
+    }
+  }
+  if(stage==='merge'){
+    const alternates=join(directory,'objects.git','objects','info','alternates'),bytes=await readFile(alternates);
+    await writeFile(alternates,Buffer.concat([bytes,Buffer.from('/unregistered/objects\n')]));
+    try{await waiting();}finally{await writeFile(alternates,bytes);}
+  }
+  assert.equal((await previewWorkIntegration(directory,{...input,target:'different'},f.source,async()=>{}))?.state,'pending_or_unknown');
+  assert.equal(await exists(retry),false);
+  await assert.rejects(begin(async()=>{throw new Error('fixture_preview_authority_no_longer_current');}),/fixture_preview_authority_no_longer_current/);
+  assert.equal(await exists(retry),false);
+  let next=retry,secondRefusal:Buffer|undefined;
+  if(stage==='merge'){
+    await assert.rejects(begin(async()=>{
+      if(await exists(join(retry,'launch.json')))throw new Error('fixture_preview_second_guard_refused');
+    }),/fixture_preview_second_guard_refused/);
+    secondRefusal=await readFile(join(retry,'not-started.json'));
+    assert.deepEqual(JSON.parse(secondRefusal.toString()),{reason:'fixture_preview_second_guard_refused',spawnInvoked:false});
+    next=join(directory,stage+'-3');
+    assert.equal((await readWorkIntegrationPreview(directory,input))?.state,'not_started');
+    assert.equal(await exists(next),false);
+  }
+
+  let entered!:()=>void,release!:()=>void;
+  const claimed=new Promise<void>(resolve=>{entered=resolve;}),continueStart=new Promise<void>(resolve=>{release=resolve;});
+  let launches=0;
+  const spawn=childProcess.spawn;
+  const observe=t.mock.method(childProcess,'spawn',function(...args:Parameters<typeof spawn>){
+    if(args[0]==='/usr/bin/git'&&args[1]?.includes(join(directory,'objects.git'))&&args[1].includes(stage==='init'?'init':'merge-tree'))launches++;
+    return spawn(...args);
+  });
+  syncBuiltinESMExports();
+  try{
+    const first=begin(async()=>{
+      if(await exists(join(next,'launch.json'))){entered();await continueStart;}
+    });
+    await Promise.race([claimed,first.then(value=>assert.fail('retry did not claim its Git step: '+JSON.stringify(value)))]);
+    try{
+      assert.equal((await readWorkIntegrationPreview(directory,input))?.state,'pending_or_unknown');
+      assert.equal((await begin())?.state,'pending_or_unknown');
+      assert.equal(launches,0);
+    }finally{release();}
+    const completed=await first;
+    assert.equal(completed?.state,'clean');
+    assert.equal(launches,1);
+    assert.deepEqual(await begin(),completed);
+    assert.deepEqual(await readWorkIntegrationPreview(directory,input),completed);
+    assert.equal(launches,1);
+    assert.equal(await exists(join(directory,stage+(stage==='init'?'-3':'-4'))),false);
+    assert.deepEqual(await Promise.all(files.map(name=>readFile(join(original,name)))),saved);
+    if(secondRefusal)assert.deepEqual(await readFile(join(retry,'not-started.json')),secondRefusal);
+  }finally{observe.mock.restore();syncBuiltinESMExports();}
+});
+
+test('a refused shared preview prefix recovers the same ordered Git candidate',async t=>{
+  const f=await repository(t),directory=join(f.root,'shared'),first=join(directory,'member-1','prefix-commit');
+  await mkdir(directory,{mode:0o700});
+  const binding={repository:scope.repository.fullName,target:'main',H0:f.H,B:f.H};
+  await writeFile(join(f.source,'next.txt'),'Next shared member');
+  await git(f.source,['add','next.txt']);
+  await git(f.source,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','second member']);
+  const H=await git(f.source,['rev-parse','HEAD']);
+  const members=[{H:f.H,workspace:f.source},{H,workspace:f.source}];
+  const read=()=>sharedWorkIntegration(directory,binding,f.source,members);
+  await assert.rejects(sharedWorkIntegration(directory,binding,f.source,members,async()=>{
+    if(await exists(join(first,'launch.json')))throw new Error('fixture_preview_prefix_guard_refused');
+  }),/fixture_preview_prefix_guard_refused/);
+  const path=join(first,'not-started.json'),refusal=await readFile(path);
+  const retry=first+'-2';
+  assert.equal((await read()).preview?.state,'not_started');
+  assert.equal(await exists(retry),false);
+  const result=await sharedWorkIntegration(directory,binding,f.source,members,async()=>{});
+  assert.equal(result.preview?.state,'clean');
+  assert.equal(result.input.B,(await readFile(join(retry,'stdout.bin'),'utf8')).trim());
+  assert.equal(result.input.H,H);
+  assert.deepEqual(await read(),result);
+  assert.deepEqual(await sharedWorkIntegration(directory,binding,f.source,members,async()=>{}),result);
+  assert.equal(await exists(first+'-3'),false);
+  assert.deepEqual(await readFile(path),refusal);
+});
+
+test('a preview Git startup error has no unstarted proof and is never retried',async t=>{
+  const f=await repository(t),directory=join(f.root,'failed-start');
+  const input={repository:scope.repository.fullName,target:'main',H0:f.H,H:f.H,B:f.H};
+  const start=()=>previewWorkIntegration(directory,input,f.source,async()=>{});
+  const spawn=childProcess.spawn;
+  let invoked=0;
+  const observe=t.mock.method(childProcess,'spawn',function(...args:Parameters<typeof spawn>){
+    if(args[0]==='/usr/bin/git'&&args[1]?.includes(join(directory,'objects.git'))){
+      invoked++;throw new Error('fixture_preview_spawn_error');
+    }
+    return spawn(...args);
+  });
+  syncBuiltinESMExports();
+  try{
+    await assert.rejects(start,/fixture_preview_spawn_error/);
+    assert.deepEqual((await readdir(join(directory,'init'))).sort(),['launch.json','stdin.bin']);
+    assert.equal((await readWorkIntegrationPreview(directory,input))?.state,'pending_or_unknown');
+    assert.equal((await start())?.state,'pending_or_unknown');
+    assert.equal(invoked,1);
+    assert.equal(await exists(join(directory,'init-2')),false);
+  }finally{observe.mock.restore();syncBuiltinESMExports();}
 });
 
 test('a proven unstarted combination validation cold-reads, preserves its refusal and admits only one continuation',async t=>{

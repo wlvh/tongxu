@@ -101,8 +101,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const adoptionBinding=fault==='workflow-adoption-binding'||deliveryBinding,registeredStart=fault==='project-new-file-registered-validation';
  const registeredFirst=fault==='project-new-file-first-validation',registeredBuild=fault==='project-new-file-registered-build';
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
+ const sharedPreviewRecovery=fault==='shared-verification-recover-init';
  const sharedInstallation=fault==='shared-installation';
- const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation;
+ const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery;
  const projectRepository=sharedInstallation?'wlvh/tongxu':'fixture/reception';
  const supplementRevision=fault==='supplement-review-revision';
  const issueRecovery=fault==='review-recovery-issue'||fault==='review-recovery-sent';
@@ -1740,6 +1741,35 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    await reopen();
    assert.equal((await group()).canVerify,true);
    const originalModel=await readFile(f.trace);
+   const originals=join(config.root,'supplement-planning','supplement-'+id);
+   let refusedInit:{directory:string;files:string[];bytes:Buffer[]}|undefined;
+   if(sharedPreviewRecovery){
+     const sharedMembers=ProjectWork.prototype.sharedMembers;
+     const changed=t.mock.method(ProjectWork.prototype,'sharedMembers',async function(this:ProjectWork,...args:Parameters<typeof sharedMembers>){
+       const current=await sharedMembers.apply(this,args);
+       if(args[1].group.id!==id)return current;
+       const candidate=(await readdir(originals)).find(name=>name.startsWith('combination-'));
+       if(candidate&&await exists(join(originals,candidate,'member-1','init','launch.json')))
+         throw new Error('project_shared_supplement_binding_changed');
+       return current;
+     });
+     try{
+       const denied=await ask('verify-shared-supplement',{requestId:id});
+       assert.deepEqual(denied,{status:503,value:{error:'project_shared_supplement_binding_changed'}});
+     }finally{changed.mock.restore();}
+     const candidate=(await readdir(originals)).find(name=>name.startsWith('combination-'))!;
+     const directory=join(originals,candidate,'member-1','init'),files=['launch.json','not-started.json','stdin.bin'];
+     const bytes=await Promise.all(files.map(name=>readFile(join(directory,name))));
+     assert.deepEqual((await readdir(directory)).sort(),files);
+     assert.deepEqual(JSON.parse(bytes[1]!.toString()),{reason:'project_shared_supplement_binding_changed',spawnInvoked:false});
+     refusedInit={directory,files,bytes};
+     await reopen();
+     const waiting=await group();
+     assert.equal(waiting.validation.state,'not_started',JSON.stringify(waiting.validation));
+     assert.equal(waiting.canVerify,true);
+     assert.equal(await exists(directory+'-2'),false);
+     assert.deepEqual(await readFile(f.trace),originalModel);
+   }
    const result=await ask('verify-shared-supplement',{requestId:id});
    const expected=fault==='shared-interface-fail'?'failed':'tested';
    assert.equal(result.status,200,JSON.stringify(result));
@@ -1747,7 +1777,6 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal(result.value.tests.executionHealthy,true);
    assert.equal(result.value.tests.tools.length,1);
    assert.equal(result.value.tests.tools[0].id,'shared-acceptance');
-   const originals=join(config.root,'supplement-planning','supplement-'+id);
    const candidate=(await readdir(originals)).find(name=>name.startsWith('combination-'));
    const checkout=join(originals,candidate!,'member-2','validation','worktree');
    assert.equal(await git(checkout,['rev-parse','HEAD^{tree}']),result.value.T);
@@ -1757,6 +1786,17 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.deepEqual(verified.members.map((row:any)=>row.H),members);
    assert.deepEqual((await ask('verify-shared-supplement',{requestId:id})).value,result.value);
    assert.deepEqual(await readFile(f.trace),originalModel);
+   if(refusedInit){
+     const {directory,files,bytes}=refusedInit;
+     assert.deepEqual(await Promise.all(files.map(name=>readFile(join(directory,name)))),bytes);
+     const retry=directory+'-2',process=JSON.parse(await readFile(join(retry,'process.json'),'utf8'));
+     const exit=JSON.parse(await readFile(join(retry,'exit.json'),'utf8'));
+     assert.ok(process.pid>0);assert.deepEqual([exit.code,exit.signal,exit.knownEnded],[0,null,true]);
+     assert.equal(await exists(directory+'-3'),false);
+     t.diagnostic(JSON.stringify({recoveredSharedReceipt:id,refusalSha256:hash(bytes[1]!),readOnlyState:'not_started',
+       retry:'member-1/init-2',retryPid:process.pid,retryExit:exit.code,combinedH:result.value.H,tree:result.value.T,newModelInputs:0}));
+     return;
+   }
    const {receive,reserve}=await import('../merge/formal-delivery-fixture.js');
    const subject={workspace:checkout,H:result.value.H,B:H,issue:a.done.draft.issue,repository:projectRepository};
    const formal=await formalFixture(t,'pass',false,false,subject);

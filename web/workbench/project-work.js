@@ -421,9 +421,9 @@ function renderProjectWork(){
         }
       }
       else if(preview?.state==='conflicts')section.append(el('p','Git 在这些文件检测到冲突','github-error'),el('pre',preview.paths.join('\n')));
-      else if(preview)section.append(el('p',preview.state==='git_failed'?'本次 Git 整合检查没有得到可用结果。':'整合检查原件待核。','small'));
+      else if(preview&&preview.state!=='not_started')section.append(el('p',preview.state==='git_failed'?'本次 Git 整合检查没有得到可用结果。':'整合检查原件待核。','small'));
       else if(!item.stopRequested&&!reportGaps.some(gap=>gap.H1===delivery?.H)){
-        const check=el('button','检查与当前默认分支能否整合','outline');check.disabled=d.pending;
+        const check=el('button',preview?'继续检查同一组合':'检查与当前默认分支能否整合','outline');check.disabled=d.pending;
         check.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/integration-preview',{H:integration.H,B:integration.B,target:integration.target}));
         section.append(check);
       }

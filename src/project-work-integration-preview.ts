@@ -16,6 +16,9 @@ import type {DockerStartGate} from './docker-sandbox.js';
 export type WorkIntegrationCriteria={requestId:string;testPlanSha256:string;requirements:{goal:string;acceptance:string[];requirementSha256:string}};
 export type WorkIntegrationPreviewInput={repository:string;target:string;H0:string;H:string;B:string;criteria?:WorkIntegrationCriteria};
 type IntegrationPlan={workspace:string;candidate:ProjectContract['sourceCandidate'];project:ProjectContract};
+const previewStages=['init','merge','prefix-commit'] as const;
+type PreviewStage=typeof previewStages[number];
+const previewStageFile=(name:string,stage:PreviewStage)=>name===stage||name.startsWith(stage+'-');
 
 // Capture the original requests, receipts and tool output around their full
 // read. The final transport gate can then detect replacements synchronously.
@@ -27,12 +30,13 @@ export function integrationOriginals(directory:string,validated:boolean,include?
     if(!stat)return null;
     if(stat.isFile()&&stat.nlink===1n)return [stat.ino,stat.dev,stat.size,stat.mtimeNs,stat.ctimeNs].map(String);
     if(!stat.isDirectory())throw changed();
-    const names=files??readdirSync(path).sort().filter(name=>!['worktree','candidate-checkout','work','.git'].includes(name));
+    const names=files??readdirSync(path).sort().filter(name=>depth
+      ?!['worktree','candidate-checkout','work','.git'].includes(name)
+      :name==='request.json'||validated&&name==='validation'||previewStages.some(stage=>previewStageFile(name,stage)));
     return [stat.ino.toString(),stat.dev.toString(),...names.map(name=>[name,read(join(path,name),null,depth+1)])];
   };
-  const names=include??['request.json','merge','prefix-commit',...(validated?['validation']:[])];
-  const original=canonical(read(directory,names));
-  return ()=>{if(canonical(read(directory,names))!==original)throw changed();};
+  const original=canonical(read(directory,include));
+  return ()=>{if(canonical(read(directory,include))!==original)throw changed();};
 }
 
 const candidateStep=(directory:string,input:WorkIntegrationPreviewInput,tree:string):GitStep=>({
@@ -276,14 +280,98 @@ export async function validateWorkIntegration(directory:string,input:WorkIntegra
   }finally{if(mutex.isTransaction)mutex.exec('ROLLBACK');mutex.close();}
 }
 
+const previewInit=(directory:string):GitStep=>({cwd:join(directory,'objects.git'),
+  args:['init','--bare','--object-format=sha1','--template='],stdin:Buffer.alloc(0)});
 const mergeStep=(directory:string,source:WorkIntegrationPreviewInput):GitStep=>({cwd:join(directory,'objects.git'),
   args:['merge-tree','--write-tree','--name-only','-z',source.B,source.H],stdin:Buffer.alloc(0),maxBytes:1024*1024});
+const previewWaiting=(input:WorkIntegrationPreviewInput)=>({state:'pending_or_unknown' as const,...input});
+const previewRefused=(input:WorkIntegrationPreviewInput,reason:string)=>({state:'not_started' as const,...input,reason});
+const previewChanged=()=>new Error('project_work_integration_preview_changed');
+
+async function readPreviewGitAttempt(directory:string,stage:PreviewStage,step:GitStep){
+  const names=new Set((await readdir(directory)).filter(name=>previewStageFile(name,stage)));
+  const name=(index:number)=>index===0?stage:stage+'-'+(index+1);
+  const ordered=Array.from({length:names.size},(_,i)=>name(i));
+  if(ordered.some(attempt=>!names.has(attempt)))throw previewChanged();
+  const assertOriginal=integrationOriginals(directory,false,ordered);
+  let reason:string|undefined;
+  for(const [index,attempt] of ordered.entries()){
+    const path=join(directory,attempt);
+    await privateDirectory(path,false);
+    if(index===ordered.length-1&&!await exists(join(path,'not-started.json'))){
+      const capture=await readIntegrationGit(path,step);
+      assertOriginal();
+      return {capture,assertOriginal};
+    }
+    if(canonical((await readdir(path)).sort())!==canonical(['launch.json','not-started.json','stdin.bin']))throw previewChanged();
+    const proof=await readIntegrationGitRefusal(path,step);
+    const launch=proof.originals['launch.json']!.toString();
+    if(launch!==canonical(JSON.parse(launch))||
+       proof.originals['not-started.json']?.toString()!==canonical({reason:proof.reason,spawnInvoked:false}))throw previewChanged();
+    reason=proof.reason;
+  }
+  assertOriginal();
+  return {next:name(names.size),reason,assertOriginal};
+}
+
+async function startPreviewGit(directory:string,step:GitStep,
+  attempt:{next:string;assertOriginal:()=>void},check:()=>Promise<void>,assertInput:()=>void){
+  const path=join(directory,attempt.next);
+  try{
+    // The capture's exclusive directory creation admits one writer for this attempt across requests.
+    return await captureIntegrationGit(path,step,effect=>{
+      attempt.assertOriginal();
+      assertInput();
+      return effect();
+    },check);
+  }catch(error){
+    const problem=error as NodeJS.ErrnoException;
+    if(problem.code==='EEXIST'&&problem.syscall==='mkdir'&&problem.path===path)return null;
+    throw error;
+  }
+}
+
+async function readPreviewStages(directory:string,input:WorkIntegrationPreviewInput){
+  await privateDirectory(directory,false);
+  const assertRequest=integrationOriginals(directory,false,['request.json']);
+  if((await regular(join(directory,'request.json'))).toString()!==canonical(input))throw previewChanged();
+  const init=await readPreviewGitAttempt(directory,'init',previewInit(directory));
+  const merge=await readPreviewGitAttempt(directory,'merge',mergeStep(directory,input));
+  assertRequest();
+  return {init,merge,assertRequest};
+}
+
+async function previewAlternates(repositories:string[]){
+  const objects=(await Promise.all(repositories.map(inspectObjectSource))).map(source=>source.objectDirectory);
+  return [...new Set(objects)].join('\n')+'\n';
+}
+const alternatesFile='objects.git/objects/info/alternates';
+async function previewObjectCheckpoint(directory:string,repositories:string[]){
+  const paths=[alternatesFile,'objects.git/HEAD','objects.git/config'];
+  const assertOriginal=integrationOriginals(directory,false,paths);
+  const [alternates]=await Promise.all(paths.map(path=>regular(join(directory,path))));
+  if(alternates!.toString()!==await previewAlternates(repositories))throw previewChanged();
+  assertOriginal();
+  return assertOriginal;
+}
 
 export async function readWorkIntegrationPreview(directory:string,source:WorkIntegrationPreviewInput){
   if(!await exists(directory))return null;
   try{
-    if((await regular(join(directory,'request.json'))).toString()!==canonical(source))throw new Error('project_work_integration_preview_changed');
-    const git=await readIntegrationGit(join(directory,'merge'),mergeStep(directory,source));
+    const {init,merge}=await readPreviewStages(directory,source);
+    if(!init.capture?.successful){
+      if(init.reason!==undefined&&merge.next==='merge'){
+        await privateDirectory(previewInit(directory).cwd,false);
+        if(!(await readdir(previewInit(directory).cwd)).length)return previewRefused(source,init.reason);
+      }
+      return previewWaiting(source);
+    }
+    if(!merge.capture){
+      if(merge.reason===undefined)return previewWaiting(source);
+      await regular(join(directory,alternatesFile));
+      return previewRefused(source,merge.reason);
+    }
+    const git=merge.capture;
     const captureSha256=integrationGitCaptureSha(git),[tree,...rest]=git.stdout.toString().split('\0');
     if(tree&&/^[a-f0-9]{40}$/.test(tree)&&git.successful)return {state:'clean' as const,...source,tree,captureSha256};
     if(/^[a-f0-9]{40}$/.test(tree??'')&&git.exit.code===1&&git.exit.signal===null&&!git.exit.limited&&!git.exit.spawnError&&!git.exit.gateError){
@@ -291,23 +379,53 @@ export async function readWorkIntegrationPreview(directory:string,source:WorkInt
       if(boundary>0)return {state:'conflicts' as const,...source,paths:rest.slice(0,boundary),captureSha256};
     }
     return {state:'git_failed' as const,...source,captureSha256};
-  }catch{return {state:'pending_or_unknown' as const,...source};}
+  }catch{return previewWaiting(source);}
 }
 
 export async function previewWorkIntegration(directory:string,source:WorkIntegrationPreviewInput,repository:string|string[],check:()=>Promise<void>){
-  if(![source.H0,source.H,source.B].every(sha=>/^[a-f0-9]{40}$/.test(sha)))throw new Error('project_work_integration_preview_changed');
+  if(![source.H0,source.H,source.B].every(sha=>/^[a-f0-9]{40}$/.test(sha)))throw previewChanged();
   await check();
+  let fresh=true;
   try{await privateDirectory(directory,true);}
-  catch(error){if((error as NodeJS.ErrnoException).code==='EEXIST')return readWorkIntegrationPreview(directory,source);throw error;}
-  await writeFile(join(directory,'request.json'),canonical(source),{flag:'wx',mode:0o600});
-  const gitDirectory=join(directory,'objects.git');await mkdir(gitDirectory,{mode:0o700});
-  const init=await captureIntegrationGit(join(directory,'init'),{cwd:gitDirectory,args:['init','--bare','--object-format=sha1','--template='],stdin:Buffer.alloc(0)},effect=>effect(),check);
-  if(!init.successful)throw new Error('project_work_integration_git_unavailable');
+  catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;fresh=false;}
+  const initStep=previewInit(directory);
+  if(fresh){
+    await writeFile(join(directory,'request.json'),canonical(source),{flag:'wx',mode:0o600});
+    await mkdir(initStep.cwd,{mode:0o700});
+  }
   const repositories=typeof repository==='string'?[repository]:repository;
-  const objectDirectories=[...new Set((await Promise.all(repositories.map(inspectObjectSource))).map(source=>source.objectDirectory))];
-  const info=join(gitDirectory,'objects','info');await mkdir(info,{recursive:true,mode:0o700});
-  await writeFile(join(info,'alternates'),objectDirectories.join('\n')+'\n',{flag:'wx',mode:0o600});
-  await captureIntegrationGit(join(directory,'merge'),mergeStep(directory,source),effect=>effect(),check);
+  const stages=await readPreviewStages(directory,source).catch(()=>null);
+  if(!stages)return previewWaiting(source);
+  const {init,merge,assertRequest}=stages;
+  let assertInit=init.assertOriginal;
+  let initializedNow=false;
+  if(init.next!==undefined){
+    if((!fresh&&init.reason===undefined)||merge.next!=='merge')return previewWaiting(source);
+    const empty=await privateDirectory(initStep.cwd,false).then(()=>readdir(initStep.cwd)).catch(()=>null);
+    if(!empty||empty.length)return previewWaiting(source);
+    const result=await startPreviewGit(directory,initStep,init,check,()=>{
+      assertRequest();
+      if(readdirSync(initStep.cwd).length)throw previewChanged();
+    });
+    if(!result)return previewWaiting(source);
+    if(!result.successful)throw new Error('project_work_integration_git_unavailable');
+    const initialized=await readPreviewGitAttempt(directory,'init',initStep).catch(()=>null);
+    if(!initialized?.capture||integrationGitCaptureSha(initialized.capture)!==integrationGitCaptureSha(result))return previewWaiting(source);
+    assertInit=initialized.assertOriginal;
+    await mkdir(join(initStep.cwd,'objects','info'),{recursive:true,mode:0o700});
+    await writeFile(join(directory,alternatesFile),await previewAlternates(repositories),{flag:'wx',mode:0o600});
+    initializedNow=true;
+  }else if(!init.capture.successful)return previewWaiting(source);
+  // The controller that finished init owns the first merge. A cold retry needs a recorded refusal.
+  if(merge.next!==undefined&&(initializedNow||merge.reason!==undefined)){
+    const assertObjects=await previewObjectCheckpoint(directory,repositories).catch(()=>null);
+    if(!assertObjects)return previewWaiting(source);
+    await startPreviewGit(directory,mergeStep(directory,source),merge,check,()=>{
+      assertRequest();
+      assertInit();
+      assertObjects();
+    });
+  }
   return readWorkIntegrationPreview(directory,source);
 }
 
@@ -324,13 +442,23 @@ export async function sharedWorkIntegration(directory:string,binding:Omit<WorkIn
     const preview=check?await previewWorkIntegration(step,input,repositories,check):await readWorkIntegrationPreview(step,input);
     if(preview?.state!=='clean')return {preview,input,directory:step};
     if(index===members.length-1)return {preview,input,directory:step};
-    const command=candidateStep(step,input,preview.tree),path=join(step,'prefix-commit');
-    let capture;
-    if(check&&!await exists(path)){
-      try{capture=await captureIntegrationGit(path,command,effect=>effect(),check);}
-      catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
+    const command=candidateStep(step,input,preview.tree);
+    const attempt=await readPreviewGitAttempt(step,'prefix-commit',command).catch(()=>null);
+    let capture=attempt?.capture;
+    if(attempt?.next!==undefined){
+      const following=join(directory,'member-'+(index+2));
+      if(await exists(following))return {preview:previewWaiting(input),input,directory:step};
+      if(!check)return {preview:attempt.reason===undefined?previewWaiting(input):previewRefused(input,attempt.reason),input,directory:step};
+      const assertObjects=await previewObjectCheckpoint(step,repositories).catch(()=>null);
+      if(!assertObjects)return {preview:previewWaiting(input),input,directory:step};
+      const names=(await readdir(step)).filter(name=>name==='request.json'||
+        previewStageFile(name,'init')||previewStageFile(name,'merge'));
+      const assertPreview=integrationOriginals(step,false,names);
+      capture=await startPreviewGit(step,command,attempt,async()=>{
+        await check();
+        if(canonical(await readWorkIntegrationPreview(step,input))!==canonical(preview))throw previewChanged();
+      },()=>{assertPreview();assertObjects();})??undefined;
     }
-    if(!capture)capture=await readIntegrationGit(path,command).catch(()=>null);
     previous=commitIdentity(command.stdin);
     if(!capture?.successful||capture.stdout.toString().trim()!==previous)
       return {preview:{state:'pending_or_unknown' as const},input,directory:step};

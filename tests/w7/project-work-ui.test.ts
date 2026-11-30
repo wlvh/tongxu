@@ -198,6 +198,16 @@ test('a clean combination uses the project mode from detail and sends the exact 
   assert.equal(find(content,'继续验证同一组合'),undefined);
   assert.equal(find(content,receiptLabel),undefined);
   assert.equal(find(content,label),undefined);
+  p.run("projectWorkData().detail.integrationPreview={state:'pending_or_unknown'};renderProjectWork();");
+  assert.equal(find(content,'继续检查同一组合'),undefined);
+  p.run("projectWorkData().detail.integrationPreview={state:'not_started'};renderProjectWork();");
+  const preview=find(content,'继续检查同一组合');assert.ok(preview);
+  assert.equal(p.fetchCalls.length,5);
+  const restartPreview=preview.onclick();
+  assert.equal(p.fetchCalls[5]!.path,'/api/project-work/'+draft.id+'/integration-preview');
+  assert.deepEqual(JSON.parse(p.fetchCalls[5]!.options.body),{H,B,target:'main'});
+  respond(p,5,{error:'project_work_stopped'},503);await restartPreview;
+  p.run("projectWorkData().detail.integrationPreview={state:'clean',tree:'fixture-tree'};");
   p.run('projectWorkData().detail.integrationValidation=null;');
   for(const change of [{projectDevelopment:false},{stopRequested:true}]){
     p.run('Object.assign(projectWorkData().detail.draft,'+JSON.stringify({...draft,...change})+');renderProjectWork()');
