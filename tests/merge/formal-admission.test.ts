@@ -1245,9 +1245,33 @@ test('the normal composition task page prepares, authorizes and continues the or
     assert.equal(stopped.review.operation,original.operation);
   }finally{beforeInput.mock.restore();}
   assert.deepEqual(await x.modelInputs(),counts);
+
+  await f.remote!.change({related:{...raw.related,[issueKey]:{...edited,body:edited.body+'\nKeep the import available after errors.'}}});
+  const third=await page.request(route+'prepare',{expectedPacket:renewed.packet});
+  assert.ok(third.packet>renewed.packet);
+  const unsure={expectedPacket:third.packet,proposalSha256:third.proposalSha256},decision=await f.delivery.owner.publish(third.proposalSha256);
+  await page.request(route+'owner-apply',{...unsure,sourceUrl:decision.url});
+  const beginCapture=QueueStore.prototype.beginCompositionReviewCapture;
+  const lost=t.mock.method(QueueStore.prototype,'beginCompositionReviewCapture',function(this:QueueStore,record:Parameters<typeof beginCapture>[0]){
+    beginCapture.call(this,record);
+    throw new Error('fixture_group_capture_registered_but_originals_unknown');
+  });
+  try{
+    await page.request(route+'start',unsure,202);
+    const pending=await settled(s=>s.review.state==='pending_or_unknown'&&!s.reception.review.active);
+    assert.equal(pending.reception.review.problem,'fixture_group_capture_registered_but_originals_unknown');
+    const original={expectedPacket:third.packet,operation:pending.review.operation};
+    await page.request(route+'stop',original);
+    await page.reopen();
+    await page.request(route+'resume',original,202);
+    const unknown=await settled(s=>s.review.state==='stopped'&&!s.reception.review.active);
+    assert.equal(unknown.review.holdsTarget,true);
+    assert.equal(unknown.review.operation,original.operation);
+  }finally{lost.mock.restore();}
+  assert.deepEqual(await x.modelInputs(),counts);
   const release=f.delivery.q.compositionReviewState(group.item,group.packetId)!;
   t.diagnostic(JSON.stringify({testedHead:finished.subject.testedHead,testedTree:finished.subject.testedTree,verification:group.packet.reportHash,
-    operation:pass.review.operation,revisedPacket:renewed.packet,originalDirectory:release.record.directory,counts,reviewOnly:true}));
+    operation:pass.review.operation,revisedPacket:renewed.packet,unknownPacket:third.packet,originalDirectory:release.record.directory,counts,reviewOnly:true}));
 });
 
 test('the reference behavior change waits for both exact group reports before independent reception',realCompositionDocker,async t=>{
