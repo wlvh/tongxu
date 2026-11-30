@@ -23,6 +23,8 @@ import {proveUnsentFormalReviewer,readCaptureGapOriginals,verifyCaptureGap} from
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
+import {formalIntegrationStores} from './formal-integration-review.js';
+import type {QueueStore} from './queue-store.js';
 type Row=Record<string,any>;
 function assertIntegrationMaterial(request:Row,source:Row){
   const binding=request.projectCombination as FormalCombinationBinding|undefined;
@@ -70,7 +72,7 @@ export type FormalCaptureGap={
     files:Record<string,{sha256:string;bytes:number}>}>;
 };
 export type FormalDeliveryReference={operation:string;requestSha256:string;terminalSha256:string;packet:number;
-  materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string;sourceSha256?:string;
+  materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string;sourceSha256?:string;integrationReviewSha256?:string;
   sharedCombination?:{H:string;B:string;target:string;tree:string;testedH:string;criteria:FormalCombinationBinding['criteria'];
     adopted:ReturnType<typeof import('./project-work.js').sharedCombinationEvidence>}};
 export type FormalDeliveryReports={
@@ -79,8 +81,10 @@ export type FormalDeliveryReports={
   reviews:Array<{company:'OpenAI'|'Moonshot';stage:string;report:FormalReview;reportSha256:string}>;
 };
 export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;reports:FormalDeliveryReports;
+  integration?:NonNullable<ReturnType<QueueStore['formalIntegrationBasis']>>;
   origin?:{store:string;item:string;context:import('./formal-delivery-context.js').FormalDeliveryContext}};
-export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;reports:FormalDeliveryReports;originStore?:string;issueVersion?:import('./project-issue-facts.js').WorkIssueFactView;assertCurrent:()=>void};
+export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;reports:FormalDeliveryReports;originStore?:string;integrationStores?:string[];
+  issueVersion?:import('./project-issue-facts.js').WorkIssueFactView;assertCurrent:()=>void};
 type FormalReviewMaterialStatus='current'|'historical'|'unknown';
 
 function materialStatus(binding:Row,source:Row):FormalReviewMaterialStatus{
@@ -91,7 +95,9 @@ function materialStatus(binding:Row,source:Row):FormalReviewMaterialStatus{
 
 export function requireDeliveryCheckpoint(review:FormalDeliveryReview|null,checkpoint?:FormalDeliveryCheckpoint|null){
   const origin=review?.reference.sourceSha256?review.origin?.store:undefined;
-  if(origin!==checkpoint?.originStore||canonical(review?.reference??null)!==canonical(checkpoint?.reference??null))
+  const stores=review?.integration?formalIntegrationStores(review.integration,origin):undefined;
+  if(origin!==checkpoint?.originStore||canonical(stores??null)!==canonical(checkpoint?.integrationStores??null)||
+     canonical(review?.reference??null)!==canonical(checkpoint?.reference??null))
     throw new Error('formal_delivery_review_required');
   checkpoint?.assertCurrent();
 }

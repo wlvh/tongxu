@@ -212,7 +212,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  effect<T>(stage:FormalStage,effect:()=>T,firstInput=false):T{
   this.accepting();
-  return this.records().effect(this.operation,stage.key,this.observations,()=>{
+  const send=()=>{
    this.assertCombinationCurrent();
    if((firstInput||stage.action.projectFiles)&&this.request.workflowReview&&stage.role==='fix'){
     assertRepairNotRevoked(this.directory);
@@ -220,7 +220,10 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     this.dualFixPeerCheck();
    }
    return effect();
-  },firstInput);
+  };
+  const integration=(this.material.sourceEvidence as Row|undefined)?.integrationReview;
+  return integration?this.q.formalIntegrationStageEffect(this.operation,stage.key,this.observations,integration.sha256,send,firstInput):
+    this.records().effect(this.operation,stage.key,this.observations,send,firstInput);
  }
  submit<T>(stage:FormalStage,effect:()=>T):T{
   return this.effect(stage,()=>{

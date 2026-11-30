@@ -9,7 +9,7 @@ import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {fileURLToPath} from 'node:url';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
-import type {ScopeBody} from '../../src/authority-contract.js';
+import {scopeBodyHash,type ActionRequest,type ScopeBody} from '../../src/authority-contract.js';
 import {canonical} from '../../src/comparison.js';
 import type {CompositionReviewPlan} from '../../src/composition-review-contract.js';
 import {compositionGitProof,compositionPrefixes} from '../../src/composition-git.js';
@@ -855,10 +855,120 @@ import('./sample.js').then(({catalog})=>{
     execFileSync('/usr/bin/git',['-C',secondFixture.entry.objects,'fetch','--no-tags',objects,newer]);
     return secondFixture.packet({pr:2,H:newer,B,sourceAt:new Date().toISOString(),...(split?{}:{mirror:first.q})});
   };
-  return {first,second,delivery,reviewA,reviewB,reports,snapshots,makeComposition,advanceSecond,git,H2,remote,remoteB,originalBody,tests,standalone};
+  return {first,second,delivery,reviewA,reviewB,reports,snapshots,makeComposition,advanceSecond,git,H2,remote,remoteB,originalBody,tests,standalone,catalog,plan};
 }
 
 const realCompositionDocker={skip:!process.env.TONGXU_TEST_DOCKER_CONFIG,timeout:240000};
+
+test('an actual integration PR uses its own formal reports for reception and managed merge preparation',realCompositionDocker,async t=>{
+  let drain=async()=>{};
+  t.after(()=>drain());
+  const f=await orderedFormalReception(t,true,'disjoint-behavior',true),d=f.delivery,q=d.q;
+  const group=await f.makeComposition('group-for-final-pr',f.snapshots),current=q.formalReviews().currentSource(group.item);
+  const begun=q.begin(group.item,'form-the-integrated-pr');assert.ok(begun.operation);
+  q.evaluate(begun.operation);
+  const adoption=d.owner.scope,scope=d.owner.a.inspectRecordedDecision(adoption.sha).proposal;
+  const action:ActionRequest={schemaVersion:1,scopeId:current.context.scope.id,scopeVersion:current.context.scope.version,
+    scopeBodySha256:scopeBodyHash(scope.body),repository:current.candidate.repository,target:current.candidate.targetRef,
+    action:'test',item:group.item,candidate:{H:current.candidate.H,B:current.candidate.B,subjectSha256:group.composition.sha256},paths:[],resourceRefs:[]};
+  const grant=await d.owner.adopt({kind:'confirm_action',adoption:adoption.sha,performerRole:'background',request:action,expiresAt:new Date(Date.now()+3600000).toISOString()});
+  const authorityIntent='fixture-integrate-final',id='own-reviewed-final-pr';
+  d.owner.a.reserveAction(authorityIntent,action,'background',grant.sha,[adoption.observation,grant.observation]);
+  const requestPath=join(d.root,'produce-formal-integration.json');
+  await writeFile(requestPath,canonical({schemaVersion:1,kind:'tongxu-minimal-integration',id,operation:begun.operation,
+    subjectSha256:group.composition.sha256,scopeSha256:hash(canonical(current.context.scope)),arrangementSha256:hash(canonical(current.context.arrangement)),
+    objects:f.first.entry.objects,selectionReason:'The combined behavior requires its own candidate review.',source:'Explicit controlled Git integration fixture.',authorityIntent}));
+  const integration=async(command:string,path:string)=>{
+    const cli=fileURLToPath(new URL('../../src/integration-cli.js',import.meta.url));
+    const {stdout}=await promisify(execFile)(process.execPath,[cli,command,'--store',d.store,'--request',path],{timeout:120000});
+    return JSON.parse(stdout);
+  };
+  const produced=await integration('run',requestPath);assert.equal(produced.phase,'produced',JSON.stringify(produced));
+  const {H,B,T,target,repository}=produced.result!.candidate,pr=99;
+  const issue={number:75,body:'Review the composed reference behavior on the exact new integration PR.',url:`https://github.com/${repository}/issues/75`};
+  const original=await formalFixture(t,'pass',false,false,{workspace:join(produced.directory,'candidate.git'),H,B,target,pr,issue,mirror:q});
+  const final:Fixture={...original,q,store:d.store,owner:d.owner,
+    entry:{...original.entry,id:'final-integration-pr',source:'integration-pr',authorization:d.entry.authorization,
+      repair:{...original.entry.repair,testPlan:f.tests,testPlanSha256:hash(await readFile(f.tests))}},
+    sources:[{id:'integration-pr',store:d.store,item:original.item}]};
+  t.after(()=>final.controls.drain());
+  const snapshot=join(original.root,'snapshot-2'),output=join(d.root,'verified-final-pr');
+  const run=await verify({snapshots:[snapshot],objects:original.entry.objects,output,plan:f.tests});
+  assert.equal(run.exit,0,JSON.stringify(run.report.gaps));
+  const packet=await readPacket(snapshot,output,join(original.root,'context-2.json')),imported=q.import(packet);
+  assert.equal(packet.summary.tree,T);assert.equal(imported.item,final.item);
+  const remote=await sourceFixture(t,repository,true,pr);
+  remote.profile.pollIntervalMs=10000;
+  await remote.change({H,B,target,body:'Fixture PR made from the controlled local integration.',
+    related:{[`repos/${repository}/issues/${issue.number}`]:{...issue,html_url:issue.url}}});
+  q.events().configure(Buffer.from(canonical(remote.profile)));
+  await sourceTick(d.store);
+  const selected=q.formalReviews().currentSource(final.item);
+  const observation=join(d.root,'observe-new-formal-pr.json'),source=remote.profile;
+  await writeFile(observation,canonical({schemaVersion:1,kind:'tongxu-observed-integration-candidate',integration:id,item:final.item,
+    packet:selected.packet,fingerprint:selected.fingerprint,source:'Controlled provider fixture of the newly produced PR.',
+    repositoryId:source.repositoryId,ghExecutable:source.ghExecutable,ghSha256:source.ghSha256,executionKind:'fixture'}));
+  const linked=await integration('observe-candidate',observation);
+  assert.equal(linked.duplicate,false);assert.equal(linked.remoteWritePerformed,false);
+  const catalog=JSON.parse(await readFile(f.catalog,'utf8')),plan=JSON.parse(await readFile(f.plan,'utf8'));
+  catalog.entries.push({...final.entry,workflowContract:'coding-loop-v2'});
+  plan.sources.push({...final.sources[0],title:'Integrated PR'});
+  const catalogBytes=canonical(catalog);
+  await writeFile(f.catalog,catalogBytes);plan.formalReview.sha256=hash(catalogBytes);
+  await writeFile(f.plan,canonical(plan));const app=await startWorkbench(f.plan);await app.close();
+  const members=[f.first.sources[0]!,f.second.sources[0]!],profiles=[f.remote!.profile,f.remoteB!.profile];
+  await Promise.all(members.map(member=>sourceTick(member.store)));
+  const loop=await SourceTickLoop.load(members.map((member,i)=>({source:member.id,profileSha256:hash(canonical(profiles[i])),maxTicks:32})),members);
+  loop.start();drain=()=>loop.drain();
+  const report=await dualReview(t,final,{registeredSource:true,reportTexts:['Final PR correctness original','Final PR impact original']});
+  assert.equal(report.phase,'pass',JSON.stringify(report.detail));
+  const finalPacket=q.formalReviews().currentSource(final.item).packet,receptionPath=join(d.root,'new-formal-pr-receiver.json');
+  const {intent}=await reserve(d,'receive',final.item);
+  await writeFile(receptionPath,canonical({...JSON.parse(await readFile(join(d.root,'plan.json'),'utf8')),
+    item:final.item,objects:original.entry.objects,governance:{authorityIntent:intent,resourceRequests:[]}}));
+  await sourceTick(d.store);
+  const receiveFinal=()=>receiverMain(['run','--plan',receptionPath]);
+  await f.remote!.change({body:'Changed original member discussion on the same head.'});
+  try{await assert.rejects(receiveFinal,/formal_composition_review_member_source_changed/);}
+  finally{await f.remote!.change({body:f.originalBody});}
+  await remote.change({H:f.first.live.candidate.H});
+  try{await assert.rejects(receiveFinal,/formal_delivery_source_changed/);}
+  finally{await remote.change({H});}
+  assert.equal(await d.count(),0);
+  const received=await receiveFinal();
+  assert.equal(received.status,'receiver_evaluated',JSON.stringify(received));assert.equal(await d.count(),1);
+  const state=q.receiverState(received.operation),wire=await readFile(join(state.receiver.directory,'claude','stdin.ndjson'));
+  assert.deepEqual(wire,state.input);
+  const sent=JSON.parse(wire.toString());
+  assert.equal(sent.binding.integrationSha256,linked.integrationSha256);
+  assert.equal(sent.data.formalReview.operation,report.operation);
+  const covered=report.material.sourceEvidence.integrationReview;
+  assert.equal(covered.associationSha256,linked.integrationSha256);
+  assert.equal(covered.original.verificationSha256,group.packet.reportHash);
+  assert.equal(covered.final.verification.verificationSha256,packet.reportHash);
+  assert.deepEqual(covered.members.map((member:any)=>member.issue.body),[f.first.live.issue.body,f.second.live.issue.body]);
+  assert.equal(sent.data.formalReview.integrationReviewSha256,covered.sha256);
+  assert.deepEqual(sent.data.formalReviewReports.reviews.map((seat:any)=>seat.report.report),['Final PR correctness original','Final PR impact original']);
+  assert.equal(sent.data.evidence.integration.source.composition.sha256,group.composition.sha256);
+  const managed=await merge(t,final,received.operation,undefined,undefined,source.repositoryId);
+  assert.equal((await managed.prepare()).merge.phase,'resources_pending');
+  assert.equal(managed.binding.packet,finalPacket);assert.equal(managed.binding.H,H);assert.equal(managed.binding.T,T);
+  const memberScope=f.first.owner.a.inspectRecordedDecision(f.first.owner.scope.sha).proposal;
+  await f.first.owner.adopt({...memberScope,scopeVersion:'S2',previousAdoption:f.first.owner.scope.sha,
+    body:{...memberScope.body,acceptance:['The product now requires a new scope.']}});
+  await assert.rejects(managed.run(),/formal_integration_member_scope_changed/);
+  assert.equal(managed.publisher.requests.filter(call=>call.method==='PUT').length,0);
+  assert.equal(q.receiverState(received.operation).result.receiver.currentMaterialMatches,false);
+  const revisedPlan=join(d.root,'new-integration-verification.json'),registered=JSON.parse(await readFile(f.tests,'utf8'));
+  await writeFile(revisedPlan,canonical({...registered,tools:registered.tools.map((tool:any)=>({...tool,timeoutMs:16000}))}));
+  const later=await f.makeComposition('changed-integration-verification',f.snapshots,revisedPlan);
+  assert.notEqual(later.packet.reportHash,group.packet.reportHash);
+  assert.equal(q.integrations().state(id).currentSource,false);
+  await assert.rejects(managed.run(),/formal_delivery_review_required|integration_original_or_validation_no_longer_current/);
+  assert.equal(managed.publisher.requests.filter(call=>call.method==='PUT').length,0);
+  t.diagnostic(JSON.stringify({H,T,finalPacket,memberReports:[f.reviewA.operation,f.reviewB.operation],finalReport:report.operation,
+    receiver:received.operation,correspondence:linked.integrationSha256,receiverWireSha256:hash(wire),receiverInputs:await d.count()}));
+});
 for(const split of [false,true])test('registered scoped reference behavior reaches independent composition reception in '+(split?'split queues':'one queue'),realCompositionDocker,async t=>{
   const f=await orderedFormalReception(t,split,'disjoint'),group=await f.makeComposition('disjoint',f.snapshots);
   assert.notEqual(group.composition.subject.testedTree,f.git('rev-parse',f.H2+'^{tree}').trim());

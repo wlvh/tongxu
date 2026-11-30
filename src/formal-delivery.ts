@@ -15,6 +15,7 @@ import {QueueStore} from './queue-store.js';
 import {gitReadOnly} from './repair-workspace.js';
 import {assertCompositionGit} from './composition-git.js';
 import {checkOwnCompositionReview} from './composition-review.js';
+import {formalIntegrationStores,readFormalIntegrationReview} from './formal-integration-review.js';
 
 export type FormalDeliveryWorkCheck=(q:QueueStore,operation:string)=>Promise<()=>void>;
 
@@ -76,6 +77,9 @@ async function checkFormalReport(q:QueueStore,review:FormalDeliveryReview,execut
   const {reference,request}=review,{candidate,material}=request;
   const original=review.origin&&review.origin.store!==q.directory?await QueueStore.open(review.origin.store):q;
   try{
+    const integration=review.integration;
+    if(integration&&canonical(await readFormalIntegrationReview(q.directory,integration))!==canonical(material.sourceEvidence?.integrationReview))
+      throw new Error('formal_integration_review_material_changed');
     let profile,issue:ProjectIssue={...material.issue,title:'',defaultBranch:candidate.target,defaultHead:candidate.B};
     let issueVersion:FormalDeliveryCheckpoint['issueVersion'];
     let readMemberIssue:((number:number)=>Promise<ProjectIssue>)|undefined;
@@ -118,6 +122,8 @@ async function checkFormalReport(q:QueueStore,review:FormalDeliveryReview,execut
     }
     // All database consumers compare this same reference again at their
     // synchronous send gate, including the recorded source for a split queue.
-    return {reference,reports:review.reports,...(original!==q?{originStore:original.directory}:{}),...(issueVersion?{issueVersion}:{}),assertCurrent};
+    const originStore=original!==q?original.directory:undefined;
+    return {reference,reports:review.reports,...(originStore?{originStore}:{}),...(issueVersion?{issueVersion}:{}),
+      ...(integration?{integrationStores:formalIntegrationStores(integration,originStore)}:{}),assertCurrent};
   }finally{if(original!==q)original.close();}
 }

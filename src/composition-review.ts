@@ -5,7 +5,8 @@ import {readOwnerSource} from './authority-source.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {canonical} from './comparison.js';
 import {assertCompositionGit} from './composition-git.js';
-import {compositionReviewSourcesSha,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewState} from './composition-review-contract.js';
+import {compositionReviewSourcesSha,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
+import type {Composition} from './composition.js';
 import {eventMaterialHash,readEventSource} from './event-source.js';
 import {assertExternalExecutable,selectExternalExecutable} from './external-executable.js';
 import {readFormalIssue} from './formal-candidate.js';
@@ -34,28 +35,33 @@ function fixedConfig(plan:CompositionReviewPlan){
   return config;
 }
 
-/** Read the existing registered member providers and Issue requirements. The
- * synthetic merge head never participates in any remote PR read. */
-async function refreshSources(q:QueueStore,plan:CompositionReviewPlan,basis:CompositionReviewBasis){
-  const directory=join(q.directory,'composition-review-source-'+randomUUID());
+async function readCompositionIssue(source:CompositionReviewSource,c:Composition['subject']['members'][number]['candidate'],
+  ref:CompositionReviewPlan['issue'],directory:string){
+  const issue=await readFormalIssue(source.profile,{repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},ref.number,directory);
+  if(hash(issue.body)!==ref.bodySha256)throw new Error('formal_composition_review_requirements_changed');
+  return {number:issue.number,body:issue.body,bodySha256:ref.bodySha256,url:issue.url};
+}
+
+/** The synthetic merge head never participates in a remote member read. */
+export async function readCompositionMembers(directory:string,composition:Composition,sources:CompositionReviewSource[]){
   await privateDirectory(directory,true);
-  const readIssue=async (source:CompositionReviewBasis['sources'][number],ref:CompositionReviewPlan['issue'],name:string)=>{
-    const c=basis.composition.subject.members[source.index]!.candidate;
-    const issue=await readFormalIssue(source.profile,{repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},ref.number,join(directory,name));
-    if(hash(issue.body)!==ref.bodySha256)throw new Error('formal_composition_review_requirements_changed');
-    return {number:issue.number,body:issue.body,bodySha256:ref.bodySha256,url:issue.url};
-  };
   const members=[];
-  for(const source of basis.sources){
-    const c=basis.composition.subject.members[source.index]!.candidate;
+  for(const source of sources){
+    const c=composition.subject.members[source.index]!.candidate;
     const live=await readEventSource(source.profile,c.pr,join(directory,'member-'+source.index),source.knownPublished);
     const latest=live.result.candidate;
     if(!live.result.complete||latest?.state!=='open'||latest.H!==c.H||latest.B!==c.B||latest.targetRef!==c.targetRef||
        eventMaterialHash(live.result.semantic)!==source.materialSha256)throw new Error('formal_composition_review_member_source_changed');
     members.push({index:source.index,materialSha256:source.materialSha256,source:live.result.semantic,
-      issue:source.issue?await readIssue(source,source.issue,'issue-'+source.index):null});
+      issue:source.issue?await readCompositionIssue(source,c,source.issue,join(directory,'issue-'+source.index)):null});
   }
-  return {issue:await readIssue(basis.sources[0]!,plan.issue,'scope-issue'),members};
+  return members;
+}
+
+async function refreshSources(q:QueueStore,plan:CompositionReviewPlan,basis:CompositionReviewBasis){
+  const directory=join(q.directory,'composition-review-source-'+randomUUID());
+  const members=await readCompositionMembers(directory,basis.composition,basis.sources),first=basis.sources[0]!;
+  return {issue:await readCompositionIssue(first,basis.composition.subject.members[first.index]!.candidate,plan.issue,join(directory,'scope-issue')),members};
 }
 
 function sameBasis(q:QueueStore,record:CompositionReviewRecord){

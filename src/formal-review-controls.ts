@@ -23,6 +23,7 @@ import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {assemblePromptSet} from './role-prompts.js';
 import {captureFormalReviewAI,captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationEvidence} from './ai-settings.js';
 import {currentReviewPageQueue,formalReviewMaterial} from './formal-review-material.js';
+import {readFormalIntegrationReview} from './formal-integration-review.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {runDualFormalReviewRound} from './formal-dual-review.js';
 import {runFormalReviewRound} from './formal-review.js';
@@ -965,6 +966,12 @@ export class FormalReviewControls{
    if(previousPeer)sourceEvidence={...(sourceEvidence as Row),previousFormalPeer:previousPeer};
    const integration=projectCombination?.integration;
    if(integration)sourceEvidence={...(sourceEvidence as Row),projectIntegration:{H:projectCombination.H,...integration}};
+   const orderedIntegration=q.formalIntegrationBasis(selected.id,current.packet,config.executionKind??'native_capture');
+   if(orderedIntegration){
+    if(entry.repair.testPlanSha256!==orderedIntegration.evidence.final.verification.planSha256)
+     throw new Error('formal_integration_verification_changed');
+    sourceEvidence={...(sourceEvidence as Row),integrationReview:await readFormalIntegrationReview(q.directory,orderedIntegration)};
+   }
    if(projectCombination?.shared)sourceEvidence={...(sourceEvidence as Row),projectSharedSupplement:sharedCombinationEvidence(projectCombination.shared)};
    if(dual&&!projectCombination&&adopted.proposal.kind==='adopt_scope'){
     const coverage=q.memberCompositionObservations(selected.id,current.packet,entry.repair.testPlanSha256,adopted.proposal.body);
@@ -1047,6 +1054,10 @@ export class FormalReviewControls{
     const live=await this.read(entry,source);
     const expected={repository:request.candidate.repository,pr:request.candidate.pr,H:request.candidate.H,B:request.candidate.B,target:request.candidate.target};
     if(canonical(live.candidate)!==canonical(expected)||hash(live.issue.body)!==entry.issue.bodySha256||(live.evidence as Row)?.materialSha256!==(request.material.sourceEvidence as Row)?.materialSha256)throw new Error('formal_candidate_or_requirements_changed');
+    const integration=q.formalIntegrationBasis(state.item,state.packet,request.executionKind);
+    if(canonical(integration?await readFormalIntegrationReview(q.directory,integration):null)!==
+       canonical((request.material.sourceEvidence as Row)?.integrationReview??null))
+     throw new Error('formal_integration_review_material_changed');
     if(request.supplementVerification)await verifiedRepairSupplementTests(request.supplementVerification,request.candidate.H);
     if(request.historicalWorkTestSource)await this.verifyHistoricalWork(q,state);
     if(request.previousOperation&&request.projectWorkTest&&!request.historicalWorkRevalidation)
