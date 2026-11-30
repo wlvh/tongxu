@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,writeFile,mkdir,rm,realpath} from 'node:fs/promises';
+import {mkdtemp,writeFile,mkdir,rm,realpath,readFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -33,10 +33,12 @@ test('additional formal caller reads use immutable original objects and refuse p
 
 test('full PR 137 Git material and combination review expose every byte through verified pages',async t=>{
  const objects=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
- const H='f4c2d08647e35b241c5fe32e7c8950c79378625c',B='255a0954fa266130b717a0c8474c6acf3589ea35';
- const run=(...args:string[])=>execFileSync('/usr/bin/git',['--no-replace-objects','-C',objects,...args],{maxBuffer:4*1024*1024,stdio:['ignore','pipe','pipe']});
+ const H='d2cdf9114218309c9fc013ad211ce59fe17efa7a',B='255a0954fa266130b717a0c8474c6acf3589ea35';
+ const run=(...args:string[])=>execFileSync('/usr/bin/git',['--no-replace-objects','-C',objects,...args],{maxBuffer:8*1024*1024,stdio:['ignore','pipe','pipe']});
  try{run('cat-file','-e',H+'^{commit}');run('cat-file','-e',B+'^{commit}');}catch{t.skip('full PR 137 Git objects are unavailable');return;}
- const issue={number:123,body:'Preserve the complete requirements for this formal material regression.',url:'https://github.com/wlvh/tongxu/issues/123'};
+ const issue={number:123,body:process.env.TONGXU_TEST_FORMAL_ISSUE_BODY?
+   await readFile(process.env.TONGXU_TEST_FORMAL_ISSUE_BODY,'utf8'):'Preserve the complete requirements for this formal material regression.',
+   url:'https://github.com/wlvh/tongxu/issues/123'};
  const adoptedScope={goal:'Review the full combined candidate'};
  const started=performance.now();
  const material=await formalReviewMaterial({objects,candidate:{repository:'wlvh/tongxu',pr:137,H,B,target:'main',
@@ -44,8 +46,9 @@ test('full PR 137 Git material and combination review expose every byte through 
  const combination=await formalCombinationEvidence(objects,B,B,H);
  const diff=run('diff','--no-ext-diff','--no-textconv','--no-renames','--full-index','--binary',B,H,'--');
  const path='tests/project-repair/integration.test.ts',file=run('show',H+':'+path);
- assert.ok(diff.length>1600000&&file.length>256*1024);
- assert.equal(material.changedPaths.length,100);
+ assert.equal(diff.length,4211898);
+ assert.ok(file.length>256*1024);
+ assert.equal(material.changedPaths.length,182);
  assert.deepEqual(material.issue,issue);
  const {sha256,...record}=material;
  assert.equal(hash(canonical(record)),sha256);
@@ -63,6 +66,7 @@ test('full PR 137 Git material and combination review expose every byte through 
      return {coverageGaps:requested?[requested]:[]};
    });
    assert.deepEqual(Buffer.concat(pages.d0!),diff);
+   assert.equal(pages.d0!.length,17);
    assert.deepEqual(Buffer.concat(pages['f'+at]!),file);
    assert.equal(manifest.sources[at]!.sha256,hash(file));
    await assert.rejects(readFormalMaterialPage(objects,{...manifest,diffs:[{...manifest.diffs[0]!,sha256:'0'.repeat(64)}]},'d0',0),/formal_material_page_changed/);
@@ -71,6 +75,17 @@ test('full PR 137 Git material and combination review expose every byte through 
  assert.equal((await readFormalSource(objects,H,path)).text,file.toString());
  t.diagnostic(JSON.stringify({inlineRequestBytes:Buffer.byteLength(canonical(material)),diffBytes:diff.length,
    largeSourceBytes:file.length,elapsedMs:Math.round(performance.now()-started)}));
+});
+
+test('mandatory diff pages exceeding the wire budget block both preparations',async t=>{
+ const f=await fixture(t);
+ const {B}=f.request.candidate;
+ // The raw diff fits, but JSON escaping these pages takes it over the wire limit.
+ for(let i=0;i<12;i++)await writeFile(join(f.objects,'quoted-'+i+'.txt'),('"'.repeat(100)+'\n').repeat(3600));
+ f.git(['add','.']);f.git(['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m','over-budget formal pages']);
+ const H=f.git(['rev-parse','HEAD']),candidate={...f.request.candidate,H};
+ await assert.rejects(formalReviewMaterial({...f.request,candidate}),/formal_material_page_budget/);
+ await assert.rejects(formalCombinationEvidence(f.objects,B,B,H),/formal_material_page_budget/);
 });
 
 

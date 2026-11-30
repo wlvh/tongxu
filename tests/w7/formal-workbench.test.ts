@@ -654,11 +654,12 @@ test('formal impact revocation after dispatch registration blocks dual-review Mo
 
 test('normal formal controller registers both original reviewers on the full PR 137 Git objects',async t=>{
  const workspace=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
- const H='f4c2d08647e35b241c5fe32e7c8950c79378625c',B='255a0954fa266130b717a0c8474c6acf3589ea35';
+ const H='d2cdf9114218309c9fc013ad211ce59fe17efa7a',B='255a0954fa266130b717a0c8474c6acf3589ea35';
  try{await git(workspace,['cat-file','-e',H+'^{commit}']);await git(workspace,['cat-file','-e',B+'^{commit}']);}
  catch{t.skip('full PR 137 Git objects are unavailable');return;}
- const issue={number:72,body:'Fixture adoption for the exact complete PR 137 Git object pair.',
-   url:'https://github.com/fixture/reception/issues/72'};
+ const issue={number:123,body:process.env.TONGXU_TEST_FORMAL_ISSUE_BODY?
+   await readFile(process.env.TONGXU_TEST_FORMAL_ISSUE_BODY,'utf8'):'Fixture adoption for the exact complete PR 137 Git object pair.',
+   url:'https://github.com/fixture/reception/issues/123'};
  const {f,peer}=await dualPrograms(t,'pass',undefined,{workspace,H,B,issue});
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
    verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
@@ -673,14 +674,15 @@ test('normal formal controller registers both original reviewers on the full PR 
  const r=await controls.report(f.entry.id,op);
  assert.equal(r.phase,'pass',JSON.stringify(r.detail));
  assert.equal(r.material.candidate.H,H);assert.equal(r.material.candidate.B,B);
- assert.equal(r.material.changedPaths.length,100);assert.ok(r.material.reviewPages);
+ assert.equal(r.material.changedPaths.length,182);assert.equal(r.material.issue.body,issue.body);
+ assert.equal(r.material.reviewPages.diffs[0].bytes,4211898);
  const request=f.q.formalReviews().state(op).request,diffSha=r.material.diffSha256;
  for(const [lane,method] of [['correctness','turn/start'],['impact','session/prompt']] as const){
    const raw=await readFile(join(request.directory,'round-1-'+lane+'-initial','stdin.ndjson'));
    const turns=raw.toString().trim().split('\n').map(row=>JSON.parse(row))
      .filter(row=>row.method===method).map(row=>JSON.parse((row.params.input??row.params.prompt)[0].text));
    const pages=turns.filter(turn=>turn.page?.id==='d0').map(turn=>turn.page);
-   assert.ok(pages.length>1);
+   assert.equal(pages.length,17);
    assert.equal(hash(pages.map(page=>page.text).join('')),diffSha);
    assert.equal(turns.at(-1).phase,'initial-report-exchange');
    t.diagnostic(lane+' original wire: '+raw.length+' bytes over '+turns.length+' turns');
@@ -1825,7 +1827,7 @@ for(const mode of ['current','legacy-partial','legacy-complete'])test(
  'historical combination exchange preserves the original '+mode+' source capture',async t=>{
  const legacy=mode!=='current',legacyComplete=mode==='legacy-complete';
  const workspace=await realpath(fileURLToPath(new URL('../../../',import.meta.url)));
- const H='f4c2d08647e35b241c5fe32e7c8950c79378625c',B='255a0954fa266130b717a0c8474c6acf3589ea35';
+ const H=legacy?'f4c2d08647e35b241c5fe32e7c8950c79378625c':'d2cdf9114218309c9fc013ad211ce59fe17efa7a',B='255a0954fa266130b717a0c8474c6acf3589ea35';
  try{await git(workspace,['cat-file','-e',H+'^{commit}']);await git(workspace,['cat-file','-e',B+'^{commit}']);}
  catch{t.skip('full PR 137 Git objects are unavailable');return;}
  const {f,peer}=await dualPrograms(t,'pass');
@@ -1854,8 +1856,10 @@ for(const mode of ['current','legacy-partial','legacy-complete'])test(
    .replace("reviewedInputSha256:envelope.material.sha256,verdict:'PASS'",
      "reviewedInputSha256:envelope.reviewedInputSha256,verdict:"+requests('envelope')+".length?'REWORK_REQUIRED':'PASS'")
    .replace('findings:[],coverageGaps:[],ownerQuestions:[]','findings:[],coverageGaps:'+requests('envelope')+',ownerQuestions:[]'));
+ const body=!legacy&&process.env.TONGXU_TEST_FORMAL_ISSUE_BODY?
+   await readFile(process.env.TONGXU_TEST_FORMAL_ISSUE_BODY,'utf8'):'Fixed requirements';
  const material={work:randomUUID(),repository:'wlvh/tongxu',head:H,goal:'Keep complete fixed evidence',
-   issue:{number:123,body:'Fixed requirements',bodySha256:hash('Fixed requirements'),url:'https://github.com/wlvh/tongxu/issues/123'},
+   issue:{number:123,body,bodySha256:hash(body),url:'https://github.com/wlvh/tongxu/issues/123'},
    integration:{previousWorkHead:H,originalBase:B,base:B,tree:await git(workspace,['rev-parse',H+'^{tree}']),target:'main',
      registeredTests:{fixture:true},...paged}};
  const choice={
@@ -1961,6 +1965,7 @@ for(const mode of ['current','legacy-partial','legacy-complete'])test(
      .filter(row=>row.method===method).map(row=>JSON.parse((row.params.input??row.params.prompt)[0].text));
    const collected=(id:string)=>turns.filter(turn=>turn.page?.id===id).map(turn=>turn.page.text).join('');
    assert.equal(hash(collected('d0')),paged.reviewPages.diffs[0]!.sha256);
+   if(!legacy)assert.equal(turns.filter(turn=>turn.page?.id==='d0').length,17);
    assert.equal(hash(collected(sourceId)),paged.reviewPages.sources[fileIndex]!.sha256);
    assert.equal(hash(collected(otherId)),paged.reviewPages.sources[otherIndex]!.sha256);
    assert.ok(turns.at(-1).peer);

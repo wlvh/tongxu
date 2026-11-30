@@ -13,6 +13,7 @@ export type FormalMaterialRequest={objects:string;candidate:FormalCandidate;issu
 
 const inlineLimit=2*1024*1024;
 const pageLimit=256*1024;
+const pageWireLimit=8*1024*1024;
 const decode=(bytes:Buffer)=>new TextDecoder('utf8',{fatal:true,ignoreBOM:true}).decode(bytes);
 const git=async(objects:string,args:string[],maxBuffer=4*1024*1024)=>(await exec('/usr/bin/git',[
  '--no-replace-objects','--literal-pathspecs','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c',
@@ -20,7 +21,9 @@ const git=async(objects:string,args:string[],maxBuffer=4*1024*1024)=>(await exec
 ],{env:{...safeEnv,GIT_NO_LAZY_FETCH:'1',GIT_TERMINAL_PROMPT:'0'},timeout:10000,maxBuffer,encoding:'buffer'})).stdout;
 const commit=(value:string)=>/^[a-f0-9]{40}$/.test(value);
 const reference=(text:string)=>({sha256:hash(text),bytes:Buffer.byteLength(text)});
-const diffBytes=(objects:string,from:string,to:string)=>git(objects,['diff','--no-ext-diff','--no-textconv','--no-renames','--full-index','--binary',from,to,'--']);
+const diffBytes=(objects:string,from:string,to:string,legacy=false)=>boundedDiff(objects,[
+  'diff','--no-ext-diff','--no-textconv',...(legacy?[]:['--no-renames','--full-index','--binary']),from,to,'--'
+]);
 const changedPaths=async(objects:string,from:string,to:string)=>decode(await git(objects,['diff','--no-renames','--name-only','-z',from,to,'--'])).split('\0').filter(Boolean);
 type SourceReference={path:string;H:string;object:string;mode:string;sha256:string;bytes:number};
 type DiffReference={from:string;to:string;sha256:string;bytes:number};
@@ -38,6 +41,17 @@ export const isReviewPageRequest=(gap:string)=>gap.startsWith('material:')||gap.
 export class FormalMaterialPageBudgetExceeded extends Error {
   constructor(){super('formal_material_page_budget');}
 }
+async function boundedDiff(objects:string,args:string[]){
+  try{return await git(objects,args,pageWireLimit);}
+  catch(error){
+    if(error instanceof Error&&'code' in error&&error.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+      throw new FormalMaterialPageBudgetExceeded();
+    throw error;
+  }
+}
+function assertPageBudget(turns:number,wireBytes:number){
+  if(turns>formalMaterialPageTurns||wireBytes>pageWireLimit)throw new FormalMaterialPageBudgetExceeded();
+}
 async function sourceAt(objects:string,H:string,path:string,maxBuffer=4*1024*1024){
   const listing=decode(await git(objects,['ls-tree','-z',H,'--',path]));
   if(!listing)return null;
@@ -46,13 +60,30 @@ async function sourceAt(objects:string,H:string,path:string,maxBuffer=4*1024*102
   const bytes=await git(objects,['cat-file','blob',match[2]!],maxBuffer);
   return {path,H,object:match[2]!,mode:match[1]!,sha256:hash(bytes),bytes:bytes.length,text:decode(bytes)};
 }
-function pageText(bytes:Buffer,offset:number){
+function pageText(bytes:Buffer,offset:number,sha256=hash(bytes)){
   const continuation=(i:number)=>(bytes[i]!&0xc0)===0x80;
   if(!Number.isSafeInteger(offset)||offset<0||offset>bytes.length||offset===bytes.length&&offset!==0||continuation(offset))
     throw new Error('formal_material_page_invalid');
   let end=Math.min(offset+pageLimit,bytes.length);
   while(end<bytes.length&&continuation(end))end--;
-  return {offset,nextOffset:end===bytes.length?null:end,sha256:hash(bytes),text:decode(bytes.subarray(offset,end))};
+  return {offset,nextOffset:end===bytes.length?null:end,sha256,text:decode(bytes.subarray(offset,end))};
+}
+const diffPage=(ref:DiffReference,bytes:Buffer,id:string,offset:number)=>
+  ({id,from:ref.from,to:ref.to,...pageText(bytes,offset,ref.sha256)});
+
+/** Fail before preparing an audit when its mandatory pages alone cannot fit. */
+function requiredDiffs(diffs:Array<{from:string;to:string;text:string}>){
+  let turns=0,wireBytes=0;
+  return diffs.map(({from,to,text},index)=>{
+    const ref={from,to,...reference(text)},bytes=Buffer.from(text);
+    if(!ref.bytes)return ref;
+    for(let offset:number|null=0;offset!==null;){
+      const page=diffPage(ref,bytes,'d'+index,offset);
+      assertPageBudget(++turns,wireBytes+=Buffer.byteLength(canonical(page)));
+      offset=page.nextOffset;
+    }
+    return ref;
+  });
 }
 export async function readFormalMaterialPage(objects:string,pages:ReviewPages,id:string,offset:number){
   if(resolve(objects)!==objects||await realpath(objects)!==objects||!Number.isSafeInteger(offset)||offset<0)
@@ -65,7 +96,7 @@ export async function readFormalMaterialPage(objects:string,pages:ReviewPages,id
     if(!ref||!commit(ref.from)||!commit(ref.to))throw new Error('formal_material_page_invalid');
     const bytes=await diffBytes(objects,ref.from,ref.to);
     if(bytes.length!==ref.bytes||hash(bytes)!==ref.sha256)throw new Error('formal_material_page_changed');
-    return {id,from:ref.from,to:ref.to,...pageText(bytes,offset)};
+    return diffPage(ref,bytes,id,offset);
   }
   const ref=pages.sources[index];
   if(!ref||!commit(ref.H)||!safeRelativePath(ref.path))throw new Error('formal_material_page_invalid');
@@ -134,8 +165,7 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
     }
   };
   const send=async(page:unknown)=>{
-    if(++index>formalMaterialPageTurns||(wireBytes+=Buffer.byteLength(canonical(page)))>8*1024*1024)
-      throw new FormalMaterialPageBudgetExceeded();
+    assertPageBudget(++index,wireBytes+=Buffer.byteLength(canonical(page)));
     result=await turn(page,index);
     directives(result.coverageGaps);
   };
@@ -209,7 +239,7 @@ export async function formalReviewMaterial(request:FormalMaterialRequest){
   const bytes=Buffer.from(canonical(value));
   if(bytes.length<=inlineLimit)return {...value,sha256:hash(bytes)} as typeof value&{sha256:string;reviewPages?:ReviewPages};
   const reviewPages:ReviewPages={
-    diffs:[{from:mergeBase,to:candidate.H,...reference(diff)},...(originalBase?[{from:originalBase,to:candidate.B,...reference(baseDiff)}]:[])],
+    diffs:requiredDiffs([{from:mergeBase,to:candidate.H,text:diff},...(originalBase?[{from:originalBase,to:candidate.B,text:baseDiff}]:[])]),
     sources:files.map(({revision,text,...file})=>({...file,H:revision==='head'?candidate.H:mergeBase}))
   };
   const compact={...value,diff:'',...(value.integrationBase?{integrationBase:{...value.integrationBase,diff:''}}:{}),files:files.filter(file=>!affected.includes(file.path)||required.includes(file.path)||agentPaths.has(file.path)),reviewPages};
@@ -231,6 +261,7 @@ export async function formalCombinationEvidence(objects:string,H0:string,B:strin
   const [diff,baseChanges,workPaths,basePaths]=await Promise.all([
     diffBytes(objects,B,H).then(decode),diffBytes(objects,H0,B).then(decode),changedPaths(objects,B,H),changedPaths(objects,H0,B)
   ]);
+  const diffs=requiredDiffs([{from:B,to:H,text:diff},{from:H0,to:B,text:baseChanges}]);
   const paths=[...new Set([...workPaths,...basePaths])].sort(),rules=new Set(['AGENTS.md','SOP.md']);
   if(paths.length>256||!paths.every(safeRelativePath))throw new Error('formal_complete_material_limit');
   for(const path of paths)
@@ -255,12 +286,12 @@ export async function formalCombinationEvidence(objects:string,H0:string,B:strin
   const [projectRules,affectedFiles]=await Promise.all([readFiles(rules),readFiles(paths)]);
   // Keep historical inline material observations byte-compatible. Paged diffs
   // retain the complete Git output, including line endings and full object ids.
-  const legacyDiff=(from:string,to:string)=>git(objects,['diff','--no-ext-diff','--no-textconv',from,to,'--']).then(bytes=>decode(bytes).trim());
-  const [inlineDiff,inlineBase]=await Promise.all([legacyDiff(B,H),legacyDiff(H0,B)]);
+  const legacyDiff=(from:string,to:string)=>diffBytes(objects,from,to,true).then(bytes=>decode(bytes).trim());
+  const [inlineDiff,inlineBase]=ordered?[diff,baseChanges]:await Promise.all([legacyDiff(B,H),legacyDiff(H0,B)]);
   const legacyText=(file:typeof affectedFiles[number])=>({...file,text:file.text.replace(/^\uFEFF/,'')});
-  return {inline:{diff:ordered?diff:inlineDiff,baseChanges:ordered?baseChanges:inlineBase,projectRules:projectRules.map(legacyText),affectedFiles:affectedFiles.map(legacyText)},
+  return {inline:{diff:inlineDiff,baseChanges:inlineBase,projectRules:projectRules.map(legacyText),affectedFiles:affectedFiles.map(legacyText)},
     paged:{projectRules,diff:'',baseChanges:'',affectedFiles:[],reviewPages:{
-      diffs:[{from:B,to:H,...reference(diff)},{from:H0,to:B,...reference(baseChanges)}],sources:affectedFiles.map(sourceReference)
+      diffs,sources:affectedFiles.map(sourceReference)
     } satisfies ReviewPages}};
 
 }
