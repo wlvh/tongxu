@@ -4,6 +4,7 @@ import {exactKeys} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
 import {FormalReviews,type FormalDeliveryCheckpoint,type FormalDeliveryReview} from './formal-review-store.js';
 import {requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
+import {compositionGitProof,compositionPrefixes,type CompositionGitOriginal} from './composition-git.js';
 import {IssueImplementations} from './issue-implementation-store.js';
 import type {ImplementationRequest} from './issue-implementation.js';
 import {parsePublicationPlan,publicationAuthorityPayloadSha} from './publication-contract.js';
@@ -36,7 +37,7 @@ import {lstatSync,realpathSync} from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hash, privateDirectory } from './snapshot.js';
-import { repoPattern, shaPattern, now } from './contract.js';
+import { repoPattern, now } from './contract.js';
 import { candidateKey, targetKey } from './queue-evidence.js';
 import type { Packet, QueueContext } from './queue-evidence.js';
 import type { Candidate } from './contract.js';
@@ -521,11 +522,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
          selected.prerequisites.length||!testedHead||!testedTree||selected.tree!==testedTree)
         throw new Error('formal_delivery_review_required');
       const needed=()=>new Error('formal_delivery_composition_review_required');
-      const prefixes=(report.stages as Row[]).map(({index,inputHead,parent,head,tree})=>({index,inputHead,parent,head,tree}));
-      if(prefixes.length!==members.length+1||prefixes.some(({index,inputHead,parent,head,tree},i)=>
-          index!==i||![inputHead,parent,head,tree].every(sha=>typeof sha==='string'&&shaPattern.test(sha))||
-          (i===0?head!==composition.subject.B:inputHead!==members[i-1]!.candidate.H||parent!==prefixes[i-1]!.head))||
-         prefixes.at(-1)?.head!==testedHead||prefixes.at(-1)?.tree!==testedTree)throw needed();
+      const prefixes=compositionPrefixes(composition,report.stages),git=this.compositionGit(groupPacket.report_hash,composition);
       const proofs=members.map(member=>{
         const {candidate,manifestHash,index}=member;
         const sources=configured.filter(link=>sameFormalPR(link.source,candidate));
@@ -549,7 +546,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         if(!proof||link&&proof.request.entry!==link.source.entry)throw new Error('formal_delivery_review_required');
         assertOrdinaryFormalWork(link?.ordinary??null,proof.request as FormalFrozenRequest);
         const memberReport=original.packetEvidence(original.packet(current.packet)).report;
-        if(prefixes[index+1]!.tree!==proof.reports.tree||proof.request.material.mergeBase!==candidate.B||
+        if((git?.proof.members[index]?.tree??prefixes[index+1]!.tree)!==proof.reports.tree||proof.request.material.mergeBase!==candidate.B||
            memberReport.dependencyHash!==report.dependencyHash)throw needed();
         const sourceSha256=hash(canonical({store:original.directory,item:current.item,packet:current.packet,
           source:link?.source??null,files:link?[link.context.plan,link.context.catalog,link.context.projectWork??null,link.context.implementation??null]:[]}));
@@ -559,11 +556,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const {workflowRevision,workflowPackageSha256}=proofs[0]!.proof.reference;
       if(proofs.some(({proof})=>proof.reference.workflowRevision!==workflowRevision||proof.reference.workflowPackageSha256!==workflowPackageSha256))
         throw new Error('receiver_workflow_revision_mismatch');
+      if(git&&(!git.proof.reuse||git.proof.reuse==='disjoint-text-additions'&&report.schemaVersion!==2))throw needed();
       const reference:FormalCompositionReference={kind:'ordered-member-review-reuse',subjectSha256:composition.sha256,packet,
-        verificationSha256:groupPacket.report_hash,testedHead,testedTree,prefixes,
+        verificationSha256:groupPacket.report_hash,testedHead,testedTree,prefixes,...(git?{git:git.proof}:{}),
         members:proofs.map(({sourceSha256,proof},index)=>({index,manifestSha256:members[index]!.manifestHash,sourceSha256,review:proof.reference})),
         workflowRevision,workflowPackageSha256};
-      return {composition:reference,members:proofs};
+      return {composition:reference,members:proofs,...(git?{git:{original:git,subject:composition}}:{})};
     }finally{
       for(const q of opened.values())if(q!==this){if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
     }
@@ -1861,6 +1859,28 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return { ...result, duplicate: false, currentPacket: packetId, modelDispatched: false };
   }
   import(packet: Packet): Row {return this.importPacket(packet);}
+  importComposition(packet:Packet,objects:string):Row{
+    const composition=packet.summary.composition;
+    if(!composition||!packet.summary.evidenceComplete)throw new Error('formal_delivery_composition_verification_changed');
+    const report=JSON.parse(packet.blobs.get(packet.reportHash)!.toString()),prefixes=compositionPrefixes(composition,report.stages);
+    const proof=compositionGitProof(objects,composition,prefixes,packet.reportHash),bytes=Buffer.from(canonical({objects,proof}));
+    return this.transaction(()=>{
+      const result=this.importPacket(packet,undefined,fn=>fn()),key='composition-git:'+packet.reportHash,sha=hash(bytes);
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);
+      this.db.prepare('INSERT OR IGNORE INTO meta VALUES(?,?)').run(key,sha);
+      if((this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as Row).value!==sha)
+        throw new Error('formal_delivery_composition_git_original_is_fixed');
+      return result;
+    });
+  }
+  private compositionGit(reportSha256:string,composition:Composition):CompositionGitOriginal|undefined{
+    const saved=this.db.prepare('SELECT value FROM meta WHERE key=?').get('composition-git:'+reportSha256) as Row|undefined;
+    if(!saved)return undefined;
+    const original=JSON.parse(this.blob(saved.value).toString()) as CompositionGitOriginal;
+    if(original.proof.verificationSha256!==reportSha256||original.proof.subjectSha256!==composition.sha256)
+      throw new Error('formal_delivery_composition_verification_changed');
+    return original;
+  }
   importFormalCandidate(packet:Packet,operation:string,result?:Row):Row{
     return this.transaction(()=>{
       if(result)this.formalReviewRecords(fn=>fn()).finish(operation,result);

@@ -13,6 +13,7 @@ import type {FormalFrozenRequest} from './formal-review-host.js';
 import type {ProjectIssue} from './project-work-store.js';
 import {QueueStore} from './queue-store.js';
 import {gitReadOnly} from './repair-workspace.js';
+import {assertCompositionGit} from './composition-git.js';
 
 export type FormalDeliveryWorkCheck=(q:QueueStore,operation:string)=>Promise<()=>void>;
 
@@ -29,14 +30,19 @@ export async function checkFormalReception(q:QueueStore,item:string,packet:numbe
   const review=q.formalReceptionReview(item,packet,executionKind);
   if(!review)return null;
   if(!('composition' in review))return checkFormalReport(q,review,executionKind,checkWork);
-  await checkReviewedTrees(review,objects);
+  const git=review.git;
+  if(git)assertCompositionGit(git.original,git.subject);
+  else await checkReviewedTrees(review,objects);
   const checkpoints:FormalDeliveryCheckpoint[]=[];
   // A member retains its own work/source configuration. A consumer's local
   // work lookup could point to a different entry from the original member.
   for(const member of review.members)checkpoints.push(await checkFormalReport(q,member.proof,executionKind));
   return {composition:review.composition,reports:checkpoints.map(checkpoint=>checkpoint.reports),
     issueVersions:checkpoints.map(checkpoint=>checkpoint.issueVersion??null),
-    originStores:compositionReviewStores(review),assertCurrent:()=>{for(const checkpoint of checkpoints)checkpoint.assertCurrent();}};
+    originStores:compositionReviewStores(review),assertCurrent:()=>{
+      if(git)assertCompositionGit(git.original,git.subject);
+      for(const checkpoint of checkpoints)checkpoint.assertCurrent();
+    }};
 }
 
 async function checkReviewedTrees(review:FormalCompositionReview,objects:string){

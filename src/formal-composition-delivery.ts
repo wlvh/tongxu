@@ -1,17 +1,20 @@
 import {canonical} from './comparison.js';
 import type {FormalDeliveryCheckpoint,FormalDeliveryReference,FormalDeliveryReports,FormalDeliveryReview} from './formal-review-store.js';
 import {requireDeliveryCheckpoint} from './formal-review-store.js';
+import type {CompositionGitOriginal,CompositionGitProof,CompositionPrefix} from './composition-git.js';
+import type {Composition} from './composition.js';
 
 export type FormalCompositionReference={
   kind:'ordered-member-review-reuse';
   subjectSha256:string;packet:number;verificationSha256:string;
   testedHead:string;testedTree:string;
-  prefixes:Array<{index:number;inputHead:string;parent:string;head:string;tree:string}>;
+  prefixes:CompositionPrefix[];git?:CompositionGitProof;
   members:Array<{index:number;manifestSha256:string;sourceSha256:string;review:FormalDeliveryReference}>;
   workflowRevision:string;workflowPackageSha256:string;
 };
 export type FormalCompositionReview={
   composition:FormalCompositionReference;
+  git?:{original:CompositionGitOriginal;subject:Composition};
   members:Array<{store:string;proof:FormalDeliveryReview}>;
 };
 export type ReceiverFormalReview=FormalDeliveryReview|FormalCompositionReview;

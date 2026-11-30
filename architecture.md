@@ -138,7 +138,7 @@ Git 跟踪源码、测试、角色提示、页面资产、规范和历史设计/
 
 `reception-controls` 对正常新接收使用同一项目设置回调，仅固定专用 receiver 角色；旧 receiver 以及已保存而未发送的原计划先复用原绑定，不读取新偏好。`receiver` 保留 Claude 默认/旧捕获，并可沿同一生命周期使用 Kimi。`formal-kimi` 仅以两个固定角色身份共享无工具 ACP 检查，formal 旧请求/完成格式不变；Kimi receiver 完成件另保留准确全文供原无效结果纠正和发布回流。`LiveProcess.request` 的可选同步 effect 将 Kimi 实际问题写入包在原 receiver 事务中；原调用未传 effect 时保持原行为。`receiver-metadata` 只从注册计划/捕获 blobs 投影真实程序、模型与会话，供队列页面和 ReviewRecords 共用，不探测当前安装。传播验证见 `tests/w3/receiver-kimi.test.ts`、原 receiver/治理/纠正、判断记录、AI设置/正常入口及 formal Kimi 测试。
 
-由 `composition-cli import` 导入的有序多 PR 验证沿固定 `receiver-cli run` 接收。需要正式审核时，每个成员使用自己的当前材料、采用范围和两家公司原报告。复用要求原审阅树与每段受测树一致，最终树保留前序已审改动，并有同一依赖记录；新集成树、覆盖前序改动和同一 PR 的多个历史成员保持待组审。接收输入绑定顺序、所有验证前缀、最终受测提交和树及每份原报告。最后发送按队列路径的固定次序锁定消费者和全部来源，再核原件和授权。接收者返回准确组合及报告绑定的独立判断，原通过失效后仍可查阅。传播验证见 `tests/merge/formal-admission.test.ts` 与原 `tests/composition/reception.test.ts`。
+由 `composition-cli import` 导入的有序多 PR 验证沿固定 `receiver-cli run` 接收。需要正式审核时，每个成员使用自己的当前材料、采用范围和两家公司原报告。接收绑定顺序、所有受测前缀、最终提交和树、依赖记录及原报告。已有等树前缀可复用。组合另产生一棵树时，只有经实际 Git 对象证明独立新增参考文本、原样应用且保留所有前序变更的分支可复用。导入时固定 W2 原 Git 缓存和验证摘要，按 NUL 分隔的路径、旧新 blob 与文件模式核对；代码、配置、覆盖前序改动及同 PR 历史成员需要组自身结论。最后发送按队列路径的固定次序锁定消费者和全部来源，再核原件、Git 证明和授权。接收者对准确组合返回独立判断，旧原件保持可查。传播验证见 `tests/merge/formal-admission.test.ts` 与原 `tests/composition/reception.test.ts`。
 
 正式当前性检查把冻结 Issue/采用范围与要求摘要及原 AuthorityRecords 当前采用绑定，host 刷新后消费实际采用来源，PASS 终结事务再次核对。此检查不依赖已返回阶段的执行权或已结算资源；采用改变时保留旧报告并等待新准入，不修改原输入。正式后继登记和中央 check/effect 事务沿固定 previousOperation 核父祖先停止，公开状态继承同一停止；正常已完成但未停止的父轮不需保留旧运行 claim，已发结果仍可保存。反证正式结论复用原 owner/PASS 判定，修复 needs_owner 也消费既有 owner 出口。
 
