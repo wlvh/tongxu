@@ -5,6 +5,7 @@ import {readFile,writeFile,rename} from 'node:fs/promises';
 import {execFileSync} from 'node:child_process';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
+import {fileURLToPath} from 'node:url';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {canonical} from '../../src/comparison.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
@@ -17,6 +18,7 @@ import {ProjectWork,type FormalCombinationBinding} from '../../src/project-work.
 import {QueueStore} from '../../src/queue-store.js';
 import {checkFormalDelivery} from '../../src/formal-delivery.js';
 import {receiverMain} from '../../src/receiver-cli.js';
+import type {ReceiverPlan} from '../../src/receiver.js';
 import {readPacket} from '../../src/queue-evidence.js';
 import {resourceAction} from '../../src/resource-claims.js';
 import {Snapshot,hash} from '../../src/snapshot.js';
@@ -698,6 +700,207 @@ for(const split of [false,true])test('a reviewed member cannot authorize recepti
   await assert.rejects(receiverMain(['run','--plan',path]),/formal_delivery_review_required/);
   assert.equal(await f.count(),0);
   assert.equal(f.q.status().claims.length,0);
+});
+
+async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'separate'|'overwrite'='stacked'){
+  const first=await formalFixture(t),{B,H,repository,target}=first.live.candidate,objects=first.entry.objects;
+  const git=(...args:string[])=>execFileSync('/usr/bin/git',['-c','core.hooksPath=/dev/null','-C',objects,...args],{encoding:'utf8'});
+  if(change==='separate'){
+    git('checkout','--detach',B);
+    for(const name of ['AGENTS.md','SOP.md','test.mjs'])await writeFile(join(objects,name),git('show',H+':'+name));
+  }
+  if(change==='overwrite')await writeFile(join(objects,'sample.js'),'export const value=3;\n');
+  await writeFile(join(objects,'second-feature.json'),canonical({enabled:true,source:'sample.js'}));
+  git('add','--all');git('-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','second reviewed PR');
+  const H2=git('rev-parse','HEAD').trim(),issue={number:73,body:'Enable the second scoped feature after testing.',url:`https://github.com/${repository}/issues/73`};
+  const secondFixture=await formalFixture(t,'pass',false,false,{workspace:objects,H:H2,B,pr:2,issue,...(split?{}:{mirror:first.q})});
+  const second:Fixture={...secondFixture,q:split?secondFixture.q:first.q,store:split?secondFixture.store:first.store,
+    owner:split?secondFixture.owner:first.owner,entry:{...secondFixture.entry,id:'formal-second',source:'second-pr',
+      authorization:split?secondFixture.entry.authorization:first.entry.authorization},
+    sources:[{id:'second-pr',store:split?secondFixture.store:first.store,item:secondFixture.item}]};
+  t.after(()=>second.controls.drain());
+  const reports:[string,string][]=[['A correctness full original','A impact full original'],['B correctness full original','B impact full original']];
+  const remote=split?await sourceFixture(t,repository):null,originalBody='Original scoped member discussion';
+  if(remote){
+    const {issue}=first.live;
+    await remote.change({H,B,target,body:originalBody,
+      related:{[`repos/${repository}/issues/${issue.number}`]:{number:issue.number,body:issue.body,html_url:issue.url}}});
+    first.q.events().configure(Buffer.from(canonical(remote.profile)));
+  }
+  const reviewA=await dualReview(t,first,{reportTexts:reports[0]!,registeredSource:!!remote}),reviewB=await dualReview(t,second,{reportTexts:reports[1]!});
+  assert.deepEqual([reviewA.phase,reviewB.phase],['pass','pass']);
+  const delivery=split?await formalFixture(t,'pass',false,false,{workspace:objects,H:H2,B,pr:2,issue}):first;
+  const scope=delivery.q.formalReviews().currentSource(delivery.item).context;
+  const sources=[...first.sources,...second.sources,...(split?[{id:'delivery',store:delivery.store,item:delivery.item}]:[])]
+    .map(source=>({...source,title:source.id}));
+  const catalog=join(delivery.root,'ordered-formal-catalog.json'),plan=join(delivery.root,'ordered-formal-workbench.json');
+  const catalogBytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',
+    entries:[first,second].map(f=>({...f.entry,workflowContract:'coding-loop-v2'}))});
+  await writeFile(catalog,catalogBytes);
+  await writeFile(plan,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Reviewed ordered members',
+    goal:'Read two exact formal originals for independently tested composition',sources,formalReview:{path:catalog,sha256:hash(catalogBytes)}}));
+  const app=await startWorkbench(plan,undefined,{formalSourceReader:async entry=>entry.id===first.entry.id?first.live:second.live});
+  await app.close();
+
+  const snapshots=[join(first.root,'snapshot-2'),join(second.root,'snapshot-2')];
+  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+  const tests=join(delivery.root,'ordered-formal-tests.json'),context=join(delivery.root,'ordered-formal-context.json');
+  await writeFile(context,canonical(scope));
+  await writeFile(tests,canonical({schemaVersion:2,executor,tools:[{id:'registered-combination-check',
+    argv:[executor.node,'-e',"const fs=require('node:fs');if(fs.existsSync('second-feature.json')) require('node:assert').equal(JSON.parse(fs.readFileSync('second-feature.json')).enabled,true)"],timeoutMs:15000}]}));
+  const makeComposition=async(label:string,ordered:string[])=>{
+    const verification=join(delivery.root,label+'-verification');
+    const run=await verify({snapshots:ordered,objects,output:verification,plan:tests});
+    assert.equal(run.exit,0,JSON.stringify(run.report.gaps));
+    const packet=await readPacket(ordered.at(-1)!,verification,context,ordered),composition=packet.summary.composition!;
+    assert.equal(packet.summary.evidenceComplete,true);
+    const importPlan=join(delivery.root,label+'-import.json');
+    await writeFile(importPlan,canonical({schemaVersion:1,kind:'tongxu-composition-import',store:delivery.store,snapshots:ordered,verification,context}));
+    const {item}=JSON.parse(execFileSync(process.execPath,[fileURLToPath(new URL('../../src/composition-cli.js',import.meta.url)),'import','--plan',importPlan],{encoding:'utf8'}));
+    const {intent}=await reserve(delivery,'receive',item),path=join(delivery.root,label+'-receiver.json');
+    const memberSources=composition.subject.members.map(m=>({index:m.index,manifestHash:m.manifestHash,sourcePaths:['sample.js']}));
+    const receiver:ReceiverPlan={...JSON.parse(await readFile(join(delivery.root,'plan.json'),'utf8')),schemaVersion:2,objects,item,sourcePaths:[],
+      memberSources,
+      governance:{authorityIntent:intent,resourceRequests:[]}};
+    await writeFile(path,canonical(receiver));
+    return {path,receiver,memberSources,packet,composition,report:run.report,item,run:async()=>{
+      if(remote)await sourceTick(first.store);
+      return receiverMain(['run','--plan',path]);
+    }};
+  };
+  const advanceSecond=async()=>{
+    await writeFile(join(objects,'second-feature.json'),canonical({enabled:false,source:'sample.js'}));
+    git('add','--all');git('-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','new head after review');
+    const newer=git('rev-parse','HEAD').trim();
+    execFileSync('/usr/bin/git',['-C',secondFixture.entry.objects,'fetch','--no-tags',objects,newer]);
+    return secondFixture.packet({pr:2,H:newer,B,sourceAt:new Date().toISOString(),...(split?{}:{mirror:first.q})});
+  };
+  return {first,second,delivery,reviewA,reviewB,reports,snapshots,makeComposition,advanceSecond,git,H2,remote,originalBody};
+}
+
+const realCompositionDocker={skip:!process.env.TONGXU_TEST_DOCKER_CONFIG,timeout:240000};
+for(const split of [false,true])test('current ordered formal member reports reach actual composition reception in '+(split?'split queues':'one queue'),realCompositionDocker,async t=>{
+  const f=await orderedFormalReception(t,split),group=await f.makeComposition('approved-order',f.snapshots);
+  if(split){
+    // The final live reader checks this change before using any captured PR
+    // report. Refresh the fixture's unchanged registered packet first.
+    await sourceTick(f.first.store);
+    await f.remote!.change({body:'Changed remote discussion with the original head'});
+    try{await assert.rejects(receiverMain(['run','--plan',group.path]),/formal_delivery_source_changed/);}
+    finally{await f.remote!.change({body:f.originalBody});}
+    await f.remote!.change({target:'other-target'});
+    try{await assert.rejects(receiverMain(['run','--plan',group.path]),/formal_delivery_source_changed/);}
+    finally{await f.remote!.change({target:f.first.live.candidate.target});}
+    const path=join(f.second.store,'queue.sqlite'),missing=path+'.fixture-offline';
+    await rename(path,missing);
+    try{await assert.rejects(group.run,/formal_delivery_source_unavailable/);}
+    finally{await rename(missing,path);}
+    assert.equal(await f.delivery.count(),0);
+  }else{
+    const reversed=await f.makeComposition('reversed-order',[...f.snapshots].reverse());
+    assert.notEqual(reversed.composition.sha256,group.composition.sha256);
+    await assert.rejects(reversed.run,/formal_delivery_composition_review_required/);
+    assert.equal(await f.delivery.count(),0);
+  }
+  const wrongPlan=join(f.delivery.root,'old-member-order.json');
+  await writeFile(wrongPlan,canonical({...group.receiver,memberSources:group.memberSources.map((row,index)=>({...row,
+    manifestHash:group.memberSources[1-index]!.manifestHash}))}));
+  await assert.rejects(receiverMain(['run','--plan',wrongPlan]),/receiver_subject_plan_mismatch/);
+  assert.equal(await f.delivery.count(),0);
+  const atEffect:string[]=[];
+  const original=QueueStore.prototype.receiverEffect;
+  const boundary=t.mock.method(QueueStore.prototype,'receiverEffect',function<T>(this:QueueStore,
+    id:string,bindingHash:string,observations:Parameters<typeof original>[2],effect:()=>T,delivery?:Parameters<typeof original>[4]):T{
+    return original.call(this,id,bindingHash,observations,()=>{
+      for(const member of [f.first,f.second])atEffect.push(stopFormalInOtherProcess(member.store,member===f.first?f.reviewA.operation:f.reviewB.operation));
+      return effect();
+    },delivery) as T;
+  });
+  const received=await group.run(),state=f.delivery.q.receiverState(received.operation);
+  assert.equal(received.status,'receiver_evaluated',JSON.stringify({status:received.status,reason:received.reason,atEffect}));
+  assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+  assert.equal(boundary.mock.callCount(),1);
+  assert.deepEqual(atEffect,['busy','busy']);
+  const sentBytes=await readFile(join(state.receiver.directory,'claude','stdin.ndjson'));
+  assert.deepEqual(sentBytes,state.input);
+  const sent=JSON.parse(sentBytes.toString()),material=sent.data.formalCompositionReview,reference=material.reference;
+  assert.equal(sent.data.formalReview,undefined);
+  assert.equal(sent.data.formalReviewReports,undefined);
+  assert.deepEqual([reference.subjectSha256,reference.testedHead,reference.testedTree],[group.composition.sha256,group.report.stages.at(-1)!.head,group.report.stages.at(-1)!.tree]);
+  assert.deepEqual(reference.prefixes,group.report.stages.map(({index,inputHead,parent,head,tree})=>({index,inputHead,parent,head,tree})));
+  assert.deepEqual(reference.members.map((member:any)=>member.manifestSha256),group.composition.subject.members.map(member=>member.manifestHash));
+  assert.deepEqual(reference.members.map((member:any)=>member.review.operation),[f.reviewA.operation,f.reviewB.operation]);
+  assert.notEqual(reference.members[0].review.operation,reference.members[1].review.operation);
+  assert.deepEqual(material.reports.map((member:any)=>member.reviews.map((review:any)=>[review.company,review.report.report])),
+    f.reports.map(([a,b])=>[['OpenAI',a],['Moonshot',b]]));
+  assert.equal(sent.binding.formalCompositionSha256,hash(canonical(reference)));
+  assert.equal(received.receiver.judgment.consumedFormalComposition,sent.binding.formalCompositionSha256);
+  assert.equal(received.receiver.judgment.reviewedSubjectSha256,group.composition.sha256);
+  assert.equal((await group.run()).receiver.bindingHash,received.receiver.bindingHash);
+  assert.equal(await f.delivery.count(),1);
+
+  // The complete original judgment remains readable after a member stop.
+  assert.equal(stopFormalInOtherProcess(f.second.store,f.reviewB.operation),'committed');
+  const stale=await group.run();
+  assert.equal(stale.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+  assert.equal(stale.receiver.currentMaterialMatches,false);
+  assert.equal(await f.delivery.count(),1);
+});
+
+test('a newly combined tree still needs its own formal conclusions after both members passed',realCompositionDocker,async t=>{
+  const f=await orderedFormalReception(t,false,'separate'),group=await f.makeComposition('new-tree',f.snapshots);
+  assert.notEqual(group.composition.subject.testedTree,f.git('rev-parse',f.H2+'^{tree}').trim());
+  await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  assert.equal(await f.delivery.count(),0);
+  assert.equal(f.delivery.q.status().claims.length,0);
+});
+
+test('a formally reviewed final prefix cannot replace an earlier reviewed change',realCompositionDocker,async t=>{
+  const f=await orderedFormalReception(t,false,'overwrite'),group=await f.makeComposition('overwritten-prefix',f.snapshots);
+  assert.equal(group.composition.subject.testedTree,f.git('rev-parse',f.H2+'^{tree}').trim());
+  assert.equal(f.git('diff','--name-only',f.first.live.candidate.H,f.H2,'--','sample.js').trim(),'sample.js');
+  await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  assert.equal(await f.delivery.count(),0);
+  assert.equal(f.delivery.q.status().claims.length,0);
+});
+
+test('two versions of one formal PR keep both prefixes and wait for a composition review',realCompositionDocker,async t=>{
+  const f=await orderedFormalReception(t,false),{pr,B}=f.first.live.candidate;
+  await f.first.packet({pr,H:f.H2,B});
+  const group=await f.makeComposition('historical-member',[f.snapshots[0]!,join(f.first.root,'snapshot-3')]);
+  assert.deepEqual(group.composition.subject.members.map(m=>[m.candidate.pr,m.candidate.H]),[[pr,f.first.live.candidate.H],[pr,f.H2]]);
+  assert.equal(group.report.stages.length,3);
+  await assert.rejects(group.run,/formal_delivery_composition_historical_member_requires_review/);
+  assert.equal(await f.delivery.count(),0);
+  assert.equal(f.delivery.q.status().claims.length,0);
+});
+
+test('a changed head in the separate formal source cannot supply its old composition approval',realCompositionDocker,async t=>{
+  const f=await orderedFormalReception(t,true),group=await f.makeComposition('before-new-head',f.snapshots);
+  await f.advanceSecond();
+  await assert.rejects(group.run,/formal_delivery_review_required/);
+  assert.equal(await f.delivery.count(),0);
+  assert.equal(f.delivery.q.status().claims.length,0);
+});
+
+test('a member stop committed immediately before composition send prevents all actual inputs',realCompositionDocker,async t=>{
+  const f=await orderedFormalReception(t,true),group=await f.makeComposition('late-member-stop',f.snapshots);
+  const original=QueueStore.prototype.receiverEffect;
+  const boundary=t.mock.method(QueueStore.prototype,'receiverEffect',function(this:QueueStore,...args:Parameters<typeof original>){
+    assert.equal(stopFormalInOtherProcess(f.second.store,f.reviewB.operation),'committed');
+    return original.apply(this,args);
+  });
+  const result=await group.run();
+  assert.equal(boundary.mock.callCount(),1);
+  assert.equal(result.reason,'formal_delivery_review_required');
+  assert.equal(result.newTaskSent,false);
+  assert.equal(await f.delivery.count(),0);
+  assert.equal(f.delivery.q.receiverState(result.operation).receiver.phase,'reserved');
+  const again=await group.run();
+  assert.equal(again.operation,result.operation);
+  assert.equal(again.newTaskSent,false);
+  assert.equal(boundary.mock.callCount(),1);
+  assert.equal(await f.delivery.count(),0);
 });
 
 test('registered PR and Issue sources are re-read before new reception or merge effects',async t=>{

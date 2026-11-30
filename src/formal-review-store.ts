@@ -433,7 +433,7 @@ export class FormalReviews{
       WHERE e.kind='formal_review_registered' AND lower(json_extract(i.candidate,'$.repository'))=?
         AND json_extract(i.candidate,'$.pr')=? AND (? IS NULL OR json_extract(i.context,'$.scope.id')=?)
         AND COALESCE(json_extract(CAST(b.bytes AS TEXT),'$.candidateMaterialOnly'),0)<>1
-        ${onlyDual?"AND json_type(CAST(b.bytes AS TEXT),'$.workflowReview')='object'":''}
+        ${onlyDual?"AND (b.hash IS NULL OR json_type(CAST(b.bytes AS TEXT),'$.workflowReview')='object')":''}
       ORDER BY e.id DESC LIMIT 1`).get(candidate.repository.toLowerCase(),candidate.pr,scopeId,scopeId) as {object:string}|undefined;
   }
   hasDualDeliveryReview(candidate:Pick<Candidate,'repository'|'pr'>){return !!this.deliveryRegistration(candidate,null,true);}

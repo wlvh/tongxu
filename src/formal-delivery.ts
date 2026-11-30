@@ -1,16 +1,18 @@
 import {randomUUID} from 'node:crypto';
+import {realpath} from 'node:fs/promises';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
-import {privateDirectory} from './snapshot.js';
+import {hash,privateDirectory} from './snapshot.js';
 import {readFormalIssue} from './formal-candidate.js';
 import {eventMaterialHash,readEventSource} from './event-source.js';
 import {projectFormalIssue,storedDeliveryWork} from './formal-delivery-work.js';
-import {hash} from './snapshot.js';
 import {FormalReviewControls} from './formal-review-controls.js';
-import type {FormalDeliveryCheckpoint} from './formal-review-store.js';
+import type {FormalDeliveryCheckpoint,FormalDeliveryReview} from './formal-review-store.js';
+import {compositionReviewStores,type FormalCompositionReview,type ReceiverFormalCheckpoint} from './formal-composition-delivery.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
 import type {ProjectIssue} from './project-work-store.js';
 import {QueueStore} from './queue-store.js';
+import {gitReadOnly} from './repair-workspace.js';
 
 export type FormalDeliveryWorkCheck=(q:QueueStore,operation:string)=>Promise<()=>void>;
 
@@ -19,7 +21,47 @@ export type FormalDeliveryWorkCheck=(q:QueueStore,operation:string)=>Promise<()=
 export async function checkFormalDelivery(q:QueueStore,item:string,packet:number,executionKind:string,
   checkWork?:FormalDeliveryWorkCheck):Promise<FormalDeliveryCheckpoint|null>{
   const review=q.formalDeliveryReview(item,packet,executionKind);
+  return review?checkFormalReport(q,review,executionKind,checkWork):null;
+}
+
+export async function checkFormalReception(q:QueueStore,item:string,packet:number,executionKind:string,objects:string,
+  checkWork?:FormalDeliveryWorkCheck):Promise<ReceiverFormalCheckpoint|null>{
+  const review=q.formalReceptionReview(item,packet,executionKind);
   if(!review)return null;
+  if(!('composition' in review))return checkFormalReport(q,review,executionKind,checkWork);
+  await checkReviewedTrees(review,objects);
+  const checkpoints:FormalDeliveryCheckpoint[]=[];
+  // A member retains its own work/source configuration. A consumer's local
+  // work lookup could point to a different entry from the original member.
+  for(const member of review.members)checkpoints.push(await checkFormalReport(q,member.proof,executionKind));
+  return {composition:review.composition,reports:checkpoints.map(checkpoint=>checkpoint.reports),
+    issueVersions:checkpoints.map(checkpoint=>checkpoint.issueVersion??null),
+    originStores:compositionReviewStores(review),assertCurrent:()=>{for(const checkpoint of checkpoints)checkpoint.assertCurrent();}};
+}
+
+async function checkReviewedTrees(review:FormalCompositionReview,objects:string){
+  const needed=()=>new Error('formal_delivery_composition_review_required');
+  if(await realpath(objects)!==objects)throw needed();
+  const readGit=async(args:string[])=>{
+    try{return await gitReadOnly(objects,args);}
+    catch(cause){throw new Error('formal_delivery_composition_objects_unavailable',{cause});}
+  };
+  const final=review.members.at(-1)!.proof.reports.candidate,base=review.composition.prefixes[0]!;
+  if(await readGit(['rev-parse',final.B+'^{tree}'])!==base.tree)throw needed();
+  for(const {proof} of review.members){
+    const {candidate,tree}=proof.reports,changed=proof.request.material.changedPaths;
+    if(await readGit(['rev-parse',candidate.H+'^{tree}'])!==tree||
+       !Array.isArray(changed)||!changed.length||changed.length>256||changed.some(path=>typeof path!=='string'))
+      throw needed();
+    // Exact prefix trees cover interactions already reviewed at each prefix.
+    // Check that the final prefix also retains every earlier reviewed delta.
+    if(candidate.H!==final.H&&await readGit(
+      ['diff','--name-only','--no-ext-diff','--no-textconv','--no-renames',candidate.H,final.H,'--',...changed]))throw needed();
+  }
+}
+
+async function checkFormalReport(q:QueueStore,review:FormalDeliveryReview,executionKind:string,
+  checkWork?:FormalDeliveryWorkCheck):Promise<FormalDeliveryCheckpoint>{
   const {reference,request}=review,{candidate,material}=request;
   const original=review.origin&&review.origin.store!==q.directory?await QueueStore.open(review.origin.store):q;
   try{

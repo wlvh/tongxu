@@ -2,7 +2,8 @@ import {controlledSourceOperationMatches} from './resource-contract.js';
 import {installRecompositionTestGuards} from './recomposition-test-guards.js';
 import {exactKeys} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
-import {FormalReviews,requireDeliveryCheckpoint,type FormalDeliveryCheckpoint} from './formal-review-store.js';
+import {FormalReviews,type FormalDeliveryCheckpoint,type FormalDeliveryReview} from './formal-review-store.js';
+import {requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
 import {IssueImplementations} from './issue-implementation-store.js';
 import type {ImplementationRequest} from './issue-implementation.js';
 import {parsePublicationPlan,publicationAuthorityPayloadSha} from './publication-contract.js';
@@ -35,7 +36,7 @@ import {lstatSync,realpathSync} from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hash, privateDirectory } from './snapshot.js';
-import { repoPattern, now } from './contract.js';
+import { repoPattern, shaPattern, now } from './contract.js';
 import { candidateKey, targetKey } from './queue-evidence.js';
 import type { Packet, QueueContext } from './queue-evidence.js';
 import type { Candidate } from './contract.js';
@@ -149,12 +150,17 @@ export class QueueStore {
   }
   private publicationEffectCapabilities=new Map<string,{operation:string;stage:string}>();
   private activePublicationEffect:{operation:string;stage:string;directory:string;binding:Row}|null=null;
-  private constructor(readonly directory: string, private db: DatabaseSync) {}
+  private static databaseFileId(path:string){
+    const s=lstatSync(path,{bigint:true});
+    if(!s.isFile()||s.nlink!==1n||realpathSync(path)!==path)throw new Error('formal_delivery_source_changed');
+    return `${s.dev}:${s.ino}`;
+  }
+  private constructor(readonly directory: string, private db: DatabaseSync,private readonly databaseFile:string) {}
   static async create(directory: string, repository: string, seats = 2): Promise<QueueStore> {
     if (!repoPattern.test(repository) || !Number.isInteger(seats) || seats < 1 || seats > 8) throw new Error('invalid_queue_scope');
     await privateDirectory(directory, true);
     const path = join(directory, 'queue.sqlite'); await writeFile(path, '', { flag: 'wx', mode: 0o600 });
-    const db = new DatabaseSync(path); const q = new QueueStore(directory, db);
+    const file=QueueStore.databaseFileId(path), db = new DatabaseSync(path); const q = new QueueStore(directory, db,file);
     try {
       db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
       q.transaction(() => { db.exec(schema); db.prepare('INSERT INTO meta VALUES (?,?)').run('repository', repository.toLowerCase()); db.prepare('INSERT INTO meta VALUES (?,?)').run('seats', String(seats)); db.prepare('INSERT INTO meta VALUES (?,?)').run('mode', 'shadow'); });
@@ -268,13 +274,13 @@ export class QueueStore {
       try { const st = lstatSync(join(directory, name)); if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || (st.mode & 0o077)) throw new Error('invalid_queue_storage'); }
       catch (e) { if (name === 'queue.sqlite' || (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     }
-    const db = new DatabaseSync(join(directory, 'queue.sqlite'), { readOnly });
+    const path=join(directory,'queue.sqlite'), file=this.databaseFileId(path), db = new DatabaseSync(path, { readOnly });
     try {
       db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
       if (readOnly) db.exec('PRAGMA query_only=ON;');
       const version = queueFeatureVersion(db);
       if (![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(version) || (db.prepare("SELECT value FROM meta WHERE key='mode'").get() as Row)?.value !== 'shadow') throw new Error('unsupported_queue_schema_or_mode');
-      return new QueueStore(directory, db);
+      return new QueueStore(directory, db,file);
     } catch (e) { db.close(); throw e; }
   }
   close(): void { this.db.close(); }
@@ -419,7 +425,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       throw new Error('formal_delivery_source_unavailable',{cause:error});
     }
   }
-  formalDeliveryReview(item:string,packet:number,executionKind:string):import('./formal-review-store.js').FormalDeliveryReview|null{
+  formalDeliveryReview(item:string,packet:number,executionKind:string):FormalDeliveryReview|null{
     return this.db.isTransaction?this.checkedFormalDeliveryReview(item,packet,executionKind):
       this.transaction(()=>this.checkedFormalDeliveryReview(item,packet,executionKind));
   }
@@ -434,6 +440,32 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     // consumer queue. The consumer rechecks the reference under both locks.
     try{return original.transaction(effect);}finally{original.close();}
   }
+  private withFormalCompositionEffect<T>(stores:readonly string[],effect:(locked:ReadonlyMap<string,QueueStore>,assertFiles:()=>void)=>T):T{
+    if(this.db.isTransaction)throw new Error('formal_delivery_source_lock_order');
+    const queues=new Map<string,QueueStore>();
+    try{
+      // Include the consumer in the same order so overlapping compositions
+      // never hold different first locks for the same set of queues.
+      for(const store of [...new Set([...stores,this.directory])].sort()){
+        try{
+          const q=store===this.directory?this:QueueStore.connectStored(store,false);
+          queues.set(store,q);
+          q.db.exec('BEGIN IMMEDIATE');
+        }catch(error){throw new Error('formal_delivery_source_unavailable',{cause:error});}
+      }
+      const result=effect(queues,()=>{
+        for(const q of queues.values())if(QueueStore.databaseFileId(join(q.directory,'queue.sqlite'))!==q.databaseFile)
+          throw new Error('formal_delivery_source_changed');
+      });
+      this.db.exec('COMMIT');
+      return result;
+    }finally{
+      for(const q of [...queues.values()].reverse()){
+        if(q.db.isTransaction)q.db.exec('ROLLBACK');
+        if(q!==this)q.close();
+      }
+    }
+  }
   private ordinaryDeliveryWork(context:FormalDeliveryContext,source:FormalDeliveryContext['sources'][number],candidate:Row,catalogBytes:Buffer){
     if(!context.projectWork)return null;
     const catalog=JSON.parse(catalogBytes.toString());
@@ -441,7 +473,102 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(!entry?.issue)throw new Error('formal_delivery_configuration_changed');
     return ordinaryFormalWork(context.projectWork,{...source,H:candidate.H,B:candidate.B,target:candidate.targetRef},entry.issue);
   }
-  private checkedFormalDeliveryReview(item:string,packet:number,executionKind:string):import('./formal-review-store.js').FormalDeliveryReview|null{
+  private matchingFormalDeliverySources(contexts:FormalDeliveryContext[],subjects:Pick<Candidate,'repository'|'pr'>[]){
+    const matches=new Map<string,{source:FormalDeliveryContext['sources'][number];context:FormalDeliveryContext}>();
+    for(const context of contexts)for(const source of context.sources){
+      if(!subjects.some(subject=>sameFormalPR(subject,source)))continue;
+      const key=canonical(source),old=matches.get(key)?.context;
+      if(old&&canonical([old.catalog,old.projectWork??null,old.implementation??null])!==
+         canonical([context.catalog,context.projectWork??null,context.implementation??null]))
+        throw new Error('formal_delivery_source_ambiguous');
+      matches.set(key,{source,context});
+    }
+    if(contexts.some(context=>context.unresolved))throw new Error('formal_delivery_source_unavailable');
+    return [...matches.values()];
+  }
+  formalReceptionReview(item:string,packet:number,executionKind:string):ReceiverFormalReview|null{
+    const read=()=>{
+      const current=this.packet(this.item(item).current_packet),composition=parse(current,'summary').composition as Composition|undefined;
+      return composition?this.checkedFormalComposition(item,packet,executionKind,composition):this.formalDeliveryReview(item,packet,executionKind);
+    };
+    return this.db.isTransaction?read():this.transaction(read);
+  }
+  private checkedFormalComposition(item:string,packet:number,executionKind:string,composition:Composition,locked?:ReadonlyMap<string,QueueStore>):FormalCompositionReview|null{
+    const {members,testedHead,testedTree}=composition.subject,contexts=this.formalDeliveryContexts();
+    const records=this.formalReviewRecords(fn=>fn()),matches=this.matchingFormalDeliverySources(contexts,members.map(member=>member.candidate));
+    const opened=new Map<string,QueueStore>([[this.directory,this]]);
+    try{
+      let required=members.some(member=>records.hasDualDeliveryReview(member.candidate));
+      const configured=matches.map(({source,context})=>{
+        assertFormalDeliveryFile(context.plan);
+        const catalog=assertFormalDeliveryFile(context.catalog),owner=locked?.get(source.store)??opened.get(source.store);
+        if(locked&&!owner)throw new Error('formal_delivery_source_changed');
+        const original=owner??this.openFormalDeliverySource(source);
+        if(!locked)opened.set(source.store,original);
+        original.assertFormalDeliveryAnchor(source);
+        const candidate=members.find(member=>sameFormalPR(member.candidate,source))!.candidate;
+        const ordinary=this.ordinaryDeliveryWork(context,source,candidate,catalog);
+        if(source.required||ordinary?.workflowRevision||original.formalReviewRecords(fn=>fn()).hasDualDeliveryReview(source))required=true;
+        return {source,context,original,ordinary};
+      });
+      if(!required)return null;
+      if(!this.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get())
+        throw new Error('formal_delivery_composition_authority_required');
+      if(new Set(members.map(member=>member.candidate.pr)).size!==members.length)
+        throw new Error('formal_delivery_composition_historical_member_requires_review');
+      const selected=this.authorityItem(item),groupPacket=this.packet(packet),{report}=this.packetEvidence(groupPacket);
+      if(selected.packet!==packet||selected.subjectSha256!==composition.sha256||!selected.current||!selected.evidenceComplete||
+         selected.prerequisites.length||!testedHead||!testedTree||selected.tree!==testedTree)
+        throw new Error('formal_delivery_review_required');
+      const needed=()=>new Error('formal_delivery_composition_review_required');
+      const prefixes=(report.stages as Row[]).map(({index,inputHead,parent,head,tree})=>({index,inputHead,parent,head,tree}));
+      if(prefixes.length!==members.length+1||prefixes.some(({index,inputHead,parent,head,tree},i)=>
+          index!==i||![inputHead,parent,head,tree].every(sha=>typeof sha==='string'&&shaPattern.test(sha))||
+          (i===0?head!==composition.subject.B:inputHead!==members[i-1]!.candidate.H||parent!==prefixes[i-1]!.head))||
+         prefixes.at(-1)?.head!==testedHead||prefixes.at(-1)?.tree!==testedTree)throw needed();
+      const proofs=members.map(member=>{
+        const {candidate,manifestHash,index}=member;
+        const sources=configured.filter(link=>sameFormalPR(link.source,candidate));
+        const link=sources[0],original=link?.original??this;
+        if(sources.length>1||original!==this&&records.hasDualDeliveryReview(candidate))
+          throw new Error('formal_delivery_source_ambiguous');
+        const scope=link?parse(original.item(link.source.item),'context').scope:selected.context.scope;
+        const standalone=original.db.prepare(`SELECT id,current_packet FROM items
+          WHERE lower(json_extract(candidate,'$.repository'))=? AND json_extract(candidate,'$.pr')=?
+          AND json_extract(candidate,'$.H')=? AND json_extract(candidate,'$.B')=? AND json_extract(candidate,'$.targetRef')=?
+          AND json_extract(context,'$.scope.id')=?`)
+          .all(candidate.repository.toLowerCase(),candidate.pr,candidate.H,candidate.B,candidate.targetRef,scope.id) as Row[];
+        const exact=standalone.filter(row=>{
+          const p=original.packet(row.current_packet),summary=parse(p,'summary');
+          return p.manifest_hash===manifestHash&&!summary.composition&&!summary.integration&&
+            canonical(parse(original.item(row.id),'context').scope)===canonical(scope);
+        });
+        if(exact.length!==1)throw new Error('formal_delivery_review_required');
+        const current=original.authorityItem(exact[0]!.id);
+        const proof=original.formalReviewRecords(fn=>fn()).deliveryReview(current,current.packet,executionKind,[]);
+        if(!proof||link&&proof.request.entry!==link.source.entry)throw new Error('formal_delivery_review_required');
+        assertOrdinaryFormalWork(link?.ordinary??null,proof.request as FormalFrozenRequest);
+        const memberReport=original.packetEvidence(original.packet(current.packet)).report;
+        if(prefixes[index+1]!.tree!==proof.reports.tree||proof.request.material.mergeBase!==candidate.B||
+           memberReport.dependencyHash!==report.dependencyHash)throw needed();
+        const sourceSha256=hash(canonical({store:original.directory,item:current.item,packet:current.packet,
+          source:link?.source??null,files:link?[link.context.plan,link.context.catalog,link.context.projectWork??null,link.context.implementation??null]:[]}));
+        return {store:original.directory,sourceSha256,proof:link?
+          {...proof,origin:{store:original.directory,item:current.item,context:link.context}}:proof};
+      });
+      const {workflowRevision,workflowPackageSha256}=proofs[0]!.proof.reference;
+      if(proofs.some(({proof})=>proof.reference.workflowRevision!==workflowRevision||proof.reference.workflowPackageSha256!==workflowPackageSha256))
+        throw new Error('receiver_workflow_revision_mismatch');
+      const reference:FormalCompositionReference={kind:'ordered-member-review-reuse',subjectSha256:composition.sha256,packet,
+        verificationSha256:groupPacket.report_hash,testedHead,testedTree,prefixes,
+        members:proofs.map(({sourceSha256,proof},index)=>({index,manifestSha256:members[index]!.manifestHash,sourceSha256,review:proof.reference})),
+        workflowRevision,workflowPackageSha256};
+      return {composition:reference,members:proofs};
+    }finally{
+      for(const q of opened.values())if(q!==this){if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+    }
+  }
+  private checkedFormalDeliveryReview(item:string,packet:number,executionKind:string):FormalDeliveryReview|null{
     const itemRow=this.item(item),candidate=parse(itemRow,'candidate');
     if(candidate.kind==='development-task')return null;
     const contexts=this.formalDeliveryContexts(),
@@ -450,19 +577,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const members=this.formalDeliveryMembers(this.packet(itemRow.current_packet)),subjects=[candidate,...members];
     const local=registered?this.formalReviewRecords(fn=>fn()).deliveryReview(this.authorityItem(item),packet,executionKind,members):null;
     if(!contexts.length)return local;
-    const matches=new Map<string,{source:FormalDeliveryContext['sources'][number];context:FormalDeliveryContext}>();
-    for(const context of contexts)for(const source of context.sources){
-      if(!subjects.some(subject=>source.repository.toLowerCase()===subject.repository.toLowerCase()&&source.pr===subject.pr))continue;
-      const key=canonical(source),old=matches.get(key)?.context;
-      if(old&&canonical([old.catalog,old.projectWork??null,old.implementation??null])!==
-         canonical([context.catalog,context.projectWork??null,context.implementation??null]))
-        throw new Error('formal_delivery_source_ambiguous');
-      matches.set(key,{source,context});
-    }
-    if(contexts.some(context=>context.unresolved))throw new Error('formal_delivery_source_unavailable');
-    if(!matches.size)return local;
+    const matches=this.matchingFormalDeliverySources(contexts,subjects);
+    if(!matches.length)return local;
     if(members.length){
-      for(const {source,context} of matches.values()){
+      for(const {source,context} of matches){
         assertFormalDeliveryFile(context.plan);
         const catalog=assertFormalDeliveryFile(context.catalog);
         const subject=subjects.find(subject=>sameFormalPR(subject,source))!;
@@ -476,8 +594,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       }
       return local;
     }
-    if(matches.size!==1)throw new Error('formal_delivery_source_ambiguous');
-    const {source,context}=matches.values().next().value!;
+    if(matches.length!==1)throw new Error('formal_delivery_source_ambiguous');
+    const {source,context}=matches[0]!;
     assertFormalDeliveryFile(context.plan);
     const catalog=assertFormalDeliveryFile(context.catalog);
     const ordinary=this.ordinaryDeliveryWork(context,source,candidate,catalog);
@@ -1472,7 +1590,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if (receiver?.phase !== 'returned' || !receiver.judgment || receiver.bindingHash !== receiver.judgment.bindingHash) throw new Error('original_receiver_judgment_unavailable');
     for (const ref of Object.values(receiver.blobs) as Row[]) this.blob(ref.sha256);
     this.blob(receiver.inputSha256); this.blob(receiver.systemSha256);
-    if (requireCurrent && (item.current_packet !== op.packet || item.observation_conflict || !this.receiverCandidateCurrent(item) || !this.memberReceptionCurrent(item.id) || !this.integrationApplicability(op,receiver) || !this.pairedApplicability(op, receiver) || !this.effectiveSummary(item, packet).evidenceComplete || this.prerequisites(item).length)) throw new Error('queue_repair_source_no_longer_current');
+    if (requireCurrent && (item.current_packet !== op.packet || item.observation_conflict || !this.receiverCandidateCurrent(item) || !this.memberReceptionCurrent(item.id) || !this.integrationApplicability(op,receiver) || !this.pairedApplicability(op, receiver) || !this.formalCompositionCurrent(op,receiver) || !this.effectiveSummary(item, packet).evidenceComplete || this.prerequisites(item).length)) throw new Error('queue_repair_source_no_longer_current');
     return { operation: id, packet: op.packet, receiver, candidate: evidence.manifest.candidate, context: evidence.context, result };
   }
   private supplementGuardInstalled(): boolean { return [['receiver_packet_material_guard', supplementGuard], ['receiver_supplement_lineage_guard', supplementLineageGuard]].every(([name, sql]) => (this.db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?").get(name!) as Row | undefined)?.sql === sql); }
@@ -2063,9 +2181,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         ...(receiver ? { input: this.blob(receiver.inputSha256), system: this.blob(receiver.systemSha256), plan: this.blob(receiver.planSha256),...(receiver.promptAssemblySha256?{promptAssembly:this.blob(receiver.promptAssemblySha256)}:{}) } : {}) };
     });
   }
-  private receiverGate(op: Row,executionKind:string,planSha256?:string) {
+  private receiverGate(op: Row,executionKind:string,planSha256?:string,locked?:ReadonlyMap<string,QueueStore>) {
     const item = this.item(op.item), packet = this.packet(op.packet), { context } = this.packetEvidence(packet);
-    if(parse(packet,'summary').composition)this.requireCompositionMode();
+    const composition=parse(packet,'summary').composition as Composition|undefined;
+    if(composition)this.requireCompositionMode();
     this.basePacketFingerprint(packet); this.pairedPrerequisite(op.item);this.memberRefutationEvidence(packet,true);
     if(!this.memberReceptionCurrent(item.id))throw new Error('member_return_requires_repair_or_refutation_reception');
     if (item.current_packet !== op.packet || item.observation_conflict || !this.effectiveSummary(item, packet).evidenceComplete || !this.receiverCandidateCurrent(item)) throw new Error('receiver_current_material_unverified');
@@ -2075,13 +2194,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const version = queueFeatureVersion(this.db);
     if (version === 5) throw new Error('receiver_supplements_require_format6');
     if (version >= 6 && this.receiverDispatchCount(item.id) >= 3) throw new Error('receiver_three_batch_limit');
-    return this.formalDeliveryReview(item.id,op.packet,executionKind);
+    return composition?this.checkedFormalComposition(item.id,op.packet,executionKind,composition,locked):
+      this.formalDeliveryReview(item.id,op.packet,executionKind);
   }
   private receiverDispatchCount(item: string): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM operations WHERE item=? AND json_extract(result,'$.receiver.dispatchRegisteredAt') IS NOT NULL").get(item) as Row).n;
   }
   /** Later phase of the same operation; no second queue or automatic retries. */
-  reserveReceiver(id: string, fixed: { plan: Buffer; input: Buffer; system: Buffer; promptAssembly?:Buffer;bindingHash: string; judgmentId: string; fingerprint: string; executionKind: string },observations:OwnerObservation[]=[],delivery?:FormalDeliveryCheckpoint|null): Row {
+  reserveReceiver(id: string, fixed: { plan: Buffer; input: Buffer; system: Buffer; promptAssembly?:Buffer;bindingHash: string; judgmentId: string; fingerprint: string; executionKind: string },observations:OwnerObservation[]=[],delivery?:ReceiverFormalCheckpoint|null): Row {
     this.requireReceiverMode();
     if (!this.receiverGuardsInstalled()) throw new Error('receiver_storage_guards_missing_enable_when_idle');
     if (queueFeatureVersion(this.db) >= 6 && !this.supplementGuardInstalled()) throw new Error('receiver_supplement_guard_missing_enable_when_idle');
@@ -2093,7 +2213,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       }
       if (op.status !== 'complete' || result?.status !== 'evaluated' || this.packet(op.packet).fingerprint !== fixed.fingerprint) throw new Error('receiver_shadow_evaluation_required');
       const formal=this.receiverGate(op,fixed.executionKind,hash(fixed.plan));
-      requireDeliveryCheckpoint(formal,delivery);
+      requireReceiverFormalCheckpoint(formal,delivery);
       this.pairPlanCheck(op, hash(fixed.plan));
       const prerequisite = this.pairedPrerequisite(op.item);
       if (prerequisite && (prerequisite.executionKind !== fixed.executionKind || canonical(JSON.parse(fixed.input.toString()).data.evidence.prerequisite) !== canonical(prerequisite))) throw new Error('paired_input_prerequisite_mismatch');
@@ -2103,12 +2223,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const generation = (this.db.prepare('SELECT COALESCE(MAX(generation),0) AS n FROM operations WHERE target=?').get(op.target) as Row).n + 1;
       for (const bytes of [fixed.plan, fixed.input, fixed.system]) this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(bytes), bytes);
       const receiverPlan=JSON.parse(fixed.plan.toString());
-      const formalReview=formal?.reference;
-      if((formalReview||receiverPlan.workflowRevision)&&!fixed.promptAssembly)throw new Error('receiver_frozen_workflow_required');
+      const single=formal&&'reference' in formal?formal:null,group=formal&&'composition' in formal?formal:null;
+      const formalReview=single?.reference,formalComposition=group?.composition,workflow=formalReview??formalComposition;
+      const formalCompositionSha256=formalComposition?hash(canonical(formalComposition)):undefined;
+      if((workflow||receiverPlan.workflowRevision)&&!fixed.promptAssembly)throw new Error('receiver_frozen_workflow_required');
       if(fixed.promptAssembly){const assembly=JSON.parse(fixed.promptAssembly.toString());
-        if(formalReview||receiverPlan.workflowRevision!==undefined||receiverPlan.workflowPrompt!==undefined){
+        if(workflow||receiverPlan.workflowRevision!==undefined||receiverPlan.workflowPrompt!==undefined){
           inspectIntegrationAcceptance(assembly);
-          if(formalReview&&(formalReview.workflowRevision!==assembly.revision||formalReview.workflowPackageSha256!==assembly.packageSha256)||
+          if(workflow&&(workflow.workflowRevision!==assembly.revision||workflow.workflowPackageSha256!==assembly.packageSha256)||
              receiverPlan.workflowRevision!==undefined&&(receiverPlan.workflowRevision!==assembly.revision||canonical(receiverPlan.workflowPrompt)!==canonical(assembly)))
             throw new Error('receiver_workflow_prompt_changed');
         }else inspectRolePrompt(assembly,'receiver');
@@ -2121,7 +2243,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(this.eventSourceStates(this.item(op.item)).some(s=>s.registered)&&canonical(JSON.parse(fixed.input.toString()).data.evidence.sourceEvents)!==canonical(sourceEvents))throw new Error('receiver_event_source_input_mismatch');
       const integration=this.integrationMaterial(this.packet(op.packet),true,op.id),input=JSON.parse(fixed.input.toString());if(integration&&(input.binding.integrationSha256!==integration.sha256||input.binding.memberReturnEvidenceSha256!==integration.memberReturnEvidenceSha256||input.binding.memberRepairEvidenceSha256!==integration.memberRepairEvidenceSha256||canonical(input.data.evidence.integration)!==canonical(integration)))throw new Error('receiver_integration_input_mismatch');
       if(canonical(input.data.formalReview??null)!==canonical(formalReview??null))throw new Error('formal_delivery_review_required');
-      if(canonical(input.data.formalReviewReports??null)!==canonical(formal?.reports??null)||
+      const compositionInput=group&&delivery&&'composition' in delivery?
+        {reference:formalComposition,reports:group.members.map(member=>member.proof.reports),issueVersions:delivery.issueVersions}:null;
+      if(canonical(input.data.formalCompositionReview??null)!==canonical(compositionInput)||
+         input.binding.formalCompositionSha256!==formalCompositionSha256||
+         canonical(input.data.formalReviewReports??null)!==canonical(single?.reports??null)||
          formal&&(input.binding.materialSha256!==hash(canonical(input.data))||fixed.bindingHash!==hash(canonical(input.binding))))
         throw new Error('receiver_formal_review_input_binding_mismatch');
       const refutation=this.memberRefutationEvidence(this.packet(op.packet),true);if(refutation&&(input.binding.memberRefutationSha256!==refutation.sha256||canonical(input.data.evidence.memberRefutation)!==canonical(refutation)))throw new Error('member_refutation_input_mismatch');
@@ -2130,6 +2256,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         ...(integration?{integrationSha256:integration.sha256,memberReturnEvidenceSha256:integration.memberReturnEvidenceSha256,...(integration.memberRepairEvidenceSha256?{memberRepairEvidenceSha256:integration.memberRepairEvidenceSha256}:{})}:{}),
         ...(fixed.promptAssembly?{promptAssemblySha256:hash(fixed.promptAssembly)}:{}),
         ...(formalReview?{formalReview}:{}),
+        ...(formalComposition?{formalComposition,formalCompositionSha256}:{}),
         ...(correction ? { correctionSha256: correction.sha256, correctionOf: correction.previousOperation } : {}),
         ...(composition?{subject:composition.subject,subjectSha256:composition.sha256}:{}),
         ...(prerequisite ? { prerequisite } : {}), executionKind: fixed.executionKind, controllerPid: process.pid, controllerReturned: false, phase: 'reserved', registeredAt: now(), directory: join(this.directory, `receiver-${id}`) };
@@ -2139,20 +2266,27 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return { duplicate: false, receiver: record };
     });
   }
-  private dispatchReceiver(id: string, bindingHash: string,observations:OwnerObservation[],delivery?:FormalDeliveryCheckpoint|null): void {
+  private dispatchReceiver(id: string, bindingHash: string,observations:OwnerObservation[],delivery?:ReceiverFormalCheckpoint|null,locked?:ReadonlyMap<string,QueueStore>): void {
       if (!this.receiverGuardsInstalled()) throw new Error('receiver_storage_guards_missing_enable_when_idle');
       const { op, result, receiver } = this.receiverOperation(id);
       if (op.status !== 'receiving' || receiver?.phase !== 'reserved' || receiver.bindingHash !== bindingHash) throw new Error('receiver_dispatch_already_registered');
       this.pairPlanCheck(op, receiver.planSha256);
-      const formal=this.receiverGate(op,receiver.executionKind);
-      requireDeliveryCheckpoint(formal,delivery);
-      if(canonical(receiver.formalReview??null)!==canonical(formal?.reference??null))throw new Error('formal_delivery_review_required');
+      const formal=this.receiverGate(op,receiver.executionKind,undefined,locked);
+      requireReceiverFormalCheckpoint(formal,delivery);
+      const single=formal&&'reference' in formal?formal.reference:null,group=formal&&'composition' in formal?formal.composition:null;
+      if(canonical(receiver.formalReview??null)!==canonical(single)||
+         canonical(receiver.formalComposition??null)!==canonical(group))throw new Error('formal_delivery_review_required');
       if (!this.pairedApplicability(op, receiver)) throw new Error('paired_prerequisite_changed_before_dispatch'); this.receiverClaim(op); receiver.phase = 'dispatch_registered'; receiver.dispatchRegisteredAt = now();
       result.externalActionSent = receiver.executionKind === 'fixture' ? false : 'unknown'; result.externalActionKind = 'readonly_model_request'; result.externalProductionActionSent = false;
       this.integrationAdmission(op,'receiving',this.receiverAuthorityAdmission(op,receiver,this.blob(receiver.planSha256),observations),receiver.planSha256);this.db.prepare('UPDATE operations SET result=? WHERE id=?').run(JSON.stringify(result), id); this.event('receiver_dispatch_registered', id, { bindingHash });
   }
   receiverDispatch(id:string,bindingHash:string,observations:OwnerObservation[]=[]):void{this.transaction(()=>this.dispatchReceiver(id,bindingHash,observations));}
-  receiverEffect<T>(id:string,bindingHash:string,observations:OwnerObservation[],effect:()=>T,delivery?:FormalDeliveryCheckpoint|null):T{
+  receiverEffect<T>(id:string,bindingHash:string,observations:OwnerObservation[],effect:()=>T,delivery?:ReceiverFormalCheckpoint|null):T{
+    if(delivery&&'composition' in delivery)return this.withFormalCompositionEffect(delivery.originStores,(locked,assertFiles)=>{
+      this.dispatchReceiver(id,bindingHash,observations,delivery,locked);
+      assertFiles();
+      return effect();
+    });
     return this.withFormalDeliveryEffect(delivery,()=>this.transaction(()=>{
       this.dispatchReceiver(id,bindingHash,observations,delivery);
       return effect();
@@ -2203,9 +2337,16 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     }
     return true;
   }
+  private formalCompositionCurrent(op:Row,receiver:Row){
+    if(!receiver.formalComposition)return true;
+    try{
+      const review=this.formalReceptionReview(op.item,op.packet,receiver.executionKind);
+      return !!review&&'composition' in review&&canonical(review.composition)===canonical(receiver.formalComposition);
+    }catch{return false;}
+  }
   private currentReceiverResult(op: Row, result: Row | null): Row | null {
     if (!result?.receiver) return result;
-    const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,result.receiver) && this.pairedApplicability(op, result.receiver);
+    const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,result.receiver) && this.pairedApplicability(op, result.receiver)&&this.formalCompositionCurrent(op,result.receiver);
     return { ...result, receiver: { ...result.receiver, materialMatchedAtReturn: result.receiver.currentMaterialMatches, currentMaterialMatches: current },
       gaps: [...new Set([...result.gaps, ...(!current ? ['newer_material_requires_own_reception'] : [])])] };
   }
@@ -2216,13 +2357,13 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if (op.status === 'complete') return { operation: id, duplicate: true, ...this.currentReceiverResult(op, result) };
       if (op.status !== 'receiving' || (!judgment && !closeSource)) throw new Error('receiver_completion_unverified');
       this.receiverClaim(op); this.packetEvidence(this.packet(op.packet));
-      if (invalid && (judgment || closeSource !== 'verified_completed_invalid_judgment' || !['receiver_final_binding_or_judgment_invalid','receiver_invalid_json','receiver_prerequisite_not_consumed','receiver_integration_not_consumed','receiver_member_refutation_not_consumed'].includes(invalid.reason) || JSON.parse(originals['completed.json']?.toString() ?? '{}').finalText !== invalid.finalText || JSON.parse(originals['capture-status.json']?.toString() ?? '{}').status !== 'complete')) throw new Error('receiver_invalid_completion_proof_missing');
+      if (invalid && (judgment || closeSource !== 'verified_completed_invalid_judgment' || !['receiver_final_binding_or_judgment_invalid','receiver_invalid_json','receiver_prerequisite_not_consumed','receiver_integration_not_consumed','receiver_member_refutation_not_consumed','receiver_formal_composition_not_consumed'].includes(invalid.reason) || JSON.parse(originals['completed.json']?.toString() ?? '{}').finalText !== invalid.finalText || JSON.parse(originals['capture-status.json']?.toString() ?? '{}').status !== 'complete')) throw new Error('receiver_invalid_completion_proof_missing');
       if (invalid) originals = { ...originals, 'invalid-final.txt': Buffer.from(invalid.finalText) };
       const blobs: Record<string, Row> = {};
       for (const [name, bytes] of Object.entries(originals)) {
         const sha256 = hash(bytes); this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256, bytes); blobs[name] = { sha256, bytes: bytes.length };
       }
-      const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,receiver) && this.pairedApplicability(op, receiver);
+      const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,receiver) && this.pairedApplicability(op, receiver)&&this.formalCompositionCurrent(op,receiver);
       const r = { ...receiver, phase: judgment ? 'returned' : 'closed_unresolved', finishedAt: now(), judgment, closeSource: closeSource ?? null, blobs,
         ...(invalid ? { invalidResult: { kind: 'completed_invalid_judgment', reason: invalid.reason, finalTextSha256: hash(invalid.finalText), executionCompleted: true, validJudgment: false } } : {}),
         currentMaterialMatches: current, newTaskSentOnRecovery: false };
