@@ -12,9 +12,10 @@ import { resourceRequestHash, type ResourceRequest } from './resource-contract.j
 import type { OwnerObservation } from './authority-source.js';
 import type { ResourceRecords } from './resource-store.js';
 import { requireActualMergeValidation, type ActualMergeValidation } from './merge-validation.js';
-import {requireDeliveryCheckpoint,type FormalDeliveryCheckpoint} from './formal-review-store.js';
+import {requireDeliveryCheckpoint,type FormalDeliveryCheckpoint,type FormalDeliveryReference} from './formal-review-store.js';
 
 type Row=Record<string,any>;
+export type ManagedReleaseQuery={repository:string;repositoryId:number;pr:number;mergeCommit:string};
 const profileKey='managed_merge_profile';
 const claimGuard=`CREATE TRIGGER managed_merge_claim_guard BEFORE DELETE ON claims WHEN EXISTS(SELECT 1 FROM operations WHERE id=OLD.operation AND status='merging') BEGIN SELECT RAISE(ABORT,'managed_merge_original_unresolved'); END`;
 const recordGuard=`CREATE TRIGGER managed_merge_record_guard BEFORE UPDATE ON operations WHEN OLD.status='merging' AND (json_extract(NEW.result,'$.merge.bindingHash') IS NOT json_extract(OLD.result,'$.merge.bindingHash') OR json_extract(NEW.result,'$.merge.planSha256') IS NOT json_extract(OLD.result,'$.merge.planSha256') OR NEW.status!='merging' AND (NEW.status!='complete' OR COALESCE(json_extract(NEW.result,'$.merge.phase'),'') NOT IN ('refused','cancelled_before_send','exact_merge_result_verified','actual_merge_result_verified','merged_wrong_target'))) BEGIN SELECT RAISE(ABORT,'managed_merge_original_unresolved'); END`;
@@ -76,6 +77,39 @@ export class MergeRecords {
   }
   private view(id:string){const x=this.original(id),p=this.profile();return {operation:id,status:x.op.status,binding:x.binding,resources:x.plan.resources,merge:x.stage,executionKind:p.executionKind,...sharedPublisherProjection(p),duplicate:false,automaticResend:false,automaticRollback:false,productionActionAllowed:false};}
   status(id:string){return this.transaction(()=>this.view(id));}
+  /** Called in a read snapshot. The authorization is the one captured at
+   * dispatch, before the exact result could be observed. */
+  releaseProof(query:ManagedReleaseQuery){
+    const rows=this.db.prepare(`SELECT o.id FROM operations o JOIN items i ON i.id=o.item
+      WHERE o.status='complete' AND lower(json_extract(i.candidate,'$.repository'))=?
+        AND json_extract(i.candidate,'$.pr')=? AND json_extract(o.result,'$.merge.phase')='exact_merge_result_verified'
+        AND json_extract(o.result,'$.merge.readback.result.mergeCommit')=? LIMIT 2`)
+      .all(query.repository.toLowerCase(),query.pr,query.mergeCommit) as {id:string}[];
+    if(rows.length>1)throw new Error('managed_release_merge_ambiguous');
+    if(!rows.length)return null;
+    const id=rows[0]!.id,{binding,op,stage}=this.original(id),profile=this.profile();
+    const {readback,attempts}=stage,result=readback.result,attempt=attempts.at(-1);
+    if(binding.repository.toLowerCase()!==query.repository.toLowerCase()||binding.repositoryId!==query.repositoryId||
+       binding.pr!==query.pr||binding.item!==op.item||binding.packet!==op.packet||!stage.controllerReturned||!attempt?.controllerReturned||
+       stage.requestState!=='merge_effect_observed'||result.state!=='exact_merge_result_observed'||result.sourceCurrent!==true||
+       result.mergeCommit!==query.mergeCommit||result.actualHead!==binding.H||result.actualBase!==binding.B||
+       result.actualTree!==binding.T||result.target!==binding.targetRef)return null;
+    const latest=(kind:string)=>{
+      const row=this.db.prepare('SELECT data FROM events WHERE object=? AND kind=? ORDER BY id DESC LIMIT 1')
+        .get('merge:'+id,'managed_merge_'+kind) as Row|undefined;
+      return row&&JSON.parse(row.data);
+    };
+    if(latest('readback')?.blobs?.[0]!==readback.sha256||latest('dispatched')?.blobs?.[0]!==attempt.executionBindingSha256)
+      throw new Error('managed_merge_original_binding_changed');
+    const observation=JSON.parse(this.bytes(readback.sha256).toString()),dispatch=JSON.parse(this.bytes(attempt.executionBindingSha256).toString());
+    if(observation.bindingSha256!==stage.bindingHash||observation.profileSha256!==hash(canonical(profile))||
+       dispatch.kind!=='managed_merge_dispatch_evidence'||dispatch.operation!==id||canonical(dispatch.binding)!==canonical(binding)||
+       canonical(dispatch.profile)!==canonical(profile)||dispatch.preflightSha256!==attempt.preflightSha256)
+      throw new Error('managed_merge_original_binding_changed');
+    const formal=dispatch.authorization?.formalReview as FormalDeliveryReference|undefined;
+    if(!formal||formal.packet!==binding.packet||formal.adoption!==dispatch.authorization.adoption)return null;
+    return {operation:id,binding,formal,executionKind:profile.executionKind,commit:query.mergeCommit,targetTip:result.targetTip as string};
+  }
   private current(b:ManagedMergeBinding,observations:OwnerObservation[],delivery?:FormalDeliveryCheckpoint|null){
     const a=this.authority(b.authorityIntent,observations),s=this.source(b.receptionOperation,true),j=s.receiver.judgment,c=s.candidate;
     requireDeliveryCheckpoint(s.formal,delivery);

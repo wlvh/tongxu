@@ -86,3 +86,21 @@ test('formal PR peer preview distinguishes an explicit emergency choice from the
   assert.match(labels(null),/Kimi Code CLI/);
   assert.doesNotMatch(labels(null),/临时应急/);
 });
+
+test('workflow preview and cold readback show the verified merge alongside the original review and test',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8'),nodes=new Map<string,any>();
+  const el=(tag:string,textContent:string)=>({tag,textContent,children:[] as any[],open:false,append(...children:any[]){this.children.push(...children);},
+    replaceChildren(...children:any[]){this.children=[...children];}});
+  const get=(id:string)=>{if(!nodes.has(id))nodes.set(id,el('div',''));return nodes.get(id)!;};
+  const evidence={runtimeHead:'installation-sha',operation:'formal-original',testReport:'tested-original',release:{repository:'wlvh/tongxu',pr:137,
+    H:'reviewed-head',B:'reviewed-base',target:'main',tree:'verified-tree',merge:{operation:'merge-original',commit:'release-sha',targetTip:'observed-tip'}}};
+  const revision='a'.repeat(40);let state:object={activeRevision:'b'.repeat(40),installationEvidence:evidence};
+  const context:any={el,$:get,reportNonce:0,api:async()=>state,showWorkbenchReport:()=>{get('report-dialog').open=true;}};
+  runInNewContext(source+'\nthis.openSource=openCodingWorkflowSource;',context);
+  const report=async()=>{await context.openSource();return get('report-body').textContent as string;};
+  const preview=await report();
+  for(const text of ['候选安装依据','已核对受管合并','审核时目标 main reviewed-base','验证树 verified-tree','合并提交 release-sha','合并操作 merge-original','正式审核 formal-original','验证报告 tested-original'])assert.ok(preview.includes(text),text);
+  state={activeRevision:revision,adopted:{revision,evidence}};
+  const saved=await report();assert.match(saved,/新建工作采用/);assert.match(saved,/安装提交 installation-sha/);assert.match(saved,/已核对受管合并/);
+  state={activeRevision:revision,installationEvidence:null};assert.match(await report(),/候选安装依据待核/);
+});

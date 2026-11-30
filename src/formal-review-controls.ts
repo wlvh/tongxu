@@ -10,12 +10,13 @@ import {QueueStore} from './queue-store.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {canonical} from './comparison.js';
 import {replayToolReceipt} from './implementation-edits.js';
-import {regular,exists,processState,tree,treeHash,git,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
+import {regular,exists,processState,tree,treeHash,git,gitReadOnly,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
 import {assertRepairNotRevoked,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {exactKeys,isAuthorityDigest,safeRelativePath} from './authority-contract.js';
 import {messageId} from './message-contract.js';
 import {readEventSource,eventMaterialHash,type EventSourceObservation} from './event-source.js';
+import {shaPattern} from './contract.js';
 import {resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {assemblePromptSet} from './role-prompts.js';
@@ -47,6 +48,7 @@ export type ResolveFormalWork=(candidate:FormalSource['candidate'],issue:{number
 type VerifyCombination=(binding:FormalCombinationBinding,readTest?:boolean,supplement?:PublishedSupplementCheck)=>Promise<(()=>void)&{test?:FormalWorkTest}>;
 type RecoverCombination=(work:FormalProjectWork,candidate:FormalFrozenRequest['candidate'],issue:FormalSource['issue'],testPlanSha256?:string)=>Promise<FormalCombinationBinding|null>;
 type StoredWorkCheck={verify:VerifyCombination;recover:RecoverCombination};
+type InstalledMergeBasis={repositoryId:number;target:string;reviewedBase:string;observedTip:string};
 async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>{
   await sourceTick(source.store);
   const q=await QueueStore.open(source.store);
@@ -95,19 +97,19 @@ export class FormalReviewControls{
  }
  private async foregroundCheck(){try{await this.advance(false);}catch{/* The original waiting record is updated by advance; no resend or inferred publication. */}}
 
- private constructor(private path:string,private sha256:string,private entries:Array<{entry:FormalEntry;source:Source}>,private read:FormalSourceReader,private verify:()=>Promise<void>,private workbenchProject?:FormalWorkbenchProject,private readPreferences?:()=>AIPreferenceSnapshot,private readWorkInbox?:ReadRepairInbox,private verifyCombination?:VerifyCombination,private recoverCombination?:RecoverCombination){}
+ private constructor(private path:string,private sha256:string,private entries:Array<{entry:FormalEntry;source:Source}>,private sources:Source[],private read:FormalSourceReader,private verify:()=>Promise<void>,private workbenchProject?:FormalWorkbenchProject,private readPreferences?:()=>AIPreferenceSnapshot,private readWorkInbox?:ReadRepairInbox,private verifyCombination?:VerifyCombination,private recoverCombination?:RecoverCombination){}
  static async installedWorkflowCatalog(ref:{path:string;sha256:string},sources:Source[],read?:FormalSourceReader,verify?:()=>Promise<void>){
   const selected=new Set<string>();
   for(const source of sources){
    const repository=await QueueStore.observeWorkbenchRepository(source.store,[source.item]).catch(()=>null);
    if(repository==='wlvh/tongxu')selected.add(source.id);
   }
-  return this.load(ref.path,ref.sha256,sources,selected,read,verify);
+  return this.load(ref.path,ref.sha256,sources.filter(source=>selected.has(source.id)),selected,read,verify);
  }
  static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,read:FormalSourceReader=readSource,verify:()=>Promise<void>=async()=>{},workbenchProject?:FormalWorkbenchProject,readPreferences?:()=>AIPreferenceSnapshot,readWorkInbox?:ReadRepairInbox,verifyCombination?:VerifyCombination,recoverCombination?:RecoverCombination){
   const bytes=await regular(path,128*1024),p=JSON.parse(bytes.toString());if(hash(bytes)!==sha256||!exactKeys(p,['schemaVersion','kind','entries'])||p.schemaVersion!==1||p.kind!=='tongxu-formal-review-catalog'||!Array.isArray(p.entries)||p.entries.length>8)throw new Error('formal_catalog_invalid');
   const entries:Array<{entry:FormalEntry;source:Source}>=[];for(const e of p.entries as FormalEntry[]){if(selected&&!selected.has(e.source))continue;const source=sources.find(s=>s.id===e.source);if(!source||!exactKeys(e,['id','source','root','objects','config','issue','requiredPaths','contextPaths','repair','authorization','budgets',...(e.workflowContract!==undefined?['workflowContract']:[]),...(e.workflowRevision!==undefined?['workflowRevision']:[])])||e.workflowContract!==undefined&&e.workflowContract!=='coding-loop-v2'||e.workflowRevision!==undefined&&(e.workflowContract!=='coding-loop-v2'||!(/^[a-f0-9]{40}$/).test(e.workflowRevision))||!messageId(e.id)||![e.root,e.objects,e.config?.path,e.repair?.testPlan].every(p=>typeof p==='string'&&resolve(p)===p)||!exactKeys(e.config,['path','sha256'])||!isAuthorityDigest(e.config.sha256)||!exactKeys(e.issue,['number','bodySha256','adjudication'])||!Number.isSafeInteger(e.issue.number)||e.issue.number<1||!isAuthorityDigest(e.issue.bodySha256)||!e.issue.adjudication?.trim()||!paths(e.requiredPaths,32)||!paths(e.contextPaths,64)||!exactKeys(e.repair,['allowedPaths','materialPaths','protectedPaths','contract','testPlan','testPlanSha256','generatedDirectories','demonstrationFixture'])||!paths(e.repair.allowedPaths,32)||!paths(e.repair.materialPaths,64)||!paths(e.repair.protectedPaths,128)||!paths(e.repair.generatedDirectories,16)||!isAuthorityDigest(e.repair.testPlanSha256)||typeof e.repair.demonstrationFixture!=='boolean'||!e.repair.contract?.trim()||!exactKeys(e.authorization,['receive','implement','test'])||!Object.values(e.authorization).every(isAuthorityDigest)||!Array.isArray(e.budgets)||e.budgets.length>16||e.budgets.some(b=>!exactKeys(b,['phase','ledgerId','resourceRef','unit','quantity'])||!['analysis','fix','candidate'].includes(b.phase)||!Number.isSafeInteger(b.quantity)||b.quantity<1))throw new Error('formal_entry_invalid');entries.push({entry:e,source});}
-  if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('formal_duplicate_entry');return new FormalReviewControls(path,sha256,entries,read,verify,workbenchProject,readPreferences,readWorkInbox,verifyCombination,recoverCombination);
+  if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('formal_duplicate_entry');return new FormalReviewControls(path,sha256,entries,sources,read,verify,workbenchProject,readPreferences,readWorkInbox,verifyCombination,recoverCombination);
  }
  private entry(id:string){const f=this.entries.find(f=>f.entry.id===id);if(!f)throw new Error('formal_entry_not_selected');return f;}
  configuredDeliverySources(ordinaryWork:boolean){
@@ -226,15 +228,52 @@ export class FormalReviewControls{
    return {...base,requests:[],problem:error instanceof Error?error.message:'formal_original_state_unavailable'};
   }finally{q?.close();}
  }));}
+ private async installedMerge(live:FormalSource,store:string,selected:Row,tree:string,runtimeHead:string){
+  const observed=live.observation?.result.candidate,request=selected.request,expected=request.candidate;
+  if(!live.observation?.result.complete||observed?.state!=='closed'||observed.draft!==false||
+     !Number.isSafeInteger(observed.repositoryId)||observed.repositoryId<=0||
+     observed.pr!==expected.pr||observed.repository!==expected.repository||observed.H!==expected.H||
+     observed.B!==live.candidate.B||observed.targetRef!==expected.target)return null;
+  const prReads=live.observation.records.filter(r=>r.kind==='pr'&&r.status===200).map(r=>JSON.parse(r.body.toString()));
+  const commit=prReads[0]?.merge_commit_sha;
+  if(prReads.length!==2||!shaPattern.test(commit??'')||runtimeHead!==expected.H&&runtimeHead!==commit||
+     !prReads.every(pr=>pr.number===expected.pr&&pr.state==='closed'&&pr.merged===true&&pr.merge_commit_sha===commit&&
+       pr.head?.sha===expected.H&&pr.head.repo?.id===observed.repositoryId&&pr.base?.ref===expected.target&&pr.base.repo?.id===observed.repositoryId))return null;
+  const matches=[];
+  for(const directory of new Set(this.sources.map(source=>source.store))){
+   const proof=await QueueStore.observeManagedRelease(directory,{repository:expected.repository,repositoryId:observed.repositoryId,pr:expected.pr,mergeCommit:commit});
+   if(proof)matches.push({directory,proof});
+  }
+  if(matches.length!==1)return null;
+  const {directory,proof}=matches[0]!,{binding,formal}=proof,adoption=request.material.adoptedScope?.adoption;
+  const workflow=request.workflowReview?.correctness;
+  if(proof.executionKind!=='external'||binding.H!==expected.H||binding.B!==expected.B||binding.targetRef!==expected.target||binding.T!==tree||
+     !adoption||workflow?.executionContract!=='coding-loop-v2'||formal.operation!==selected.operation||
+     formal.requestSha256!==selected.requestSha256||formal.requestSha256!==hash(canonical(request))||
+     formal.terminalSha256!==hash(canonical(selected.terminal.result))||formal.materialSha256!==request.material.sha256||
+     formal.requirementsSha256!==expected.requirementsSha256||formal.workflowRevision!==workflow.revision||formal.workflowPackageSha256!==workflow.packageSha256||
+     (directory===store?(formal.sourceSha256!==undefined||formal.adoption!==adoption||formal.packet!==selected.packet):
+       formal.sourceSha256!==hash(canonical([store,selected.item,selected.packet,adoption]))))return null;
+  // Either the provider already proved this target tip, or the local Git objects
+  // prove the exact merge remains in the currently observed target history.
+  const observedTip=live.candidate.B;
+  if(observedTip!==proof.targetTip&&observedTip!==commit){
+   try{await gitReadOnly(request.project.objects,['merge-base','--is-ancestor',commit,observedTip]);}
+   catch{return null;}
+  }
+  const basis:InstalledMergeBasis={repositoryId:binding.repositoryId,target:binding.targetRef,reviewedBase:binding.B,observedTip};
+  return {basis,merge:{operation:proof.operation,commit:proof.commit,targetTip:observedTip}};
+ }
  async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string,packageSha256?:string,
-   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'])=>StoredWorkCheck):Promise<WorkflowActivationEvidence|null>{
+   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'],merge?:InstalledMergeBasis)=>StoredWorkCheck):Promise<WorkflowActivationEvidence|null>{
   await this.catalog();
   for(const {entry,source} of this.entries){
    const q=await QueueStore.open(source.store);
    try{
     const records=q.formalReviews(),all=records.forEntry(entry.id);
-    const selected=all.findLast(s=>s.request.candidate.repository.toLowerCase()==='wlvh/tongxu'&&s.request.candidate.H===runtimeHead);
-    if(!selected||selected.stopped||selected.request.executionKind!=='native_capture'||selected.request.project.demonstrationFixture||
+    if(!all.length)continue;
+    const live=await this.read(entry,source),selected=all.findLast(s=>sameFormalPR(s.request.candidate,live.candidate));
+    if(!selected||selected.stopped||selected.holdsTarget||selected.request.executionKind!=='native_capture'||selected.request.project.demonstrationFixture||
        selected.request.workflowReview?.correctness.revision!==revision||
        packageSha256!==undefined&&selected.request.workflowReview?.correctness.packageSha256!==packageSha256||!selected.resourcesSettled||
        selected.terminal?.result.status!=='pass')continue;
@@ -258,26 +297,32 @@ export class FormalReviewControls{
     }
     const report=q.status().items.find((item:Row)=>item.id===selected.item);
     if(!report?.summary.evidenceComplete||!report.summary.reportId)continue;
-    const tree=await git(selected.request.project.objects,['rev-parse',runtimeHead+'^{tree}']);
+    const expected=selected.request.candidate,tree=await gitReadOnly(selected.request.project.objects,['rev-parse',expected.H+'^{tree}']);
     if(report.summary.tree!==tree||!selected.request.material.sourceEvidence?.candidateMaterial?.some((original:Row)=>
        original.item===selected.item&&original.summary?.evidenceComplete===true&&
        original.summary.reportId===report.summary.reportId&&original.summary.tree===tree))continue;
-    const live=await this.read(entry,source),expected=selected.request.candidate;
-    if(live.candidate.H!==expected.H||live.candidate.B!==expected.B||live.candidate.target!==expected.target||
+    if(live.candidate.H!==expected.H||live.candidate.target!==expected.target||
        live.candidate.repository!==expected.repository||live.candidate.pr!==expected.pr||
        (live.evidence as Row)?.materialSha256!==selected.request.material.sourceEvidence?.materialSha256||
        hash(live.issue.body)!==entry.issue.bodySha256)continue;
-    const current=records.currentSource(selected.item);
-    if(!current.current||current.prerequisites.length)continue;
+    const closed=live.observation?.result.candidate?.state==='closed';
+    const published=closed?await this.installedMerge(live,q.directory,selected,tree,runtimeHead):null;
+    if(closed){if(!published)continue;}
+    else{
+     if(runtimeHead!==expected.H||live.candidate.B!==expected.B)continue;
+     const current=records.currentSource(selected.item);
+     if(!current.current||current.prerequisites.length)continue;
+    }
     if(bound&&installedWork){
      try{
-      const work=installedWork(selected.request,live.issue),checked=await this.currentView(q,selected,work.recover);
+      const work=installedWork(selected.request,live.issue,published?.basis),checked=await this.currentView(q,selected,work.recover);
       if(checked.terminal?.result.status!=='pass')continue;
       (await this.checkReviewCriteria(q,checked,undefined,work))();
      }
      catch{continue;}
     }
-    return {runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:report.summary.reportId};
+    return {runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:report.summary.reportId,
+     release:{repository:expected.repository,pr:expected.pr,H:expected.H,B:expected.B,target:expected.target,tree,...(published?{merge:published.merge}:{})}};
    }finally{q.close();}
   }
   return null;

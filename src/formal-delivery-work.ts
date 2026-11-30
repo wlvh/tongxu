@@ -81,7 +81,7 @@ export function assertOrdinaryFormalWork(ordinary:WorkAssociation|null,request?:
 export function storedDeliveryWork(
   configuration:Pick<FormalDeliveryContext,'projectWork'|'implementation'>&Partial<Pick<FormalDeliveryContext,'plan'|'catalog'|'sources'>>,
   request:FormalFrozenRequest,issue:ProjectIssue,scopeProvider?:(scope:ProjectChatScope)=>Promise<ProjectChatScope>,
-  readMemberIssue?:(number:number)=>Promise<ProjectIssue>
+  readMemberIssue?:(number:number)=>Promise<ProjectIssue>,verifiedReleaseBase?:string
 ){
  const use=async<T>(repository:string,read:(work:ProjectWork,scope:ProjectChatScope,target:FormalProjectWork)=>Promise<T>)=>{
   const target=request.projectWork;
@@ -123,7 +123,7 @@ export function storedDeliveryWork(
     if(scope.account.id!==saved.account.id||scope.repository.id!==saved.repository.id||
        scope.repository.nodeId!==saved.repository.nodeId||scope.repository.fullName!==saved.repository.fullName)
       throw new Error('formal_original_project_work_changed');
-    if(scopeProvider)currentIssue={...issue,defaultBranch:scope.repository.defaultBranch,defaultHead:scope.repository.defaultHead};
+    if(scopeProvider)currentIssue={...issue,defaultBranch:scope.repository.defaultBranch,defaultHead:verifiedReleaseBase??scope.repository.defaultHead};
     if(shared)members=work.storedSharedMembers(scope,request.projectCombination!);
     return await read(work,scope,target);
   }finally{await work.drain();await controls?.drain();}

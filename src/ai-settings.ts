@@ -44,7 +44,8 @@ export type AIRuntimeChoice=AIModelChoice&{tool:AIProgram;executable:string;reso
 export type AISettingsConfig=AICatalogConfig&{disabledMcpServers:string[]};
 export type AISettingsScope={account:{id:number};repository:{id:number;nodeId:string;fullName:string}};
 export type AIPreferenceSnapshot={revision:number;scope:AISettingsScope;roles:Partial<Record<AIRole,AIRuntimeChoice>>;errors?:Partial<Record<AIRole,string>>};
-export type WorkflowActivationEvidence={runtimeHead:string;runtimeFilesSha256:string;operation:string;materialSha256:string;testReport:string};
+export type WorkflowActivationEvidence={runtimeHead:string;runtimeFilesSha256:string;operation:string;materialSha256:string;testReport:string;
+  release?:{repository:string;pr:number;H:string;B:string;target:string;tree:string;merge?:{operation:string;commit:string;targetTip:string}}};
 const context=new AsyncLocalStorage<AIPreferenceSnapshot>();
 export const withAIPreferences=<T>(snapshot:AIPreferenceSnapshot,fn:()=>T):T=>context.run(structuredClone(snapshot),fn);
 export const currentAIPreferences=(roles?:AIRole[])=>{const snapshot=context.getStore();if(!snapshot)return null;const copy=structuredClone(snapshot);if(roles){copy.roles=Object.fromEntries(Object.entries(copy.roles).filter(([role])=>roles.includes(role as AIRole)));copy.errors=Object.fromEntries(Object.entries(copy.errors??{}).filter(([role])=>roles.includes(role as AIRole)));}return copy;};

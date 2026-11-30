@@ -4,9 +4,9 @@ import { join,basename } from 'node:path';
 import { setup } from '../w3/receiver-fixture.js';
 import { hash } from '../../src/snapshot.js';
 import type { MessagePlan } from '../../src/message-contract.js';
-export async function messageFixture(t:test.TestContext,mode='complete',nativeMetadata=false,keepOriginalsOnFailure=false){
+export async function messageFixture(t:test.TestContext,mode='complete',nativeMetadata=false,keepOriginalsOnFailure=false,repository='fixture/reception'){
   const cleanup:Array<()=>unknown>=[],preserve=process.env.TONGXU_MESSAGE_TEST_PRESERVE==='1';
-  const f=await setup({after:(fn:()=>unknown)=>cleanup.push(fn)} as unknown as test.TestContext,'complete',1,!preserve);
+  const f=await setup({after:(fn:()=>unknown)=>cleanup.push(fn)} as unknown as test.TestContext,'complete',1,!preserve,repository);
   t.after(async()=>{
     await cleanup.pop()?.(); // Close SQLite before preserving its originals or removing the fixture.
     const retained=preserve||(keepOriginalsOnFailure&&!t.passed);

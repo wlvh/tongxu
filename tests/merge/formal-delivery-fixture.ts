@@ -13,7 +13,7 @@ import type {formalFixture} from '../w5/formal-round-fixture.js';
 import type {fixture as ledgerFixture} from '../resources/provider-fixture.js';
 import {publisherFixture} from './provider-fixture.js';
 
-type Fixture=Awaited<ReturnType<typeof formalFixture>>;
+type Fixture=Pick<Awaited<ReturnType<typeof formalFixture>>,'root'|'store'|'q'|'item'|'owner'>;
 
 export async function reserve(f:Fixture,kind:'receive'|'merge',item:string,scope=f.owner.scope,resourceRefs:string[]=[],record=true){
   const {candidate,context,packet,subjectSha256}=f.q.formalReviews().currentSource(item);
@@ -39,7 +39,7 @@ export async function receive(f:Fixture,item=f.item,scope=f.owner.scope){
   return {run:()=>receiverMain(['run','--plan',selected]),count:async()=>(await readFile(join(f.root,'trace.txt'),'utf8')).split('\n').filter(Boolean).length};
 }
 
-export async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awaited<ReturnType<typeof ledgerFixture>>){
+export async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awaited<ReturnType<typeof ledgerFixture>>,createMerge?:(binding:ManagedMergeBinding)=>Promise<string>){
   const resource=ledger?.profile.resources[0],item=f.item;
   const {intent,action}=await reserve(f,'merge',item,f.owner.scope,resource?[resource.ref]:[]);
   const read=f.q.receiverState(operation),e=f.q.receiverEvidence(operation),c=e.manifest.candidate;
@@ -52,7 +52,7 @@ export async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awa
     authorityIntent:intent,resourceRequests:resources.map(resourceRequestHash),scope:{id:action.scopeId,version:action.scopeVersion,bodySha256:action.scopeBodySha256},
     arrangement:{id:e.context.arrangement.id,version:e.context.arrangement.version},subjectSha256:null,
     integrationReference:read.receiver.integrationSha256??null,method:'merge'};
-  const publisher=await publisherFixture(t,binding),path=join(f.root,'merge-reception.json');
+  const publisher=await publisherFixture(t,binding,'normal',createMerge&&(()=>createMerge(binding))),path=join(f.root,'merge-reception.json');
   f.q.merges().configure(Buffer.from(canonical(publisher.profile)));
   await writeFile(path,canonical({binding,resources}));
   return {publisher,binding,prepare:()=>mergeMain(['prepare','--store',f.store,'--plan',path]),

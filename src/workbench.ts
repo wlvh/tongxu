@@ -300,8 +300,13 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     // The installed build and the current business project have separate identities.
     const formal=await FormalReviewControls.installedWorkflowCatalog(p.formalReview,p.sources,dependencies?.formalSourceReader,()=>verifyProject(scope));
     const evidence=await formal.workflowReleaseProof(revision,runtimeIdentity.sourceHead,runtimeIdentity.runtimeFilesSha256,packageSha256,
-      (request,issue)=>storedDeliveryWork({projectWork:p.projectWork,implementation:p.issueImplementation},request,{...issue,title:''},
-        saved=>github!.confirmRegisteredRepository(saved)));
+      (request,issue,merge)=>storedDeliveryWork({projectWork:p.projectWork,implementation:p.issueImplementation},request,{...issue,title:''},async saved=>{
+        const observed=await github!.confirmRegisteredRepository(saved);
+        const {repository}=observed;
+        if(merge&&(repository.id!==merge.repositoryId||repository.defaultBranch!==merge.target||repository.defaultHead!==merge.observedTip))
+          throw new Error('formal_delivery_source_changed');
+        return observed;
+      },undefined,merge?.reviewedBase));
     return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256}:null;
   };
   const implementations=new Map<string,Promise<IssueImplementationControls>>();

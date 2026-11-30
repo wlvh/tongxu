@@ -47,7 +47,7 @@ import { AuthorityRecords } from './authority-store.js';
 import type {OwnerObservation} from './authority-source.js';
 import { ResourceRecords, type ResourceOutcome } from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
-import { MergeRecords } from './merge-store.js';
+import { MergeRecords,type ManagedReleaseQuery } from './merge-store.js';
 import { EventRecords } from './event-store.js';
 import { SessionRecords } from './session-store.js';
 import { MessageRecords } from './message-store.js';
@@ -177,6 +177,11 @@ export class QueueStore {
       for(const id of items){const candidate=parse(q.item(id),'candidate');if(candidate.repository?.toLowerCase()!==repository.toLowerCase())throw new Error('workbench_repository_mismatch');}
       return repository.toLowerCase() as string;
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  static async observeManagedRelease(directory:string,query:ManagedReleaseQuery){
+    const q=await this.connect(directory,true);
+    try{q.db.exec('BEGIN');return q.merges().releaseProof(query);}
+    finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
   /** Shared page/secretary reader. Operation identity is checked before any
    * original text is returned; the captured judgment is never rewritten. */

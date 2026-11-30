@@ -11,9 +11,20 @@ import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice
 import {captureImplementationAI,parseImplementationAI,implementationChoice} from '../../src/implementation-ai.js';
 import {setup as receiverFixture} from '../w3/receiver-fixture.js';
 import {formalFixture} from '../w5/formal-round-fixture.js';
-import {FormalReviewControls} from '../../src/formal-review-controls.js';
-import {FormalReviews} from '../../src/formal-review-store.js';
+import {FormalReviewControls,type FormalSource} from '../../src/formal-review-controls.js';
+import {FormalReviews,type FormalDeliveryReference} from '../../src/formal-review-store.js';
 import {ProjectWork} from '../../src/project-work.js';
+import {QueueStore} from '../../src/queue-store.js';
+import {gitReadOnly,git} from '../../src/repair-workspace.js';
+import {eventMaterialHash,interpretEventSource,type SourceRead} from '../../src/event-source.js';
+import type {EventProfile} from '../../src/event-contract.js';
+import {mergePayload} from '../../src/merge-contract.js';
+import type {ReceiverPlan} from '../../src/receiver.js';
+import {receiverMain} from '../../src/receiver-cli.js';
+import {managedMergeAction} from '../../src/managed-merge.js';
+import {messageFixture} from '../w6/message-fixture.js';
+import {messageAuthority} from '../w6/message-authority-fixture.js';
+import {merge,reserve} from '../merge/formal-delivery-fixture.js';
 import {canonical} from '../../src/comparison.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
@@ -191,6 +202,157 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
  assert.equal(checked,checks);
  await request(activate,{checkRequestId:requestId,revision},503);
 
+});
+test('normal workflow adoption consumes the original authorized exact merge and its actual tree',async t=>{
+ const business=await formalFixture(t),f=await messageFixture(t,'complete',false,false,'wlvh/tongxu'),owner=await messageAuthority(f);
+ owner.a.enableGovernedReceiver();owner.a.enableFormalReviewResources();
+ const release={...f,owner},stored=f.q.status().items.find((row:any)=>row.id===f.item)!,{repository,pr,H,B,targetRef:target}=stored.candidate;
+ const tree=stored.summary.tree,packet=stored.currentPacket,repositoryId=99;
+ const planPath=join(f.root,'plan.json'),receivePlan=JSON.parse(await readFile(planPath,'utf8')) as ReceiverPlan,objects=receivePlan.objects;
+ const revision=firstCodingWorkflowRevision,{identity}=await readCodingWorkflowRevision();
+ const issue={number:8,url:`https://github.com/${repository}/issues/8`,body:'Use the exact proved installation.'};
+ const candidate={repository,pr,H,B,target,requirementsSha256:hash('fixture requirements')},operation=randomUUID();
+ const profile={repository,repositoryId} as EventProfile;
+ let state='open',reportedMerge:string|null=null,merged=false,tip=B,body='Original formal review material',stop=false;
+ let pass:{status:string;different?:boolean}={status:'pass'};
+ const liveSource=():FormalSource=>{
+   const observedAt=new Date().toISOString();
+   const read=(kind:string,value:unknown):SourceRead=>({kind,endpoint:'',page:1,status:200,body:Buffer.from(JSON.stringify(value)),headers:{},directory:f.root});
+   const pull=read('pr',{number:pr,state,draft:false,merged,merge_commit_sha:reportedMerge,body,comments:0,review_comments:0,
+     head:{sha:H,repo:{id:repositoryId}},base:{ref:target,repo:{id:repositoryId,full_name:repository}}});
+   const ref=read('target',{ref:'refs/heads/'+target,object:{type:'commit',sha:tip}});
+   const records=[pull,ref,read('comments',[]),read('inline',[]),read('reviews',[]),read('checks',{total_count:0,check_runs:[]}),read('statuses',[]),ref,pull];
+   const result=interpretEventSource(profile,pr,records,null,[]);assert.equal(result.complete,true);
+   return {candidate:{repository,pr,H,B:tip,target},issue,evidence:{materialSha256:eventMaterialHash(result.semantic)},
+     observation:{profileSha256:hash('fixture event profile'),pr,records,result,transportGap:null,knownPublished:[],observedAt}};
+ };
+ const entry={...business.entry,id:'installed-exact',source:'installed',objects,issue:{...business.entry.issue,number:8,bodySha256:hash(issue.body)}};
+ const catalogPath=join(business.root,'installed.json');
+ await writeFile(catalogPath,canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[entry]}));
+ const formalReview={path:catalogPath,sha256:hash(await readFile(catalogPath))};
+ const workTest={testPlan:entry.repair.testPlan,testPlanSha256:entry.repair.testPlanSha256,dependencyHash:null};
+ const projectWork={id:randomUUID(),account:7,repository:repositoryId,nodeId:'R_INSTALL',target:{source:'install-work',requestId:'install-work',task:hash('test task'),operation:randomUUID()}};
+ const projectCombination={kind:'direct',workId:projectWork.id,version:1,issueBodySha256:hash(issue.body),H,
+   source:{repository,H0:B,H,B,target},criteria:{requestId:projectWork.target.requestId,testPlanSha256:workTest.testPlanSha256,
+     requirements:{goal:issue.body,acceptance:['Use the tested installation'],requirementSha256:candidate.requirementsSha256}}};
+ const frozen={entry:entry.id,candidate,project:{objects,demonstrationFixture:false,...workTest},executionKind:'native_capture',
+   projectWork,projectWorkTest:workTest,projectCombination,
+   workflowReview:{correctness:identity},material:{issue,adoptedScope:{adoption:owner.scope.sha},sha256:hash('frozen formal material'),
+     sourceEvidence:{...liveSource().evidence as object,candidateMaterial:[{item:f.item,summary:stored.summary}]}}};
+ const reference:FormalDeliveryReference={operation,packet,requestSha256:hash(canonical(frozen)),terminalSha256:hash(canonical(pass)),
+   materialSha256:frozen.material.sha256,requirementsSha256:candidate.requirementsSha256,adoption:owner.scope.sha,
+   workflowRevision:revision,workflowPackageSha256:identity.packageSha256};
+ // The two upstream seats are simulated. The receipt, authority, merge dispatch
+ // and immutable readback below go through the actual store and publisher protocol.
+ const formalState=()=>({operation,packet,item:f.item,requestSha256:reference.requestSha256,resourcesSettled:true,
+   holdsTarget:false,stopped:stop,request:frozen,terminal:{result:pass}});
+ t.mock.method(FormalReviews.prototype,'forEntry',(id:string)=>{assert.equal(id,entry.id);return [formalState()];});
+ const originalState=FormalReviews.prototype.state;
+ t.mock.method(FormalReviews.prototype,'state',function(this:FormalReviews,id:string){return id===operation?formalState():originalState.call(this,id);});
+ const account={id:7,login:'fixture'};
+ const saved={account,repository:{id:repositoryId,nodeId:projectWork.nodeId,fullName:repository}};
+ let archivedWorkChecks=0;
+ t.mock.method(ProjectWork,'open',async (...args:Parameters<typeof ProjectWork.open>)=>{
+   assert.equal(args[6],true);
+   return {
+     storedDeliveryScope(work:unknown,name:string){assert.deepEqual(work,projectWork);assert.equal(name,repository);return saved;},
+     async storedDeliveryCheckpoint(scope:Parameters<ProjectWork['storedDeliveryCheckpoint']>[0],work:unknown,binding:unknown){
+       assert.deepEqual(work,projectWork);assert.deepEqual(binding,projectCombination);
+       if(state==='closed'){
+         assert.equal(scope.repository.defaultHead,tip);
+         assert.equal((await args[1](scope,issue.number)).defaultHead,B);
+         archivedWorkChecks++;
+       }
+       return Object.assign(()=>{},{test:workTest});
+     },
+     async drain(){}
+   } as unknown as ProjectWork;
+ });
+ const originalDelivery=QueueStore.prototype.formalDeliveryReview;
+ t.mock.method(QueueStore.prototype,'formalDeliveryReview',function(this:QueueStore,...args:Parameters<typeof originalDelivery>){
+   if(this.directory!==f.store||args[0]!==f.item)return originalDelivery.call(this,...args);
+   assert.equal(args[1],packet);assert.equal(args[2],'fixture');
+   return {request:frozen,reference,origin:{store:f.store,item:f.item,context:{plan:{path:planPath,sha256:hash('isolated plan fixture')},
+     catalog:formalReview,projectWork:business.entry.config,unresolved:false,
+     sources:[{id:'installed',entry:entry.id,store:f.store,item:f.item,required:true,repository,pr}]}}};
+ });
+ const open=async(runtimeHead:string,suffix:string)=>{
+   const workbenchPath=join(business.root,'adoption-'+suffix+'.json');
+   const plan=canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Install after verification',goal:'Test the default adoption entry',
+     sources:[{id:'installed',title:'Installed',store:f.store,item:f.item}],githubProjects:true,aiSettings:{root:join(business.root,'settings-'+suffix),configured:[],disabledMcpServers:[]},
+     formalReview,projectWork:business.entry.config,projectSecretary:{root:join(business.root,'chats'),codexExecutable:business.n.config.codexExecutable,
+       disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:30000,billing:'existing_subscription_only',executionKind:'fixture'}});
+   const runtime={sourceHead:runtimeHead,nodeVersion:process.version,nodeExecutable:process.execPath,minimumNodeVersion:'24.0.0',buildNodeVersion:process.version,
+     planSha256:hash(plan),runtimeFilesSha256:hash('runtime'),buildProofKind:'tsc-complete-modules-v2' as const,emittedModulesSha256:hash('modules'),
+     reproducedRuntimeFilesSha256:hash('runtime'),verifiedAt:new Date().toISOString()};
+   await writeFile(workbenchPath,plan);
+   const repo={id:2,nodeId:'R_BUSINESS',full_name:business.live.candidate.repository,private:true,archived:false,description:'Business project',
+     defaultBranchRef:{name:'main',target:{oid:business.live.candidate.H}},updated_at:runtime.verifiedAt};
+   const app=await startWorkbench(workbenchPath,runtime,{formalSourceReader:async()=>liveSource(),workflowUpstream:async()=>({main:revision,firstMerged:true}),
+     githubReader:async()=>({query:async(op,variables)=>({status:200,headers:{},provenance:'gh-http-body',
+       body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repo],pageInfo:{hasNextPage:false,endCursor:null}}}}:
+         {account,repository:variables.id===projectWork.nodeId?{...repo,id:repositoryId,nodeId:projectWork.nodeId,full_name:repository,
+           defaultBranchRef:{name:target,target:{oid:tip}}}:repo}})})})});
+   t.after(()=>app.close());
+   const url=new URL(app.url),http=async(route:string,input?:object,expected=200)=>{
+     const res=await fetch(url.origin+route,{method:input?'POST':'GET',headers:{Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'2',
+       ...(input?{Origin:url.origin,'Content-Type':'application/json'}:{})},body:input?JSON.stringify(input):undefined});
+     const data=await res.json() as any;assert.equal(res.status,expected,JSON.stringify(data));return data;
+   };
+   const checkRequestId=randomUUID();await http('/api/github/projects');
+   await http('/api/ai-settings/workflow/check',{requestId:checkRequestId,mode:'first-adoption'});
+   return {preview:()=>http('/api/ai-settings/workflow/engineering_owner'),
+     activate:(expected=200)=>http('/api/ai-settings/workflow/activate',{checkRequestId,revision},expected)};
+ };
+ const original=await open(H,'reviewed-head');
+ assert.deepEqual((await original.preview()).installationEvidence.release,{repository,pr,H,B,target,tree});
+ const waiting=async()=>{
+   assert.equal((await original.preview()).installationEvidence,null);
+   assert.equal((await original.activate(503)).error,'coding_workflow_activation_evidence_required');
+ };
+ state='closed';await waiting();state='open';
+ const receiving=await reserve(release,'receive',f.item);
+ await writeFile(planPath,canonical({...receivePlan,governance:{authorityIntent:receiving.intent,resourceRequests:[]}}));
+ const receipt=await receiverMain(['run','--plan',planPath]);
+ const commit=(parents:string[],message:string)=>git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit-tree',tree,
+   ...parents.flatMap(parent=>['-p',parent]),'-m',message]);
+ const action=await merge(t,release,receipt.operation,undefined,binding=>commit([binding.B,binding.H],mergePayload(binding).commit_message));
+ await action.prepare();
+ const run=await action.run(),M=run.merge.readback.result.mergeCommit;
+ assert.equal(run.merge.phase,'exact_merge_result_verified');
+ assert.equal(await gitReadOnly(objects,['rev-list','--parents','-n','1',M]),`${M} ${B} ${H}`);
+ assert.equal(await gitReadOnly(objects,['rev-parse',M+'^{tree}']),tree);
+ const lookup={repository,repositoryId,pr,mergeCommit:M},observe=QueueStore.observeManagedRelease.bind(QueueStore);
+ const record=await observe(f.store,lookup);assert.ok(record);assert.deepEqual(record.formal,reference);
+ assert.equal(record.executionKind,'fixture');assert.equal(await observe(f.store,{...lookup,repositoryId:71}),null);
+ state='closed';merged=true;reportedMerge=M;tip=M;
+ await waiting(); // The app must refuse the actual fixture receipt as a release credential.
+ t.mock.method(QueueStore,'observeManagedRelease',async(directory:string,query:Parameters<typeof observe>[1])=>{
+   const proof=await observe(directory,query);return proof&&{...proof,executionKind:'external'};
+ });
+ // Change one original fact at a time. Only the presentation of external provenance is simulated.
+ const otherTip=await commit([B,H],'different merge with the same tree');
+ tip=otherTip;await waiting();tip=M;
+ reportedMerge=otherTip;await waiting();reportedMerge=M;
+ body='New unaudited formal material';await waiting();body='Original formal review material';
+ pass={status:'pass',different:true};await waiting();pass={status:'pass'};
+ stop=true;await waiting();stop=false;
+ const endpoint=`/repos/${repository}/git/commits/${M}`;
+ action.publisher.setReply(endpoint,{sha:M,tree:{sha:'f'.repeat(40)},parents:[{sha:B},{sha:H}],message:mergePayload(action.binding).commit_message});
+ const latest=await managedMergeAction(f.store,receipt.operation,'reconcile');
+ assert.equal(latest.merge.readback.result.reason,'actual_version_requires_own_validation');await waiting();
+ action.publisher.setReply(endpoint,{sha:M,tree:{sha:tree},parents:[{sha:B},{sha:H}],message:mergePayload(action.binding).commit_message});
+ await managedMergeAction(f.store,receipt.operation,'reconcile');
+ const released={repository,pr,H,B,target,tree,merge:{operation:receipt.operation,commit:M,targetTip:M}};
+ assert.deepEqual((await original.preview()).installationEvidence.release,released);
+ assert.deepEqual((await original.activate()).evidence.release,released);
+ tip=await commit([M],'new target commit containing the verified merge');
+ const installed=await open(M,'merge-head'),adopted=await installed.activate();
+ assert.deepEqual(adopted.evidence.release,{...released,merge:{...released.merge,targetTip:tip}});
+ assert.equal(adopted.evidence.runtimeHead,M);assert.deepEqual(await installed.activate(),adopted);
+ assert.equal(archivedWorkChecks,3);
+ assert.equal(action.publisher.requests.filter(row=>row.method==='PUT').length,1);
+ t.diagnostic(JSON.stringify({H,B,merge:M,tree,operation,recordedMerge:receipt.operation,fixturePuts:1,realExternalEffects:0}));
 });
 test('overlapping workflow checks and cold retries keep the first observed main',async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-workflow-race-')));

@@ -40,7 +40,7 @@ async function openAIRolePrompt(role){
   catch(e){if(nonce===reportNonce)$('report-body').textContent='提示词读取未完成：'+aiError(e);}
 }
 const workflowCheckReasons={
-  coding_workflow_controls_pending:'源包已验证，配套执行和正式采用仍待完成。',
+  coding_workflow_controls_pending:'固定版本的源包已验证。',
   coding_workflow_first_revision_not_merged:'已选的首次采用提交无法证明在上游 main 中。',
   coding_workflow_candidate_package_unavailable:'已固定本次选择的提交，本机尚无对应的兼容源包。',
   coding_workflow_upstream_unavailable:'本次无法读取上游 main，请保留原请求并重试。',
@@ -75,6 +75,14 @@ async function activateCodingWorkflow(check,nonce,button){
   }catch(error){if(epoch===gh.epoch&&nonce===reportNonce&&$('report-dialog').open)$('report-meta').append(el('p',workflowCheckReasons[error.message]||aiError(error),'github-error'));}
   finally{button.disabled=false;}
 }
+function workflowInstallationDetails(evidence){
+  const {release}=evidence;
+  return ['安装提交 '+evidence.runtimeHead,
+    ...(release?[release.repository+' PR #'+release.pr+' · '+(release.merge?'已核对受管合并':'开放 PR 的受测候选'),
+      '审核候选 '+release.H,'审核时目标 '+release.target+' '+release.B,'验证树 '+release.tree,
+      ...(release.merge?['合并提交 '+release.merge.commit,'合并操作 '+release.merge.operation,'核对时目标 '+release.merge.targetTip]:[])]:[]),
+    '正式审核 '+evidence.operation,'验证报告 '+evidence.testReport].join('\n');
+}
 async function openCodingWorkflowSource(){
   const nonce=++reportNonce;
   $('report-title').textContent='编程工作流来源';
@@ -82,7 +90,7 @@ async function openCodingWorkflowSource(){
   $('report-body').textContent='';$('report-raw').textContent='';$('report-original').hidden=true;$('report-original').open=false;
   showWorkbenchReport();
   try{
-    const {activeRevision,candidate,assembly,check,adopted}=await api('/api/ai-settings/workflow/engineering_owner');
+    const {activeRevision,candidate,assembly,check,adopted,installationEvidence}=await api('/api/ai-settings/workflow/engineering_owner');
     if(nonce!==reportNonce||!$('report-dialog').open)return;
     const {identity,manifest}=candidate??{};
     const upstream=identity&&'https://github.com/'+identity.repository+'/blob/';
@@ -108,9 +116,11 @@ async function openCodingWorkflowSource(){
       $('report-meta').append(activate);
     }
     const checked=check?'已选定 '+check.selectedRevision+'\n本次观察到的上游 main '+check.observedMain+'\n'+(workflowCheckReasons[check.reason]||check.reason)+'\n\n':'';
-    const adoption=adopted?'已从安装提交 '+adopted.evidence.runtimeHead+' 启用，新建工作采用此版本。':
-      identity?'候选来源可读，正式启用待完成。':'已保留选定的候选，等待可核对的源包。';
-    $('report-body').textContent=checked+adoption+(identity?'\n执行契约 '+identity.executionContract+'\n源包 SHA-256 '+identity.packageSha256+'\n\n'+manifest.map(({use,promptPaths})=>use+'\n'+promptPaths.map(path=>'  '+path).join('\n')).join('\n\n')+'\n\n工程负责人候选提示原文\n\n'+assembly.system:'');
+    const adoption=adopted?'新建工作采用 '+adopted.revision+'。\n'+workflowInstallationDetails(adopted.evidence):
+      identity?'候选来源可读，等待采用。':'已保留选定的候选，等待可核对的源包。';
+    const preview=installationEvidence?'\n\n候选安装依据\n'+workflowInstallationDetails(installationEvidence):
+      installationEvidence===null?'\n候选安装依据待核。':'';
+    $('report-body').textContent=checked+adoption+preview+(identity?'\n执行契约 '+identity.executionContract+'\n源包 SHA-256 '+identity.packageSha256+'\n\n'+manifest.map(({use,promptPaths})=>use+'\n'+promptPaths.map(path=>'  '+path).join('\n')).join('\n\n')+'\n\n工程负责人候选提示原文\n\n'+assembly.system:'');
   }catch(e){
     if(nonce!==reportNonce||!$('report-dialog').open)return;
     const reasons={
