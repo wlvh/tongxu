@@ -399,6 +399,17 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return this.db.isTransaction?this.checkedFormalDeliveryReview(item,packet,executionKind):
       this.transaction(()=>this.checkedFormalDeliveryReview(item,packet,executionKind));
   }
+  private withFormalDeliveryEffect<T>(delivery:FormalDeliveryCheckpoint|null|undefined,effect:()=>T):T{
+    const store=delivery?.originStore;
+    if(!store)return effect();
+    if(store===this.directory||this.db.isTransaction)throw new Error('formal_delivery_source_lock_order');
+    let original:QueueStore;
+    try{original=QueueStore.connectStored(store,false);}
+    catch(error){throw new Error('formal_delivery_source_unavailable',{cause:error});}
+    // As in published repair handoff, take the formal queue before the
+    // consumer queue. The consumer rechecks the reference under both locks.
+    try{return original.transaction(effect);}finally{original.close();}
+  }
   private checkedFormalDeliveryReview(item:string,packet:number,executionKind:string):import('./formal-review-store.js').FormalDeliveryReview|null{
     const itemRow=this.item(item),candidate=parse(itemRow,'candidate');
     if(candidate.kind==='development-task')return null;
@@ -1225,7 +1236,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       }
       if(current)this.integrationAdmission(op,'merging');
       return {...r,formal,tree:summary.tree,evidenceComplete:summary.evidenceComplete};
-    },resources);
+    },resources,(delivery,effect)=>this.withFormalDeliveryEffect(delivery,effect));
   }
   private managedMergeResourceGate(action:Row,request:ResourceRequest){
     if(!action.binding||!this.formalDeliveryReview(action.request.item,action.binding.packet,
@@ -2099,7 +2110,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   }
   receiverDispatch(id:string,bindingHash:string,observations:OwnerObservation[]=[]):void{this.transaction(()=>this.dispatchReceiver(id,bindingHash,observations));}
   receiverEffect<T>(id:string,bindingHash:string,observations:OwnerObservation[],effect:()=>T,delivery?:FormalDeliveryCheckpoint|null):T{
-    return this.transaction(()=>{this.dispatchReceiver(id,bindingHash,observations,delivery);return effect();});
+    return this.withFormalDeliveryEffect(delivery,()=>this.transaction(()=>{
+      this.dispatchReceiver(id,bindingHash,observations,delivery);
+      return effect();
+    }));
   }
   receiverControllerReturned(id: string): void {
     this.transaction(() => {

@@ -25,7 +25,8 @@ export class MergeRecords {
   constructor(private db:DatabaseSync,private transaction:<T>(f:()=>T)=>T,
     private authority:(id:string,observations:OwnerObservation[]|null)=>Row,
     private source:(operation:string,current:boolean)=>Row,
-    private resources:()=>ResourceRecords){}
+    private resources:()=>ResourceRecords,
+    private deliveryEffect:<T>(delivery:FormalDeliveryCheckpoint,effect:()=>T)=>T){}
   private event(kind:string,id:string,data:unknown){this.db.prepare('INSERT INTO events(kind,object,data,observed_at) VALUES(?,?,?,?)').run('managed_merge_'+kind,'merge:'+id,JSON.stringify(data),now());}
   private blob(b:Buffer){const h=hash(b);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(h,b);this.bytes(h);return h;}
   private bytes(h:string){const r=this.db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(h) as Row;const b=r&&Buffer.from(r.bytes);if(!b||hash(b)!==h)throw new Error('managed_merge_original_missing_or_changed');return b;}
@@ -128,7 +129,7 @@ export class MergeRecords {
     this.event('dispatched',id,{attempt:x.stage.attempts.length,directory,bindingHash:x.stage.bindingHash,blobs:[executionBindingSha256,preflightSha,...originals]});return this.view(id);
   });}
   effect(id:string,directory:string,observations:OwnerObservation[],delivery:FormalDeliveryCheckpoint,effect:()=>void){
-    return this.transaction(()=>{
+    return this.deliveryEffect(delivery,()=>this.transaction(()=>{
       const x=this.original(id),attempt=x.stage.attempts.at(-1);
       this.own(x);
       if(x.stage.phase!=='sent_unknown'||attempt?.directory!==directory||attempt.controllerPid!==process.pid||attempt.controllerReturned)
@@ -138,7 +139,7 @@ export class MergeRecords {
       // The possible-send record is already durable. Keep the local source,
       // authority and claim checked through the first write to the helper.
       effect();
-    });
+    }));
   }
   preflightObserved(id:string,value:MergePreflight){return this.transaction(()=>{
     const x=this.original(id);if(value.bindingSha256!==x.stage.bindingHash||value.profileSha256!==hash(canonical(this.profile())))throw new Error('managed_merge_preflight_binding_mismatch');

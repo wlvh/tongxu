@@ -58,10 +58,12 @@ export type FormalDeliveryReference={operation:string;requestSha256:string;termi
   materialSha256:string;requirementsSha256:string;adoption:string;workflowRevision:string;workflowPackageSha256:string;sourceSha256?:string};
 export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;
   origin?:{store:string;item:string;context:import('./formal-delivery-context.js').FormalDeliveryContext}};
-export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;assertCurrent:()=>void};
+export type FormalDeliveryCheckpoint={reference:FormalDeliveryReference;originStore?:string;assertCurrent:()=>void};
 
 export function requireDeliveryCheckpoint(review:FormalDeliveryReview|null,checkpoint?:FormalDeliveryCheckpoint|null){
-  if(canonical(review?.reference??null)!==canonical(checkpoint?.reference??null))throw new Error('formal_delivery_review_required');
+  const origin=review?.reference.sourceSha256?review.origin?.store:undefined;
+  if(origin!==checkpoint?.originStore||canonical(review?.reference??null)!==canonical(checkpoint?.reference??null))
+    throw new Error('formal_delivery_review_required');
   checkpoint?.assertCurrent();
 }
 export const formalOperationGuard=`CREATE TRIGGER formal_review_operation_guard BEFORE UPDATE ON operations

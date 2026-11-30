@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import test, {type TestContext} from 'node:test';
 import {readFile,writeFile,rename} from 'node:fs/promises';
+import {execFileSync} from 'node:child_process';
 import {join} from 'node:path';
 import type {AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {scopeBodyHash,type ActionRequest} from '../../src/authority-contract.js';
 import {canonical} from '../../src/comparison.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
+import {FormalReviews} from '../../src/formal-review-store.js';
 import {MergeRecords} from '../../src/merge-store.js';
 import {mergeMain} from '../../src/merge-cli.js';
 import type {ManagedMergeBinding} from '../../src/merge-contract.js';
@@ -143,6 +145,73 @@ async function registerSplitDelivery(review:Fixture,delivery:Fixture){
   const app=await startWorkbench(path,undefined,{formalSourceReader:async()=>review.live});
   await app.close();
   return path;
+}
+
+function stopFormalInOtherProcess(store:string,operation:string){
+  const code=`
+    import {DatabaseSync} from 'node:sqlite';
+    import {QueueStore} from ${JSON.stringify(new URL('../../src/queue-store.js',import.meta.url).href)};
+    const [store,operation]=process.argv.slice(1),db=new DatabaseSync(store+'/queue.sqlite');
+    try{db.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE; ROLLBACK');}
+    catch(error){if(error.errcode!==5)throw error;console.log('busy');process.exit(0);}
+    finally{db.close();}
+    const queue=await QueueStore.open(store);
+    try{queue.formalReviews().stop(operation);}finally{queue.close();}
+    console.log('committed');`;
+  return execFileSync(process.execPath,['--input-type=module','-e',code,store,operation],{encoding:'utf8',timeout:8000}).trim();
+}
+
+for(const consumer of ['receiver','publisher'] as const)for(const first of ['stop','send'] as const){
+  test(`split ${consumer} serializes ${first} at the original formal effect boundary`,async t=>{
+    const review=await formalFixture(t),{H,B}=review.live.candidate;
+    const delivery=await formalFixture(t,'pass',false,false,{workspace:review.entry.objects,H,B,issue:review.live.issue});
+    const receiver=await receive(delivery),originalReceipt=consumer==='publisher'?await receiver.run():null;
+    const managed=originalReceipt?await merge(t,delivery,originalReceipt.operation):null;
+    const accepted=await dualReview(t,review);
+    await registerSplitDelivery(review,delivery);
+    if(managed)await managed.prepare();
+    const stop=()=>stopFormalInOtherProcess(review.store,accepted.operation);
+    const actions:string[]=[];
+    let finalRead=false;
+    const checked=<T>(effect:()=>T)=>{
+      // Both controllers did their last async source refresh before this point.
+      if(first==='stop')actions.push(stop());
+      finalRead=true;
+      try{return effect();}finally{finalRead=false;}
+    };
+    if(managed){
+      const effect=MergeRecords.prototype.effect;
+      t.mock.method(MergeRecords.prototype,'effect',function(this:MergeRecords,...args:Parameters<typeof effect>){
+        return checked(()=>effect.apply(this,args));
+      });
+    }else{
+      const effect=QueueStore.prototype.receiverEffect;
+      t.mock.method(QueueStore.prototype,'receiverEffect',function(this:QueueStore,...args:Parameters<typeof effect>){
+        return checked(()=>effect.apply(this,args));
+      });
+    }
+    const read=FormalReviews.prototype.deliveryReview;
+    t.mock.method(FormalReviews.prototype,'deliveryReview',function(this:FormalReviews,...args:Parameters<typeof read>){
+      const proof=read.apply(this,args);
+      if(finalRead&&first==='send'&&!actions.length&&proof?.reference.operation===accepted.operation)actions.push(stop());
+      return proof;
+    });
+    if(managed){
+      if(first==='stop')await assert.rejects(managed.run,/formal_delivery_review_required/);
+      else assert.equal((await managed.run()).merge.phase,'exact_merge_result_verified');
+      assert.equal(managed.publisher.requests.filter(row=>row.method==='PUT').length,first==='send'?1:0);
+    }else{
+      const result=await receiver.run();
+      if(first==='stop'){
+        assert.equal(result.reason,'formal_delivery_review_required');
+        assert.equal(result.newTaskSent,false);
+      }else assert.equal(result.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+      assert.equal(await receiver.count(),first==='send'?1:0);
+    }
+    assert.deepEqual(actions,[first==='stop'?'committed':'busy']);
+    if(first==='send')assert.equal(stop(),'committed');
+    assert.equal(review.q.formalReviews().state(accepted.operation).stopped,true);
+  });
 }
 
 test('configured split queues block an older reception while the formal fix still awaits publication',async t=>{

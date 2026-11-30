@@ -57,6 +57,6 @@ export async function checkFormalDelivery(q:QueueStore,item:string,packet:number
     }
     // All database consumers compare this same reference again at their
     // synchronous send gate, including the recorded source for a split queue.
-    return {reference,assertCurrent};
+    return {reference,...(original!==q?{originStore:original.directory}:{}),assertCurrent};
   }finally{if(original!==q)original.close();}
 }
