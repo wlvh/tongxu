@@ -268,12 +268,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     if(!cacheable)return loadLocal(plan,selectedSources,verify,project,readPreferences,contactContext);
     const entry={sources,value:loadLocal(plan,selectedSources,verify,project,readPreferences,contactContext).then(value=>{if(host&&!closing){value.polling?.start();value.formal?.start();}return value;}).catch(error=>{locals.delete(key);throw error;})};locals.set(key,entry);return entry.value;
   };
-  const projectPlan=async(selection:ReturnType<GitHubProjects['selection']>)=>{
+  const projectSourceAvailability=async(selection:ReturnType<GitHubProjects['selection']>,configured:WorkbenchPlan['sources'])=>{
     const repository=selection.repository.fullName.toLowerCase(),allowed=new Set<string>();
     const unavailableSources=new Set<string>();
     let unresolvedSourceCount=0,unclassifiedSource=false,selectedSourcesUnknown=false,formalSourcesUnknown=false;
-    for(const store of new Set(p.sources.map(s=>s.store))){
-      const sources=p.sources.filter(s=>s.store===store);
+    for(const store of new Set(configured.map(s=>s.store))){
+      const sources=configured.filter(s=>s.store===store);
       try{const name=await QueueStore.observeWorkbenchRepository(store,sources.map(s=>s.item));for(const source of sources){knownRepositories.set(source.id,name);if(name===repository)allowed.add(source.id);}}
       catch{for(const source of sources){
         const known=knownRepositories.get(source.id)??source.formalPR?.repository.toLowerCase();
@@ -286,6 +286,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         }
       }}
     }
+    return {allowed,unavailableSources,unresolvedSourceCount,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown};
+  };
+  const projectPlan=async(selection:ReturnType<GitHubProjects['selection']>)=>{
+    const availability=await projectSourceAvailability(selection,p.sources);
+    const {allowed,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown}=availability;
+    let {unresolvedSourceCount}=availability;
     const readOnlySources=p.sources.filter(source=>allowed.has(source.id));
     let implementationSources:WorkbenchPlan['sources']=[];if(p.issueImplementation||p.projectWork)try{implementationSources=await(await openImplementation(selection)).taskSources();for(const source of implementationSources)allowed.add(source.id);}catch{unresolvedSourceCount++;}
     github!.assertSelection(selection);
@@ -297,7 +303,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(plan.overallReviews){plan.overallReviews=plan.overallReviews.filter(r=>allowed.has(r.source));if(!plan.overallReviews.length)delete plan.overallReviews;}
       if(plan.eventPolling){plan.eventPolling=plan.eventPolling.filter(r=>allowed.has(r.source));if(!plan.eventPolling.length)delete plan.eventPolling;}
     }
-    return {plan,allowed,unavailableSources,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown,readOnlySources,project:{account:selection.account,repository:selection.repository,unresolvedSourceCount}};
+    return {plan,allowed,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown,readOnlySources,
+      project:{account:selection.account,repository:selection.repository,unresolvedSourceCount}};
   };
   const verifyProject=async(scope:ReturnType<GitHubProjects['selection']>)=>{if(closing)throw new Error('workbench_closing');await github!.confirmSelection(scope.account.id,scope.repository.id);github!.assertSelection(scope);};
   const installedWorkflowProof=async(scope:ReturnType<GitHubProjects['selection']>,revision:string,packageSha256:string)=>{
@@ -365,8 +372,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const ref=p.formalReview;
     if(!ref||!p.projectWork)return null;
     const [target,id,text,operation,onPublished,supplement,combining,memberIssue]=args;
-    const context=await projectPlan(scope);
-    const unavailable=p.sources.filter(source=>context.unavailableSources.has(source.id)&&formalSources.has(source.id));
+    const repository=scope.repository.fullName.toLowerCase();
+    const sources=p.sources.filter(source=>formalSources.has(source.id)&&
+      (!source.formalPR||source.formalPR.repository.toLowerCase()===repository));
+    const context=await projectSourceAvailability(scope,sources);
+    github!.assertSelection(scope);
+    const unavailable=sources.filter(source=>context.unavailableSources.has(source.id));
     let possiblyResponsible=false;
     if(unavailable.length){
       const {issue,links}=(await openImplementation(scope)).formalSupplementSource(target);
@@ -376,7 +387,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       // directly linked result. A different link alone does not prove absence.
       possiblyResponsible=unavailable.some(source=>formalSources.get(source.id)?.has(issue));
     }
-    const readable=new Set([...context.allowed].filter(id=>formalSources.has(id)&&!context.unavailableSources.has(id)));
+    const readable=new Set([...context.allowed].filter(id=>!context.unavailableSources.has(id)));
     let repair:Awaited<ReturnType<FormalReviewControls['workRepairInbox']>>=null;
     if(readable.size){
       const loaded=await locals.get('project:'+scope.repository.id)?.value;
