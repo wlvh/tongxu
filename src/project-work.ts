@@ -19,7 +19,7 @@ import {randomUUID} from 'node:crypto';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import {ProjectWorkStore,workProjectKey,type ProjectWorkDraft,type ProjectDevelopment,type PendingIssueRevision,type ProjectIssue as Issue} from './project-work-store.js';
 import {prepareRegisteredWork,prepareWorkProposal,readWorkProposal,checkWorkMaterial,fixedGit,readWorkPreparationDiagnostic,
-  workAcceptancePlan,type FixedRepository} from './project-work-preparation.js';
+  reviewedIssueTest,workAcceptancePlan,type FixedRepository} from './project-work-preparation.js';
 import {applyWorkOwnerProposal,receiveWorkResult,verifyRepositoryPath,ensureWorkCommit,workAuthorityProfile,writeFixed,publishWorkIssueRevision,issueRevisionIntentKind,assertIssueRevisionUnsent} from './project-work-runtime.js';
 import {exactKeys,isAuthorityDigest,type AuthorityProfile,type ScopeBody} from './authority-contract.js';
 import {canonical} from './comparison.js';
@@ -318,7 +318,14 @@ export class ProjectWork{
     return {grant,store};
   }
   private async registeredValidation(scope:ProjectChatScope,draft:ProjectWorkDraft,source:FixedRepository,approval:IssueReviewApproval){
-    const {grant,store}=await this.verifyRegisteredDevelopment(scope),controls=await this.controls(scope);
+    const {grant,store}=await this.verifyRegisteredDevelopment(scope);
+    const reviewed=await reviewedIssueTest(source,draft.issue,draft.goal,this.config.verification,approval.sha256);
+    if(reviewed){
+      this.assertRegisteredDevelopment(scope,grant);
+      approval.assertCurrent();
+      return {...reviewed,grant};
+    }
+    const controls=await this.controls(scope);
     const basis={source,issue:draft.issue.number,bodySha256:draft.issue.bodySha256,approvalSha256:approval.sha256,store,...grant.approval};
     let selected:Awaited<ReturnType<IssueImplementationControls['registeredProjectValidation']>>=null;
     for(const other of this.store.list(scope)){
@@ -1345,7 +1352,7 @@ export class ProjectWork{
         if(job.stop||!this.accepting)throw new Error('project_work_stopped');
       }
       try{
-        d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},...(issueReviewRequired||registered?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification:this.config.verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),...(registered?{registeredDevelopment:registered.grant}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started',registered?'Host checks for existing registered validation':'Explicit read-only engineering preparation');
+        d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},...(issueReviewRequired||registered?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification:this.config.verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),...(registered?{registeredDevelopment:registered.grant}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started',registered?'Host checks for a fixed registered validation':'Explicit read-only engineering preparation');
       }catch(error){
         if(reuseValidation&&problem(error)==='project_work_revision_changed')return;
         throw error;
@@ -1356,7 +1363,7 @@ export class ProjectWork{
         if(job.stop)throw new Error('project_work_stopped');
         this.currentGate(scope,d);
         this.save(scope,{...d,preparation:{...d.preparation!,...result}},'registered_validation_bound',
-          'Fixed the existing validation definition and current Issue for this work; no preparation model input');
+          'Fixed the registered validation definition and reviewed Issue for this work; no preparation model input');
         await this.buildCurrent(scope,id);
         return;
       }

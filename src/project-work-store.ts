@@ -10,6 +10,7 @@ import {canonical} from './comparison.js';
 import type {ProjectChatScope} from './project-chat.js';
 import type {DockerConfig} from './docker-sandbox.js';
 import type {WorkProposal} from './project-work-contract.js';
+import type {RegisteredWorkValidation} from './project-work-preparation.js';
 import type {IssueRevisionContext} from './project-issue-review.js';
 import type {FormalCombinationBinding} from './project-work.js';
 import {assertFormalDeliveryFile,type FixedDeliveryFile} from './formal-delivery-context.js';
@@ -20,7 +21,7 @@ export type PendingIssueRevision={directory:string;previousBodySha256:string;pro
 export type ProjectIssue={number:number;title:string;body:string;url:string;defaultHead?:string|null;defaultBranch?:string|null;githubIssue?:{id:number;createdAt:string;authorId:number|null}};
 type WorkPreparation={verification?:DockerConfig;preparationVersion?:number;issueReviewRequired?:boolean;workflowPrompt?:CodingWorkflowPrompt;
   workflowActive?:true;workflowProblem?:string;directory:string;H:string;repositoryPath:string;inputSha256:string;proposal?:WorkProposal;
-  captureSha256?:string;pid?:number;observedAt?:string;registeredDevelopment?:ProjectDevelopment};
+  captureSha256?:string;pid?:number;observedAt?:string;registeredDevelopment?:ProjectDevelopment;registeredValidation?:RegisteredWorkValidation};
 export type ProjectWorkDraft={id:string;issue:ProjectIssue&{bodySha256:string};conversationId:string;goal:string;workflowRevision?:string;draftGoal?:string;issueReviewRequired?:true;issueReviewGoal?:string;issueReviewSourceWork?:string;issueRevisions?:IssueRevisionContext[];createdAt:string;updatedAt:string;revision:number;version:number;requestId:string;stage:string;problem:string|null;stopRequested?:boolean;projectDevelopment?:true;currentCheck?:CurrentCheckRef;checking?:{directory:string;implementationAI?:import('./implementation-ai.js').ImplementationAI};restart?:{predecessor:{version:number;source:string;requestId:string;operation:string;requestSha256:string;planSha256:string;failureSha256:string;failureKind?:'ended_readonly_timeout'|typeof import('./implementation-rejected-edit.js').rejectedEditKind;project?:{store:string;adoption:string;delegation:string}};successor:{version:number;requestId:string}};preparation?:WorkPreparation;catalog?:{path:string;sha256:string};source?:string;delivery?:{H:string;requestId?:string;previous:string|null;branch:string;workspace:string;status:'pending'|'received';problem:string|null};prior?:Array<Pick<ProjectWorkDraft,'version'|'requestId'|'source'|'catalog'|'preparation'|'delivery'>>;events:Array<{at:string;kind:string;detail:string}>};
 export const workProjectKey=(scope:ProjectChatScope)=>canonical([scope.account.id,scope.repository.id,scope.repository.nodeId,scope.repository.fullName.toLowerCase()]);
 export type ProjectDevelopment={work:string;version:number;issue:number;expiresAt:string;approval?:{adoption:string;delegation:string}};

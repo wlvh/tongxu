@@ -24,7 +24,9 @@ const exec=promisify(execFile);
 export type FixedRepository={path:string;H:string;repository:string};
 export const workAcceptancePlan=(executor:DockerConfig,script:string)=>({schemaVersion:2,executor,
   tools:[{id:'work-acceptance',argv:[executor.node,'--input-type=module','--eval',script],timeoutMs:30000}]});
-export type RegisteredWorkValidation={source:string;requestId:string;catalogSha256:string;preparationSha256:string;testPlanSha256:string;issueReviewSha256:string};
+export type RegisteredWorkValidation=
+  |{source:string;requestId:string;catalogSha256:string;preparationSha256:string;testPlanSha256:string;issueReviewSha256:string}
+  |{kind:'reviewed_issue_test';path:string;scriptSha256:string;testPlanSha256:string;issueReviewSha256:string};
 const registeredPreparationKind='project_work_registered_validation';
 /** Supplied only by the current scoped draft, never a browser-selected path. */
 export type PreviousPreparation={directory:string;source:FixedRepository;issue:{number:number;bodySha256:string};goal:string};
@@ -44,6 +46,63 @@ async function readTrackedBlob(source:FixedRepository,file:TrackedFile){
 }
 export async function repositoryFile(source:FixedRepository,path:string){
   return readWholeTrackedFile(source,path,wholeFileLimit);
+}
+
+/** Only a specific link in the reviewed user acceptance plan selects a test.
+ * Fenced examples and other Issue sections do not select an executable input. */
+function registeredIssuePlan(body:string){
+  let level=0,plans=0,fence='';
+  const criteria:string[]=[],links:string[]=[];
+  for(const line of body.replace(/<!--[\s\S]*?(?:-->|$)/g,'').split(/\r?\n/)){
+    const marker=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if(fence){
+      if(marker&&marker[1]![0]===fence[0]&&marker[1]!.length>=fence.length&&!marker[2]!.trim())fence='';
+      if(level)criteria.push(line);
+      continue;
+    }
+    if(marker){fence=marker[1]!;if(level)criteria.push(line);continue;}
+    const heading=/^(#{1,6})[ \t]+(.+?)[ \t]*$/.exec(line);
+    if(heading&&level&&heading[1]!.length<=level)level=0;
+    if(heading&&!level&&/^用户视角验收计划(?:与关闭条件)?$/.test(heading[2]!)){
+      level=heading[1]!.length;plans++;continue;
+    }
+    if(!level)continue;
+    if(/^\s*[-*+] \[登记验证\]/.test(line))links.push(line.trim());
+    else criteria.push(line);
+  }
+  if(!links.length)return null;
+  const link=/^[-*+] \[登记验证\]\((https:\/\/github\.com\/[^\s()]+)\)$/.exec(links[0]!);
+  if(plans!==1||links.length!==1||!link)throw new Error('project_work_reviewed_test_reference_ambiguous');
+  const acceptance=criteria.join('\n').trim().split(/\n[ \t]*\n+/);
+  if(!acceptance[0]||acceptance.length>12||acceptance.some(text=>text.length>2048))throw new Error('project_work_reviewed_test_acceptance_unavailable');
+  return {url:link[1]!,acceptance};
+}
+
+export async function reviewedIssueTest(source:FixedRepository,issue:{body:string;title:string},goal:string,verification:DockerConfig,issueReviewSha256:string){
+  const plan=registeredIssuePlan(issue.body);
+  if(!plan)return null;
+  const prefix=`https://github.com/${source.repository}/blob/${source.H}/`,path=plan.url.slice(prefix.length);
+  if(!plan.url.startsWith(prefix)||!readable(path)||!path.endsWith('.mjs'))throw new Error('project_work_reviewed_test_source_changed');
+  let file;
+  try{file=await repositoryFile(source,path);}
+  catch(error){throw new Error('project_work_reviewed_test_material_unavailable',{cause:error});}
+  const files=await repositoryFiles(source),names=new Set(files.map(file=>file.path));
+  const parts=path.split('/'),instructions=parts.map((_,i)=>[...parts.slice(0,i),'AGENTS.md'].join('/')).filter(path=>names.has(path));
+  const materialPaths=[path,...instructions];
+  if(!files.some(file=>materialPaths.includes(file.path)&&file.bytes<=64*1024))throw new Error('project_work_observation_material_limit');
+  // Running the protected module preserves its project-relative imports. The
+  // frozen plan also checks the original test bytes inside the mounted tree.
+  const script=["import {readFileSync} from 'node:fs';","import {createHash} from 'node:crypto';",
+    `const path = ${JSON.stringify('./'+path)};`,
+    `if (createHash('sha256').update(readFileSync(path)).digest('hex') !== ${JSON.stringify(file.sha256)}) throw new Error('registered_issue_test_changed');`,
+    'await import(path);'].join('\n');
+  const proposal=parseWorkProposal({goal:goal.trim()?goal:issue.title,acceptance:plan.acceptance,allowedPaths:[],materialPaths,protectedPaths:materialPaths,
+    validation:{description:'Run '+path+' from the reviewed acceptance plan.',script},questions:[],
+    report:'The reviewed acceptance plan points to a tracked project test at the fixed starting commit. Its first execution is still pending.'},true);
+  await checkWorkMaterial(source,proposal,true);
+  const reference:RegisteredWorkValidation={kind:'reviewed_issue_test',path,scriptSha256:file.sha256,
+    testPlanSha256:hash(canonical(workAcceptancePlan(verification,script))),issueReviewSha256};
+  return {proposal,reference};
 }
 async function readWholeTrackedFile(source:FixedRepository,path:string,maxBytes:number){
   if(!readable(path))throw new Error('project_work_file_not_readable');
@@ -187,11 +246,16 @@ export async function readWorkProposal(directory:string,source:FixedRepository,s
     const proposal=parseWorkProposal(recorded.proposal,true);
     const config=parseDockerConfig(verification);
     if(canonical(recorded.source)!==canonical(source)||typeof issue?.body!=='string'||hash(issue.body)!==issue.bodySha256||
-       proposal.allowedPaths.length||proposal.questions.length||!exactKeys(registeredValidation,
-         ['source','requestId','catalogSha256','preparationSha256','testPlanSha256','issueReviewSha256'])||
-       ![registeredValidation.catalogSha256,registeredValidation.preparationSha256,registeredValidation.testPlanSha256,
-         registeredValidation.issueReviewSha256].every(isAuthorityDigest)||
+       proposal.allowedPaths.length||proposal.questions.length||
+       ![registeredValidation?.testPlanSha256,registeredValidation?.issueReviewSha256].every(isAuthorityDigest)||
        hash(canonical(workAcceptancePlan(config,proposal.validation.script)))!==registeredValidation.testPlanSha256)
+      throw new Error('project_work_registered_validation_changed');
+    if(registeredValidation.kind==='reviewed_issue_test'){
+      const fresh=await reviewedIssueTest(source,issue,proposal.goal,config,registeredValidation.issueReviewSha256);
+      if(!fresh||canonical(fresh.reference)!==canonical(registeredValidation)||canonical(fresh.proposal)!==canonical(proposal))
+        throw new Error('project_work_registered_validation_changed');
+    }else if(!exactKeys(registeredValidation,['source','requestId','catalogSha256','preparationSha256','testPlanSha256','issueReviewSha256'])||
+        ![registeredValidation.catalogSha256,registeredValidation.preparationSha256].every(isAuthorityDigest))
       throw new Error('project_work_registered_validation_changed');
     await checkPreparationWorkflow(workflowPrompt);
     const validationProblem=workValidationProblem(proposal.validation.script);
