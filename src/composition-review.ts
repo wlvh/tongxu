@@ -114,6 +114,24 @@ export async function prepareCompositionReview(q:QueueStore,plan:CompositionRevi
   return {config,executionKind,basis,material,sourceSha256,workSha256,workflowPackageSha256,executables,action};
 }
 
+function withCompositionReviewLock<T>(q:QueueStore,packet:number,action:()=>Promise<T>){
+  return withProjectReviewLock(join(q.directory,'composition-review-packet-'+packet),action);
+}
+
+export async function prepareCompositionReviewAction(q:QueueStore,plan:CompositionReviewPlan){
+  if(q.directory!==plan.store)throw new Error('formal_composition_review_candidate_changed');
+  const packet=q.preparedCompositionReviewPacket(plan);
+  return withCompositionReviewLock(q,packet,async()=>{
+    const selected={...plan,packet},prepared=await prepareCompositionReview(q,selected);
+    const previous=q.compositionReviewState(plan.item,packet);
+    if(!previous||canonical(previous.record.plan.issue)===canonical(selected.issue))return {...prepared,plan:selected};
+    if(plan.authorization)throw new Error('formal_composition_review_exact_authority_required');
+    const next=q.reviseCompositionReviewRequirements(previous.record,prepared.basis,selected.issue);
+    const revised={...selected,packet:next};
+    return {...await prepareCompositionReview(q,revised),plan:revised};
+  });
+}
+
 async function settleCompositionReview(q:QueueStore,state:CompositionReviewState,assertOriginals:()=>void){
   const {record,unstarted}=state,resources=q.resources();
   for(const ref of record.resources){
@@ -164,7 +182,7 @@ export async function runCompositionReview(q:QueueStore,plan:CompositionReviewPl
   if(!plan.authorization)throw new Error('formal_composition_review_exact_authority_required');
   if(q.directory!==plan.store)throw new Error('formal_composition_review_candidate_changed');
   const authorization=plan.authorization;
-  return withProjectReviewLock(join(q.directory,'composition-review-packet-'+plan.packet),()=>runOriginalCompositionReview(q,plan,authorization));
+  return withCompositionReviewLock(q,plan.packet,()=>runOriginalCompositionReview(q,plan,authorization));
 }
 
 async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewPlan,authorization:string){

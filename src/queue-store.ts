@@ -7,7 +7,7 @@ import {compositionReviewReports,requireReceiverFormalCheckpoint,type FormalComp
 import {assertCompositionGit,compositionGitProof,compositionPrefixes,sameCompositionGit,type CompositionGitOriginal} from './composition-git.js';
 import {compositionObservations,reviewedCompositionCoverage,type CompositionObservations} from './composition-coverage.js';
 import {readCompositionReviewOriginal} from './composition-review.js';
-import {compositionReviewSourcesSha,type CompositionReviewBasis,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewState} from './composition-review-contract.js';
+import {compositionReviewSourcesSha,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewState} from './composition-review-contract.js';
 import {eventMaterialHash} from './event-source.js';
 import {validateFormalReview} from './formal-review-contract.js';
 import {IssueImplementations} from './issue-implementation-store.js';
@@ -628,6 +628,40 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return {sha256,packet:record.plan.packet,authorityIntent:record.intent,planSha256:hash(canonical(record.plan)),
       resourceRequests:record.resources.map(resourceRequestHash)};
   }
+  preparedCompositionReviewPacket(plan:CompositionReviewPlan){
+    const current=this.packet(this.item(plan.item).current_packet),summary=parse(current,'summary');
+    const revision=summary.compositionReviewRequirements;
+    return revision?.previousPacket===plan.packet&&summary.composition?.sha256===plan.subjectSha256&&
+      canonical(revision.issue)===canonical(plan.issue)?current.id as number:plan.packet;
+  }
+  reviseCompositionReviewRequirements(record:CompositionReviewRecord,basis:CompositionReviewBasis,issue:CompositionReviewPlan['issue']){
+    return this.transaction(()=>{
+      const {item,packet}=record.plan,previous=this.compositionReviewState(item,packet);
+      if(!previous||canonical(previous.record)!==canonical(record)||!previous.result&&!previous.unstarted||
+         previous.holdsTarget||!this.compositionReviewResourcesSettled(previous))
+        throw new Error('formal_composition_review_original_active_or_unknown');
+      const {op}=this.receiverOperation(record.operation),original=this.packet(packet);
+      if(op.status!=='complete'||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))
+        throw new Error('formal_composition_review_original_active_or_unknown');
+      const current=this.compositionReviewBasis(item,packet,record.executionKind);
+      if(issue.number!==record.plan.issue.number||issue.bodySha256===record.plan.issue.bodySha256||
+         current.composition.sha256!==record.plan.subjectSha256||current.fingerprint!==basis.fingerprint||
+         compositionReviewSourcesSha(current)!==compositionReviewSourcesSha(basis))
+        throw new Error('formal_composition_review_requirements_changed');
+      // Only the effective requirements advance. Keep the original verification
+      // and both audit operations on their respective immutable packets.
+      const revision={previousPacket:packet,previousOperation:record.operation,issue};
+      const summary={...parse(original,'summary'),baseFingerprint:this.basePacketFingerprint(original),compositionReviewRequirements:revision};
+      const fingerprint=hash(canonical({previous:original.fingerprint,compositionReviewRequirements:revision}));
+      const inserted=this.db.prepare(`INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at)
+        VALUES(?,?,?,?,?,?,?)`).run(item,fingerprint,original.manifest_hash,original.report_hash,original.context_hash,JSON.stringify(summary),now());
+      const next=Number(inserted.lastInsertRowid);
+      this.db.prepare('UPDATE items SET current_packet=? WHERE id=?').run(next,item);
+      this.rebindUnchangedSource(item);
+      this.event('composition_review_requirements_revised',item,{...revision,previousIssue:record.plan.issue,packet:next,verificationSha256:original.report_hash});
+      return this.item(item).current_packet as number;
+    });
+  }
   private checkCompositionReview(record:CompositionReviewRecord,observations:OwnerObservation[],locked:ReadonlyMap<string,QueueStore>,held:boolean){
     const {plan,operation,intent}=record,state=this.compositionReviewState(plan.item,plan.packet),op=this.receiverOperation(operation).op;
     if(!state||canonical(state.record)!==canonical(record)||state.stopped||state.result||op.status!=='complete'||
@@ -654,6 +688,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const {plan,operation}=record,old=this.compositionReviewState(plan.item,plan.packet);
       if(old){if(canonical(old.record)!==canonical(record))throw new Error('formal_composition_review_original_is_fixed');return old;}
       const basis=this.compositionReviewBasis(plan.item,plan.packet,record.executionKind,locked);
+      const revision=parse(this.packet(plan.packet),'summary').compositionReviewRequirements;
+      if(revision&&revision.issue.number!==plan.issue.number)throw new Error('formal_composition_review_requirements_changed');
       this.compositionReviewAuthority(record,basis,observations);
       const {op,result,receiver}=this.receiverOperation(operation);
       if(op.item!==plan.item||op.packet!==plan.packet||op.status!=='complete'||receiver||result?.status!=='evaluated'||
@@ -796,6 +832,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         review:{workSha256:record.workSha256,originalsSha256:result.originalsSha256,materialSha256:result.materialSha256,sourceSha256:record.sourceSha256}};
       return {composition:reference,own:{record,result},stores:basis.sources.map(source=>source.store)};
     }
+    if(parse(this.packet(packet),'summary').compositionReviewRequirements)
+      throw new Error('formal_delivery_composition_review_required');
     const {members,testedHead,testedTree}=composition.subject,contexts=this.formalDeliveryContexts();
     const records=this.formalReviewRecords(fn=>fn()),matches=this.matchingFormalDeliverySources(contexts,members.map(member=>member.candidate));
     const opened=new Map<string,QueueStore>([[this.directory,this]]);

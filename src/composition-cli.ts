@@ -4,7 +4,7 @@ import { QueueStore } from './queue-store.js';
 import { exists,regular } from './repair-workspace.js';
 import { join,resolve } from 'node:path';
 import {parseCompositionReviewPlan} from './composition-review-contract.js';
-import {inspectCompositionReview,prepareCompositionReview,runCompositionReview} from './composition-review.js';
+import {inspectCompositionReview,prepareCompositionReviewAction,runCompositionReview} from './composition-review.js';
 try {
   const a=process.argv.slice(2);let result:unknown;
   if(a.length===3&&a[0]==='enable'&&a[1]==='--store'){const q=await QueueStore.open(a[2]!);try{result=q.enableCompositions();}finally{q.close();}}
@@ -22,8 +22,8 @@ try {
     const p=parseCompositionReviewPlan(await regular(a[2]!)),q=await QueueStore.open(p.store);
     try{
       if(a[0]==='review-prepare'){
-        const prepared=await prepareCompositionReview(q,p);
-        result={action:prepared.action,workSha256:prepared.workSha256,subject:prepared.basis.composition.subject,newModelInputs:0};
+        const prepared=await prepareCompositionReviewAction(q,p);
+        result={action:prepared.action,plan:prepared.plan,workSha256:prepared.workSha256,subject:prepared.basis.composition.subject,newModelInputs:0};
       }else if(a[0]==='review')result=await runCompositionReview(q,p);
       else if(a[0]==='review-status')result=await inspectCompositionReview(q,p);
       else result=q.stopCompositionReview(p.item,p.packet);
