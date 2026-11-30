@@ -1051,7 +1051,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(request.projectWork?.id,modern);
      assert.equal(request.projectWorkTest?.testPlanSha256,current.entry.testPlanSha256);
      if(!deliveryBinding)assert.equal((await post(formalRoute+'/start',{operation})).status,202);
-     const until=Date.now()+20000;
+     // Each exchange rechecks the original Issue and PR through subprocesses.
+     // Use the same observation window as the ordinary work fixture above.
+     const until=Date.now()+120000;
      let result;
      do{
        if(Date.now()>=until)assert.fail('fixture bound formal review did not end');
