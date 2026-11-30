@@ -1882,11 +1882,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal((await post(formalRoute+'/start',{operation})).status,202);
    const reportRoute=formalRoute.replace('/api/formal-review/','/api/formal-review-report/')+'/'+operation;
    let reviewed;
-   for(let i=0;i<450;i++){
+   const reviewDeadline=Date.now()+180000;
+   for(let i=0;sharedInstallation?Date.now()<reviewDeadline:i<450;i++){
      reviewed=(await get(reportRoute)).value;
      if(!reviewed.controllerActive)break;
-     await new Promise(resolve=>setTimeout(resolve,50));
+     await new Promise(resolve=>setTimeout(resolve,sharedInstallation?150:50));
    }
+   if(sharedInstallation)assert.equal(reviewed?.controllerActive,false,'the original shared installation review is still active');
    assert.equal(reviewed?.phase,'pass',JSON.stringify(reviewed?.detail));
    const {checkFormalDelivery}=await import('../../src/formal-delivery.js');
    const deliveryPacket=delivery.q.formalReviews().currentSource(delivery.item).packet;
