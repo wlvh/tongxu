@@ -40,7 +40,9 @@ export function repairPredecessorMatches(repair:EndedRepairSupplement,H:unknown)
   const {published}=repair;
   return (published?.previousH??repair.H)===H||published?.ancestors?.some(step=>step.previousH===H)===true;
 }
-export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<Array<SupplementTarget&{title:string}>>;
+export type SupplementTargets={supplementTargets:Array<SupplementTarget&{title:string}>;
+  supplementTargetProblems?:Array<{source:string;title:string;reason:string}>};
+export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<SupplementTargets>;
   registered(scope:ProjectChatScope,target:SupplementTarget):Promise<boolean>;
   read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
   group?:{
@@ -201,7 +203,8 @@ export class ProjectChat{
     const busy=conversations.flatMap(c=>this.rows(c.id).filter(r=>activePhase(r.phase)).map(r=>({conversationId:c.id,requestId:r.id,status:r.phase})));
     const oldest=this.projectMessages(scope,'queued')[0];
     const nextQuestion=oldest?{conversationId:oldest.conversation,requestId:oldest.id,checking:this.waiting.get(oldest.id)?.checking===true}:null;
-    return {available:true,executionKind:this.config.executionKind,project:scope.repository,supplementTargets:this.supplements?await this.supplements.targets(scope):[],work:await this.workOptions(scope),busy,nextQuestion,conversations:conversations.map(c=>({id:c.id,title:c.title,createdAt:c.created_at})),newModelInputs:0};
+    const targets=this.supplements?await this.supplements.targets(scope):{supplementTargets:[]};
+    return {available:true,executionKind:this.config.executionKind,project:scope.repository,...targets,work:await this.workOptions(scope),busy,nextQuestion,conversations:conversations.map(c=>({id:c.id,title:c.title,createdAt:c.created_at})),newModelInputs:0};
   }
   async conversation(scope:ProjectChatScope,id:string){
     const c=this.conversationRow(scope,id);for(const row of this.rows(id))await this.recover(row);

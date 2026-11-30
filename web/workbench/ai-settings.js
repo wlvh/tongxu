@@ -48,6 +48,7 @@ const workflowCheckReasons={
   coding_workflow_source_digest_mismatch:'本机源文件与固定提交的摘要不一致。',
   coding_workflow_checked_candidate_required:'请先核对本轮要采用的准确提交。',
   coding_workflow_activation_evidence_required:'当前安装还缺准确候选的验证记录或独立双审，启用待完成。',
+  coding_workflow_installation_source_unavailable:'可能对应当前安装的原队列暂不可核对，启用待核。',
 };
 async function checkCodingWorkflow(mode,nonce,buttons,fixedRequestId){
   const page=aiPage(),epoch=gh.epoch;

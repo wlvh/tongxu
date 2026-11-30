@@ -341,8 +341,14 @@ test('composition review actions use only the selected task, packet and recorded
  const start=button('启动组合正式审核');assert.equal(start.disabled,false);
  p.run("task.compositionReview={state:'pass',operation:'original',reports:[]}");
  assert.equal(button('核对当前组审材料').disabled,false);
+ p.run("task.compositionReview={state:'stopped',operation:'original',holdsTarget:false,reports:[]}");
+ const reprepare=button('准备组合正式审核').onclick();
+ assert.deepEqual(JSON.parse(p.fetchCalls[1]!.options.body),{expectedPacket:3,retry:true});
+ p.fetchCalls[1]!.resolve({ok:true,json:async()=>({})});await reprepare;
+ p.run("task.compositionReview.holdsTarget=true");
+ assert.equal(button('准备组合正式审核'),undefined);
  p.run("gh.selected={id:2,fullName:'fixture/repo2'}");await start.onclick();
- assert.equal(p.fetchCalls.length,1);
+ assert.equal(p.fetchCalls.length,2);
  p.run('state.receptions[1].packet=4');assert.equal(button('启动组合正式审核'),undefined);
 });
 

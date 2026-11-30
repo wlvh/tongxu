@@ -13,6 +13,7 @@ import type {QueueContext} from './queue-evidence.js';
 import type {ResourceRequest} from './resource-contract.js';
 import {hash} from './snapshot.js';
 import type {OrdinaryCompositionWork} from './formal-delivery-work.js';
+import type {ReviewCaptureFiles} from './project-review-recovery.js';
 
 type Peer=Pick<AIRuntimeChoice,'tool'|'executable'|'model'|'effort'>;
 type Budget=Pick<ResourceRequest,'ledgerId'|'resourceRef'|'unit'|'quantity'>;
@@ -32,8 +33,9 @@ export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:strin
   captureStartRequired?:true;memberWorkSha256?:string;workbenchProject?:{account:number;repository:number;fullName:string}};
 export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;
   reviews:Array<{company:'OpenAI'|'Moonshot';sessionId:string;report:FormalReview;reportSha256:string}>};
+export type CompositionReviewPartial={materialSha256:string;files:ReviewCaptureFiles;review:CompositionReviewResult['reviews'][number]};
 export type CompositionReviewState={record:CompositionReviewRecord;result:CompositionReviewResult|null;stopped:boolean;holdsTarget:boolean;
-  unstarted?:{at:string;originalsSha256:string|null}};
+  unstarted?:{at:string;originalsSha256:string|null};partial?:CompositionReviewPartial};
 
 const absolute=(path:unknown):path is string=>typeof path==='string'&&resolve(path)===path&&!path.includes('\0');
 const text=(value:unknown):value is string=>typeof value==='string'&&value.trim().length>0&&value.length<=256&&!value.includes('\0');

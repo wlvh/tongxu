@@ -120,8 +120,8 @@ export class ProjectWork{
   }
   async sharedMembers(scope:ProjectChatScope,decision:SharedSupplementDecision){
     const selected=await this.sharedEnvironment(decision);
-    const controls=await this.controls(scope);
     const members=await Promise.all(decision.group.members.map(async member=>{
+      const controls=await this.controls(scope,member.target.source);
       const {issue}=await controls.supplementMemberMaterial(member.target);
       const repair=await this.sharedSource?.formalMember?.(scope,member.target,member.id,decision.group.text,issue.number);
       if(repair?.owned)throw new Error('project_shared_supplement_member_pending');
@@ -202,7 +202,7 @@ export class ProjectWork{
     catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST'||!(await regular(testPlan)).equals(Buffer.from(bytes)))throw error;}
     const combination=await sharedWorkIntegration(directory,binding,baseRepository,members,check);
     if(combination.preview?.state!=='clean')return combination.preview;
-    const controls=await this.controls(scope);
+    const controls=await this.controls(scope,authority.source);
     const result=await controls.testIntegration(authority.source,authority.requestId,{H:authority.authorityHead,B,target},check,admit,
       effect=>this.store.withIntegrationStart(effect),async(project,authorize)=>{
         const {plan}=await projectTestPlan(project);
@@ -225,8 +225,10 @@ export class ProjectWork{
     const anchor=this.store.get(scope,binding.workId);
     await this.checkIntegrationSource(scope,anchor,source);
     const currentScope={...scope,repository:{...scope.repository,defaultHead:source.B,defaultBranch:source.target}};
-    const controls=await this.controls(scope),members=shared.members.map(({workId,result})=>
-      [this.store.deliveryCheckpoint(scope,workId),controls.formalCriteriaCheckpoint(result.source)]).flat();
+    const members=(await Promise.all(shared.members.map(async({workId,result})=>{
+      const controls=await this.controls(scope,result.source);
+      return [this.store.deliveryCheckpoint(scope,workId),controls.formalCriteriaCheckpoint(result.source)];
+    }))).flat();
     const planning=supplementPlanningDirectory(this.config.root,{requestId:'supplement-'+shared.group.id});
     const originals=integrationOriginals(planning,false,(await readdir(planning)).filter(name=>
       name==='request.json'||name==='review'||name.startsWith('requirement-')||name.startsWith('preparation')));
@@ -347,14 +349,13 @@ export class ProjectWork{
       approval.assertCurrent();
       return {...reviewed,grant};
     }
-    let controls:IssueImplementationControls|undefined;
     const basis={source,issue:draft.issue.number,bodySha256:draft.issue.bodySha256,approvalSha256:approval.sha256,store,...grant.approval};
     let selected:Awaited<ReturnType<IssueImplementationControls['registeredProjectValidation']>>=null;
     for(const other of this.store.list(scope)){
       if(other.id===draft.id||!other.catalog||!other.source||!other.projectDevelopment||other.stopRequested||
          other.issue.number!==draft.issue.number||other.issue.bodySha256!==draft.issue.bodySha256||
          other.goal!==draft.goal||other.preparation?.H!==source.H)continue;
-      controls??=await this.controls(scope);
+      const controls=await this.controls(scope,other.source);
       const candidate=await controls.registeredProjectValidation(other.source,other.requestId,basis);
       if(!candidate)continue;
       if(selected&&(selected.reference.testPlanSha256!==candidate.reference.testPlanSha256||
@@ -432,6 +433,10 @@ export class ProjectWork{
   async emptyCatalog(){const {path,bytes,sha256}=this.emptyCatalogReference();await writeFixed(path,bytes);return {path,sha256};}
   catalogs(scope:ProjectChatScope,source?:string){
     return this.store.list(scope).flatMap(d=>[...d.prior??[],d].flatMap(v=>v.catalog&&(source===undefined||v.source===source)?[v.catalog]:[]));
+  }
+  supplementSources(scope:ProjectChatScope){
+    return this.store.list(scope).flatMap(d=>d.source&&d.catalog&&!d.stopRequested?
+      [{source:d.source,title:'Issue #'+d.issue.number+' · '+d.issue.title}]:[]);
   }
   currentSources(scope:ProjectChatScope){return new Set(this.store.list(scope).flatMap(d=>d.source&&!d.stopRequested?[d.source]:[]));}
   private save(scope:ProjectChatScope,d:ProjectWorkDraft,kind:string,detail:string){d.events.push({at:now(),kind,detail});if(d.events.length>256)throw new Error('project_work_history_limit');return this.store.save(scope,d,d.revision);}
@@ -732,7 +737,7 @@ export class ProjectWork{
     if(!live.body.startsWith(previous.body))throw new Error('project_issue_substantive_change_requires_review');
     const approval=await this.requireIssueReview(scope,work,true);
     if(!approval)throw new Error('project_issue_review_approval_pending');
-    const fact=await(await this.controls(scope)).issueExecutionFact(work.source,work.requestId,scope.account.id,work.issue,approval.sha256);
+    const fact=await(await this.controls(scope,work.source)).issueExecutionFact(work.source,work.requestId,scope.account.id,work.issue,approval.sha256);
     if(shared.issueFacts?.some(item=>item.fact.requestId===fact.requestId&&item.fact.resultSha256===fact.resultSha256)){
       if(observedBodySha256!==previous.bodySha256)throw new Error('project_issue_substantive_change_requires_review');
       return {state:'accepted',issueVersion:workIssueFactView(shared)};
@@ -1367,7 +1372,7 @@ export class ProjectWork{
       if(!d.projectDevelopment||!d.source)throw new Error('project_work_integration_test_authority_required');
       const latest=this.resultStatus(d,results).latest;
       if(!latest)throw new Error('project_work_integration_preview_evidence_required');
-      const verification=await (await this.controls(scope)).testIntegration(d.source,latest.requestId,input,check,stillCurrent,
+      const verification=await (await this.controls(scope,d.source)).testIntegration(d.source,latest.requestId,input,check,stillCurrent,
         effect=>this.store.withIntegrationStart(effect),
         (project,authorize)=>validateWorkIntegration(directory,input,project,check,authorize));
       if(verification.state==='tested'||verification.state==='failed'){
@@ -1406,13 +1411,13 @@ export class ProjectWork{
       if(d.restart){
         const predecessor=this.expiredPreparedRestart(scope,d);
         if(!predecessor)throw new Error('project_work_restart_requires_current_check');
-        await(await this.controls(scope)).failureRestartFiles(predecessor.source,predecessor.requestId,predecessor);
+        await(await this.controls(scope,predecessor.source)).failureRestartFiles(predecessor.source,predecessor.requestId,predecessor);
         if(d.checking)await assertCurrentAttemptEnded(d.checking.directory,this.verificationFor(d));
       }
       d=this.save(scope,{...d,...(d.version===0&&!d.preparation&&!d.catalog?{goal:b.goal}:{draftGoal:b.goal})},'preparation_goal_saved','Explicit draft input retained before checking conditions; fixed version goal stays unchanged');const setting=this.store.settings(scope);if(!setting)throw new Error('project_work_repository_location_required');await this.verify(scope);
       if(setting.verified===false)throw new Error(setting.problem??'project_work_repository_location_required');
       if(d.catalog){
-        const controls=await this.controls(scope),entry=(await controls.state()).find(x=>x.id===d.source);
+        const controls=await this.controls(scope,d.source),entry=(await controls.state(d.source)).find(x=>x.id===d.source);
         if(entry?.requests.some((r:Row)=>r.controllerActive||r.phase==='active_or_unknown'||r.phase==='validation_failed'))throw new Error('project_work_original_active_or_unknown');
         for(const r of entry?.requests??[])if(['registered','prepared'].includes(r.phase))await controls.cancel(d.source!,r.id);
         if(d.delivery?.status==='pending')throw new Error('project_work_previous_result_not_received');
@@ -1493,7 +1498,7 @@ export class ProjectWork{
     const current=this.resultStatus(d,await this.implementationState(scope,d)).latest?.requestId;
     if(!current||current!==(requestId??d.requestId))throw new Error('project_work_first_input_request_changed');
     await this.requireIssueReview(scope,d);
-    const result=await (await this.controls(scope)).continueFirstInput(d.source,current);
+    const result=await (await this.controls(scope,d.source)).continueFirstInput(d.source,current);
     if(this.accepting&&!result.duplicate&&d.problem==='project_issue_review_approval_pending'){
       const latest=this.store.get(scope,id);
       // The previous Start refusal stays in history. The controller reports
@@ -1563,7 +1568,7 @@ export class ProjectWork{
       }},nodeSuite);
     if(observed.configurationSha256!==binding.configurationSha256)throw new Error('project_work_environment_changed_prepare_again');
     if(nodeSuite&&(!observed.observed.childProcess||observed.observed.nodeTest!==true))throw new Error('project_work_node_test_capability_required');
-    await this.unchanged(scope,d);const predecessorFiles=d.restart?await(await this.controls(scope)).failureRestartFiles(d.restart.predecessor.source,d.restart.predecessor.requestId,d.restart.predecessor):[];
+    await this.unchanged(scope,d);const predecessorFiles=d.restart?await(await this.controls(scope,d.restart.predecessor.source)).failureRestartFiles(d.restart.predecessor.source,d.restart.predecessor.requestId,d.restart.predecessor):[];
     const directories=[billingDirectory,environment,...(d.preparation!.registeredDevelopment?[]:[join(d.preparation!.directory,'native')])];
     const preparationFiles=[join(d.preparation!.directory,'input.json')];
     const registered=d.preparation!.registeredValidation;
@@ -1579,13 +1584,13 @@ export class ProjectWork{
       const d=this.store.get(scope,id);
       if(d.requestId!==requestId||!d.projectDevelopment||!d.catalog||!d.source)throw new Error('project_work_rejected_read_required');
       this.checkRestartIdentity(d);
-      await (await this.controls(scope)).settleClosedFailure(d.source,requestId,'rejected-read');
+      await (await this.controls(scope,d.source)).settleClosedFailure(d.source,requestId,'rejected-read');
     });
   }
   async reconcileValidation(scope:ProjectChatScope,id:string,requestId:string){
     const d=this.store.get(scope,id);
     if(!d.catalog||!d.source)throw new Error('project_work_original_not_registered');
-    const controls=await this.controls(scope);
+    const controls=await this.controls(scope,d.source);
     if(!d.stopRequested){
       const request=await controls.validationRequest(d.source,d.requestId,requestId);
       return controls.reconcileValidation(d.source,request);
@@ -1607,8 +1612,8 @@ export class ProjectWork{
       let d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');
       this.checkRestartIdentity(d);
       if(d.events.some(e=>e.kind==='expired_grant_failure_closed'&&e.detail===d.requestId))return;
-      if(d.restart&&d.version===d.restart.successor.version){this.checkRestartMode(scope,d,!!d.projectDevelopment);if(d.catalog){await(await this.controls(scope)).settleClosedFailure(d.source!,d.requestId);return;}await this.buildCurrent(scope,id);return;}
-      if(!d.catalog||!d.source||!d.preparation?.proposal)throw new Error('project_work_original_not_registered');await this.unchanged(scope,d,true);const controls=await this.controls(scope);
+      if(d.restart&&d.version===d.restart.successor.version){this.checkRestartMode(scope,d,!!d.projectDevelopment);if(d.catalog){await(await this.controls(scope,d.source)).settleClosedFailure(d.source!,d.requestId);return;}await this.buildCurrent(scope,id);return;}
+      if(!d.catalog||!d.source||!d.preparation?.proposal)throw new Error('project_work_original_not_registered');await this.unchanged(scope,d,true);const controls=await this.controls(scope,d.source);
       if(!d.restart){const info=await controls.failureRestartInfo(d.source,d.requestId);const restart={predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}};this.restartDevelopment(scope,{...d,restart},!!d.projectDevelopment);d=this.save(scope,{...d,restart},'failure_restart_requested','Explicitly settle strictly proved ended failure and redo once from original H0 if authorized; original WIP retained, not transferred');}
       const intent=d.restart!,guard=()=>{this.currentGate(scope,d,true);return this.restartDevelopment(scope,d,!!d.projectDevelopment);};
       // Closing the old claim requires its original authority binding. Only the successor needs an unexpired grant.
@@ -1623,13 +1628,13 @@ export class ProjectWork{
       await this.buildCurrent(scope,id);
     });
   }
-  async validationConfirmation(scope:ProjectChatScope,id:string,expected?:string){const d=this.store.get(scope,id);if(!d.catalog||!d.source||d.stopRequested)throw new Error('project_work_original_not_registered');await this.verify(scope);const controls=await this.controls(scope),requestId=await controls.validationRequest(d.source,d.requestId,expected),p=await controls.definitionConsentPreview(d.source,requestId);if(p.alreadyAuthorized)return {alreadyAuthorized:true,requestId};
+  async validationConfirmation(scope:ProjectChatScope,id:string,expected?:string){const d=this.store.get(scope,id);if(!d.catalog||!d.source||d.stopRequested)throw new Error('project_work_original_not_registered');await this.verify(scope);const controls=await this.controls(scope,d.source),requestId=await controls.validationRequest(d.source,d.requestId,expected),p=await controls.definitionConsentPreview(d.source,requestId);if(p.alreadyAuthorized)return {alreadyAuthorized:true,requestId};
     if(requestId!==d.requestId)throw new Error('work_validation_material_consent_required');
     const profile=workAuthorityProfile(this.config.owner,scope,d.issue.number),expiresAt=Date.parse(d.preparation!.observedAt!)+Math.min(profile.maxGrantDurationMs,86400000);if(expiresAt<=Date.now())throw new Error('project_work_source_changed_prepare_again');return {materialOnly:true,version:d.version,proposalSha256:p.proposalSha256,project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:d.preparation!.proposal!.goal,originalGoal:d.goal,acceptance:d.preparation!.proposal!.acceptance,allowedPaths:d.preparation!.proposal!.allowedPaths,validation:p.definition!.description,readableDefinition:{script:p.definition!.script,sha256:p.definition!.scriptSha256,notice:'仅同意把这份原冻结验收定义只读提供给原实施者；原目标、执行权限、路径与到期不变。'},expiresAt:new Date(expiresAt).toISOString(),identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
   }
-  async correctValidation(scope:ProjectChatScope,id:string,expected?:string){const d=this.store.get(scope,id);if(!d.catalog||!d.source||d.stopRequested)throw new Error('project_work_original_not_registered');const controls=await this.controls(scope),request=await controls.validationRequest(d.source,d.requestId,expected);return controls.correctValidation(d.source,request);}
+  async correctValidation(scope:ProjectChatScope,id:string,expected?:string){const d=this.store.get(scope,id);if(!d.catalog||!d.source||d.stopRequested)throw new Error('project_work_original_not_registered');const controls=await this.controls(scope,d.source),request=await controls.validationRequest(d.source,d.requestId,expected);return controls.correctValidation(d.source,request);}
   async approveValidationMaterial(scope:ProjectChatScope,id:string,payload:{version:number;proposalSha256:string}){
-    const d=this.store.get(scope,id);if(d.version!==payload.version||d.stopRequested||!d.source)throw new Error('project_work_preparation_changed');const controls=await this.controls(scope),preview=await controls.definitionConsentPreview(d.source,d.requestId);if(!preview.alreadyAuthorized){if(preview.proposalSha256!==payload.proposalSha256)throw new Error('work_validation_material_consent_changed');
+    const d=this.store.get(scope,id);if(d.version!==payload.version||d.stopRequested||!d.source)throw new Error('project_work_preparation_changed');const controls=await this.controls(scope,d.source),preview=await controls.definitionConsentPreview(d.source,d.requestId);if(!preview.alreadyAuthorized){if(preview.proposalSha256!==payload.proposalSha256)throw new Error('work_validation_material_consent_changed');
       const {store,profile}=await this.initializeQueue(this.directory(d),d.issue.number,scope,1),q=await QueueStore.open(store);let proposal,requestId;try{const prepared=q.authority().proposal(payload.proposalSha256);proposal=prepared.proposal;requestId=prepared.requestId;}finally{q.close();}if(proposal.kind!=='accept_baseline')throw new Error('work_validation_material_consent_changed');
       const beforePost=()=>{const current=this.store.get(scope,id);if(!this.accepting||current.stopRequested||current.version!==d.version||current.requestId!==d.requestId)throw new Error('project_work_stopped');};
       await applyWorkOwnerProposal(store,profile,proposal,requestId!,join(this.directory(d),'validation-material-owner'),beforePost);await controls.recordDefinitionConsent(d.source,d.requestId,payload.proposalSha256);
@@ -1642,7 +1647,7 @@ export class ProjectWork{
       ...[...this.explanations.values()].filter(job=>job.ownerWork===id)];
     for(const job of jobs)if(job){job.stop=true;await Promise.allSettled([job.session?.close(),job.stopPeer?.()]);}
     d=this.store.get(scope,id);
-    if(d.source&&d.catalog)await(await this.controls(scope)).stopWorkFamily(d.source,d.requestId);
+    if(d.source&&d.catalog)await(await this.controls(scope,d.source)).stopWorkFamily(d.source,d.requestId);
     return {id,stopRequested:true,originalRetained:true};
   }
   async stopSelected(account:number,repository:number,id:string){return this.stop(this.store.cleanupScope(account,repository,id),id);}
@@ -1687,7 +1692,7 @@ export class ProjectWork{
       let draft=this.store.get(scope,id);if(draft.currentCheck)await this.unchanged(scope,draft);await this.verify(scope);this.checkRestartMode(scope,draft,b.projectDevelopment===true,true);
       if(draft.catalog){
         await this.requireIssueReview(scope,draft);
-        const controls=await this.controls(scope);
+        const controls=await this.controls(scope,draft.source);
         await controls.prepare(draft.source!,{requestId:draft.requestId,issueNumber:draft.issue.number});
         if(!job.stop)await controls.begin(draft.source!,draft.requestId);
         return;
@@ -1750,7 +1755,7 @@ export class ProjectWork{
       beforePost();
       issueApproval?.assertCurrent();
       draft=this.store.get(scope,id);draft=this.save(scope,{...draft,source,sourceStore:store,catalog:{path,sha256:hash(bytes)},stage:'execution',problem:null},'implementation_linked','Immutable original consumer input; execution state remains in original queue');
-      const controls=await this.controls(scope);await controls.prepare(source,{requestId:draft.requestId,issueNumber:draft.issue.number});if(job.stop)throw new Error('project_work_preparation_stopped');await controls.begin(source,draft.requestId);
+      const controls=await this.controls(scope,source);await controls.prepare(source,{requestId:draft.requestId,issueNumber:draft.issue.number});if(job.stop)throw new Error('project_work_preparation_stopped');await controls.begin(source,draft.requestId);
     });
   }
   private async implementationState(scope:ProjectChatScope,d:ProjectWorkDraft){
@@ -1832,7 +1837,7 @@ export class ProjectWork{
     const workflow=actual.requests.find((r:Row)=>r.id===report?.requestId)?.workflow;
     if(!report||!observed||!workflow)throw new Error('project_delivery_explanation_workflow_unavailable');
     if(report.effectiveRequirements&&!direct&&!integration?.criteria)throw new Error('project_delivery_explanation_candidate_changed');
-    const checkpoint=direct&&d.source?(await this.controls(scope)).formalCriteriaCheckpoint(d.source):undefined;
+    const checkpoint=direct&&d.source?(await this.controls(scope,d.source)).formalCriteriaCheckpoint(d.source):undefined;
     const job:Job={stop:false,promise:Promise.resolve(),ownerWork:d.id};
     let sharedCheck=shared?.check;
     const allowed=()=>{
@@ -1909,7 +1914,7 @@ export class ProjectWork{
         if(expected&&(expected.H!==pending.H||expected.requestId!==original.id))throw new Error('project_work_result_receipt_changed');
         for(const resource of original.plan.resourceRequests)if(!q.resources().settledOutcome(resource))throw new Error('implementation_original_resources_unresolved');
       }finally{q.close();}
-      const controls=await this.controls(scope);await controls.report(source,original.id);
+      const controls=await this.controls(scope,source);await controls.report(source,original.id);
       try{
         const received=await receiveWorkResult({repositoryPath:entry.objects,executionWorkspace:original.plan.workspace,H:pending.H,previous:pending.previous,branch:pending.branch,workspace:pending.workspace,evidence:join(this.directory(d),'receipt-'+pending.H)});
         d=this.store.get(scope,id);d=this.save(scope,{...d,stage:'delivered',problem:null,delivery:{...pending,status:'received',problem:null}},'result_received',pending.H+' returned to the real project branch and result workspace');
@@ -1924,7 +1929,7 @@ export class ProjectWork{
       if(!validNoChange&&!validChange){this.save(scope,{...d,stage:'waiting_return',problem:'project_work_result_not_complete'},'result_waiting','Latest original request has no complete committed result');throw new Error('project_work_result_not_complete');}
       for(const resource of latest.plan.resourceRequests)if(!q.resources().settledOutcome(resource))throw new Error('implementation_original_resources_unresolved');
     }finally{q.close();}
-    const controls=await this.controls(scope);await controls.report(source,latest.id);
+    const controls=await this.controls(scope,source);await controls.report(source,latest.id);
     const H=implementationResultHead(latest.result);
     if(latest.result.status==='no_change'&&(!H||d.delivery?.status==='received'&&d.delivery.H===H)){
       this.save(scope,{...d,stage:d.delivery?.status==='received'?'delivered':'no_change',problem:null},'no_change','Original complete no-change result retained; no new commit claimed');

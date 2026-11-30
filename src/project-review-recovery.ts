@@ -1,10 +1,11 @@
 import {lstatSync,readFileSync,readdirSync,realpathSync,writeFileSync} from 'node:fs';
 import {readdir} from 'node:fs/promises';
-import {dirname,join} from 'node:path';
+import {dirname,join,relative} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {exists,processState,regular} from './repair-workspace.js';
 import {withQueueRepairLock} from './queue-repair.js';
+import {safeRelativePath} from './authority-contract.js';
 
 const seats=['correctness','minimality'] as const;
 const setupMethods={
@@ -43,10 +44,20 @@ const frames=(bytes:Buffer)=>{
 };
 const json=(bytes:Buffer|null)=>bytes&&JSON.parse(bytes.toString());
 
-/** Prove the original review inputs were never sent. Bootstrap/selection
- * traffic is distinguishable from turns, and missing capture is ambiguous. */
-function reviewNeverSent(directory:string,expected:Buffer,allowPreparedInput=false){
+export type ReviewCaptureFiles=Array<[path:string,sha256:string|null]>;
+export function assertReviewCaptureFiles(directory:string,files:ReviewCaptureFiles){
+  for(const [name,digest] of files){
+    if(!safeRelativePath(name))throw fail();
+    const bytes=optional(join(directory,name));
+    if((bytes?hash(bytes):null)!==digest)throw fail();
+  }
+}
+
+/** Account for the actual wire and both processes. A closed first turn may
+ * coexist with an unstarted peer, but an incomplete capture stays unknown. */
+function reviewClosure(directory:string,expected:Buffer,mode:'unsent'|'prepared-unsent'|'first-returned'='unsent'){
   const proof=new Map<string,string|null>();
+  const firstReturned=mode==='first-returned',allowPreparedInput=mode==='prepared-unsent';
   const read=(name:string)=>{
     const data=optional(join(directory,name));proof.set(name,data?hash(data):null);
     return data;
@@ -56,13 +67,15 @@ function reviewNeverSent(directory:string,expected:Buffer,allowPreparedInput=fal
   if(closed&&!controller||controller&&(canonical(controller)!==canonical({requestSha256,pid:controller.pid})||
     !Number.isSafeInteger(controller.pid)||controller.pid<2||
     (closed?canonical(closed)!==canonical(controller):processState(controller.pid)!=='ended')))throw fail();
+  if(firstReturned&&!controller)throw fail();
   const stageEntries=(seat:string)=>{
     try{
       const path=join(directory,seat);
       if(realpathSync(path)!==path)throw fail();
       const names=readdirSync(path);
-      const prepared=(name:string)=>allowPreparedInput&&seat==='correctness'&&
-        ['inputs.json','turn-1-intent.json','native-boundary-failure.json'].includes(name);
+      const prepared=(name:string)=>seat==='correctness'&&(allowPreparedInput&&
+        ['inputs.json','turn-1-intent.json','native-boundary-failure.json'].includes(name)||firstReturned&&
+        ['inputs.json','turn-1-intent.json','turn-1-final.json','completed.json'].includes(name));
       if(names.some(name=>!prepared(name)&&/^turn-[0-9]+-|^inputs\.json$|^completed\.json$|^native-boundary-failure\.json$/.test(name)))throw fail();
       return names;
     }catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return [];throw error;}
@@ -77,6 +90,12 @@ function reviewNeverSent(directory:string,expected:Buffer,allowPreparedInput=fal
       if(boundaryFailure&&canonical(json(boundaryFailure))!==canonical({reason:'formal_composition_review_stopped_or_unresolved',stage:'turn_rejected',turnIds:[]}))
         throw fail();
     }
+    const first=firstReturned&&seat==='correctness';
+    if(first){
+      for(const name of ['inputs.json','turn-1-intent.json','turn-1-final.json','completed.json','binding.json','expected-requests.json','reconciled-tools.json'])
+        if(!read(seat+'/'+name))throw fail();
+      if(read(seat+'/native-boundary-failure.json')||read(seat+'/native-tool-transports.json'))throw fail();
+    }
     const intent=json(read(seat+'-launch-intent.json'));
     if(intent&&(!controller||canonical(intent)!==canonical({requestSha256,seat})))throw fail();
     const launch=json(read(seat+'/launch.json')),child=json(read(seat+'/process.json')),exit=json(read(seat+'/exit.json'));
@@ -85,6 +104,7 @@ function reviewNeverSent(directory:string,expected:Buffer,allowPreparedInput=fal
     const boundaries=read(seat+'/prompt-boundaries.ndjson');
     if(boundaries?.length||failure)throw fail();
     if(controller&&!intent){
+      if(firstReturned)throw fail();
       if(launch||child||exit||capture||sent||received||errors)throw fail();
       continue;
     }
@@ -94,40 +114,39 @@ function reviewNeverSent(directory:string,expected:Buffer,allowPreparedInput=fal
        capture?.status!=='complete'||capture.failure!==null||!sent||!received||!errors||
        canonical(capture.files)!==canonical({'stdin.ndjson':hash(sent),'stdout.ndjson':hash(received),'stderr.txt':hash(errors)}))
       throw fail();
-    if(frames(sent).some(frame=>!setupMethods[seat].has(frame?.method))||
-       frames(received).some(frame=>!frame||typeof frame!=='object'||/^(?:turn|item)\//.test(frame.method??'')||
+    const requests=frames(sent);
+    if(requests.filter(frame=>frame?.method==='turn/start').length!==(first?1:0)||
+       requests.some(frame=>!setupMethods[seat].has(frame?.method)&&!(first&&frame?.method==='turn/start'))||
+       !first&&frames(received).some(frame=>!frame||typeof frame!=='object'||/^(?:turn|item)\//.test(frame.method??'')||
          /^(?:agent_message_chunk|tool_call|tool_call_update)$/.test(frame.params?.update?.sessionUpdate??'')))throw fail();
   }
   const assertCurrent=()=>{
     for(const seat of seats)stageEntries(seat);
-    for(const [name,digest] of proof){
-      const bytes=optional(join(directory,name));
-      if((bytes?hash(bytes):null)!==digest)throw fail();
-    }
+    assertReviewCaptureFiles(directory,[...proof]);
   };
-  return {sha256:hash(canonical([...proof])),assertCurrent};
+  return {sha256:hash(canonical([...proof])),assertCurrent,files:[...proof] as ReviewCaptureFiles};
 }
 
 export async function reviewAttempt(directory:string){
   if(!await exists(directory))return null;
   await privateDirectory(directory,false);
   const request=await regular(join(directory,'request.json'),2*1024*1024),attempts=join(directory,'attempts');
-  const histories:Array<ReturnType<typeof reviewNeverSent>>=[];
+  const histories:Array<{path:string;proof:ReturnType<typeof reviewClosure>}>=[];
   let path=directory;
   const names=await exists(attempts)?new Set(await readdir(attempts)):new Set<string>();
   for(let i=2;i<=names.size+1;i++){
     const name='attempt-'+i;
     if(!names.has(name))throw fail();
-    const proof=reviewNeverSent(path,request);
-    histories.push(proof);
+    const proof=reviewClosure(path,request);
+    histories.push({path,proof});
     path=join(attempts,name);
     await privateDirectory(path,false);
     if((await regular(join(path,'previous.json'))).toString()!==canonical({sha256:proof.sha256})||
        !(await regular(join(path,'request.json'),2*1024*1024)).equals(request))throw fail();
   }
-  const assertHistory=()=>{for(const proof of histories)proof.assertCurrent();};
+  const assertHistory=()=>{for(const {proof} of histories)proof.assertCurrent();};
   const next=async()=>{
-    const proof=reviewNeverSent(path,request);
+    const proof=reviewClosure(path,request);
     assertHistory();
     if(!await exists(attempts))await privateDirectory(attempts,true);
     const directory=join(attempts,'attempt-'+(names.size+2));
@@ -136,10 +155,20 @@ export async function reviewAttempt(directory:string){
     return directory;
   };
   return {path,request,assertHistory,next,proveUnstarted:(allowPreparedInput=false)=>{
-    const proof=reviewNeverSent(path,request,allowPreparedInput);
+    const proof=reviewClosure(path,request,allowPreparedInput?'prepared-unsent':'unsent');
     if(!allowPreparedInput)return proof;
-    return {sha256:hash(canonical([...histories.map(history=>history.sha256),proof.sha256])),
+    return {sha256:hash(canonical([...histories.map(({proof})=>proof.sha256),proof.sha256])),
       assertCurrent:()=>{assertHistory();proof.assertCurrent();}};
+  },proveFirstReturned:()=>{
+    const proof=reviewClosure(path,request,'first-returned');
+    const files:ReviewCaptureFiles=[...histories,{path,proof}].flatMap(({path,proof},index)=>{
+      const result:ReviewCaptureFiles=proof.files.map(([file,digest])=>[relative(directory,join(path,file)),digest]);
+      if(index)result.push([relative(directory,join(path,'previous.json')),hash(canonical({sha256:histories[index-1]!.proof.sha256}))]);
+      return result;
+    });
+    const assertCurrent=()=>{assertHistory();proof.assertCurrent();assertReviewCaptureFiles(directory,files);};
+    assertCurrent();
+    return {files,assertCurrent};
   }};
 }
 

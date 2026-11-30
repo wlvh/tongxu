@@ -15,7 +15,7 @@ import {projectFormalIssue,storedDeliveryWork} from './formal-delivery-work.js';
 import {assertFormalTestPlan} from './formal-project-work-tests.js';
 import {formalWorkCriteria} from './project-work.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
-import {readProjectIssueReview,runProjectIssueReview,type IssueReviewApproval,type ReviewMaterial} from './project-issue-review.js';
+import {readFirstCompositionReviewTurn,readProjectIssueReview,runProjectIssueReview,type IssueReviewApproval,type ReviewMaterial} from './project-issue-review.js';
 import {reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
 import type {QueueStore} from './queue-store.js';
 import type {RepairConfig} from './repair.js';
@@ -169,7 +169,7 @@ export async function prepareCompositionReviewAction(q:QueueStore,plan:Compositi
     if(holding&&holding.record.plan.packet!==packet)throw new Error('formal_composition_review_original_active_or_unknown');
     const selected={...plan,packet},prepared=await prepareCompositionReview(q,selected);
     const previous=q.compositionReviewState(plan.item,packet);
-    const newRound=!!(previous?.unstarted&&!previous.holdsTarget||retry&&previous?.result);
+    const newRound=!!(previous?.unstarted&&!previous.holdsTarget||retry&&(previous?.result||previous?.partial));
     if(!previous||!newRound&&canonical(previous.record.plan.issue)===canonical(selected.issue)&&previous.record.memberWorkSha256===prepared.memberWorkSha256)
       return {...prepared,plan:selected};
     if(plan.authorization)throw new Error('formal_composition_review_exact_authority_required');
@@ -197,7 +197,7 @@ async function settleCompositionReview(q:QueueStore,state:CompositionReviewState
 
 async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewState){
   const {record}=previous;
-  if(!previous.holdsTarget&&previous.unstarted)return publicCompositionReview(previous);
+  if(!previous.holdsTarget&&(previous.unstarted||previous.partial))return publicCompositionReview(previous);
   if(!previous.holdsTarget&&previous.result&&!record.resources.length)return inspectCompositionReview(q,record.plan);
   return withProjectReviewLock(record.directory,async()=>{
     const original=await readCompositionReviewOriginal(record);
@@ -208,20 +208,31 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
     }
     if(previous.result)throw new Error('formal_composition_review_originals_unavailable');
     if(!previous.stopped)return null;
-    let proof:IssueReviewApproval|undefined,closed:CompositionReviewState;
-    try{
+    let assertOriginals=()=>{},closed:CompositionReviewState|undefined;
+    if(!previous.partial)try{
       const attempt=await reviewAttempt(record.directory);
       if(attempt){
         const request=JSON.parse(attempt.request.toString());
         if(canonical(request.material)!==canonical(record.material)||canonical(request.peer)!==canonical(record.plan.peer)||
            request.executionKind!==record.executionKind)throw new Error('formal_composition_review_original_changed');
-        proof=attempt.proveUnstarted(true);
       }
+      const proof:IssueReviewApproval|undefined=attempt?.proveUnstarted(true);
       closed=q.closeUnstartedCompositionReview(record,proof);
-    }catch{
-      return {...publicCompositionReview(previous),reason:'formal_composition_review_originals_unavailable'};
+      if(proof)assertOriginals=proof.assertCurrent;
+    }catch{/* An ended first turn needs its own proof. */}
+    if(!closed){
+      try{
+        const integrationObjects=q.originalCompositionReviewGit(record);
+        const {assertCurrent,...partial}=await readFirstCompositionReviewTurn(record.directory,
+          {material:record.material,peer:record.plan.peer,executionKind:record.executionKind,integrationObjects},
+          record.plan.workflowRevision,record.workflowPackageSha256);
+        closed=q.closePartialCompositionReview(record,partial,assertCurrent);
+        assertOriginals=assertCurrent;
+      }catch{
+        return {...publicCompositionReview(previous),reason:'formal_composition_review_originals_unavailable'};
+      }
     }
-    return publicCompositionReview(await settleCompositionReview(q,closed,proof?.assertCurrent??(()=>{})));
+    return publicCompositionReview(await settleCompositionReview(q,closed,assertOriginals));
   });
 }
 
@@ -335,5 +346,6 @@ export function publicCompositionReview(state:import('./composition-review-contr
   if(!state)return {state:'unprepared',newModelInputs:0};
   return {operation:state.record.operation,subject:state.record.material.orderedComposition!.subject,
     workSha256:state.record.workSha256,stopped:state.stopped,holdsTarget:state.holdsTarget,knownUnsent:!!state.unstarted,result:state.result,
+    ...(state.partial?{partialReview:state.partial.review}:{}),
     state:state.stopped?'stopped':!state.result?'pending_or_unknown':state.result.approved?'pass':'needs_evidence'};
 }

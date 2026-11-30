@@ -1462,6 +1462,7 @@ test('a group review with a blocking seat conclusion settles its own resource an
 
 test('a stopped group recovers both ended reports and closes its original ledger after interruption',realCompositionDocker,async t=>{
   const x=await ownCompositionReviewFixture(t,true),{f,group,plan}=x;
+  let close=async()=>{};t.after(()=>close());
   await x.authorize();const loop=await x.refresh();
   const interrupted=t.mock.method(QueueStore.prototype,'finishCompositionReview',()=>{throw new Error('interrupted_before_original_group_result');});
   const {runCompositionReview}=await import('../../src/composition-review.js');
@@ -1477,6 +1478,82 @@ test('a stopped group recovers both ended reports and closes its original ledger
   assert.deepEqual(restored.result.reviews.map((seat:any)=>seat.report.verdict),['PASS','REWORK_REQUIRED']);
   assert.equal(x.resource!.state().settlements.length,1);
   assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
+  const page=await compositionWorkbench(f.delivery,group,{config:plan.config,scopeIssue:plan.issue.number,
+    workflowRevision:plan.workflowRevision,peer:plan.peer,budgets:plan.budgets});
+  close=page.close;
+  const route='/api/reception/receive-group/review-',base={expectedPacket:group.packetId};
+  const fresh=await page.request(route+'prepare',{...base,retry:true});
+  assert.ok(fresh.packet>base.expectedPacket&&fresh.proposalSha256);
+  assert.equal(fresh.newModelInputs,0);
+  const old=await page.report(pending.record.operation);
+  assert.deepEqual(old.subject,restored.subject);
+  assert.deepEqual(old.result,restored.result);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
+  await loop.drain();
+});
+
+test('the normal task page closes a stopped group with exactly one proved returned input',realCompositionDocker,async t=>{
+  let close=async()=>{};t.after(()=>close());
+  const x=await ownCompositionReviewFixture(t,true),{f,group,plan}=x,loop=await x.refresh();
+  const page=await compositionWorkbench(f.delivery,group,{config:plan.config,scopeIssue:plan.issue.number,
+    workflowRevision:plan.workflowRevision,peer:plan.peer,budgets:plan.budgets},f.remote!.profile.repositoryId);
+  close=page.close;
+  const route='/api/reception/receive-group/review-',base={expectedPacket:group.packetId};
+  const prepared=await page.request(route+'prepare',base),originalApproval=await f.delivery.owner.publish(prepared.proposalSha256);
+  const start={...base,proposalSha256:prepared.proposalSha256};
+  await page.request(route+'owner-apply',{...start,sourceUrl:originalApproval.url});
+  const {ExtraCliSession}=await import('../../src/additional-cli.js'),prompt=ExtraCliSession.prototype.prompt;
+  const boundary=t.mock.method(ExtraCliSession.prototype,'prompt',async function(this:typeof ExtraCliSession.prototype,...args:Parameters<typeof prompt>){
+    const original=f.delivery.q.compositionReviewState(group.item,group.packetId)!;
+    assert.deepEqual(await x.modelInputs(),{correctness:1,impact:0,receiver:0});
+    await page.request(route+'stop',{...base,operation:original.record.operation});
+    return prompt.apply(this,args);
+  });
+  const wait=async()=>{
+    const deadline=Date.now()+60000;
+    for(;;){
+      const s=await page.state();
+      if(!s.reception.review.active)return s;
+      if(Date.now()>deadline)assert.fail(JSON.stringify(s));
+      await delay(1500);
+    }
+  };
+  try{
+    await page.request(route+'start',start,202);
+    const stopped=await wait();
+    assert.equal(stopped.review.state,'stopped',JSON.stringify(stopped));
+    assert.equal(stopped.review.holdsTarget,true);
+    assert.equal(boundary.mock.callCount(),1);
+  }finally{boundary.mock.restore();}
+  await page.reopen();
+  const original=f.delivery.q.compositionReviewState(group.item,group.packetId)!,operation=original.record.operation;
+  const end=join(original.record.directory,'minimality','exit.json');
+  await rename(end,end+'.saved');
+  try{
+    await page.request(route+'resume',{...base,operation},202);
+    assert.equal((await wait()).review.holdsTarget,true);
+    assert.equal(f.delivery.q.compositionReviewState(group.item,group.packetId)!.partial,undefined);
+    assert.equal(x.resource!.state().settlements.length,0);
+  }finally{await rename(end+'.saved',end);}
+  await page.request(route+'resume',{...base,operation},202);
+  const settled=await wait();
+  assert.equal(settled.review.holdsTarget,false,JSON.stringify(settled));
+  const old=await page.report(operation);
+  assert.equal(old.originalsVerified,true);
+  assert.equal(old.result,null);
+  assert.equal(old.partialReview.company,'OpenAI');
+  assert.equal(old.subject.testedHead,group.composition.subject.testedHead);
+  const settlements=x.resource!.state().settlements;
+  assert.equal(settlements.length,1);
+  assert.equal(JSON.parse(settlements[0]!.body as string).state,'failed');
+  await page.request(route+'resume',{...base,operation},202);await wait();
+  assert.deepEqual(x.resource!.state().settlements,settlements);
+  await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  const fresh=await page.request(route+'prepare',{...base,retry:true});
+  assert.ok(fresh.packet>base.expectedPacket&&fresh.proposalSha256);
+  assert.notEqual(fresh.proposalSha256,prepared.proposalSha256);
+  assert.deepEqual(await page.report(operation),old);
+  assert.deepEqual(await x.modelInputs(),{correctness:1,impact:0,receiver:0});
   await loop.drain();
 });
 

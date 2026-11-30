@@ -270,6 +270,38 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
   }catch{return {state:'pending_or_unknown' as const,issueBodySha256:material.issue.bodySha256};}
 }
 
+/** Recover the first read-only finding for a stopped composition. This
+ * intentionally cannot certify an exchange or accept the composition. */
+export async function readFirstCompositionReviewTurn(directory:string,expected:Pick<ReviewRequest,'material'|'peer'|'executionKind'|'integrationObjects'>,
+  workflowRevision:string,workflowPackageSha256:string){
+  const original=await reviewAttempt(directory);
+  if(!original||!expected.material.orderedComposition)throw new Error('formal_composition_review_originals_unavailable');
+  const request=JSON.parse(original.request.toString()) as ReviewRequest;
+  const {material,peer,executionKind,integrationObjects}=request;
+  if(canonical({material,peer,executionKind,integrationObjects})!==canonical(expected)||
+     [request.correctness,request.minimality].some(part=>part.revision!==workflowRevision||part.packageSha256!==workflowPackageSha256))
+    throw new Error('formal_composition_review_original_changed');
+  const capture=original.proveFirstReturned(),native=join(original.path,'correctness'),candidate=subject(material);
+  const saved=await readRepairSession(native),binding=saved.binding,first=saved.turns[0];
+  const sent=rows(await read(native,'stdin.ndjson')),starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
+  const input=envelope(request,null),report=first?.final&&parse(first.final.text,material);
+  if(binding.run!==original.path||binding.workspace!==join(native,'workspace')||binding.role!=='reviewer'||
+     binding.inputManifestSha256!==hash(canonical(request))||binding.sourceKind!==executionKind||
+     !binding.sessionId||canonical(binding.candidate)!==canonical(candidate)||
+     !!binding.formalMaterialPaging!==!!material.integration?.reviewPages||
+     starts.length!==1||starts[0].params.baseInstructions!==request.correctness.system||turns.length!==1||
+     turns[0].params.threadId!==binding.threadId||canonical(turns[0].params.input)!==canonical([{type:'text',text:input}])||
+     canonical(turns[0].params.outputSchema)!==canonical(formalReviewSchema)||
+     canonical(JSON.parse((await read(native,'inputs.json')).toString()))!==canonical([{input,subjectCandidate:candidate,schema:formalReviewSchema}])||
+     canonical(JSON.parse((await read(native,'reconciled-tools.json')).toString()))!=='[]'||saved.turns.length!==1||!first?.final||!report||
+     canonical(JSON.parse((await read(native,'turn-1-final.json')).toString()))!==
+       canonical({turnId:first.id,subjectCandidate:candidate,final:first.final,report:JSON.parse(first.final.text)}))
+    throw new Error('formal_composition_review_original_changed');
+  capture.assertCurrent();
+  return {files:capture.files,assertCurrent:capture.assertCurrent,materialSha256:hash(canonical(material)),
+    review:{company:'OpenAI' as const,sessionId:binding.sessionId,report,reportSha256:hash(canonical(report))}};
+}
+
 export async function readCombinationReview(parent:string,material:ReviewMaterial,running:(directory:string)=>boolean){
   const originalDirectory=join(parent,'dual-review');
   const readReview=(directory:string)=>running(directory)

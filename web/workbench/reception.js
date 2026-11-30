@@ -57,7 +57,7 @@ function compositionReviewPanel(task){
     if(canPrepare){
       if(!adopted)panel.append(el('p','请先核回当前范围的本人决定。','small'));
       action(review.state==='pass'?'核对当前组审材料':'准备组合正式审核','prepare',
-        ()=>['historical','needs_evidence'].includes(review.state)?{...base,retry:true}:base,active||entry.investmentStopped||!adopted);
+        ()=>['historical','needs_evidence','stopped'].includes(review.state)?{...base,retry:true}:base,active||entry.investmentStopped||!adopted);
     }
     if(!review.operation&&proposal){
       if(!proposal.applied){
@@ -80,7 +80,9 @@ async function openCompositionReviewReport(task,report,project){
     if(nonce!==reportNonce||project!==receptionProject()||!$('report-dialog').open)return;
     $('report-meta').textContent=compositionReviewLabel(r.state)+(r.executionKind==='fixture'?' · 明确协议样例':'')+
       ' · 受测 H '+r.subject.testedHead+' · 受测树 '+r.subject.testedTree+(r.originalsVerified?'':' · 原会话捕获待核');
-    $('report-body').textContent=r.result.reviews.map(seat=>seat.company+' · '+seat.report.verdict+'\n'+seat.report.report).join('\n\n────────\n\n');
+    const reviews=r.partialReview?[r.partialReview]:r.result.reviews;
+    if(r.partialReview)$('report-meta').textContent+=' · 仅第一席回合已核实，组合审核未完成';
+    $('report-body').textContent=reviews.map(seat=>seat.company+' · '+seat.report.verdict+'\n'+seat.report.report).join('\n\n────────\n\n');
     $('report-raw').textContent=JSON.stringify(r,null,2);document.querySelector('#report-original summary').textContent='查看准确组合、两席原件摘要与结论';
     $('report-original').hidden=false;
   }catch(error){if(nonce===reportNonce&&project===receptionProject())$('report-body').textContent=receptionReason(error.message);}

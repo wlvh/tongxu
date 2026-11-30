@@ -98,7 +98,7 @@ test('automatic supplement admission and duplicate Continue share the same saved
   const sent:string[]=[];
   const chat=await ProjectChat.open({root,codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'},
     async()=>{},async()=>{},{
-      targets:async()=>[{...target,title:'A'}],
+      targets:async()=>({supplementTargets:[{...target,title:'A'}]}),
       registered:async(_scope,saved)=>canonical(saved)===canonical(target),
       read:async(_scope,_target,compiled,_text,id)=>{
         if(id===first)return compiled?{successful:true,H1:null,coveringCandidate}:{ready:true};
@@ -135,7 +135,7 @@ test('late formal supplement handoff fences concurrent formal repair and fails c
   const original={operation:'formal-a',round:1,H:'a'.repeat(40),sessionId:'original-session',report:{decision:'no_change'}};
   let proof=true,compete=false,sendCount=0;
   const chat=await ProjectChat.open({root,codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'},
-    async()=>{},async()=>{}, {targets:async()=>[{...target,title:'A'}],registered:async(_scope,saved)=>canonical(saved)===canonical(target),read:async(_scope,_target,compiled)=>{
+    async()=>{},async()=>{}, {targets:async()=>({supplementTargets:[{...target,title:'A'}]}),registered:async(_scope,saved)=>canonical(saved)===canonical(target),read:async(_scope,_target,compiled)=>{
       if(compete){compete=false;chat.repairInbox(scope,target,'newer-formal',1,[requestId]);}
       return {ready:!compiled,resumable:!!compiled,...(proof?{endedRepair:original}:{})};
     },work:async(_scope,_target,_id,_text,check)=>{check();sendCount++;assert.throws(()=>chat.repairInbox(scope,target,'racing-formal',1),/formal_repair_supplement_ordinary_active_or_unknown/);throw Error('fixture_registration_interrupted');},cancel:async()=>assert.fail('the original receipt was delivered')});

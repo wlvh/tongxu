@@ -4,7 +4,7 @@ import {sameFormalPR,type FormalDeliveryContext,type FormalPRIdentity} from './f
 import {assertOrdinaryFormalWork,ordinaryFormalWork,storedDeliveryWork} from './formal-delivery-work.js';
 import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject,type ResolveFormalWork} from './formal-review-controls.js';
 import {IssueImplementationControls} from './issue-implementation-controls.js';
-import {ProjectChat,repairPredecessorMatches,type ProjectChatScope,type SupplementGroup,type SupplementTarget} from './project-chat.js';
+import {ProjectChat,repairPredecessorMatches,type ProjectChatScope,type SupplementGroup,type SupplementTarget,type SupplementTargets} from './project-chat.js';
 import {ProjectWork} from './project-work.js';
 import {sameSupplementEnvironment,withSupplementContext,type SupplementVerification} from './project-supplement-planning.js';
 import type {SupplementReviewInput} from './project-supplement-review.js';
@@ -239,7 +239,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       const chat=await openProjectChat(),compiled=chat.compiledRepairSupplements(scope,work.target);
       const settled:string[]=[];
       if(compiled.length){
-        const controls=await openImplementation(scope);
+        const controls=await openImplementation(scope,work.target.source);
         for(const row of compiled){
           const result=await controls.readSupplement(work.target,row.compiled,row.text,row.id);
           if(result.ordinaryRepairSettled&&result.coveringCandidate===H)settled.push(row.compiled);
@@ -344,7 +344,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       })}:null;
   };
   const implementations=new Map<string,Promise<IssueImplementationControls>>();
-  const openImplementation=async(scope:NonNullable<Awaited<ReturnType<GitHubProjects['confirmSelection']>>>,source?:string):Promise<IssueImplementationControls>=>{
+  const loadImplementation=async(scope:NonNullable<Awaited<ReturnType<GitHubProjects['confirmSelection']>>>)=>{
     if((!p.issueImplementation&&!p.projectWork)||!github)throw new Error('implementation_not_configured');
     const key=scope.account.id+':'+scope.repository.id;let selected=implementations.get(key);
     if(!selected){const ref=p.issueImplementation??await(await openProjectWork()).emptyCatalog();selected=IssueImplementationControls.load(ref.path,ref.sha256,scope.repository.fullName,async number=>{
@@ -361,7 +361,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       ]);
       for(const result of results)if(result.status==='rejected')throw result.reason;
     });return controls;});implementations.set(key,selected);selected.catch(()=>implementations.delete(key));}
-    const controls=await selected;
+    return selected;
+  };
+  const openImplementation=async(scope:ProjectChatScope,source?:string):Promise<IssueImplementationControls>=>{
+    const controls=await loadImplementation(scope);
     if(p.projectWork){
       const work=await openProjectWork();
       controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
@@ -400,7 +403,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const unavailable=sources.filter(source=>context.unavailableSources.has(source.id));
     let possiblyResponsible=false;
     if(unavailable.length){
-      const {issue,links}=(await openImplementation(scope)).formalSupplementSource(target);
+      const {issue,links}=(await openImplementation(scope,target.source)).formalSupplementSource(target);
       if(unavailable.some(({formalPR})=>formalPR&&links.some(link=>sameFormalPR(link,formalPR))))
         throw new Error('formal_repair_supplement_source_unavailable');
       // An integrated candidate can have a different PR from the work's
@@ -477,10 +480,23 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(tool==='tongxu_project_message_report'){if(!exactKeys(args,['source','run','messageId'])||['source','run','messageId'].some(k=>typeof args[k]!=='string'))throw new Error('project_chat_tool_arguments_invalid');return workbenchMessageReport(context.plan,args.source,args.run,args.messageId);}
       throw new Error('project_chat_tool_not_allowed');
     },verifyProject,p.issueImplementation||p.projectWork?{
-      targets:async scope=>(await openImplementation(scope)).supplementTargets(),
+      targets:async(scope):Promise<SupplementTargets>=>{
+        const work=p.projectWork?await openProjectWork():null;
+        const selected=work?.supplementSources(scope)??[];
+        const result:SupplementTargets={supplementTargets:[]};
+        const blocks:NonNullable<SupplementTargets['supplementTargetProblems']>=[];
+        try{
+          const base=await loadImplementation(scope);
+          const sources=[...base.options().map(entry=>({source:entry.id,title:entry.id})),...selected];
+          for(const {source,title} of sources)try{
+            result.supplementTargets.push(...await (await openImplementation(scope,source)).supplementTargets(source));
+          }catch(error){blocks.push({source,title,reason:safeError(error)});}
+        }catch(error){blocks.push({source:'',title:'原工作目录',reason:safeError(error)});}
+        return blocks.length?{...result,supplementTargetProblems:blocks}:result;
+      },
       registered:async(scope,target)=>(await openImplementation(scope,target.source)).registeredSupplementTarget(target),
       read:async(scope,target,compiled,text,receivedId)=>{
-        const original=()=>openImplementation(scope).then(controls=>controls.readSupplement(target,compiled,text,receivedId));
+        const original=()=>openImplementation(scope,target.source).then(controls=>controls.readSupplement(target,compiled,text,receivedId));
         let compiledProblem:Error|undefined;
         const compiledState=compiled?await original().catch(error=>{
           if(!(error instanceof Error)||error.message!=='implementation_validation_capture_changed')throw error;
@@ -500,7 +516,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if('repairedH' in repair&&repair.repairedH&&(!compiled||compiledState?.unregistered||'supersededBase' in repair)){
           const pending=compiledState??await original();
           if(pending.H1&&pending.H1!==repair.H1&&(!repair.endedRepair||!repairPredecessorMatches(repair.endedRepair,pending.H1))){
-            const controls=await openImplementation(scope);
+            const controls=await openImplementation(scope,target.source);
             if(await controls.ordinarySupplementContainsRepair(target,pending.H1,repair.repairedH))return pending;
             return {...repair,H1:null,endedRepair:undefined,resumable:false,reason:supplementLineagePending};
           }
@@ -509,7 +525,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(compiled&&!repair.delivered&&!repair.endedRepair?.published)return compiledState??original();
         if(repair.adopted)return repair;
         const pending=repair.endedRepair?.published&&(!compiledState||compiledState.unregistered)
-          ?await (await openImplementation(scope)).readSupplement(target,compiled,text,receivedId,repair.endedRepair).catch(error=>({reason:(error as Error).message}) as Row)
+          ?await (await openImplementation(scope,target.source)).readSupplement(target,compiled,text,receivedId,repair.endedRepair).catch(error=>({reason:(error as Error).message}) as Row)
           :compiledState??await original().catch(()=>null);
         if(compiled&&pending?.endedRepair){
           const sameHandoff=!!repair.endedRepair&&canonical(pending.endedRepair)===canonical(repair.endedRepair);
@@ -527,7 +543,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         return {...repair,canRequestReview:pending?.H1===repair.H1&&pending?.canRequestReview,planning:pending?.H1===repair.H1?pending?.planning:undefined};
       },
       work:async(scope,target,id,text,before,endedRepair)=>{
-        const controls=await openImplementation(scope);
+        const controls=await openImplementation(scope,target.source);
         if(!endedRepair){
           if((await formalForSupplement(scope,target))?.owned)throw new Error('formal_repair_supplement_waiting_checkpoint');
           const receivedId=id.slice('supplement-'.length),repair=await formalForSupplement(scope,target,receivedId,text);
@@ -541,7 +557,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       ...(p.projectWork?{review:async(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string)=>{
         const repair=await formalForSupplement(scope,target,id,text),ended=repair?.endedRepair;
         if(repair&&'changedBase' in repair&&repair.changedBase&&!ended?.published)throw new Error(repair.reason??'formal_repair_supplement_review_current_required');
-        const controls=await openImplementation(scope);
+        const controls=await openImplementation(scope,target.source);
         let published=ended?.published?ended:undefined;
         if(repair&&(!ended||published&&!repair.delivered)){
           const H=(await controls.readSupplement(target,null,text,id)).H1;
@@ -572,12 +588,13 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         async review(scope,saved,anchor,claim,check,revise){
           const work=await openProjectWork(),previous=await work.sharedSupplementPlanning(saved);
           if(previous?.status?.state==='running'||previous?.decision)return {state:previous.status?.state??'returned'};
-          const controls=await openImplementation(scope);
+          const controls=await openImplementation(scope,anchor.target.source);
           const source=previous?.source;
           const prepared=await controls.supplementPlanningInput(anchor.target,saved.id,saved.text);
           const checkEnvironments=async()=>{
             const selected=prepared.verification!;
-            const environments=await Promise.all(saved.members.map(member=>controls.supplementMemberVerification(member.target)));
+            const environments=await Promise.all(saved.members.map(async({target})=>
+              (await openImplementation(scope,target.source)).supplementMemberVerification(target)));
             const position=saved.members.findIndex(member=>member.id===anchor.id);
             if(position<0||canonical(environments[position])!==canonical(selected)||
                environments.some(environment=>!sameSupplementEnvironment(environment,selected))||
@@ -586,7 +603,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           };
           await checkEnvironments();
           if(source)return work.reviewSupplement(scope,{...source,verification:prepared.verification},check,checkEnvironments,revise);
-          const material=await Promise.all(saved.members.map(member=>controls.supplementMemberMaterial(member.target)));
+          const material=await Promise.all(saved.members.map(async({target})=>
+            (await openImplementation(scope,target.source)).supplementMemberMaterial(target)));
           const {previousValidations:_,...base}=prepared,group=claim();
           return work.reviewSupplement(scope,withSupplementContext(base,{kind:'shared',group,material}),check,checkEnvironments,revise);
         },
@@ -617,13 +635,13 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           return await work.sharedSupplementCombination(scope,decision,await current(),current)??{state:'pending_or_unknown'};
         }
       }}:{}),
-      cancel:async(scope,target,id,text)=>{await(await openImplementation(scope)).cancelSupplement(target,id,text);}
+      cancel:async(scope,target,id,text)=>{await(await openImplementation(scope,target.source)).cancelSupplement(target,id,text);}
     }:undefined,p.issueImplementation||p.projectWork?{
-      options:async scope=>(await openImplementation(scope)).options().flatMap(entry=>entry.issues.map(issue=>({source:entry.id,issueNumber:issue.number,title:'Issue #'+issue.number+' · '+issue.goal}))),
-      coordinate:async(scope,target,request,checkpoint)=>(await openImplementation(scope)).coordinateProjectWork(target.source,target.issueNumber,request,checkpoint),
-      read:async(scope,target,request)=>(await openImplementation(scope)).readProjectWork(target.source,target.issueNumber,request),
-      cancel:async(scope,target,request)=>(await openImplementation(scope)).cancelProjectWork(target.source,target.issueNumber,request),
-      stop:async(scope,target,request)=>(await openImplementation(scope)).stopProjectWork(target.source,target.issueNumber,request)
+      options:async scope=>(await loadImplementation(scope)).options().flatMap(entry=>entry.issues.map(issue=>({source:entry.id,issueNumber:issue.number,title:'Issue #'+issue.number+' · '+issue.goal}))),
+      coordinate:async(scope,target,request,checkpoint)=>(await openImplementation(scope,target.source)).coordinateProjectWork(target.source,target.issueNumber,request,checkpoint),
+      read:async(scope,target,request)=>(await openImplementation(scope,target.source)).readProjectWork(target.source,target.issueNumber,request),
+      cancel:async(scope,target,request)=>(await openImplementation(scope,target.source)).cancelProjectWork(target.source,target.issueNumber,request),
+      stop:async(scope,target,request)=>(await openImplementation(scope,target.source)).stopProjectWork(target.source,target.issueNumber,request)
     }:undefined).catch(error=>{projectChat=undefined;throw error;});
   };
   const initial=p.githubProjects?null:await openLocal(p);
@@ -948,8 +966,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const binding=found?.match;
             if(!projectCombination||!binding||binding.entry!==action[1]||canonical(binding.candidate)!==canonical(candidate))
               throw new Error('formal_candidate_or_requirements_changed');
-            const originalTarget=original?.work.target??(await(await openImplementation(selection)).supplementTargets())
-              .find(t=>t.source===work.draft.source&&t.requestId===work.draft.requestId);
+            const sourceId=work.draft.source;
+            const originalTarget=original?.work.target??(sourceId
+              ?(await (await openImplementation(selection,sourceId)).supplementTargets(sourceId)).find(t=>t.requestId===work.draft.requestId)
+              :undefined);
             if(!originalTarget)throw new Error('formal_original_project_work_changed');
             const {source,requestId,task,operation}=originalTarget;
             return {projectWork:{id,account:selection.account.id,repository:selection.repository.id,nodeId:selection.repository.nodeId,

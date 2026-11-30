@@ -105,9 +105,18 @@ export class FormalReviewControls{
  private constructor(private path:string,private sha256:string,private entries:Array<{entry:FormalEntry;source:Source}>,private sources:Source[],private readOriginal:FormalSourceReader,private verify:()=>Promise<void>,private workbenchProject?:FormalWorkbenchProject,private readPreferences?:()=>AIPreferenceSnapshot,private readWorkInbox?:ReadRepairInbox,private verifyCombination?:VerifyCombination,private recoverCombination?:RecoverCombination,private projectWork?:FixedDeliveryFile){}
  static async installedWorkflowCatalog(ref:{path:string;sha256:string},sources:Source[],read?:FormalSourceReader,verify?:()=>Promise<void>,projectWork?:FixedDeliveryFile){
   const selected=new Set<string>();
+  const installation='wlvh/tongxu';
   for(const source of sources){
-   const repository=await QueueStore.observeWorkbenchRepository(source.store,[source.item]).catch(()=>null);
-   if(repository==='wlvh/tongxu')selected.add(source.id);
+   const declared=source.formalPR?.repository.toLowerCase();
+   let repository:string;
+   try{repository=await QueueStore.observeWorkbenchRepository(source.store,[source.item]);}
+   catch(cause){
+    if(declared&&declared!==installation)continue;
+    throw new Error('coding_workflow_installation_source_unavailable',{cause});
+   }
+   if(declared&&declared!==repository&&(declared===installation||repository===installation))
+    throw new Error('coding_workflow_installation_source_unavailable');
+   if(repository===installation)selected.add(source.id);
   }
   return this.load(ref.path,ref.sha256,sources.filter(source=>selected.has(source.id)),selected,read,verify,undefined,undefined,undefined,undefined,undefined,projectWork);
  }
@@ -347,7 +356,7 @@ export class FormalReviewControls{
       checkWork();
      }
     }catch{continue;}
-    const original=published?.original,stores=[...(checkWork?.stores??[]),...(original?releaseStores:[])];
+    const original=published?.original,stores=[...(checkWork?.stores??[]),...releaseStores];
     const withCurrent=<T>(commit:()=>T)=>{
      let committing=false;
      try{

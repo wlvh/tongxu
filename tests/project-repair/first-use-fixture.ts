@@ -3420,8 +3420,19 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          assert.equal(saved.length,3);
          assert.deepEqual(saved.filter((row:any)=>row.originalRequestId===shared.requestId).map((row:any)=>row.text),[shared.text,shared.text]);
          assert.ok(saved.every((row:any)=>row.compiledRequest===null));
+         const cold=await get('/api/project-secretary');
+         assert.equal(cold.status,200,JSON.stringify(cold.value));
+         assert.deepEqual(cold.value.supplementTargets.map((row:any)=>row.source).sort(),[ca.id,cb.id].sort());
+         assert.ok(cold.value.conversations.some((row:any)=>row.id===shared.conversationId));
+         assert.deepEqual(cold.value.supplementTargetProblems.map(({source,reason}:any)=>[source,reason]),
+           [[targetC.source,'fixture_unrelated_work_catalog_unavailable']]);
+         const reopened=await get('/api/project-secretary/conversations/'+shared.conversationId);
+         assert.deepEqual(reopened.value.supplements.map((row:any)=>[row.id,row.originalRequestId,row.text]),
+           saved.map((row:any)=>[row.id,row.originalRequestId,row.text]));
          assert.deepEqual(await readFile(f.trace),before);
          for(const row of saved)assert.equal((await post('/api/project-secretary/cancel-supplement',{requestId:row.id})).status,200);
+         release.get(b)!();
+         await until(()=>detail(b),row=>row.draft.delivery?.status==='received');
        }finally{off.mock.restore();}
        for(const end of release.values())end();
        await until(async()=>Promise.all([a,b,c].map(detail)),rows=>rows.every(row=>row.draft.delivery?.status==='received'));

@@ -7,7 +7,8 @@ import {compositionReviewReports,requireReceiverFormalCheckpoint,type FormalComp
 import {assertCompositionGit,compositionGitProof,compositionPrefixes,sameCompositionGit,type CompositionGitOriginal} from './composition-git.js';
 import {compositionObservations,compositionVerification,matchesReviewedPrefix,reviewedCompositionCoverage,type CompositionObservations} from './composition-coverage.js';
 import {readCompositionReviewOriginal} from './composition-review.js';
-import {compositionMemberWorkSha256,compositionReviewSourcesSha,compositionSourceBindings,compositionSourceStores,type CompositionReviewBasis,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
+import {assertReviewCaptureFiles} from './project-review-recovery.js';
+import {compositionMemberWorkSha256,compositionReviewSourcesSha,compositionSourceBindings,compositionSourceStores,type CompositionReviewBasis,type CompositionReviewPartial,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
 import {eventMaterialHash} from './event-source.js';
 import {validateFormalReview} from './formal-review-contract.js';
 import {IssueImplementations} from './issue-implementation-store.js';
@@ -220,13 +221,13 @@ export class QueueStore {
       const current=q.item(item).current_packet,packet=q.packet(current);
       if(!parse(packet,'summary').composition)throw new Error('report_not_found');
       const reports=q.db.prepare(`SELECT o.id AS operation,o.packet FROM operations o
-        JOIN events e ON e.object=o.id AND e.kind='composition_review_returned'
+        JOIN events e ON e.object=o.id AND e.kind IN ('composition_review_returned','composition_review_closed_partial')
         WHERE o.item=? ORDER BY e.id DESC LIMIT 64`).all(item) as Array<{operation:string;packet:number}>;
       const report=operation?reports.find(r=>r.operation===operation):undefined;
       if(operation&&!report)throw new Error('report_not_found');
       const saved=report?q.compositionReviewState(item,report.packet):
         q.holdingCompositionReview(item)??q.compositionReviewState(item,current);
-      if(operation&&!saved?.result)throw new Error('report_not_found');
+      if(operation&&!saved?.result&&!saved?.partial)throw new Error('report_not_found');
       let state='waiting',reason:string|undefined,originalsVerified=false;
       if(saved?.result&&(operation||!saved.stopped&&saved.result.approved)){
         try{
@@ -234,6 +235,10 @@ export class QueueStore {
           if(original&&canonical(original.result)===canonical(saved.result)){original.assertOriginals();originalsVerified=true;}
         }catch{/* The saved reports stay readable even if the capture cannot be verified. */}
       }
+      if(operation&&saved?.partial)try{
+        q.assertCompositionPartial(saved.record,saved.partial);
+        originalsVerified=true;
+      }catch{/* The historical first report remains readable. */}
       if(saved?.stopped){
         state='stopped';
         if(saved.holdsTarget)reason='formal_composition_review_stop_settlement_pending';
@@ -265,9 +270,9 @@ export class QueueStore {
         sourceFreshness:'recorded_only_recheck_before_use' as const};
       if(!operation)return {...status,packet:current,operation:saved?.record.operation??null,operationPacket:saved?.record.plan.packet??null,
         stopped:saved?.stopped??false,reports};
-      const {record,result}=saved!;
+      const {record,result,partial}=saved!;
       return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
-        originalsVerified,workSha256:record.workSha256,result};
+        originalsVerified,workSha256:record.workSha256,result,...(partial?{partialReview:partial.review}:{})};
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
   static async observeCompositionReviewOwner(directory:string,item:string,prefix:string){
@@ -669,7 +674,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   compositionReviewState(item:string,packet:number):CompositionReviewState|null{
     const op=this.db.prepare('SELECT * FROM operations WHERE item=? AND packet=?').get(item,packet) as Row|undefined;
     if(!op)return null;
-    const rows=this.db.prepare("SELECT kind,data,observed_at FROM events WHERE object=? AND kind IN ('composition_review_registered','composition_review_returned','composition_review_stopped','composition_review_closed_unstarted') ORDER BY id").all(op.id) as Row[];
+    const rows=this.db.prepare("SELECT kind,data,observed_at FROM events WHERE object=? AND kind IN ('composition_review_registered','composition_review_returned','composition_review_stopped','composition_review_closed_unstarted','composition_review_closed_partial') ORDER BY id").all(op.id) as Row[];
     const first=rows.find(row=>row.kind==='composition_review_registered');
     if(!first)return null;
     const registration=JSON.parse(first.data),record=JSON.parse(this.blob(registration.sha256).toString()) as CompositionReviewRecord;
@@ -678,11 +683,13 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       throw new Error('formal_composition_review_original_changed');
     const last=rows.find(row=>row.kind==='composition_review_returned');
     const closed=rows.find(row=>row.kind==='composition_review_closed_unstarted');
+    const partial=rows.find(row=>row.kind==='composition_review_closed_partial');
     const operationResult=parse(op,'result');
     const holdsTarget=op.status==='complete'&&operationResult?.status==='evaluated'&&!operationResult.receiver&&
       !!this.db.prepare('SELECT 1 FROM claims WHERE target=? AND operation=? AND generation=?').get(op.target,op.id,op.generation);
     return {record,stopped:rows.some(row=>row.kind==='composition_review_stopped'),
       holdsTarget,...(closed?{unstarted:{at:closed.observed_at,originalsSha256:JSON.parse(closed.data).originalsSha256}}:{}),
+      ...(partial?{partial:JSON.parse(this.blob(JSON.parse(partial.data).sha256).toString()) as CompositionReviewPartial}:{}),
       result:last?JSON.parse(this.blob(JSON.parse(last.data).sha256).toString()) as CompositionReviewResult:null};
   }
   holdingCompositionReview(item:string):CompositionReviewState|null{
@@ -710,7 +717,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   reviseCompositionReviewRequirements(record:CompositionReviewRecord,basis:CompositionReviewBasis,issue:CompositionReviewPlan['issue'],retry:boolean){
     return this.transaction(()=>{
       const {item,packet}=record.plan,previous=this.compositionReviewState(item,packet);
-      if(!previous||canonical(previous.record)!==canonical(record)||!previous.result&&!previous.unstarted||
+      if(!previous||canonical(previous.record)!==canonical(record)||!previous.result&&!previous.unstarted&&!previous.partial||
          previous.holdsTarget||!this.compositionReviewResourcesSettled(previous))
         throw new Error('formal_composition_review_original_active_or_unknown');
       const {op}=this.receiverOperation(record.operation),original=this.packet(packet);
@@ -720,7 +727,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const memberWorkSha256=compositionMemberWorkSha256(current.sources);
       const changedWork=memberWorkSha256!==undefined&&memberWorkSha256!==record.memberWorkSha256;
       const previousSources=record.material.orderedComposition?.sources as Array<{index:number;work?:{id:string}}>|undefined;
-      const canRetry=retry&&!!(previous.unstarted||previous.result);
+      if(previous.partial)this.assertCompositionPartial(record,previous.partial);
+      const canRetry=retry&&!!(previous.unstarted||previous.result||previous.partial);
       if(issue.number!==record.plan.issue.number||issue.bodySha256===record.plan.issue.bodySha256&&!changedWork&&!canRetry||
          previousSources?.some(previous=>previous.work&&!current.sources.some(source=>source.index===previous.index&&source.work?.work.id===previous.work!.id))||
          current.composition.sha256!==record.plan.subjectSha256||current.fingerprint!==basis.fingerprint||
@@ -804,10 +812,52 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(!this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind='composition_review_capture_started'").get(record.operation))
       this.event('composition_review_capture_started',record.operation,{workSha256:record.workSha256});
   });}
+  originalCompositionReviewGit(record:CompositionReviewRecord){
+    const {packet,item,subjectSha256}=record.plan,original=this.packet(packet);
+    const composition=parse(original,'summary').composition as Composition|undefined;
+    if(original.item!==item||!composition||composition.sha256!==subjectSha256||
+       canonical(composition.subject)!==canonical(record.material.orderedComposition?.subject))
+      throw new Error('formal_composition_review_original_changed');
+    this.packetEvidence(original);
+    const git=this.compositionGit(original.report_hash,composition);
+    if(!git||canonical(git.proof)!==canonical(record.material.orderedComposition?.git))
+      throw new Error('formal_composition_review_original_changed');
+    assertCompositionGit(git,composition);
+    return git.objects;
+  }
+  private assertCompositionPartial(record:CompositionReviewRecord,partial:CompositionReviewPartial){
+    this.originalCompositionReviewGit(record);
+    assertReviewCaptureFiles(record.directory,partial.files);
+  }
+  closePartialCompositionReview(record:CompositionReviewRecord,partial:CompositionReviewPartial,assertOriginals:()=>void){
+    return this.transaction(()=>{
+      const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
+      if(!state?.stopped||state.result||state.unstarted||canonical(state.record)!==canonical(record))
+        throw new Error('formal_composition_review_stopped_or_unresolved');
+      const dispatches=(this.db.prepare("SELECT data FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id").all(operation) as Row[])
+        .map(row=>JSON.parse(row.data));
+      const {review,materialSha256}=partial;
+      if(canonical(dispatches)!==canonical([{seat:'correctness',workSha256:record.workSha256}])||
+         materialSha256!==hash(canonical(record.material))||review.company!=='OpenAI'||!review.sessionId||
+         review.reportSha256!==hash(canonical(validateFormalReview(review.report,record.material.head,materialSha256))))
+        throw new Error('formal_composition_review_original_changed');
+      assertOriginals();
+      this.assertCompositionPartial(record,partial);
+      if(state.partial){
+        if(canonical(state.partial)!==canonical(partial))throw new Error('formal_composition_review_original_changed');
+        return state;
+      }
+      this.receiverClaim(this.receiverOperation(operation).op);
+      const bytes=Buffer.from(canonical(partial)),sha256=hash(bytes);
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
+      this.event('composition_review_closed_partial',operation,{sha256});
+      return this.compositionReviewState(plan.item,plan.packet)!;
+    });
+  }
   finishCompositionReview(record:CompositionReviewRecord,result:CompositionReviewResult,assertOriginals:()=>void){
     return this.transaction(()=>{
       const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
-      if(!state||state.unstarted||canonical(state.record)!==canonical(record))throw new Error('formal_composition_review_original_changed');
+      if(!state||state.unstarted||state.partial||canonical(state.record)!==canonical(record))throw new Error('formal_composition_review_original_changed');
       if(state.result){if(canonical(state.result)!==canonical(result))throw new Error('formal_composition_review_original_changed');return state;}
       const op=this.receiverOperation(operation).op;this.receiverClaim(op);
       for(const seat of ['correctness','impact'])if((this.db.prepare("SELECT COUNT(*) AS n FROM events WHERE object=? AND kind='composition_review_dispatched' AND json_extract(data,'$.seat')=?").get(op.id,seat) as Row).n<2)
@@ -853,11 +903,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   }
   releaseCompositionReview(record:CompositionReviewRecord,assertOriginals:()=>void){return this.transaction(()=>{
     const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
-    if(!state||canonical(state.record)!==canonical(record)||!state.result&&!state.unstarted)
+    if(!state||canonical(state.record)!==canonical(record)||!state.result&&!state.unstarted&&!state.partial)
       throw new Error('formal_composition_review_original_changed');
     if(!state.holdsTarget)return state;
     if(!this.compositionReviewResourcesSettled(state))throw new Error('formal_composition_review_resource_unresolved');
     assertOriginals();
+    if(state.partial)this.assertCompositionPartial(record,state.partial);
     const {op}=this.receiverOperation(operation);
     this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(operation,op.generation);
     return this.compositionReviewState(plan.item,plan.packet)!;
@@ -1878,7 +1929,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(record.source==='verified_composition_review_capture'){
         const state=this.compositionReviewResource(action,request.operation);
         if(!state)throw new Error('formal_composition_review_resource_binding_required');
-        const original=this.compositionReviewResourceOutcome(state,'1970-01-01T00:00:00Z');
+        const original=this.compositionReviewResourceOutcome(state,'1970-01-01T00:00:00Z',dispatch);
         if(original.state!==record.outcome.state||hash(original.proof)!==record.outcome.evidenceSha256)
           throw new Error('formal_composition_review_resource_outcome_changed');
         return;
@@ -1911,12 +1962,17 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(!record||record.intent!==action.requestId||record.operation!==operation||record.workSha256!==action.request.formalWorkSha256)return null;
     return state;
   }
-  private compositionReviewResourceOutcome(state:CompositionReviewState,claimedAt:string):ResourceOutcome{
-    const {record,result,unstarted}=state,first=this.db.prepare("SELECT observed_at FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id LIMIT 1").get(record.operation) as Row|undefined;
+  private compositionReviewResourceOutcome(state:CompositionReviewState,claimedAt:string,assertOriginals=false):ResourceOutcome{
+    const {record,result,unstarted,partial}=state,first=this.db.prepare("SELECT observed_at FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id LIMIT 1").get(record.operation) as Row|undefined;
     if(state.stopped&&unstarted&&!first&&!result&&Date.parse(unstarted.at)>=Date.parse(claimedAt))
       return {state:'cancelled',source:'verified_composition_review_capture',executionKind:record.executionKind==='fixture'?'fixture':'external',
         proof:Buffer.from(canonical({operation:record.operation,workSha256:record.workSha256,intent:record.intent,unstarted}))};
-    if(!result||!first||Date.parse(first.observed_at)<Date.parse(claimedAt))throw new Error('original_resource_execution_still_unknown');
+    if((!result&&!partial)||!first||Date.parse(first.observed_at)<Date.parse(claimedAt))throw new Error('original_resource_execution_still_unknown');
+    if(partial){
+      if(assertOriginals)this.assertCompositionPartial(record,partial);
+      return {state:'failed',source:'verified_composition_review_capture',executionKind:record.executionKind==='fixture'?'fixture':'external',
+        proof:Buffer.from(canonical({operation:record.operation,workSha256:record.workSha256,intent:record.intent,partial}))};
+    }
     return {state:'completed',source:'verified_composition_review_capture',executionKind:record.executionKind==='fixture'?'fixture':'external',
       proof:Buffer.from(canonical({operation:record.operation,workSha256:record.workSha256,intent:record.intent,result}))};
   }
@@ -1984,7 +2040,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private resourceExecution(operation:string,action:Row,claimedAt:string):ResourceOutcome {
     const op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(operation) as Row,result=parse(op,'result');
     const group=this.compositionReviewResource(action,operation);
-    if(group)return this.compositionReviewResourceOutcome(group,claimedAt);
+    if(group)return this.compositionReviewResourceOutcome(group,claimedAt,true);
     if(action.request.formalWorkSha256!==undefined)return this.formalReviewRecords(fn=>fn()).outcome(operation,action,true);
     if(!op||op.status!=='complete'||!controlledSourceOperationMatches(action,op)&&(op.item!==action.request.item||op.packet!==action.binding?.packet))throw new Error('original_resource_execution_still_unknown');
     if(result?.implementation&&['implement','test'].includes(action.request.action))return this.issueImplementationRecords(fn=>fn()).outcome(operation,action);

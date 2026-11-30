@@ -1,7 +1,7 @@
 import test from 'node:test';
 import type {AIProgram} from '../../src/ai-programs.js';
 import assert from 'node:assert/strict';
-import {cp,readFile,mkdtemp,realpath,writeFile,rm} from 'node:fs/promises';
+import {cp,mkdir,readFile,mkdtemp,realpath,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hash} from '../../src/snapshot.js';
@@ -76,6 +76,17 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
  assert.equal(await proof(),null);kind='native_capture';
  assert.equal(await catalog.workflowReleaseProof(revision,c.B,hash('runtime')),null);
  if(mode==='controller'){
+   const extra={...entry,id:'offline-install-source',source:'offline-install-source'};
+   const offline={id:extra.source,store:join(business.root,'offline-queue'),item:release.item};
+   await mkdir(offline.store,{mode:0o700});
+   const extraBytes=Buffer.from(canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[entry,extra]}));
+   const extraRef={path:join(business.root,'offline-release-catalog.json'),sha256:hash(extraBytes)};
+   await writeFile(extraRef.path,extraBytes);
+   const select=async(repository?:string)=>
+     FormalReviewControls.installedWorkflowCatalog(extraRef,[sources[1]!,{...offline,...(repository?{formalPR:{repository,pr:c.pr}}:{})}],async()=>live);
+   for(const repository of [undefined,'wlvh/tongxu'])
+     await assert.rejects(select(repository),/coding_workflow_installation_source_unavailable/);
+   assert.equal((await (await select('fixture/unrelated')).workflowReleaseProof(revision,c.H,hash('runtime')))?.operation,operation);
    const settings=await AISettings.open({root:join(business.root,'scoped-default'),configured:[],disabledMcpServers:[]},undefined,undefined,workflowPackage);
    t.after(()=>settings.close());
    const requestId=randomUUID(),businessScope=scope(2);
