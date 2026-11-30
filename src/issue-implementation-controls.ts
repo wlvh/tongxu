@@ -1,7 +1,7 @@
 import {DatabaseSync} from 'node:sqlite';
 import {rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 import {ordinaryValidationId,validationRef,type WorkProposal} from './project-work-contract.js';
-import type {SupplementPlanningSource} from './project-supplement-planning.js';
+import type {SupplementPlanningSource,SupplementVerification} from './project-supplement-planning.js';
 import type {ReviewedSupplement,SupplementReviewInput} from './project-supplement-review.js';
 import {retainedProjectAdditions} from './implementation-edits.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
@@ -32,7 +32,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {withQueueRepairLock} from './queue-repair.js';
 import {prepareIssueImplementation,runIssueImplementation,runValidationCorrection,validationCorrectionInput,type ImplementationRequest} from './issue-implementation.js';
 import {bindProjectTestToCandidate,validProjectOutputDirectories,type ProjectContract,type ProjectRequest} from './project-repair.js';
-import type {DockerStartGate} from './docker-sandbox.js';
+import {parseDockerConfig,type DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
 import type {PublishedHandoffLocation} from './formal-review-controls.js';
 import type {PublishedHandoffProgress,PublishedSupplementCheck} from './formal-repair-inbox.js';
@@ -72,6 +72,22 @@ async function readFormalPlan(ref:FormalTestRef){
   if(hash(raw)!==ref.sha256)throw new Error('formal_repair_supplement_evidence_missing');
   return JSON.parse(raw.toString());
 }
+function ordinarySupplementExecutor(ordinaryConfig:Row,published?:PublishedRepairPredecessor){
+  return parseDockerConfig({...ordinaryConfig.executor,...(published?{image:published.image}:{})});
+}
+async function supplementVerification(original:OrdinaryTestSource,published?:PublishedRepairPredecessor,imageId?:string):Promise<SupplementVerification>{
+  const {ordinaryConfig}=await ordinaryTestPlan(original);
+  for(const ref of published?.testPlans??[]){
+    const {tools:_,...formalConfig}=await readFormalPlan(ref);
+    const comparable=ordinaryConfig.executor.image===published?.image?
+      {...ordinaryConfig,executor:{...ordinaryConfig.executor,image:formalConfig.executor.image}}:ordinaryConfig;
+    if(canonical(formalConfig)!==canonical(comparable))throw new Error('formal_repair_supplement_test_config_changed');
+  }
+  const observed=published?.image??imageId;
+  if(observed&&!/^sha256:[a-f0-9]{64}$/.test(observed))throw new Error('project_supplement_test_environment_changed');
+  return {executor:ordinarySupplementExecutor(ordinaryConfig,published),testPlanSha256:original.testPlanSha256,
+    ...(observed?{imageId:observed}:{}),dependencySha256:original.dependencyHash??null};
+}
 function inheritedFormalPlans(records:ReturnType<QueueStore['issueImplementations']>,source:string,request:ImplementationRequest){
   const refs=new Map<string,FormalTestRef>();
   const predecessors=request.continuation?.history.map(row=>records.original(source,row.requestId))??[];
@@ -102,7 +118,7 @@ export async function supplementTestPlan(original:OrdinaryTestSource,amendment:R
       if(!prior)tools.push(tool);
     }
   }
-  const executor=published?{...ordinaryConfig.executor,image:published.image}:ordinaryConfig.executor;
+  const executor=ordinarySupplementExecutor(ordinaryConfig,published);
   return canonical({...ordinaryConfig,executor,tools:[...tools,{id:supplementTestId(amendment),argv:[executor.node,'--input-type=module','--eval',amendment.validation.script],timeoutMs:30000}]});
 }
 
@@ -112,7 +128,7 @@ export class IssueImplementationControls{
   private active=new Map<string,Promise<unknown>>();private accepting=true;private finished?: (target:SupplementTarget)=>Promise<void>;
   private generated=new Map<string,{path:string;sha256:string}>();
   private retired=new Set<string>();
-  private supplementReview?: (input:SupplementReviewInput,executionKind:string)=>Promise<ReviewedSupplement|null>;
+  private supplementReview?: (input:SupplementReviewInput,executionKind:string,verification?:SupplementVerification)=>Promise<ReviewedSupplement|null>;
   private supplementReviewStatus?: (input:SupplementReviewInput)=>Promise<Row|null>;
   private issueApproval?: (source:string,request:ImplementationRequest,kind:Entry['executionKind'])=>Promise<()=>void>;
   setIssueApproval(read:NonNullable<IssueImplementationControls['issueApproval']>){this.issueApproval=read;}
@@ -1110,6 +1126,20 @@ export class IssueImplementationControls{
       return {issue:{number:root.issue,body:issue.body,bodySha256:original.issue.bodySha256,url:issue.url},head:provenHead(latest?.result)??null};
     }finally{q.close();}
   }
+  async supplementMemberVerification(target:SupplementTarget){
+    const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
+    try{
+      const records=q.issueImplementations(),root=records.state(entry.id,target.requestId),original=records.original(entry.id,target.requestId);
+      if(!this.generated.has(entry.id)||this.retired.has(entry.id)||!entry.projectFiles||root.stopped||
+         root.task!==target.task||root.operation!==target.operation||original.continuation)
+        throw new Error('project_shared_supplement_binding_changed');
+      const latest=records.requests(entry.id).findLast(state=>state.logicalOwner===root.task&&state.result?.completeCapture&&
+        state.result.tests?.passed===true&&provenHead(state.result));
+      let imageId:string|undefined;
+      if(latest)await readImplementationResult(latest,image=>{imageId=image;});
+      return supplementVerification(latest?records.original(entry.id,latest.id).workspaceRequest:original.workspaceRequest,undefined,imageId);
+    }finally{q.close();}
+  }
   async sharedSupplementCandidate(target:SupplementTarget,receivedId:string,text:string,decisionSha256:string,
     formal?:{H:string;workspace:string;sharedDecisionSha256:string}){
     const source=await this.supplementSource(target),H=provenHead(source.latest.result);
@@ -1127,7 +1157,8 @@ export class IssueImplementationControls{
     return {source:target.source,root:target.requestId,originalHead:source.entry.H0,requestId:source.latest.id,authorityHead:H,
       store:source.entry.store,planSha256:source.latest.plan.sha256,
       H:formal?.H??H,workspace:formal?.workspace??source.latest.plan.workspace,testPlanSha256:source.request.workspaceRequest.testPlanSha256,
-      executor:ordinaryConfig.executor,dependencyDirectory:ordinaryConfig.dependencyDirectory as string|undefined};
+      executor:ordinaryConfig.executor,dependencyDirectory:ordinaryConfig.dependencyDirectory as string|undefined,
+      verification:await supplementVerification(source.request.workspaceRequest,undefined,source.imageId)};
   }
   async supplementPlanningInput(target:SupplementTarget,receivedId:string,text:string,ended?:EndedRepairSupplement):Promise<SupplementPlanningSource>{
     const source=await this.supplementSource(target,true);
@@ -1153,17 +1184,20 @@ export class IssueImplementationControls{
     return {previousValidations:{goal:criteria.goal,acceptance:criteria.acceptance,definitions},
       input:supplementReviewInput(source.entry.repository,target,H,requestId,text,ended),
       source:{path:published?.workspace??source.latest.plan.workspace,H,repository:source.entry.repository},workflowPrompt,
+      verification:await supplementVerification(source.request.workspaceRequest,published,source.imageId),
       issue:{number:issue.number,body,bodySha256:hash(body),url:issue.url}};
   }
-  private async reviewAmendment(entry:ReadEntry&{executionKind:string},target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement){
-    return this.supplementReview?.(supplementReviewInput(entry.repository,target,H1,requestId,text,ended),entry.executionKind)??null;
+  private async reviewAmendment(entry:ReadEntry&{executionKind:string},target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement,verification?:SupplementVerification){
+    return this.supplementReview?.(supplementReviewInput(entry.repository,target,H1,requestId,text,ended),entry.executionKind,verification)??null;
   }
   private async supplementSource(target:SupplementTarget,includeCriteria=false){
     await this.catalog();await this.verify();const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
     try{const records=q.issueImplementations(),root=records.state(entry.id,target.requestId),rootRequest=records.original(entry.id,target.requestId);if(root.task!==target.task||root.operation!==target.operation||rootRequest.continuation)throw new Error('project_supplement_original_target_changed');
       const family=records.requests(entry.id).filter(s=>(s.id===root.id||records.original(entry.id,s.id).continuation?.logicalOwner===root.task)&&s.result?.status!=='cancelled_unstarted'),last=family.at(-1)??root,latest=last.result?.status==='no_change'&&!provenHead(last.result)?family.findLast(s=>provenHead(s.result))??last:last,request=records.original(entry.id,latest.id);
       if(this.retired.has(entry.id)||root.stopped||latest.stopped||!provenHead(latest.result)||!latest.result?.completeCapture)return {entry,root,rootRequest,latest,request,ready:false,reason:latest.reason??(root.stopped||latest.stopped||this.retired.has(entry.id)?'implementation_stopped':latest.result?'project_supplement_requires_successful_commit':'project_supplement_original_pending_or_unknown')};
-      await this.report(entry.id,latest.id);for(const resource of latest.plan.resourceRequests as string[])if(!q.resources().settledOutcome(resource))return {entry,root,rootRequest,latest,request,ready:false,reason:'implementation_original_resources_unresolved'};
+      let imageId:string|undefined;
+      await readImplementationResult(latest,image=>{imageId=image;});
+      for(const resource of latest.plan.resourceRequests as string[])if(!q.resources().settledOutcome(resource))return {entry,root,rootRequest,latest,request,ready:false,reason:'implementation_original_resources_unresolved'};
       const workspace=latest.plan.workspace;if(await exists(join(workspace,'.git','tongxu-writer.json'))||await git(workspace,['rev-parse','HEAD'])!==provenHead(latest.result)||treeHash(await tree(workspace,true))!==latest.result.treeSha256||await git(workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('project_supplement_committed_result_changed');
       let criteria;
       if(includeCriteria){
@@ -1175,7 +1209,7 @@ export class IssueImplementationControls{
         }
         criteria={goal:current.goal,acceptance:current.acceptance,tools};
       }
-      return {entry,root,rootRequest,latest,request,ready:true,reason:null,criteria};
+      return {entry,root,rootRequest,latest,request,ready:true,reason:null,criteria,imageId};
     }finally{q.close();}
   }
   async ordinarySupplementContainsRepair(target:SupplementTarget,H:string,repairedH:string){
@@ -1192,7 +1226,8 @@ export class IssueImplementationControls{
         return {ready:false,H1:H,reason:'formal_repair_supplement_current_base_required'};
       const input=original.ready&&H&&original.entry.projectFiles&&receivedId&&original.entry.workRequestId
         ?supplementReviewInput(original.entry.repository,target,ended?.H??H,'supplement-'+receivedId,text,ended):null;
-      const review=input?await this.supplementReview?.(input,original.entry.executionKind):null;
+      const review=input?await this.supplementReview?.(input,original.entry.executionKind,
+        await supplementVerification(original.request.workspaceRequest,ended?.published,original.imageId)):null;
       const reviewRequired=original.ready&&original.entry.projectFiles&&!review;
       const planning=input?await this.supplementReviewStatus?.(input):null;
       if(review&&(ended?.published||review.validation.replaces?.length)){
@@ -1291,7 +1326,8 @@ export class IssueImplementationControls{
         if(!repairPredecessorMatches(endedRepair,originalH))throw new Error('formal_repair_supplement_current_base_required');
         await this.checkEndedRepair(target,id,text,H,endedRepair);
       }
-      const amendment=entry.projectFiles&&entry.workRequestId?await this.reviewAmendment(entry,target,H,id,text,endedRepair):null;
+      const amendment=entry.projectFiles&&entry.workRequestId?await this.reviewAmendment(entry,target,H,id,text,endedRepair,
+        await supplementVerification(source.request.workspaceRequest,published,source.imageId)):null;
       if(entry.projectFiles&&!amendment)throw new Error('project_supplement_review_required');
       const queue=await QueueStore.open(entry.store),history:NonNullable<ImplementationRequest['continuation']>['history']=[];
       try{

@@ -507,6 +507,8 @@ test('fresh adopted unassociated Issue requires review before ordinary HTTP impl
 test('ordinary Issue double review resumes a proven zero-input attempt after cold opening',t=>firstUseProjectWork(t,'review-recovery-issue'));
 test('ordinary Issue double review reads a sent first seat without sending either seat again',t=>firstUseProjectWork(t,'review-recovery-sent'));
 test('ordinary supplement double review retries zero inputs then revises the same receipt from both original reports',t=>firstUseProjectWork(t,'supplement-review-revision'));
+test('ordinary supplement planning and cold recovery use the original registered Docker image despite an unusable default',t=>firstUseProjectWork(t,'supplement-work-environment'));
+test('ordinary shared supplement does not send when both members have passed in incompatible registered Docker images',t=>firstUseProjectWork(t,'shared-work-environment-mismatch'));
 test('ordinary local combination review retries only the proven unsent attempt',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'local-review'));
 test('ordinary formal review requires the actual integration tree and refuses a changed receipt at transport',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'formal-currentness'));
 for(const fault of ['shared-interface-fail','shared-interface-pass'])

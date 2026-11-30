@@ -34,7 +34,10 @@ export function test(name: string, body: (t: TestContext) => Promise<void>) {
       }
       try {
         if (completed && !errors.length) {
-          for (const root of roots) await rm(root, { recursive: true, force: true });
+          for (const root of roots) {
+            if(process.env.TONGXU_TEST_PRESERVE_ORIGINALS==='1')t.diagnostic('Original execution kept at '+root);
+            else await rm(root, { recursive: true, force: true });
+          }
         } else if (roots.length) {
           const evidence = resolve(process.env.TONGXU_TEST_FAILURE_DIRECTORY ?? '.test-failures');
           await mkdir(evidence, { recursive: true, mode: 0o700 });

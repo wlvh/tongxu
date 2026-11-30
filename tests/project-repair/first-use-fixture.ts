@@ -109,9 +109,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
  const sharedPreviewRecovery=fault==='shared-verification-recover-init';
  const sharedInstallation=fault==='shared-installation';
- const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery;
+ const sharedEnvironmentMismatch=fault==='shared-work-environment-mismatch';
+ const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery||sharedEnvironmentMismatch;
  const projectRepository=sharedInstallation?'wlvh/tongxu':'fixture/reception';
- const supplementRevision=fault==='supplement-review-revision';
+ const supplementEnvironment=fault==='supplement-work-environment';
+ const supplementRevision=fault==='supplement-review-revision'||supplementEnvironment;
  const issueRecovery=fault==='review-recovery-issue'||fault==='review-recovery-sent';
  const expiresAfterClose=fault==='readonly-project-grant-expires-after-close';
  const expiredRestart=fault==='readonly-project-expired-grant'||expiresAfterClose;
@@ -449,7 +451,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const executor=JSON.parse(await readFile(f.configPath,'utf8'));
    await writeFile(f.configPath,JSON.stringify({...executor,timeoutMs:600000}));
  }
- const verification=direct?(await (await import('../w2/docker-protocol-fixture.js')).dockerProtocolFixture(t,docker.endpoint)).config:docker;
+ const registeredImage=process.env.TONGXU_TEST_COMPOSITION_ALTERNATE_IMAGE??'tongxu-linux-validation:20261019';
+ const verification=direct?(await (await import('../w2/docker-protocol-fixture.js')).dockerProtocolFixture(t,docker.endpoint)).config:
+   supplementEnvironment||sharedEnvironmentMismatch?{...docker,image:registeredImage}:docker;
  const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(ownerProgram),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:expiredRestart?120000:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
  const issuePeer=adoptedReview||issueRevisionCase?await additionalFixture(t,'kimi'):null;
  if(issuePeer){
@@ -1677,7 +1681,20 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.fail(JSON.stringify({message:'fixture_supplement_timeout',supplements:last?.supplements?.map((row:any)=>[row.id,row.original]),group:last?.sharedSupplements}));
    };
    const ask=(name:string,body:unknown)=>post('/api/project-secretary/'+name,body);
+   const switchDefault=async(next:typeof docker)=>{
+     await writeFile(configPath,canonical({...config,verification:next}));
+     const plan=JSON.parse(await readFile(planPath,'utf8'));
+     plan.projectWork.sha256=hash(await readFile(configPath));
+     await writeFile(planPath,canonical(plan));
+     await reopen();
+   };
+   if(sharedEnvironmentMismatch){assert.notEqual(verification.image,docker.image);await switchDefault(docker);}
    if(supplementRevision){
+     if(supplementEnvironment){
+       assert.notEqual(verification.image,docker.image);
+       assert.equal(a.done.execution.reports[0].tests.passed,true);
+       await switchDefault({...docker,node:'/opt/missing-in-default-image/node'});
+     }
      assert.equal((await ask('supplement',{conversationId,requestId:id,target:a.target,text:revisionText})).status,202);
      const originalPaths:string[]=[];
      const select=t.mock.method(ExtraCliSession.prototype,'select',async function(this:ExtraCliSession){
@@ -1685,6 +1702,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      });
      try{
        assert.equal((await ask('review-supplement',{requestId:id})).status,202);
+       if(supplementEnvironment){
+         const deadline=Date.now()+12000;
+         while(!originalPaths.length&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
+         assert.ok(originalPaths.length,'the registered Docker environment must reach the review despite the unusable current default');
+       }
        await until(v=>v.supplements[0]?.original.planning?.state==='ready_to_retry');
      }finally{select.mock.restore();}
      await reopen();
@@ -1693,6 +1715,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(rejected.id,id);assert.equal(rejected.original.planning.canRevise,true);
      const reviewRoot=dirname(originalPaths[0]!),original=await readFile(join(reviewRoot,'request.json')),
        revision=revisionText,revise=rejected.original.planning.reviewSha256;
+     if(supplementEnvironment){
+       const started=JSON.parse(await readFile(join(dirname(reviewRoot),'preparation','environment','observation.json'),'utf8'));
+       assert.deepEqual(started.configuration,verification);
+       assert.match(started.imageId,/^sha256:[a-f0-9]{64}$/);
+     }
      assert.equal((await ask('review-supplement',{requestId:id,revise:'0'.repeat(64)})).value.state,'returned');
      assert.equal((await ask('review-supplement',{requestId:id,revise})).status,202);
      const returned=(await until(v=>v.supplements[0]?.original.planning?.approved)).supplements[0];
@@ -1718,6 +1745,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal((await ask('review-supplement',{requestId:anchor})).value.error,'project_shared_supplement_review_required');
    assert.deepEqual(await readFile(f.trace),beforeTrace);
    assert.equal((await ask('verify-shared-supplement',{requestId:id})).status,503);
+   if(sharedEnvironmentMismatch){
+     assert.equal(a.done.execution.reports[0].tests.passed,true);
+     assert.equal(b.done.execution.reports[0].tests.passed,true);
+     assert.deepEqual(await ask('review-shared-supplement',{requestId:id,member:anchor}),
+       {status:503,value:{error:'project_shared_supplement_test_environment_changed'}});
+     assert.equal((await group()).state,'awaiting_shared_review');
+     assert.deepEqual(await readFile(f.trace),beforeTrace);
+     return;
+   }
    assert.equal((await ask('review-shared-supplement',{requestId:id,member:anchor})).status,202);
    const decided=await until(v=>v.sharedSupplements?.[0]?.state==='reviewed');
    const decision=decided.sharedSupplements[0].decision;

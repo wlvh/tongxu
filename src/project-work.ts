@@ -1,7 +1,7 @@
 import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningContext,type SupplementPlanningSource} from './project-supplement-planning.js';
+import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,sameSupplementEnvironment,supplementPlanningDirectory,supplementPlanningStatus,type SupplementPlanningContext,type SupplementPlanningSource,type SupplementVerification} from './project-supplement-planning.js';
 import {hasIssueAcceptancePlan,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {currentWorkIssue,issueFactAppendix,matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
@@ -49,7 +49,7 @@ type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPe
 type IntegrationTarget=Pick<WorkIntegrationPreviewInput,'B'|'target'>;
 type AssertIntegrationTarget=(scope:ProjectChatScope,input:IntegrationTarget)=>void;
 export type SharedFormalAdoption={operation:string;round:number;requirementSha256:string;reviewRun:string;testPlanSha256:string};
-type CoveredMember=Awaited<ReturnType<IssueImplementationControls['sharedSupplementCandidate']>>&{formalAdoption?:SharedFormalAdoption};
+type CoveredMember=Omit<Awaited<ReturnType<IssueImplementationControls['sharedSupplementCandidate']>>,'verification'>&{formalAdoption?:SharedFormalAdoption};
 type SharedMemberProof={workId:string;version:number;issueBodySha256:string;result:CoveredMember};
 type SharedBinding={group:SupplementGroup;decisionSha256:string;reviewRun:string;members:SharedMemberProof[];
   validation:{testPlanSha256:string;passed:boolean;tools:Array<{id:string;status:string;successfulExit:boolean}>}};
@@ -95,10 +95,10 @@ export class ProjectWork{
     c.verification=parseDockerConfig(c.verification);workAuthorityProfile(c.owner,{account:{id:c.owner.ownerId,login:'configuration'},repository:{id:1,nodeId:'configuration',fullName:'local/configuration'}} as ProjectChatScope,1);
     return new ProjectWork(c,await ProjectWorkStore.open(c.root,readOnly),readIssue,verify,controls,workflowRevision,assertIntegrationTarget,readOnly,sharedSource);
   }
-  async supplementReview(input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext){
-    const key=hash(canonical([input,executionKind,context??null])),ongoing=this.supplementReads.get(key);
+  async supplementReview(input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext,verification?:SupplementVerification){
+    const key=hash(canonical([input,executionKind,context??null,verification??null])),ongoing=this.supplementReads.get(key);
     if(ongoing)return ongoing;
-    const read=(async()=> (context?null:await readReviewedSupplement(this.config.root,input,executionKind))??await readPlannedSupplement(this.config.root,input,executionKind,context))();
+    const read=(async()=> (context?null:await readReviewedSupplement(this.config.root,input,executionKind))??await readPlannedSupplement(this.config.root,input,executionKind,context,verification))();
     this.supplementReads.set(key,read);
     try{return await read;}finally{this.supplementReads.delete(key);}
   }
@@ -114,7 +114,7 @@ export class ProjectWork{
   }
   async sharedMembers(scope:ProjectChatScope,decision:SharedSupplementDecision){
     const controls=await this.controls(scope);
-    return Promise.all(decision.group.members.map(async member=>{
+    const members=await Promise.all(decision.group.members.map(async member=>{
       const {issue}=await controls.supplementMemberMaterial(member.target);
       const repair=await this.sharedSource?.formalMember?.(scope,member.target,member.id,decision.group.text,issue.number);
       if(repair?.owned)throw new Error('project_shared_supplement_member_pending');
@@ -129,6 +129,10 @@ export class ProjectWork{
       }
       throw new Error('project_shared_supplement_member_pending');
     }));
+    const selected=members[decision.group.members.findIndex(member=>member.id===decision.group.anchor)]?.verification;
+    if(!selected||members.some(member=>!sameSupplementEnvironment(member.verification,selected)))
+      throw new Error('project_shared_supplement_test_environment_incompatible');
+    return members.map(({verification:_,...member})=>member);
   }
   private sharedIntegrationInputs(scope:ProjectChatScope,decision:SharedSupplementDecision,members:CoveredMember[]){
     const {group}=decision,{defaultHead:B,defaultBranch:target}=scope.repository;
@@ -265,7 +269,7 @@ export class ProjectWork{
     const path=supplementPlanningDirectory(this.config.root,input);
     if(this.issueReviews.has(path))return {state:'running',requestId:input.requestId};
     const config=await this.executor(true),mode=config.executionKind??'native_capture';
-    if(await this.supplementReview(input,mode,source.context))return {state:'returned',requestId:input.requestId};
+    if(await this.supplementReview(input,mode,source.context,source.verification))return {state:'returned',requestId:input.requestId};
     if(await exists(path)){
       const previous=await this.supplementReviewState(input);
       const revision=revise&&previous?.state==='returned'&&'canRevise' in previous&&previous.canRevise&&previous.reviewSha256===revise;
@@ -289,7 +293,7 @@ export class ProjectWork{
     this.issueReviews.set(path,job);
     job.promise=(async()=>{
       await mkdir(join(this.config.root,'supplement-planning'),{recursive:true,mode:0o700});
-      await planAndReviewSupplement(this.config.root,source,peer,config,this.config.verification,check,admit,()=>job.stop,
+      await planAndReviewSupplement(this.config.root,source,peer,config,source.verification?.executor??this.config.verification,check,admit,()=>job.stop,
         session=>{job.session=session;},stop=>{job.stopPeer=stop;},revise);
     })().catch(()=>{/* The intent and any partial review stay available at the fixed original path. */}).finally(()=>this.issueReviews.delete(path));
     return {state:'running',requestId:input.requestId};

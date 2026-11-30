@@ -235,7 +235,7 @@ export async function checkWorkMaterial(source:FixedRepository,proposal:WorkProp
   if(editable>384*1024||Buffer.byteLength(canonical(material))>768*1024)throw new Error('project_work_material_limit');
   return total;
 }
-export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknown;goal:string;directory:string;config:RepairConfig;verification:DockerConfig;check:(boundary?:'source')=>Promise<void>;stopped:()=>boolean;onSession:(s:BoundedCodexSession)=>void;previous?:PreviousPreparation;workflowPrompt?:CodingWorkflowPrompt;previousValidations?:PreviousValidations}){
+export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknown;goal:string;directory:string;config:RepairConfig;verification:DockerConfig;expectedImage?:string;check:(boundary?:'source')=>Promise<void>;stopped:()=>boolean;onSession:(s:BoundedCodexSession)=>void;previous?:PreviousPreparation;workflowPrompt?:CodingWorkflowPrompt;previousValidations?:PreviousValidations}){
   const workflowPrompt=o.workflowPrompt;
   if(workflowPrompt)await checkPreparationWorkflow(workflowPrompt);
   const system=workflowPrompt?sourcedPreparationInstructions(workflowPrompt):workPreparationInstructions;
@@ -246,6 +246,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   const check=()=>checkCurrent(),checkSource=()=>checkCurrent('source');
   const T=(await fixedGit(o.source,['rev-parse',o.source.H+'^{tree}'])).toString().trim();
   const validationEnvironment=await prepareWorkEnvironment(o.verification,join(o.directory,'environment'),o.source.H,T,{refresh:check,start:effect=>{if(o.stopped())throw new Error('project_work_preparation_stopped');effect();}});
+  if(o.expectedImage&&validationEnvironment.imageId!==o.expectedImage)throw new Error('project_supplement_test_environment_changed');
   await check();
   const previous=await previousPreparationContext(o.previous,o.source,o.issue,o.goal);
   const input={preparationVersion:workflowPrompt?5:4,repositoryFileSlices:'search',...(workflowPrompt?{workflowPrompt}:{}),...(previous.context?{previousPreparation:previous.context}:{}),...(o.previousValidations?{previousValidations:o.previousValidations,revisionInstructions:'An additive change has validation.replaces=[]. Only an explicitly superseded requirement can retire an exact prior definition. Identify its ref, the retired assertion and all retained assertions. In that case return the complete revised goal, acceptance and a script covering every still-applicable assertion from the retired definition. The two independent reviewers must be able to verify this against the prior requirements. If evidence is insufficient, keep the old definition or report a question.'}:{}),...preparationValidationFacts(o.verification.node,!!workflowPrompt),validationEnvironment,kind:'project_work_engineering_preparation',source:o.source,issue:o.issue,userGoal:o.goal,files:files.map(({path,mode,bytes})=>({path,mode,bytes})),supportedValidation:'Registered Docker Node validation with the observed optional in-container capabilities below; no installation,network or host shell',toolLimit:32,timeLimitMs:o.config.timeoutMs};

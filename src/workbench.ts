@@ -5,7 +5,7 @@ import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject
 import {IssueImplementationControls} from './issue-implementation-controls.js';
 import {ProjectChat,repairPredecessorMatches,type ProjectChatScope,type SupplementGroup,type SupplementTarget} from './project-chat.js';
 import {ProjectWork} from './project-work.js';
-import {withSupplementContext} from './project-supplement-planning.js';
+import {sameSupplementEnvironment,withSupplementContext,type SupplementVerification} from './project-supplement-planning.js';
 import type {SupplementReviewInput} from './project-supplement-review.js';
 import {ProjectWorkOwner,workOwnerPage} from './project-work-owner.js';
 import {AISettings,validateAISettingsConfig,withAIPreferences,type AISettingsConfig,type AIPreferenceSnapshot} from './ai-settings.js';
@@ -364,7 +364,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       const work=await openProjectWork();
       controls.setIssueApproval((source,request,kind)=>work.implementationIssueApproval(scope,source,request,kind));
       controls.setWorkIssue((source,basis,issue)=>work.implementationIssueBasis(scope,source,basis,issue));
-      controls.setSupplementReview((input,kind)=>approvedSupplement(scope,input,kind),input=>work.supplementReviewState(input));
+      controls.setSupplementReview((input,kind,verification)=>approvedSupplement(scope,input,kind,verification),input=>work.supplementReviewState(input));
       controls.setEndedRepair(async(target,id,text,operation,onPublished,supplement)=>(await formalForSupplement(scope,target,id,text,operation,onPublished,supplement))?.endedRepair);
       await controls.includeGenerated(work.catalogs(scope,source));
       controls.markGeneratedCurrent(work.currentSources(scope));
@@ -424,13 +424,13 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   };
   const memberGroup=async(scope:ProjectChatScope,id:string)=>p.projectSecretary?
     (await openProjectChat()).supplementGroup(scope,id,true):null;
-  const approvedSupplement=async(scope:ProjectChatScope,input:SupplementReviewInput,executionKind:string)=>{
+  const approvedSupplement=async(scope:ProjectChatScope,input:SupplementReviewInput,executionKind:string,verification?:SupplementVerification)=>{
     const work=await openProjectWork(),group=await memberGroup(scope,input.requestId.slice('supplement-'.length));
-    if(!group)return work.supplementReview(input,executionKind);
+    if(!group)return work.supplementReview(input,executionKind,undefined,verification);
     if(group.text!==input.text||!group.members.some(member=>member.id===input.requestId.slice('supplement-'.length)&&
        canonical(member.target)===canonical(input.target)))throw new Error('project_shared_supplement_binding_changed');
     const decision=(await work.sharedSupplementPlanning(group,executionKind))?.decision;
-    return decision?work.supplementReview(input,executionKind,{kind:'member',decision}):null;
+    return decision?work.supplementReview(input,executionKind,{kind:'member',decision},verification):null;
   };
   const sharedDeliveryView=async(scope:ProjectChatScope,receipt:string,H?:string,workId?:string)=>{
     const value=await (await openProjectWork()).sharedDelivery(scope,receipt,H,workId);
@@ -549,6 +549,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(group&&!decision)throw new Error('project_shared_supplement_review_required');
         if(decision)prepared=withSupplementContext(prepared,{kind:'member',decision});
         return work.reviewSupplement(scope,prepared,stillCurrent,async()=>{
+          const current=await controls.supplementPlanningInput(target,id,text,published);
+          if(canonical(current.verification)!==canonical(prepared.verification)||canonical(current.input)!==canonical(prepared.input))
+            throw new Error('project_supplement_test_environment_changed');
           if(decision){
             const latest=await memberGroup(scope,id);
             if(!latest||canonical((await work.sharedSupplementPlanning(latest))?.decision)!==canonical(decision))
@@ -565,11 +568,21 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           if(previous?.status?.state==='running'||previous?.decision)return {state:previous.status?.state??'returned'};
           const controls=await openImplementation(scope);
           const source=previous?.source;
-          if(source)return work.reviewSupplement(scope,source,check,undefined,revise);
           const prepared=await controls.supplementPlanningInput(anchor.target,saved.id,saved.text);
+          const checkEnvironments=async()=>{
+            const selected=prepared.verification!;
+            const environments=await Promise.all(saved.members.map(member=>controls.supplementMemberVerification(member.target)));
+            const position=saved.members.findIndex(member=>member.id===anchor.id);
+            if(position<0||canonical(environments[position])!==canonical(selected)||
+               environments.some(environment=>!sameSupplementEnvironment(environment,selected))||
+               source?.verification&&canonical(source.verification)!==canonical(selected))
+              throw new Error('project_shared_supplement_test_environment_changed');
+          };
+          await checkEnvironments();
+          if(source)return work.reviewSupplement(scope,{...source,verification:prepared.verification},check,checkEnvironments,revise);
           const material=await Promise.all(saved.members.map(member=>controls.supplementMemberMaterial(member.target)));
           const {previousValidations:_,...base}=prepared,group=claim();
-          return work.reviewSupplement(scope,withSupplementContext(base,{kind:'shared',group,material}),check,undefined,revise);
+          return work.reviewSupplement(scope,withSupplementContext(base,{kind:'shared',group,material}),check,checkEnvironments,revise);
         },
         async state(scope,group,receipts){
           const work=await openProjectWork(),planning=await work.sharedSupplementPlanning(group),decision=planning?.decision;

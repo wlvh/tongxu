@@ -13,14 +13,20 @@ import type {SupplementReviewInput,ReviewedSupplement,SharedSupplementDecision} 
 import type {SupplementGroup} from './project-chat.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
-import type {DockerConfig} from './docker-sandbox.js';
+import {parseDockerConfig,type DockerConfig} from './docker-sandbox.js';
 import type {BoundedCodexSession} from './repair-native.js';
 import {firstCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 
 export type SupplementPlanningSource={
   previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt:CodingWorkflowPrompt;
-  context?:SupplementPlanningContext;
+  context?:SupplementPlanningContext;verification?:SupplementVerification;
 };
+export type SupplementVerification={executor:DockerConfig;testPlanSha256:string;imageId?:string;dependencySha256?:string|null};
+export function sameSupplementEnvironment(a:SupplementVerification,b:SupplementVerification){
+  const fixed=!!a.imageId&&!!b.imageId;
+  return canonical({...a.executor,image:fixed?a.imageId:a.executor.image})===canonical({...b.executor,image:fixed?b.imageId:b.executor.image})&&
+    (a.dependencySha256??null)===(b.dependencySha256??null);
+}
 export type SupplementPlanningContext=
   {kind:'shared';group:SupplementGroup;material:Array<{issue:{number:number;body:string;bodySha256:string;url?:string};head:string|null}>}
   |{kind:'member';decision:SharedSupplementDecision};
@@ -99,8 +105,12 @@ const reviewedMaterial=async(directory:string,source:SupplementPlanningSource,pr
 async function readVersion(directory:string,source:SupplementPlanningSource,verification?:DockerConfig,previous?:ReviewedVersion){
   const request=revisionSource(source,previous);
   const preparation=await preparationAttempt(directory),proposal=await readWorkProposal(preparation.path,request.source).catch(()=>null);
+  const executor=source.verification?.executor??verification;
+  const env=proposal?.validationEnvironment,selected=source.verification;
+  if(proposal&&selected&&(!env||env.configurationSha256!==hash(canonical(selected.executor))||selected.imageId&&env.imageId!==selected.imageId))
+    throw new Error('project_supplement_test_environment_changed');
   if(!proposal){
-    const retry=verification&&!await exists(join(directory,'review'))&&await unsentPreparation(preparation.path,verification);
+    const retry=executor&&!await exists(join(directory,'review'))&&await unsentPreparation(preparation.path,executor);
     return {state:retry?'ready_to_retry' as const:'pending_or_unknown' as const};
   }
   if(!proposal.ready||proposal.validationProblem)return {state:'awaiting_requirements' as const};
@@ -131,7 +141,17 @@ async function readPlanning(root:string,input:SupplementReviewInput,verification
   if(!await exists(ref))return null;
   const request=JSON.parse((await regular(ref,1024*1024)).toString()) as SupplementPlanningSource;
   if(canonical(request.input)!==canonical(input))throw new Error('project_supplement_review_binding_changed');
-  return {...await requirementVersions(directory,request,verification),source:request};
+  return {...await requirementVersions(directory,request,await legacyExecutor(directory,request,verification)),source:request};
+}
+/** Legacy attempts may have recorded an executor before the request included
+ * it. Use the original candidate-local Docker launch for readback. */
+async function legacyExecutor(directory:string,source:SupplementPlanningSource,fallback?:DockerConfig){
+  if(source.verification)return source.verification.executor;
+  const version=1+(await readdir(directory)).filter(name=>name.startsWith('requirement-')).length;
+  const attempt=await preparationAttempt(version===1?directory:join(directory,'requirement-'+version));
+  const path=join(attempt.path,'environment','runtime','probe','execution.json');
+  if(!await exists(path))return fallback;
+  return parseDockerConfig(JSON.parse((await regular(path)).toString()).connection.config);
 }
 const reviewStatus=(result:ReviewedVersion)=>({state:'returned' as const,approved:result.review.approved,
   openai:result.review.correctness.exchanged,moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind,
@@ -155,8 +175,15 @@ function approvedRequirement(result:NonNullable<Awaited<ReturnType<typeof readPl
   return {inputSha256:material.issue.bodySha256,reviewRun:hash(canonical({material,replies})),...revision,replies,
     ...(shared?{shared}:{})};
 }
-export async function readPlannedSupplement(root:string,input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext):Promise<ReviewedSupplement|null>{
+export async function readPlannedSupplement(root:string,input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext,verification?:SupplementVerification):Promise<ReviewedSupplement|null>{
   const planning=await readPlanning(root,input);
+  if(planning&&verification&&planning.source.verification&&canonical(verification)!==canonical(planning.source.verification))
+    throw new Error('project_supplement_test_environment_changed');
+  if(planning&&verification&&!planning.source.verification){
+    const directory=supplementPlanningDirectory(root,input);
+    const legacy=await legacyExecutor(directory,planning.source);
+    if(legacy&&canonical(legacy)!==canonical(verification.executor))throw new Error('project_supplement_test_environment_changed');
+  }
   return planning&&canonical(planning.source.context??null)===canonical(context??null)?
     approvedRequirement(planning.result,executionKind,context?.kind==='member'?context.decision:undefined):null;
 }
@@ -169,7 +196,7 @@ export async function readSharedSupplementPlanning(root:string,group:SupplementG
      canonical(original.context.group)!==canonical(group)||
      canonical(group.members.find(member=>member.id===group.anchor)?.target)!==canonical(original.input.target))
     throw new Error('project_shared_supplement_binding_changed');
-  const versions=await requirementVersions(dirname(path),original,verification),status=planningStatus({...versions,source:original});
+  const versions=await requirementVersions(dirname(path),original,await legacyExecutor(dirname(path),original,verification)),status=planningStatus({...versions,source:original});
   const approved=approvedRequirement(versions.result,executionKind);
   if(approved?.validation.replaces?.length)throw new Error('project_shared_supplement_binding_changed');
   return {input:original.input,source:original,status,decision:approved?{...approved,group} as SharedSupplementDecision:null};
@@ -180,12 +207,20 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
   return withQueueRepairLock(join(root,'supplement-planning'),source.input.requestId.slice('supplement-'.length),async()=>{
     await check();await privateDirectory(directory,!await exists(directory));
     const path=join(directory,'request.json');
+    const selected=source.verification;
+    const executor=selected?.executor??verification;
     if(await exists(path)){
       const saved=JSON.parse((await regular(path,1024*1024)).toString());
       if(!Object.hasOwn(saved,'previousValidations')){const {previousValidations:_,...legacy}=source;source=legacy;}
+      if(!Object.hasOwn(saved,'verification')){
+        const observed=await legacyExecutor(directory,saved,executor);
+        if(canonical(observed)!==canonical(executor))throw new Error('project_supplement_test_environment_changed');
+        const {verification:_,...legacy}=source;source=legacy;
+      }
+      else if(canonical(saved.verification)!==canonical(selected))throw new Error('project_supplement_test_environment_changed');
     }
     await writeFixed(path,canonical(source));
-    const versions=await requirementVersions(directory,source,verification);
+    const versions=await requirementVersions(directory,source,executor);
     let current=versions.path,prior=versions.previous;
     if(revise){
       if(versions.result.state!=='returned'||!canRevise(versions.result)||reviewSha256(versions.result)!==revise)return {state:versions.result.state};
@@ -198,11 +233,11 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     let preparedDirectory=previous.path;
     let prepared=await readWorkProposal(preparedDirectory,source.source).catch(()=>null);
     if(!prepared){
-      if(!await unsentPreparation(previous.path,verification))throw new Error('project_supplement_original_preparation_unknown');
+      if(!await unsentPreparation(previous.path,executor))throw new Error('project_supplement_original_preparation_unknown');
       const attempt=previous.attempt?join(current,'preparation-'+(previous.attempt+1)):previous.path;
       preparedDirectory=attempt;
       prepared=await prepareWorkProposal({source:source.source,issue:source.issue,goal:source.input.text,directory:attempt,
-        config,verification,check,stopped,onSession,workflowPrompt:source.workflowPrompt,previousValidations:source.previousValidations});
+        config,verification:executor,expectedImage:selected?.imageId,check,stopped,onSession,workflowPrompt:source.workflowPrompt,previousValidations:source.previousValidations});
     }
     if(!prepared.ready||prepared.validationProblem)return {state:'awaiting_requirements'};
     const {material,revision}=await reviewedMaterial(preparedDirectory,source,prepared.proposal,prior);

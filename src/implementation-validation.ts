@@ -60,7 +60,7 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
  if(result.passed!==(result.tools.length===fixed.plan.tools.length&&result.tools.every((t:any)=>t.exitCode===0&&t.status==='completed'&&(!t.sampleSet||t.sampleSet.complete&&t.sampleSet.samples.every((sample:any)=>sample.status==='ok'))))||result.sourceInput.frozenWorkingTreeSha256!==frozen||result.sourceInput.testedCommit!==result.H||result.sourceInput.testedTree!==result.T||result.sourceInput.sourceHeadTree!==await gitRead(plan.workspace,['rev-parse',plan.candidate.H+'^{tree}']))throw new Error('implementation_validation_test_unknown');
  const unexecutedTools=fixed.plan.tools.slice(result.tools.length).map(tool=>tool.id);
  for(let i=result.tools.length;i<fixed.plan.tools.length;i++)if(await exists(join(directory,'tool-'+i))||await exists(join(directory,'output',String(i))))throw new Error('implementation_validation_test_unknown');
- return {result,tested,controllerPid:intent.controllerPid,unexecutedTools,originals,log};
+ return {result,tested,controllerPid:intent.controllerPid,unexecutedTools,originals,log,imageId:probe.connection.imageId as string};
 }
 
 /** Read after validating the native capture. Its tool order determines which

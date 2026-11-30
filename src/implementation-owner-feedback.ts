@@ -52,7 +52,7 @@ export function implementationFormalCriteria(request:ImplementationRequest,task:
 
 /** The original implementation result is checked against its actual ended
  * native capture. Its SQLite result remains authoritative; no new model runs. */
-export async function readImplementationResult(state:Row){
+export async function readImplementationResult(state:Row,inspectTestImage?:(imageId:string)=>void){
  if(!state.result)throw new Error('implementation_original_report_not_available');
  const validationCallId=state.result.projectValidationCallId;
  const covered=state.result.coveringCandidate!==undefined;
@@ -79,6 +79,7 @@ export async function readImplementationResult(state:Row){
     if(validationCallId!==undefined&&(!('callId' in validation)||validation.callId!==validationCallId)||
        !validation.result.passed||canonical(validation.result)!==canonical(state.result.tests)||
        hash(canonical(validation.result))!==state.result.testCandidateBinding?.testResultCanonicalSha256)throw new Error('implementation_validation_capture_changed');
+    inspectTestImage?.(validation.imageId);
    }catch{throw new Error('implementation_validation_capture_changed');}
   }
  }
