@@ -112,9 +112,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery||historicalDirectory||materialChange;
  const adoptionBinding=fault==='workflow-adoption-binding'||deliveryBinding,registeredStart=fault==='project-new-file-registered-validation';
  const resumedPreparation=fault==='project-reviewed-partial-preparation';
+ const largeDeliveryExplanation=fault==='project-large-delivery-explanation';
  const reusedGrantRestart=fault?.startsWith('readonly-reused-grant-')===true;
  let reusedWorkId:string|undefined;
- const registeredNoDelegation=fault==='project-new-file-first-without-delegation'||resumedPreparation||reusedGrantRestart;
+ const registeredNoDelegation=fault==='project-new-file-first-without-delegation'||resumedPreparation||reusedGrantRestart||largeDeliveryExplanation;
  const registeredFirst=fault==='project-new-file-first-validation'||registeredNoDelegation,registeredBuild=fault==='project-new-file-registered-build';
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
  const sharedPreviewRecovery=fault==='shared-verification-recover-init';
@@ -180,7 +181,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
   proposal.materialPaths.push('AGENTS.md','src/AGENTS.md');
   proposal.protectedPaths.push('AGENTS.md','src/AGENTS.md');
  }
- if(fault?.startsWith('project-new-file')||resumedPreparation||reusedGrantRestart){
+ if(fault?.startsWith('project-new-file')||resumedPreparation||reusedGrantRestart||largeDeliveryExplanation){
    proposal.allowedPaths=[];
    proposal.materialPaths=['README.md'];
    proposal.protectedPaths=['README.md'];
@@ -390,7 +391,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        report:'Cover nonblank input as well.',findings:[{id:'nonblank',priority:1,description:'Keep the nonblank behavior.',evidence:['Acceptance review']}],coverageGaps:[],ownerQuestions:[]});return;
    }`+review);
  }
- if(fault?.startsWith('project-new-file')||resumedPreparation||reusedGrantRestart){
+ if(fault?.startsWith('project-new-file')||resumedPreparation||reusedGrantRestart||largeDeliveryExplanation){
    const lookup=fault==='project-new-file'?`
      if(context.protocol?.writeHandoff?.state!=='completed'||context.protocol.writeHandoff.requestId!==context.request.id){
        finish({candidateH:context.candidate.H,decision:'needs_owner',report:'No host write handoff in this input.'});return;
@@ -418,6 +419,21 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    }
    if(!m.result.success||!v.text.includes("from './normalize.mjs'"))throw Error('expected the unselected caller');
    globalThis.caller=v;`);
+ }
+ if(largeDeliveryExplanation){
+   const gate="if(stage==='tongxu_create_file'&&globalThis.caller){",marker="if(mode==='host-unavailable'&&turn===1)";
+   assert.ok(code.includes(gate));
+   code=code.replace(gate,`if(context.request?.issue?.number===201&&(stage==='tongxu_replace_file'||stage==='tongxu_create_file'&&globalThis.largeEvidenceCount)){
+     if(!m.result.success)throw Error('large evidence fixture write failed');
+     const index=globalThis.largeEvidenceCount=(globalThis.largeEvidenceCount??0)+1;
+     if(index<=4)tool('tongxu_create_file',{path:'src/evidence-'+index+'.txt',mode:'100644',text:'Exact changed bytes '+index+'\\n'+String(index).repeat(180000)+'\\n'});
+     else tool('tongxu_run_tests',{});
+     return;
+   }`+gate).replace(marker,`if(context.technicalEvidence){
+     if(!context.technicalEvidence.tested?.passed||context.technicalEvidence.diff.length<700000||
+        ![1,2,3,4].every(i=>context.technicalEvidence.diff.includes('Exact changed bytes '+i)))throw Error('complete tested Git diff required');
+     finish({candidateH:context.candidate.H,report:'Explained the complete real ordinary Git diff in the local protocol fixture.'});return;
+   }`+marker);
  }
  if(registeredFirst){
    const receiveReply="const v=JSON.parse(m.result.contentItems[0].text);";
@@ -1479,6 +1495,39 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(done.state.result.testCandidateBinding.testedTree,testedTree);
      assert.equal((await modelInputs()).length,before.length+1);
      assert.equal(ownerURLs.length,1);
+     if(largeDeliveryExplanation){
+       const actual=done.draft.delivery.H,result=done.state.result,routePath=route(id),before=await modelInputs();
+       const diff=await git(f.objects,['diff','--binary',H,actual,'--',...result.changed]);
+       assert.equal(diff,result.diff);
+       assert.ok(Buffer.byteLength(diff)>700000);
+       const began=await post(routePath+'/explain',{H:actual});
+       assert.equal(began.status,202,JSON.stringify(began.value));
+       assert.equal(began.value.state,'registered');
+       let explanation;
+       for(let i=0;i<250;i++){
+         explanation=(await detail(id)).explanation;
+         if(explanation?.state!=='running')break;
+         await new Promise(resolve=>setTimeout(resolve,25));
+       }
+       assert.equal(explanation?.state,'returned',JSON.stringify(explanation));
+       const version=join(config.root,'works',id,'version-'+done.draft.version);
+       const capture=(await readdir(version)).filter(name=>name.startsWith('explanation-'+actual));
+       assert.equal(capture.length,1);
+       const root=join(version,capture[0]!);
+       const request=JSON.parse(await readFile(join(root,'request.json'),'utf8')),stdin=await wire(join(root,'native'));
+       const input=JSON.parse(stdin.find(frame=>frame.method==='turn/start')!.params.input[0].text);
+       assert.equal(request.material.technicalEvidence.diff,diff);
+       assert.equal(input.technicalEvidence.diff,diff);
+       assert.equal(input.candidate.H,actual);
+       assert.equal(input.technicalEvidence.tested.passed,true);
+       const after=await modelInputs();assert.equal(after.length,before.length+1);
+       await reopen();
+       assert.deepEqual((await detail(id)).explanation,explanation);
+       assert.deepEqual((await post(routePath+'/explain',{H:actual})).value,explanation);
+       assert.deepEqual(await modelInputs(),after);
+       t.diagnostic(JSON.stringify({H0:H,actual,tree:testedTree,gitDiffBytes:Buffer.byteLength(diff),diffSha256:hash(diff),explanationInputs:1,coldInputs:0}));
+       return;
+     }
      if(reusedGrantRestart){
        const b=reusedWorkId=await create(202),bRoute=route(b),grantScope={account,repository:scopedProject.repository,generation:1} as ProjectChatScope;
        await review(b);

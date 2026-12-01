@@ -10,7 +10,7 @@ import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {Worker} from 'node:worker_threads';
 import {once} from 'node:events';
-import {git,exists,checkRepairIndex,tree} from '../../src/repair-workspace.js';
+import {git,gitReadOnly,exists,checkRepairIndex,tree} from '../../src/repair-workspace.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {hash} from '../../src/snapshot.js';
 import {canonical} from '../../src/comparison.js';
@@ -385,6 +385,99 @@ test('ordinary explanations follow the latest tested clarification on the same c
     assert.equal((await readProjectExplanation(path,draft.id,H,undefined,false,'a different request'))?.state,'pending_or_unknown');
   }
   assert.equal(await readFile(oldPath,'utf8'),legacy);
+});
+
+test('an ended native explanation with exactly one unanswered last metadata request can continue',async t=>{
+  const f=await openingFixture(t),native=await repairFixture(t),config=native.config;
+  const binary=config.codexExecutable,missing=native.trace+'.metadata-to-omit';
+  const original=await readFile(binary,'utf8'),usage="if(m.method==='account/rateLimits/read')";
+  assert.ok(original.includes(usage));
+  await writeFile(binary,original.replace(usage,`if(m.method==='account/rateLimits/read'){
+    globalThis.usageCount=(globalThis.usageCount??0)+1;
+    if(fs.existsSync(${JSON.stringify(missing)})&&Number(fs.readFileSync(${JSON.stringify(missing)},'utf8'))===globalThis.usageCount)return;
+  }`+usage).replace("if(mode==='host-unavailable'&&turn===1)","if(context.technicalEvidence){finish({candidateH:context.candidate.H,report:'Reopened exact original explanation'});return;}if(mode==='host-unavailable'&&turn===1)"));
+  const request=LiveProcess.prototype.request;
+  t.mock.method(LiveProcess.prototype,'request',function(this:LiveProcess,method:string,params:unknown,ms?:number,before?:Parameters<LiveProcess['request']>[3],gate?:Parameters<LiveProcess['request']>[4]){
+    const timeout=method==='account/rateLimits/read'&&this.directory.startsWith(f.root+'/')?120:ms;
+    return request.call(this,method,params,timeout,before,gate);
+  });
+  const workflow={revision:(await readCodingWorkflowSource()).identity.revision};
+  const draft={...openingDraft('delivered'),version:1},H='e'.repeat(40),B='b'.repeat(40);
+  let work=draft;
+  Object.assign(f.work,{explanations:new Map(),executor:async()=>config,implementationState:async()=>{
+    const candidate={kind:'local-git',repository:'local/project-repair',pr:null,H,B,target:'project-base'};
+    const report={id:work.requestId,requestId:work.requestId,status:'completed',candidate,H0:B,H1:H,diff:'Fixed test diff',tests:{passed:true}};
+    return {reports:[report],requests:[{id:report.id,status:report.status,H1:H,workflow,phase:'returned'}]};
+  }});
+  const drain=()=>Promise.all([...f.work.explanations.values()].map((j:any)=>j.promise));
+  t.after(drain);
+  let starts=0;
+  const count=async()=>(await readFile(native.trace,'utf8')).split('\n').filter(line=>line&&JSON.parse(line).kind==='model-input').length;
+  for(const position of [1,2]){
+    work={...draft,id:randomUUID(),requestId:randomUUID()};
+    f.store.create(scope,{...work,delivery:{H,previous:null,branch:'fixture-result',workspace:f.root,status:'received',problem:null}});
+    const path=f.work.explanationDirectory(work,H,null),capture=join(path,'native');
+    await mkdir(join(path,'..'),{recursive:true,mode:0o700});
+    await writeFile(missing,String(position));
+    assert.equal((await f.work.explain(scope,work.id,{H})).state,'registered');
+    await drain();await rm(missing);
+    const req=await readFile(join(path,'request.json')),wire=await readFile(join(capture,'stdin.ndjson'),'utf8');
+    const last=JSON.parse(wire.trim().split('\n').at(-1)!);
+    assert.equal(last.method,'account/rateLimits/read');
+    assert.doesNotMatch(wire,/"method":"turn\/start"/);
+    const replies=(await readFile(join(capture,'stdout.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+    assert.equal(replies.some(reply=>reply.id===last.id),false);
+    assert.equal(JSON.parse(await readFile(join(capture,'exit.json'),'utf8')).code,0);
+    const read=()=>f.work.readExplanation(work,H,null);
+    assert.equal((await read()).state,'ready_to_retry');
+    assert.equal((await read()).reason,'executor_rpc_timeout');
+    const exit=join(capture,'exit.json'),intent=join(capture,'turn-1-intent.json');
+    await rename(exit,exit+'.fixture');
+    try{assert.equal((await f.work.explain(scope,work.id,{H})).state,'pending_or_unknown');}
+    finally{await rename(exit+'.fixture',exit);}
+    await writeFile(intent,'{}');
+    try{assert.equal((await f.work.explain(scope,work.id,{H})).state,'pending_or_unknown');}
+    finally{await rm(intent);}
+    assert.equal(await count(),starts);
+    const d=f.store.get(scope,work.id);
+    const stopped=f.store.save(scope,{...d,stopRequested:true},d.revision);
+    await assert.rejects(f.work.explain(scope,work.id,{H}),/project_delivery_explanation_candidate_changed/);
+    f.store.save(scope,{...stopped,stopRequested:false},stopped.revision);
+    assert.equal((await f.work.explain(scope,work.id,{H})).state,'registered');
+    await drain();
+    assert.equal(await count(),++starts);
+    assert.deepEqual((await read()).unsentNativeFailures,['executor_rpc_timeout']);
+    assert.deepEqual(await readFile(join(path,'request.json')),req);
+    assert.equal(await readFile(join(capture,'stdin.ndjson'),'utf8'),wire);
+    assert.equal((await f.work.explain(scope,work.id,{H})).state,'returned');
+    assert.equal(await count(),starts);
+  }
+});
+
+test('an explanation material refusal is saved for cold read without starting native execution',async t=>{
+  const f=await openingFixture(t),repo=await repository(t),draft={...openingDraft('delivered'),version:1};
+  const body='large exact line inserted for a bounded Git fixture\n'.repeat(96000);
+  await writeFile(join(repo.source,'big.txt'),body);
+  await git(repo.source,['add','--','big.txt']);
+  await git(repo.source,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','add above-cap Git input']);
+  const H=await git(repo.source,['rev-parse','HEAD']),B=repo.H,diff=await gitReadOnly(repo.source,['diff','--no-ext-diff',B,H,'--']);
+  const candidate={kind:'local-git',repository:'local/project-repair',pr:null,H,B,target:'project-base'};
+  assert.ok(Buffer.byteLength(diff)>4*1024*1024);
+  f.store.create(scope,{...draft,delivery:{H,previous:null,branch:'fixture-result',workspace:repo.source,status:'received',problem:null}});
+  const workflow={revision:(await readCodingWorkflowSource()).identity.revision},report={id:draft.requestId,requestId:draft.requestId,status:'completed',candidate,H0:B,H1:H,diff,tests:{passed:true}};
+  Object.assign(f.work,{explanations:new Map(),executor:async()=>({codexExecutable:'/fixture/no-native-explanation-should-launch'}),
+    implementationState:async()=>({reports:[report],requests:[{id:report.id,status:report.status,H1:H,workflow,phase:'returned'}]})});
+  const directory=f.work.explanationDirectory(draft,H,null);
+  await mkdir(join(directory,'..'),{recursive:true,mode:0o700});
+  const result=await f.work.explain(scope,draft.id,{H});
+  assert.equal(result.state,'material_limit');
+  assert.equal(result.reason,'project_delivery_explanation_material_limit');
+  assert.ok(result.requestBytes>4*1024*1024);
+  const cold=()=>readProjectExplanation(directory,draft.id,H,{issue:draft.issue,B,target:candidate.target});
+  assert.deepEqual(await cold(),result);
+  assert.deepEqual(await f.work.explain(scope,draft.id,{H}),result);
+  assert.deepEqual(await readdir(directory),['material-limit.json']);
+  assert.equal(f.work.explanations.size,0);
 });
 
 test('a captured combination explanation keeps its local candidate and reads back under the scoped project Issue',async t=>{

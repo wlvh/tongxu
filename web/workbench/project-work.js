@@ -16,6 +16,11 @@ function projectExplanationRetry(explanation){
   const reason=explanation.reason;
   return el('p','上次解读已核实未发出模型输入。'+(reason&&reason!=='native_input_not_started'?' 原失败记录 '+reason:''),'small');
 }
+function projectExplanationStatus(explanation,shared=false){
+  if(explanation.state==='material_limit')return el('p','完整解读材料超过本机输入上限。本次发出 0 条模型输入。原错误 '+explanation.reason,'small');
+  if(explanation.state==='running')return el('p',shared?'正在解读共同成果。':'正在生成此候选的交付解读。','small');
+  return el('p',shared?'原解读结果待核。':'原交付解读请求已保留，完整结果待核。','small');
+}
 async function loadProjectWorks(detail=false){
   const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;
   if(!d)return;
@@ -191,7 +196,7 @@ function renderProjectWork(){
       }
       const explanation=result.explanation;
       if(explanation?.state==='returned')shared.append(el('div',explanation.report,'chat-text'));
-      else if(explanation&&explanation.state!=='ready_to_retry')shared.append(el('p',explanation.state==='running'?'正在解读共同成果。':'原解读结果待核。','small'));
+      else if(explanation&&explanation.state!=='ready_to_retry')shared.append(projectExplanationStatus(explanation,true));
       else if(!item.stopRequested){
         if(explanation)shared.append(projectExplanationRetry(explanation));
         const explain=el('button',explanation?'接续共同成果解读':'解读共同成果','outline');explain.disabled=d.pending;
@@ -452,7 +457,7 @@ function renderProjectWork(){
         }
         panel.append(el('div',explanation.report,'chat-text'));section.append(panel);
       }
-      else if(explanation&&explanation.state!=='ready_to_retry')section.append(el('p',explanation.state==='running'?'正在生成此候选的交付解读。':'原交付解读请求已保留，完整结果待核。','small'));
+      else if(explanation&&explanation.state!=='ready_to_retry')section.append(projectExplanationStatus(explanation));
       else if(currentDelivery&&!item.stopRequested){
         if(explanation)section.append(projectExplanationRetry(explanation));
         const explain=el('button',explanation?'接续交付解读':'生成交付解读','outline');explain.disabled=d.pending||active;

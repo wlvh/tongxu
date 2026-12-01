@@ -6,7 +6,7 @@ import {hasIssueAcceptancePlan,issueRevisionInput,recordedIssueReviewMaterial,re
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {currentWorkIssue,issueFactAppendix,matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
-import {readProjectExplanation,runProjectExplanation} from './project-delivery-explanation.js';
+import {readProjectExplanation,registerProjectExplanation,executeProjectExplanation} from './project-delivery-explanation.js';
 import {projectModelTestResult,projectTestPlan} from './project-repair.js';
 import {integrationOriginals,previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
 import {readReviewedSupplement,type SharedSupplementDecision,type SupplementReviewInput} from './project-supplement-review.js';
@@ -2017,12 +2017,16 @@ export class ProjectWork{
         adoptedRequirements:report.originalValidationFailure?{originalFailedTests:report.originalValidationFailure.tests}:null,
         ...(originalFailures.length?{originalValidationFailures:originalFailures}:{}),
         recordedActions:d.events,formalReview:'no formal review evidence in this explanation input',publication:'no publication evidence in this explanation input',userAcceptance:'no user acceptance evidence in this explanation input'}};
-    if(integration||clarification||direct||issueVersion)await check();
     if(this.explanations.has(path))return {state:'running',H};
     allowed();this.explanations.set(path,job);
-    job.promise=(async()=>runProjectExplanation(path,material,await this.executor(),check,allowed,session=>{job.session=session;}))()
-      .catch(()=>{/* The registered capture remains readable or explicitly unknown. */}).finally(()=>this.explanations.delete(path));
-    return {state:'registered',H};
+    try{
+      await check();
+      const config=await this.executor(),registered=await registerProjectExplanation(path,material,allowed,clarification);
+      if('state' in registered){this.explanations.delete(path);return registered;}
+      job.promise=executeProjectExplanation(registered,config,check,allowed,session=>{job.session=session;})
+        .catch(()=>{/* The registered capture remains readable or explicitly unknown. */}).finally(()=>this.explanations.delete(path));
+      return {state:'registered',H};
+    }catch(error){this.explanations.delete(path);throw error;}
   }
   async receive(scope:ProjectChatScope,id:string,expected?:{H:string;requestId:string}){
     const draft=this.store.get(scope,id);

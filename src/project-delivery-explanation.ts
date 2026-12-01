@@ -4,7 +4,7 @@ import {readdir} from 'node:fs/promises';
 import {canonical} from './comparison.js';
 import {shaPattern,validBranchRef} from './contract.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
-import {BoundedCodexSession,deliveryExplanationSchema,deliveryExplanationOutputSchema,readRepairSession} from './repair-native.js';
+import {BoundedCodexSession,deliveryExplanationSchema,deliveryExplanationOutputSchema,nativeCaptureFileLimit,readRepairSession} from './repair-native.js';
 import {exists,projectRepairRepository,regular} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {writeFixed} from './project-work-runtime.js';
@@ -22,6 +22,12 @@ type Material={
 type ExplanationTarget={issue:Pick<Material['issue'],'number'|'url'|'bodySha256'>;B?:string;target?:string;
   criteria?:WorkIntegrationCriteria;directCriteria?:WorkIntegrationCriteria;shared?:unknown};
 type ExplanationRequest={material:Material;prompt:CodingWorkflowPrompt;boundOutput?:true};
+const requestLimit=4*1024*1024;
+// The encoded input is recorded in the wire, expected requests and inputs.
+const encodedInputLimit=6*1024*1024;
+const materialLimitReason='project_delivery_explanation_material_limit';
+type MaterialLimit={state:'material_limit';H:string;reason:typeof materialLimitReason;requestBytes:number;inputBytes:number};
+type ExplanationAttempt={directory:string;capture:string;attempt:number;request:ExplanationRequest;bytes:string;assertUnsent:()=>void};
 
 function explanationRequest(material:Material,boundOutput?:true){
   return {input:canonical(boundOutput?{...material,candidateH:material.candidate.H}:material),
@@ -42,6 +48,7 @@ async function failedBeforeLaunch(directory:string,requestSha256:string,attempt:
 }
 
 const handshake=['initialize','initialized','account/read','config/read','account/rateLimits/read','thread/start','account/rateLimits/read'];
+
 const notifications=new Set(['thread/started','thread/status/changed','account/updated','account/rateLimits/updated','remoteControl/status/changed']);
 
 // The first usage call can fail before a thread binding exists. Reuse only
@@ -81,7 +88,8 @@ function endedBeforeInput(root:string,directory:string,requestSha256:string,atte
      sent.length<expected.length-1||canonical(sent)!==canonical(expected.slice(0,sent.length)))throw invalid();
   const ids=new Set(sent.filter(row=>Number.isSafeInteger(row.id)).map(row=>row.id));
   const replies=received.filter(row=>row&&Object.hasOwn(row,'id'));
-  if(replies.length!==ids.size||new Set(replies.map(row=>row.id)).size!==ids.size||
+  const answered=new Set(replies.map(row=>row.id));
+  if(answered.size!==replies.length||
      replies.some(row=>!ids.has(row.id)||'method' in row||Object.hasOwn(row,'result')===Object.hasOwn(row,'error'))||
      received.some(row=>!row||!Object.hasOwn(row,'id')&&!notifications.has(row.method)))throw invalid();
   const start=sent.find(row=>row.method==='thread/start'),thread=files['thread.json']?json('thread.json'):null;
@@ -107,6 +115,10 @@ function endedBeforeInput(root:string,directory:string,requestSha256:string,atte
     if(!safeFailure(original.reason)||bytes!==canonical({requestSha256,attempt,reason:original.reason}))throw invalid();
     reason=original.reason;
   }
+  const missing=[...ids].filter(id=>!answered.has(id)),last=sent.at(-1);
+  const metadata:Record<string,unknown>={'account/read':{refreshToken:false},'config/read':{includeLayers:false,cwd:workspace},'account/rateLimits/read':{}};
+  if(missing.length&&!(missing.length===1&&last?.id===missing[0]&&Object.hasOwn(metadata,last.method)&&
+      canonical(last.params)===canonical(metadata[last.method])&&sent.length===expected.length&&reason==='executor_rpc_timeout'))throw invalid();
   return {files,reason};
 }
 
@@ -136,10 +148,26 @@ async function explanationAttempt(root:string,requestSha256:string,request:Expla
   throw new Error('project_delivery_explanation_capture_changed');
 }
 
+async function readMaterialLimit(directory:string,work:string,H:string,expected?:ExplanationTarget,clarification?:string):Promise<MaterialLimit|null>{
+  const path=join(directory,'material-limit.json');
+  if(!await exists(path))return null;
+  const bytes=await regular(path,16*1024),record=JSON.parse(bytes.toString()),{candidate,issue,result}=record;
+  if((await readdir(directory)).some(name=>name!=='material-limit.json')||bytes.toString()!==canonical(record)||
+     record.work!==work||candidate?.H!==H||record.clarification!==(clarification??null)||
+     result?.state!=='material_limit'||result.H!==H||result.reason!==materialLimitReason||
+     !Number.isSafeInteger(result.requestBytes)||!Number.isSafeInteger(result.inputBytes)||
+     result.requestBytes<1||result.inputBytes<1||result.requestBytes<=requestLimit&&result.inputBytes<=encodedInputLimit||
+     expected&&(issue?.number!==expected.issue.number||issue.url!==expected.issue.url||issue.bodySha256!==expected.issue.bodySha256||
+        expected.B!==undefined&&candidate.B!==expected.B||expected.target!==undefined&&candidate.target!==expected.target))
+    throw new Error('project_delivery_explanation_capture_changed');
+  return result;
+}
+
 export async function readProjectExplanation(directory:string,work:string,H:string,expected?:ExplanationTarget,legacy=false,clarification?:string){
   if(!await exists(directory))return null;
   try{
-    const bytes=await regular(join(directory,'request.json'),1024*1024);
+    if(!legacy){const limited=await readMaterialLimit(directory,work,H,expected,clarification);if(limited)return limited;}
+    const bytes=await regular(join(directory,'request.json'),requestLimit);
     const request=JSON.parse(bytes.toString());
     const {material,prompt}=request,candidate=material.candidate;
     if(material.work!==work||candidate.H!==H||prompt.use!=='delivery_explanation')
@@ -186,9 +214,9 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
     if(attempt.reason&&!legacy)return {state:'ready_to_retry' as const,H,reason:attempt.reason,failedAttempts:attempt.number};
     const {input,schema}=explanationRequest(request.material,request.boundOutput),native=join(attempt.directory,'native');
     const parsed=await readRepairSession(native);
-    const inputs=JSON.parse((await regular(join(native,'inputs.json'),1024*1024)).toString());
+    const inputs=JSON.parse((await regular(join(native,'inputs.json'),nativeCaptureFileLimit)).toString());
     const outcome=JSON.parse(parsed.turns[0]?.final?.text??'null');
-    const wire=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
+    const wire=(await regular(join(native,'stdin.ndjson'),nativeCaptureFileLimit)).toString().trim().split('\n').map(line=>JSON.parse(line));
     const sent=wire.filter(line=>line.method==='turn/start');
     if(sent.length!==1||canonical(sent[0].params.input)!==canonical([{type:'text',text:input}])||
       canonical(sent[0].params.outputSchema)!==canonical(schema)||
@@ -206,15 +234,14 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
   }
 }
 
-export async function runProjectExplanation(directory:string,material:Material,config:RepairConfig,check:()=>Promise<void>,allowed:()=>void,onSession:(s:BoundedCodexSession)=>void){
-  const source=await readCodingWorkflowRevision(material.workflowRevision),prompt=source.prompt('delivery_explanation'),candidate=material.candidate;
+/** Admit and reserve exact originals before the workbench reports registration. */
+export async function registerProjectExplanation(directory:string,material:Material,allowed:()=>void,clarification?:string):Promise<ExplanationAttempt|MaterialLimit>{
+  const source=await readCodingWorkflowRevision(material.workflowRevision),prompt=source.prompt('delivery_explanation');
   if(prompt.revision!==material.workflowRevision)throw new Error('project_delivery_explanation_workflow_unavailable');
-  let request={material,prompt,boundOutput:true as const},bytes=canonical(request);
-  if(Buffer.byteLength(bytes)>512*1024)throw new Error('project_delivery_explanation_material_limit');
-  await check();
+  let request:ExplanationRequest={material,prompt,boundOutput:true},bytes=canonical(request);
   let attempt=1,capture=directory,assertUnsent=()=>{};
   if(await exists(directory)){
-    const saved=(await regular(join(directory,'request.json'),512*1024)).toString(),original=JSON.parse(saved);
+    const saved=(await regular(join(directory,'request.json'),requestLimit)).toString(),original=JSON.parse(saved);
     const stable=({technicalEvidence,...binding}:Material)=>{
       const {recordedActions:_events,...evidence}=technicalEvidence as Record<string,unknown>;
       return {...binding,technicalEvidence:evidence};
@@ -226,10 +253,25 @@ export async function runProjectExplanation(directory:string,material:Material,c
     attempt=previous.number+1;capture=join(directory,'retry-'+attempt);request=original;bytes=saved;
     assertUnsent=previous.assertCurrent;
   }
-  // Exclusive directory creation claims only this positively unsent attempt.
-  // A controller death or missing receipt leaves the current attempt unknown.
+  const requestBytes=Buffer.byteLength(bytes),inputBytes=Buffer.byteLength(JSON.stringify(explanationRequest(request.material,request.boundOutput).input));
+  allowed();assertUnsent();
+  if(requestBytes>requestLimit||inputBytes>encodedInputLimit){
+    if(attempt!==1)throw new Error(materialLimitReason);
+    const {candidate,issue,work}=material,result:MaterialLimit={state:'material_limit',H:candidate.H,reason:materialLimitReason,requestBytes,inputBytes};
+    await privateDirectory(directory,true);
+    await writeFixed(join(directory,'material-limit.json'),canonical({work,candidate,
+      issue:{number:issue.number,url:issue.url,bodySha256:issue.bodySha256},clarification:clarification??null,result}));
+    return result;
+  }
+  // Exclusive creation reserves one positively unsent attempt. If the
+  // controller dies before recording its outcome, the attempt stays unknown.
   await privateDirectory(capture,true);
   if(attempt===1)await writeFixed(join(directory,'request.json'),bytes);
+  return {directory,capture,attempt,request,bytes,assertUnsent};
+}
+
+export async function executeProjectExplanation(registered:ExplanationAttempt,config:RepairConfig,check:()=>Promise<void>,allowed:()=>void,onSession:(s:BoundedCodexSession)=>void){
+  const {directory,capture,attempt,request,bytes,assertUnsent}=registered,{prompt,material:{candidate}}=request;
   const requestSha256=hash(bytes),{input,schema}=explanationRequest(request.material,request.boundOutput);
   let launching=false,session:BoundedCodexSession;
   try{
@@ -255,4 +297,11 @@ export async function runProjectExplanation(directory:string,material:Material,c
   onSession(session);
   try{await session.turn(input,candidate,schema);}
   finally{await session.close();}
+}
+
+export async function runProjectExplanation(directory:string,material:Material,config:RepairConfig,check:()=>Promise<void>,allowed:()=>void,onSession:(s:BoundedCodexSession)=>void){
+  await check();
+  const registered=await registerProjectExplanation(directory,material,allowed);
+  if('state' in registered)throw new Error(registered.reason);
+  return executeProjectExplanation(registered,config,check,allowed,onSession);
 }
