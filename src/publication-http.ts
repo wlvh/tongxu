@@ -4,13 +4,15 @@ import { readFile, lstat, realpath } from 'node:fs/promises';
 import { join, isAbsolute, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hash, privateDirectory } from './snapshot.js';
-import { parseGh } from './transport.js';
+import { fixedComparePage, parseGh } from './transport.js';
+import { shaPattern } from './contract.js';
 import { save } from './live-process.js';
 import {publicationProcessIdentity,type PublicationProcessIdentity} from './publication-process.js';
 import {selectGhExecutable,assertGhExecutableUnchanged,type GhExecutableSelection} from './gh-executable.js';
 
 export type HttpReply = { status: number; value: any; directory: string; body: Buffer; headers:Record<string,string> };
 export type DispatchHooks = { intent(directory: string): void; started(pid: number,identity:PublicationProcessIdentity|null): void; dispatch?(directory:string,effect:()=>void):void };
+type ReadonlySourceScope = { issues: number[] } & ({ collection: false } | { collection: true; base: string });
 export async function ordinaryFile(path: string, limit: number): Promise<Buffer> {
   if (!isAbsolute(path) || resolve(path) !== path || await realpath(path) !== path) throw new Error('publication_path_not_canonical');
   const s = await lstat(path); if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1 || s.size > limit) throw new Error('publication_file_invalid');
@@ -42,13 +44,14 @@ export function candidateSourceInput(repository:string,pr:number,issue:number,ta
 export class PublicationHttp {
   private selected?:GhExecutableSelection;
   get executableSelection(){return this.selected?{...this.selected}:undefined;}
-  constructor(readonly directory: string, private executable: string, private executableHash: string, private repository: string, private pr: number, private H: string, private target: string, private readOnly = false, private existingGitHubAuth = true,private sourceScope?:{issues:number[];collection:boolean}) {if(sourceScope&&(!readOnly||!Array.isArray(sourceScope.issues)||sourceScope.issues.length>32||sourceScope.issues.some(n=>!Number.isSafeInteger(n)||n<1)||typeof sourceScope.collection!=='boolean'))throw new Error('readonly_source_scope_invalid');}
+  constructor(readonly directory: string, private executable: string, private executableHash: string, private repository: string, private pr: number, private H: string, private target: string, private readOnly = false, private existingGitHubAuth = true,private sourceScope?:ReadonlySourceScope) {if(sourceScope&&(!readOnly||!Array.isArray(sourceScope.issues)||sourceScope.issues.length>32||sourceScope.issues.some(n=>!Number.isSafeInteger(n)||n<1)||typeof sourceScope.collection!=='boolean'||sourceScope.collection&&(!shaPattern.test(sourceScope.base)||!shaPattern.test(H))))throw new Error('readonly_source_scope_invalid');}
   private allowed(method: string, endpoint: string) {
     if(this.readOnly&&method!=='GET')throw new Error('readonly_source_mutation_denied');
     const repo = `repos/${this.repository}`, fixed = ['user', repo, `${repo}/pulls/${this.pr}`, `${repo}/git/ref/heads/${encodeURIComponent(this.target)}`];
     if (method === 'GET' && (fixed.includes(endpoint) || new RegExp(`^${repo.replaceAll('.', '\\.')}\/(?:issues\/${this.pr}\/comments|commits\/${this.H}\/statuses)\\?per_page=100&page=(?:[1-9]|10)$`).test(endpoint) || new RegExp(`^${repo.replaceAll('.', '\\.')}\/issues\/comments\/[1-9][0-9]*$`).test(endpoint))) return;
     if(this.readOnly&&method==='GET'&&(new RegExp(`^${repo.replaceAll('.', '\\.')}\/pulls\/${this.pr}\/(?:reviews|comments)\\?per_page=100&page=(?:[1-9]|10)$`).test(endpoint)||new RegExp(`^${repo.replaceAll('.', '\\.')}\/commits\/${this.H}\/check-runs\\?filter=latest&per_page=100&page=(?:[1-9]|10)$`).test(endpoint)))return;
     if(this.readOnly&&method==='GET'&&this.sourceScope){
+      if (this.sourceScope.collection && endpoint.startsWith(`${repo}/compare/${this.sourceScope.base}...${this.H}?`) && fixedComparePage(endpoint)) return;
       if(this.sourceScope.issues.some(n=>endpoint===`${repo}/issues/${n}`||new RegExp(`^${repo.replaceAll('.', '\\.')}\/issues\/${n}\/comments\\?per_page=100&page=(?:[1-9]|10)$`).test(endpoint)))return;
       if(this.sourceScope.collection&&(new RegExp(`^${repo.replaceAll('.', '\\.')}\/pulls\/${this.pr}\/(?:files|commits)\\?per_page=100&page=(?:[1-9]|[1-9][0-9]|100)$`).test(endpoint)||endpoint===`${repo}/issues/${this.pr}`))return;
     }

@@ -77,7 +77,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
       throw new Error('formal_original_next_collection_incomplete_or_changed');
     const httpRoot=join(root,'collection-http');
     await privateDirectory(httpRoot,!await exists(httpRoot));
-    const http=new PublicationHttp(httpRoot,profile.ghExecutable,profile.ghSha256,c.repository,c.pr,c.H,c.target,true,profile.executionKind==='github',{issues:[entry.issue.number],collection:true});
+    const http=new PublicationHttp(httpRoot,profile.ghExecutable,profile.ghSha256,c.repository,c.pr,c.H,c.target,true,profile.executionKind==='github',{issues:[entry.issue.number],collection:true,base:c.B});
     const exit=await collect(s,{get:async endpoint=>{(await checkLive()).assertCurrent();const r=await http.request('GET',endpoint);return {status:r.status,body:r.body.toString(),headers:r.headers,provenance:'gh-http-body'};}},candidate=>readFixedObjects(candidate,fix.workspace));
     if(exit!==0)throw new Error('formal_next_collection_incomplete');
    }finally{await s.close();}

@@ -8,8 +8,12 @@ import type { Response, Transport } from './contract.js';
 import { validBranchRef } from './contract.js';
 
 const exec = promisify(execFile);
+export function fixedComparePage(path: string): boolean {
+  return /^repos\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/compare\/[0-9a-f]{40}\.\.\.[0-9a-f]{40}\?per_page=100&page=(?:[1-9]|[1-9][0-9]|100)$/.test(path);
+}
 // No arbitrary URL, mutation, GraphQL, account or credential endpoint can cross this boundary.
 export function assertEndpoint(path: string): void {
+  if (fixedComparePage(path)) return;
   const ref = /^repos\/[A-Za-z0-9][A-Za-z0-9_.-]*\/[A-Za-z0-9][A-Za-z0-9_.-]*\/git\/ref\/heads\/([^/?#]+)$/.exec(path);
   if (ref) {
     try { const name = decodeURIComponent(ref[1]!); if (validBranchRef(name) && encodeURIComponent(name) === ref[1]) return; } catch { /* invalid encoding stays denied */ }

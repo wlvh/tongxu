@@ -2,12 +2,14 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { emptyCoverage, now, shaPattern, validBranchRef } from './contract.js';
-import type { Candidate, Coverage, GitReader, Response, Round, Source, Transport } from './contract.js';
+import type { Candidate, GitReader, Response, Round, Source, Transport } from './contract.js';
 import { Snapshot, hash } from './snapshot.js';
 import { readGit } from './git.js';
 import { renderHandoff, renderSummary } from './handoff.js';
 
 type RecordValue = Record<string, any>;
+const pageSize = 100;
+const pullCommitCap = 250;
 class Gap extends Error {}
 const errorCode = (e: unknown) => e instanceof Error && /^[a-z0-9_]+$/.test(e.message) ? e.message : 'request_or_local_operation_failed';
 function object(value: unknown): RecordValue {
@@ -30,6 +32,25 @@ function source(item: RecordValue, id: string, artifact: string): Source {
   return { id, body, bodyHash: hash(body), url: typeof item.html_url === 'string' ? item.html_url : null, account: typeof item.user?.login === 'string' ? item.user.login : null, createdAt: typeof item.created_at === 'string' ? item.created_at : null, updatedAt: typeof item.updated_at === 'string' ? item.updated_at : null, replyTo: item.in_reply_to_id ?? null, artifact };
 }
 function count(value: unknown): number | undefined { return Number.isSafeInteger(value) && Number(value) >= 0 ? Number(value) : undefined; }
+
+function fixedCommitComparison(candidate: Candidate, total: number) {
+  const { repository, B, H, mergeBase } = candidate;
+  const endpoint = `repos/${repository}/compare/${B}...${H}`;
+  const url = `https://api.github.com/${endpoint}`.toLowerCase();
+  const ahead = mergeBase === B;
+  let behind: number | undefined;
+  return { endpoint, total, readPage(value: unknown) {
+    const data = object(value), pageBehind = count(data.behind_by);
+    if (typeof data.url !== 'string' || data.url.toLowerCase() !== url || data.base_commit?.sha !== B ||
+        data.merge_base_commit?.sha !== mergeBase || data.total_commits !== total || data.ahead_by !== total ||
+        data.status !== (ahead ? 'ahead' : 'diverged') || pageBehind === undefined || (pageBehind === 0) !== ahead ||
+        (behind !== undefined && behind !== pageBehind)) throw new Gap('compare_commit_metadata_mismatch');
+    behind = pageBehind;
+    return data.commits;
+  } };
+}
+
+type ListOptions = { expected?: number; platformCap?: number; comparison?: ReturnType<typeof fixedCommitComparison> };
 
 export async function collect(snapshot: Snapshot, transport: Transport, gitReader: GitReader = readGit): Promise<number> {
   const m = snapshot.manifest;
@@ -77,50 +98,71 @@ export async function collect(snapshot: Snapshot, transport: Transport, gitReade
     } catch (e) { c.errors.push(errorCode(e)); c.termination = 'failed'; gap(`${key}_incomplete`); return null; }
     finally { await snapshot.save(); }
   };
-  const list = async (endpoint: string, key: string, kind: string, expected?: number, platformCap?: number): Promise<RecordValue[]> => {
+  const checkPageLink = (href: string, endpoint: string, page: number) => {
+    const url = new URL(href);
+    const numericPath = repositoryId === undefined ? null : `/repositories/${repositoryId}${endpoint.slice(prefix.length)}`;
+    if (url.origin !== 'https://api.github.com' || url.username || url.password || url.hash ||
+        (url.pathname !== `/${endpoint}` && url.pathname !== numericPath) || url.searchParams.size !== 2 ||
+        url.searchParams.get('per_page') !== String(pageSize) || url.searchParams.get('page') !== String(page)) throw new Gap('invalid_next_page_link');
+  };
+  const list = async (endpoint: string, key: string, kind: string, { expected, platformCap, comparison }: ListOptions = {}) => {
     const c = coverage(key);
-    const items = new Map<string, { item: RecordValue; digest: string }>();
+    const items = new Map<string, { item: RecordValue; digest: string; artifact: string }>();
+    let fullPrecedingPages = true, endedAtCap = false;
     try {
       for (let page = 1; page <= 100; page++) {
         c.nextPage = page;
-        const result = await request(`${endpoint}?per_page=100&page=${page}`, key, page);
-        if (!Array.isArray(result.data) || result.data.length > 100) throw new Gap('invalid_list_response');
-        for (const value of result.data) {
+        const result = await request(`${endpoint}?per_page=${pageSize}&page=${page}`, key, page);
+        const records = comparison ? comparison.readPage(result.data) : result.data;
+        if (!Array.isArray(records) || records.length > pageSize) throw new Gap('invalid_list_response');
+        if (comparison && records.length !== Math.min(pageSize, comparison.total - (page - 1) * pageSize))
+          throw new Gap('compare_commit_page_count_mismatch');
+        for (const value of records) {
           const item = object(value);
           const id = recordId(item, kind);
           const digest = hash(JSON.stringify(item));
           const previous = items.get(id);
           // Even identical overlap may hide a shifted page. Do not silently deduplicate into complete.
           if (previous) throw new Gap(previous.digest === digest ? 'pagination_overlap' : 'record_changed_during_collection');
-          items.set(id, { item, digest });
-          round.sources.push(source(item, `${kind}:${id}`, result.path));
+          items.set(id, { item, digest, artifact: result.path });
+          if (!comparison) round.sources.push(source(item, `${kind}:${id}`, result.path));
         }
         c.pages++; c.records = items.size; c.ids = [...items.keys()]; c.state = 'partial';
         const link = result.response.headers.link;
-        const next = link && /<([^>]+)>;\s*rel="next"/.exec(link)?.[1];
-        if (next) {
-          const url = new URL(next);
-          const numericPath = repositoryId === undefined ? null : `/repositories/${repositoryId}${endpoint.slice(prefix.length)}`;
-          if (url.origin !== 'https://api.github.com' || url.username || url.password || url.hash ||
-              (url.pathname !== `/${endpoint}` && url.pathname !== numericPath) || url.searchParams.size !== 2 ||
-              url.searchParams.get('per_page') !== '100' || url.searchParams.get('page') !== String(page + 1)) throw new Gap('invalid_next_page_link');
+        let next = link && /<([^>]+)>;\s*rel="next"/.exec(link)?.[1];
+        if (comparison && link !== undefined) {
+          const pages: Record<string, number> = { first: 1, prev: page - 1, next: page + 1, last: Math.ceil(comparison.total / pageSize) };
+          const relations = new Set<string>();
+          for (const part of link.split(',')) {
+            const match = /^\s*<([^>]+)>\s*;\s*rel="(first|prev|next|last)"\s*$/.exec(part);
+            if (!match || relations.has(match[2]!) || pages[match[2]!]! < 1) throw new Gap('invalid_next_page_link');
+            checkPageLink(match[1]!, endpoint, pages[match[2]!]!);
+            relations.add(match[2]!);
+            if (match[2] === 'next') next = match[1];
+          }
+          if (Boolean(next) !== (items.size < comparison.total)) throw new Gap('compare_commit_pagination_mismatch');
+        } else if (next) {
+          checkPageLink(next, endpoint, page + 1);
         }
-        // A missing Link is not enough on relay; explicitly traverse until a short/empty page.
-        const ended = !next && result.data.length < 100;
+        // Relay supplies no headers. A comparison instead binds the exact
+        // total and each page length to the fixed Git range.
+        const ended = comparison ? items.size === comparison.total : !next && records.length < pageSize;
         if (ended) {
+          endedAtCap = fullPrecedingPages && items.size === platformCap;
           if (expected !== undefined && expected !== items.size) throw new Gap('count_mismatch');
           if (platformCap !== undefined && items.size >= platformCap) throw new Gap('platform_cap_reached');
-          Object.assign(c, { state: 'complete', nextPage: null, termination: result.data.length === 0 ? 'empty_page' : 'short_page' });
+          Object.assign(c, { state: 'complete', nextPage: null, termination: comparison ? 'comparison_total' : records.length === 0 ? 'empty_page' : 'short_page' });
           break;
         }
         if (platformCap !== undefined && items.size >= platformCap) throw new Gap('platform_cap_reached');
+        fullPrecedingPages &&= records.length === pageSize;
         c.nextPage = page + 1;
         await snapshot.save();
         if (page === 100) throw new Gap('page_limit_reached');
       }
     } catch (e) { c.state = c.pages > 0 ? 'partial' : 'unavailable'; c.errors.push(errorCode(e)); c.termination = 'failed'; gap(`${key}_incomplete`); }
     await snapshot.save();
-    return [...items.values()].map(v => v.item);
+    return { items, endedAtCap };
   };
 
   const target = async (ref: string, key: string) => {
@@ -152,28 +194,30 @@ export async function collect(snapshot: Snapshot, transport: Transport, gitReade
   await snapshot.save();
   const mandatoryCounts = ['comments', 'review_comments', 'commits', 'changed_files'];
   for (const key of mandatoryCounts) if (count(pr[key]) === undefined) gap(`pr_${key}_count_missing`);
-  await list(`${prefix}/issues/${m.pr}/comments`, 'pr_comments', 'issue-comment', count(pr.comments));
+  await list(`${prefix}/issues/${m.pr}/comments`, 'pr_comments', 'issue-comment', { expected: count(pr.comments) });
   await list(`${prefix}/pulls/${m.pr}/reviews`, 'reviews', 'review');
-  await list(`${prefix}/pulls/${m.pr}/comments`, 'review_comments', 'review-comment', count(pr.review_comments));
-  const commits = await list(`${prefix}/pulls/${m.pr}/commits`, 'commits', 'commits', count(pr.commits), 250);
-  const files = await list(`${prefix}/pulls/${m.pr}/files`, 'files', 'files', count(pr.changed_files), 3000);
+  await list(`${prefix}/pulls/${m.pr}/comments`, 'review_comments', 'review-comment', { expected: count(pr.review_comments) });
+  const expectedCommits = count(pr.commits);
+  const pullCommits = await list(`${prefix}/pulls/${m.pr}/commits`, 'commits', 'commits', { expected: expectedCommits, platformCap: pullCommitCap });
+  const atCommitCap = pullCommits.endedAtCap && expectedCommits !== undefined && expectedCommits >= pullCommitCap;
+  const files = await list(`${prefix}/pulls/${m.pr}/files`, 'files', 'files', { expected: count(pr.changed_files), platformCap: 3000 });
   if (!m.issues.length) round.coverage.linked_issues = { ...emptyCoverage(), state: 'not_requested', nextPage: null, termination: 'explicit_issues_only' };
   for (const issue of m.issues) {
     const key = `issue_${issue}`;
     const before = await single(`${prefix}/issues/${issue}`, key, `issue:${issue}`);
     if (before && count(before.comments) === undefined) gap(`${key}_comment_count_missing`);
-    await list(`${prefix}/issues/${issue}/comments`, `${key}_comments`, 'issue-comment', before ? count(before.comments) : undefined);
+    await list(`${prefix}/issues/${issue}/comments`, `${key}_comments`, 'issue-comment', { expected: before ? count(before.comments) : undefined });
     const after = await single(`${prefix}/issues/${issue}`, `${key}_verify`);
     if (before && after && (before.updated_at !== after.updated_at || before.body !== after.body || before.comments !== after.comments)) gap(`${key}_changed_during_collection`);
   }
   const gitCoverage = coverage('git');
   const gitDisagreements = () => [
-    ...(coverage('files').state === 'complete' && JSON.stringify(files.map(f => f.filename).sort()) !== JSON.stringify([...m.gitFiles].sort()) ? ['git_api_files_differ'] : []),
-    ...(coverage('commits').state === 'complete' && JSON.stringify(commits.map(c => c.sha).sort()) !== JSON.stringify([...m.gitCommits].sort()) ? ['git_api_commits_differ'] : [])
+    ...(coverage('files').state === 'complete' && JSON.stringify([...files.items.values()].map(({ item }) => item.filename).sort()) !== JSON.stringify([...m.gitFiles].sort()) ? ['git_api_files_differ'] : []),
+    ...(coverage('commits').state === 'complete' && JSON.stringify([...coverage('commits').ids].sort()) !== JSON.stringify([...m.gitCommits].sort()) ? ['git_api_commits_differ'] : [])
   ];
   try {
     // Old rounds may have saved a shallow inventory as complete despite a mismatch.
-    if (!m.gitComplete || gitDisagreements().length) {
+    if (atCommitCap || !m.gitComplete || gitDisagreements().length) {
       m.gitComplete = false;
       const result = await gitReader(m.candidate, join(snapshot.directory, `git-cache-${randomUUID()}`));
       m.candidate.mergeBase = result.mergeBase;
@@ -183,6 +227,27 @@ export async function collect(snapshot: Snapshot, transport: Transport, gitReade
       await snapshot.artifact(JSON.stringify({ H: m.candidate.H, B: m.candidate.B, mergeBase: result.mergeBase, files: result.files, commits: result.commits }), { kind: 'git_inventory', round: round.number, retrievedAt: now(), provenance: 'fixed_git_objects' }, 'git-json');
     }
     const disagreements = gitDisagreements();
+    if (atCommitCap) {
+      const gitIds = new Set(m.gitCommits);
+      if (gitIds.size !== expectedCommits || m.gitCommits.length !== expectedCommits || !gitIds.has(m.candidate.H) ||
+          [...pullCommits.items.keys()].some(sha => !gitIds.has(sha))) disagreements.push('git_api_commits_differ');
+      else {
+        const comparison = fixedCommitComparison(m.candidate, expectedCommits);
+        const compared = await list(comparison.endpoint, 'compare_commits', 'commits', { comparison });
+        const comparedCoverage = coverage('compare_commits');
+        if (comparedCoverage.state === 'complete') {
+          if ([...compared.items.keys()].some(sha => !gitIds.has(sha))) disagreements.push('git_api_commits_differ');
+          else {
+            round.coverage.pull_commits = coverage('commits');
+            round.coverage.commits = comparedCoverage;
+            delete round.coverage.compare_commits;
+            round.gaps = round.gaps.filter(code => code !== 'commits_incomplete');
+            for (const [sha, { item, artifact }] of compared.items)
+              if (!pullCommits.items.has(sha)) round.sources.push(source(item, `commits:${sha}`, artifact));
+          }
+        }
+      }
+    }
     m.gitComplete = !disagreements.length;
     Object.assign(gitCoverage, { state: m.gitComplete ? 'complete' : 'partial', pages: 1, records: m.gitFiles.length, ids: m.gitFiles, nextPage: null, termination: m.gitComplete ? 'fixed_objects' : 'fixed_objects_api_differ' });
     disagreements.forEach(gap);
