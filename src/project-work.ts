@@ -638,7 +638,7 @@ export class ProjectWork{
         const original=await recordedIssueReviewMaterial(directory),expected={...material,work};
         if(original.work===work&&original.repository===expected.repository&&original.head===expected.head&&canonical(original.issue)===canonical(expected.issue)){
           const matches=canonical(original)===canonical(expected);
-          const result=await readProjectIssueReview(directory,original,matches?bindApproval:undefined,expectedKind);
+          const result=await readProjectIssueReview(directory,original,matches?bindApproval:undefined,expectedKind,true);
           if(result?.state==='returned'){
             if(matches)return result;
             // Complete old captures remain readable as originals. Their input
@@ -660,7 +660,7 @@ export class ProjectWork{
     let proof:IssueReviewApproval|undefined;
     const capture=bindApproval?(approval:IssueReviewApproval)=>{proof=approval;}:undefined;
     const signingKind=bindApproval?(expectedKind??(await this.executor()).executionKind??'native_capture'):undefined;
-    const original=await readProjectIssueReview(path,material,capture,signingKind)??await this.legacyIssueReview(d,material,capture,signingKind);
+    const original=await readProjectIssueReview(path,material,capture,signingKind,true)??await this.legacyIssueReview(d,material,capture,signingKind);
     if(!original){
       for(const kind of ['fixture','native_capture'] as const)if(await exists(this.issueReviewPath(material,kind)))
         return {state:'pending_or_unknown' as const,issueBodySha256:material.issue.bodySha256};
@@ -673,7 +673,7 @@ export class ProjectWork{
     }
     // A different mode gets a new slot only after the original exchange has ended.
     proof=undefined;
-    const fresh=await readProjectIssueReview(this.issueReviewPath(material,kind),material,capture,kind);
+    const fresh=await readProjectIssueReview(this.issueReviewPath(material,kind),material,capture,kind,true);
     if(!fresh)return {...original,historicalApproval:original.approved,approved:false,requiredExecutionKind:kind};
     if(fresh.state==='returned'&&fresh.executionKind!==kind)throw new Error('project_issue_review_execution_kind_changed');
     if(proof)bindApproval?.(proof);
@@ -872,11 +872,11 @@ export class ProjectWork{
       const profile=workAuthorityProfile(this.config.owner,scope,d.issue.number);
       if(scope.account.id!==profile.ownerId||scope.account.id!==profile.executorId||!profile.sharedAccountApproval)
         throw new Error('project_work_owner_identity_not_configured');
-      const pending={directory:source.directory,previousBodySha256:d.issue.bodySha256,proposalSha256:proposal.bodySha256};
+      const reservation={directory:source.directory,previousBodySha256:d.issue.bodySha256,proposalSha256:proposal.bodySha256,inputSha256:proposal.inputSha256};
       const before=await read();
       if(before.body!==d.issue.body&&before.body!==proposal.body)throw new Error('project_issue_revision_remote_changed');
       admit();
-      this.store.reserveIssueRevision(scope,d,pending);
+      const pending=this.store.reserveIssueRevision(scope,d,reservation);
       try{
         await publishWorkIssueRevision(profile,source.directory,d.issue.body,proposal.body,async()=>(await read()).body,admit,
           effect=>this.store.dispatchIssueRevision(scope,d,pending,effect));
@@ -963,30 +963,35 @@ export class ProjectWork{
   }
   private async readPendingIssueRevision(scope:ProjectChatScope,draft:ProjectWorkDraft,live:Issue,pending:PendingIssueRevision){
     if(hash(live.body)!==pending.proposalSha256)throw new Error('project_issue_revision_publication_pending');
-    const expected=this.issueReviewMaterial(scope,draft);
-    if(!expected)throw new Error('project_issue_revision_original_changed');
-    const {work,head}=expected;
-    const review=pending.directory.slice(0,-'-revision'.length);
-    const reviewPrefix=join(this.config.root,'works',work,'issue-review-');
-    if(pending.directory!==review+'-revision'||!review.startsWith(reviewPrefix)||!isAuthorityDigest(review.slice(reviewPrefix.length)))
+    if(live.number!==draft.issue.number||live.url!==draft.issue.url||
+       draft.issue.githubIssue&&draft.issue.githubIssue.id!==live.githubIssue?.id||
+       draft.issue.bodySha256!==pending.previousBodySha256)
       throw new Error('project_issue_revision_original_changed');
-    const legacy=reviewPrefix+hash(canonical([draft.issue.bodySha256,head]));
+    const work=[draft.id,draft.issueReviewSourceWork,this.store.issueReviewOwner(scope,draft.issue.number)].filter(Boolean);
+    const review=pending.directory.slice(0,-'-revision'.length),head=draft.issue.defaultHead??draft.preparation?.H;
+    const originalWork=work.find(id=>{
+      const prefix=join(this.config.root,'works',id!,'issue-review-');
+      return review.startsWith(prefix)&&isAuthorityDigest(review.slice(prefix.length));
+    });
+    if(!originalWork||!head||pending.directory!==review+'-revision')
+      throw new Error('project_issue_revision_original_changed');
+    const legacy=join(this.config.root,'works',originalWork,'issue-review-'+hash(canonical([pending.previousBodySha256,head])));
     const intent=join(pending.directory,'publish-intent.json');
     if(await exists(intent))issueRevisionIntentKind((await regular(intent)).toString(),{
       repository:scope.repository.fullName,issue:live.number,previousBodySha256:pending.previousBodySha256,
       bodySha256:pending.proposalSha256,automaticResend:false
     });
     const material=await recordedIssueReviewMaterial(review);
-    if(review!==legacy&&(![this.issueReviewPath(expected),this.issueReviewPath(expected,'fixture'),this.issueReviewPath(expected,'native_capture')].includes(review)||
-       canonical(material)!==canonical(expected))||
-       material.work!==work||material.repository!==scope.repository.fullName||material.head!==head||
+    if(review!==legacy&&![this.issueReviewPath(material),this.issueReviewPath(material,'fixture'),this.issueReviewPath(material,'native_capture')].includes(review)||
+       material.work!==originalWork||material.repository!==scope.repository.fullName||material.head!==head||
        canonical(material.issue)!==canonical({number:draft.issue.number,body:draft.issue.body,bodySha256:pending.previousBodySha256,url:draft.issue.url}))
       throw new Error('project_issue_revision_original_changed');
-    const result=await readProjectIssueReview(review,material);
+    const result=await readProjectIssueReview(review,material,undefined,undefined,true);
     if(result?.state!=='returned')throw new Error('project_issue_revision_original_changed');
     const input=issueRevisionInput(material,result);
     const proposal=await readProjectIssueRevision(pending.directory,input);
-    if(proposal?.state!=='ready'||proposal.body!==live.body)throw new Error('project_issue_revision_original_changed');
+    if(proposal?.state!=='ready'||proposal.body!==live.body||pending.inputSha256!==undefined&&proposal.inputSha256!==pending.inputSha256)
+      throw new Error('project_issue_revision_original_changed');
     return input;
   }
   async settings(scope:ProjectChatScope,body:unknown){

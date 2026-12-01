@@ -136,7 +136,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const thirdBodyAfterStop=fault==='issue-revision-stop-third-body';
  const stopBeforePatch=fault==='issue-revision-stop'||thirdBodyAfterStop;
  const hiddenIssueBlockers=fault==='issue-revision-hidden-blockers';
- const issueRevisionCase=fault==='issue-revision'||hiddenIssueBlockers||fault==='issue-revision-legacy'||stopBeforePatch;
+ const linkedRevisionRecovery=fault==='issue-revision-linked-work'||fault==='issue-revision-linked-original-recovery';
+ const bothIssueRework=fault==='issue-revision-linked-work';
+ const carryIssueBlockers=hiddenIssueBlockers||bothIssueRework;
+ const retainedIssueFindings=bothIssueRework?3:2;
+ const issueRevisionCase=fault==='issue-revision'||linkedRevisionRecovery||carryIssueBlockers||fault==='issue-revision-legacy'||stopBeforePatch;
  const adoptedReview=adoptionBinding||registeredCase||projectReadonly||sharedCase||supplementRevision||issueRecovery||['workflow-default','workflow-same-issue','project-new-file','project-new-file-approval-first-send','project-new-file-approval-catalog','project-development','project-development-failure','preparation-large-file'].includes(fault!);
  let existingPlan=adoptedReview?'\n\n## 用户视角验收计划与关闭条件\n- Run the registered tool and verify the ordinary result.':'';
  const f=await implementationProject(t);if(fault==='literal-large'){const path=join(f.objects,'src/normalize.mjs'),text=await readFile(path,'utf8');await writeFile(path,text+'\n// padding\n// '+'合成UTF8不可变原文'.repeat(8500));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','synthetic large UTF8 source']);}if(fault==='validation-large'){for(const [path,bytes] of [['src/normalize.mjs',190000],['src/index.mjs',195000]] as Array<[string,number]>){const text=await readFile(join(f.objects,path),'utf8');await writeFile(join(f.objects,path),text+'\n// '+ 'x'.repeat(bytes-Buffer.byteLength(text)-4));}await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','large editable fixture']);}await git(f.objects,['remote','add','origin','https://github.com/'+projectRepository+'.git']);await writeFile(join(f.objects,'unselected-large.txt'),'private unused text '.repeat(fault?.startsWith('project-development')?5:20000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','real repository shape']);for(const name of ['policy-a.md','policy-b.md','policy-c.md'])await writeFile(join(f.objects,name),'Supporting fixed policy. '.repeat(fault==='validation-large'?1500:6000));await git(f.objects,['add','.']);await git(f.objects,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','bounded read-only policy materials']);
@@ -269,20 +273,20 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.ok(code.includes(stage));
    code=code.replace(stage,`if(context.material?.issue&&context.reviewedInputSha256){
      const revision=context.material.revision;
-     const hidden=${JSON.stringify(hiddenIssueBlockers)},prior=hidden?'PASS':'REWORK_REQUIRED';
+     const hidden=${JSON.stringify(hiddenIssueBlockers)},carry=${carryIssueBlockers},prior=hidden?'PASS':'REWORK_REQUIRED';
      if(revision&&(!revision.previousBody.includes('The original requirement')||revision.correctness.verdict!==prior||!revision.minimality.report||
-       hidden&&revision.unresolvedFindings?.length!==2))
+       carry&&revision.unresolvedFindings?.length!==${retainedIssueFindings}))
        throw Error('fixture_missing_original_issue_review');
      const blocked=!revision&&(!hidden||context.peer===null);
      finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,
        verdict:blocked?'REWORK_REQUIRED':'PASS',report:revision?'Exact I1 verified by OpenAI':'I0 lacks the blank-label fallback assertion',
        findings:blocked?[{id:'missing-fallback',priority:1,description:'Add the fallback to the acceptance plan',evidence:['I0 acceptance plan']},
-         ...(hidden?[{id:'saved-link',priority:1,description:'Verify the saved download link',evidence:['I0 acceptance plan']}]:[])]:[],
+         ...(carry&&context.peer===null?[{id:'saved-link',priority:1,description:'Verify the saved download link',evidence:['I0 acceptance plan']}]:[])]:[],
        coverageGaps:[],ownerQuestions:[]});return;
    }
    if(m.params.outputSchema.properties.title){
      const input=context.material,hidden=${JSON.stringify(hiddenIssueBlockers)},revision=input&&context.correctness?.verdict===(hidden?'PASS':'REWORK_REQUIRED')&&context.minimality?.report&&
-       (!hidden||context.unresolvedFindings?.length===2);
+       (!${carryIssueBlockers}||context.unresolvedFindings?.length===${retainedIssueFindings});
      if(input&&!revision)throw Error('fixture_missing_two_original_reports');
      const report=revision?input.issue.body+'\\n\\nI1: assert that a blank explicit fallback returns Draft.':'The original requirement is optional fallback.';
      finish({candidateH:input?.head??context.head,title:'Optional fallback',report});return;
@@ -495,9 +499,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const review=issueRevisionCase?modified.replace("verdict:'PASS',report:'Explicit fixture independent review.'",
      `verdict:envelope.material.revision&&(!envelope.material.revision.previousBody.includes('The original requirement')||
        envelope.material.revision.correctness.verdict!==${JSON.stringify(hiddenIssueBlockers?'PASS':'REWORK_REQUIRED')}||
-       ${hiddenIssueBlockers}&&envelope.material.revision.unresolvedFindings?.length!==2)?'REWORK_REQUIRED':'PASS',
+       (${carryIssueBlockers}&&envelope.material.revision.unresolvedFindings?.length!==${retainedIssueFindings}))||${bothIssueRework}&&!envelope.material.revision?'REWORK_REQUIRED':'PASS',
        report:envelope.material.revision?'Exact I1 verified by Moonshot':'I0 scope reviewed by Moonshot'`):modified;
-   await writeFile(issuePeer.binary,review);
+   const continued=bothIssueRework?review.replace("findings:[],coverageGaps:[],ownerQuestions:[]",
+     "findings:envelope.material.revision?[]:[{id:'independent-review',priority:1,description:'Keep explicit download-link verification',evidence:['I0 independent review']}],coverageGaps:[],ownerQuestions:[]"):review;
+   await writeFile(issuePeer.binary,continued);
  }
  let publishedIssueBody:string|undefined,publishedIssueTitle:string|undefined;
  let publishedIssueCreatedAt=new Date().toISOString(),unrelatedIssueCreatedAt='2020-01-01T00:00:00Z';
@@ -2949,13 +2955,18 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const unrelated=await openIssue(false,undefined,205);
      assert.equal(unrelated.status,200);assert.equal(unrelated.value.issueReviewRequired,undefined);
    }
-   const proposalId=randomUUID(),originalGoal='Preserve an existing download link across a restart as well as the fallback.';
-   assert.equal((await post('/api/project-work/draft-issue',{requestId:proposalId,goal:originalGoal})).status,202);
-   const proposed=await poll(async()=>(await get('/api/project-work')).value.issueProposal,value=>value?.state==='ready');
-   const marker='<!-- tongxu-issue-proposal:'+proposalId+' -->';
-   const marked=proposed.body+'\n\n'+marker;
-   const initial=fault==='issue-revision-legacy'?marked:marked.replace(marker,'Check the saved fallback when reopening.');
-   if(fault==='issue-revision'||hiddenIssueBlockers||stopBeforePatch)assert.equal((await post('/api/project-work/issue-publication',{requestId:proposalId})).status,200);
+   const proposalId=randomUUID(),originalGoal=linkedRevisionRecovery?first.goal:'Preserve an existing download link across a restart as well as the fallback.';
+   let marked='',initial:string,proposed:any;
+   if(linkedRevisionRecovery){
+     initial='The original requirement is optional fallback.\n\n## 用户视角验收计划与关闭条件\n- Open a blank label.';
+   }else{
+     assert.equal((await post('/api/project-work/draft-issue',{requestId:proposalId,goal:originalGoal})).status,202);
+     proposed=await poll(async()=>(await get('/api/project-work')).value.issueProposal,value=>value?.state==='ready');
+     const marker='<!-- tongxu-issue-proposal:'+proposalId+' -->';
+     marked=proposed.body+'\n\n'+marker;
+     initial=fault==='issue-revision-legacy'?marked:marked.replace(marker,'Check the saved fallback when reopening.');
+     if(fault==='issue-revision'||hiddenIssueBlockers||stopBeforePatch)assert.equal((await post('/api/project-work/issue-publication',{requestId:proposalId})).status,200);
+   }
    publishedIssueCreatedAt=new Date().toISOString();
    publishedIssueBody=initial;
    let legacyId:string|undefined;
@@ -2970,19 +2981,19 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          createdAt:at,updatedAt:at,revision:0,version:0,requestId:randomUUID(),stage:'draft',problem:null,events:[]
        });
      }finally{legacy.close();}
-   }else{
+   }else if(!linkedRevisionRecovery){
      assert.equal((await openIssue(false)).value.error,'project_issue_proposal_association_required');
      assert.equal((await openIssue(false,proposalId,203)).value.error,'project_issue_proposal_association_changed');
      assert.equal((await openIssue(false,randomUUID())).value.error,'project_issue_proposal_association_changed');
    }
-   const attached=await openIssue(false,legacyId?undefined:proposalId);
+   const attached=await openIssue(false,legacyId||linkedRevisionRecovery?undefined:proposalId);
    if(legacyId)assert.equal(attached.value.id,legacyId);
    assert.equal(attached.status,200,JSON.stringify(attached.value));
    const original=attached.value,id=original.id,route='/api/project-work/'+id;
-   assert.equal(original.issueReviewRequired,true);
+   assert.equal(original.issueReviewRequired,linkedRevisionRecovery?undefined:true);
    const shared=(await openIssue(true)).value;
    assert.notEqual(shared.id,id);
-   if(!legacyId&&!stopBeforePatch)await prepare(id);
+   if(!legacyId&&!stopBeforePatch&&!linkedRevisionRecovery)await prepare(id);
    const before=await read(id),i0={issueBodySha256:hash(initial)};
    assert.equal((await post('/api/ai-settings/scan',{})).status,200);
    assert.equal((await post('/api/ai-settings/role',{revision:0,role:'verifier_impact',
@@ -3003,7 +3014,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const worksRoot=join(config.root,'works',id);
      reviewDirectory=join(worksRoot,(await readdir(worksRoot)).find(name=>name.startsWith('issue-review-'))!);
      originalRequest=await readFile(join(reviewDirectory,'request.json'));
-     assert.equal((await read(shared.id)).issueReview.state,'running');
+     if(!linkedRevisionRecovery)assert.equal((await read(shared.id)).issueReview.state,'running');
      const stopBaseline=(await read(id)).draft.stopRequested;
      const stopped=await post('/api/project-work/'+shared.id+'/stop',{});
      assert.equal(stopped.value.stopRequested,true);
@@ -3013,14 +3024,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const blocked=await poll(()=>read(id),value=>value.issueReview?.state==='returned');
    assert.equal(blocked.issueReview.approved,false);
    assert.equal(blocked.issueReview.correctness.exchanged.verdict,hiddenIssueBlockers?'PASS':'REWORK_REQUIRED');
-   assert.equal(blocked.issueReview.minimality.exchanged.verdict,'PASS');
-   if(hiddenIssueBlockers)assert.deepEqual(blocked.issueReview.unresolvedFindings.map((item:any)=>item.id),['correctness:missing-fallback','correctness:saved-link']);
+   assert.equal(blocked.issueReview.minimality.exchanged.verdict,bothIssueRework?'REWORK_REQUIRED':'PASS');
+   if(carryIssueBlockers)assert.deepEqual(blocked.issueReview.unresolvedFindings?.map((item:any)=>item.id),['correctness:missing-fallback','correctness:saved-link',...(bothIssueRework?['minimality:independent-review']:[])]);
 
    const reviewWire=await readFile(join(reviewDirectory,'correctness','stdin.ndjson'));
    for(const inputs of [await turnInputs(join(reviewDirectory,'correctness')),await turnInputs(join(reviewDirectory,'minimality'),true)]){
      assert.equal(inputs.length,2);
      for(const {material} of inputs){
        assert.equal(material.goal,originalGoal);
+       if(linkedRevisionRecovery){assert.equal(material.association,undefined);continue;}
        assert.equal(material.association.proposalId,proposalId);
        assert.equal(material.association.issueId,1204);
        assert.equal(material.association.proposalBodySha256,proposed.bodySha256);
@@ -3031,10 +3043,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    publishedIssueTitle='A title correction does not change the fixed review input';
    const renamed=(await openIssue(true)).value;
    assert.equal(renamed.issue.title,publishedIssueTitle);
-   assert.equal((await read(renamed.id)).issueReview.state,'returned');
+   if(!linkedRevisionRecovery)assert.equal((await read(renamed.id)).issueReview.state,'returned');
    assert.equal((await post('/api/project-work/'+renamed.id+'/review-issue',i0)).value.correctness.sessionId,blocked.issueReview.correctness.sessionId);
    assert.deepEqual(await readFile(join(reviewDirectory,'correctness','stdin.ndjson')),reviewWire);
-   if(!stopBeforePatch){
+   if(!stopBeforePatch&&!linkedRevisionRecovery){
      publishedIssueBody=initial+'\nA new acceptance condition entered on GitHub.';
      const edited=(await openIssue(true)).value;
      assert.notEqual(edited.id,id);assert.equal(edited.issueReviewRequired,true);
@@ -3044,20 +3056,23 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
 
    }
    publishedIssueBody=initial;
-   assert.equal((await post(route+'/revise-issue',i0)).status,202);
-   const author=await poll(()=>read(id),value=>value.issueRevision?.state==='ready');
+   const writer=linkedRevisionRecovery?renamed.id:id,writeRoute='/api/project-work/'+writer;
+   if(linkedRevisionRecovery)assert.equal((await read(writer)).draft.issueReviewSourceWork,id);
+   assert.equal((await post(writeRoute+'/revise-issue',i0)).status,202);
+   const author=await poll(()=>read(writer),value=>value.issueRevision?.state==='ready');
    assert.match(author.issueRevision.body,/I1: assert/);
    const [authorInput]=await turnInputs(join(reviewDirectory+'-revision','author'));
    assert.equal(authorInput.material.goal,originalGoal);
-   assert.equal(authorInput.material.association.proposalId,proposalId);
+   if(linkedRevisionRecovery)assert.equal(authorInput.material.association,undefined);
+   else assert.equal(authorInput.material.association.proposalId,proposalId);
    assert.deepEqual(authorInput.correctness,blocked.issueReview.correctness.exchanged);
    assert.deepEqual(authorInput.minimality,blocked.issueReview.minimality.exchanged);
    assert.deepEqual(authorInput.unresolvedFindings,blocked.issueReview.unresolvedFindings);
    if(legacyId)return;
    const publish={...i0,proposalSha256:author.issueRevision.bodySha256};
-   assert.equal((await post(route+'/publish-issue-revision',{...publish,proposalSha256:'0'.repeat(64)})).status,503);
+   assert.equal((await post(writeRoute+'/publish-issue-revision',{...publish,proposalSha256:'0'.repeat(64)})).status,503);
    assert.equal(await exists(originals+'.patches'),false);
-   assert.equal((await post(route+'/publish-issue-revision',publish)).value.waitingForOwner,true);
+   assert.equal((await post(writeRoute+'/publish-issue-revision',publish)).value.waitingForOwner,true);
    assert.equal(await exists(originals+'.patches'),false);
    const revisionDirectory=reviewDirectory+'-revision';
    if(stopBeforePatch){
@@ -3120,7 +3135,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    }
    failFinalRevisionRead=revisionDirectory;
    await approve();
-   await poll(()=>read(id),value=>value.draft.problem==='github_service_unavailable');
+   await poll(()=>read(writer),value=>value.draft.problem==='github_service_unavailable');
    const originalIntent=await readFile(join(revisionDirectory,'publish-intent.json'));
    assert.equal(await exists(join(revisionDirectory,'publish-dispatch.json')),false);
    assert.equal(await exists(originals+'.patches'),false);
@@ -3128,7 +3143,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.ok(failedAttempt);
    assert.deepEqual(JSON.parse(await readFile(join(revisionDirectory,failedAttempt,'final-read.json'),'utf8')),
      {state:'read_failed',reason:'github_service_unavailable'});
-   assert.equal((await post(route+'/publish-issue-revision',publish)).value.waitingForOwner,true);
+   assert.equal((await post(writeRoute+'/publish-issue-revision',publish)).value.waitingForOwner,true);
 
    const finish=ProjectWorkStore.prototype.finishIssueRevision;
    const crash=t.mock.method(ProjectWorkStore.prototype,'finishIssueRevision',function(this:ProjectWorkStore,...args:Parameters<ProjectWorkStore['finishIssueRevision']>){
@@ -3137,8 +3152,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    });
    try{
      await approve();
-     await poll(()=>read(id),value=>value.draft.problem==='fixture_exit_after_patch_before_link');
-     assert.equal((await read(id)).draft.issue.bodySha256,i0.issueBodySha256);
+     await poll(()=>read(writer),value=>value.draft.problem==='fixture_exit_after_patch_before_link');
+     assert.equal((await read(writer)).draft.issue.bodySha256,i0.issueBodySha256);
      assert.equal(await readFile(originals+'.patches','utf8'),'1\n');
      assert.deepEqual(await readFile(join(revisionDirectory,'publish-intent.json')),originalIntent);
      assert.equal(JSON.parse(await readFile(join(revisionDirectory,'publish-dispatch.json'),'utf8')).state,'dispatch_possible');
@@ -3154,6 +3169,32 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    await rename(reviewRequest,reviewRequest+'.fixture');
    try{assert.equal((await openIssue(true)).status,503);}
    finally{await rename(reviewRequest+'.fixture',reviewRequest);}
+   if(linkedRevisionRecovery){
+     const newGoal='Use a separate local goal for the next preparation.';
+     const requested=await post(writeRoute+'/prepare',{goal:newGoal});
+     assert.equal(requested.status,202,JSON.stringify(requested.value));
+     const recovered=await poll(()=>read(writer),value=>!value.active&&
+       (value.draft.issue.bodySha256===publish.proposalSha256||value.draft.problem==='project_issue_revision_original_changed'));
+     assert.equal(recovered.draft.issue.bodySha256,publish.proposalSha256,JSON.stringify(recovered.draft.problem));
+     assert.equal(recovered.draft.goal,newGoal);
+     assert.equal(recovered.draft.issueReviewSourceWork,id);
+     assert.deepEqual(recovered.draft.issueRevisions.at(-1).unresolvedFindings,authorInput.unresolvedFindings);
+     assert.equal(await readFile(originals+'.patches','utf8'),'1\n');
+     assert.deepEqual(await readFile(join(reviewDirectory,'request.json')),originalRequest);
+     assert.deepEqual(await readFile(join(reviewDirectory,'correctness','stdin.ndjson')),reviewWire);
+     assert.equal((await post(writeRoute+'/review-issue',{issueBodySha256:publish.proposalSha256})).status,202);
+     const i1=await poll(()=>read(writer),value=>value.issueReview?.state==='returned');
+     assert.equal(i1.issueReview.approved,true);
+     assert.equal(i1.issueReview.issueBodySha256,publish.proposalSha256);
+     const ownRoot=join(config.root,'works',writer);
+     const nextReview=join(ownRoot,(await readdir(ownRoot)).find(name=>name.startsWith('issue-review-'))!);
+     for(const [seat,peer] of [['correctness',false],['minimality',true]] as const){
+       const [next]=await turnInputs(join(nextReview,seat),peer);
+       assert.equal(next.material.goal,newGoal);
+       assert.deepEqual(next.material.revision.unresolvedFindings,authorInput.unresolvedFindings);
+     }
+     return;
+   }
    const recovered=await openIssue(true);
    assert.equal(recovered.status,200,JSON.stringify(recovered.value));
    assert.equal(recovered.value.issue.bodySha256,publish.proposalSha256);

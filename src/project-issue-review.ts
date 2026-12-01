@@ -84,8 +84,14 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
   try{
     const request=JSON.parse((await read(directory,'request.json')).toString());
     const author=(await readCodingWorkflowRevision(input.material.workflowRevision)).prompt('issue_author');
-    if(canonical(request)!==canonical({input,author}))throw new Error('project_issue_revision_original_changed');
-    const native=join(directory,'author'),capture=await readRepairSession(native),text=canonical(input);
+    const {unresolvedFindings,...previousInput}=input;
+    const previousRework=!!unresolvedFindings&&[input.correctness,input.minimality].some(report=>report.verdict==='REWORK_REQUIRED');
+    // Before the original findings were carried on rework, the author only
+    // received the exchange. Verify that exact historical input when it exists.
+    const fixedInput=canonical(request)===canonical({input,author})?input:
+      previousRework&&canonical(request)===canonical({input:previousInput,author})?previousInput:null;
+    if(!fixedInput)throw new Error('project_issue_revision_original_changed');
+    const native=join(directory,'author'),capture=await readRepairSession(native),text=canonical(fixedInput);
     const sent=rows(await read(native,'stdin.ndjson')),starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
     if(capture.binding.run!==directory||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==hash(canonical(request))||
        canonical(capture.binding.candidate)!==canonical(subject(input.material))||capture.turns.length!==1||
@@ -97,7 +103,7 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
     if(result.candidateH!==input.material.head||typeof body!=='string'||Buffer.byteLength(body)>64000||
        !hasIssueAcceptancePlan(body)||hash(body)===input.material.issue.bodySha256)
       throw new Error('project_issue_revision_invalid');
-    return {state:'ready' as const,body,bodySha256:hash(body),authorSession:capture.binding.sessionId};
+    return {state:'ready' as const,body,bodySha256:hash(body),inputSha256:hash(text),authorSession:capture.binding.sessionId};
   }catch{return {state:'pending_or_unknown' as const};}
 }
 
@@ -201,7 +207,7 @@ function issueReviewOriginalFiles(directory:string,request:ReviewRequest,extra:s
 }
 const issueApprovalOriginals=(directory:string,request:ReviewRequest)=>hash(canonical(issueReviewOriginalFiles(directory,request)));
 
-async function readReviewAttempt(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind']){
+async function readReviewAttempt(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind'],includeReworkFindings=false){
   if(!await exists(directory))return null;
   try{
     const requestBytes=await read(directory,'request.json'),request=JSON.parse(requestBytes.toString()) as ReviewRequest;
@@ -257,7 +263,8 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
     }
     return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,
       approved,executionKind:request.executionKind,
-      ...(unresolvedFindings.length&&passed?{unresolvedFindings,recordedApproved:true as const,reason:'project_review_unresolved_original_findings' as const}:{}),
+      ...(unresolvedFindings.length&&(passed||includeReworkFindings)?{unresolvedFindings}:{}),
+      ...(unresolvedFindings.length&&passed?{recordedApproved:true as const,reason:'project_review_unresolved_original_findings' as const}:{}),
       ...(legacyPagedPass?{recordedApproved:true as const,reason:'project_integration_review_legacy_paging_coverage_unverified' as const}:{}),
       correctness:{sessionId:gpt.binding.sessionId,initial:originalCorrectness,exchanged:correctness},
       minimality:{sessionId:kimi.sessionId,initial:originalMinimality,exchanged:minimality}};
@@ -271,14 +278,14 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
   }
 }
 
-export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind']){
+export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind'],includeReworkFindings=false){
   try{
     const original=await reviewAttempt(directory);
     if(!original)return null;
     const result=await readReviewAttempt(original.path,material,bindApproval?approval=>{
       const assertCurrent=()=>{original.assertHistory();approval.assertCurrent();};
       assertCurrent();bindApproval({...approval,assertCurrent});
-    }:undefined,expectedKind);
+    }:undefined,expectedKind,includeReworkFindings);
     if(result?.state!=='pending_or_unknown')return result;
     const request=JSON.parse(original.request.toString()) as ReviewRequest;
     if(canonical(request.material)!==canonical(material)||request.peer.tool!=='kimi'||

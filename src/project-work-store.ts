@@ -18,7 +18,7 @@ import {assertFormalDeliveryFile,type FixedDeliveryFile} from './formal-delivery
 type Row=Record<string,any>;
 export type IssueProposalAssociation={proposalId:string;issueId:number;number:number;url:string;authorId:number;createdAt:string;observedBodySha256:string;
   proposalHead:string;proposalBodySha256:string;originalGoalSha256:string;workflowRevision:string;authorSession:string;plannerSession:string};
-export type PendingIssueRevision={directory:string;previousBodySha256:string;proposalSha256:string};
+export type PendingIssueRevision={directory:string;previousBodySha256:string;proposalSha256:string;inputSha256?:string};
 export type ProjectIssue={number:number;title:string;body:string;url:string;defaultHead?:string|null;defaultBranch?:string|null;githubIssue?:{id:number;createdAt:string;authorId:number|null}};
 type WorkPreparation={verification?:DockerConfig;preparationVersion?:number;issueReviewRequired?:boolean;workflowPrompt?:CodingWorkflowPrompt;
   workflowActive?:true;workflowProblem?:string;directory:string;H:string;repositoryPath:string;inputSha256:string;proposal?:WorkProposal;
@@ -214,8 +214,14 @@ export class ProjectWorkStore{
   }
   reserveIssueRevision(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision){
     this.db.prepare('INSERT OR IGNORE INTO issue_revision_pending VALUES (?,?,?,?)').run(workProjectKey(scope),draft.issue.number,draft.id,canonical(value));
-    if(canonical(this.pendingIssueRevision(scope,draft.issue.number))!==canonical({work:draft.id,value}))
-      throw new Error('project_issue_revision_publication_pending');
+    const pending=this.pendingIssueRevision(scope,draft.issue.number);
+    if(pending?.work!==draft.id)throw new Error('project_issue_revision_publication_pending');
+    if(canonical(pending.value)!==canonical(value)){
+      const {inputSha256,...earlier}=value;
+      if(!inputSha256||pending.value.inputSha256!==undefined||canonical(pending.value)!==canonical(earlier))
+        throw new Error('project_issue_revision_publication_pending');
+    }
+    return pending.value;
   }
   private withIssueRevision<T>(scope:ProjectChatScope,draft:ProjectWorkDraft,value:PendingIssueRevision,
     effect:(current:ProjectWorkDraft)=>T){

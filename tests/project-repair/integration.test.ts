@@ -543,6 +543,8 @@ test('ordinary V5 catalog creation refuses approval lost during Owner authorizat
 test('both HTTP start routes refuse unreadable V5 approval before first native input',t=>firstUseProjectWork(t,'project-new-file-approval-first-send'));
 test('ordinary Issue revision preserves review obligation, reads back I1 and requires both reviewers before implementation',t=>firstUseProjectWork(t,'issue-revision'));
 test('ordinary Issue revision recovers a lost write receipt with both initial blockers and sends them to both I1 reviewers',t=>firstUseProjectWork(t,'issue-revision-hidden-blockers'));
+test('ordinary Issue rework retains initial blockers and a linked work reads back PATCH after a local goal change',t=>firstUseProjectWork(t,'issue-revision-linked-work'));
+test('ordinary Issue linked work recovers the exact frozen PATCH separately from blocker collection',t=>firstUseProjectWork(t,'issue-revision-linked-original-recovery'));
 test('ordinary Issue revision stopped before PATCH closes out after cold reopen and sends once from a new work',t=>firstUseProjectWork(t,'issue-revision-stop'));
 test('ordinary stopped unsent Issue revision closes after a third body and opens new work without PATCH',t=>firstUseProjectWork(t,'issue-revision-stop-third-body'));
 test('ordinary older marked Issue work reopens and sends the saved original goal to both reviewers and revision author',t=>firstUseProjectWork(t,'issue-revision-legacy'));

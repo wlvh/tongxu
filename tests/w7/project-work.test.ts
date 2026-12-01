@@ -618,6 +618,9 @@ test('an unresolved revision reservation survives reopening and refuses another 
   f.store.reserveIssueRevision(scope,original,value);
   const other=await ProjectWorkStore.open(f.root);t.after(()=>other.close());
   assert.deepEqual(other.pendingIssueRevision(scope,original.issue.number),{work:original.id,value});
+  const sealed={...value,inputSha256:hash('exact author input')};
+  assert.deepEqual(other.reserveIssueRevision(scope,original,sealed),value);
+  assert.throws(()=>other.reserveIssueRevision(scope,{...original,id:randomUUID()},sealed),/project_issue_revision_publication_pending/);
   const request={...openingRequest(original),newWork:true};
   await assert.rejects(f.work.create(scope,request),/project_issue_revision_publication_pending/);
   assert.equal(f.store.list(scope).length,1);
