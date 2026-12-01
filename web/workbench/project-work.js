@@ -12,6 +12,10 @@ function projectWorkDetailRunning(d){
     [detail.explanation,detail.issueReview,detail.issueRevision,detail.integrationReview,
       ...(detail.sharedRequests||[]).map(receipt=>receipt.delivery?.explanation)].some(job=>job?.state==='running');
 }
+function projectExplanationRetry(explanation){
+  const reason=explanation.reason;
+  return el('p','上次解读已核实未发出模型输入。'+(reason&&reason!=='native_input_not_started'?' 原失败记录 '+reason:''),'small');
+}
 async function loadProjectWorks(detail=false){
   const d=projectWorkData(),identity=projectWorkKey(),epoch=gh.epoch,current=()=>identity===projectWorkKey()&&epoch===gh.epoch;
   if(!d)return;
@@ -189,7 +193,7 @@ function renderProjectWork(){
       if(explanation?.state==='returned')shared.append(el('div',explanation.report,'chat-text'));
       else if(explanation&&explanation.state!=='ready_to_retry')shared.append(el('p',explanation.state==='running'?'正在解读共同成果。':'原解读结果待核。','small'));
       else if(!item.stopRequested){
-        if(explanation)shared.append(el('p','上次启动失败，已确认未发出解读请求。','small'));
+        if(explanation)shared.append(projectExplanationRetry(explanation));
         const explain=el('button',explanation?'接续共同成果解读':'解读共同成果','outline');explain.disabled=d.pending;
         explain.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/explain',
           {H:result.H,B:result.B,target:result.target,sharedRequestId:receipt.requestId}));
@@ -450,7 +454,7 @@ function renderProjectWork(){
       }
       else if(explanation&&explanation.state!=='ready_to_retry')section.append(el('p',explanation.state==='running'?'正在生成此候选的交付解读。':'原交付解读请求已保留，完整结果待核。','small'));
       else if(currentDelivery&&!item.stopRequested){
-        if(explanation)section.append(el('p','上次启动失败，已确认未发出解读请求。','small'));
+        if(explanation)section.append(projectExplanationRetry(explanation));
         const explain=el('button',explanation?'接续交付解读':'生成交付解读','outline');explain.disabled=d.pending||active;
         const H=d.detail.explanationHead||delivery.H;
         const candidate=H===delivery.H?{H}:{H,B:integration.B,target:integration.target};

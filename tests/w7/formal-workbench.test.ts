@@ -21,12 +21,13 @@ import {exists,git,processState,RepairTools} from '../../src/repair-workspace.js
 import {LiveProcess} from '../../src/live-process.js';
 import {DockerRuntime} from '../../src/docker-sandbox.js';
 import {additionalFixture} from './additional-cli-fixture.js';
-import {formalBatch,formalReviewSchema,validateFormalReview,validateFormalVerification} from '../../src/formal-review-contract.js';
+import {dualFormalBatch,formalBatch,formalReviewSchema,validateFormalReview,validateFormalVerification} from '../../src/formal-review-contract.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews,type FormalCaptureGap} from '../../src/formal-review-store.js';
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
 import {AISettings,type AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
+import type {ProjectWorkDraft} from '../../src/project-work-store.js';
 import {formalCombinationEvidence,readFormalMaterialPage,reviewPageProtocol} from '../../src/formal-review-material.js';
 import {readCombinationReview,readProjectIssueReview,runProjectIssueReview} from '../../src/project-issue-review.js';
 import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
@@ -292,6 +293,26 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
  }
  await writeFile(f.catalog,canonical(catalog));
  return {f,peer};
+}
+
+function rewriteFormalTerminal(db:DatabaseSync,operation:string,edit:(result:Record<string,any>)=>void){
+ const row=db.prepare("SELECT data FROM events WHERE kind='formal_review_terminal' AND object=?").get(operation) as {data:string};
+ const terminal=JSON.parse(row.data).value;
+ edit(terminal.result);
+ const blob=(value:unknown)=>{
+   const bytes=Buffer.from(canonical(value)),sha256=hash(bytes);
+   db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
+   return sha256;
+ };
+ db.prepare("UPDATE events SET data=? WHERE kind='formal_review_terminal' AND object=?")
+   .run(canonical({value:terminal,sha256:blob(terminal)}),operation);
+ const stored=JSON.parse((db.prepare('SELECT result FROM operations WHERE id=?').get(operation) as {result:string}).result);
+ const {recordSha256:_,...previous}=stored.formalReview,record={...previous,resultSha256:blob(terminal.result)};
+ stored.formalReview={...record,recordSha256:blob(record)};
+ const admitted={status:'complete',recordSha256:stored.formalReview.recordSha256};
+ db.prepare("INSERT INTO events(kind,object,data,observed_at) VALUES('formal_review_operation_admitted',?,?,?)")
+   .run(operation,canonical({value:admitted,sha256:blob(admitted)}),new Date().toISOString());
+ db.prepare('UPDATE operations SET result=? WHERE id=?').run(canonical(stored),operation);
 }
 
 async function coldFormalFix(f:Awaited<ReturnType<typeof formalFixture>>,operation:string){
@@ -1731,7 +1752,12 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const originalBlocker of [false,true])test(originalBlocker?'Issue approval cannot drop an initial blocker in the exchange':'Issue approval seals both original exchanges until the first-input check',async t=>{
+for(const scenario of ['approval','blockers','second-work'] as const)test({
+ approval:'Issue approval seals both original exchanges until the first-input check',
+ blockers:'Issue approval cannot drop an initial blocker in the exchange',
+ 'second-work':'Issue revision reads back the original review and findings of the second work'
+}[scenario],async t=>{
+ const originalBlocker=scenario!=='approval';
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
@@ -1751,10 +1777,13 @@ for(const originalBlocker of [false,true])test(originalBlocker?'Issue approval c
  await writeFile(configPath,config);
  const scope={account:{id:7,login:'fixture'},repository:{id:1,nodeId:'R_1',fullName:material.repository,defaultHead:material.head},generation:1} as Parameters<ProjectWork['detail']>[0];
  const currentIssue={...material.issue,title:'Issue review',defaultHead:material.head};
- const work=await ProjectWork.open({path:configPath,sha256:hash(config)},async()=>currentIssue,async()=>{},async()=>assert.fail('no implementation dispatch'));
+ let observedIssue=currentIssue;
+ const work=await ProjectWork.open({path:configPath,sha256:hash(config)},async()=>observedIssue,async()=>{},async()=>assert.fail('no implementation dispatch'));
  t.after(()=>work.drain());
- const draft=work['store'].create(scope,{id:material.work,requestId:randomUUID(),conversationId:randomUUID(),issue:currentIssue,goal:material.goal,
-   issueReviewRequired:true,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:0,stage:'draft',problem:null,events:[]});
+ const initial:ProjectWorkDraft={id:material.work,requestId:randomUUID(),conversationId:randomUUID(),issue:currentIssue,goal:material.goal,
+   issueReviewRequired:true,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:0,stage:'draft',problem:null,events:[]};
+ const first=scenario==='second-work'?work['store'].create(scope,{...initial,id:randomUUID(),goal:'Verify the first work’s different goal'}):undefined;
+ const draft=work['store'].create(scope,{...initial,...(first?{issueReviewSourceWork:first.id}:{})},!first);
  const directory=work['issueReviewPath'](material);await mkdir(dirname(directory),{recursive:true});
  await runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{});
  let approval:import('../../src/project-issue-review.js').IssueReviewApproval|undefined;
@@ -1768,7 +1797,27 @@ for(const originalBlocker of [false,true])test(originalBlocker?'Issue approval c
    assert.equal(current.correctness.exchanged.verdict,'PASS');assert.equal(current.minimality.exchanged.verdict,'PASS');
    assert.deepEqual(current.unresolvedFindings?.map(f=>f.id),['correctness:F1','correctness:F2']);
    await assert.rejects(work['requireIssueReview'](scope,draft,true,'fixture'),/approval_pending/);
-   assert.ok(await work['issueRevisionSource'](scope,draft));
+   const revision=await work['issueRevisionSource'](scope,draft);
+   assert.ok(revision);
+   if(first){
+     assert.equal(revision.input.material.work,draft.id);
+     assert.equal(revision.input.material.goal,material.goal);
+     const {runProjectIssueRevision,readProjectIssueRevision}=await import('../../src/project-issue-review.js');
+     const proposal=body+'\n- Verify the caller and its original expected result.';
+     const executable=f.n.config.codexExecutable,program=await readFile(executable,'utf8'),marker='if(m.params.outputSchema.properties.reviewedInputSha256)';
+     assert.ok(program.includes(marker));
+     await writeFile(executable,program.replace(marker,`if(context.unresolvedFindings&&m.params.outputSchema.properties.report){
+       finish({candidateH:context.material.head,title:'Revised second work',report:${JSON.stringify(proposal)}});return;}`+marker));
+     await runProjectIssueRevision(revision.directory,revision.input,f.n.config,async()=>{},()=>{},()=>{});
+     assert.equal((await readProjectIssueRevision(revision.directory,revision.input))?.state,'ready');
+     const pending={directory:revision.directory,previousBodySha256:hash(body),proposalSha256:hash(proposal)};
+     work['store'].reserveIssueRevision(scope,draft,pending);
+     observedIssue={...currentIssue,body:proposal,bodySha256:hash(proposal)};
+     assert.deepEqual(await work['readCurrentIssue'](scope,observedIssue.number),observedIssue);
+     assert.equal(work['store'].get(scope,first.id).issue.bodySha256,hash(body));
+     assert.deepEqual(work['store'].get(scope,draft.id).issueRevisions?.[0]?.unresolvedFindings,revision.input.unresolvedFindings);
+     assert.equal(work['store'].pendingIssueRevision(scope,observedIssue.number),undefined);
+   }
    return;
  }
  const original=approval!;
@@ -2069,8 +2118,9 @@ for(const mode of ['fix-clean','fix-late-close','fix-archived-failure','fix-disp
  assert.equal(handoffs,mode==='fix-dispatch-late'?1:0);
 });
 
-for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','missing-peer','combination-stale','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
+for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','page-reused-id','page-reused-id-refuted','missing-peer','combination-stale','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
  const combined=mode==='combination-stale';
+ const reusedId=mode.startsWith('page-reused-id'),refuted=mode.endsWith('-refuted');
  const newAfter=mode==='fix-new-after-published',publishedLate=mode==='fix-late-published'||newAfter;
  const dockerConfig=process.env.TONGXU_TEST_DOCKER_CONFIG;
  const protocol=publishedLate&&!dockerConfig?await dockerProtocolFixture(t):null;
@@ -2091,7 +2141,7 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','mi
  }
  if(docker&&alternateImage)testImage=await setupRetag(docker,alternateImage);
  let paged:Parameters<typeof formalFixture>[4];
- if(mode==='page-dropped'){
+ if(mode==='page-dropped'||reusedId){
    const workspace=await realpath(await mkdtemp(join(tmpdir(),'tongxu-blocking-page-')));
    t.after(()=>rm(workspace,{recursive:true,force:true}));
    await git(workspace,['init','--template=','--initial-branch=fixture']);
@@ -2108,16 +2158,20 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','mi
    paged={workspace,H,B,issue:{number:72,body:'Preserve the explicit fixture material in the review.',url:'https://github.com/fixture/reception/issues/72'}};
  }
  const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config??testImage?.executor,paged);
- const lost=mode==='initial-dropped'||mode==='page-dropped'||mode==='initial-refuted';
+ const lost=mode==='initial-dropped'||mode==='page-dropped'||mode==='initial-refuted'||reusedId;
  if(lost){
-   const exercise=mode==='initial-refuted'?'refuted':'needs_evidence';
+   const exercise=refuted||reusedId?'refuted':'needs_evidence';
+   const original='Fixture value must be four',pageClaim='Verify the unrelated later material selector';
+   const decision=reusedId&&!refuted?`f.description===${JSON.stringify(original)}?'needs_evidence':'refuted'`:JSON.stringify(exercise);
    const codex=await readFile(f.n.config.codexExecutable,'utf8');
    assert.match(codex,/problem=!refutation/);
-   const problemPhase=paged?"context.phase==='fixed-review-material'&&context.page.offset===0":"context.phase==='independent-initial'";
+   const pageProblem="context.phase==='fixed-review-material'&&context.page.offset===0",initial="context.phase==='independent-initial'";
+   const problemPhase=reusedId?`(${initial}||${pageProblem})`:paged?pageProblem:initial;
    await writeFile(f.n.config.codexExecutable,codex.replace(/problem=!refutation[^;]+;/,'problem='+problemPhase+';')
-     .replace(/const decision="pass"\.startsWith\('refuted'\)\?'refuted':'confirmed';/,'const decision='+JSON.stringify(exercise)+';'));
+     .replace("description:'"+original+"'",reusedId?`description:${initial}?${JSON.stringify(original)}:${JSON.stringify(pageClaim)}`:'$&')
+     .replace('{id:f.id,decision,report:',`{id:f.id,decision:${decision},report:`));
    const impact=await readFile(peer.binary,'utf8');
-   await writeFile(peer.binary,impact.replace("decision:'confirmed'","decision:'"+exercise+"'")
+   await writeFile(peer.binary,impact.replace("decision:'confirmed'","decision:"+decision)
      .replace("verdict:'PASS',report:'Independent fixture full review',findings:[]",`verdict:envelope.phase==='independent-initial'?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',findings:[{id:'peer-finding',priority:envelope.phase==='independent-initial'?1:2,description:'Retain the original caller concern',evidence:['test.mjs']}]`));
  }
  const approvedEnvironment=testImage?{executor:testImage.executor,imageId:testImage.initial,
@@ -2571,7 +2625,7 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','mi
  }
  await waitFor(async()=>!(await report()).controllerActive);
  const complete=await report();
- assert.equal(complete.phase,mode==='fix'?'awaiting_publication':lost&&mode!=='initial-refuted'?'needs_evidence':'pass',JSON.stringify(complete.detail));
+ assert.equal(complete.phase,mode==='fix'?'awaiting_publication':lost&&!refuted?'needs_evidence':'pass',JSON.stringify(complete.detail));
  const stages=complete.fullStages;
  const stage=(name:string)=>stages.find((s:any)=>s.key==='round-'+complete.executionRound+'/'+name);
  const first=stage('correctness-initial'),second=stage('impact-initial');
@@ -2587,28 +2641,54 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','mi
    assert.equal((paged?stage('correctness-material-1'):first).result.verdict,'REWORK_REQUIRED');
    assert.equal(stage('correctness-exchange').result.verdict,'PASS');
    assert.equal(stage('impact-exchange').result.report.verdict,'PASS');
-   assert.deepEqual(stage('fact-0').result.assessments.map((f:any)=>f.id),['correctness:F1','correctness:F2','impact:peer-finding']);
-   assert.equal(complete.result.exchangeRounds,mode==='initial-refuted'?1:3);
-   if(mode==='initial-refuted'){
+   const assessments=stage('fact-0').result.assessments;
+   if(reusedId){
+     assert.equal(first.result.findings[0].id,'F1');
+     assert.equal(stage('correctness-material-1').result.findings[0].id,'F1');
+     assert.notEqual(first.result.findings[0].description,stage('correctness-material-1').result.findings[0].description);
+     assert.equal(assessments.length,4);
+     assert.equal(new Set(assessments.map((f:any)=>f.id)).size,4);
+     const original=assessments.find((f:any)=>f.id.startsWith('correctness:original-'));
+     assert.equal(original.decision,refuted?'refuted':'needs_evidence');
+     assert.ok(assessments.filter((f:any)=>f!==original).every((f:any)=>f.decision==='refuted'));
+   }else assert.deepEqual(assessments.map((f:any)=>f.id),['correctness:F1','correctness:F2','impact:peer-finding']);
+   assert.equal(complete.result.exchangeRounds,refuted?1:3);
+   if(refuted){
      const db=new DatabaseSync(join(f.store,'queue.sqlite'));
      try{
-       const event=db.prepare("SELECT id,data FROM events WHERE object=? AND kind='formal_review_terminal'").get(operation) as {id:number;data:string};
-       const {value}=JSON.parse(event.data),recorded={...value,result:{...value.result,reviewKey:'round-1/correctness-exchange',peerReviewKey:'round-1/impact-exchange'}};
-       const bytes=canonical(recorded),sha256=hash(bytes);
-       db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,Buffer.from(bytes));
-       const write=db.prepare('UPDATE events SET data=? WHERE id=?');write.run(canonical({sha256,value:recorded}),event.id);
-       await close();
-       const cold=await startWorkbench(path,undefined,dependencies);
-       try{
-         const http=requestFrom(cold.url);await http('/api/github/projects');
-         const response=await http('/api/formal-review-report/'+f.entry.id+'/'+operation);
-         assert.equal(response.status,200,JSON.stringify(response.data));
-         const archived=response.data;
-         assert.equal(archived.phase,'needs_evidence');
-         assert.equal(archived.result.recordedStatus,'pass');
-         assert.equal(archived.result.reason,'formal_dual_blocking_findings_unresolved');
-       }finally{await cold.close();write.run(event.data,event.id);}
+       const condensed=reusedId?dualFormalBatch(complete.candidate,[stage('correctness-material-1').result,stage('correctness-exchange').result],
+         [second.result.report,stage('impact-exchange').result.report]):null;
+       rewriteFormalTerminal(db,operation,result=>{
+         if(condensed){
+           assert.notEqual(result.batchSha256,condensed.sha256);
+           result.batchSha256=condensed.sha256;
+           result.synthesis={...result.synthesis,batchSha256:condensed.sha256,assessments:
+             result.synthesis.assessments.filter((finding:any)=>condensed.findings.some(original=>original.id===finding.id))};
+         }else Object.assign(result,{reviewKey:'round-1/correctness-exchange',peerReviewKey:'round-1/impact-exchange'});
+       });
      }finally{db.close();}
+     await close();const cold=await startWorkbench(path,undefined,dependencies);
+     try{
+       const http=requestFrom(cold.url);await http('/api/github/projects');
+       const response=await http('/api/formal-review-report/'+f.entry.id+'/'+operation);
+       assert.equal(response.status,200,JSON.stringify(response.data));
+       const archived=response.data;
+       assert.equal(archived.phase,'needs_evidence');
+       assert.equal(archived.result.recordedStatus,'pass');
+       assert.equal(archived.result.reason,'formal_dual_blocking_findings_unresolved');
+       if(reusedId){
+         const calls=await f.calls();
+         const next=await http(route+'/prepare',{requestId:'explicit-review-after-ambiguous-batch'});
+         assert.equal(next.status,200,JSON.stringify(next.data));
+         assert.notEqual(next.data.operation,operation);
+         assert.deepEqual(await f.calls(),calls);
+         assert.equal((await http(route+'/start',{operation:next.data.operation})).status,202);
+         const read=()=>http('/api/formal-review-report/'+f.entry.id+'/'+next.data.operation);
+         await waitFor(async()=>!(await read()).data.controllerActive);
+         assert.equal((await read()).data.phase,'pass');
+         assert.equal((await http('/api/formal-review-report/'+f.entry.id+'/'+operation)).data.result.recordedStatus,'pass');
+       }
+     }finally{await cold.close();}
    }
    return;
  }
@@ -3042,19 +3122,10 @@ for(const version of ['single','single linked work','dual old seal'] as const)te
    // a terminal capture seal, including its original record hash.
    const db=new DatabaseSync(join(f.store,'queue.sqlite'));
    try{
-     const row=db.prepare("SELECT data FROM events WHERE kind='formal_review_terminal' AND object=?").get(ready.operation) as any;
-     const terminal=JSON.parse(row.data).value;
-     assert.ok(terminal.result.originalClosure);
-     delete terminal.result.originalClosure;
-     const blob=(v:unknown)=>{const bytes=Buffer.from(canonical(v)),sha=hash(bytes);db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);return sha;};
-     db.prepare("UPDATE events SET data=? WHERE kind='formal_review_terminal' AND object=?").run(canonical({value:terminal,sha256:blob(terminal)}),ready.operation);
-     const operation=JSON.parse((db.prepare('SELECT result FROM operations WHERE id=?').get(ready.operation) as any).result);
-     const {recordSha256:_,...original}=operation.formalReview,value={...original,resultSha256:blob(terminal.result)};
-     operation.formalReview={...value,recordSha256:blob(value)};
-     const admitted={status:'complete',recordSha256:operation.formalReview.recordSha256};
-     db.prepare("INSERT INTO events(kind,object,data,observed_at) VALUES('formal_review_operation_admitted',?,?,?)")
-       .run(ready.operation,canonical({value:admitted,sha256:blob(admitted)}),new Date().toISOString());
-     db.prepare('UPDATE operations SET result=? WHERE id=?').run(canonical(operation),ready.operation);
+     rewriteFormalTerminal(db,ready.operation,result=>{
+       assert.ok(result.originalClosure);
+       delete result.originalClosure;
+     });
    }finally{db.close();}
  }
  const old=records.state(ready.operation),oldCalls=await f.calls();

@@ -129,6 +129,8 @@ node dist/src/merge-cli.js reconcile --store /absolute/private/queue --operation
 
 其余情况使用 `composition-cli import`，传入单份实际 B/H 的快照、登记的 Docker 验证和 `actualMerge: {path, sha256, objects}`。`path` 保存 `validation-input` 的 JSON 原件，摘要使用去掉 CLI 最后一个换行的字节，`objects` 包含已发生合并的 Git 提交。宿主独立比对提交的父提交、树和 W2 的受测树。对导入返回的对象用 `review-prepare` 取得准确授权，再以 `review` 登记两家公司在原会话交换后的报告。接收读回须消费这份新双审和同一回读材料。`validate --validation-store ... --validation-operation ...` 核完整捕获和当前证据后结清第一次合并。生产补验沿相应运行器的既有授权，仅产生验证证据。
 
+原件导入并登记到工作台后，也可从该实际补验对象选择「准备组合正式审核」。页面从原合并回读和登记测试取得审核对象，以原 PR、实际基线和准确接收动作申请授权。本人确认后，沿同一任务完成组审和独立接收，再用接收操作编号结清原合并。工作台重开沿已登记操作读回。组合审核摘要和原 PR 的权限记录分别由各自的证据核对。
+
 已结清的实际合并可作为采用日常编程工作流的依据。设置入口核对实际安装提交的父提交与受测树，并在写入设置前重新核对原合并授权、补验接收与适用的审核。实际对象发生实质变化时，采用证据须包含实际对象自己的双审。
 
 ## 验证与未完成部分

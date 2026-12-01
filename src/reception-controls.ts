@@ -85,7 +85,7 @@ export class ReceptionControls{
   private selected(id:string){const value=this.entries.find(e=>e.entry.id===id);if(!value)throw new Error('reception_source_not_selected');return value;}
   private async fixed(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('reception_control_catalog_changed');}
   async state(){return Promise.all(this.entries.map(async f=>{
-    try{const snapshot=await QueueStore.observe(f.source.store,[f.source.item]),item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item)throw new Error('reception_source_not_found');
+    try{const ids=[f.source.item],snapshot=await QueueStore.observe(f.source.store,ids,[],[],ids),item=snapshot.items[0];if(!item)throw new Error('reception_source_not_found');
       const operation=snapshot.operations.filter((o:Row)=>o.item===f.source.item&&o.packet===item.currentPacket).at(-1),receiver=operation?.result?.receiver;
       const review=f.entry.compositionReview&&(item.summary.composition||item.summary.actualMerge)?await this.reviewState(f.source,f.entry.id,item.currentPacket):undefined;
       const template=f.receiver&&(f.receiver.plan??=await receiverTemplate(f.receiver.settings.template,f.source));
@@ -120,14 +120,14 @@ export class ReceptionControls{
   }
   private async refreshSources(q:QueueStore,item:string,packet?:number){
     const stores=q.compositionReceptionSources(item,packet);
-    if(!stores)return sourceTick(q.directory);
+    if(!stores)return sourceTick(q.directory,false,{items:[item],prs:[q.formalDeliveryAnchor(item).pr]});
     let sourcesChecked=0;
-    for(const store of stores){
+    for(const {store,items,prs} of stores){
       const original=store===q.directory?q:await QueueStore.open(store);
       try{original.events().configuration();}
       catch(error){if((error as Error).message==='bounded_event_source_not_configured')continue;throw error;}
       finally{if(original!==q)original.close();}
-      await sourceTick(store);
+      await sourceTick(store,false,{items,prs});
       sourcesChecked++;
     }
     return {sourcesChecked};
@@ -153,10 +153,13 @@ export class ReceptionControls{
     if(!f.receiver)throw new Error('reception_not_configured');
     const {authorization,budgets}=f.receiver.settings,template=f.receiver.plan??=await receiverTemplate(f.receiver.settings.template,f.source);
     const q=await QueueStore.open(f.source.store);try{
-      let snapshot=q.status(),item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
-      const original=snapshot.operations.find((o:Row)=>o.item===f.source.item&&o.packet===expectedPacket);
+      const selected=[f.source.item],snapshot=()=>q.status([],[],[],selected);
+      const before=snapshot(),original=before.operations.find((o:Row)=>o.packet===expectedPacket);
+      let item=before.items[0];if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
+      if(item.summary.actualMerge&&this.project&&q.actualMergeReviewSubject(f.source.item,expectedPacket)?.repositoryId!==this.project.repository)
+        throw new Error('formal_composition_review_repository_changed');
       if(original?.result?.receiver)return await reconcileReception(f.source.store,original.id);
-      await this.refreshSources(q,f.source.item,expectedPacket);snapshot=q.status();item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
+      await this.refreshSources(q,f.source.item,expectedPacket);item=snapshot().items[0];if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
       const composition=item.summary.composition;
       if(composition&&(template.schemaVersion!==2||!template.memberSources||template.memberSources.length!==composition.subject.members.length||
          template.memberSources.some((source,i)=>source.manifestHash!==composition.subject.members[i].manifestHash)))
@@ -173,7 +176,7 @@ export class ReceptionControls{
       const scope=a.inspectRecordedDecision(adoption.adoption).proposal;if(scope.kind!=='adopt_scope')throw new Error('reception_scope_adoption_required');
       const intent='normal-reception-'+hash(canonical([this.sha256,f.source.item,expectedPacket])).slice(0,44),candidate=item.candidate;
       const action:ActionRequest={schemaVersion:1,scopeId:item.context.scope.id,scopeVersion:item.context.scope.version,scopeBodySha256:scopeBodyHash(scope.body),repository:candidate.repository,target:candidate.targetRef,action:'receive',item:f.source.item,candidate:{H:candidate.H,B:candidate.B,subjectSha256:composition?.sha256??null},paths:[],resourceRefs:budgets.map(b=>b.resourceRef)};
-      if(q.status().items.find((i:Row)=>i.id===f.source.item)?.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
+      if(snapshot().items[0]?.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
       a.reserveAction(intent,action,'receiver',authorization,observations);
       const begun=q.begin(f.source.item,'normal-independent-reception');if(begun.blocked)throw new Error(begun.blocked.join(', '));
       const current=q.receiverState(begun.operation);if(current.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');if(current.receiver)return await reconcileReception(f.source.store,begun.operation);q.evaluate(begun.operation);

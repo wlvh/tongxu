@@ -220,11 +220,13 @@ for(const state of [undefined,'ready_to_retry','pending_or_unknown'])test('deliv
   const draft={...detail.draft,stage:'delivered',delivery:{status:'received',H}};
   const value={...detail,draft,resultStatus:{current:true},execution:{requests:[{H1:H,workflow:{revision:'fixture'}}]},
     integrationSource:{H0:'c'.repeat(40),H,B,target:'release'},integrationPreview:{state:'clean',tree:'tree'},
-    integrationValidation:{state:'tested',H:combined,B,target:'release'},explanationHead:combined,explanation:state?{state,H:combined}:undefined};
+    integrationValidation:{state:'tested',H:combined,B,target:'release'},explanationHead:combined,
+    explanation:state?{state,H:combined,...(state==='ready_to_retry'?{reason:'executor_rpc_error'}:{})}:undefined};
   p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:draft.id,works:[summary],detail:value})+
     ");view='project-work';renderProjectWork();render=()=>{};");
   const explain=find(p.nodes.get('content'),state?'接续交付解读':'生成交付解读');
   if(state==='pending_or_unknown'){assert.equal(explain,undefined);assert.equal(p.fetchCalls.length,0);return;}
+  if(state==='ready_to_retry')assert.ok(find(p.nodes.get('content'),'上次解读已核实未发出模型输入。 原失败记录 executor_rpc_error'));
   assert.ok(explain);
   const action=explain.onclick();
   assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+draft.id+'/explain');

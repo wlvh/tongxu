@@ -130,7 +130,7 @@ export async function prepareFormalCandidate(q:QueueStore,entry:FormalEntry,prev
     const sourceObservation=await readEventSource(profile,c.pr,pollDir,poll.knownPublished);
     if(events.observe(c.pr,poll.sequence,sourceObservation).archived)throw new Error('formal_candidate_no_longer_current');
     if(closed)events.reconcilePackets([item],{item,packet:closed.packet,operation:closed.operation});
-    else events.reconcilePackets();
+    else events.reconcilePackets([item]);
     assertCurrent();
     const replacement=closed?{operation:closed.operation,packet:records.currentSource(item).packet}:undefined;
     const identity=hash(canonical([previous.operation,c.H,...(replacement?[replacement]:[])])).slice(0,60);

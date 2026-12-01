@@ -42,15 +42,29 @@ export function formalBatch(candidate:FormalCandidate,review:FormalReview){
   const findings=formalReviewNext(review).findings;if(!findings.length)throw new Error('formal_empty_batch_not_allowed');
   const value={candidate,reviewSha256:hash(canonical(review)),findings};return {...value,sha256:hash(canonical(value))};
 }
-/** A seat's finding ID follows the finding across its own reports. A later
- * omission or lower severity cannot retire the original blocker. */
+/** Preserve each blocking claim. Reports may reuse an ID for a different
+ * claim. Further evidence for the same ID and description stays in one batch. */
 export function reviewBlockers(reports:readonly FormalReview[]):FormalFinding[]{
   const findings=new Map<string,FormalFinding>();
+  const ids=new Set<string>();
   for(const report of reports.toReversed())for(const finding of report.findings){
-    const later=findings.get(finding.id);
-    if(finding.priority<2&&(!later||finding.priority<later.priority))findings.set(finding.id,finding);
+    if(finding.priority>=2)continue;
+    ids.add(finding.id);
+    const claim=canonical([finding.id,finding.description]),later=findings.get(claim);
+    if(!later||finding.priority<later.priority)findings.set(claim,finding);
   }
-  return [...findings.values()];
+  const used=new Set<string>();
+  return [...findings].map(([claim,finding])=>{
+    if(!used.has(finding.id)){
+      used.add(finding.id);
+      return finding;
+    }
+    const original='original-'+hash(claim);
+    let id=original;
+    for(let suffix=2;ids.has(id);suffix++)id=original+'-'+suffix;
+    ids.add(id);
+    return {...finding,id};
+  });
 }
 export function dualFormalBatch(candidate:FormalCandidate,correctness:FormalReview[],impact:FormalReview[]){
   const findings=[...reviewBlockers(correctness).map(f=>({...f,id:'correctness:'+f.id})),

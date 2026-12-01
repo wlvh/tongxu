@@ -179,9 +179,9 @@ export class QueueStore {
   static async open(directory: string): Promise<QueueStore> {
     return this.connect(directory, false);
   }
-  static async observe(directory: string, receiverMetadataFor: readonly string[] = [], invalidOutputFor: readonly string[] = [], collaborationFor: readonly string[] = []): Promise<Row> {
+  static async observe(directory: string, receiverMetadataFor: readonly string[] = [], invalidOutputFor: readonly string[] = [], collaborationFor: readonly string[] = [], selected?:readonly string[]): Promise<Row> {
     const q = await this.connect(directory, true);
-    try { return q.status(receiverMetadataFor,invalidOutputFor,collaborationFor); } finally { q.close(); }
+    try { return q.status(receiverMetadataFor,invalidOutputFor,collaborationFor,selected); } finally { q.close(); }
   }
   /** Read only the original queue/task repository binding. Project selection
    * must not initialize executors or inspect every other task's reports. */
@@ -202,7 +202,7 @@ export class QueueStore {
       const anchor=q.formalDeliveryAnchor(item),packet=q.packet(selected.current_packet),summary=parse(packet,'summary');
       const composition=(summary.composition??(summary.integration?q.integrationMaterial(packet,true)?.source.composition:null)) as Composition|undefined;
       if(summary.integration&&!composition)throw new Error('formal_delivery_source_unavailable');
-      return {anchor,individual:!composition,subjects:composition?currentMembers(composition):[anchor]};
+      return {anchor,individual:!composition&&!summary.actualMerge,subjects:composition?currentMembers(composition):[anchor]};
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
   static async observeManagedRelease(directory:string,query:ManagedReleaseQuery){
@@ -615,12 +615,15 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(contexts.some(context=>context.unresolved))throw new Error('formal_delivery_source_unavailable');
     return [...matches.values()];
   }
-  private compositionMemberSource(member:Composition['subject']['members'][number],scopeId:string,executionKind:string,
-    issue:CompositionReviewSource['issue'],fallback?:string):CompositionReviewSource{
-    const {candidate,index,manifestHash}=member;
+  private compositionMemberItems(member:Composition['subject']['members'][number],scopeId:string){
+    const {candidate,manifestHash}=member;
     const candidates=this.db.prepare(`SELECT i.* FROM items i JOIN packets p ON p.id=i.current_packet
       WHERE p.manifest_hash=? AND json_type(p.summary,'$.composition') IS NULL AND json_type(p.summary,'$.integration') IS NULL`).all(manifestHash) as Row[];
-    const exact=candidates.filter(row=>parse(row,'context').scope.id===scopeId&&sameFormalPR(parse(row,'candidate'),candidate));
+    return candidates.filter(row=>parse(row,'context').scope.id===scopeId&&sameFormalPR(parse(row,'candidate'),candidate));
+  }
+  private compositionMemberSource(member:Composition['subject']['members'][number],scopeId:string,executionKind:string,
+    issue:CompositionReviewSource['issue'],fallback?:string):CompositionReviewSource{
+    const {candidate,index}=member,exact=this.compositionMemberItems(member,scopeId);
     if(exact.length>1||!exact.length&&fallback===undefined)throw new Error('formal_composition_review_member_source_required');
     const anchor=exact[0]??this.item(fallback!),original=this.packet(anchor.current_packet);
     this.packetEvidence(original);
@@ -679,7 +682,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         });
         if(!actual&&new Set(sources.map(s=>s.profile.repositoryId)).size!==1)throw new Error('formal_composition_review_repository_changed');
         return {item,packet,fingerprint:selected.fingerprint,composition,git,context:selected.context,scope,sources,
-          ...(actual?{actualMerge:actual.actualMerge}:{}),
+          ...(actual?{actualMerge:actual.actualMerge,actualMergeRepositoryId:actual.repositoryId}:{}),
           verification:{planSha256:report.planHash,dependencySha256:report.dependencyHash,runtime:report.toolVersions,
             registeredTools:plan.tools.map(({id,argv,timeoutMs,expectedSampleIds}:Row)=>({id,argv,timeoutMs,...(expectedSampleIds?{expectedSampleIds}:{})})),
             stages:(report.stages as Row[]).map(s=>({index:s.index,tools:s.tools.map((t:Row)=>({id:t.id,exitCode:t.exitCode,
@@ -952,15 +955,34 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     };
     return this.db.isTransaction?read():this.transaction(read);
   }
+  actualMergeReviewSubject(item:string,packet:number){
+    const current=this.packet(this.item(item).current_packet);
+    if(current.id!==packet)throw new Error('formal_composition_review_candidate_changed');
+    const actual=this.actualMergeOriginal(current);
+    return actual&&{sha256:actual.composition.sha256,repositoryId:actual.repositoryId};
+  }
   compositionReceptionSources(item:string,packet?:number){
     return this.transaction(()=>{
       const current=this.packet(this.item(item).current_packet);
       if(packet!==undefined&&current.id!==packet)throw new Error('reception_material_changed_refresh_required');
+      const {context:task}=this.packetEvidence(current);
       const summary=parse(current,'summary');
       if(summary.actualMerge)return []; // The closed PR's actual merge and Issue have their own evidence gate.
-      const composition=summary.composition as Composition|undefined;
+      const integration=summary.integration?this.integrationMaterial(current,false):null;
+      const composition=(summary.composition??integration?.source.composition) as Composition|undefined;
       if(!composition)return null;
-      const matches=this.matchingFormalDeliverySources(this.formalDeliveryContexts(),currentMembers(composition));
+      const members=currentMembers(composition);
+      const subjects=integration?[...members,this.formalDeliveryAnchor(item)]:members;
+      const matches=this.matchingFormalDeliverySources(this.formalDeliveryContexts(),subjects);
+      const local={items:new Set([item]),prs:new Set(subjects.map(subject=>subject.pr))};
+      const selected=new Map([[this.directory,local]]);
+      for(const candidate of members){
+        if(matches.some(({source})=>sameFormalPR(source,candidate)))continue;
+        const member=composition.subject.members.findLast(member=>sameFormalPR(member.candidate,candidate))!;
+        const originals=this.compositionMemberItems(member,task.scope.id);
+        if(originals.length>1)throw new Error('formal_composition_review_member_source_required');
+        if(originals[0])local.items.add(originals[0].id);
+      }
       for(const {source,context} of matches){
         assertFormalDeliveryFile(context.plan);assertFormalDeliveryFile(context.catalog);
         if(source.store===this.directory)this.assertFormalDeliveryAnchor(source);
@@ -968,8 +990,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
           const q=this.openFormalDeliverySource(source);
           try{q.assertFormalDeliveryAnchor(source);}finally{q.close();}
         }
+        const entry=selected.get(source.store)??{items:new Set<string>(),prs:new Set<number>()};
+        entry.items.add(source.item);entry.prs.add(source.pr);
+        selected.set(source.store,entry);
       }
-      return [...new Set([this.directory,...matches.map(match=>match.source.store)])].sort();
+      return [...selected.keys()].sort().map(store=>{
+        const {items,prs}=selected.get(store)!;
+        return {store,items:[...items],prs:[...prs]};
+      });
     });
   }
   memberCompositionObservations(item:string,packet:number,registeredPlan:string,scope:ScopeBody){
@@ -2699,9 +2727,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       this.event('shadow_evaluation_started', operation, { item: id, packet: item.current_packet, generation });
       return { operation, generation, status: 'running', mode: 'shadow', next: 'evaluate_original_operation', externalActionSent: false };
   }
-  private schedulingCurrent(){
+  private schedulingCurrent(selected?:readonly string[]){
     if(!this.db.prepare("SELECT 1 FROM meta WHERE key='bounded_event_source_profile'").get())throw new Error('bounded_event_source_not_configured');
-    const all=this.db.prepare('SELECT * FROM items ORDER BY created_at,id').all() as Row[];
+    const all=selected?this.db.prepare('SELECT * FROM items WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id').all(canonical(selected)) as Row[]:
+      this.db.prepare('SELECT * FROM items ORDER BY created_at,id').all() as Row[];
     if(all.length>256)throw new Error('bounded_event_queue_limit');
     const rows:RankItem[]=all.map(item=>{
       const packet=this.packet(item.current_packet),summary=this.effectiveSummary(item,packet),candidate=parse(item,'candidate') as Candidate,context=parse(item,'context') as QueueContext;
@@ -2739,7 +2768,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const history=(this.db.prepare("SELECT data FROM events WHERE kind='queue_ranked_evaluation_started' ORDER BY id DESC LIMIT 3").all() as Row[]).reverse().map(e=>parse(e,'data').history as SelectionHistory);
     return rankQueue(rows,history,Date.now());
   }
-  scheduling(){return this.transaction(()=>this.schedulingCurrent());}
+  scheduling(selected?:readonly string[]){return this.transaction(()=>this.schedulingCurrent(selected));}
   selectEvaluation(run:string):Row{
     if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(run))throw new Error('selection_run_reference_invalid');
     return this.transaction(()=>{
@@ -3153,11 +3182,27 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   // Read only original, registered capture blobs inside the same status
   // transaction. Never probe today's executable or follow a recorded path.
   private receiverMetadata(receiver: Row | undefined): Row {return registeredReceiverMetadata(receiver,sha=>this.blob(sha));}
-  status(receiverMetadataFor: readonly string[] = [], invalidOutputFor: readonly string[] = [], collaborationFor: readonly string[] = []): Row {
+  candidateStatuses(candidate:Pick<Candidate,'repository'|'pr'|'H'|'targetRef'>&Partial<Pick<Candidate,'B'>>){
+    return this.transaction(()=>{
+      const rows=this.db.prepare(`SELECT * FROM items WHERE lower(json_extract(candidate,'$.repository'))=?
+        AND json_extract(candidate,'$.pr')=? AND json_extract(candidate,'$.H')=? AND json_extract(candidate,'$.targetRef')=?
+        AND (? IS NULL OR json_extract(candidate,'$.B')=?) ORDER BY created_at,id`)
+        .all(candidate.repository.toLowerCase(),candidate.pr,candidate.H,candidate.targetRef,candidate.B??null,candidate.B??null) as Row[];
+      return rows.map(item=>this.itemStatus(item));
+    });
+  }
+  status(receiverMetadataFor: readonly string[] = [], invalidOutputFor: readonly string[] = [], collaborationFor: readonly string[] = [], selected?:readonly string[]): Row {
     this.db.exec('BEGIN');
     try {
-      const publications = (this.db.prepare("SELECT DISTINCT object FROM events WHERE kind='publication_prepared' ORDER BY object").all() as Row[]).map(e => { const p = this.publicationHistory(e.object.slice(12)); return { operation: p.operation, publicationId: p.prepared.publicationId, comment: p.stages.comment.lastState ?? 'pending', status: p.stages.status.lastState ?? 'pending', githubState: p.document.status.state, judgment: p.document.judgment, materialDigest: p.document.materialDigest, commentReference: p.stages.comment.verified?.remote ?? null, recordedAt: p.stages.status.verified?.at ?? p.prepared.at, historicalReceiverResultUnmodified: true }; });
-      const result = { schemaVersion: queueFormatVersion(this.db), receiverEnabled: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(queueFeatureVersion(this.db)), mode: 'shadow', repository: (this.db.prepare("SELECT value FROM meta WHERE key='repository'").get() as Row).value, productionActionAllowed: false, publisher: 'explicit_result_publication', publications, independentReceiver: 'explicit_cli_requires_preflight', items: (this.db.prepare('SELECT * FROM items ORDER BY created_at,id').all() as Row[]).map(i => this.itemStatus(i)), controls: this.db.prepare('SELECT * FROM controls ORDER BY scope,kind').all(), claims: this.db.prepare('SELECT * FROM claims').all(), operations: (this.db.prepare('SELECT * FROM operations ORDER BY started_at,id').all() as Row[]).map(o => ({ ...o, result: this.currentReceiverResult(o, parse(o, 'result') ?? null), recovery: o.status === 'merging' ? 'merge_unknown_reconcile_original_operation' : o.status === 'repairing' ? 'repair_unknown_reconcile_original_operation' : o.status === 'receiving' ? 'receiver_unknown_reconcile_original_operation' : o.status === 'running' ? 'result_unknown_evaluate_original_operation' : null })), events: this.db.prepare('SELECT * FROM events ORDER BY id').all() };
+      const ids=selected===undefined?[]:[JSON.stringify(selected)];
+      const filter=selected===undefined?'':' IN (SELECT value FROM json_each(?))';
+      const items=(this.db.prepare('SELECT * FROM items'+(filter?' WHERE id'+filter:'')+' ORDER BY created_at,id').all(...ids) as Row[])
+        .map(item=>this.itemStatus(item));
+      const scopedOperations=this.db.prepare('SELECT * FROM operations'+(filter?' WHERE item'+filter:'')+' ORDER BY started_at,id').all(...ids) as Row[];
+      const publications = (this.db.prepare("SELECT DISTINCT object FROM events WHERE kind='publication_prepared'"+
+        (filter?" AND object IN (SELECT 'publication:'||id FROM operations WHERE item"+filter+")":"")+
+        " ORDER BY object").all(...ids) as Row[]).map(e => { const p = this.publicationHistory(e.object.slice(12)); return { operation: p.operation, publicationId: p.prepared.publicationId, comment: p.stages.comment.lastState ?? 'pending', status: p.stages.status.lastState ?? 'pending', githubState: p.document.status.state, judgment: p.document.judgment, materialDigest: p.document.materialDigest, commentReference: p.stages.comment.verified?.remote ?? null, recordedAt: p.stages.status.verified?.at ?? p.prepared.at, historicalReceiverResultUnmodified: true }; });
+      const result = { schemaVersion: queueFormatVersion(this.db), receiverEnabled: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(queueFeatureVersion(this.db)), mode: 'shadow', repository: (this.db.prepare("SELECT value FROM meta WHERE key='repository'").get() as Row).value, productionActionAllowed: false, publisher: 'explicit_result_publication', publications, independentReceiver: 'explicit_cli_requires_preflight', items, controls: this.db.prepare('SELECT * FROM controls ORDER BY scope,kind').all(), claims: this.db.prepare('SELECT * FROM claims').all(), operations: scopedOperations.map(o => ({ ...o, result: this.currentReceiverResult(o, parse(o, 'result') ?? null), recovery: o.status === 'merging' ? 'merge_unknown_reconcile_original_operation' : o.status === 'repairing' ? 'repair_unknown_reconcile_original_operation' : o.status === 'receiving' ? 'receiver_unknown_reconcile_original_operation' : o.status === 'running' ? 'result_unknown_evaluate_original_operation' : null })), events: this.db.prepare('SELECT * FROM events ORDER BY id').all() };
       for (const operation of result.operations as Row[]) if (receiverMetadataFor.includes(operation.item)) Object.assign(operation, { nativeExecution: this.receiverMetadata(operation.result?.receiver) });
       for (const operation of result.operations as Row[]) if (invalidOutputFor.includes(operation.id) && operation.result?.receiver?.invalidResult) operation.invalidOutput = this.blob(operation.result.receiver.invalidResult.finalTextSha256).toString();
       const collaboration=Object.fromEntries(collaborationFor.map(id=>[id,this.collaborationView().state(id)]));

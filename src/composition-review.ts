@@ -47,10 +47,21 @@ async function readCompositionIssue(source:CompositionReviewSource,c:Composition
   return {number:issue.number,body:issue.body,bodySha256:ref.bodySha256,url:issue.url};
 }
 
+function readActualMergeIssue(q:QueueStore,basis:CompositionReviewBasis,number:number,directory:string){
+  const {profile}=q.authority().configuration(),member=basis.composition.subject.members[0]!.candidate;
+  if(profile.repository.toLowerCase()!==member.repository.toLowerCase())
+    throw new Error('formal_composition_review_repository_changed');
+  return readFormalIssue(profile,{repository:member.repository,pr:member.pr,H:member.H,B:member.B,target:member.targetRef},number,directory);
+}
+
 export async function observeCompositionReviewIssue(q:QueueStore,basis:CompositionReviewBasis,number:number){
+  const directory=join(q.directory,'composition-review-issue-'+randomUUID());
+  if(basis.actualMerge){
+    const issue=await readActualMergeIssue(q,basis,number,directory);
+    return {number,bodySha256:hash(issue.body)};
+  }
   const first=basis.sources[0]!,c=basis.composition.subject.members[first.index]!.candidate;
-  const issue=await readFormalIssue(first.profile,{repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},number,
-    join(q.directory,'composition-review-issue-'+randomUUID()));
+  const issue=await readFormalIssue(first.profile,{repository:c.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef},number,directory);
   return {number,bodySha256:hash(issue.body)};
 }
 
@@ -98,12 +109,8 @@ export async function readCompositionMembers(directory:string,composition:Compos
 async function refreshSources(q:QueueStore,plan:CompositionReviewPlan,basis:CompositionReviewBasis,checks?:Array<()=>void>){
   const directory=join(q.directory,'composition-review-source-'+randomUUID());
   if(basis.actualMerge){
-    const {profile}=q.authority().configuration(),member=basis.composition.subject.members[0]!.candidate;
-    if(profile.repository.toLowerCase()!==member.repository.toLowerCase())
-      throw new Error('formal_composition_review_repository_changed');
     await privateDirectory(directory,true);
-    const issue=await readFormalIssue(profile,{repository:member.repository,pr:member.pr,H:member.H,B:member.B,target:member.targetRef},
-      plan.issue.number,join(directory,'scope-issue'));
+    const issue=await readActualMergeIssue(q,basis,plan.issue.number,join(directory,'scope-issue'));
     if(hash(issue.body)!==plan.issue.bodySha256)throw new Error('formal_composition_review_requirements_changed');
     return {issue:{...issue,bodySha256:plan.issue.bodySha256},members:[basis.actualMerge]};
   }

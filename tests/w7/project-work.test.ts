@@ -18,6 +18,7 @@ import {ProjectWorkStore,type ProjectWorkDraft} from '../../src/project-work-sto
 import {FormalWorkCriteriaChanged,ProjectWork,sharedCombinationEvidence} from '../../src/project-work.js';
 import type {PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
+import {LiveProcess} from '../../src/live-process.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
 import {ProjectWorkOwner} from '../../src/project-work-owner.js';
@@ -320,7 +321,54 @@ test('ordinary explanations follow the latest tested clarification on the same c
       assert.equal(await exists(join(path,'retry-2')),false);
       continue;
     }else{
-      assert.equal((await f.work.explain(scope,draft.id,{H})).state,'registered');await drain();
+      const nativeDirectory=join(path,'native');
+      const request=LiveProcess.prototype.request;
+      let refusals=0;
+      const refused=t.mock.method(LiveProcess.prototype,'request',function(this:LiveProcess,method:Parameters<LiveProcess['request']>[0],...args:any[]){
+        if(this.directory===nativeDirectory&&method==='account/rateLimits/read'){
+          refusals++;
+          return Promise.reject(new Error('fixture_temporary_limits_unavailable'));
+        }
+        return Reflect.apply(request,this,[method,...args]);
+      });
+      try{assert.equal((await f.work.explain(scope,draft.id,{H})).state,'registered');await drain();}
+      finally{refused.mock.restore();}
+      assert.equal(refusals,1);
+      const wire=await readFile(join(nativeDirectory,'stdin.ndjson'),'utf8');
+      assert.match(wire,/"method":"initialize"/);
+      assert.doesNotMatch(wire,/"method":"turn\/start"/);
+      assert.equal((await inputs()).length,1);
+      const read=()=>readProjectExplanation(path,draft.id,H,undefined,false,id);
+      const retry=await read();
+      assert.equal(retry?.state,'ready_to_retry');
+      assert.equal(retry.reason,'fixture_temporary_limits_unavailable');
+      const error=join(path,'native-start-error.json');
+      await rename(error,error+'.fixture');
+      try{
+        const historical=await read();
+        assert.equal(historical?.state,'ready_to_retry');
+        assert.equal(historical.reason,'native_input_not_started');
+      }finally{await rename(error+'.fixture',error);}
+      const exit=join(nativeDirectory,'exit.json');
+      await rename(exit,exit+'.fixture');
+      try{
+        assert.equal((await f.work.explain(scope,draft.id,{H})).state,'pending_or_unknown');
+        assert.equal(await exists(join(path,'retry-2')),false);
+      }finally{await rename(exit+'.fixture',exit);}
+      const intent=join(nativeDirectory,'turn-1-intent.json');
+      await writeFile(intent,'{}');
+      try{assert.equal((await read())?.state,'pending_or_unknown');}
+      finally{await rm(intent);}
+      const both=await Promise.all([f.work.explain(scope,draft.id,{H}),f.work.explain(scope,draft.id,{H})]);
+      assert.deepEqual(both.map(value=>value.state).sort(),['registered','running']);
+      await drain();
+      assert.equal((await inputs()).length,2);
+      assert.equal(await exists(join(path,'retry-2','native','completed.json')),true);
+      assert.equal(await exists(join(path,'retry-3')),false);
+      assert.equal(await readFile(join(nativeDirectory,'stdin.ndjson'),'utf8'),wire);
+      const finished=await read();
+      assert.equal(finished?.state,'returned');
+      assert.deepEqual(finished.unsentNativeFailures,['fixture_temporary_limits_unavailable']);
     }
     const evidence=JSON.parse(await readFile(join(path,'request.json'),'utf8')).material.technicalEvidence;
     assert.equal(evidence.validationRequest,id);

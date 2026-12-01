@@ -101,12 +101,15 @@ export class EventRecords {
     const sha256=this.blob(Buffer.from(canonical(hint))),id=this.event('hint',object,{hint,sha256}),state=this.state(hint.pr);state.lastHint=id;this.save(hint.pr,state);
     return {hint,sha256,duplicate:false,sourceVerified:false,modelTasksStarted:0};
   });}
-  private dueAt(at:number){
-    const p=this.profile();const rows=p.prs.map(pr=>this.state(pr)).filter(s=>!s.nextDueAt||at>=Date.parse(s.nextDueAt)||s.lastHint>s.consumedHint&&(!s.lastStartedAt||at-Date.parse(s.lastStartedAt)>=Math.min(p.pollIntervalMs,5000)));
+  private selectedSubjects(profile:EventProfile,selected?:readonly number[]){
+    return selected===undefined?profile.prs:profile.prs.filter(pr=>selected.includes(pr));
+  }
+  private dueAt(at:number,selected?:readonly number[]){
+    const p=this.profile();const rows=this.selectedSubjects(p,selected).map(pr=>this.state(pr)).filter(s=>!s.nextDueAt||at>=Date.parse(s.nextDueAt)||s.lastHint>s.consumedHint&&(!s.lastStartedAt||at-Date.parse(s.lastStartedAt)>=Math.min(p.pollIntervalMs,5000)));
     rows.sort((a,b)=>(Date.parse(a.lastStartedAt??'1970-01-01T00:00:00Z')-Date.parse(b.lastStartedAt??'1970-01-01T00:00:00Z'))||a.pr-b.pr);
     return rows.map(s=>({pr:s.pr,reason:s.lastHint>s.consumedHint?'hint_requires_source_check':'periodic_backfill',originalSequence:s.sequence}));
   }
-  due(){return this.transaction(()=>{const all=this.dueAt(Date.now()),p=this.profile();return {subjects:all.slice(0,p.maxSubjectsPerTick),deferred:all.slice(p.maxSubjectsPerTick),modelTasksStarted:0};});}
+  due(selected?:readonly number[]){return this.transaction(()=>{const all=this.dueAt(Date.now(),selected),p=this.profile();return {subjects:all.slice(0,p.maxSubjectsPerTick),deferred:all.slice(p.maxSubjectsPerTick),modelTasksStarted:0};});}
   private knownPublished(pr:number){
     const p=this.profileFor(pr),known:Array<{id:number;bodySha256:string}>=[];
     const rows=this.db.prepare("SELECT e.data,o.id AS operation,i.candidate FROM events e JOIN operations o ON e.object='publication:'||o.id JOIN items i ON i.id=o.item WHERE e.kind='publication_verified'").all() as Row[];
@@ -119,7 +122,7 @@ export class EventRecords {
   }
   beginPoll(pr:number,directory:string,explicit=false){return this.transaction(()=>{
     if(dirname(directory)!==this.directory||!new RegExp(`^source-poll-${pr}-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`).test(basename(directory)))throw new Error('event_capture_must_belong_to_original_queue');
-    const p=this.profileFor(pr),s=this.state(pr),due=explicit?{reason:'explicit_collected_candidate_source_check'}:this.dueAt(Date.now()).find(x=>x.pr===pr);if(!due)return {started:false as const,reason:'not_due',originalSequence:s.sequence};
+    const p=this.profileFor(pr),s=this.state(pr),due=explicit?{reason:'explicit_collected_candidate_source_check'}:this.dueAt(Date.now(),[pr])[0];if(!due)return {started:false as const,reason:'not_due',originalSequence:s.sequence};
     s.sequence++;s.lastStartedAt=now();s.nextDueAt=new Date(Date.now()+p.pollIntervalMs).toISOString();if(explicit){s.complete=false;s.lastProblem={reason:'explicit_collected_source_read_pending',sequence:s.sequence};}
     const data={pr,sequence:s.sequence,directory,startedAt:s.lastStartedAt,controllerPid:process.pid,hintWatermark:s.lastHint,reason:due.reason,profileSha256:hash(canonical(p)),knownPublished:this.knownPublished(pr)};
     this.save(pr,s);this.event('poll_started',sourceKey(p.repository,pr),data);return {started:true as const,...data};
@@ -203,5 +206,5 @@ export class EventRecords {
     return {...s,currentResult:s.lastProblem?{complete:false,gaps:[s.lastProblem.reason],candidate:null}:index?.result??null,lastCapturedResult:index?.result??null,originals:index?.records??[],next:'bounded_source_check_and_existing_queue_assessment',modelTasksStarted:0};
   }
   source(pr:number){return this.transaction(()=>this.view(pr));}
-  status(){return this.transaction(()=>{const p=this.profile();return {profileSha256:hash(canonical(p)),subjects:p.prs.map(pr=>this.view(pr)),automaticMerge:false,modelTasksStarted:0};});}
+  status(selected?:readonly number[]){return this.transaction(()=>{const p=this.profile();return {profileSha256:hash(canonical(p)),subjects:this.selectedSubjects(p,selected).map(pr=>this.view(pr)),automaticMerge:false,modelTasksStarted:0};});}
 }

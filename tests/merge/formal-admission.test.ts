@@ -748,6 +748,87 @@ test('ordinary project reception isolates an offline same-repository PR by its e
   assert.equal(await f.count(),0);
 });
 
+test('the normal workbench isolates a corrupt composition report in the same queue while a selected corrupt report blocks',async t=>{
+  const {f,remote,definition,plan,H,B,target}=await receptionHttpFixture(t);
+  const docker=await dockerProtocolFixture(t),repo=f.live.candidate.repository;
+  const heads=[H,await f.newHead()],snapshots=[];
+  const at=new Date().toISOString(),context=join(f.root,'isolated-composition-context.json');
+  await writeFile(context,canonical(f.q.formalReviews().currentSource(f.item).context));
+  for(const [index,head] of heads.entries()){
+    const pr=91+index,path=join(f.root,'isolated-member-'+pr);
+    const snapshot=await Snapshot.create(path,repo,pr,[],[]);
+    snapshot.manifest.candidate={repository:repo,pr,H:head,B,mergeBase:B,targetRef:target,observedAt:at};
+    await snapshot.artifact(Buffer.from('Fixture unrelated composition member '+pr),{kind:'pr',round:1,retrievedAt:at,provenance:'local_fixture',status:200});
+    snapshot.manifest.rounds.push({number:1,startedAt:at,finishedAt:at,coverage:{},sources:[],notes:[],gaps:[],limitations:['fixture'],current:true});
+    await snapshot.save();await snapshot.close();snapshots.push(path);
+  }
+  const verification=join(f.root,'isolated-composition-verification'),testPlan=join(f.root,'isolated-composition-tests.json');
+  await writeFile(testPlan,canonical({schemaVersion:2,executor:docker.config,tools:[{id:'unrelated-check',argv:[docker.config.node,'-e',''],timeoutMs:10000}]}));
+  const tested=await verify({snapshots,objects:f.entry.objects,output:verification,plan:testPlan});
+  assert.equal(tested.exit,0,JSON.stringify(tested.report.gaps));
+  const packet=await readPacket(snapshots[1]!,verification,context,snapshots),{item}=f.q.import(packet);
+  assert.deepEqual(packet.summary.composition?.subject.members.map(member=>member.candidate.pr),[91,92]);
+  const other={id:'other-composition',title:'Unrelated combined work',item,store:f.store};
+  const peer=await additionalFixture(t,'kimi'),account={id:7,login:'fixture'};
+  const repository={id:remote.profile.repositoryId,nodeId:'R_SELECTED',full_name:repo,description:'Isolated same-queue work',private:true,archived:false,
+    defaultBranchRef:{name:target,target:{oid:B}},updated_at:at};
+  const issue=f.live.issue;
+  await remote.change({related:{[`repos/${repo}/issues/${issue.number}`]:{...issue,html_url:issue.url}}});
+  const catalog=JSON.parse(await readFile(definition.receptionControls.path,'utf8')),catalogPath=join(f.root,'shared-reception-catalog.json');
+  const catalogBytes=canonical({...catalog,entries:[...catalog.entries,{id:'bad-composition',source:other.id,
+    compositionReview:{scopeIssue:f.entry.issue.number,config:f.entry.config,workflowRevision:firstCodingWorkflowRevision,
+      peer:{tool:'kimi',executable:peer.binary,model:'fixture/model',effort:'future-depth'},budgets:[]}}]});
+  await writeFile(catalogPath,catalogBytes);
+  await writeFile(plan,canonical({...definition,sources:[...definition.sources,other],githubProjects:true,
+    aiSettings:{root:join(f.root,'ai-settings'),configured:[{tool:'kimi',path:peer.binary}],disabledMcpServers:[]},
+    receptionControls:{path:catalogPath,sha256:hash(catalogBytes)}}));
+  const db=new DatabaseSync(join(f.store,'queue.sqlite'));
+  const record=db.prepare('SELECT p.report_hash AS hash,b.bytes FROM items i JOIN packets p ON i.current_packet=p.id JOIN blobs b ON b.hash=p.report_hash WHERE i.id=?').get(item) as {hash:string;bytes:Uint8Array};
+  const change=db.prepare('UPDATE blobs SET bytes=? WHERE hash=?');
+  change.run(Buffer.from('{}'),record.hash);
+  t.after(()=>db.close());
+  assert.throws(()=>f.q.status(),/stored_evidence_hash_mismatch/);
+  const app=await startWorkbench(plan,undefined,{
+    githubReader:async()=>({query:async op=>({status:200,headers:{},provenance:'local protocol fixture',
+      body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository}})})}),
+    aiProbe:async(tool,path,directory)=>({id:hash(path),tool,path,version:'fixture',available:path===peer.binary,reason:null,authentication:'subscription',
+      models:[{id:'fixture/model',name:'Protocol fixture',description:'Fixture',resolvedId:null,efforts:['future-depth'],defaultEffort:'future-depth',isDefault:true}],
+      observedAt:at,capabilities:{readonlyMessages:true,scopedTools:false,ownedControl:false,impactReports:tool==='kimi'},evidence:directory})
+  });
+  try{
+    const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json',
+      'X-Tongxu-Account':String(account.id),'X-Tongxu-Project':String(repository.id)};
+    const request=async(path:string,body?:unknown,status=200)=>{
+      const response=await fetch(url.origin+path,body===undefined?{headers}:{method:'POST',headers,body:canonical(body)});
+      const value=await response.json() as any;assert.equal(response.status,status,JSON.stringify(value));return value;
+    };
+    await request('/api/github/projects');
+    const state=()=>request('/api/state');
+    const selected=(await state()).tasks;
+    assert.equal(selected.find((task:any)=>task.id===f.entry.source).available,true);
+    assert.equal(selected.find((task:any)=>task.id===other.id).available,false);
+    assert.equal((await request('/api/reception/explicit-receiver/check',{})).newModelInputs,0);
+    assert.equal((await request('/api/reception/bad-composition/check',{},503)).error,'stored_evidence_hash_mismatch');
+    const expectedPacket=f.q.formalReviews().currentSource(f.item).packet;
+    await request('/api/reception/explicit-receiver/start',{expectedPacket},202);
+    const deadline=Date.now()+5000;
+    for(;;){
+      const reception=(await state()).receptions.find((row:any)=>row.id==='explicit-receiver');
+      if(!reception.controllerActive){assert.equal(reception.problem,'formal_delivery_review_required');break;}
+      if(Date.now()>deadline)assert.fail(JSON.stringify(reception));
+      await delay(30);
+    }
+    assert.equal(await f.count(),0);
+    await request('/api/ai-settings/scan',{});
+    await request('/api/ai-settings/role',{revision:0,role:'verifier_impact',choice:{providerId:hash(peer.binary),model:'fixture/model',effort:'future-depth'}});
+    const formal=await request('/api/formal-review/'+f.entry.id+'/prepare',{requestId:'selected-with-unrelated-damaged-report'});
+    const source=f.q.formalReviews().state(formal.operation).request.material.sourceEvidence;
+    assert.equal(source.source,'original_registered_source_get');
+    assert.deepEqual(source.candidateMaterial.map((candidate:any)=>candidate.item),[f.item]);
+    assert.equal((await f.calls()).length,0);
+  }finally{await app.close();change.run(record.bytes,record.hash);}
+});
+
 for(const split of [false,true])test('a reviewed member cannot authorize reception of the separately tested ordered composition'+(split?' from another configured queue':''),async t=>{
   const source=await formalFixture(t),review=await dualReview(t,source),docker=await dockerProtocolFixture(t);
   assert.equal(review.phase,'pass');
@@ -1226,27 +1307,90 @@ test('actual managed merge closes once with real Git and Docker evidence and a n
   const reception=join(f.root,'actual-reception.json');
   const receiveRequest:ActionRequest={...ready.action,action:'receive',item:imported.item,
     candidate:{H:f.H,B:base,subjectSha256:null},resourceRefs:[]};
-  const authority=q.authority(),intent='receive-exact-actual-merge';
+  const authority=q.authority();
   const receiveGrant=ready.adopt({kind:'confirm_action',adoption:adoption.sha,performerRole:'receiver',request:receiveRequest,
     expiresAt:new Date(Date.now()+3600000).toISOString()},authority);
-  authority.reserveAction(intent,receiveRequest,'receiver',receiveGrant.sha,[adoption.observation,receiveGrant.observation]);
-  const receptionPlan={...f.plan,store:queue,item:imported.item,objects:join(verification,'objects'),material:[{path:readback,sha256:hash(originalBytes)}],
-    governance:{authorityIntent:intent,resourceRequests:[]}};
-  await writeFile(reception,canonical(receptionPlan));
-  await assert.rejects(runReception(reception),/formal_delivery_composition_review_required/);
+  const receptionPlan=canonical({...f.plan,store:queue,item:imported.item,objects:join(verification,'objects'),material:[{path:readback,sha256:hash(originalBytes)}]});
+  await writeFile(reception,receptionPlan);
+  const catalog=join(f.root,'actual-page-review-control.json'),pagePlan=join(f.root,'actual-page.json');
+  const compositionReview={scopeIssue:ready.issue.number,config:review.config,workflowRevision:review.workflowRevision,peer:review.peer,budgets:[]};
+  const catalogBytes=canonical({schemaVersion:1,kind:'tongxu-reception-controls',entries:[
+    {id:'actual-review',source:'actual',compositionReview,template:{path:reception,sha256:hash(receptionPlan)},authorization:receiveGrant.sha,budgets:[]},
+    {id:'original-pr',source:'pr',compositionReview}
+  ]});
+  await writeFile(catalog,catalogBytes);
+  await writeFile(pagePlan,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Fixture actual independent review',
+    goal:'Receive the exact actual merge',sources:[{id:'actual',title:'Actual result',store:queue,item:imported.item},
+      {id:'pr',title:'Original PR',store:f.store,item:f.item}],githubProjects:true,receptionControls:{path:catalog,sha256:hash(catalogBytes)}}));
+  const account={id:22,login:'fixture-executor'},repositoryId=ready.binding.repositoryId;
+  let projectId=repositoryId;
+  const open=()=>startWorkbench(pagePlan,undefined,{githubReader:async()=>({query:async op=>{
+    const repository={id:projectId,nodeId:'R_ACTUAL_'+projectId,full_name:ready.binding.repository,description:'Isolated actual merge',
+      private:true,archived:false,defaultBranchRef:{name:ready.binding.targetRef,target:{oid:actual.mergeCommit}},updated_at:new Date().toISOString()};
+    return {status:200,headers:{},provenance:'local protocol fixture',body:JSON.stringify({data:op==='projects'?
+      {account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository}})};
+  }})});
+  let app=await open();
+  t.after(()=>app.close());
+  const request=async(route:string,body?:unknown,status=200)=>{
+    const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json',
+      'X-Tongxu-Account':String(account.id),'X-Tongxu-Project':String(projectId)};
+    const response=await fetch(url.origin+route,body===undefined?{headers}:{method:'POST',headers,body:canonical(body)});
+    const value=await response.json() as any;assert.equal(response.status,status,JSON.stringify(value));return value;
+  };
+  const state=async()=>{
+    const state=await request('/api/state');
+    return {review:state.tasks.find((row:any)=>row.id==='actual').compositionReview,
+      reception:state.receptions.find((row:any)=>row.id==='actual-review')};
+  };
+  const settle=async(condition:(s:Awaited<ReturnType<typeof state>>)=>boolean)=>{
+    const deadline=Date.now()+90000;
+    do{const seen=await state();if(condition(seen))return seen;await delay(150);}
+    while(Date.now()<deadline);
+    return assert.fail(JSON.stringify(await state()));
+  };
+  const route='/api/reception/actual-review',selected={expectedPacket:imported.packet};
+  await request('/api/github/projects');
+  assert.equal(q.formalReviews().currentSource(imported.item).subjectSha256,null);
+  assert.equal((await request(route+'/review-prepare',{expectedPacket:imported.packet+77},503)).error,'formal_composition_review_candidate_changed');
+  assert.equal((await request('/api/reception/original-pr/review-prepare',{expectedPacket:f.q.formalReviews().currentSource(f.item).packet},503)).error,'formal_composition_review_candidate_changed');
+  await request(route+'/start',selected,202);
+  const waiting=await settle(s=>!s.reception.controllerActive);
+  assert.equal(waiting.reception.problem,'formal_delivery_composition_review_required');
+  assert.equal(await f.count(),1);
+  await assert.rejects(run('review-prepare',{...review,subjectSha256:'0'.repeat(64)}),error=>/formal_composition_review_candidate_changed/.test((error as any).stderr));
   const prepared=await run('review-prepare',review);
   assert.equal(prepared.subject.testedTree,actual.actualTree);
   assert.equal(prepared.action.candidate.B,base);
-  const grant=ready.adopt({kind:'confirm_action',adoption:adoption.sha,performerRole:'background',request:prepared.action,
-    expiresAt:new Date(Date.now()+3600000).toISOString()},q.authority());
-  const reviewed=await run('review',{...review,authorization:grant.sha});
-  assert.equal(reviewed.state,'pass',JSON.stringify(reviewed));
-  const accepted=await runReception(reception);
+  assert.equal(prepared.action.candidate.subjectSha256,null);
+  await app.close();projectId=repositoryId+1;app=await open();await request('/api/github/projects');
+  assert.equal((await request(route+'/review-prepare',selected,503)).error,'formal_composition_review_repository_changed');
+  await app.close();projectId=repositoryId;app=await open();await request('/api/github/projects');
+  const pagePrepared=await request(route+'/review-prepare',selected);
+  assert.equal(pagePrepared.workSha256,prepared.workSha256);
+  assert.equal(pagePrepared.newModelInputs,0);
+  const approval={...selected,proposalSha256:pagePrepared.proposalSha256};
+  assert.equal((await request(route+'/review-start',{...approval,proposalSha256:receiveGrant.sha},503)).error,'formal_composition_review_exact_authority_required');
+  const owner=ready.publishOwner(approval.proposalSha256);
+  await request(route+'/review-owner-apply',{...approval,sourceUrl:owner.url});
+  await app.close();app=await open();await request('/api/github/projects');
+  assert.equal((await state()).reception.review.proposal.applied,true);
+  await request(route+'/review-start',approval,202);
+  const reviewed=await settle(s=>!s.reception.review.active);
+  assert.equal(reviewed.review.state,'pass',JSON.stringify(reviewed));
+  const report=await request('/api/composition-review-report/actual/'+reviewed.review.operation);
+  assert.equal(report.originalsVerified,true);
+  await request(route+'/start',selected,202);
+  const accepted=(await settle(s=>!s.reception.controllerActive)).reception;
+  assert.equal(accepted.verdict,'ACCEPT_WITHIN_SCOPE',JSON.stringify(accepted));
   const done=await validateManagedMerge(f.store,ready.operation,queue,accepted.operation);
   assert.equal(done.merge.phase,'actual_merge_result_verified');
   assert.equal(ready.publisher.state().merges,1);
   assert.equal(f.q.status().claims.length,0);
   assert.equal((await validateManagedMerge(f.store,ready.operation,queue,accepted.operation)).duplicate,true);
+  await app.close();app=await open();await request('/api/github/projects');
+  await request(route+'/start',selected,202);
+  assert.equal((await settle(s=>!s.reception.controllerActive)).reception.operation,accepted.operation);
   assert.equal(await f.count(),2);
   const db=new DatabaseSync(join(f.store,'queue.sqlite'),{readOnly:true}),validationSha256=done.merge.validationSha256;
   let recordedProof:string;

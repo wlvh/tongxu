@@ -58,14 +58,19 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
   const current=(original=q)=>{
     admit();
     const selected=original.formalReviews().currentSource(source.item);
-    if(selected.packet!==packet||!selected.subjectSha256)throw new Error('formal_composition_review_candidate_changed');
-    return selected;
+    if(selected.packet!==packet)throw new Error('formal_composition_review_candidate_changed');
+    if(selected.subjectSha256)return selected.subjectSha256;
+    const actual=original.actualMergeReviewSubject(source.item,packet);
+    if(!actual)throw new Error('formal_composition_review_candidate_changed');
+    if(c.project&&actual.repositoryId!==c.project.repository)throw new Error('formal_composition_review_repository_changed');
+    return actual.sha256;
   };
   const executionKind=()=>JSON.parse(assertFormalDeliveryFile(profile.config).toString()).executionKind??'native_capture';
   const review=q.compositionReviewState(source.item,packet);
   const refreshSelected=async(selectedPacket:number)=>{await fixed();await refresh(q,selectedPacket);admit();};
   const checkBasis=(basis:CompositionReviewBasis)=>{
     if(c.project&&(basis.composition.subject.repository.toLowerCase()!==c.project.fullName.toLowerCase()||
+       basis.actualMerge&&basis.actualMergeRepositoryId!==c.project.repository||
        basis.sources.some(source=>source.profile.repositoryId!==c.project!.repository)))
       throw new Error('formal_composition_review_repository_changed');
   };
@@ -111,7 +116,7 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
   const selected=current(),kind=executionKind(),basis=q.compositionReviewBasis(source.item,packet,kind);
   checkBasis(basis);
   const issue=await observeCompositionReviewIssue(q,basis,profile.scopeIssue);
-  const plan=planFor(source,profile,packet,selected.subjectSha256!,issue.bodySha256);
+  const plan=planFor(source,profile,packet,selected,issue.bodySha256);
   const prepared=action==='prepare'?await prepareCompositionReviewAction(q,plan,retry===true):{...await prepareCompositionReview(q,plan),plan};
   const assertPrepared=gateFor(prepared.plan).admit;
   if(action==='start'){

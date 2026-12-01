@@ -469,6 +469,8 @@ test('first use literal edits preserve the frozen profile across validation corr
 test('first use explicit implementer settings freeze new plans while owner and later settings cannot rebind them',t=>firstUseProjectWork(t,'implementation-ai'));
 for(const mode of ['readonly-restart','readonly-index','readonly-flags','readonly-wire','readonly-nonread','readonly-terminal','readonly-release','readonly-check','readonly-zero-failed','readonly-project-restart'])test('first use ended readonly timeout strict host evidence '+mode,t=>firstUseProjectWork(t,mode));
 test('ordinary project restarts after an ended timeout with a healthy failed registered test',t=>firstUseProjectWork(t,'readonly-project-test'));
+test('first reviewed test runs without preparation input and restarts from the same H0 under its original Owner grant',t=>firstUseProjectWork(t,'readonly-first-registered-test'));
+test('first reviewed test cannot start its prepared successor after the original Owner grant is revoked',t=>firstUseProjectWork(t,'readonly-first-registered-revoked'));
 test('stopped ordinary project cold-closes the original ended readonly timeout',t=>firstUseProjectWork(t,'readonly-project-stop'));
 test('ordinary project closes an ended tested timeout after grant expiry and requires fresh preparation and Owner approval',t=>firstUseProjectWork(t,'readonly-project-expired-grant'));
 test('ordinary project can prepare again when the grant expires after timeout closure before successor registration',t=>firstUseProjectWork(t,'readonly-project-grant-expires-after-close'));
@@ -540,6 +542,7 @@ test('frozen V4 work starts while newer V5 approval on the same Issue is unreada
 test('ordinary V5 catalog creation refuses approval lost during Owner authorization',t=>firstUseProjectWork(t,'project-new-file-approval-catalog'));
 test('both HTTP start routes refuse unreadable V5 approval before first native input',t=>firstUseProjectWork(t,'project-new-file-approval-first-send'));
 test('ordinary Issue revision preserves review obligation, reads back I1 and requires both reviewers before implementation',t=>firstUseProjectWork(t,'issue-revision'));
+test('ordinary Issue revision recovers a lost write receipt with both initial blockers and sends them to both I1 reviewers',t=>firstUseProjectWork(t,'issue-revision-hidden-blockers'));
 test('ordinary Issue revision stopped before PATCH closes out after cold reopen and sends once from a new work',t=>firstUseProjectWork(t,'issue-revision-stop'));
 test('ordinary stopped unsent Issue revision closes after a third body and opens new work without PATCH',t=>firstUseProjectWork(t,'issue-revision-stop-third-body'));
 test('ordinary older marked Issue work reopens and sends the saved original goal to both reviewers and revision author',t=>firstUseProjectWork(t,'issue-revision-legacy'));

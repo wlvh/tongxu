@@ -46,10 +46,14 @@ export async function readyFromReception(t:test.TestContext,f:Awaited<ReturnType
   writeFileSync(exe,code,{mode:0o700});
   const profile:AuthorityProfile={schemaVersion:1,kind:'tongxu-owner-source-profile',repository:'fixture/reception',issue:7,ownerId:11,executorId:sharedAccount?11:22,ghExecutable:exe,ghSha256:hash(code),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:86400000,...(sharedAccount?{sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision' as const,sha256:'a'.repeat(64)}}}:{})};
   const a=f.q.authority();a.configure(bytes(profile));
-  function adopt(p:any,authority=a){const prepared=authority.prepare('merge-proposal-'+(++commentId),bytes(p)),sha=prepared.proposalSha256,id=commentId,body=ownerDecisionText(sha),at=new Date().toISOString(),url=`https://github.com/fixture/reception/issues/7#issuecomment-${id}`,nodeId='IC_fixture_'+id;
+  function publishOwner(sha:string){const id=++commentId,body=ownerDecisionText(sha),at=new Date().toISOString(),url=`https://github.com/fixture/reception/issues/7#issuecomment-${id}`,nodeId='IC_fixture_'+id;
     const comment={id,node_id:nodeId,user:{id:11,type:'User'},body,created_at:at,updated_at:at,issue_url:'https://api.github.com/repos/fixture/reception/issues/7',html_url:url};
     const graph={data:{viewer:{databaseId:profile.executorId},node:{__typename:'IssueComment',id:nodeId,fullDatabaseId:String(id),author:{__typename:'User',databaseId:11},editor:null,lastEditedAt:null,body,createdAt:at,updatedAt:at,url,issue:{number:7,repository:{nameWithOwner:'fixture/reception'}}}}};
-    sources[id]={graph,comment};writeFileSync(sourcePath,bytes(sources));const observation=fixtureOwnerObservation(profile,sha,id,bytes(graph),bytes(comment),at);authority.apply(sha,observation);return {sha,observation};
+    sources[id]={graph,comment};writeFileSync(sourcePath,bytes(sources));return {url,observation:fixtureOwnerObservation(profile,sha,id,bytes(graph),bytes(comment),at)};
+  }
+  function adopt(p:any,authority=a){
+    const {proposalSha256:sha}=authority.prepare('merge-proposal-'+randomUUID(),bytes(p)),{observation}=publishOwner(sha);
+    authority.apply(sha,observation);return {sha,observation};
   }
   const ledger=await ledgerFixture(t),r=f.q.receiverState(operation),e=f.q.receiverEvidence(operation),body={goals:['Exercise explicit fixture managed merge'],nonGoals:['No real GitHub update'],preserve:[],acceptance:['Exact original request and actual tree'],constraints:['No personal credential fallback']};
   if(!options.emptyBudget)f.q.resources().configure(bytes(ledger.profile));
@@ -67,7 +71,7 @@ export async function readyFromReception(t:test.TestContext,f:Awaited<ReturnType
     const authority=queue.authority();authority.configure(bytes(profile));
     return adopt({kind:'adopt_scope',scopeId:e.context.scope.id,scopeVersion:e.context.scope.version,body,previousAdoption:null},authority);
   };
-  return {...f,receiverPlan:f.plan,operation,binding,request,action,publisher,ledger,a,scope,confirmation,adopt,adoptScopeFor,issue,observations,sourcePath,plan,fresh};
+  return {...f,receiverPlan:f.plan,operation,binding,request,action,publisher,ledger,a,scope,confirmation,adopt,adoptScopeFor,publishOwner,issue,observations,sourcePath,plan,fresh};
 }
 
 /** Explicit API/credential-class fixtures; not real deployment identity proof. */

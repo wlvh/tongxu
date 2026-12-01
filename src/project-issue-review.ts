@@ -20,7 +20,8 @@ import type {IssueProposalAssociation} from './project-work-store.js';
 import type {Composition} from './composition.js';
 import type {CompositionGitProof} from './composition-git.js';
 
-export type IssueRevisionContext={previousBody:string;previousBodySha256:string;proposalSha256:string;correctness:FormalReview;minimality:FormalReview};
+type RevisionFindings={correctness:FormalReview;minimality:FormalReview;unresolvedFindings?:FormalFinding[]};
+export type IssueRevisionContext=RevisionFindings&{previousBody:string;previousBodySha256:string;proposalSha256:string};
 export type ReviewMaterial={work:string;repository:string;issue:{number:number;body:string;bodySha256:string;url:string};goal:string;head:string;
   workflowRevision?:string;
   association?:IssueProposalAssociation;
@@ -69,7 +70,14 @@ export function hasIssueAcceptancePlan(body:string){
   }
   return false;
 }
-type RevisionInput={material:ReviewMaterial;correctness:FormalReview;minimality:FormalReview;unresolvedFindings?:FormalFinding[]};
+type RevisionInput=RevisionFindings&{material:ReviewMaterial};
+
+export function issueRevisionInput(material:ReviewMaterial,review:{
+  correctness:{exchanged:FormalReview};minimality:{exchanged:FormalReview};unresolvedFindings?:FormalFinding[];
+}):RevisionInput{
+  return {material,correctness:review.correctness.exchanged,minimality:review.minimality.exchanged,
+    ...(review.unresolvedFindings?{unresolvedFindings:review.unresolvedFindings}:{})};
+}
 
 export async function readProjectIssueRevision(directory:string,input:RevisionInput){
   if(!await exists(directory))return null;

@@ -28,7 +28,7 @@ export type CompositionReviewBasis={item:string;packet:number;fingerprint:string
     registeredTools:Array<{id:string;argv:string[];timeoutMs:number;expectedSampleIds?:string[]}>;
     stages:Array<{index:number;tools:Array<{id:string;exitCode:number;stdoutSha256:string;stderrSha256:string;sandboxSha256:string;
       structured?:{sha256:string;observations:SampleSet}}>}>};
-  sources:CompositionReviewSource[];actualMerge?:ActualMergeReviewBasis};
+  sources:CompositionReviewSource[];actualMerge?:ActualMergeReviewBasis;actualMergeRepositoryId?:number};
 export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:string;sourceSha256:string;material:ReviewMaterial;
   operation:string;intent:string;directory:string;executionKind:'fixture'|'native_capture';workflowPackageSha256:string;resources:ResourceRequest[];
   captureStartRequired?:true;memberWorkSha256?:string;workbenchProject?:{account:number;repository:number;fullName:string}};

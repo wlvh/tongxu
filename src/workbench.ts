@@ -106,10 +106,14 @@ export function receptionStage(o: Row) {
 }
 const safeError = (e: unknown) => e instanceof Error && /^[a-z0-9_]+$/.test(e.message) ? e.message : 'source_unavailable';
 type StoreSnapshot = { value: Row; observedAt: string } | { error: string; observedAt: string };
+async function selectedSnapshot(store:string,selected:string[]):Promise<StoreSnapshot>{
+  try{return {value:await QueueStore.observe(store,selected,[],selected,selected),observedAt:new Date().toISOString()};}
+  catch(e){return {error:safeError(e),observedAt:new Date().toISOString()};}
+}
 async function stores(p: WorkbenchPlan) {
   return new Map<string, StoreSnapshot>(await Promise.all([...new Set(p.sources.map(s => s.store))].map(async store => {
-    try { const selected=p.sources.filter(s=>s.store===store).map(s=>s.item);return [store, { value: await QueueStore.observe(store, selected, [], selected), observedAt: new Date().toISOString() }] as const; }
-    catch (e) { return [store, { error: safeError(e), observedAt: new Date().toISOString() }] as const; }
+    const selected=p.sources.filter(s=>s.store===store).map(s=>s.item);
+    return [store,await selectedSnapshot(store,selected)] as const;
   })));
 }
 function judgment(o: Row) {
@@ -125,9 +129,14 @@ function publication(pub: Row | undefined) {
 }
 export async function workbenchState(p: WorkbenchPlan) {
   const snapshots = await stores(p), tasks: Row[] = [], events: Row[] = [];
+  const pairSnapshots=new Map(snapshots);
   for (const s of p.sources) {
-    const snapshot = snapshots.get(s.store)!, base = { id: s.id, title: s.title, observedAt: snapshot.observedAt };
+    const shared=snapshots.get(s.store)!;
+    const snapshot='error' in shared&&p.sources.some(other=>other.store===s.store&&other.item!==s.item)?
+      await selectedSnapshot(s.store,[s.item]):shared;
+    const base = { id: s.id, title: s.title, observedAt: snapshot.observedAt };
     if ('error' in snapshot) { tasks.push({ ...base, available: false, error: snapshot.error }); continue; }
+    pairSnapshots.set(s.store,snapshot);
     const q = snapshot.value, item = q.items.find((i: Row) => i.id === s.item);
     if (!item) { tasks.push({ ...base, available: false, error: 'selected_task_not_found' }); continue; }
     const ops = q.operations.filter((o: Row) => o.item === s.item&&!o.result?.implementation&&(!o.result?.formalReview||o.result?.receiver));
@@ -155,7 +164,7 @@ export async function workbenchState(p: WorkbenchPlan) {
       operations, collaboration:q.collaboration[s.item], eventRevision: q.events.at(-1)?.id ?? 0, productionActionAllowed: false });
     for (const e of q.events.filter((e: Row) => ops.some((o: Row) => o.id === e.object) && ['receiver_reserved', 'receiver_dispatch_registered', 'receiver_judgment_recorded', 'receiver_closed_unresolved','receiver_invalid_result_recorded','receiver_correction_registered'].includes(e.kind))) events.push({ id: s.id + ':' + e.id, source: s.id, title: s.title, kind: e.kind, observedAt: e.observed_at });
   }
-  for (const [store, snapshot] of snapshots) {
+  for (const [store, snapshot] of pairSnapshots) {
     if (!('value' in snapshot)) continue;
     const selected = p.sources.filter(s => s.store === store), q = snapshot.value;
     for (const e of q.events.filter((e: Row) => e.kind === 'pair_registered')) {

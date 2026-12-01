@@ -57,9 +57,11 @@ type RecoverCombination=(work:FormalProjectWork,candidate:FormalFrozenRequest['c
 type StoredWorkCheck={verify:VerifyCombination;recover:RecoverCombination};
 type InstalledMergeBasis={repositoryId:number;target:string;reviewedBase:string;observedTip:string};
 async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>{
-  await sourceTick(source.store);
   const q=await QueueStore.open(source.store);
   try{
+    const anchor=q.formalDeliveryAnchor(source.item);
+    if(source.formalPR&&!sameFormalPR(anchor,source.formalPR))throw new Error('formal_delivery_source_changed');
+    await sourceTick(source.store,false,{items:[source.item],prs:[anchor.pr]});
     const candidate=q.formalReviews().currentSource(source.item).candidate,p=q.events().configuration();
     if(candidate.repository.toLowerCase()!==p.repository.toLowerCase()||!p.prs.includes(candidate.pr))
       throw new Error('formal_source_profile_not_selected');
@@ -69,7 +71,11 @@ async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>
     if(!observation.result.complete||!c)throw new Error('formal_live_source_incomplete');
     const selected={repository:p.repository,pr:c.pr,H:c.H,B:c.B,target:c.targetRef};
     const issue=await readFormalIssue(p,selected,entry.issue.number,join(entry.root,'issue-'+randomUUID()));
-    const candidateMaterial=q.status().items.filter((i:Row)=>i.candidate.H===c.H&&i.candidate.B===c.B&&i.candidate.targetRef===c.targetRef&&i.candidate.pr===c.pr)
+    const candidates=()=>q.candidateStatuses({repository:selected.repository,pr:selected.pr,H:selected.H,B:selected.B,targetRef:selected.target});
+    const pending=candidates().filter(item=>item.id!==source.item&&
+      item.eventSource.some((event:Row)=>event.registered&&event.current&&!event.materialBound));
+    for(const item of pending)q.events().reconcilePackets([item.id]);
+    const candidateMaterial=candidates()
       .map((i:Row)=>({item:i.id,packet:i.currentPacket,summary:{evidenceComplete:i.summary.evidenceComplete,gaps:i.summary.gaps,
         tree:i.summary.tree,reportId:i.summary.reportId,limitations:i.summary.limitations}}));
     const records=observation.records.filter(r=>['pr','comments','inline','reviews','target'].includes(r.kind))
@@ -342,7 +348,7 @@ export class FormalReviewControls{
     const snapshot=q.workflowReleaseSnapshot(entry.id,selected.item,selected.operation);
     if(!snapshot.applicable)continue;
     const bound=!!(selected.request.projectWork||selected.request.projectCombination||selected.request.projectWorkTest);
-    const report=q.status().items.find((item:Row)=>item.id===selected.item);
+    const report=q.status([],[],[],[selected.item]).items[0];
     if(!report?.summary.evidenceComplete||!report.summary.reportId||snapshot.reportId!==report.summary.reportId)continue;
     const expected=selected.request.candidate,tree=await gitReadOnly(selected.request.project.objects,['rev-parse',expected.H+'^{tree}']);
     if(report.summary.tree!==tree||!selected.request.material.sourceEvidence?.candidateMaterial?.some((original:Row)=>
@@ -426,9 +432,9 @@ export class FormalReviewControls{
    try{
     const records=q.formalReviews(),configured=records.currentSource(source.item);
     if(source.formalPR&&!sameFormalPR(configured.candidate,source.formalPR))throw new Error('formal_delivery_source_changed');
-    const items=q.status().items.filter((item:Row)=>item.candidate.kind!=='development-task'&&item.candidate.pr===configured.candidate.pr&&
-       item.candidate.repository===configured.candidate.repository&&item.candidate.targetRef===configured.candidate.targetRef&&
-       item.candidate.H===H&&canonical(item.context.scope)===canonical(configured.context.scope));
+    const {repository,pr,targetRef}=configured.candidate;
+    const items=q.candidateStatuses({repository,pr,targetRef,H,...(linked?{B:linked.B}:{})})
+      .filter(item=>canonical(item.context.scope)===canonical(configured.context.scope));
     for(const item of items){
      const {repository,pr,B,targetRef}=item.candidate;
      if(linked&&(repository.toLowerCase()!==linked.repository.toLowerCase()||pr!==linked.pr||B!==linked.B||targetRef!==linked.target))continue;
@@ -984,7 +990,8 @@ export class FormalReviewControls{
    const peerMode=dualSelections?selectFormalPeerMode(dualSelections.verifier_impact):undefined;
    if(dualSelections?.reviewer&&dualSelections.reviewer.tool!=='codex')throw new Error('ai_selected_provider_not_supported_by_operation');
    const original=records.currentSource(source.item);
-   const select=()=>q.status().items.find((i:Row)=>i.candidate.repository.toLowerCase()===live.candidate.repository.toLowerCase()&&i.candidate.pr===live.candidate.pr&&i.candidate.H===live.candidate.H&&i.candidate.B===live.candidate.B&&i.candidate.targetRef===live.candidate.target&&canonical(i.context.scope)===canonical(original.context.scope));
+   const select=()=>q.candidateStatuses({...live.candidate,targetRef:live.candidate.target})
+     .find(i=>canonical(i.context.scope)===canonical(original.context.scope));
    let selected=select();
    const needsVerification=()=>published&&!selected?.summary.evidenceComplete&&
      (!selected||!records.hasCurrentCandidateVerification(id+':candidate-material',selected.id,selected.currentPacket));

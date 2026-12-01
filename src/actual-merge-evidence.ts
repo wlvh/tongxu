@@ -33,5 +33,6 @@ export function actualMergeSubject(reference:Buffer,candidate:Candidate,context:
   const subject:Composition['subject']={kind:'actual-merged-verification',repository:candidate.repository,B:actualBase,targetRef:actual.target,
     members:[{index:0,candidate,manifestHash:manifestSha256,sourceGaps:report.inputs[0].sourceGaps}],
     testedHead:stage.head,testedTree:actualTree,individualAcceptanceInferred:false};
-  return {actualMerge,composition:{key:actualMerge.referenceSha256,sha256:hash(canonical({subject,actualMerge})),subject}};
+  return {actualMerge,repositoryId:binding.repositoryId,
+    composition:{key:actualMerge.referenceSha256,sha256:hash(canonical({subject,actualMerge})),subject}};
 }
