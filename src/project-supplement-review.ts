@@ -76,9 +76,9 @@ export async function readReviewedSupplement(root:string,input:SupplementReviewI
     const route=result.runtimes.find(runtime=>runtime.participant===message.to)?.route;
     if(!route?.sessionId||!message.reply?.reportedConsumption||!isAuthorityDigest(message.reply.finalSha256))throw new Error('project_supplement_review_binding_changed');
     const review=validateFormalReview(JSON.parse(message.reply.report),input.H1,inputSha256);
-    return {seat:message.id,sessionId:route.sessionId,sha256:message.reply.finalSha256,verdict:review.verdict};
+    return {seat:message.id,sessionId:route.sessionId,sha256:message.reply.finalSha256,review};
   });
   if(replies[0]!.sessionId===replies[1]!.sessionId||replies[2]!.sessionId!==replies[0]!.sessionId||replies[3]!.sessionId!==replies[1]!.sessionId)throw new Error('project_supplement_review_binding_changed');
-  if(replies.slice(2).some(reply=>reply.verdict!=='PASS'))return null;
-  return {inputSha256,reviewRun:run,requirement:value.requirement,acceptance:value.acceptance,validation:value.validation,replies:replies.map(({verdict:_,...reply})=>reply)};
+  if(replies.slice(2).some(reply=>reply.review.verdict!=='PASS')||replies.slice(0,2).some(reply=>reply.review.findings.some(f=>f.priority<2)))return null;
+  return {inputSha256,reviewRun:run,requirement:value.requirement,acceptance:value.acceptance,validation:value.validation,replies:replies.map(({review:_,...reply})=>reply)};
 }

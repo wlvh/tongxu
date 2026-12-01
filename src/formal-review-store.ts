@@ -17,7 +17,7 @@ import type {AuthorityRecords} from './authority-store.js';
 import type {OwnerObservation} from './authority-source.js';
 import type {ResourceRecords,ResourceOutcome} from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
-import {sameFormalCandidate,validateFormalCandidate,validateFormalReview,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
+import {dualFormalBatch,sameFormalCandidate,validateFormalCandidate,validateFormalReview,validateFormalVerification,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {proveUnsentFormalReviewer,readCaptureGapOriginals,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
@@ -263,7 +263,8 @@ export class FormalReviews{
        original.project.testPlanSha256!==request.project.testPlanSha256||
        old.stages.some((s:Row)=>s.dispatched&&(!s.returned||s.stage.role==='fix'||s.stage.role==='test')))return null;
     if(!original.workflowReview&&result?.status==='pass'&&this.endedSingleReviewer(old))return 'single_seat_to_dual';
-    if(original.workflowReview&&result?.reason==='formal_dual_terminal_capture_missing'&&stored.originalClosure===undefined&&
+    if(original.workflowReview&&(result?.reason==='formal_dual_terminal_capture_missing'&&stored.originalClosure===undefined||
+       result?.reason==='formal_dual_blocking_findings_unresolved')&&
        !changedFormalPeer(original,request)&&original.peerMode===request.peerMode&&
        original.workflowReview.correctness.revision===request.workflowReview.correctness.revision&&
        original.workflowReview.correctness.packageSha256===request.workflowReview.correctness.packageSha256&&
@@ -777,6 +778,41 @@ export class FormalReviews{
       return true;
     }catch{return false;}
   }
+  private resolvedReviewFindings(result:Row,stages:ReturnType<FormalReviews['stage']>[],f:ReturnType<FormalReviews['fixed']>){
+    const prefix='round-'+this.executionRound(f)+'/';
+    const stage=(name:string)=>stages.find(s=>s.stage.key===prefix+name);
+    try{
+      const reports=(seat:'correctness'|'impact')=>{
+        const initial=stage(seat+'-initial')?.returned,exchange=stage(seat+'-exchange')?.returned;
+        if(!initial||!exchange)throw new Error('formal_original_reviews_required');
+        return stages.filter(s=>s.stage.key.startsWith(prefix+seat+'-material-')||
+          s.stage.key===prefix+seat+'-initial'||s.stage.key===prefix+seat+'-exchange').map(s=>{
+          if(!s.dispatched||!s.returned||s.returned.proof.native.sessionId!==initial.proof.native.sessionId||
+             !sameFormalCandidate(s.stage.candidate,f.request.candidate)||s.stage.materialSha256!==f.request.material.sha256)
+            throw new Error('formal_original_reviews_required');
+          return validateFormalReview(seat==='impact'?s.returned.result.report:s.returned.result,s.stage.candidate.H,s.stage.materialSha256);
+        });
+      };
+      const batch=dualFormalBatch(f.request.candidate,reports('correctness'),reports('impact'));
+      if(!batch)return result.reviewKey===prefix+'correctness-exchange'&&result.peerReviewKey===prefix+'impact-exchange';
+      const rounds=result.exchangeRounds;
+      if(result.reviewKey!==prefix+'correctness-final'||result.peerReviewKey!==prefix+'impact-final'||
+         result.batchSha256!==batch.sha256||!Number.isSafeInteger(rounds)||rounds<1||rounds>3)return false;
+      const verified=(name:string,seat:'correctness'|'impact')=>{
+        const observed=stage(name),original=stage(seat+'-initial')!.returned!;
+        if(!observed?.dispatched||!observed.returned||observed.returned.proof.native.sessionId!==original.proof.native.sessionId)
+          throw new Error('formal_original_reviews_required');
+        return validateFormalVerification(seat==='impact'?observed.returned.result.report:observed.returned.result,batch);
+      };
+      for(let i=0;i<rounds;i++){
+        verified('fact-'+i,'correctness');
+        verified('impact-'+i,'impact');
+      }
+      const fact=verified('fact-'+rounds,'correctness'),impact=verified('impact-'+rounds,'impact');
+      return [fact,impact].every(report=>report.assessments.every(finding=>finding.decision==='refuted'))&&
+        canonical(fact)===canonical(result.synthesis);
+    }catch{return false;}
+  }
   recoverProjectCombination(id:string,originalOperation:string,binding:FormalCombinationBinding|null){return this.transaction(()=>{
     const f=this.fixed(id),old=f.events.find(e=>e.kind==='formal_review_combination_recovered')?.data;
     const value={requestSha256:f.registration.requestSha256,originalOperation,binding};
@@ -899,7 +935,8 @@ export class FormalReviews{
     if(stored?.result.status==='pass'){
       const reason=f.request.material?.reviewPages&&!f.request.workflowReview?'formal_legacy_paged_material_unsupported'
         :f.request.material?.reviewPages&&stored.result.verifiedPageQueue!==(f.request.pageQueue??2)?'formal_paged_material_coverage_unverified'
-        :f.request.workflowReview&&!this.closedReviewEvidence(stored.result,stages,f.request)?'formal_dual_terminal_capture_missing':null;
+        :f.request.workflowReview&&!this.closedReviewEvidence(stored.result,stages,f.request)?'formal_dual_terminal_capture_missing'
+        :f.request.workflowReview&&!this.resolvedReviewFindings(stored.result,stages,f)?'formal_dual_blocking_findings_unresolved':null;
       if(reason)terminal={result:{...stored.result,status:'needs_evidence',recordedStatus:'pass',reason}};
     }
     const captureGap=f.events.findLast(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
@@ -1057,7 +1094,7 @@ export class FormalReviews{
     this.update(id,{...op.result.formalReview,phase:result.status,controllerReturned:true},true);
     return this.state(id);
   });}
-  finish(id:string,result:Row,closure?:FormalFixClosureProof){return this.transaction(()=>{const f=this.fixed(id);if(result.status==='pass'){
+  finish(id:string,result:Row,closure?:FormalFixClosureProof){return this.transaction(()=>{const f=this.fixed(id);let checked:ReturnType<FormalReviews['state']>|undefined;if(result.status==='pass'){
     if(f.request.material?.reviewPages&&!f.request.workflowReview)throw new Error('formal_legacy_paged_material_unsupported');
     if(f.request.material?.reviewPages&&result.verifiedPageQueue!==(f.request.pageQueue??2))throw new Error('formal_paged_material_coverage_unverified');
     this.check(id);const review=this.stage(id,result.reviewKey);if(review.stage.role!=='reviewer'||!review.returned||!sameFormalCandidate(review.stage.candidate,result.candidate)||validateFormalReview(review.returned.result,review.stage.candidate.H,review.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_its_complete_reviewer');
@@ -1077,11 +1114,14 @@ export class FormalReviews{
         marker&&(a.stage.systemSha256===b.stage.systemSha256||review.returned.proof.native.threadId!==a.returned.proof.native.threadId||
           peer.returned.proof.native.threadId!==b.returned.proof.native.threadId||a.returned.proof.native.threadId===b.returned.proof.native.threadId)||
         validateFormalReview(peer.returned.result.report,peer.stage.candidate.H,peer.stage.materialSha256).verdict!=='PASS')throw new Error('formal_pass_requires_two_complete_original_reviewers');
+      checked=this.state(id);
+      if(!this.resolvedReviewFindings(result,checked.stages,f))
+        throw new Error('formal_dual_blocking_findings_unresolved');
     }
   }const old=f.events.find(e=>e.kind==='formal_review_terminal');if(old){if(canonical(old.data.result)!==canonical(result))throw new Error('formal_terminal_is_fixed');return this.state(id);}const gap=f.events.find(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
     if(gap&&(result.status!=='needs_evidence'||result.reason!==gap.reason||canonical(result.captureGap)!==canonical(gap)))throw new Error('formal_capture_gap_unbound');
     if(f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key!==gap?.unretainedStage&&!f.events.some(r=>r.kind==='formal_review_stage_returned'&&r.data.key===e.data.key)))throw new Error('formal_original_stage_unknown');
-    if(!this.state(id).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');
+    if(!(checked??this.state(id)).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');
     const failed=f.events.find(e=>e.kind==='formal_review_fix_failed')?.data;
     if(closure){
       requireFormalFixClosure(closure);

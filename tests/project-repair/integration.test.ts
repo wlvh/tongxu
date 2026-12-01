@@ -531,6 +531,7 @@ test('both formal review entries and reception follow the exact linked work past
 test('both formal review pages and delivery track an updated material packet on the same candidate',t=>firstUseProjectWork(t,'ordinary-formal-material-change'));
 test('normal project work reuses reviewed validation and starts after a separate preparation interruption',t=>firstUseProjectWork(t,'project-new-file-registered-validation'));
 test('first reviewed Issues run linked or project validation with one engineering owner each',t=>firstUseProjectWork(t,'project-new-file-first-validation'));
+test('the first reviewed Issue fixes its registered test before the first Owner approval and sends one engineering input',t=>firstUseProjectWork(t,'project-new-file-first-without-delegation'));
 test('first reviewed TypeScript work waits for its registered environment and builds the actual tested candidate',async t=>{
  if(!process.env.TONGXU_TEST_REGISTERED_NODE_MODULES)return t.skip('Requires registered Node dependencies for the configured Docker platform');
  return firstUseProjectWork(t,'project-new-file-registered-build');

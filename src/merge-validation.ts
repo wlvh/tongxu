@@ -9,65 +9,115 @@ type Row=Record<string,any>;
 export type ActualMergeValidation={referenceSha256:string;executionKind:'fixture'|'external';proof:Buffer;observedAt:string;proofSha256:string;
   store:string;operation:string;assertCurrent:(q:QueueStore)=>void};
 const validations=new WeakSet<object>();
+export type ActualMergeRelease={store:string;operation:string;base:string;tree:string;report:string;validationSha256:string;
+  executionKind:'fixture'|'external';reference:string;recordedProof:string;originalIdentity:string};
 
 /** A matching tree can reuse the original comparison only while its actual
  * verification definition, runtime and declared results still match. The W2
  * reader validates stream originals separately from this comparison. */
 export function mergeVerificationIdentity(report:Row,read:(sha256:string)=>Buffer){
-  const tools=report.stages.at(-1).tools as Row[],docker=report.schemaVersion===2&&tools.length&&tools.every(tool=>tool.sandbox);
+  const stages=report.stages as Row[],docker=report.schemaVersion===2&&stages.every(stage=>stage.tools.length&&stage.tools.every((tool:Row)=>tool.sandbox));
   const runtime=docker?Object.fromEntries(Object.entries(report.toolVersions??{}).filter(([key])=>key.startsWith('runner_'))):report.toolVersions;
-  return hash(canonical({plan:report.planHash,dependencies:report.dependencyHash,runtime,
-    tools:tools.map(tool=>{
+  const outcomes=stages.map(stage=>({index:stage.index,status:stage.status,comparisons:stage.comparisons,
+    tools:stage.tools.map((tool:Row)=>{
       const connection=tool.sandbox&&JSON.parse(read(tool.sandbox.sha256).toString()).connection;
       return {id:tool.id,argv:tool.argv,status:tool.status,exit:tool.exitCode,
         ...(tool.sampleSet?{samples:tool.sampleSet}:{}),
         environment:connection&&{image:connection.imageId??connection.config.image,engine:connection.engineId,
-          server:connection.serverVersion,config:connection.config}};
+          server:connection.serverVersion,config:connection.config,client:connection.clientSha256,
+          user:[connection.uid,connection.gid],imageEnvironment:connection.imageEnv}};
     })}));
+  return hash(canonical({plan:report.planHash,dependencies:report.dependencyHash,runtime,
+    comparisonComplete:report.comparisonComplete,stages:outcomes}));
 }
 
-/** Consume an independently completed receiver operation and its validated W2
- * originals. No CLI boolean, detached report or old PASS is accepted here. */
+function acceptedActualMerge(q:QueueStore,operation:string,reference:Buffer,kind:'fixture'|'external'){
+  const text=reference.toString(),referenceSha256=hash(reference),expected=JSON.parse(text),b=expected.binding,actual=expected.actual;
+  if(expected.kind!=='tongxu-actual-merge-validation'||operation===expected.operation||actual.reason!=='actual_version_requires_own_validation'||actual.target!==b.targetRef)
+    throw new Error('separate_actual_version_validation_required');
+  const state=q.receiverState(operation),e=q.receiverEvidence(operation),r=state.receiver,j=r?.judgment;
+  if(state.status!=='complete'||r?.phase!=='returned'||j?.verdict!=='ACCEPT_WITHIN_SCOPE'||j.findings.some((x:Row)=>x.priority<2)||
+     !state.result.evidenceComplete||state.result.receiver?.currentMaterialMatches!==true||r.bindingHash!==j.bindingHash||
+     (kind==='fixture')!==(r.executionKind==='fixture'))throw new Error('actual_version_accepted_independent_result_required');
+  const c=e.manifest.candidate;
+  if(e.packet!==state.currentPacket||c.repository!==b.repository||c.pr!==b.pr||c.H!==actual.actualHead||c.B!==actual.actualBase||
+     c.targetRef!==actual.target||e.report.stages.at(-1)?.tree!==actual.actualTree||e.report.status!=='complete'||
+     e.report.executionComplete!==true||e.report.observedSampleFailures!==0)throw new Error('actual_version_test_binding_mismatch');
+  if(e.context.scope.id!==b.scope.id||e.context.scope.version!==b.scope.version||
+     e.context.arrangement.id!==b.arrangement.id||e.context.arrangement.version!==b.arrangement.version)throw new Error('actual_version_scope_mismatch');
+  const input=JSON.parse(state.input.toString()),checkedAt=Date.parse(expected.readback.checkedAt);
+  if(!input.data.material.some((m:Row)=>m.sha256===referenceSha256&&m.text===text)||
+     Date.parse(r.registeredAt)<checkedAt||Date.parse(e.report.startedAt)<checkedAt)throw new Error('actual_version_original_readback_not_consumed');
+  const sandboxes=new Map<string,Row>();
+  for(const {originals:{sandbox}} of e.outputs)if(sandbox)sandboxes.set(sandbox.sha256,sandbox);
+  const verificationIdentity=mergeVerificationIdentity(e.report,sha=>{
+    const source=sandboxes.get(sha);
+    if(!source||source.encoding!=='utf8'||hash(source.text)!==sha)throw new Error('actual_version_test_binding_mismatch');
+    return Buffer.from(source.text);
+  });
+  const plan=JSON.parse(state.plan.toString()),originals={kind:'independent_actual_merge_validation',store:q.directory,operation,
+    referenceSha256,executionKind:kind,candidate:c,actualTree:actual.actualTree,judgment:j,receiverBindingHash:r.bindingHash,input,receiverBlobs:r.blobs,verification:e.report};
+  return {e,r,plan,actual,originals,verificationIdentity};
+}
+
+async function actualMergeFormal(q:QueueStore,read:ReturnType<typeof acceptedActualMerge>){
+  const {plan,e,r,actual,originals}=read;
+  if(r.formalComposition?.kind!=='actual-merge-review')return {formal:undefined,assertCurrent:(_locked:QueueStore)=>{}};
+  const current=await checkFormalReception(q,plan.item,e.packet,r.executionKind,plan.objects);
+  if(!current||!('composition' in current)||current.composition.kind!=='actual-merge-review'||
+     current.composition.actualMerge.referenceSha256!==originals.referenceSha256||current.composition.actualMerge.commit!==actual.mergeCommit||
+     canonical(r.formalComposition)!==canonical(current.composition))throw new Error('actual_merge_formal_review_required');
+  const formal:FormalCompositionReference=current.composition;
+  return {formal,assertCurrent:(locked:QueueStore)=>{
+    const review=locked.formalReceptionReview(plan.item,e.packet,r.executionKind);
+    if(!review||!('composition' in review)||canonical(review.composition)!==canonical(formal))
+      throw new Error('actual_merge_formal_review_required');
+    current.assertCurrent();
+  }};
+}
+
+function assertSameAcceptedActualMerge(locked:QueueStore,operation:string,reference:Buffer,kind:'fixture'|'external',read:ReturnType<typeof acceptedActualMerge>){
+  const current=acceptedActualMerge(locked,operation,reference,kind);
+  if(current.e.packet!==read.e.packet||current.e.fingerprint!==read.e.fingerprint||canonical(current.r)!==canonical(read.r)||
+     canonical(current.originals)!==canonical(read.originals)||current.verificationIdentity!==read.verificationIdentity)
+    throw new Error('actual_version_test_binding_mismatch');
+}
+
+/** Consume an independently completed receiver and its two sets of originals
+ * under the settlement locks. */
 export async function inspectActualMergeValidation(store:string,operation:string,reference:Buffer,kind:'fixture'|'external'):Promise<ActualMergeValidation>{
-  const expected=JSON.parse(reference.toString()),b=expected.binding,actual=expected.actual;
-  if(expected.kind!=='tongxu-actual-merge-validation'||operation===expected.operation||actual.reason!=='actual_version_requires_own_validation'||actual.target!==b.targetRef)throw new Error('separate_actual_version_validation_required');
+  const expected=JSON.parse(reference.toString());
+  if(operation===expected.operation)throw new Error('separate_actual_version_validation_required');
   await reconcileReception(store,operation);
   const q=await QueueStore.open(store);
   try{
-    const state=q.receiverState(operation),e=q.receiverEvidence(operation),r=state.receiver,j=r?.judgment,c=e.manifest.candidate;
-    if(state.status!=='complete'||r?.phase!=='returned'||j?.verdict!=='ACCEPT_WITHIN_SCOPE'||j.findings.some((x:any)=>x.priority<2)||!state.result.evidenceComplete||r.bindingHash!==j.bindingHash||(kind==='fixture')!==(r.executionKind==='fixture'))throw new Error('actual_version_accepted_independent_result_required');
-    if(c.repository!==b.repository||c.pr!==b.pr||c.H!==actual.actualHead||c.B!==actual.actualBase||c.targetRef!==actual.target||e.report.stages.at(-1)?.tree!==actual.actualTree||e.report.status!=='complete'||e.report.executionComplete!==true||e.report.observedSampleFailures!==0)throw new Error('actual_version_test_binding_mismatch');
-    if(e.context.scope.id!==b.scope.id||e.context.scope.version!==b.scope.version||e.context.arrangement.id!==b.arrangement.id||e.context.arrangement.version!==b.arrangement.version)throw new Error('actual_version_scope_mismatch');
-    const input=JSON.parse(state.input.toString());
-    if(!input.data.material.some((m:any)=>m.sha256===hash(reference)&&m.text===reference.toString())||Date.parse(r.registeredAt)<Date.parse(expected.readback.checkedAt)||Date.parse(e.report.startedAt)<Date.parse(expected.readback.checkedAt))throw new Error('actual_version_original_readback_not_consumed');
-    const verificationIdentity=mergeVerificationIdentity(e.report,sha=>{
-      const source=e.outputs.find((output:Row)=>output.originals.sandbox?.sha256===sha)?.originals.sandbox;
-      if(!source||source.encoding!=='utf8'||hash(source.text)!==sha)throw new Error('actual_version_test_binding_mismatch');
-      return Buffer.from(source.text);
-    });
-    const referenceSha256=hash(reference),plan=JSON.parse(state.plan.toString());
-    let formal:FormalCompositionReference|undefined,checkFormal:(()=>void)|undefined;
-    if(r.formalComposition?.kind==='actual-merge-review'){
-      const current=await checkFormalReception(q,plan.item,e.packet,r.executionKind,plan.objects);
-      if(!current||!('composition' in current)||current.composition.kind!=='actual-merge-review'||
-         current.composition.actualMerge.referenceSha256!==referenceSha256||current.composition.actualMerge.commit!==actual.mergeCommit||
-         canonical(r.formalComposition)!==canonical(current.composition))throw new Error('actual_merge_formal_review_required');
-      formal=current.composition;checkFormal=current.assertCurrent;
-    }
+    const read=acceptedActualMerge(q,operation,reference,kind),review=await actualMergeFormal(q,read);
+    const proof=Buffer.from(canonical({...read.originals,verificationIdentity:read.verificationIdentity,...(review.formal?{formal:review.formal}:{})}));
     const assertCurrent=(locked:QueueStore)=>{
-      const current=locked.receiverState(operation);
-      if(current.status!=='complete'||current.currentPacket!==e.packet||canonical(current.receiver)!==canonical(r)||
-         !current.result.evidenceComplete)throw new Error('actual_version_test_binding_mismatch');
-      if(formal){
-        const review=locked.formalReceptionReview(plan.item,e.packet,r.executionKind);
-        if(!review||!('composition' in review)||canonical(review.composition)!==canonical(formal))
-          throw new Error('actual_merge_formal_review_required');
-        checkFormal!();
-      }
+      assertSameAcceptedActualMerge(locked,operation,reference,kind,read);
+      review.assertCurrent(locked);
     };
-    const proof=Buffer.from(canonical({kind:'independent_actual_merge_validation',store,operation,referenceSha256,executionKind:kind,candidate:c,actualTree:actual.actualTree,judgment:j,receiverBindingHash:r.bindingHash,input,receiverBlobs:r.blobs,verification:e.report,
-      verificationIdentity,...(formal?{formal}:{})}));
-    const value=Object.freeze({referenceSha256,executionKind:kind,proof,proofSha256:hash(proof),observedAt:new Date().toISOString(),store,operation,assertCurrent});validations.add(value);return value;
+    const value=Object.freeze({referenceSha256:read.originals.referenceSha256,executionKind:kind,proof,proofSha256:hash(proof),
+      observedAt:new Date().toISOString(),store:q.directory,operation,assertCurrent});
+    validations.add(value);return value;
+  }finally{q.close();}
+}
+
+/** Re-read the archived independent acceptance with today's equivalence check.
+ * Older receipts retain their original digest and cannot certify changed inputs. */
+export async function inspectActualMergeRelease(release:ActualMergeRelease){
+  const kind=release.executionKind,reference=Buffer.from(release.reference),q=await QueueStore.open(release.store);
+  try{
+    const read=acceptedActualMerge(q,release.operation,reference,kind),review=await actualMergeFormal(q,read);
+    const {verificationIdentity:_historical,...saved}=JSON.parse(release.recordedProof);
+    const equivalent=read.actual.actualTree===JSON.parse(release.reference).binding.T&&read.verificationIdentity===release.originalIdentity;
+    if(canonical(saved)!==canonical({...read.originals,...(review.formal?{formal:review.formal}:{})})||
+       release.base!==read.actual.actualBase||release.tree!==read.actual.actualTree||release.report!==read.e.report.id||!equivalent&&!review.formal)
+      throw new Error('actual_merge_release_validation_required');
+    return {equivalent,formal:review.formal,assertCurrent:(locked:QueueStore)=>{
+      assertSameAcceptedActualMerge(locked,release.operation,reference,kind,read);
+      review.assertCurrent(locked);
+    }};
   }finally{q.close();}
 }
 export function requireActualMergeValidation(v:ActualMergeValidation,reference:Buffer,kind:'fixture'|'external'){

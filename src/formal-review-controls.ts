@@ -11,6 +11,8 @@ import {randomUUID} from 'node:crypto';
 import {QueueStore} from './queue-store.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {canonical} from './comparison.js';
+import {assertGitTreeParents} from './composition-git.js';
+import {inspectActualMergeRelease} from './merge-validation.js';
 import {replayToolReceipt} from './implementation-edits.js';
 import {regular,exists,processState,tree,treeHash,git,gitReadOnly,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
 import {assertRepairNotRevoked,readRepairSession} from './repair-native.js';
@@ -258,7 +260,7 @@ export class FormalReviewControls{
    return {...base,requests:[],problem:error instanceof Error?error.message:'formal_original_state_unavailable'};
   }finally{q?.close();}
  }));}
- private async installedMerge(live:FormalSource,store:string,selected:Row,tree:string,runtimeHead:string){
+ private async installedMerge(live:FormalSource,store:string,selected:Row,tree:string,runtimeHead:string,runtimeObjects?:string){
   const observed=live.observation?.result.candidate,request=selected.request,expected=request.candidate;
   if(!live.observation?.result.complete||observed?.state!=='closed'||observed.draft!==false||
      !Number.isSafeInteger(observed.repositoryId)||observed.repositoryId<=0||
@@ -289,20 +291,36 @@ export class FormalReviewControls{
      (!request.previousOperation||work.H===expected.H)&&work.integration.tree!==tree||
      canonical(formal.sharedCombination??null)!==canonical({H:expected.H,B:expected.B,target:expected.target,tree,
        testedH:work.H,criteria:work.criteria,adopted:request.material.sourceEvidence?.projectSharedSupplement})))return null;
+  let actual:Awaited<ReturnType<typeof inspectActualMergeRelease>>|undefined;
+  const assertActualGit=()=>{
+   if(proof.actual)assertGitTreeParents(runtimeObjects??request.project.objects,commit,proof.actual.tree,[proof.actual.base,binding.H]);
+  };
+  if(proof.actual){
+   if(runtimeHead!==commit)return null;
+   try{
+    assertActualGit();
+    actual=await inspectActualMergeRelease(proof.actual);
+    if(!actual.equivalent&&(actual.formal?.workflowRevision!==workflow.revision||actual.formal?.workflowPackageSha256!==workflow.packageSha256))return null;
+   }catch{return null;}
+  }
   // Either the provider already proved this target tip, or the local Git objects
   // prove the exact merge remains in the currently observed target history.
   const observedTip=live.candidate.B;
   if(observedTip!==proof.targetTip&&observedTip!==commit){
-   try{await gitReadOnly(request.project.objects,['merge-base','--is-ancestor',commit,observedTip]);}
+   try{await gitReadOnly(proof.actual&&runtimeObjects||request.project.objects,['merge-base','--is-ancestor',commit,observedTip]);}
    catch{return null;}
   }
   const basis:InstalledMergeBasis={repositoryId:binding.repositoryId,target:binding.targetRef,reviewedBase:binding.B,observedTip};
   return {basis,merge:{operation:proof.operation,commit:proof.commit,targetTip:observedTip},
+    ...(actual&&proof.actual?{actual:{store:proof.actual.store,report:proof.actual.report,base:proof.actual.base,tree:proof.actual.tree,
+      validationSha256:proof.actual.validationSha256,review:actual.equivalent?'equivalent' as const:'actual-merge-review' as const,
+      assertCurrent:(locked:QueueStore)=>{assertActualGit();actual.assertCurrent(locked);}}}:{}),
     original:{directory,lookup:{repository:expected.repository,repositoryId:observed.repositoryId,pr:expected.pr,mergeCommit:commit},
       sha256:hash(canonical(proof))}};
  }
  async workflowReleaseProof(revision:string,runtimeHead:string,runtimeFilesSha256:string,packageSha256?:string,
-   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'],source:Source,merge?:InstalledMergeBasis)=>StoredWorkCheck):Promise<WorkflowActivationProof|null>{
+   installedWork?:(request:FormalFrozenRequest,issue:FormalSource['issue'],source:Source,merge?:InstalledMergeBasis)=>StoredWorkCheck,
+   runtimeObjects?:string):Promise<WorkflowActivationProof|null>{
   await this.catalog();
   const releaseStores=[...new Set(this.sources.map(source=>source.store))];
   const merged=(await Promise.all(releaseStores.map(store=>QueueStore.observeManagedReleaseCandidates(store,runtimeHead)))).flat();
@@ -335,7 +353,7 @@ export class FormalReviewControls{
        (live.evidence as Row)?.materialSha256!==selected.request.material.sourceEvidence?.materialSha256||
        hash(live.issue.body)!==entry.issue.bodySha256)continue;
     const closed=live.observation?.result.candidate?.state==='closed';
-    const published=closed?await this.installedMerge(live,q.directory,selected,tree,runtimeHead):null;
+    const published=closed?await this.installedMerge(live,q.directory,selected,tree,runtimeHead,runtimeObjects):null;
     const shared=!!selected.request.projectCombination?.shared;
     if(shared&&(!published||!installedWork))continue;
     if(closed){if(!published)continue;}
@@ -356,7 +374,7 @@ export class FormalReviewControls{
       checkWork();
      }
     }catch{continue;}
-    const original=published?.original,stores=[...(checkWork?.stores??[]),...releaseStores];
+    const original=published?.original,actual=published?.actual,stores=[...(checkWork?.stores??[]),...releaseStores,...(actual?[actual.store]:[])];
     const withCurrent=<T>(commit:()=>T)=>{
      let committing=false;
      try{
@@ -374,6 +392,7 @@ export class FormalReviewControls{
          if(receipts.length!==1||receipts[0]!.store!==original.directory||hash(canonical(receipts[0]!.receipt))!==original.sha256)
           throw new Error('formal_release_changed');
         }
+        if(actual)actual.assertCurrent(locked.get(actual.store)!);
         checkWork?.();
         for(const assertOriginal of releaseOriginals)assertOriginal(formal);
         assertPreparation();assertFiles();
@@ -385,8 +404,9 @@ export class FormalReviewControls{
       throw new Error('coding_workflow_activation_evidence_required',{cause:error});
      }
     };
-    proofs.push({runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:report.summary.reportId,
-     release:{repository:expected.repository,pr:expected.pr,H:expected.H,B:expected.B,target:expected.target,tree,...(published?{merge:published.merge}:{})},withCurrent});
+    proofs.push({runtimeHead,runtimeFilesSha256,operation:selected.operation,materialSha256:selected.request.material.sha256,testReport:actual?.report??report.summary.reportId,
+     release:{repository:expected.repository,pr:expected.pr,H:expected.H,B:expected.B,target:expected.target,tree,...(published?{merge:published.merge}:{}),
+       ...(actual?{actual:{base:actual.base,tree:actual.tree,validationSha256:actual.validationSha256,review:actual.review}}:{})},withCurrent});
    }finally{q.close();}
   }
   return proofs.length===1?proofs[0]!:null;

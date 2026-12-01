@@ -20,6 +20,7 @@ import {FormalReviews} from '../../src/formal-review-store.js';
 import {MergeRecords} from '../../src/merge-store.js';
 import {mergeMain} from '../../src/merge-cli.js';
 import {managedMergeAction,validateManagedMerge} from '../../src/managed-merge.js';
+import {inspectActualMergeRelease,mergeVerificationIdentity} from '../../src/merge-validation.js';
 import type {FormalProjectWork} from '../../src/formal-repair-inbox.js';
 import type {FormalWorkTest} from '../../src/formal-project-work-tests.js';
 import {ProjectWork,type FormalCombinationBinding} from '../../src/project-work.js';
@@ -688,9 +689,11 @@ test('ordinary project reception isolates an offline same-repository PR by its e
     repository={id:99,nodeId:'R_FIXTURE',full_name:candidate.repository,description:'Reception fixture',private:true,archived:false,
       defaultBranchRef:{name:target,target:{oid:B}},updated_at:new Date().toISOString()};
   const duplicate=await receiverFixture(t),fixtureSource={id:'other-source',title:'Other origin',store:join(f.root,'offline'),item:f.item};
-  for(const mode of ['other-pr','possible-match','selected-unavailable','same-pr','two-readable'] as const){
-    const other=mode==='possible-match'?fixtureSource:mode==='two-readable'?{...fixtureSource,store:duplicate.store,item:duplicate.item}:
-      {...fixtureSource,formalPR:{repository:candidate.repository,pr:mode==='same-pr'?candidate.pr:candidate.pr+1}};
+  for(const mode of ['other-pr','same-store-other-pr','same-store-same-pr','same-store-possible-match','possible-match','selected-unavailable','same-pr','two-readable'] as const){
+    const isolated=mode==='other-pr'||mode==='same-store-other-pr';
+    const otherSource=mode.startsWith('same-store-')?{...fixtureSource,store:f.store,item:hash('unavailable item in the selected queue')}:fixtureSource;
+    const other=mode.endsWith('possible-match')?otherSource:mode==='two-readable'?{...fixtureSource,store:duplicate.store,item:duplicate.item}:
+      {...otherSource,formalPR:{repository:candidate.repository,pr:mode.endsWith('same-pr')?candidate.pr:candidate.pr+1}};
     const source=definition.sources[0]!;
     let formalReview=definition.formalReview;
     if(mode==='two-readable'){
@@ -701,14 +704,14 @@ test('ordinary project reception isolates an offline same-repository PR by its e
       await writeFile(path,bytes);formalReview={path,sha256:hash(bytes)};
     }
     let receptionControls=definition.receptionControls;
-    if(mode==='other-pr'){
+    if(isolated){
       const path=join(f.root,'reception-with-offline.json'),catalog=JSON.parse(await readFile(receptionControls.path,'utf8'));
       const bytes=canonical({...catalog,entries:[...catalog.entries,{...catalog.entries[0],id:'offline-receiver',source:other.id,
         template:{path:join(other.store,'unavailable-receive.json'),sha256:'a'.repeat(64)}}]});
       await writeFile(path,bytes);receptionControls={path,sha256:hash(bytes)};
     }
     await writeFile(plan,canonical({...definition,formalReview,receptionControls,githubProjects:true,
-      ...(mode==='other-pr'?{eventPolling:[{source:other.id,profileSha256:'a'.repeat(64),maxTicks:1}]}:{}),
+      ...(isolated?{eventPolling:[{source:other.id,profileSha256:'a'.repeat(64),maxTicks:1}]}:{}),
       sources:[mode==='selected-unavailable'?{...source,store:join(f.root,'selected-offline'),
       formalPR:{repository:candidate.repository,pr:candidate.pr}}:source,other]}));
     const app=await startWorkbench(plan,undefined,{githubReader:async()=>({query:async op=>({status:200,headers:{},provenance:'local fixture',
@@ -720,8 +723,8 @@ test('ordinary project reception isolates an offline same-repository PR by its e
       const expectedPacket=f.q.formalReviews().currentSource(f.item).packet;
       const post=(action:string,body:unknown)=>fetch(url.origin+'/api/reception/explicit-receiver/'+action,{method:'POST',headers,body:canonical(body)});
       const check=await post('check',{}),checked=await check.json() as any;
-      assert.equal(check.status,mode==='other-pr'?200:503,JSON.stringify({mode,checked}));
-      if(mode==='other-pr'){
+      assert.equal(check.status,isolated?200:503,JSON.stringify({mode,checked}));
+      if(isolated){
         assert.equal(checked.newModelInputs,0);
         const offline=await fetch(url.origin+'/api/reception/offline-receiver/check',{method:'POST',headers,body:'{}'});
         assert.equal(offline.status,503);
@@ -1124,7 +1127,7 @@ test('a disjoint Git original unavailable at the final effect prevents all input
   assert.equal(await f.delivery.count(),0);
 });
 
-async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode='normal',ordinary?:Parameters<CompositionMemberProbe>[0],paged=false){
+async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode='normal',ordinary?:Parameters<CompositionMemberProbe>[0],paged=false,dropped=false){
   const f=await orderedFormalReception(t,true,ordinary?'stacked':'disjoint-behavior',true,ordinary,paged),group=await f.makeComposition('formal-group',f.snapshots);
   const scopeIssue={number:74,body:'Review the integration effects of the separately built scopes on the exact combined tree.',url:`https://github.com/${f.first.live.candidate.repository}/issues/74`};
   for(const remote of [f.remote!,f.remoteB!]){
@@ -1139,8 +1142,9 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode
   const impact='Independent group impact complete original',peer=await additionalFixture(t,'kimi','complete'),marker="if(responseKind==='message')output={messageId:envelope.messageId,consumed:envelope.replyReferences,report:'Explicit '+tool+' fixture complete material report '+turn};";
   const peerCode=await readFile(peer.binary,'utf8');assert.ok(peerCode.includes(marker));
   await writeFile(peer.binary,peerCode.replace(marker,`if(responseKind==='message')output={candidateH:envelope.material.head,
-    reviewedInputSha256:envelope.reviewedInputSha256,verdict:${JSON.stringify(ledger?'REWORK_REQUIRED':'PASS')},
-    report:${JSON.stringify(impact)},findings:[],coverageGaps:${JSON.stringify(ledger?['Still need interface coverage']:[])},ownerQuestions:[]};`));
+    reviewedInputSha256:envelope.reviewedInputSha256,verdict:${dropped?"envelope.peer===null?'REWORK_REQUIRED':'PASS'":JSON.stringify(ledger?'REWORK_REQUIRED':'PASS')},
+    report:${JSON.stringify(impact)},findings:${dropped?"envelope.peer===null?[{id:'missing-interface',priority:1,description:'The composed interface still needs coverage',evidence:['sample.js']}]:[]":'[]'},
+    coverageGaps:${JSON.stringify(ledger&&!dropped?['Still need interface coverage']:[])},ownerQuestions:[]};`));
   const resource=ledger?await ledgerFixture(t,ledgerMode,true):null;
   if(resource)f.delivery.q.resources().configure(Buffer.from(canonical(resource.profile)));
   const plan:CompositionReviewPlan={schemaVersion:1,kind:'tongxu-ordered-composition-review',store:f.delivery.store,
@@ -1173,7 +1177,7 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode
 }
 
 test('actual managed merge closes once with real Git and Docker evidence and a new exact two-company review',realCompositionDocker,async t=>{
-  const docker=await dockerProtocolFixture(t);
+  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
   const f=await receiverFixture(t),objects=f.plan.objects,original=await runReception(f.path);
   const git=(...args:string[])=>execFileSync('/usr/bin/git',['-C',objects,'-c','user.name=fixture','-c','user.email=fixture@localhost',...args],
     {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
@@ -1191,8 +1195,8 @@ test('actual managed merge closes once with real Git and Docker evidence and a n
   await writeFile(readback,originalBytes);
   await f.packet({B:base,executionAt:new Date().toISOString()});
   const snapshot=join(f.root,'snapshot-2'),context=join(f.root,'context-2.json'),tests=join(f.root,'actual-tests.json');
-  await writeFile(tests,canonical({schemaVersion:2,executor:docker.config,tools:[{id:'actual-tree-check',timeoutMs:15000,
-    argv:[docker.config.node,'-e',"require('node:assert/strict').match(require('node:fs').readFileSync('integrated.txt','utf8'),/real merge base/)"]}]}));
+  await writeFile(tests,canonical({schemaVersion:2,executor,tools:[{id:'actual-tree-check',timeoutMs:15000,
+    argv:[executor.node,'-e',"require('node:assert/strict').match(require('node:fs').readFileSync('integrated.txt','utf8'),/real merge base/)"]}]}));
   const tested=await verify({snapshots:[snapshot],objects,output:verification,plan:tests});
   assert.equal(tested.exit,0,JSON.stringify(tested.report.gaps));
   assert.equal(tested.report.stages.at(-1)?.tree,actual.actualTree);
@@ -1244,6 +1248,20 @@ test('actual managed merge closes once with real Git and Docker evidence and a n
   assert.equal(f.q.status().claims.length,0);
   assert.equal((await validateManagedMerge(f.store,ready.operation,queue,accepted.operation)).duplicate,true);
   assert.equal(await f.count(),2);
+  const db=new DatabaseSync(join(f.store,'queue.sqlite'),{readOnly:true}),validationSha256=done.merge.validationSha256;
+  let recordedProof:string;
+  try{recordedProof=Buffer.from((db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(validationSha256) as {bytes:Uint8Array}).bytes).toString();}
+  finally{db.close();}
+  const release={store:queue,operation:accepted.operation,base,tree:actual.actualTree,report:tested.report.id,
+    executionKind:'fixture' as const,validationSha256,reference:originalBytes.toString(),recordedProof,
+    originalIdentity:mergeVerificationIdentity(f.q.receiverEvidence(ready.operation).report,()=>assert.fail('old fixture has no Docker sandbox'))};
+  const checked=await inspectActualMergeRelease(release);
+  assert.equal(checked.equivalent,false);
+  assert.equal(checked.formal?.kind,'actual-merge-review');
+  if(checked.formal?.kind==='actual-merge-review')assert.deepEqual(checked.formal.actualMerge,{commit:actual.mergeCommit,referenceSha256:hash(originalBytes)});
+  await run('review-stop',review);
+  await assert.rejects(inspectActualMergeRelease(release),/actual_version_accepted_independent_result_required/);
+  assert.equal(ready.publisher.state().merges,1);
 });
 
 async function compositionWorkbench(f:Fixture,group:{item:string;packetId:number;receiver:ReceiverPlan},compositionReview?:CompositionReviewProfile,repositoryId?:number){
@@ -1593,12 +1611,13 @@ test('the reference behavior change waits for both exact group reports before in
   assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:1});
 });
 
-test('a group review with a blocking seat conclusion settles its own resource and leaves reception waiting',realCompositionDocker,async t=>{
-  const x=await ownCompositionReviewFixture(t,true);
+for(const lost of [false,true])test('a group review with '+(lost?'a dropped initial blocker':'a blocking seat conclusion')+' settles its own resource and leaves reception waiting',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t,true,'normal',undefined,false,lost);
   await x.authorize();const loop=await x.refresh();
   const group=await x.run('review');await loop.drain();
   assert.equal(group.state,'needs_evidence',JSON.stringify(group));
-  assert.deepEqual(group.result.reviews.map((seat:any)=>seat.report.verdict),['PASS','REWORK_REQUIRED']);
+  assert.deepEqual(group.result.reviews.map((seat:any)=>seat.report.verdict),['PASS',lost?'PASS':'REWORK_REQUIRED']);
+  if(lost)assert.deepEqual(group.result.unresolvedFindings.map((f:any)=>f.id),['minimality:missing-interface']);
   const ref=x.f.delivery.q.compositionReviewState(x.group.item,x.group.packetId)!.record.resources[0]!;
   const {resourceRequestHash}=await import('../../src/resource-contract.js');
   assert.equal(x.f.delivery.q.resources().status(resourceRequestHash(ref)).state,'consumed');

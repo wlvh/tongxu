@@ -1,4 +1,6 @@
 import {join} from 'node:path';
+import {writeFileSync} from 'node:fs';
+import {readdir} from 'node:fs/promises';
 import {canonical} from './comparison.js';
 import {shaPattern,validBranchRef} from './contract.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
@@ -21,6 +23,32 @@ type ExplanationTarget={issue:Pick<Material['issue'],'number'|'url'|'bodySha256'
 function explanationRequest(material:Material,boundOutput?:true){
   return {input:canonical(boundOutput?{...material,candidateH:material.candidate.H}:material),
     schema:boundOutput?deliveryExplanationOutputSchema(material.candidate.H):deliveryExplanationSchema};
+}
+
+async function failedBeforeLaunch(directory:string,requestSha256:string,attempt:number){
+  const path=join(directory,'failed-before-native.json');
+  if(!await exists(path))return null;
+  const value=JSON.parse((await regular(path,4096)).toString());
+  if(typeof value.reason!=='string'||!/^[a-zA-Z0-9_]{1,100}$/.test(value.reason)||
+     canonical(value)!==canonical({requestSha256,attempt,phase:'before_native_launch',reason:value.reason})||
+     await exists(join(directory,'native-launch-intent.json'))||
+     await exists(join(directory,'native','launch.json'))||await exists(join(directory,'native','stdin.ndjson')))
+    throw new Error('project_delivery_explanation_capture_changed');
+  return value.reason as string;
+}
+
+async function explanationAttempt(root:string,requestSha256:string){
+  const retries=(await readdir(root)).filter(name=>name.startsWith('retry-'));
+  const names=[root,...Array.from({length:retries.length},(_,i)=>join(root,'retry-'+(i+2)))];
+  const failures:string[]=[];
+  for(const [i,directory] of names.entries()){
+    await privateDirectory(directory,false);
+    const reason=await failedBeforeLaunch(directory,requestSha256,i+1);
+    if(i===names.length-1)return {directory,number:i+1,reason,failures};
+    if(!reason)throw new Error('project_delivery_explanation_capture_changed');
+    failures.push(reason);
+  }
+  throw new Error('project_delivery_explanation_capture_changed');
 }
 
 export async function readProjectExplanation(directory:string,work:string,H:string,expected?:ExplanationTarget,legacy=false,clarification?:string){
@@ -69,11 +97,13 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
          (request.boundOutput!==undefined&&request.boundOutput!==true))throw new Error('project_delivery_explanation_capture_changed');
       return null;
     }
-    const {input,schema}=explanationRequest(request.material,request.boundOutput);
-    const parsed=await readRepairSession(join(directory,'native'));
-    const inputs=JSON.parse((await regular(join(directory,'native','inputs.json'),1024*1024)).toString());
+    const attempt=await explanationAttempt(directory,hash(bytes));
+    if(attempt.reason&&!legacy)return {state:'ready_to_retry' as const,H,reason:attempt.reason,failedAttempts:attempt.number};
+    const {input,schema}=explanationRequest(request.material,request.boundOutput),native=join(attempt.directory,'native');
+    const parsed=await readRepairSession(native);
+    const inputs=JSON.parse((await regular(join(native,'inputs.json'),1024*1024)).toString());
     const outcome=JSON.parse(parsed.turns[0]?.final?.text??'null');
-    const wire=(await regular(join(directory,'native','stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
+    const wire=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
     const sent=wire.filter(line=>line.method==='turn/start');
     if(sent.length!==1||canonical(sent[0].params.input)!==canonical([{type:'text',text:input}])||
       canonical(sent[0].params.outputSchema)!==canonical(schema)||
@@ -83,6 +113,7 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
       outcome?.candidateH!==H||typeof outcome.report!=='string'||!outcome.report.trim())throw new Error('project_delivery_explanation_capture_changed');
     return {state:'returned' as const,H,report:outcome.report,sessionId:parsed.binding.sessionId,
       workflowRevision:request.prompt.revision,promptSha256:request.prompt.sha256,executionKind:parsed.binding.sourceKind,
+      ...(attempt.failures.length?{preLaunchFailures:attempt.failures}:{}),
       ...(direct?{criteria:direct}:{})};
   }catch{
     return {state:'pending_or_unknown' as const,H};
@@ -92,20 +123,48 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
 export async function runProjectExplanation(directory:string,material:Material,config:RepairConfig,check:()=>Promise<void>,allowed:()=>void,onSession:(s:BoundedCodexSession)=>void){
   const source=await readCodingWorkflowRevision(material.workflowRevision),prompt=source.prompt('delivery_explanation'),candidate=material.candidate;
   if(prompt.revision!==material.workflowRevision)throw new Error('project_delivery_explanation_workflow_unavailable');
-  const request={material,prompt,boundOutput:true as const},{input,schema}=explanationRequest(material,request.boundOutput);
-  if(Buffer.byteLength(canonical(request))>512*1024)throw new Error('project_delivery_explanation_material_limit');
+  let request={material,prompt,boundOutput:true as const},bytes=canonical(request);
+  if(Buffer.byteLength(bytes)>512*1024)throw new Error('project_delivery_explanation_material_limit');
   await check();
-  // This directory is the durable admission fence. A stopped or interrupted
-  // attempt is read back in place and is never implicitly resent.
-  await privateDirectory(directory,true);
-  await writeFixed(join(directory,'request.json'),canonical(request));
-  const session=await BoundedCodexSession.start({
-    executable:config.codexExecutable,directory:join(directory,'native'),operation:directory,candidate,role:'reviewer',
-    system:prompt.system,inputManifestSha256:hash(canonical(request)),scopeSource:config.scopeSource,
-    arrangementSource:'Read-only delivery explanation of the exact tested project candidate',disabledMcpServers:config.disabledMcpServers,
-    allowedInstructionSources:config.allowedInstructionSources,timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',
-    beforeTurn:check,beforeSendSync:allowed
-  });
+  let attempt=1,capture=directory;
+  if(await exists(directory)){
+    const saved=(await regular(join(directory,'request.json'),512*1024)).toString(),original=JSON.parse(saved);
+    const stable=({technicalEvidence,...binding}:Material)=>{
+      const {recordedActions:_events,...evidence}=technicalEvidence as Record<string,unknown>;
+      return {...binding,technicalEvidence:evidence};
+    };
+    if(saved!==canonical(original)||original.boundOutput!==true||canonical(original.prompt)!==canonical(prompt)||
+       canonical(stable(original.material))!==canonical(stable(material)))throw new Error('project_delivery_explanation_capture_changed');
+    const previous=await explanationAttempt(directory,hash(saved));
+    if(!previous.reason)throw new Error('project_delivery_explanation_original_unknown');
+    attempt=previous.number+1;capture=join(directory,'retry-'+attempt);request=original;bytes=saved;
+  }
+  // Exclusive directory creation claims only this positively unsent attempt.
+  // A controller death or missing receipt leaves the current attempt unknown.
+  await privateDirectory(capture,true);
+  if(attempt===1)await writeFixed(join(directory,'request.json'),bytes);
+  const requestSha256=hash(bytes),{input,schema}=explanationRequest(request.material,request.boundOutput);
+  let launching=false,session:BoundedCodexSession;
+  try{
+    session=await BoundedCodexSession.start({
+      executable:config.codexExecutable,directory:join(capture,'native'),operation:directory,candidate,role:'reviewer',
+      system:prompt.system,inputManifestSha256:requestSha256,scopeSource:config.scopeSource,
+      arrangementSource:'Read-only delivery explanation of the exact tested project candidate',disabledMcpServers:config.disabledMcpServers,
+      allowedInstructionSources:config.allowedInstructionSources,timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',
+      beforeNativeLaunch:()=>{
+        allowed();
+        writeFileSync(join(capture,'native-launch-intent.json'),canonical({requestSha256,attempt}),{flag:'wx',mode:0o600});
+        launching=true;
+      },beforeTurn:check,beforeSendSync:allowed
+    });
+  }catch(error){
+    if(!launching){
+      const cause=error as NodeJS.ErrnoException,code=cause.code??cause.message;
+      const reason=typeof code==='string'&&/^[a-zA-Z0-9_]{1,100}$/.test(code)?code:'native_start_failed';
+      await writeFixed(join(capture,'failed-before-native.json'),canonical({requestSha256,attempt,phase:'before_native_launch',reason}));
+    }
+    throw error;
+  }
   onSession(session);
   try{await session.turn(input,candidate,schema);}
   finally{await session.close();}

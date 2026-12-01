@@ -126,7 +126,8 @@ export async function readCompositionReviewOriginal(record:CompositionReviewReco
     {company:'Moonshot' as const,sessionId:report.minimality.sessionId,report:report.minimality.exchanged}]
     .map(review=>({...review,reportSha256:hash(canonical(review.report))}));
   const result:CompositionReviewResult={approved:report.approved,originalsSha256:approval.sha256,
-    materialSha256:reviews[0]!.report.reviewedInputSha256,reviews};
+    materialSha256:reviews[0]!.report.reviewedInputSha256,reviews,
+    ...(report.unresolvedFindings?{unresolvedFindings:report.unresolvedFindings}:{})};
   return {result,assertOriginals:approval.assertCurrent};
 }
 
@@ -213,7 +214,11 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
   return withProjectReviewLock(record.directory,async()=>{
     const original=await readCompositionReviewOriginal(record);
     if(original){
-      const returned=q.finishCompositionReview(record,original.result,original.assertOriginals);
+      const {unresolvedFindings,...read}=original.result;
+      // The existing event is immutable. Its archived result still suffices to
+      // settle costs if the same complete originals now show a blocked verdict.
+      const recorded=unresolvedFindings&&canonical(previous.result)===canonical({...read,approved:true})?previous.result:null;
+      const returned=q.finishCompositionReview(record,recorded??original.result,original.assertOriginals);
       await settleCompositionReview(q,returned,original.assertOriginals);
       return inspectCompositionReview(q,record.plan);
     }

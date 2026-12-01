@@ -890,7 +890,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         throw new Error('formal_composition_review_original_exchange_required');
       const [correctness,impact]=result.reviews;
       if(result.reviews.length!==2||correctness?.company!=='OpenAI'||impact?.company!=='Moonshot'||correctness.sessionId===impact.sessionId||
-         !correctness.sessionId||!impact.sessionId||result.approved!==result.reviews.every(seat=>seat.report.verdict==='PASS'))
+         !correctness.sessionId||!impact.sessionId||result.approved!==(result.reviews.every(seat=>seat.report.verdict==='PASS')&&!result.unresolvedFindings?.length))
         throw new Error('formal_composition_review_original_exchange_required');
       for(const seat of result.reviews)if(hash(canonical(validateFormalReview(seat.report,record.material.head,result.materialSha256)))!==seat.reportSha256)
         throw new Error('formal_composition_review_original_changed');
@@ -2054,7 +2054,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       }
       if(current)this.integrationAdmission(op,'merging');
       return {...r,formal,tree:summary.tree,evidenceComplete:summary.evidenceComplete};
-    },resources,(delivery,effect)=>this.withFormalDeliveryEffect(delivery,effect),(value,effect)=>
+    },resources,(item,packetId)=>{
+      const packet=this.packet(packetId);
+      if(packet.item!==item)throw new Error('managed_merge_original_binding_changed');
+      return this.packetEvidence(packet).report;
+    },(delivery,effect)=>this.withFormalDeliveryEffect(delivery,effect),(value,effect)=>
       this.withFormalCompositionEffect([value.store],(locked,assertFiles)=>{
         value.assertCurrent(locked.get(value.store)!);
         assertFiles();
@@ -2775,7 +2779,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return { operation: id, ...result };
   }
   receiverEvidence(id: string): Row {
-    return this.transaction(() => {
+    const read=()=>{
       const { op } = this.receiverOperation(id), packet = this.packet(op.packet);
       const { context, manifest, report } = this.packetEvidence(packet);
       if(manifest.kind==='tongxu-development-task-source')throw new Error('development_task_requires_formal_candidate');
@@ -2796,7 +2800,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         ...(supplements.length ? { supplements } : {}),
         ...(this.pairedPrerequisite(op.item) ? { prerequisite: this.pairedPrerequisite(op.item) } : {}),
         sourceArtifactScope: 'W1 artifact index included; selected exact-H source and reports supplied separately. Unprovided artifacts are not reviewed.' };
-    });
+    };
+    return this.db.isTransaction?read():this.transaction(read);
   }
   registerPair(plan: Buffer, firstItem: string, secondItem: string, source: string): Row {
     return this.transaction(() => {

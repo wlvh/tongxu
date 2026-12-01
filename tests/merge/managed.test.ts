@@ -16,8 +16,9 @@ import { runReception } from '../../src/receiver.js';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
-import { canonical } from '../../src/comparison.js';
+import { canonical, compare, samples } from '../../src/comparison.js';
 import { mergeVerificationIdentity } from '../../src/merge-validation.js';
+import { MergeRecords } from '../../src/merge-store.js';
 import { actionHash } from '../../src/authority-contract.js';
 import { resourceRequestHash } from '../../src/resource-contract.js';
 import { queueFeatureVersion,queueFormatVersion,enableAssessmentFormat,enableIntegrationFormat,enableMemberRepairFormat,enableMemberRecompositionFormat,enableMemberRefutationFormat } from '../../src/queue-format.js';
@@ -301,6 +302,31 @@ test('actual-version validation consumes a new explicit fixture W2 packet and a 
         try{await assert.rejects(validateManagedMerge(f.store,f.operation,store,received.operation),/stored_evidence_hash_mismatch/);}
         finally{replace.run(original,sha256);}
       }
+      const before=q.receiverState(received.operation),conflict=db.prepare('UPDATE items SET observation_conflict=? WHERE id=?');
+      assert.equal(before.result.receiver.currentMaterialMatches,true);
+      conflict.run(1,item.item);
+      try{
+        const after=q.receiverState(received.operation);
+        assert.equal(after.currentPacket,before.currentPacket);
+        assert.equal(after.result.receiver.currentMaterialMatches,false);
+        await assert.rejects(validateManagedMerge(f.store,f.operation,store,received.operation),/actual_version_accepted_independent_result_required/);
+      }finally{conflict.run(0,item.item);}
+      const complete=MergeRecords.prototype.completeValidation;
+      const late=t.mock.method(MergeRecords.prototype,'completeValidation',function(this:MergeRecords,...args:Parameters<typeof complete>){
+        conflict.run(1,item.item);
+        try{return complete.apply(this,args);}finally{conflict.run(0,item.item);}
+      });
+      try{await assert.rejects(validateManagedMerge(f.store,f.operation,store,received.operation),/actual_version_accepted_independent_result_required/);}
+      finally{late.mock.restore();}
+      assert.equal(late.mock.callCount(),1);
+      const {sha256,path}=finalTool.stdout,bytes=await readFile(join(verification,path));
+      const lateStream=t.mock.method(MergeRecords.prototype,'completeValidation',function(this:MergeRecords,...args:Parameters<typeof complete>){
+        replace.run(Buffer.from('late changed stdout'),sha256);
+        try{return complete.apply(this,args);}finally{replace.run(bytes,sha256);}
+      });
+      try{await assert.rejects(validateManagedMerge(f.store,f.operation,store,received.operation),/stored_evidence_hash_mismatch/);}
+      finally{lateStream.mock.restore();}
+      assert.equal(lateStream.mock.callCount(),1);
       assert.equal(f.q.merges().status(f.operation).merge.phase,'merged_pending_verification');
     }finally{db.close();}
   }
@@ -318,20 +344,26 @@ test('actual-version validation consumes a new explicit fixture W2 packet and a 
   const settled=await resourceAction(f.store,f.binding.resourceRequests[0]!,'record-result','background');assert.equal(settled.state,'consumed');
   }
 });
-test('actual-version equivalence keeps declared observations, exit results and actual Docker image identity',()=>{
+test('actual-version equivalence keeps declared comparisons, stage outcomes and the actual Docker user and image',()=>{
   const originals=new Map<string,Buffer>();
-  const sandbox=(imageId:string)=>{
-    const bytes=Buffer.from(canonical({connection:{imageId,engineId:'fixture-engine',serverVersion:'fixture-server',config:{image:'fixture:tag'}}}));
+  const sandbox=(imageId:string,uid=501,gid=20)=>{
+    const bytes=Buffer.from(canonical({connection:{imageId,engineId:'fixture-engine',serverVersion:'fixture-server',config:{image:'fixture:tag'},uid,gid}}));
     const sha256=hash(bytes);originals.set(sha256,bytes);return {sha256};
   };
-  const sampleSet=(content:string)=>({complete:true,samples:[{id:'behavior',status:'ok',content,identity:null,source:'fixture',sideEffects:null}],gaps:[]});
+  const sampleSet=(content:string)=>samples({samples:[{id:'behavior',status:'ok',content,identity:'behavior',source:'fixture',sideEffects:null}]},['behavior'],true);
+  const image='sha256:'+hash('fixture image X');
   const tool={id:'fixture',argv:['/fixture/runner'],status:'completed',exitCode:0,
-    sandbox:sandbox('sha256:'+hash('fixture image X')),sampleSet:sampleSet('expected behavior')};
+    sandbox:sandbox(image),sampleSet:sampleSet('expected behavior')};
   const report={schemaVersion:2,planHash:hash('fixture plan'),dependencyHash:hash('fixture dependencies'),toolVersions:{runner_verification_sha256:hash('fixture runner')}};
-  const identity=(observation:typeof tool)=>mergeVerificationIdentity({...report,stages:[{tools:[observation]}]},sha=>originals.get(sha)!);
+  const identity=(observation:typeof tool,baseline=tool)=>mergeVerificationIdentity({...report,stages:[
+    {index:0,tools:[baseline],comparisons:[{tool:tool.id,results:compare(undefined,baseline.sampleSet,['behavior'])}]},
+    {index:1,tools:[observation],comparisons:[{tool:tool.id,results:compare(baseline.sampleSet,observation.sampleSet,['behavior'])}]}]},sha=>originals.get(sha)!);
   const expected=identity(tool);
   assert.notEqual(identity({...tool,sampleSet:sampleSet('changed behavior')}),expected);
   assert.notEqual(identity({...tool,sandbox:sandbox('sha256:'+hash('fixture image Y'))}),expected);
+  assert.notEqual(identity({...tool,sandbox:sandbox(image,502)}),expected);
+  assert.notEqual(identity(tool,{...tool,sandbox:sandbox(image,501,21)}),expected);
+  assert.notEqual(identity(tool,{...tool,sampleSet:sampleSet('different baseline')}),expected);
   assert.notEqual(identity({...tool,exitCode:1}),expected);
 });
 test('confirmed unsent cancellation releases the queue target and reports original resource facts without assuming a refund',async t=>{

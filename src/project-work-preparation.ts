@@ -87,6 +87,8 @@ function registeredIssuePlan(body:string){
   return {url:link[1]!,acceptance};
 }
 
+export const hasRegisteredIssueTest=(body:string)=>issuePlanSections(body).links.length>0;
+
 export async function reviewedIssueTest(source:FixedRepository,issue:{body:string;title:string},goal:string,verification:DockerConfig,issueReviewSha256:string){
   const plan=registeredIssuePlan(issue.body);
   if(!plan)return null;

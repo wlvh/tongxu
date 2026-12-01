@@ -11,7 +11,7 @@ import { requireMergeControllerProof, type MergeControllerProof, type MergeDispa
 import { resourceRequestHash, type ResourceRequest } from './resource-contract.js';
 import type { OwnerObservation } from './authority-source.js';
 import type { ResourceRecords } from './resource-store.js';
-import { mergeVerificationIdentity,requireActualMergeValidation,type ActualMergeValidation } from './merge-validation.js';
+import { mergeVerificationIdentity,requireActualMergeValidation,type ActualMergeRelease,type ActualMergeValidation } from './merge-validation.js';
 import {requireDeliveryCheckpoint,type FormalDeliveryCheckpoint,type FormalDeliveryReference} from './formal-review-store.js';
 
 type Row=Record<string,any>;
@@ -27,6 +27,7 @@ export class MergeRecords {
     private authority:(id:string,observations:OwnerObservation[]|null)=>Row,
     private source:(operation:string,current:boolean)=>Row,
     private resources:()=>ResourceRecords,
+    private verification:(item:string,packet:number)=>Row,
     private deliveryEffect:<T>(delivery:FormalDeliveryCheckpoint|null,effect:(assertFiles:()=>void)=>T)=>T,
     private validationEffect:<T>(value:ActualMergeValidation,effect:()=>T)=>T){}
   private event(kind:string,id:string,data:unknown){this.db.prepare('INSERT INTO events(kind,object,data,observed_at) VALUES(?,?,?,?)').run('managed_merge_'+kind,'merge:'+id,JSON.stringify(data),now());}
@@ -81,7 +82,7 @@ export class MergeRecords {
   releaseCandidates(mergeCommit:string){
     const rows=this.db.prepare(`SELECT DISTINCT lower(json_extract(i.candidate,'$.repository')) AS repository,
         json_extract(i.candidate,'$.pr') AS pr FROM operations o JOIN items i ON i.id=o.item
-      WHERE o.status='complete' AND json_extract(o.result,'$.merge.phase')='exact_merge_result_verified'
+      WHERE o.status='complete' AND json_extract(o.result,'$.merge.phase') IN ('exact_merge_result_verified','actual_merge_result_verified')
         AND json_extract(o.result,'$.merge.readback.result.mergeCommit')=? LIMIT 65`).all(mergeCommit) as Array<{repository:string;pr:number}>;
     if(rows.length>64)throw new Error('managed_release_merge_ambiguous');
     return rows;
@@ -91,18 +92,20 @@ export class MergeRecords {
   releaseProof(query:ManagedReleaseQuery){
     const rows=this.db.prepare(`SELECT o.id FROM operations o JOIN items i ON i.id=o.item
       WHERE o.status='complete' AND lower(json_extract(i.candidate,'$.repository'))=?
-        AND json_extract(i.candidate,'$.pr')=? AND json_extract(o.result,'$.merge.phase')='exact_merge_result_verified'
+        AND json_extract(i.candidate,'$.pr')=? AND json_extract(o.result,'$.merge.phase') IN ('exact_merge_result_verified','actual_merge_result_verified')
         AND json_extract(o.result,'$.merge.readback.result.mergeCommit')=? LIMIT 2`)
       .all(query.repository.toLowerCase(),query.pr,query.mergeCommit) as {id:string}[];
     if(rows.length>1)throw new Error('managed_release_merge_ambiguous');
     if(!rows.length)return null;
-    const id=rows[0]!.id,{binding,op,stage}=this.original(id),profile=this.profile();
+    const id=rows[0]!.id,x=this.original(id),{binding,op,stage}=x,profile=this.profile();
     const {readback,attempts}=stage,result=readback.result,attempt=attempts.at(-1);
+    const actualResult=stage.phase==='actual_merge_result_verified';
     if(binding.repository.toLowerCase()!==query.repository.toLowerCase()||binding.repositoryId!==query.repositoryId||
        binding.pr!==query.pr||binding.item!==op.item||binding.packet!==op.packet||!stage.controllerReturned||!attempt?.controllerReturned||
-       stage.requestState!=='merge_effect_observed'||result.state!=='exact_merge_result_observed'||result.sourceCurrent!==true||
-       result.mergeCommit!==query.mergeCommit||result.actualHead!==binding.H||result.actualBase!==binding.B||
-       result.actualTree!==binding.T||result.target!==binding.targetRef)return null;
+       stage.requestState!=='merge_effect_observed'||result.sourceCurrent!==true||result.mergeCommit!==query.mergeCommit||
+       result.actualHead!==binding.H||result.target!==binding.targetRef||
+       (actualResult?result.reason!=='actual_version_requires_own_validation':
+         result.state!=='exact_merge_result_observed'||result.actualBase!==binding.B||result.actualTree!==binding.T))return null;
     const latest=(kind:string)=>{
       const row=this.db.prepare('SELECT data FROM events WHERE object=? AND kind=? ORDER BY id DESC LIMIT 1')
         .get('merge:'+id,'managed_merge_'+kind) as Row|undefined;
@@ -117,7 +120,31 @@ export class MergeRecords {
       throw new Error('managed_merge_original_binding_changed');
     const formal=dispatch.authorization?.formalReview as FormalDeliveryReference|undefined;
     if(!formal||formal.packet!==binding.packet||formal.adoption!==dispatch.authorization.adoption)return null;
-    return {operation:id,binding,formal,executionKind:profile.executionKind,commit:query.mergeCommit,targetTip:result.targetTip as string};
+    const actual=actualResult?this.releaseValidation(id,x,profile):undefined;
+    if(actualResult&&!actual)return null;
+    return {operation:id,binding,formal,executionKind:profile.executionKind,commit:query.mergeCommit,targetTip:result.targetTip as string,...(actual?{actual}:{})};
+  }
+  private releaseValidation(id:string,x:ReturnType<MergeRecords['original']>,profile:MergeProfile):ActualMergeRelease|null{
+    const saved=this.db.prepare(`SELECT id,data FROM events WHERE object=? AND kind='managed_merge_actual_version_validated' ORDER BY id DESC LIMIT 1`)
+      .get('merge:'+id) as Row|undefined;
+    const event=saved&&JSON.parse(saved.data),validationSha256=x.stage.validationSha256;
+    if(!saved||event?.blobs?.[0]!==validationSha256||event.originalMergeRepeated!==false)return null;
+    const earlier=this.db.prepare(`SELECT data FROM events WHERE object=? AND kind='managed_merge_readback' AND id<? ORDER BY id DESC LIMIT 1`)
+      .get('merge:'+id,saved.id) as Row|undefined;
+    const sha256=earlier&&JSON.parse(earlier.data).blobs?.[0];
+    if(!sha256)return null;
+    const recordedProof=this.bytes(validationSha256).toString(),proof=JSON.parse(recordedProof);
+    const index=JSON.parse(this.bytes(sha256).toString()),observed=x.stage.readback.result,actual=index.result;
+    if(index.bindingSha256!==x.stage.bindingHash||index.profileSha256!==hash(canonical(profile))||
+       proof.kind!=='independent_actual_merge_validation'||proof.executionKind!==profile.executionKind||
+       typeof proof.store!=='string'||typeof proof.operation!=='string'||proof.operation===id||
+       actual.reason!=='actual_version_requires_own_validation'||actual.sourceCurrent!==true||
+       ['mergeCommit','actualBase','actualHead','actualTree','target'].some(key=>observed[key]!==actual[key]))return null;
+    const reference=this.validationReferenceBytes(id,x,sha256).find(r=>hash(r)===proof.referenceSha256);
+    if(!reference)return null;
+    const original=this.verification(x.binding.item,x.binding.packet);
+    return {store:proof.store,operation:proof.operation,base:actual.actualBase,tree:actual.actualTree,report:proof.verification.id,
+      executionKind:profile.executionKind,validationSha256,reference:reference.toString(),recordedProof,originalIdentity:mergeVerificationIdentity(original,sha=>this.bytes(sha))};
   }
   private current(b:ManagedMergeBinding,observations:OwnerObservation[],delivery?:FormalDeliveryCheckpoint|null){
     const a=this.authority(b.authorityIntent,observations),s=this.source(b.receptionOperation,true),j=s.receiver.judgment,c=s.candidate;
@@ -249,11 +276,19 @@ export class MergeRecords {
     x.stage.phase='cancelled_before_send';x.stage.requestState='known_not_sent';x.stage.cancelledAt=now();x.result.externalActionSent=false;x.result.externalProductionActionSent=false;this.finish(x);this.event('cancelled_before_send',id,{originalRequestsPreserved:true,automaticRefund:false});return this.view(id);
   });}
   validationInput(id:string){return this.transaction(()=>{
-    return this.validationBytes(id);
+    const x=this.pendingValidation(id);
+    return this.validationBytes(id,x,x.stage.readback.sha256);
   });}
-  validationReferences(id:string){return this.transaction(()=>this.validationReferenceBytes(id));}
-  private validationReferenceBytes(id:string){
-    const current=this.validationBytes(id),x=this.original(id),readback=JSON.parse(this.bytes(x.stage.readback.sha256).toString());
+  validationReferences(id:string){return this.transaction(()=>{
+    const x=this.pendingValidation(id);
+    return this.validationReferenceBytes(id,x,x.stage.readback.sha256);
+  });}
+  private pendingValidation(id:string){
+    const x=this.original(id);if(x.stage.phase!=='merged_pending_verification'||x.stage.readback?.result?.reason!=='actual_version_requires_own_validation')throw new Error('actual_merge_version_validation_not_applicable');
+    return x;
+  }
+  private validationReferenceBytes(id:string,x:ReturnType<MergeRecords['original']>,sha256:string){
+    const current=this.validationBytes(id,x,sha256),readback=JSON.parse(this.bytes(sha256).toString());
     // An already completed receiver may have consumed the exact 073fae0
     // representation. Keep that historical reference eligible only when it
     // comes from this unchanged original index and all its raw blobs match.
@@ -262,17 +297,16 @@ export class MergeRecords {
     const legacy=Buffer.from(canonical({kind:'tongxu-actual-merge-validation',operation:id,binding:x.binding,bindingSha256:x.stage.bindingHash,actual:readback.result,readback}));
     return hash(legacy)===hash(current)?[current]:[current,legacy];
   }
-  private validationBytes(id:string){
-    const x=this.original(id);if(x.stage.phase!=='merged_pending_verification'||x.stage.readback?.result?.reason!=='actual_version_requires_own_validation')throw new Error('actual_merge_version_validation_not_applicable');
-    const readback=JSON.parse(this.bytes(x.stage.readback.sha256).toString());
+  private validationBytes(id:string,x:ReturnType<MergeRecords['original']>,readbackSha256:string){
+    const readback=JSON.parse(this.bytes(readbackSha256).toString());
     const captures=readback.records.map((r:Row)=>({record:r,captured:this.originalCapture(r)}));
     const originals=captures.map(({record:r,captured}:{record:Row;captured:{raw:Buffer;sha256:string}})=>({command:r.command,rawSha256:captured.sha256,rawText:new TextDecoder('utf8',{fatal:true}).decode(captured.raw)}));
-    const index={...readback,originalIndexSha256:x.stage.readback.sha256,records:captures.map(({record:r,captured}:{record:Row;captured:{raw:Buffer;sha256:string}})=>({command:r.command,observation:{profileSha256:r.observation.profileSha256,inputSha256:r.observation.inputSha256,directory:r.observation.directory,capturedAt:r.observation.capturedAt,rawSha256:captured.sha256,rawBytes:captured.raw.length}}))};
+    const index={...readback,originalIndexSha256:readbackSha256,records:captures.map(({record:r,captured}:{record:Row;captured:{raw:Buffer;sha256:string}})=>({command:r.command,observation:{profileSha256:r.observation.profileSha256,inputSha256:r.observation.inputSha256,directory:r.observation.directory,capturedAt:r.observation.capturedAt,rawSha256:captured.sha256,rawBytes:captured.raw.length}}))};
     return Buffer.from(canonical({kind:'tongxu-actual-merge-validation',operation:id,binding:x.binding,bindingSha256:x.stage.bindingHash,actual:readback.result,readback:index,originals}));
   }
   completeValidation(id:string,value:ActualMergeValidation){
     const originalProof=()=>{
-      const reference=this.validationReferenceBytes(id).find(r=>hash(r)===value.referenceSha256);
+      const x=this.pendingValidation(id),reference=this.validationReferenceBytes(id,x,x.stage.readback.sha256).find(r=>hash(r)===value.referenceSha256);
       if(!reference)throw new Error('actual_independent_merge_validation_required');
       return requireActualMergeValidation(value,reference,this.profile().executionKind);
     };
@@ -281,8 +315,7 @@ export class MergeRecords {
       const proof=originalProof(),x=this.original(id),actual=x.stage.readback.result;
       this.own(x);
       if(!x.stage.controllerReturned)throw new Error('original_merge_controller_still_unknown');
-      const {report_hash}=this.db.prepare('SELECT report_hash FROM packets WHERE id=?').get(x.binding.packet) as {report_hash:string};
-      const original=JSON.parse(this.bytes(report_hash).toString());
+      const original=this.verification(x.binding.item,x.binding.packet);
       const equivalent=actual.actualTree===x.binding.T&&proof.verificationIdentity===mergeVerificationIdentity(original,sha=>this.bytes(sha));
       if(!equivalent&&(proof.formal?.kind!=='actual-merge-review'||proof.formal.actualMerge.commit!==actual.mergeCommit||
          proof.formal.actualMerge.referenceSha256!==proof.referenceSha256||proof.formal.testedTree!==actual.actualTree))

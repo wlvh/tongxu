@@ -1731,12 +1731,13 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-test('Issue approval seals both original exchanges until the first-input check',async t=>{
+for(const originalBlocker of [false,true])test(originalBlocker?'Issue approval cannot drop an initial blocker in the exchange':'Issue approval seals both original exchanges until the first-input check',async t=>{
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
    'context.candidate??={H:context.material.head};')
-   .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:'));
+   .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:')
+   .replace(/problem=!refutation[^;]+;/,originalBlocker?'problem=context.peer===null;':'$&'));
  const impact=await readFile(peer.binary,'utf8');
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
    .replace('reviewedInputSha256:envelope.material.sha256,','reviewedInputSha256:envelope.reviewedInputSha256,'));
@@ -1761,7 +1762,15 @@ test('Issue approval seals both original exchanges until the first-input check',
    approval=undefined;
    return readProjectIssueReview(directory,material,value=>{approval=value;});
  };
- assert.equal((await read())?.state,'returned');
+ const current=await read();assert.equal(current?.state,'returned');
+ if(originalBlocker){
+   assert.equal(current.approved,false);assert.equal(approval,undefined);
+   assert.equal(current.correctness.exchanged.verdict,'PASS');assert.equal(current.minimality.exchanged.verdict,'PASS');
+   assert.deepEqual(current.unresolvedFindings?.map(f=>f.id),['correctness:F1','correctness:F2']);
+   await assert.rejects(work['requireIssueReview'](scope,draft,true,'fixture'),/approval_pending/);
+   assert.ok(await work['issueRevisionSource'](scope,draft));
+   return;
+ }
  const original=approval!;
  assert.ok(original.sha256);
  const fixture=await work['requireIssueReview'](scope,draft,true,'fixture');assert.equal(fixture?.sha256,original.sha256);
@@ -2060,7 +2069,7 @@ for(const mode of ['fix-clean','fix-late-close','fix-archived-failure','fix-disp
  assert.equal(handoffs,mode==='fix-dispatch-late'?1:0);
 });
 
-for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
+for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','missing-peer','combination-stale','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
  const combined=mode==='combination-stale';
  const newAfter=mode==='fix-new-after-published',publishedLate=mode==='fix-late-published'||newAfter;
  const dockerConfig=process.env.TONGXU_TEST_DOCKER_CONFIG;
@@ -2081,7 +2090,36 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    }};
  }
  if(docker&&alternateImage)testImage=await setupRetag(docker,alternateImage);
- const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config??testImage?.executor);
+ let paged:Parameters<typeof formalFixture>[4];
+ if(mode==='page-dropped'){
+   const workspace=await realpath(await mkdtemp(join(tmpdir(),'tongxu-blocking-page-')));
+   t.after(()=>rm(workspace,{recursive:true,force:true}));
+   await git(workspace,['init','--template=','--initial-branch=fixture']);
+   const commit=async(message:string)=>{
+     await git(workspace,['add','.']);
+     await git(workspace,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m',message]);
+     return git(workspace,['rev-parse','HEAD']);
+   };
+   await writeFile(join(workspace,'AGENTS.md'),'Keep the original project rules.');
+   await writeFile(join(workspace,'SOP.md'),'Run the registered project checks.');
+   const B=await commit('fixture base'),text='A repeatable source line for the explicit paged review fixture.\n'.repeat(4200);
+   for(let i=0;i<5;i++)await writeFile(join(workspace,'sample-'+i+'.txt'),text);
+   const H=await commit('candidate material requiring pages');
+   paged={workspace,H,B,issue:{number:72,body:'Preserve the explicit fixture material in the review.',url:'https://github.com/fixture/reception/issues/72'}};
+ }
+ const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config??testImage?.executor,paged);
+ const lost=mode==='initial-dropped'||mode==='page-dropped'||mode==='initial-refuted';
+ if(lost){
+   const exercise=mode==='initial-refuted'?'refuted':'needs_evidence';
+   const codex=await readFile(f.n.config.codexExecutable,'utf8');
+   assert.match(codex,/problem=!refutation/);
+   const problemPhase=paged?"context.phase==='fixed-review-material'&&context.page.offset===0":"context.phase==='independent-initial'";
+   await writeFile(f.n.config.codexExecutable,codex.replace(/problem=!refutation[^;]+;/,'problem='+problemPhase+';')
+     .replace(/const decision="pass"\.startsWith\('refuted'\)\?'refuted':'confirmed';/,'const decision='+JSON.stringify(exercise)+';'));
+   const impact=await readFile(peer.binary,'utf8');
+   await writeFile(peer.binary,impact.replace("decision:'confirmed'","decision:'"+exercise+"'")
+     .replace("verdict:'PASS',report:'Independent fixture full review',findings:[]",`verdict:envelope.phase==='independent-initial'?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',findings:[{id:'peer-finding',priority:envelope.phase==='independent-initial'?1:2,description:'Retain the original caller concern',evidence:['test.mjs']}]`));
+ }
  const approvedEnvironment=testImage?{executor:testImage.executor,imageId:testImage.initial,
    testPlanSha256:hash(await readFile(f.entry.repair.testPlan)),dependencySha256:null}:undefined;
  const ordinary={...f.live.candidate};
@@ -2290,7 +2328,10 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:false,ownedControl:false,impactReports:tool==='kimi'},evidence:directory
   })
  };
- const app=await startWorkbench(path,undefined,dependencies);t.after(()=>app.close());
+ const app=await startWorkbench(path,undefined,dependencies);
+ let closed=false;
+ const close=async()=>{if(!closed){closed=true;await app.close();}};
+ t.after(close);
  const requestFrom=(address:string)=>{
    const url=new URL(address),headers={Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'1'};
    return async(route:string,body?:object)=>{
@@ -2358,6 +2399,16 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    t.mock.method(QueueFormalRoundHost.prototype,'fixAvailable',async function(this:QueueFormalRoundHost){
      const available=await original.call(this);if(available.available){entered();await hold;}return available;
    });
+ }
+ if(mode==='initial-refuted'){
+   const finish=QueueFormalRoundHost.prototype.finish;
+   const attempt=t.mock.method(QueueFormalRoundHost.prototype,'finish',async function(this:QueueFormalRoundHost,result:Record<string,any>){
+     assert.equal(result.status,'pass');
+     const bypass={...result,reviewKey:'round-1/correctness-exchange',peerReviewKey:'round-1/impact-exchange'};
+     await assert.rejects(finish.call(this,bypass),/formal_dual_blocking_findings_unresolved/);
+     return finish.call(this,result);
+   });
+   t.after(()=>assert.equal(attempt.mock.callCount(),1));
  }
  assert.equal((await http(route+'/start',{operation})).status,202);
  const report=async()=>(await http('/api/formal-review-report/'+f.entry.id+'/'+operation)).data;
@@ -2520,7 +2571,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  }
  await waitFor(async()=>!(await report()).controllerActive);
  const complete=await report();
- assert.equal(complete.phase,mode==='fix'?'awaiting_publication':'pass',JSON.stringify(complete.detail));
+ assert.equal(complete.phase,mode==='fix'?'awaiting_publication':lost&&mode!=='initial-refuted'?'needs_evidence':'pass',JSON.stringify(complete.detail));
  const stages=complete.fullStages;
  const stage=(name:string)=>stages.find((s:any)=>s.key==='round-'+complete.executionRound+'/'+name);
  const first=stage('correctness-initial'),second=stage('impact-initial');
@@ -2531,6 +2582,37 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  assert.notEqual(first.proof.native.sessionId,second.proof.native.sessionId);
  assert.equal(second.proof.native.promptBoundaryVerified,true);
  assert.ok(second.proof.originals['prompt-boundaries.ndjson']);
+ if(lost){
+   assert.equal(complete.holdsTarget,false);assert.equal(complete.resourcesSettled,true);
+   assert.equal((paged?stage('correctness-material-1'):first).result.verdict,'REWORK_REQUIRED');
+   assert.equal(stage('correctness-exchange').result.verdict,'PASS');
+   assert.equal(stage('impact-exchange').result.report.verdict,'PASS');
+   assert.deepEqual(stage('fact-0').result.assessments.map((f:any)=>f.id),['correctness:F1','correctness:F2','impact:peer-finding']);
+   assert.equal(complete.result.exchangeRounds,mode==='initial-refuted'?1:3);
+   if(mode==='initial-refuted'){
+     const db=new DatabaseSync(join(f.store,'queue.sqlite'));
+     try{
+       const event=db.prepare("SELECT id,data FROM events WHERE object=? AND kind='formal_review_terminal'").get(operation) as {id:number;data:string};
+       const {value}=JSON.parse(event.data),recorded={...value,result:{...value.result,reviewKey:'round-1/correctness-exchange',peerReviewKey:'round-1/impact-exchange'}};
+       const bytes=canonical(recorded),sha256=hash(bytes);
+       db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,Buffer.from(bytes));
+       const write=db.prepare('UPDATE events SET data=? WHERE id=?');write.run(canonical({sha256,value:recorded}),event.id);
+       await close();
+       const cold=await startWorkbench(path,undefined,dependencies);
+       try{
+         const http=requestFrom(cold.url);await http('/api/github/projects');
+         const response=await http('/api/formal-review-report/'+f.entry.id+'/'+operation);
+         assert.equal(response.status,200,JSON.stringify(response.data));
+         const archived=response.data;
+         assert.equal(archived.phase,'needs_evidence');
+         assert.equal(archived.result.recordedStatus,'pass');
+         assert.equal(archived.result.reason,'formal_dual_blocking_findings_unresolved');
+       }finally{await cold.close();write.run(event.data,event.id);}
+     }finally{db.close();}
+   }
+   return;
+ }
+ if(mode==='pass')assert.deepEqual(stages.map((s:any)=>s.key.split('/').at(-1)),['correctness-initial','impact-initial','correctness-exchange','impact-exchange']);
  if(mode==='fix'){
   assert.equal(stage('fix').proof.native.sessionId,first.proof.native.sessionId);
   assert.equal(stage('fix-supplement').proof.native.sessionId,first.proof.native.sessionId);

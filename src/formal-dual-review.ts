@@ -15,7 +15,7 @@ import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
-import {formalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {dualFormalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
@@ -352,30 +352,31 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const first=await capturePrompt('correctness-initial',firstInput,formalReviewSchema);
     const second=await captureImpact('impact-initial',firstInput,parseReview);
     let correctness=parseReview(first.report),impact=parseReview(second.report);
+    const correctnessReports=[correctness],impactReports=[impact];
+    const keep=(reports:FormalReview[],report:FormalReview)=>{reports.push(report);return report;};
     if(material.reviewPages){
       const pages=material.reviewPages,objects=host.request.project.objects;
       const pageInput=(page:unknown)=>jsonInput({phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
         page,responseShape:formalReviewSchema,...reviewPageProtocol(pages,host.request.pageQueue)});
       correctness=await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
-        parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema,undefined,
-          reviewFor('initial-report-exchange',impact))).report),host.request.pageQueue??2);
+        keep(correctnessReports,parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema,undefined,
+          reviewFor('initial-report-exchange',impact))).report)),host.request.pageQueue??2);
       impact=await continueReviewPages(objects,source.H,pages,impact,async(page,index)=>
-        parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview,
-          reviewFor('initial-report-exchange',correctness))).report),host.request.pageQueue??2);
+        keep(impactReports,parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview,
+          reviewFor('initial-report-exchange',correctness))).report)),host.request.pageQueue??2);
     }
     const exchangedCorrectness=await capturePrompt('correctness-exchange',reviewFor('initial-report-exchange',impact),formalReviewSchema);
     const exchangedImpact=await captureImpact('impact-exchange',reviewFor('initial-report-exchange',correctness),parseReview);
     if(first.sessionId!==exchangedCorrectness.sessionId||second.sessionId!==exchangedImpact.sessionId)throw new Error('formal_original_reviewer_context_changed');
-    const reviews=[parseReview(exchangedCorrectness.report),parseReview(exchangedImpact.report)];
+    const reviews=[keep(correctnessReports,parseReview(exchangedCorrectness.report)),keep(impactReports,parseReview(exchangedImpact.report))];
     const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange'),...(material.reviewPages?{verifiedPageQueue:host.request.pageQueue??2}:{})};
     if(reviews.some(r=>formalReviewNext(r).stage==='owner_decision'))return await finish('owner_decision',verdicts);
     // Requests raised for the first time at exchange are evidence gaps. They
     // cannot disappear through the verification/refutation stages.
     if(material.reviewPages&&reviews.some(r=>r.coverageGaps.some(isReviewPageRequest)))return await finish('needs_evidence',verdicts);
-    if(reviews.every(r=>r.verdict==='PASS'))return await finish('pass',verdicts);
-    const findings=reviews.flatMap((r,index)=>r.findings.filter(f=>f.priority<2).map(f=>({...f,id:(index?'impact:':'correctness:')+f.id})));
-    if(!findings.length)return await finish('needs_evidence',verdicts);
-    const batch=formalBatch(source,{...reviews[0]!,verdict:'REWORK_REQUIRED',findings} satisfies FormalReview);
+    const batch=dualFormalBatch(source,correctnessReports,impactReports);
+    if(!batch)return await finish(reviews.every(r=>r.verdict==='PASS')?'pass':'needs_evidence',verdicts);
+    if(batch.findings.length>formalVerificationFindingLimit)return await finish('needs_evidence',{...verdicts,reason:'formal_dual_blocking_findings_limit'});
     const evidence=(prompt:CodingWorkflowPrompt,other:unknown)=>jsonInput({
       instructions:formalSeatPrompt(prompt.system,peerMode),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},
       material,batch,other,responseShape:formalVerificationSchema

@@ -7,7 +7,7 @@ import type {CompositionGitOriginal} from './composition-git.js';
 import {shaPattern} from './contract.js';
 import type {EventProfile} from './event-contract.js';
 import type {FixedDeliveryFile} from './formal-delivery-context.js';
-import type {FormalReview} from './formal-review-contract.js';
+import type {FormalFinding,FormalReview} from './formal-review-contract.js';
 import type {ReviewMaterial} from './project-issue-review.js';
 import type {QueueContext} from './queue-evidence.js';
 import type {ResourceRequest} from './resource-contract.js';
@@ -32,7 +32,7 @@ export type CompositionReviewBasis={item:string;packet:number;fingerprint:string
 export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:string;sourceSha256:string;material:ReviewMaterial;
   operation:string;intent:string;directory:string;executionKind:'fixture'|'native_capture';workflowPackageSha256:string;resources:ResourceRequest[];
   captureStartRequired?:true;memberWorkSha256?:string;workbenchProject?:{account:number;repository:number;fullName:string}};
-export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;
+export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;unresolvedFindings?:FormalFinding[];
   reviews:Array<{company:'OpenAI'|'Moonshot';sessionId:string;report:FormalReview;reportSha256:string}>};
 export type CompositionReviewPartial={materialSha256:string;files:ReviewCaptureFiles;review:CompositionReviewResult['reviews'][number];
   turns?:Array<{seat:'correctness'|'impact';phase:'initial'|'page'|'exchange';materialSha256:string;review:CompositionReviewResult['reviews'][number]}>};

@@ -4,7 +4,7 @@ import test from 'node:test';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import assert from 'node:assert/strict';
-import {cp,mkdtemp,mkdir,writeFile,readFile,rm,readdir,symlink} from 'node:fs/promises';
+import {cp,mkdtemp,mkdir,writeFile,readFile,rm,readdir,rename,symlink} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
@@ -259,8 +259,10 @@ test('ordinary explanations follow the latest tested clarification on the same c
   const H='a'.repeat(40),H0='b'.repeat(40),candidate={kind:'local-git',repository:'local/project-repair',pr:null,H,B:H0,target:'project-base'};
   f.store.create(scope,{...draft,delivery:{H,previous:null,branch:'fixture-result',workspace:f.root,status:'received',problem:null}});
   const executable=native.config.codexExecutable,source=await readFile(executable,'utf8'),marker="if(mode==='host-unavailable'&&turn===1)";
+  const inputs=async()=> (await readFile(native.trace,'utf8')).trim().split('\n').filter(line=>line&&JSON.parse(line).kind==='model-input');
   assert.ok(source.includes(marker));
-  await writeFile(executable,source.replace(marker,"if(context.technicalEvidence){finish({candidateH:context.candidate.H,report:'Captured clarification explanation'});return;}"+marker));
+  const interrupted=native.trace+'.interrupt-explanation';
+  await writeFile(executable,source.replace(marker,"if(context.technicalEvidence){if(fs.existsSync("+JSON.stringify(interrupted)+"))process.exit(47);finish({candidateH:context.candidate.H,report:'Captured clarification explanation'});return;}"+marker));
   const workflow={revision:(await readCodingWorkflowSource()).identity.revision};
   const producer={id:draft.requestId,requestId:draft.requestId,status:'completed',candidate,H0,H1:H,diff:'Retained code change',tests:{passed:true}};
   let reports:Record<string,any>[]=[producer];
@@ -271,7 +273,7 @@ test('ordinary explanations follow the latest tested clarification on the same c
   await mkdir(old,{recursive:true,mode:0o700});
   const oldPath=join(old,'request.json'),legacy=canonical({material:{work:draft.id,candidate,technicalEvidence:{tested:null}},prompt:{use:'delivery_explanation'}});
   await writeFile(oldPath,legacy);
-  for(const index of [1,2]){
+  for(const index of [1,2,3]){
     const id='supplement-'+randomUUID(),planSha256=hash('plan-'+index);
     const tests={passed:true,executionHealthy:true,testPlanSha256:planSha256,tools:[
       {id:'work-acceptance',exitCode:0,status:'completed',stdout:'private test output'},
@@ -279,9 +281,47 @@ test('ordinary explanations follow the latest tested clarification on the same c
     ]};
     const testCandidateBinding={candidate:{...candidate,B:H},testPlanSha256:planSha256};
     reports=[...reports,{id,requestId:id,status:'no_change',H0:H,H1:null,coveringCandidate:H,tests,testCandidateBinding,report:{decision:'no_change'}}];
-    assert.equal((await f.work.explain(scope,draft.id,{H})).state,'registered');
-    await Promise.all([...f.work.explanations.values()].map((j:any)=>j.promise));
     const path=f.work.explanationDirectory(draft,H,null,id);
+    const drain=()=>Promise.all([...f.work.explanations.values()].map((j:any)=>j.promise));
+    if(index===1){
+      const hidden=executable+'.unavailable';await rename(executable,hidden);
+      try{
+        assert.equal((await f.work.explain(scope,draft.id,{H})).state,'registered');await drain();
+      }finally{await rename(hidden,executable);}
+      const request=await readFile(join(path,'request.json')),failurePath=join(path,'failed-before-native.json');
+      const failure=await readFile(failurePath);
+      assert.equal(await exists(join(path,'native')),false);
+      assert.equal((await inputs()).length,0);
+      const read=()=>f.work.readExplanation(draft,H,null,id);
+      assert.equal((await read()).state,'ready_to_retry');
+      // Even with the executable restored, no receipt means the outcome is unknown.
+      await rm(failurePath);
+      assert.equal((await f.work.explain(scope,draft.id,{H})).state,'pending_or_unknown');
+      assert.equal(await exists(join(path,'retry-2')),false);
+      await writeFile(failurePath,failure,{mode:0o600});
+      const both=await Promise.all([f.work.explain(scope,draft.id,{H}),f.work.explain(scope,draft.id,{H})]);
+      assert.deepEqual(both.map(value=>value.state).sort(),['registered','running']);
+      await drain();
+      assert.deepEqual(await readFile(join(path,'request.json')),request);
+      assert.deepEqual(await readFile(failurePath),failure);
+      assert.equal(await exists(join(path,'retry-2','native','completed.json')),true);
+      assert.equal(await exists(join(path,'retry-3')),false);
+      assert.equal((await inputs()).length,1);
+      assert.deepEqual((await read()).preLaunchFailures,[JSON.parse(failure.toString()).reason]);
+    }else if(index===3){
+      await writeFile(interrupted,'The fixture exits after receiving its original input.');
+      try{assert.equal((await f.work.explain(scope,draft.id,{H})).state,'registered');await drain();}
+      finally{await rm(interrupted);}
+      assert.equal((await inputs()).length,3);
+      assert.equal(await exists(join(path,'native-launch-intent.json')),true);
+      assert.equal(await exists(join(path,'failed-before-native.json')),false);
+      assert.equal((await f.work.explain(scope,draft.id,{H})).state,'pending_or_unknown');
+      assert.equal((await inputs()).length,3);
+      assert.equal(await exists(join(path,'retry-2')),false);
+      continue;
+    }else{
+      assert.equal((await f.work.explain(scope,draft.id,{H})).state,'registered');await drain();
+    }
     const evidence=JSON.parse(await readFile(join(path,'request.json'),'utf8')).material.technicalEvidence;
     assert.equal(evidence.validationRequest,id);
     assert.equal(evidence.H1,null);

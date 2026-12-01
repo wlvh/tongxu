@@ -177,7 +177,8 @@ export async function launchWorkbench(runtimePath:string,openBrowser=false){
   if(manifest.sourceDirectory!==fileURLToPath(new URL('../../',import.meta.url)).replace(/\/$/,''))throw new Error('workbench_runtime_wrong_launcher');
   // Each cold launch imports this exact composition. The plan is checked again
   // against the frozen digest before any task controls are loaded.
-  const {startWorkbench}=await import(pathToFileURL(join(manifest.sourceDirectory,'dist/src/workbench.js')).href),app=await startWorkbench(manifest.plan.path,identity);
+  const {startWorkbench}=await import(pathToFileURL(join(manifest.sourceDirectory,'dist/src/workbench.js')).href),
+    app=await startWorkbench(manifest.plan.path,identity,{runtimeObjects:manifest.sourceDirectory});
   try{if(openBrowser){if(process.platform!=='darwin')throw new Error('workbench_browser_open_platform_not_supported');await exec('/usr/bin/open',[app.url],{timeout:5000});}return {...app,identity};}catch(e){await app.close();throw e;}
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){

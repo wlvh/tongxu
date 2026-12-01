@@ -215,15 +215,17 @@ test('a clean combination uses the project mode from detail and sends the exact 
   }
 });
 
-test('delivery explanation sends the displayed combination commit, base and target',async()=>{
+for(const state of [undefined,'ready_to_retry','pending_or_unknown'])test('delivery explanation at '+(state??'first request')+' preserves the displayed combination commit, base and target',async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),combined='d'.repeat(40);
   const draft={...detail.draft,stage:'delivered',delivery:{status:'received',H}};
   const value={...detail,draft,resultStatus:{current:true},execution:{requests:[{H1:H,workflow:{revision:'fixture'}}]},
     integrationSource:{H0:'c'.repeat(40),H,B,target:'release'},integrationPreview:{state:'clean',tree:'tree'},
-    integrationValidation:{state:'tested',H:combined,B,target:'release'},explanationHead:combined};
+    integrationValidation:{state:'tested',H:combined,B,target:'release'},explanationHead:combined,explanation:state?{state,H:combined}:undefined};
   p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:draft.id,works:[summary],detail:value})+
     ");view='project-work';renderProjectWork();render=()=>{};");
-  const explain=find(p.nodes.get('content'),'生成交付解读');assert.ok(explain);
+  const explain=find(p.nodes.get('content'),state?'接续交付解读':'生成交付解读');
+  if(state==='pending_or_unknown'){assert.equal(explain,undefined);assert.equal(p.fetchCalls.length,0);return;}
+  assert.ok(explain);
   const action=explain.onclick();
   assert.equal(p.fetchCalls[0]!.path,'/api/project-work/'+draft.id+'/explain');
   assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{H:combined,B,target:'release'});

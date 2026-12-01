@@ -89,7 +89,9 @@ function workflowInstallationDetails(evidence){
   return ['安装提交 '+evidence.runtimeHead,
     ...(release?[release.repository+' PR #'+release.pr+' · '+(release.merge?'已核对受管合并':'开放 PR 的受测候选'),
       '审核候选 '+release.H,'审核时目标 '+release.target+' '+release.B,'验证树 '+release.tree,
-      ...(release.merge?['合并提交 '+release.merge.commit,'合并操作 '+release.merge.operation,'核对时目标 '+release.merge.targetTip]:[])]:[]),
+      ...(release.merge?['合并提交 '+release.merge.commit,'合并操作 '+release.merge.operation,'核对时目标 '+release.merge.targetTip]:[]),
+      ...(release.actual?['实际合并基线 '+release.actual.base,'实际受测树 '+release.actual.tree,
+        release.actual.review==='equivalent'?'补验与原审核依据等价':'实际合并对象已单独审核']:[])]:[]),
     '正式审核 '+evidence.operation,'验证报告 '+evidence.testReport].join('\n');
 }
 const workflowSourceKinds={documentation:'流程说明',prompt:'提示',role_index:'角色装配索引',host_preparation:'旧宿主准备提示'};

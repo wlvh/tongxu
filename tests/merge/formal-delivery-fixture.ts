@@ -39,7 +39,7 @@ export async function receive(f:Fixture,item=f.item,scope=f.owner.scope){
   return {run:()=>receiverMain(['run','--plan',selected]),count:async()=>(await readFile(join(f.root,'trace.txt'),'utf8')).split('\n').filter(Boolean).length};
 }
 
-export async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awaited<ReturnType<typeof ledgerFixture>>,createMerge?:(binding:ManagedMergeBinding)=>Promise<string>,repositoryId=99){
+export async function merge(t:TestContext,f:Fixture,operation:string,ledger?:Awaited<ReturnType<typeof ledgerFixture>>,createMerge?:(binding:ManagedMergeBinding)=>Promise<string|{commit:string;base:string;tree:string}>,repositoryId=99){
   const resource=ledger?.profile.resources[0],item=f.item;
   const {intent,action}=await reserve(f,'merge',item,f.owner.scope,resource?[resource.ref]:[]);
   const read=f.q.receiverState(operation),e=f.q.receiverEvidence(operation),c=e.manifest.candidate;

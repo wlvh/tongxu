@@ -54,14 +54,15 @@ function reviewSha256(version:ReviewedVersion){
 }
 function canRevise({review}:ReviewedVersion){
   const verdicts=[review.correctness.exchanged.verdict,review.minimality.exchanged.verdict];
-  return verdicts.includes('REWORK_REQUIRED')&&!verdicts.includes('OWNER_DECISION_REQUIRED');
+  return (verdicts.includes('REWORK_REQUIRED')||!!review.unresolvedFindings)&&!verdicts.includes('OWNER_DECISION_REQUIRED');
 }
 const revisionSource=(source:SupplementPlanningSource,previous?:ReviewedVersion,changedEnvironment=false)=>{
   if(!previous)return source;
   const purpose=changedEnvironment?'Recheck the retained requirements in the original work’s registered environment':'Amend this supplement using both complete exchanged reviews';
   const body=source.issue.body+'\n\n## '+purpose+'\n\n'+canonical({
     previousReviewSha256:reviewSha256(previous),previousRequirement:previous.revision,
-    correctness:previous.review.correctness.exchanged,minimality:previous.review.minimality.exchanged
+    correctness:previous.review.correctness.exchanged,minimality:previous.review.minimality.exchanged,
+    ...(previous.review.unresolvedFindings?{unresolvedFindings:previous.review.unresolvedFindings}:{})
   });
   return {...source,issue:{...source.issue,body,bodySha256:hash(body)}};
 };
@@ -267,7 +268,8 @@ function canReviewEnvironment(original:SupplementPlanningSource,result:ReviewedV
 }
 const reviewStatus=(result:ReviewedVersion)=>({state:'returned' as const,approved:result.review.approved,
   openai:result.review.correctness.exchanged,moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind,
-  reviewSha256:reviewSha256(result),candidateH:result.material.head,canRevise:canRevise(result)});
+  reviewSha256:reviewSha256(result),candidateH:result.material.head,canRevise:canRevise(result),
+  ...(result.review.unresolvedFindings?{unresolvedFindings:result.review.unresolvedFindings,reason:result.review.reason}:{})});
 function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlanning>>>,selected?:SupplementVerification,
   recheck?:SupplementEnvironmentReview){
   const {result,version,history}=versions;

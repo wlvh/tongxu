@@ -111,7 +111,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const materialChange=fault==='ordinary-formal-material-change';
  const deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery||historicalDirectory||materialChange;
  const adoptionBinding=fault==='workflow-adoption-binding'||deliveryBinding,registeredStart=fault==='project-new-file-registered-validation';
- const registeredFirst=fault==='project-new-file-first-validation',registeredBuild=fault==='project-new-file-registered-build';
+ const registeredNoDelegation=fault==='project-new-file-first-without-delegation';
+ const registeredFirst=fault==='project-new-file-first-validation'||registeredNoDelegation,registeredBuild=fault==='project-new-file-registered-build';
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
  const sharedPreviewRecovery=fault==='shared-verification-recover-init';
  const sharedInstallation=fault==='shared-installation';
@@ -501,7 +502,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    if(op==='issue'&&args.number===204&&failFinalRevisionRead&&await exists(join(failFinalRevisionRead,'publish-intent.json'))&&!await exists(join(failFinalRevisionRead,'publish-dispatch.json'))){
      failFinalRevisionRead=undefined;return {status:503,headers:{},body:'{}',provenance:'gh-http-body'};
    }
-   const testRef=(registeredFirst||registeredBuild)&&[202,204].includes(Number(args.number))?'\n- [登记验证](https://github.com/fixture/reception/blob/'+(args.number===202?H:'1'.repeat(40))+'/'+registeredPath+')':'';
+   const validTest=args.number===202||registeredNoDelegation&&args.number===201;
+   const testRef=(registeredFirst||registeredBuild)&&(validTest||args.number===204)?'\n- [登记验证](https://github.com/fixture/reception/blob/'+(validTest?H:'1'.repeat(40))+'/'+registeredPath+')':'';
    const issue={id:1000+(args.number??201),number:args.number??201,title:args.number===204&&publishedIssueTitle?publishedIssueTitle:'Real task shape '+(args.number??201),createdAt:args.number===204?publishedIssueCreatedAt:args.number===205?unrelatedIssueCreatedAt:'2020-01-01T00:00:00Z',body:(registeredFirst||registeredBuild)&&args.number===203?ordinaryBody:args.number===204&&publishedIssueBody?(await exists(originals+'.issue204')?await readFile(originals+'.issue204','utf8'):publishedIssueBody):'Preserve trim/default; add optional fallback.'+existingPlan+testRef+(args.number===201?correctionIssueEdit:args.number===202?(sharedInstallation?'\nThe second work has its own Issue.':'')+sharedMemberIssueEdit:''),state:'OPEN',updated_at:new Date().toISOString(),author:{login:'fixture',databaseId:101},labels:{nodes:[]},comments:{totalCount:0}};return {status:200,headers:{},provenance:'gh-http-body',body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:{...repository,...(op==='issue'?{item:issue}:op==='issues'||op==='pulls'?{items:{nodes:op==='issues'?[issue]:[],pageInfo:{hasNextPage:false,endCursor:null}}}:{})}}})};}});
  const planPath=join(f.root,'first-use-plan.json');await writeFile(planPath,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'First use',goal:'Protocol end to end, not real user acceptance',sources:[],githubProjects:true,...(fault==='implementation-ai'||['workflow-default','project-new-file','project-new-file-unreviewed','project-development','project-development-failure'].includes(fault!)||projectReadonly||issuePeer?{aiSettings:{root:join(f.root,'ai-settings'),configured:issuePeer?[{tool:'kimi',path:issuePeer.binary}]:[{tool:'codex',path:f.config.codexExecutable}],disabledMcpServers:[]}}:{}),projectWork:{path:configPath,sha256:hash(await readFile(configPath))},projectSecretary:{root:join(f.root,'conversations'),codexExecutable:f.config.codexExecutable,disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:120000,billing:'existing_subscription_only',executionKind:'fixture'}}));
  const ownerURLs:string[]=[];const dependencies={githubReader:github,...(fault==='implementation-ai'?{aiProbe:async(tool:any,path:string,directory:string)=>({id:path===f.config.codexExecutable?'fixture-program':hash(path).slice(0,20),tool,path,version:'Explicit fixture',available:path===f.config.codexExecutable,reason:null,authentication:'subscription' as const,models:['fixture-astra','fixture-second','fixture-owner'].map(id=>({id,resolvedId:null,name:id,description:'Explicit model fixture',efforts:['max'],defaultEffort:'max',isDefault:id==='fixture-astra'})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:tool==='codex',ownedControl:true},evidence:directory})}:{}),...(issuePeer?{aiProbe:async(tool:any,path:string,directory:string)=>({
@@ -1361,10 +1363,6 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      return;
    }
 
-   const previous=first.requestId;
-   await prepare(previous);await approveIssue(previous);
-   assert.equal((await start(previous,true)).value.waitingForOwner,true);await approveOwner();
-   const original=await implementation(previous),originalPlan=await readFile(original.entry.testPlan);
    const review=async(id:string)=>{
      const {draft}=await detail(id);
      assert.equal((await post(route(id)+'/review-issue',{issueBodySha256:draft.issue.bodySha256})).status,202);
@@ -1375,6 +1373,49 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }
      return assert.fail('registered work Issue review did not return');
    };
+   if(registeredNoDelegation){
+     const id=first.requestId,approval=await review(id);
+     const empty=await create(203),inexact=await create(204);
+     await review(empty);await review(inexact);
+     const before=await modelInputs();
+     assert.equal((await prepare(empty,true,'needs_input')).problem,'project_work_registered_validation_project_required');
+     assert.equal((await prepare(inexact,true,'needs_input')).problem,'project_work_reviewed_test_source_changed');
+     const prepared=await prepare(id,true),registered=prepared.preparation.registeredValidation;
+     assert.equal(prepared.preparation.registeredDevelopment,undefined);
+     assert.equal(registered.kind,'reviewed_issue_test');
+     assert.equal(registered.path,registeredPath);
+     assert.equal(registered.scriptSha256,hash(registeredScript));
+     assert.equal(prepared.preparation.H,H);
+     assert.equal(prepared.issue.bodySha256,approval.issueBodySha256);
+     assert.equal(await exists(join(prepared.preparation.directory,'native')),false);
+     assert.equal(await exists(join(config.root,'works',id,'version-1','development','queue')),false);
+     assert.deepEqual(await modelInputs(),before);
+     assert.equal(ownerURLs.length,0);
+     await reopen();
+     assert.deepEqual((await detail(id)).draft.preparation.registeredValidation,registered);
+     const files=await start(id,false);
+     assert.deepEqual([files.status,files.value.error],[503,'project_work_registered_validation_project_required']);
+     const waiting=await start(id,true);
+     assert.equal(waiting.status,202,JSON.stringify(waiting.value));
+     assert.equal(waiting.value.waitingForOwner,true);
+     assert.equal(ownerURLs.length,1);
+     assert.deepEqual(await modelInputs(),before);
+     await approveOwner();
+     const done=await implementation(id);
+     assert.equal(done.entry.testPlanSha256,registered.testPlanSha256);
+     assert.equal(done.state.plan.request.issueReviewSha256,registered.issueReviewSha256);
+     const testedTree=await git(f.objects,['rev-parse',done.draft.delivery.H+'^{tree}']);
+     assert.equal(done.state.result.testCandidateBinding.testedTree,testedTree);
+     assert.equal((await modelInputs()).length,before.length+1);
+     assert.equal(ownerURLs.length,1);
+     t.diagnostic(JSON.stringify({issue:prepared.issue.number,H0:H,H1:done.draft.delivery.H,testedTree,
+       testPlanSha256:registered.testPlanSha256,ownerApprovals:ownerURLs.length,separatePreparationInputs:0,implementationInputs:1}));
+     return;
+   }
+   const previous=first.requestId;
+   await prepare(previous);await approveIssue(previous);
+   assert.equal((await start(previous,true)).value.waitingForOwner,true);await approveOwner();
+   const original=await implementation(previous),originalPlan=await readFile(original.entry.testPlan);
    if(registeredBuild){
      assert.deepEqual((await get('/api/project-work')).value.works.map((row:any)=>row.issue.number),[201]);
      const legacy=await create(202);

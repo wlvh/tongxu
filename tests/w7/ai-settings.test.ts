@@ -21,7 +21,10 @@ import type {EventProfile} from '../../src/event-contract.js';
 import {mergePayload} from '../../src/merge-contract.js';
 import type {ReceiverPlan} from '../../src/receiver.js';
 import {receiverMain} from '../../src/receiver-cli.js';
-import {managedMergeAction} from '../../src/managed-merge.js';
+import {managedMergeAction,validateManagedMerge} from '../../src/managed-merge.js';
+import {verify} from '../../src/verification.js';
+import {readPacket} from '../../src/queue-evidence.js';
+import {DatabaseSync} from 'node:sqlite';
 import {MergeRecords} from '../../src/merge-store.js';
 import {messageFixture} from '../w6/message-fixture.js';
 import {messageAuthority} from '../w6/message-authority-fixture.js';
@@ -275,12 +278,32 @@ for(const mode of ['controller','listed','unlisted'] as const)test('installed To
    laterRevision:later.selectedRevision,changedSources:ready.comparison.changes.map((row:any)=>row.path),realExternalEffects:0}));
 
 });
-test('normal workflow adoption consumes the original authorized exact merge and its actual tree',async t=>{
+for(const mode of ['exact','equivalent','changed-baseline'] as const){
+ const actualResult=mode!=='exact';
+ test('normal workflow adoption '+(mode==='changed-baseline'?'waits for its own review when the registered baseline comparison changes':
+   'consumes '+(actualResult?'a verified same-tree actual merge':'the original authorized exact merge and its actual tree')),
+ {skip:actualResult&&!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const business=await formalFixture(t),f=await messageFixture(t,'complete',false,false,'wlvh/tongxu'),owner=await messageAuthority(f);
  owner.a.enableGovernedReceiver();owner.a.enableFormalReviewResources();
+ const planPath=join(f.root,'plan.json'),receivePlan=JSON.parse(await readFile(planPath,'utf8')) as ReceiverPlan,objects=receivePlan.objects;
+ const registered=join(f.root,'release-tests.json');
+ const testCandidate=async(index:number)=>{
+   const snapshot=join(f.root,'snapshot-'+index),output=join(f.root,'release-tests-'+index);
+   const run=await verify({snapshots:[snapshot],objects,output,plan:registered});assert.equal(run.exit,0,JSON.stringify(run.report.gaps));
+   return {report:run.report,packet:await readPacket(snapshot,output,join(f.root,'context-'+index+'.json'))};
+ };
+ let originalTest:Awaited<ReturnType<typeof testCandidate>>|undefined;
+ if(actualResult){
+   const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
+   const script="const fs=require('node:fs');const content=Number(fs.readFileSync('sample.js','utf8').match(/value=(\\d+)/)[1]);"+
+     "require('node:test')('load the exact worktree',()=>require('node:assert').ok(content>0));"+
+     "fs.writeFileSync(process.env.TONGXU_RESULT_FILE,JSON.stringify({samples:[{id:'value',status:'ok',content,identity:'module-value',source:'sample.js',sideEffects:null}]}));";
+   await writeFile(registered,canonical({schemaVersion:2,executor,tools:[{id:'declared-release-check',timeoutMs:20000,
+     argv:[executor.node,'-e',script],expectedSampleIds:['value']}]}));
+   originalTest=await testCandidate(1);assert.equal(f.q.import(originalTest.packet).item,f.item);
+ }
  const release={...f,owner},stored=f.q.status().items.find((row:any)=>row.id===f.item)!,{repository,pr,H,B,targetRef:target}=stored.candidate;
  const tree=stored.summary.tree,packet=stored.currentPacket,repositoryId=99;
- const planPath=join(f.root,'plan.json'),receivePlan=JSON.parse(await readFile(planPath,'utf8')) as ReceiverPlan,objects=receivePlan.objects;
  const revision=firstCodingWorkflowRevision,{identity}=await readCodingWorkflowRevision();
  const issue={number:8,url:`https://github.com/${repository}/issues/8`,body:'Use the exact proved installation.'};
  const candidate={repository,pr,H,B,target,requirementsSha256:hash('fixture requirements')},operation=randomUUID();
@@ -395,16 +418,96 @@ test('normal workflow adoption consumes the original authorized exact merge and 
  const receipt=await receiverMain(['run','--plan',planPath]);
  const commit=(parents:string[],message:string)=>git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit-tree',tree,
    ...parents.flatMap(parent=>['-p',parent]),'-m',message]);
- const action=await merge(t,release,receipt.operation,undefined,binding=>commit([binding.B,binding.H],mergePayload(binding).commit_message));
+ const base=actualResult?await git(objects,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit-tree',mode==='changed-baseline'?tree:B+'^{tree}',
+   '-p',B,'-m','observed target advance']):B;
+ const action=await merge(t,release,receipt.operation,undefined,async binding=>{
+   const M=await commit([base,binding.H],mergePayload(binding).commit_message);
+   return actualResult?{commit:M,base,tree}:M;
+ });
  await action.prepare();
  const run=await action.run(),M=run.merge.readback.result.mergeCommit;
- assert.equal(run.merge.phase,'exact_merge_result_verified');
- assert.equal(await gitReadOnly(objects,['rev-list','--parents','-n','1',M]),`${M} ${B} ${H}`);
+ assert.equal(run.merge.phase,actualResult?'merged_pending_verification':'exact_merge_result_verified');
+ assert.equal(await gitReadOnly(objects,['rev-list','--parents','-n','1',M]),`${M} ${base} ${H}`);
  assert.equal(await gitReadOnly(objects,['rev-parse',M+'^{tree}']),tree);
  const lookup={repository,repositoryId,pr,mergeCommit:M},observe=QueueStore.observeManagedRelease.bind(QueueStore);
+ state='closed';merged=true;reportedMerge=M;tip=M;
+ if(actualResult){
+   const installed=await open(M,'actual-merge'),blocked=async()=>{
+     assert.equal((await installed.preview()).installationEvidence,null);
+     assert.equal((await installed.activate(503)).error,'coding_workflow_activation_evidence_required');
+   };
+   assert.equal(await observe(f.store,lookup),null);await blocked();
+   const originalRead=f.q.merges().validationInput(receipt.operation),readback=join(f.root,'verified-actual-readback.json'),s=join(f.root,'actual-validation-queue');
+   await writeFile(readback,originalRead);
+   await f.packet({B:base,executionAt:new Date().toISOString()});
+   const tested=await testCandidate(2);assert.equal(tested.report.stages.at(-1)!.tree,tree);
+   const q=await QueueStore.create(s,repository);t.after(()=>q.close());q.enableReceiver();
+   const imported=q.import(tested.packet),actualPlan=join(f.root,'actual-merge-receive.json');
+   await writeFile(actualPlan,canonical({...receivePlan,store:s,item:imported.item,material:[{path:readback,sha256:hash(originalRead)}]}));
+   const accepted=await receiverMain(['run','--plan',actualPlan]);
+   assert.deepEqual(tested.report.stages.at(-1)!.tools[0]!.sampleSet,originalTest!.report.stages.at(-1)!.tools[0]!.sampleSet);
+   if(mode==='changed-baseline'){
+     const comparison=(report:typeof tested.report)=>report.stages.at(-1)!.comparisons[0]!.results[0]!.result;
+     assert.equal(comparison(originalTest!.report),'CHANGED_OK');assert.equal(comparison(tested.report),'SAME_OK');
+     await assert.rejects(validateManagedMerge(f.store,receipt.operation,s,accepted.operation),/actual_merge_formal_review_required/);
+     assert.equal(f.q.merges().status(receipt.operation).merge.phase,'merged_pending_verification');
+     await blocked();assert.equal(action.publisher.requests.filter(row=>row.method==='PUT').length,1);
+     return;
+   }
+   const originalTool=originalTest!.report.stages.at(-1)!.tools[0]!;
+   assert.notEqual(originalTool.stdout!.sha256,originalTool.stderr!.sha256);
+   const origin=new DatabaseSync(join(f.store,'queue.sqlite'));
+   try{
+     const replace=origin.prepare('UPDATE blobs SET bytes=? WHERE hash=?');
+     for(const stream of [originalTool.stdout!,originalTool.stderr!]){
+       const bytes=originalTest!.packet.blobs.get(stream.sha256)!;
+       assert.equal(replace.run(Buffer.from('corrupted real original'),stream.sha256).changes,1);
+       try{await assert.rejects(validateManagedMerge(f.store,receipt.operation,s,accepted.operation),/stored_evidence_hash_mismatch/);}
+       finally{replace.run(bytes,stream.sha256);}
+     }
+     assert.equal(f.q.merges().status(receipt.operation).merge.phase,'merged_pending_verification');
+     assert.equal(f.q.status().claims.length,1);
+   }finally{origin.close();}
+   assert.equal((await validateManagedMerge(f.store,receipt.operation,s,accepted.operation)).merge.phase,'actual_merge_result_verified');
+   const proof=await observe(f.store,lookup);assert.ok(proof?.actual);
+   assert.deepEqual(proof.formal,reference);
+   assert.equal(proof.actual.report,tested.report.id);
+   await managedMergeAction(f.store,receipt.operation,'reconcile');
+   assert.deepEqual((await observe(f.store,lookup))?.actual,proof.actual);
+   assert.equal(proof.executionKind,'fixture');await blocked();
+   const readProof=MergeRecords.prototype.releaseProof;
+   t.mock.method(MergeRecords.prototype,'releaseProof',function(this:MergeRecords,query:Parameters<typeof readProof>[0]){
+     const receipt=readProof.call(this,query);return receipt&&{...receipt,executionKind:'external'};
+   });
+   reportedMerge=await commit([base,H],'same tree unverified commit');await blocked();reportedMerge=M;
+   const db=new DatabaseSync(join(s,'queue.sqlite'));t.after(()=>db.close());
+   const conflict=db.prepare('UPDATE items SET observation_conflict=? WHERE id=?');
+   conflict.run(1,imported.item);
+   try{await blocked();}finally{conflict.run(0,imported.item);}
+   assert.equal(q.receiverState(accepted.operation).currentPacket,imported.packet);
+   tip=await commit([M],'the published target advances again');
+   const result=(await installed.preview()).installationEvidence;
+   assert.equal(result.testReport,tested.report.id);
+   assert.deepEqual(result.release,{repository,pr,H,B,target,tree,merge:{operation:receipt.operation,commit:M,targetTip:tip},
+     actual:{base,tree,review:'equivalent',validationSha256:proof.actual.validationSha256}});
+   const workflowRelease=FormalReviewControls.prototype.workflowReleaseProof;
+   const late=t.mock.method(FormalReviewControls.prototype,'workflowReleaseProof',async function(this:FormalReviewControls,...args:Parameters<typeof workflowRelease>){
+     const result=await workflowRelease.apply(this,args);assert.ok(result);
+     return {...result,withCurrent:<T>(apply:()=>T)=>{
+       conflict.run(1,imported.item);
+       try{return result.withCurrent(apply);}finally{conflict.run(0,imported.item);}
+     }};
+   });
+   try{assert.equal((await installed.activate(503)).error,'coding_workflow_activation_evidence_required');}finally{late.mock.restore();}
+   const adopted=await installed.activate();assert.deepEqual(adopted.evidence.release,result.release);
+   assert.deepEqual(await installed.activate(),adopted);
+   assert.notEqual(originalTest!.report.stages.at(-1)!.tools[0]!.stdout!.sha256,tested.report.stages.at(-1)!.tools[0]!.stdout!.sha256);
+   assert.equal(action.publisher.requests.filter(row=>row.method==='PUT').length,1);
+   t.diagnostic(JSON.stringify({H,B,base,tree,M,verification:[originalTest!.report.id,tested.report.id],mergePuts:1,actualOriginal:proof.actual.validationSha256}));
+   return;
+ }
  const record=await observe(f.store,lookup);assert.ok(record);assert.deepEqual(record.formal,reference);
  assert.equal(record.executionKind,'fixture');assert.equal(await observe(f.store,{...lookup,repositoryId:71}),null);
- state='closed';merged=true;reportedMerge=M;tip=M;
  await waiting(); // The app must refuse the actual fixture receipt as a release credential.
  const releaseProof=MergeRecords.prototype.releaseProof;
  t.mock.method(MergeRecords.prototype,'releaseProof',function(this:MergeRecords,query:Parameters<typeof releaseProof>[0]){
@@ -434,6 +537,7 @@ test('normal workflow adoption consumes the original authorized exact merge and 
  assert.equal(action.publisher.requests.filter(row=>row.method==='PUT').length,1);
  t.diagnostic(JSON.stringify({H,B,merge:M,tree,operation,recordedMerge:receipt.operation,fixturePuts:1,realExternalEffects:0}));
 });
+}
 test('overlapping workflow checks and cold retries keep the first observed main',async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-workflow-race-')));
   const config={root,configured:[],disabledMcpServers:[]};

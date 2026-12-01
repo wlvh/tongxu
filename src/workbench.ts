@@ -209,7 +209,7 @@ async function registerFormalDeliverySources(path:string,bytes:Buffer,plan:Workb
     return {issuesBySource,context};
   }finally{targets.forEach(q=>q?.close());}
 }
-export async function startWorkbench(planPath: string,runtimeIdentity?:WorkbenchRuntimeIdentity,dependencies?:{githubReader?:GitHubReaderFactory;aiProbe?:typeof inspectAIProvider;formalSourceReader?:FormalSourceReader;ownerWindowOpen?:(url:string)=>Promise<void>;workflowUpstream?:typeof import('./coding-workflow-source.js').readCodingWorkflowUpstream;workflowPackage?:typeof import('./coding-workflow-source.js').readCodingWorkflowRevision}) {
+export async function startWorkbench(planPath: string,runtimeIdentity?:WorkbenchRuntimeIdentity,dependencies?:{githubReader?:GitHubReaderFactory;aiProbe?:typeof inspectAIProvider;formalSourceReader?:FormalSourceReader;ownerWindowOpen?:(url:string)=>Promise<void>;workflowUpstream?:typeof import('./coding-workflow-source.js').readCodingWorkflowUpstream;workflowPackage?:typeof import('./coding-workflow-source.js').readCodingWorkflowRevision;runtimeObjects?:string}) {
   const planBytes=await regular(planPath);if(runtimeIdentity&&hash(planBytes)!==runtimeIdentity.planSha256)throw new Error('workbench_runtime_plan_changed');
   const p = parseWorkbenchPlan(planBytes), token = randomBytes(32).toString('hex');
   const {issuesBySource:formalSources,context:formalDelivery}=await registerFormalDeliverySources(planPath,planBytes,p);
@@ -277,8 +277,16 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     let unresolvedSourceCount=0,unclassifiedSource=false,selectedSourcesUnknown=false,formalSourcesUnknown=false;
     for(const store of new Set(configured.map(s=>s.store))){
       const sources=configured.filter(s=>s.store===store);
-      try{const name=await QueueStore.observeWorkbenchRepository(store,sources.map(s=>s.item));for(const source of sources){knownRepositories.set(source.id,name);if(name===repository)allowed.add(source.id);}}
+      const observed=(source:WorkbenchPlan['sources'][number],name:string)=>{
+        knownRepositories.set(source.id,name);
+        if(name===repository)allowed.add(source.id);
+      };
+      try{const name=await QueueStore.observeWorkbenchRepository(store,sources.map(s=>s.item));for(const source of sources)observed(source,name);}
       catch{for(const source of sources){
+        if(sources.length>1)try{
+          observed(source,await QueueStore.observeWorkbenchRepository(store,[source.item]));
+          continue;
+        }catch{/* Apply the known identity of this particular unavailable source. */}
         const known=knownRepositories.get(source.id)??source.formalPR?.repository.toLowerCase();
         if(known===repository){allowed.add(source.id);selectedSourcesUnknown=true;}
         if(!known||known===repository){
@@ -376,7 +384,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             checkRepository(repository);
             return item;
           }:undefined,merge?.reviewedBase);
-      });
+      },dependencies?.runtimeObjects);
     return evidence?{...evidence,buildProofKind:runtimeIdentity.buildProofKind,emittedModulesSha256:runtimeIdentity.emittedModulesSha256,
       withCurrent:<T>(commit:()=>T)=>evidence.withCurrent(()=>{
         if(closing)throw new Error('workbench_closing');

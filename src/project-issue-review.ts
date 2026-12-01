@@ -7,7 +7,7 @@ import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-wor
 import {BoundedCodexSession,projectIssueDraftSchema,readRepairSession} from './repair-native.js';
 import {checkAcpSessionEvents,ExtraCliSession,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
 import {checkCapture} from './live-process.js';
-import {formalMaterialPageTurns,formalReviewSchema,validateFormalReview,type FormalReview} from './formal-review-contract.js';
+import {formalMaterialPageTurns,formalReviewSchema,reviewBlockers,validateFormalReview,type FormalFinding,type FormalReview} from './formal-review-contract.js';
 import {writeFixed} from './project-work-runtime.js';
 import {safeRelativePath} from './authority-contract.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
@@ -69,7 +69,7 @@ export function hasIssueAcceptancePlan(body:string){
   }
   return false;
 }
-type RevisionInput={material:ReviewMaterial;correctness:FormalReview;minimality:FormalReview};
+type RevisionInput={material:ReviewMaterial;correctness:FormalReview;minimality:FormalReview;unresolvedFindings?:FormalFinding[]};
 
 export async function readProjectIssueRevision(directory:string,input:RevisionInput){
   if(!await exists(directory))return null;
@@ -213,6 +213,8 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
     if(inputs[0].input!==envelope(request,null)||kimi.turns[0]!.input!==inputs[0].input)
       throw new Error('project_issue_review_exchange_changed');
     let originalCorrectness=parse(gpt.turns[0]!.final!.text,material),originalMinimality=parse(kimi.turns[0]!.final,material);
+    const correctnessReports=[originalCorrectness],minimalityReports=[originalMinimality];
+    const keep=(reports:FormalReview[],report:FormalReview)=>{reports.push(report);return report;};
     let a=1,b=1,legacyCoverageComplete=true;
     if(pages){
       if(!request.integrationObjects)throw new Error('project_integration_review_sources_changed');
@@ -220,11 +222,11 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
       const verifyLegacyCoverage=(complete:boolean)=>{legacyCoverageComplete&&=complete;};
       originalCorrectness=await continueReviewPages(request.integrationObjects,material.head,pages,originalCorrectness,async page=>{
         if(inputs[a]?.input!==integrationPageInput(request,page))throw new Error('project_integration_review_sources_changed');
-        return parse(gpt.turns[a++]!.final!.text,material);
+        return keep(correctnessReports,parse(gpt.turns[a++]!.final!.text,material));
       },version,verifyLegacyCoverage);
       originalMinimality=await continueReviewPages(request.integrationObjects,material.head,pages,originalMinimality,async page=>{
         if(kimi.turns[b]?.input!==integrationPageInput(request,page))throw new Error('project_integration_review_sources_changed');
-        return parse(kimi.turns[b++]!.final,material);
+        return keep(minimalityReports,parse(kimi.turns[b++]!.final,material));
       },version,verifyLegacyCoverage);
     }
     const reviewed=request.integrationObjects&&!pages?await exchangeSources(directory,request,requestedPaths(originalCorrectness,originalMinimality),false):material;
@@ -234,7 +236,10 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
     const correctness=parse(gpt.turns[a]!.final!.text,reviewed),minimality=parse(kimi.turns[b]!.final,reviewed);
     const passed=correctness.verdict==='PASS'&&minimality.verdict==='PASS';
     const legacyPagedPass=passed&&!legacyCoverageComplete;
-    if(bindApproval&&approvalSha256&&(passed||material.orderedComposition)&&!legacyPagedPass){
+    const unresolvedFindings=[...reviewBlockers(correctnessReports).map(f=>({...f,id:'correctness:'+f.id})),
+      ...reviewBlockers(minimalityReports).map(f=>({...f,id:'minimality:'+f.id}))];
+    const approved=passed&&!legacyPagedPass&&!unresolvedFindings.length;
+    if(bindApproval&&approvalSha256&&(approved||material.orderedComposition)&&!legacyPagedPass){
       const assertCurrent=()=>{
         try{if(issueApprovalOriginals(directory,request)===approvalSha256)return;}catch{/* Evidence is no longer readable. */}
         throw new Error('project_issue_review_approval_pending');
@@ -243,7 +248,8 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
       bindApproval({sha256:approvalSha256,assertCurrent});
     }
     return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,
-      approved:passed&&!legacyPagedPass,executionKind:request.executionKind,
+      approved,executionKind:request.executionKind,
+      ...(unresolvedFindings.length&&passed?{unresolvedFindings,recordedApproved:true as const,reason:'project_review_unresolved_original_findings' as const}:{}),
       ...(legacyPagedPass?{recordedApproved:true as const,reason:'project_integration_review_legacy_paging_coverage_unverified' as const}:{}),
       correctness:{sessionId:gpt.binding.sessionId,initial:originalCorrectness,exchanged:correctness},
       minimality:{sessionId:kimi.sessionId,initial:originalMinimality,exchanged:minimality}};
