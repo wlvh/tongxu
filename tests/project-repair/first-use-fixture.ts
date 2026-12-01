@@ -4865,7 +4865,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    };
    const start=await post('/api/project-work/'+id+'/start',projectReadonly?{...confirm,projectDevelopment:true}:confirm);assert.equal(start.status,202);assert.equal(start.value.waitingForOwner,true);const ownerURL=new URL(ownerURLs.at(-1)!),capability=ownerURL.hash.slice(1);assert.equal(JSON.stringify(start.value).includes(capability),false);
    assert.equal((await get('/api/project-owner')).status,401);const ownerHeaders={Authorization:'Owner '+capability,Origin:url.origin,'Content-Type':'application/json'};const rejected=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:{...ownerHeaders,Origin:'https://untrusted.invalid'},body:'{}'});assert.equal(rejected.status,403);
-   if(fault&&fault!=='receipt-pending'&&!validationFault&&!readonlyFault&&fault!=='implementation-ai'&&fault!=='literal-large'){const hold=fault.startsWith('stop-')?fault.slice(5):fault==='drain'?'adopt-comments':null;await writeFile(originals+'.fault',JSON.stringify(hold?{hold}:fault==='unknown-adopt'?{unknown:true}:{lose:fault==='lost-delegate'?2:1}));if(hold)await writeFile(originals+'.hold','1');}
+   if(fault&&fault!=='receipt-pending'&&!validationFault&&!readonlyFault&&!preparationRetag&&fault!=='implementation-ai'&&fault!=='literal-large'){const hold=fault.startsWith('stop-')?fault.slice(5):fault==='drain'?'adopt-comments':null;await writeFile(originals+'.fault',JSON.stringify(hold?{hold}:fault==='unknown-adopt'?{unknown:true}:{lose:fault==='lost-delegate'?2:1}));if(hold)await writeFile(originals+'.hold','1');}
    const spawn=childProcess.spawn;let receiptFailures=0;
    const resultDirectory=join(config.root,'works',id,'version-1'),resultWorkspace=join(resultDirectory,'result');
    if(fault==='receipt-pending'){
@@ -5413,7 +5413,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const trace=await readFile(f.trace),comments=JSON.parse(await readFile(originals,'utf8')).length;assert.equal(comments,futureValidation?2:3);await post('/api/project-work/'+id+'/correct-validation',{});await new Promise(r=>setTimeout(r,50));assert.deepEqual(await readFile(f.trace),trace);assert.equal(trace.toString().split('model-input').length-1,fault==='validation-legacy'?5:3);
      await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};await get('/api/github/projects');assert.equal((await get('/api/project-work/'+id)).value.execution.reports[0].report.decision,fault==='validation-failed'?'no_change':'implemented');assert.deepEqual(await readFile(f.trace),trace);return;
    }
-   if(fault&&fault!=='receipt-pending'&&!validationFault&&!readonlyFault&&fault!=='implementation-ai'&&fault!=='literal-large'){
+   if(fault&&fault!=='receipt-pending'&&!validationFault&&!readonlyFault&&!preparationRetag&&fault!=='implementation-ai'&&fault!=='literal-large'){
      if(fault.startsWith('stop-')||fault==='drain'){
        for(let i=0;i<500&&!await exists(originals+'.waiting');i++)await new Promise(r=>setTimeout(r,10));assert.equal(await exists(originals+'.waiting'),true);
        const expected=fault==='stop-delegate-comments'?1:0;assert.equal(JSON.parse(await readFile(originals,'utf8')).length,expected);
