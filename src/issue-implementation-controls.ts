@@ -1359,7 +1359,9 @@ export class IssueImplementationControls{
         target,supplementBase(continuation),compiled,text,continuation.endedRepair)):null;
       let recipient:null|{role:string;work:string;sessionId:string}=null;
       if(amendment&&(report||state.phase==='active_or_unknown'||state.validationFailure))try{
-        const native=report?await validationResultCapture(state):join(state.plan.operationRoot,'implementer');
+        const failure=!report&&state.validationFailure?await readRecordedValidationFailure(state):null;
+        const native=failure?.nativeDirectory??await validationResultCapture(report?state:
+          {...state,result:state.firstInputContinuation?{firstInputContinuation:state.firstInputContinuation}:null});
         const capture=await readRepairSession(native);
         const sent=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line)).filter(message=>message.method==='turn/start');
         const input=sent.length===1?JSON.parse(sent[0].params.input[0].text):null;

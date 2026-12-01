@@ -2228,14 +2228,16 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.deepEqual(shared.validation.tools,[{id:'shared-acceptance',status:'completed',successfulExit:true}]);
    assert.equal((await post(formalRoute+'/start',{operation})).status,202);
    const reportRoute=formalRoute.replace('/api/formal-review/','/api/formal-review-report/')+'/'+operation;
-   let reviewed;
-   const reviewDeadline=Date.now()+180000;
-   for(let i=0;sharedInstallation?Date.now()<reviewDeadline:i<450;i++){
-     reviewed=(await get(reportRoute)).value;
-     if(!reviewed.controllerActive)break;
-     await new Promise(resolve=>setTimeout(resolve,sharedInstallation?2000:50));
+   // Wait on the original operation without repeatedly rechecking every
+   // candidate file and both member captures through the report endpoint.
+   const reviewDeadline=Date.now()+240000;
+   while(Date.now()<reviewDeadline){
+     const original=formal.q.formalReviews().state(operation);
+     if(original.terminal&&!original.holdsTarget||original.phase==='waiting')break;
+     await new Promise(resolve=>setTimeout(resolve,500));
    }
-   if(sharedInstallation)assert.equal(reviewed?.controllerActive,false,'the original shared installation review is still active');
+   const reviewed=(await get(reportRoute)).value;
+   assert.equal(reviewed.controllerActive,false,'the original shared review is still active');
    assert.equal(reviewed?.phase,'pass',JSON.stringify(reviewed?.detail));
    const {checkFormalDelivery}=await import('../../src/formal-delivery.js');
    if(!renewal)await sourceTick(delivery.store);
