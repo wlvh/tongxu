@@ -5,7 +5,7 @@ import { now } from './contract.js';
 import { eventKey,parseEventProfile,parseEventHint,parseQueuePreference,type EventProfile } from './event-contract.js';
 import type { OwnerObservation } from './authority-source.js';
 import { requireEventSource,eventMaterialHash,type EventSourceObservation } from './event-source.js';
-import { currentEventSource,effectiveEventCandidate,eventGuards,legacyEventGuards,eventGuardsPresent,packetSourceMaterial,storedEventMaterial } from './event-gates.js';
+import { currentEventSource,effectiveEventCandidate,eventGuards,legacyEventGuards,eventGuardsPresent,upgradeActualMergeEventGuards,packetSourceMaterial,storedEventMaterial } from './event-gates.js';
 import { currentMembers,composeSubject } from './composition.js';
 import { targetKey } from './queue-evidence.js';
 import { dirname,basename } from 'node:path';
@@ -39,11 +39,12 @@ export class EventRecords {
     const normal=this.db.prepare('SELECT value FROM meta WHERE key=?').get(profileKey) as Row|undefined;
     if(normal){const old=parseEventProfile(this.bytes(normal.value));if(old.prs.includes(pr)){for(const k of ['repository','repositoryId','ghExecutable','ghSha256','executionKind'] as const)if(old[k]!==p[k])throw new Error('collected_source_registered_profile_mismatch');return {profile:old,duplicate:true,modelTasksStarted:0};}}
     const old=this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as Row|undefined;
-    if(old){if(old.value!==sha)throw new Error('collected_source_profile_is_fixed');if(!eventGuardsPresent(this.db))throw new Error('event_storage_guards_missing_or_unknown');return {profile:p,duplicate:true,modelTasksStarted:0};}
+    if(old){if(old.value!==sha)throw new Error('collected_source_profile_is_fixed');upgradeActualMergeEventGuards(this.db);if(!eventGuardsPresent(this.db))throw new Error('event_storage_guards_missing_or_unknown');return {profile:p,duplicate:true,modelTasksStarted:0};}
     const owner=(this.db.prepare("SELECT value FROM meta WHERE key='owner_authority_profile'").get() as Row|undefined)?.value;
     if(owner&&(JSON.parse(this.bytes(owner).toString()).executionKind==='fixture')!==(p.executionKind==='fixture'))throw new Error('event_owner_profile_kind_mismatch');
     if(p.executionKind==='fixture'&&(this.db.prepare("SELECT COUNT(*) AS n FROM operations WHERE json_extract(result,'$.receiver.executionKind')='native_capture'").get() as Row).n)throw new Error('fixture_event_source_requires_non_native_queue');
     const subjects=new Set<number>(normal?parseEventProfile(this.bytes(normal.value)).prs:[]);for(const row of this.db.prepare("SELECT value FROM meta WHERE key LIKE 'bounded_collected_source_profile:%'").all() as Row[])for(const n of parseEventProfile(this.bytes(row.value)).prs)subjects.add(n);subjects.add(pr);if(subjects.size>8)throw new Error('bounded_event_subject_limit');
+    upgradeActualMergeEventGuards(this.db);
     for(const guard of eventGuards){const installed=this.db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(guard.name) as Row|undefined;if(installed&&installed.sql!==guard.sql)throw new Error('event_storage_guards_missing_or_unknown');if(!installed)this.db.exec(guard.sql);}
     this.blob(Buffer.from(canonical(p)));this.db.prepare('INSERT INTO meta VALUES(?,?)').run(key,sha);this.db.prepare('INSERT INTO meta VALUES(?,?)').run(sourceKey(p.repository,pr),JSON.stringify({pr,complete:false,revision:0,sequence:0,lastStartedAt:null,nextDueAt:null,lastFinishedAt:null,lastGoodAt:null,lastGoodProjectionSha256:null,projectionSha256:null,lastHint:0,consumedHint:0,changes:[],candidate:null,bindings:{},validUntilAt:null}));
     this.event('collected_source_registered',sourceKey(p.repository,pr),{binding,profileSha256:sha,periodicProfileChanged:false,newModelTasks:0});return {profile:p,duplicate:false,modelTasksStarted:0};
@@ -55,6 +56,10 @@ export class EventRecords {
     const p=parseEventProfile(raw),sha=hash(canonical(p));if(p.repository.toLowerCase()!==(this.db.prepare("SELECT value FROM meta WHERE key='repository'").get() as Row).value)throw new Error('event_repository_mismatch');
     const old=this.db.prepare('SELECT value FROM meta WHERE key=?').get(profileKey) as Row;if(old){
       if(old.value!==sha)throw new Error('event_profile_is_fixed');
+      if(upgradeActualMergeEventGuards(this.db)){
+        this.event('guards_upgraded','event-profile',{profileSha256:sha,actualMergeReceiptsSupported:true});
+        return {duplicate:false,upgraded:true,profileSha256:sha,modelTasksStarted:0};
+      }
       if(!eventGuardsPresent(this.db)){
         if(!legacyEventGuards.every(g=>(this.db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(g.name) as Row)?.sql===g.sql))throw new Error('event_storage_guards_missing_or_unknown');
         if((this.db.prepare('SELECT COUNT(*) AS n FROM claims').get() as Row).n||(this.db.prepare("SELECT COUNT(*) AS n FROM operations WHERE status!='complete'").get() as Row).n)throw new Error('event_guard_upgrade_requires_idle_queue');
@@ -158,7 +163,7 @@ export class EventRecords {
       const packet=this.db.prepare('SELECT * FROM packets WHERE id=?').get(item.current_packet) as Row,summary=JSON.parse(packet.summary),candidate=JSON.parse(item.candidate);
       // A verified PR edit can return to the packet's earlier material. The
       // closed review still owns the historical operation for that packet.
-      const retired=closedReview&&closedReview.item===item.id&&closedReview.packet===packet.id&&!summary.composition?closedReview.operation:undefined;
+      const retired=closedReview&&closedReview.item===item.id&&closedReview.packet===packet.id&&!summary.composition&&!summary.actualMerge?closedReview.operation:undefined;
       const members=summary.composition?currentMembers(summary.composition):[candidate];
       const sources=members.map(c=>({candidate:c,source:currentEventSource(this.db,effectiveEventCandidate(c,item.latest_source_observation),item.id,packet.id)})).filter(x=>x.source.registered);
       if(!sources.length)continue;

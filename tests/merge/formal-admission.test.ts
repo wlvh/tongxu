@@ -38,6 +38,7 @@ import {ended,formalFixture} from '../w5/formal-round-fixture.js';
 import {additionalFixture} from '../w7/additional-cli-fixture.js';
 import {sourceFixture} from '../events/source-fixture.js';
 import {sourceTick} from '../../src/event-tick.js';
+import {previousEventGuards} from '../../src/event-gates.js';
 import {SourceTickLoop} from '../../src/event-loop.js';
 import {fixture as ledgerFixture} from '../resources/provider-fixture.js';
 import {merge,receive,reserve} from './formal-delivery-fixture.js';
@@ -614,6 +615,7 @@ test('a later evidence gap on the same head cannot fall back to the earlier pass
   assert.equal(latest.candidate.H,pass.candidate.H);
   assert.notEqual(latest.operation,pass.operation);
   assert.equal(f.q.formalReviews().state(pass.operation).terminal.result.status,'pass');
+  assert.equal(f.q.receiverState(received.operation).result.receiver.currentMaterialMatches,false);
   await assert.rejects((await receive(f)).run,/formal_delivery_review_required/);
   await assert.rejects(managed.prepare,/formal_delivery_review_required|queue_repair_source_no_longer_current/);
   const restored=await receiverMain(['reconcile','--store',f.store,'--operation',received.operation]);
@@ -1257,7 +1259,7 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode
   return {f,group,plan,run,modelInputs,refresh,authorize,correctness,impact,resource};
 }
 
-test('actual managed merge closes once with real Git and Docker evidence and a new exact two-company review',realCompositionDocker,async t=>{
+for(const monitored of [false,true])test('actual managed merge closes once with real Git and Docker evidence and a new exact two-company review'+(monitored?' with monitored closed PR':''),realCompositionDocker,async t=>{
   const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8'));
   const f=await receiverFixture(t),objects=f.plan.objects,original=await runReception(f.path);
   const git=(...args:string[])=>execFileSync('/usr/bin/git',['-C',objects,'-c','user.name=fixture','-c','user.email=fixture@localhost',...args],
@@ -1292,6 +1294,20 @@ test('actual managed merge closes once with real Git and Docker evidence and a n
   const importPlan={schemaVersion:1,kind:'tongxu-composition-import',store:queue,snapshots:[snapshot],verification,context,
     actualMerge:{path:readback,sha256:hash(originalBytes),objects}};
   await assert.rejects(run('import',{...importPlan,actualMerge:{...importPlan.actualMerge,sha256:'0'.repeat(64)}}),error=>/actual_merge_readback_changed/.test((error as any).stderr));
+  const altered=JSON.parse(originalBytes.toString()),alteredPath=join(f.root,'contradictory-readback.json');
+  altered.readback.result.actualBase=ready.binding.B;
+  const alteredBytes=canonical(altered);
+  await writeFile(alteredPath,alteredBytes);
+  await assert.rejects(run('import',{...importPlan,actualMerge:{...importPlan.actualMerge,path:alteredPath,sha256:hash(alteredBytes)}}),
+    error=>/actual_version_test_binding_mismatch/.test((error as any).stderr));
+  const source=monitored?await sourceFixture(t,ready.binding.repository,true,ready.binding.pr,ready.binding.repositoryId):null;
+  if(source){
+    await source.change({H:f.H,B:actual.mergeCommit,target:ready.binding.targetRef,prState:'closed'});
+    q.events().configure(Buffer.from(canonical(source.profile)));
+    const originalDb=new DatabaseSync(join(queue,'queue.sqlite'));
+    try{for(const guard of previousEventGuards)originalDb.exec(`DROP TRIGGER ${guard.name};`+guard.sql);}
+    finally{originalDb.close();}
+  }
   const imported=await run('import',importPlan);
   const reviewer=await formalFixture(t,'pass'),codex=reviewer.n.config.codexExecutable;
   await writeFile(codex,(await readFile(codex,'utf8')).replace('context.candidate??=context.material.candidate;',
@@ -1354,6 +1370,21 @@ test('actual managed merge closes once with real Git and Docker evidence and a n
   assert.equal(q.formalReviews().currentSource(imported.item).subjectSha256,null);
   assert.equal((await request(route+'/review-prepare',{expectedPacket:imported.packet+77},503)).error,'formal_composition_review_candidate_changed');
   assert.equal((await request('/api/reception/original-pr/review-prepare',{expectedPacket:f.q.formalReviews().currentSource(f.item).packet},503)).error,'formal_composition_review_candidate_changed');
+  if(source){
+    const refused=async()=>{
+      assert.equal((await request(route+'/review-prepare',selected,503)).error,'formal_composition_review_candidate_changed');
+      assert.equal(q.formalReviews().currentSource(imported.item).current,false);
+      assert.equal(await f.count(),1);
+    };
+    await refused(); // Closed without a merge.
+    await source.change({mergeCommit:base});
+    await refused(); // Closed with a different commit.
+    await source.change({mergeCommit:actual.mergeCommit});
+    await request(route+'/check',{},200);
+    assert.equal(q.formalReviews().currentSource(imported.item).current,true);
+    assert.equal(q.events().source(ready.binding.pr).candidate.B,actual.mergeCommit);
+    assert.equal(q.events().source(ready.binding.pr).candidate.state,'closed');
+  }
   await request(route+'/start',selected,202);
   const waiting=await settle(s=>!s.reception.controllerActive);
   assert.equal(waiting.reception.problem,'formal_delivery_composition_review_required');

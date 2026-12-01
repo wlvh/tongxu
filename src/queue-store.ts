@@ -1,10 +1,11 @@
+import {formalIntegrationStores} from './formal-integration-review.js';
 import {controlledSourceOperationMatches} from './resource-contract.js';
 import {actualMergeSubject,type ActualMergePacket} from './actual-merge-evidence.js';
 import {installRecompositionTestGuards} from './recomposition-test-guards.js';
 import {exactKeys,scopeBodyHash,type ScopeBody} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
 import {FormalReviews,type FormalDeliveryCheckpoint,type FormalDeliveryReview} from './formal-review-store.js';
-import {compositionReviewReports,requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
+import {compositionReviewReports,compositionReviewStores,requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
 import {assertCompositionGit,compositionGitProof,compositionPrefixes,sameCompositionGit,type CompositionGitOriginal} from './composition-git.js';
 import {compositionObservations,compositionVerification,matchesReviewedPrefix,reviewedCompositionCoverage,type CompositionObservations} from './composition-coverage.js';
 import {readCompositionReviewOriginal} from './composition-review.js';
@@ -81,7 +82,7 @@ import {DeliveryValidationRecords} from './delivery-validation-store.js';
 import {DeliveryAssessmentRecords} from './delivery-assessment-store.js';
 import {inspectIntegrationAcceptance} from './coding-workflow-source.js';
 import { inspectRolePrompt } from './role-prompts.js';
-import { currentEventSource,effectiveEventCandidate,storedEventMaterial } from './event-gates.js';
+import { currentEventSource,effectiveEventCandidate,storedEventMaterial,upgradeActualMergeEventGuards } from './event-gates.js';
 import {DeliveryWorkbenchRecords} from './delivery-workbench-store.js';
 import {OverallWorkbenchRecords} from './overall-workbench-store.js';
 import { rankQueue,parseQueuePreference,type RankItem,type SelectionHistory } from './event-contract.js';
@@ -534,7 +535,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return this.db.isTransaction?this.checkedFormalDeliveryReview(item,packet,executionKind):
       this.transaction(()=>this.checkedFormalDeliveryReview(item,packet,executionKind));
   }
-  private withFormalDeliveryEffect<T>(delivery:FormalDeliveryCheckpoint|null|undefined,effect:(assertFiles:()=>void)=>T):T{
+  private withFormalDeliveryEffect<T>(delivery:Pick<FormalDeliveryCheckpoint,'originStore'|'integrationStores'>|null|undefined,effect:(assertFiles:()=>void)=>T):T{
     if(delivery?.integrationStores)return this.withFormalCompositionEffect(delivery.integrationStores,(_locked,assertFiles)=>effect(assertFiles));
     const store=delivery?.originStore;
     if(!store)return effect(()=>{});
@@ -948,10 +949,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(!state.stopped)this.event('composition_review_stopped',state.record.operation,{originalRetained:true});
     return {operation:state.record.operation,stopped:true,originalRetained:true};
   });}
-  formalReceptionReview(item:string,packet:number,executionKind:string):ReceiverFormalReview|null{
+  formalReceptionReview(item:string,packet:number,executionKind:string,locked?:ReadonlyMap<string,QueueStore>):ReceiverFormalReview|null{
     const read=()=>{
       const current=this.packet(this.item(item).current_packet),composition=(parse(current,'summary').composition??this.actualMergeOriginal(current)?.composition) as Composition|undefined;
-      return composition?this.checkedFormalComposition(item,packet,executionKind,composition):this.formalDeliveryReview(item,packet,executionKind);
+      return composition?this.checkedFormalComposition(item,packet,executionKind,composition,locked):this.formalDeliveryReview(item,packet,executionKind);
     };
     return this.db.isTransaction?read():this.transaction(read);
   }
@@ -967,7 +968,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(packet!==undefined&&current.id!==packet)throw new Error('reception_material_changed_refresh_required');
       const {context:task}=this.packetEvidence(current);
       const summary=parse(current,'summary');
-      if(summary.actualMerge)return []; // The closed PR's actual merge and Issue have their own evidence gate.
+      if(summary.actualMerge){
+        upgradeActualMergeEventGuards(this.db);
+        // The bounded poll, when configured, refreshes only this original PR.
+        return this.db.prepare("SELECT 1 FROM meta WHERE key='bounded_event_source_profile'").get()?null:[];
+      }
       const integration=summary.integration?this.integrationMaterial(current,false):null;
       const composition=(summary.composition??integration?.source.composition) as Composition|undefined;
       if(!composition)return null;
@@ -2289,7 +2294,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if (receiver?.phase !== 'returned' || !receiver.judgment || receiver.bindingHash !== receiver.judgment.bindingHash) throw new Error('original_receiver_judgment_unavailable');
     for (const ref of Object.values(receiver.blobs) as Row[]) this.blob(ref.sha256);
     this.blob(receiver.inputSha256); this.blob(receiver.systemSha256);
-    if (requireCurrent && (item.current_packet !== op.packet || item.observation_conflict || !this.receiverCandidateCurrent(item) || !this.memberReceptionCurrent(item.id) || !this.integrationApplicability(op,receiver) || !this.pairedApplicability(op, receiver) || !this.formalCompositionCurrent(op,receiver) || !this.effectiveSummary(item, packet).evidenceComplete || this.prerequisites(item).length)) throw new Error('queue_repair_source_no_longer_current');
+    if (requireCurrent && (item.current_packet !== op.packet || item.observation_conflict || !this.receiverCandidateCurrent(item) || !this.memberReceptionCurrent(item.id) || !this.integrationApplicability(op,receiver) || !this.pairedApplicability(op, receiver) || !this.effectiveSummary(item, packet).evidenceComplete || this.prerequisites(item).length)) throw new Error('queue_repair_source_no_longer_current');
+    if(requireCurrent)this.requireReceiverFormalReview(op,receiver);
     return { operation: id, packet: op.packet, receiver, candidate: evidence.manifest.candidate, context: evidence.context, result };
   }
   private supplementGuardInstalled(): boolean { return [['receiver_packet_material_guard', supplementGuard], ['receiver_supplement_lineage_guard', supplementLineageGuard]].every(([name, sql]) => (this.db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?").get(name!) as Row | undefined)?.sql === sql); }
@@ -2307,9 +2313,31 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private publicationCurrent(id:string){
     const state=this.publicationHistory(id),{op,receiver}=this.receiverOperation(id),item=this.item(op.item),packet=this.packet(op.packet),context=this.packetEvidence(packet).context;
     if(!state.prepared||op.status!=='complete'||receiver?.phase!=='returned'||receiver.executionKind!=='native_capture'||receiver.bindingHash!==state.prepared.bindingHash||item.current_packet!==op.packet||item.observation_conflict||!this.receiverCandidateCurrent(item)||!this.memberReceptionCurrent(item.id)||!this.integrationApplicability(op,receiver)||!this.effectiveSummary(item,packet).evidenceComplete)throw new Error('publication_source_no_longer_current');
+    this.requireReceiverFormalReview(op,receiver);
     if(this.prerequisites(item).length)throw new Error('publication_prerequisites_unmet');
     if((this.db.prepare("SELECT stopped FROM controls WHERE scope=? AND kind='investment'").get(context.scope.id) as Row|undefined)?.stopped)throw new Error('new_investment_stopped');
     if(this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('target_occupied_or_unknown');return {state,op,receiver};
+  }
+  assertNewPublicationCurrent(id:string){return this.transaction(()=>{this.publicationCurrent(id);});}
+  private withPublicationReview<T>(id:string,effect:()=>T):T{
+    const {op,receiver}=this.receiverOperation(id),review=this.requireReceiverFormalReview(op,receiver);
+    const send=()=>{this.publicationCurrent(id);return effect();};
+    if(review&&'composition' in review)return this.withFormalCompositionEffect(compositionReviewStores(review),(locked,assertFiles)=>{
+      this.requireReceiverFormalReview(op,receiver,locked);
+      assertFiles();
+      return send();
+    });
+    const originStore=review?.origin?.store;
+    const integrationStores=review?.integration?formalIntegrationStores(review.integration,originStore??this.directory):undefined;
+    return this.withFormalDeliveryEffect({originStore:originStore===this.directory?undefined:originStore,integrationStores},
+      assertFiles=>{const dispatch=()=>{assertFiles();return send();};return this.db.isTransaction?dispatch():this.transaction(dispatch);});
+  }
+  publicationLegacyEffect(id:string,effect:()=>void){
+    const {op,receiver}=this.receiverOperation(id),review=this.requireReceiverFormalReview(op,receiver);
+    const origin=review&&'reference' in review?review.origin?.store:undefined;
+    // Legacy publication commits its intent before launching. Keep that
+    // recovery point and hold a distinct formal source through the send.
+    return this.withFormalDeliveryEffect({originStore:origin===this.directory?undefined:origin},()=>effect());
   }
   private publicationAuthorization(id:string,observations:OwnerObservation[],held:boolean){
     if(!publicationGuardsCurrent(this.db))throw new Error('governed_publication_not_enabled');
@@ -2345,7 +2373,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   });this.publicationEffectCapabilities.set(data.directory,{operation:id,stage});return result;}
   publicationEffect<T>(id:string,stage:'comment'|'status',directory:string,observations:OwnerObservation[],effect:()=>T):T{
     const capability=this.publicationEffectCapabilities.get(directory);if(!capability||capability.operation!==id||capability.stage!==stage)throw new Error('publication_live_preparation_required');this.publicationEffectCapabilities.delete(directory);let invoked=false;
-    try{return this.transaction(()=>{
+    try{return this.withPublicationReview(id,()=>{
       if(this.activePublicationEffect)throw new Error('publication_effect_already_active');const {state,binding}=this.publicationAuthorization(id,observations,true),prepared=state.pendingDispatches.find((x:Row)=>x.stage===stage&&x.directory===directory);
       if(!prepared||prepared.publicationBindingSha256!==binding.bindingSha256||state.pendingDispatches.length!==1)throw new Error('publication_original_dispatch_required');
       this.activePublicationEffect={operation:id,stage,directory,binding};try{invoked=true;const value=effect();if(value&&typeof (value as any).then==='function')throw new Error('publication_effect_must_be_synchronous');return value;}finally{this.activePublicationEffect=null;}
@@ -2434,6 +2462,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         if (!allowUnsentRevision || existing.events.some((e: Row) => ['intent','recovered_intent','dispatch_prepared'].includes(e.kind)) || this.publicationBinding(id)) throw new Error('publication_plan_or_result_changed');
       }
       if (op.status !== 'complete' || receiver?.phase !== 'returned' || receiver.executionKind !== 'native_capture') throw new Error('publication_requires_complete_native_judgment');
+      this.requireReceiverFormalReview(op,receiver);
       const body = JSON.parse(document.toString());
       if (body.operation !== id || body.inputSha256 !== receiver.inputSha256 || body.bindingHash !== receiver.bindingHash) throw new Error('publication_source_binding_mismatch');
       for (const b of [plan, document]) { this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(b), b); this.blob(hash(b)); }
@@ -2450,11 +2479,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(governed&&['intent','started'].includes(kind)&&(!this.activePublicationEffect||this.activePublicationEffect.operation!==id||this.activePublicationEffect.stage!==stage))throw new Error('publication_actual_effect_required');
       if (kind === 'intent') {
         if(governed){const prepared=state.pendingDispatches.find((p:Row)=>p.directory===this.activePublicationEffect!.directory);if(!prepared||data.directory!==prepared.directory||data.requestSha256!==prepared.requestSha256||canonical(data.remotePreflight)!==canonical(prepared.remotePreflight)||!originals.request||hash(originals.request)!==prepared.blobs.request.sha256)throw new Error('publication_original_dispatch_changed');}
-        const { op, receiver } = this.receiverOperation(id), item = this.item(op.item), packet = this.packet(op.packet), context = this.packetEvidence(packet).context;
-        if (op.status !== 'complete' || receiver?.phase !== 'returned' || receiver.bindingHash !== state.prepared.bindingHash || item.current_packet !== op.packet || item.observation_conflict || !this.receiverCandidateCurrent(item) || !this.memberReceptionCurrent(item.id) || !this.integrationApplicability(op,receiver) || !this.effectiveSummary(item, packet).evidenceComplete) throw new Error('publication_source_no_longer_current');
-        if (this.prerequisites(item).length) throw new Error('publication_prerequisites_unmet');
-        if ((this.db.prepare("SELECT stopped FROM controls WHERE scope=? AND kind='investment'").get(context.scope.id) as Row | undefined)?.stopped) throw new Error('new_investment_stopped');
-        if (this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target)) throw new Error('target_occupied_or_unknown');
+        this.publicationCurrent(id);
         if (stage === 'status' && state.stages.comment.lastState !== 'verified') throw new Error('publication_detail_not_verified');
         if (prior.intent && (!retrySource?.trim() || retrySource.length > 2048 || !prior.response?.rejected || prior.lastState === 'verified' || prior.attempts >= 3)) throw new Error('publication_request_already_registered');
       } else if (!prior.intent && kind !== 'problem') throw new Error('publication_intent_required');
@@ -2559,7 +2584,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       this.event('receiver_supplement_registered', id, result);
       return { ...result, duplicate: false, currentPacket: packetId, modelDispatched: false };
   }
-  import(packet: Packet): Row {return this.importPacket(packet);}
+  import(packet: Packet): Row {
+    if(packet.summary.actualMerge)throw new Error('actual_merge_original_import_required');
+    return this.importPacket(packet);
+  }
   importActualMerge(packet:Packet,objects:string,mergeObjects:string,reference:Buffer):Row{
     if(packet.summary.composition||!packet.summary.evidenceComplete)throw new Error('actual_version_test_binding_mismatch');
     const report=JSON.parse(packet.blobs.get(packet.reportHash)!.toString());
@@ -2567,6 +2595,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const proof=compositionGitProof(objects,composition,compositionPrefixes(composition,report.stages),packet.reportHash);
     const receipt:ActualMergePacket={referenceSha256:actualMerge.referenceSha256,objects,mergeObjects};
     return this.transaction(()=>{
+      upgradeActualMergeEventGuards(this.db);
       const blobs=new Map(packet.blobs).set(receipt.referenceSha256,reference);
       const result=this.importPacket({...packet,blobs,fingerprint:hash(canonical([packet.fingerprint,receipt])),
         summary:{...packet.summary,actualMerge:receipt}},undefined,fn=>fn());
@@ -3067,6 +3096,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(!ignoreIntegration){try{this.integrationMaterial(this.packet(item.current_packet),true);}catch{return false;}}
     if(parse(item,'candidate').kind==='development-task'){this.taskRecords().current(item.id);return true;}
     if(this.eventSourceGaps(item).length)return false;
+    // The actual merge is immutable. Its original closed-PR receipt and W2
+    // tree, rather than another packet's open-PR watermark, fix this subject.
+    if(parse(this.packet(item.current_packet),'summary').actualMerge){
+      try{return !!this.actualMergeOriginal(this.packet(item.current_packet));}catch{return false;}
+    }
     const primary = parse(item, 'candidate') as Candidate, context = parse(item, 'context') as QueueContext;
     const composition=parse(this.packet(item.current_packet),'summary').composition as Composition|undefined;
     const effective=(c:Candidate,watermark:string|null)=>({...c,observedAt:(!c.observedAt||watermark&&watermark>c.observedAt)?watermark:c.observedAt});
@@ -3095,17 +3129,19 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     }
     return true;
   }
-  private formalCompositionCurrent(op:Row,receiver:Row){
-    if(!receiver.formalComposition&&!receiver.formalReview?.integrationReviewSha256)return true;
-    try{
-      const review=this.formalReceptionReview(op.item,op.packet,receiver.executionKind);
-      return !!review&&('composition' in review?canonical(review.composition)===canonical(receiver.formalComposition):
-        canonical(review.reference)===canonical(receiver.formalReview));
-    }catch{return false;}
+  private requireReceiverFormalReview(op:Row,receiver:Row|undefined,locked?:ReadonlyMap<string,QueueStore>):ReceiverFormalReview|null{
+    if(!receiver?.formalComposition&&!receiver?.formalReview)return null;
+    const review=this.formalReceptionReview(op.item,op.packet,receiver.executionKind,locked);
+    if(!review||('composition' in review?canonical(review.composition)!==canonical(receiver.formalComposition):
+      canonical(review.reference)!==canonical(receiver.formalReview)))throw new Error('formal_delivery_review_required');
+    return review;
+  }
+  private receiverFormalCurrent(op:Row,receiver:Row){
+    try{this.requireReceiverFormalReview(op,receiver);return true;}catch{return false;}
   }
   private currentReceiverResult(op: Row, result: Row | null): Row | null {
     if (!result?.receiver) return result;
-    const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,result.receiver) && this.pairedApplicability(op, result.receiver)&&this.formalCompositionCurrent(op,result.receiver);
+    const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,result.receiver) && this.pairedApplicability(op, result.receiver)&&this.receiverFormalCurrent(op,result.receiver);
     return { ...result, receiver: { ...result.receiver, materialMatchedAtReturn: result.receiver.currentMaterialMatches, currentMaterialMatches: current },
       gaps: [...new Set([...result.gaps, ...(!current ? ['newer_material_requires_own_reception'] : [])])] };
   }
@@ -3122,7 +3158,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       for (const [name, bytes] of Object.entries(originals)) {
         const sha256 = hash(bytes); this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256, bytes); blobs[name] = { sha256, bytes: bytes.length };
       }
-      const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,receiver) && this.pairedApplicability(op, receiver)&&this.formalCompositionCurrent(op,receiver);
+      const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,receiver) && this.pairedApplicability(op, receiver)&&this.receiverFormalCurrent(op,receiver);
       const r = { ...receiver, phase: judgment ? 'returned' : 'closed_unresolved', finishedAt: now(), judgment, closeSource: closeSource ?? null, blobs,
         ...(invalid ? { invalidResult: { kind: 'completed_invalid_judgment', reason: invalid.reason, finalTextSha256: hash(invalid.finalText), executionCompleted: true, validJudgment: false } } : {}),
         currentMaterialMatches: current, newTaskSentOnRecovery: false };

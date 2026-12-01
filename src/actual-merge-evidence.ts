@@ -2,7 +2,7 @@ import {canonical} from './comparison.js';
 import {shaPattern,type Candidate} from './contract.js';
 import type {Composition} from './composition.js';
 import {assertGitTreeParents} from './composition-git.js';
-import {parseMergeBinding} from './merge-contract.js';
+import {mergeBindingHash,parseMergeBinding} from './merge-contract.js';
 import type {QueueContext} from './queue-evidence.js';
 import {hash} from './snapshot.js';
 
@@ -16,6 +16,8 @@ export function actualMergeSubject(reference:Buffer,candidate:Candidate,context:
   const value=JSON.parse(reference.toString()),binding=parseMergeBinding(value.binding),actual=value.actual;
   const stage=report.stages.at(-1),{actualBase,actualHead,actualTree,mergeCommit}=actual??{};
   if(value.kind!=='tongxu-actual-merge-validation'||value.operation!==binding.operation||
+     value.bindingSha256!==mergeBindingHash(binding)||value.readback?.bindingSha256!==value.bindingSha256||
+     canonical(value.readback?.result)!==canonical(actual)||
      actual?.reason!=='actual_version_requires_own_validation'||actualHead!==binding.H||actual.target!==binding.targetRef||
      ![actualBase,actualHead,actualTree,mergeCommit].every(sha=>typeof sha==='string'&&shaPattern.test(sha))||
      candidate.repository!==binding.repository||candidate.pr!==binding.pr||candidate.H!==actualHead||

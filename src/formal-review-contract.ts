@@ -42,24 +42,28 @@ export function formalBatch(candidate:FormalCandidate,review:FormalReview){
   const findings=formalReviewNext(review).findings;if(!findings.length)throw new Error('formal_empty_batch_not_allowed');
   const value={candidate,reviewSha256:hash(canonical(review)),findings};return {...value,sha256:hash(canonical(value))};
 }
-/** Preserve each blocking claim. Reports may reuse an ID for a different
- * claim. Further evidence for the same ID and description stays in one batch. */
+/** A reused label and description can point to different evidence. Keep the
+ * original report bytes for a repeated finding so a complete old batch still verifies. */
 export function reviewBlockers(reports:readonly FormalReview[]):FormalFinding[]{
-  const findings=new Map<string,FormalFinding>();
+  const findings=new Map<string,{claim:string;finding:FormalFinding}>();
   const ids=new Set<string>();
   for(const report of reports.toReversed())for(const finding of report.findings){
     if(finding.priority>=2)continue;
     ids.add(finding.id);
-    const claim=canonical([finding.id,finding.description]),later=findings.get(claim);
-    if(!later||finding.priority<later.priority)findings.set(claim,finding);
+    const claim=canonical([finding.id,finding.description]);
+    const key=canonical([claim,[...new Set(finding.evidence)].sort()]);
+    const later=findings.get(key);
+    if(!later||finding.priority<later.finding.priority)findings.set(key,{claim,finding});
   }
-  const used=new Set<string>();
-  return [...findings].map(([claim,finding])=>{
+  const used=new Set<string>(),claims=new Set<string>();
+  return [...findings].map(([key,{claim,finding}])=>{
+    const aliasBasis=claims.has(claim)?key:claim;
+    claims.add(claim);
     if(!used.has(finding.id)){
       used.add(finding.id);
       return finding;
     }
-    const original='original-'+hash(claim);
+    const original='original-'+hash(aliasBasis);
     let id=original;
     for(let suffix=2;ids.has(id);suffix++)id=original+'-'+suffix;
     ids.add(id);

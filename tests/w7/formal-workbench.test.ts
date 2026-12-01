@@ -46,6 +46,7 @@ import type {ReviewedSupplement,SharedSupplementDecision,SupplementReviewInput} 
 import type {SupplementPlanningContext,SupplementPlanningSource} from '../../src/project-supplement-planning.js';
 import type {DockerConfig} from '../../src/docker-sandbox.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
+import {receive} from '../merge/formal-delivery-fixture.js';
 const unusedDockerFixture={kind:'docker' as const,client:'/fixture/docker-not-launched',endpoint:'unix:///fixture/docker.sock',image:'fixture/node',node:'/usr/bin/node'};
 async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  const f=await formalFixture(t),candidate=f.live.candidate;
@@ -2118,9 +2119,21 @@ for(const mode of ['fix-clean','fix-late-close','fix-archived-failure','fix-disp
  assert.equal(handoffs,mode==='fix-dispatch-late'?1:0);
 });
 
-for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','page-reused-id','page-reused-id-refuted','missing-peer','combination-stale','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
+test('formal refutation identity reuses the original digest for reordered and repeated evidence',()=>{
+ const H='a'.repeat(40),requirementsSha256='b'.repeat(64),candidate={repository:'fixture/reception',pr:1,H,B:'c'.repeat(40),target:'fixture',requirementsSha256};
+ const pass={candidateH:H,reviewedInputSha256:requirementsSha256,verdict:'PASS' as const,report:'Original exchange',findings:[],coverageGaps:[],ownerQuestions:[]};
+ const finding={id:'F1',priority:1 as const,description:'The same finding',evidence:['sample-1.txt','sample-0.txt','sample-0.txt']};
+ const page={...pass,verdict:'REWORK_REQUIRED' as const,findings:[finding]};
+ const earlier={...page,findings:[{...finding,evidence:['sample-0.txt','sample-1.txt']}]};
+ const originalBatch=dualFormalBatch(candidate,[page,pass],[pass]);
+ assert.deepEqual(dualFormalBatch(candidate,[earlier,page,pass],[pass]),originalBatch);
+ assert.deepEqual(originalBatch?.findings,[{...finding,id:'correctness:F1'}]);
+});
+
+for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','page-reused-id','page-reused-id-refuted','page-same-description','page-same-description-refuted','missing-peer','combination-stale','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
  const combined=mode==='combination-stale';
- const reusedId=mode.startsWith('page-reused-id'),refuted=mode.endsWith('-refuted');
+ const sameDescription=mode.startsWith('page-same-description');
+ const reusedId=mode.startsWith('page-reused-id')||sameDescription,refuted=mode.endsWith('-refuted');
  const newAfter=mode==='fix-new-after-published',publishedLate=mode==='fix-late-published'||newAfter;
  const dockerConfig=process.env.TONGXU_TEST_DOCKER_CONFIG;
  const protocol=publishedLate&&!dockerConfig?await dockerProtocolFixture(t):null;
@@ -2152,6 +2165,10 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
    };
    await writeFile(join(workspace,'AGENTS.md'),'Keep the original project rules.');
    await writeFile(join(workspace,'SOP.md'),'Run the registered project checks.');
+   if(sameDescription){
+     await writeFile(join(workspace,'sample.js'),'export const value=2;\n');
+     await writeFile(join(workspace,'test.mjs'),"import {value} from './sample.js'; if(value!==2) throw Error('fixture value');\n");
+   }
    const B=await commit('fixture base'),text='A repeatable source line for the explicit paged review fixture.\n'.repeat(4200);
    for(let i=0;i<5;i++)await writeFile(join(workspace,'sample-'+i+'.txt'),text);
    const H=await commit('candidate material requiring pages');
@@ -2162,13 +2179,15 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
  if(lost){
    const exercise=refuted||reusedId?'refuted':'needs_evidence';
    const original='Fixture value must be four',pageClaim='Verify the unrelated later material selector';
-   const decision=reusedId&&!refuted?`f.description===${JSON.stringify(original)}?'needs_evidence':'refuted'`:JSON.stringify(exercise);
+   const needsEvidence=sameDescription?"f.evidence.includes('sample-1.txt')":`f.description===${JSON.stringify(original)}`;
+   const decision=reusedId&&!refuted?`${needsEvidence}?'needs_evidence':'refuted'`:JSON.stringify(exercise);
    const codex=await readFile(f.n.config.codexExecutable,'utf8');
    assert.match(codex,/problem=!refutation/);
    const pageProblem="context.phase==='fixed-review-material'&&context.page.offset===0",initial="context.phase==='independent-initial'";
    const problemPhase=reusedId?`(${initial}||${pageProblem})`:paged?pageProblem:initial;
    await writeFile(f.n.config.codexExecutable,codex.replace(/problem=!refutation[^;]+;/,'problem='+problemPhase+';')
-     .replace("description:'"+original+"'",reusedId?`description:${initial}?${JSON.stringify(original)}:${JSON.stringify(pageClaim)}`:'$&')
+     .replace("description:'"+original+"'",reusedId&&!sameDescription?`description:${initial}?${JSON.stringify(original)}:${JSON.stringify(pageClaim)}`:'$&')
+     .replace("evidence:['sample.js']",sameDescription?`evidence:[${initial}?'sample-1.txt':'sample-0.txt']`:'$&')
      .replace('{id:f.id,decision,report:',`{id:f.id,decision:${decision},report:`));
    const impact=await readFile(peer.binary,'utf8');
    await writeFile(peer.binary,impact.replace("decision:'confirmed'","decision:"+decision)
@@ -2645,7 +2664,13 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
    if(reusedId){
      assert.equal(first.result.findings[0].id,'F1');
      assert.equal(stage('correctness-material-1').result.findings[0].id,'F1');
-     assert.notEqual(first.result.findings[0].description,stage('correctness-material-1').result.findings[0].description);
+     const pagedFinding=stage('correctness-material-1').result.findings[0];
+     if(sameDescription){
+       assert.equal(first.result.findings[0].description,pagedFinding.description);
+       assert.deepEqual(first.result.findings[0].evidence,['sample-1.txt']);
+       assert.deepEqual(pagedFinding.evidence,['sample-0.txt']);
+       for(const name of ['sample-1.txt','sample-0.txt'])assert.ok(await git(f.entry.objects,['show',complete.candidate.H+':'+name]));
+     }else assert.notEqual(first.result.findings[0].description,pagedFinding.description);
      assert.equal(assessments.length,4);
      assert.equal(new Set(assessments.map((f:any)=>f.id)).size,4);
      const original=assessments.find((f:any)=>f.id.startsWith('correctness:original-'));
@@ -2653,6 +2678,15 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
      assert.ok(assessments.filter((f:any)=>f!==original).every((f:any)=>f.decision==='refuted'));
    }else assert.deepEqual(assessments.map((f:any)=>f.id),['correctness:F1','correctness:F2','impact:peer-finding']);
    assert.equal(complete.result.exchangeRounds,refuted?1:3);
+   const receptionPacket=f.q.formalReviews().currentSource(f.item).packet;
+   if(refuted)assert.ok(f.q.formalDeliveryReview(f.item,receptionPacket,'fixture'));
+   else assert.throws(()=>f.q.formalDeliveryReview(f.item,receptionPacket,'fixture'),/formal_delivery_review_required/);
+   const receiver=sameDescription?await receive(f):null;
+   if(receiver){
+     if(refuted)assert.equal((await receiver.run()).receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+     else await assert.rejects(receiver.run,/formal_delivery_review_required/);
+     assert.equal(await receiver.count(),refuted?1:0);
+   }
    if(refuted){
      const db=new DatabaseSync(join(f.store,'queue.sqlite'));
      try{
@@ -2667,12 +2701,20 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
          }else Object.assign(result,{reviewKey:'round-1/correctness-exchange',peerReviewKey:'round-1/impact-exchange'});
        });
      }finally{db.close();}
+     const beforeCold=await f.calls(),peerBeforeCold=await peer.calls();
      await close();const cold=await startWorkbench(path,undefined,dependencies);
      try{
        const http=requestFrom(cold.url);await http('/api/github/projects');
        const response=await http('/api/formal-review-report/'+f.entry.id+'/'+operation);
+       assert.deepEqual(await f.calls(),beforeCold);assert.deepEqual(await peer.calls(),peerBeforeCold);
+       if(receiver){
+         const historical=await QueueStore.observeReceptionReport(f.store,f.item,operation);
+         assert.equal(historical.stage,'historical_result');
+         assert.equal(await receiver.count(),1);
+       }
        assert.equal(response.status,200,JSON.stringify(response.data));
        const archived=response.data;
+       assert.throws(()=>f.q.formalDeliveryReview(f.item,receptionPacket,'fixture'),/formal_delivery_review_required/);
        assert.equal(archived.phase,'needs_evidence');
        assert.equal(archived.result.recordedStatus,'pass');
        assert.equal(archived.result.reason,'formal_dual_blocking_findings_unresolved');
