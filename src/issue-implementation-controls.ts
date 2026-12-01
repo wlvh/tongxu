@@ -1217,6 +1217,37 @@ export class IssueImplementationControls{
       executor:ordinaryConfig.executor,dependencyDirectory:ordinaryConfig.dependencyDirectory as string|undefined,
       verification:await supplementVerification(source.request.workspaceRequest,undefined,formal?.image??source.imageId)};
   }
+  async retainedSharedSupplement(target:SupplementTarget,compiled:string,text:string,decisionSha256:string){
+    await this.catalog(target.source);
+    const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
+    try{
+      const read=()=>q.issueImplementations().findState(target.source,compiled),state=read();
+      if(!state)throw new Error('project_shared_supplement_member_already_bound');
+      const request=await this.boundSupplement(target,compiled,text,entry),continuation=request.continuation!,amendment=continuation.amendment;
+      if(!amendment||amendment.shared?.inputSha256!==decisionSha256||state.stopped||this.active.has(target.source+':'+compiled))
+        throw new Error('project_shared_supplement_member_pending');
+      const verification=await this.predecessorVerification(q,continuation),head=supplementBase(continuation);
+      let coveringCandidate:string|null=null;
+      const registered=['registered','prepared'].includes(state.phase);
+      if(state.phase==='validation_failed'&&state.validationFailure){
+        const proof=await observeValidationFailure(state);
+        await checkValidationWorkspace(proof,true);
+      }else if(!registered){
+        if(state.phase!=='returned'||!state.result?.completeCapture||!state.plan?.workspace||
+          await exists(join(state.plan.workspace,'.git','tongxu-writer.json'))||
+          !state.plan.resourceRequests.every((resource:string)=>!!q.resources().settledOutcome(resource)))
+          throw new Error('project_shared_supplement_member_pending');
+        let image:string|undefined;
+        const report=await readImplementationResult(state,observed=>{image=observed;});
+        if(image!==verification.imageId)throw new Error('project_shared_supplement_test_environment_changed');
+        coveringCandidate=report.tests?.passed&&report.tests.tools.some((tool:Row)=>tool.id===supplementTestId(amendment)&&tool.exitCode===0)?provenHead(report):null;
+      }
+      if(canonical(read())!==canonical(state))throw new Error('project_shared_supplement_member_pending');
+      const {inputSha256:requirementSha256,reviewRun}=amendment;
+      return {head,verification,retained:{kind:'ordinary' as const,operation:state.operation,
+        state:registered?'registered' as const:'ended' as const,requestSha256:state.requestSha256,requirementSha256,reviewRun,decisionSha256,coveringCandidate}};
+    }finally{q.close();}
+  }
   async supplementPlanningInput(target:SupplementTarget,receivedId:string,text:string,ended?:EndedRepairSupplement):Promise<SupplementPlanningSource>{
     const source=await this.supplementSource(target,true);
     if(!source.ready||!source.entry.projectFiles||!source.entry.workRequestId||!this.generated.has(source.entry.id))

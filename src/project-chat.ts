@@ -42,13 +42,14 @@ export function repairPredecessorMatches(repair:EndedRepairSupplement,H:unknown)
 }
 export type SupplementTargets={supplementTargets:Array<SupplementTarget&{title:string}>;
   supplementTargetProblems?:Array<{source:string;title:string;reason:string}>};
+type SupplementMemberBinding={id:string;compiled:string|null;repairInboxes:Array<{operation:string;round:number}>};
 export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<SupplementTargets>;
   registered(scope:ProjectChatScope,target:SupplementTarget):Promise<boolean>;
   read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
   group?:{
     state(scope:ProjectChatScope,group:SupplementGroup,results:Row[]):Promise<Row>;
     review(scope:ProjectChatScope,group:SupplementGroup,anchor:SupplementGroup['members'][number],claim:()=>SupplementGroup,check:()=>void,
-      checkUnclaimed:()=>void,revise?:string):Promise<Row>;
+      readBindings:()=>SupplementMemberBinding[],revise?:string):Promise<Row>;
     verify(scope:ProjectChatScope,group:SupplementGroup,results:Row[],check:()=>void):Promise<Row>;
   };
 };
@@ -408,13 +409,13 @@ export class ProjectChat{
       return group;
     });
     const check=()=>this.checkGroup(scope,group);
-    const checkUnclaimed=()=>{
+    const readBindings=()=>{
       check();
       const receipts=savedSupplementGroup(this.db,scope,group.id)!.receipts;
-      if(receipts.some(row=>row.compiled||this.inRepairInbox(row.id)))
-        throw new Error('project_shared_supplement_member_already_bound');
+      return receipts.map(({id,compiled})=>({id,compiled,repairInboxes:this.db.prepare(`SELECT operation,round
+        FROM task_supplement_repair_inboxes,json_each(requests) WHERE json_each.value=? ORDER BY operation,round`).all(id) as SupplementMemberBinding['repairInboxes']}));
     };
-    return this.supplements.group.review(scope,group,anchor,claim,check,checkUnclaimed,revise);
+    return this.supplements.group.review(scope,group,anchor,claim,check,readBindings,revise);
   }
   async verifySupplementGroup(scope:ProjectChatScope,id:string){
     const group=chatId(id)?this.supplementGroup(scope,id):null;

@@ -636,45 +636,64 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }
         },revise,memberEnvironmentReview(planning));
       },group:{
-        async review(scope,saved,anchor,claim,check,checkUnclaimed,revise){
+        async review(scope,saved,anchor,claim,check,readBindings,revise){
           const work=await openProjectWork(),previous=await work.sharedSupplementPlanning(saved);
           if(previous?.status?.state==='running'||previous?.decision)return {state:previous.status?.state??'returned'};
-          const controls=await openImplementation(scope,anchor.target.source);
           const source=previous?.source;
-          const prepared=await controls.supplementPlanningInput(anchor.target,saved.id,saved.text);
           if(source&&previous?.historicalDecision){
-            const status=previous.status;
+            const status=previous.status,historical=previous.historicalDecision,bindings=readBindings();
             if(status.state==='returned'&&(!('reviewSha256' in status)||revise!==status.reviewSha256))
               throw new Error('project_shared_supplement_original_review_required');
+            const checkBindings=()=>{
+              if(canonical(readBindings())!==canonical(bindings))throw new Error('project_shared_supplement_binding_changed');
+            };
             const readMembers=async(readOpinions=false)=>{
-              checkUnclaimed();
+              checkBindings();
               const members=await Promise.all(saved.members.map(async({target,id},index)=>{
                 const memberControls=await openImplementation(scope,target.source);
-                const member=await memberControls.supplementPlanningInput(target,id,saved.text);
                 const material=source.context?.kind==='shared'?source.context.material[index]:undefined;
-                if(!material||material.issue.number!==member.issue.number||material.issue.bodySha256!==member.issue.bodySha256||
-                   material.head&&material.head!==member.input.H1||!member.verification?.imageId||
-                   !sameSupplementEnvironment(member.verification,prepared.verification!))
+                const bound=bindings.find(row=>row.id===id),memberIssue=await memberControls.supplementMemberMaterial(target);
+                if(!bound||!material||material.issue.number!==memberIssue.issue.number||material.issue.bodySha256!==memberIssue.issue.bodySha256)
                   throw new Error('project_shared_supplement_test_environment_changed');
-                const repair=await formalForSupplement(scope,target,id,saved.text);
-                const opinion=readOpinions?await work.supplementReviewState(member.input,member.verification):null;
-                if(repair?.owned||repair?.delivered||repair?.adopted||opinion&&opinion.state!=='returned')
+                const repair=await formalForSupplement(scope,target,id,saved.text,undefined,undefined,undefined,true,memberIssue.issue.number);
+                const sharedCandidate=repair&&'sharedCandidate' in repair?repair.sharedCandidate:undefined;
+                if(repair?.owned||(bound.repairInboxes.length||repair?.delivered||repair?.adopted)&&
+                   (!repair?.endedRepair&&!sharedCandidate||!bound.repairInboxes.some(origin=>origin.operation===repair?.operation)))
                   throw new Error('project_shared_supplement_member_pending');
-                return {id,head:member.input.H1,verification:member.verification};
+                if(bound.compiled){
+                  const member=await memberControls.retainedSharedSupplement(target,bound.compiled,saved.text,historical.inputSha256);
+                  if(material.head&&material.head!==member.head)throw new Error('project_shared_supplement_test_environment_changed');
+                  return {id,...member};
+                }
+                const member=await memberControls.supplementPlanningInput(target,id,saved.text);
+                if(material.head&&material.head!==member.input.H1||!member.verification?.imageId)
+                  throw new Error('project_shared_supplement_test_environment_changed');
+                if(sharedCandidate&&(sharedCandidate.sharedDecisionSha256!==historical.inputSha256||
+                   sharedCandidate.image!==member.verification.imageId||repair?.H1!==member.input.H1))
+                  throw new Error('project_shared_supplement_test_environment_changed');
+                const opinion=readOpinions?await work.supplementReviewState(member.input,member.verification):null;
+                if(opinion&&opinion.state!=='returned')throw new Error('project_shared_supplement_member_pending');
+                const retained=sharedCandidate?{kind:'formal' as const,state:'ended' as const,operation:sharedCandidate.adoption.operation,
+                  decisionSha256:historical.inputSha256,requirementSha256:sharedCandidate.adoption.requirementSha256,
+                  reviewRun:sharedCandidate.adoption.reviewRun,coveringCandidate:sharedCandidate.H}:undefined;
+                return {id,head:member.input.H1,verification:member.verification,...(retained?{retained}:{})};
               }));
-              checkUnclaimed();
+              checkBindings();
               return members;
             };
-            const members=await readMembers(true);
-            if(canonical(source.input)!==canonical(prepared.input)||canonical(source.source)!==canonical(prepared.source)||
+            const members=await readMembers(true),selected=members.find(member=>member.id===anchor.id);
+            if(!selected?.verification.imageId||selected.head!==source.input.H1||
+               members.some(member=>!sameSupplementEnvironment(member.verification,selected.verification))||
                previous.environmentReview&&canonical(previous.environmentReview.members)!==canonical(members))
               throw new Error('project_shared_supplement_binding_changed');
             const checkMembers=async()=>{
               if(canonical(await readMembers())!==canonical(members))
                 throw new Error('project_shared_supplement_test_environment_changed');
             };
-            return work.reviewSupplement(scope,{...source,verification:prepared.verification},checkUnclaimed,checkMembers,revise,{kind:'shared',members});
+            return work.reviewSupplement(scope,{...source,verification:selected.verification},checkBindings,checkMembers,revise,{kind:'shared',members});
           }
+          const controls=await openImplementation(scope,anchor.target.source);
+          const prepared=await controls.supplementPlanningInput(anchor.target,saved.id,saved.text);
           const checkEnvironments=async()=>{
             const selected=prepared.verification!;
             const environments=await Promise.all(saved.members.map(async({target})=>
@@ -700,7 +719,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           if(!decision)return {state:planning?.status?.state??'awaiting_shared_review',planning:planning?.status??null,...history};
           const value={state:'reviewed',decision:{requirement:decision.requirement,acceptance:decision.acceptance,sha256:decision.inputSha256,reviewRun:decision.reviewRun},
             ...(historical?{planning:planning.status}:{}),...history};
-          if(receipts.length!==group.members.length||receipts.some(row=>!row.original.successful||row.original.sharedDecisionSha256!==decision.inputSha256))
+          if(receipts.length!==group.members.length||receipts.some(row=>!row.original.successful||row.original.sharedDecisionSha256!==
+             (planning.environmentReview?.members.find(member=>member.id===row.id)?.retained?.decisionSha256??decision.inputSha256)))
             return value;
           try{
             const members=await work.sharedMembers(scope,decision),validation=await work.sharedSupplementCombination(scope,decision,members);
@@ -710,9 +730,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }catch(error){return {...value,reason:(error as Error).message};}
         },
         async verify(scope,group,results,check){
-          const work=await openProjectWork(),decision=(await work.sharedSupplementPlanning(group))?.decision;
+          const work=await openProjectWork(),planning=await work.sharedSupplementPlanning(group),decision=planning?.decision;
           if(!decision)throw new Error('project_shared_supplement_review_required');
-          if(results.some(row=>!row.successful||row.sharedDecisionSha256!==decision.inputSha256))
+          if(results.some((row,index)=>!row.successful||row.sharedDecisionSha256!==
+             (planning.environmentReview?.members.find(member=>member.id===group.members[index]?.id)?.retained?.decisionSha256??decision.inputSha256)))
             throw new Error('project_shared_supplement_member_pending');
           const current=async()=>{
             check();

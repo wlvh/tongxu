@@ -169,7 +169,7 @@ function appendSharedSupplement(host,group,receipts){
     for(const member of group.members||[]){
       if(group.anchor&&group.anchor!==member.id)continue;
       const original=receipts.find(value=>value.id===member.id)?.original;
-      if(!original?.issue||!original.H1)continue;
+      if(!original?.issue||!(original.H1||original.H0||group.planning?.candidateH))continue;
       const revise=group.planning?.canRevise&&group.planning.reviewSha256;
       const button=el('button',group.planning?.environmentRecheck?'补审原共同约定的验证环境':
         revise?'修订共同约定并重审':'由 Issue #'+original.issue+' 的工程责任准备并审查共同约定','outline');

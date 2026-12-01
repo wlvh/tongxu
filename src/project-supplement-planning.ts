@@ -31,8 +31,10 @@ export function sameSupplementEnvironment(a:SupplementVerification,b:SupplementV
 export type SupplementPlanningContext=
   {kind:'shared';group:SupplementGroup;material:Array<{issue:{number:number;body:string;bodySha256:string;url?:string};head:string|null}>}
   |{kind:'member';decision:SharedSupplementDecision};
+export type SharedSupplementRetainedMember={kind:'ordinary'|'formal';operation:string|null;state:'registered'|'ended';
+  requestSha256?:string;requirementSha256?:string;reviewRun?:string;decisionSha256?:string;coveringCandidate:string|null};
 export type SupplementEnvironmentReview=
-  {kind:'shared';members:Array<{id:string;head:string;verification:SupplementVerification}>}
+  {kind:'shared';members:Array<{id:string;head:string;verification:SupplementVerification;retained?:SharedSupplementRetainedMember}>}
   |{kind:'member';previousDecision:SharedSupplementDecision};
 function contextSuffix(context:SupplementPlanningContext){
   const guide=context.kind==='shared'
@@ -68,14 +70,16 @@ export function supplementPlanningDirectory(root:string,input:Pick<SupplementRev
     throw new Error('project_supplement_review_binding_changed');
   return join(root,'supplement-planning',input.requestId+(input.formalBase?'-'+input.formalBase:''));
 }
-async function preparationAttempt(directory:string){
+async function preparationAttempt(directory:string,kind:'preparation'|'environment'='preparation'){
+  const numbered=new RegExp('^'+kind+'-([2-9]\\d*|1\\d+)$');
   const entries=(await readdir(directory)).flatMap(name=>{
-    if(name==='preparation')return [1];
-    const n=/^preparation-([2-9]\d*|1\d+)$/.exec(name)?.[1];
+    if(name===kind)return [1];
+    const n=numbered.exec(name)?.[1];
     return n&&Number.isSafeInteger(Number(n))?[Number(n)]:[];
   });
   const attempt=Math.max(0,...entries);
-  return {attempt,path:join(directory,attempt>1?'preparation-'+attempt:'preparation')};
+  if(kind==='environment'&&entries.length!==attempt)throw new Error('project_supplement_review_binding_changed');
+  return {attempt,path:join(directory,attempt>1?kind+'-'+attempt:kind)};
 }
 async function unsentPreparation(path:string,verification:DockerConfig){
   if(!await exists(path))return true;
@@ -112,9 +116,9 @@ function reviewedMaterial(source:SupplementPlanningSource,revision:Requirement,e
   const validationEnvironment=selected&&environment?{registeredTestPlanSha256:selected.testPlanSha256,
     configurationSha256:environment.configurationSha256,imageId:environment.imageId,nodePath:selected.executor.node,
     dependencySha256:selected.dependencySha256??null,observed:environment.observed}:undefined;
-  const sharedValidationMembers=sharedMembers?.map(({id,head,verification})=>({id,head,imageId:verification.imageId,
+  const sharedValidationMembers=sharedMembers?.map(({id,head,verification,retained})=>({id,head,imageId:verification.imageId,
     registeredTestPlanSha256:verification.testPlanSha256,configurationSha256:hash(canonical(verification.executor)),
-    nodePath:verification.executor.node,dependencySha256:verification.dependencySha256??null}));
+    nodePath:verification.executor.node,dependencySha256:verification.dependencySha256??null,...(retained?{retained}:{})}));
   const body=source.issue.body+'\n\n## 追加要求和验收版本\n\n'+canonical({input:source.input,
     ...(source.previousValidations?{previousValidations:source.previousValidations}:{}),...(validationEnvironment?{validationEnvironment}:{}),
     ...(sharedValidationMembers?{sharedValidationMembers}:{}),...revision});
@@ -135,17 +139,31 @@ async function environmentTree(source:SupplementPlanningSource){
   if(!/^[a-f0-9]{40}$/.test(tree))throw new Error('project_supplement_review_binding_changed');
   return tree;
 }
+async function reviewEnvironment(directory:string,source:SupplementPlanningSource){
+  const attempt=await preparationAttempt(directory,'environment'),H=source.source.H,T=await environmentTree(source);
+  const executor=source.verification?.executor;
+  if(!executor)throw new Error('project_shared_supplement_test_environment_changed');
+  for(let index=1;index<attempt.attempt;index++){
+    const earlier=join(directory,index===1?'environment':'environment-'+index);
+    if(await exists(join(earlier,'observation.json')))throw new Error('project_supplement_review_binding_changed');
+    await assertWorkEnvironmentEnded(earlier,executor);
+  }
+  if(await exists(join(attempt.path,'observation.json')))
+    return {...attempt,H,T,environment:await readWorkEnvironment(attempt.path,H,T)};
+  if(attempt.attempt)await assertWorkEnvironmentEnded(attempt.path,executor);
+  return {...attempt,H,T,environment:null};
+}
 async function readVersion(directory:string,source:SupplementPlanningSource,verification?:DockerConfig,previous?:ReviewedVersion,
   changedEnvironment=false,environmentReview?:SupplementEnvironmentReview){
   const request=revisionSource(source,previous,changedEnvironment);
   const review=join(directory,'review');
-  if(environmentReview&&previous?.review.approved){
-    const path=join(directory,'environment');
-    if(!await exists(path))return {state:await exists(review)?'pending_or_unknown' as const:'ready_to_retry' as const};
-    const environment=await readWorkEnvironment(path,source.source.H,await environmentTree(source)).catch(()=>null);
-    if(!environment)return {state:'pending_or_unknown' as const};
-    return readRequirementReview(review,reviewedMaterial(request,previous.revision,environment,false,
-      environmentReview.kind==='shared'?environmentReview.members:undefined));
+  if(environmentReview&&previous&&(previous.review.approved||environmentReview.kind==='shared')){
+    try{
+      const {environment}=await reviewEnvironment(directory,source);
+      if(!environment)return {state:await exists(review)?'pending_or_unknown' as const:'ready_to_retry' as const};
+      return readRequirementReview(review,reviewedMaterial(request,previous.revision,environment,false,
+        environmentReview.kind==='shared'?environmentReview.members:undefined));
+    }catch{return {state:'pending_or_unknown' as const};}
   }
   const preparation=await preparationAttempt(directory),proposal=await readWorkProposal(preparation.path,request.source).catch(()=>null);
   const executor=source.verification?.executor??verification;
@@ -179,11 +197,13 @@ async function requirementVersions(directory:string,source:SupplementPlanningSou
     const next=join(directory,name);
     await privateDirectory(next,false);
     const raw=(await regular(join(next,'previous.json'),1024*1024)).toString(),saved=JSON.parse(raw),nextSource=saved.source as SupplementPlanningSource|undefined;
-    if(environmentReview?.kind==='shared'||environmentReview&&saved.environmentReview)throw new Error('project_supplement_review_binding_changed');
+    const sharedRetry=environmentReview?.kind==='shared'&&canRevise(result)&&nextSource&&samePlanningSource(source,nextSource)&&
+      canonical(source.verification)===canonical(nextSource.verification)&&canonical(environmentReview)===canonical(saved.environmentReview);
+    if(!sharedRetry&&(environmentReview?.kind==='shared'||environmentReview&&saved.environmentReview))throw new Error('project_supplement_review_binding_changed');
     environmentReview=saved.environmentReview;
-    changedEnvironment=!!nextSource&&(!environmentReview||result.review.approved);
+    changedEnvironment=!!nextSource&&(!environmentReview||result.review.approved||!!sharedRetry);
     if(raw!==canonical({reviewSha256:reviewSha256(result),...(nextSource?{source:nextSource}:{}),...(environmentReview?{environmentReview}:{})})||
-       (environmentReview?!(nextSource&&canReviewEnvironment(source,result,nextSource,environmentReview)):
+       (environmentReview?!(sharedRetry||nextSource&&canReviewEnvironment(source,result,nextSource,environmentReview)):
          nextSource?!legacyEnvironmentChanged(source,observed,nextSource.verification)||!samePlanningSource(source,nextSource):!canRevise(result)))
       throw new Error('project_supplement_review_binding_changed');
     history.push(result);previous=result;path=next;
@@ -259,7 +279,6 @@ function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlann
     ...(versions.source.context?.kind==='member'?{memberDecisionSha256:versions.source.context.decision.inputSha256}:{}),
     ...(environmentChanged?{approved:false,canRevise:true,environmentChanged:true}:{}),
     ...(requiresSharedEnvironment||requiresMemberReview?{approved:false,recordedApproved:true,canRevise:true,environmentRecheck:true}:{}),
-    ...(versions.environmentReview?.kind==='shared'?{canRevise:false}:{}),
     ...(history.length?{history:history.map(reviewStatus)}:{})};
 }
 export async function supplementPlanningStatus(root:string,input:SupplementReviewInput,verification:DockerConfig,selected?:SupplementVerification,
@@ -302,8 +321,8 @@ export async function readSharedSupplementPlanning(root:string,group:SupplementG
   const approved=approvedRequirement(versions.result,executionKind);
   if(approved?.validation.replaces?.length)throw new Error('project_shared_supplement_binding_changed');
   const currentVerification=versions.result.state==='returned'?versions.result.verification:undefined;
-  const historical=versions.environmentReview?.kind==='shared'&&versions.previous?
-    approvedRequirement({state:'returned',...versions.previous},executionKind):!currentVerification?.imageId?approved:null;
+  const oldReview=versions.environmentReview?.kind==='shared'?versions.history.findLast(value=>value.review.approved&&!value.verification?.imageId):undefined;
+  const historical=oldReview?approvedRequirement({state:'returned',...oldReview},executionKind):!currentVerification?.imageId?approved:null;
   return {input:original.input,source:versions.source,status,verification:currentVerification,
     environmentReview:versions.environmentReview?.kind==='shared'?versions.environmentReview:undefined,
     historicalDecision:historical?{...historical,group}:null,
@@ -321,8 +340,11 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     const versions=await requirementVersions(directory,saved,verification),original=versions.source;
     const proposed=source,selected=proposed.verification,executor=selected?.executor??verification;
     const mismatch=legacyEnvironmentChanged(original,versions.observed,selected);
+    const reviewingAgain=versions.environmentReview?.kind==='shared'&&versions.result.state==='returned'&&canRevise(versions.result)&&
+      canonical(versions.environmentReview)===canonical(recheck)&&samePlanningSource(original,proposed)&&
+      canonical(original.verification)===canonical(selected);
     const addingProof=!!revise&&!!recheck&&versions.result.state==='returned'&&
-      canReviewEnvironment(original,versions.result,proposed,recheck);
+      (reviewingAgain||canReviewEnvironment(original,versions.result,proposed,recheck));
     if(!addingProof){
       if(!samePlanningSource(original,proposed))throw new Error('project_supplement_review_binding_changed');
       if(original.verification&&canonical(original.verification)!==canonical(selected))throw new Error('project_supplement_test_environment_changed');
@@ -331,7 +353,7 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     source=original;
     let current=versions.path,prior=versions.previous,changedEnvironment=versions.changedEnvironment,environmentReview=versions.environmentReview;
     if(revise){
-      if(environmentReview?.kind==='shared'||versions.result.state!=='returned'||!addingProof&&!mismatch&&!canRevise(versions.result)||
+      if(environmentReview?.kind==='shared'&&!reviewingAgain||versions.result.state!=='returned'||!addingProof&&!mismatch&&!canRevise(versions.result)||
          reviewSha256(versions.result)!==revise)return {state:versions.result.state};
       environmentReview=undefined;
       if(addingProof){
@@ -342,23 +364,25 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
       }
       prior=versions.result;current=join(directory,'requirement-'+(versions.version+1));
       await privateDirectory(current,true);
-      changedEnvironment=mismatch||addingProof&&prior.review.approved;
+      changedEnvironment=mismatch||addingProof&&(prior.review.approved||reviewingAgain);
       if(addingProof||mismatch)source=proposed;
       await writeFixed(join(current,'previous.json'),canonical({reviewSha256:revise,...(addingProof||mismatch?{source}:{}),
         ...(environmentReview?{environmentReview}:{})}));
     }else if(versions.result.state!=='ready_to_retry')return {state:versions.result.state};
-    source=revisionSource(source,prior,changedEnvironment);
     if(environmentReview&&canonical(environmentReview)!==canonical(recheck))
       throw new Error('project_supplement_review_binding_changed');
-    if(environmentReview&&prior?.review.approved){
-      const directory=join(current,'environment'),H=source.source.H,T=await environmentTree(source);
-      const environment=await exists(directory)?await readWorkEnvironment(directory,H,T):
-        await prepareWorkEnvironment(executor,directory,H,T,{refresh:check,expectedImage:selected!.imageId,start:effect=>{admit();effect();}});
-      const {material}=reviewedMaterial(source,prior.revision,environment,false,
+    if(environmentReview&&prior&&(prior.review.approved||environmentReview.kind==='shared')){
+      const observed=await reviewEnvironment(current,source);
+      if(!observed.environment&&await exists(join(current,'review')))throw new Error('project_issue_review_original_unknown');
+      const next=observed.attempt?join(current,'environment-'+(observed.attempt+1)):observed.path;
+      const environment=observed.environment??await prepareWorkEnvironment(executor,next,observed.H,observed.T,
+        {refresh:check,expectedImage:selected!.imageId,start:effect=>{admit();effect();}});
+      const {material}=reviewedMaterial(revisionSource(source,prior,changedEnvironment),prior.revision,environment,false,
         environmentReview.kind==='shared'?environmentReview.members:undefined);
       await runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer);
       return {state:'returned'};
     }
+    source=revisionSource(source,prior,changedEnvironment);
     const previous=await preparationAttempt(current);
     let preparedDirectory=previous.path;
     let prepared=await readWorkProposal(preparedDirectory,source.source).catch(()=>null);

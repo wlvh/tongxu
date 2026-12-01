@@ -514,7 +514,7 @@ test('ordinary supplement planning and cold recovery use the original registered
 test('ordinary project chat can re-review the same completed legacy receipt in the originally registered work environment',t=>firstUseProjectWork(t,'supplement-legacy-environment'));
 test('ordinary shared verification uses the reviewed image after an isolated Docker tag moves',t=>firstUseProjectWork(t,'shared-interface-retag'));
 test('ordinary shared supplement does not send when both members have passed in incompatible registered Docker images',t=>firstUseProjectWork(t,'shared-work-environment-mismatch'));
-for(const format of ['shared-legacy-no-config','shared-legacy-old-envelope'])
+for(const format of ['shared-legacy-no-config','shared-legacy-old-envelope','shared-legacy-bound-member','shared-legacy-retry-review'])
  test('ordinary shared receipt retains original group and member reviews before explicit environment recheck '+format,t=>firstUseProjectWork(t,format));
 test('ordinary local combination review retries only the proven unsent attempt',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'local-review'));
 test('ordinary formal review requires the actual integration tree and refuses a changed receipt at transport',t=>firstUseProjectWork(t,'project-development',false,undefined,undefined,'formal-currentness'));

@@ -124,37 +124,56 @@ export class ProjectWork{
     if(!planning?.decision)return null;
     if(verification&&(!planning.verification?.imageId||!verification.imageId||!sameSupplementEnvironment(verification,planning.verification)))
       throw new Error('project_shared_supplement_test_environment_changed');
+    const member=planning.environmentReview?.members.find(row=>row.id===id);
     if(planning.environmentReview){
-      const member=planning.environmentReview.members.find(row=>row.id===id),current=verification??await observeEnvironment();
+      const current=verification??await observeEnvironment();
       if(!member||input.H1!==member.head||canonical(member.verification)!==canonical(current))
         throw new Error('project_shared_supplement_test_environment_changed');
     }
-    const approved=await this.supplementReview(input,executionKind,{kind:'member',decision:planning.decision},verification,freezeEnvironment);
+    const retained=member?.retained,decision=retained?.decisionSha256?planning.historicalDecision:planning.decision;
+    if(!decision||retained?.decisionSha256&&retained.decisionSha256!==decision.inputSha256)throw new Error('project_shared_supplement_binding_changed');
+    const approved=await this.supplementReview(input,executionKind,{kind:'member',decision},verification,freezeEnvironment);
+    if(retained&&(!approved||approved.inputSha256!==retained.requirementSha256||approved.reviewRun!==retained.reviewRun))
+      throw new Error('project_shared_supplement_binding_changed');
     if(approved?.validationEnvironment&&(!planning.verification?.imageId||!sameSupplementEnvironment(approved.validationEnvironment,planning.verification)))
       throw new Error('project_shared_supplement_test_environment_changed');
     return approved;
   }
-  private async sharedEnvironment(decision:SharedSupplementDecision){
+  private async checkedSharedPlanning(decision:SharedSupplementDecision){
     const planning=await this.sharedSupplementPlanning(decision.group);
     if(!planning?.decision||canonical(planning.decision)!==canonical(decision)||!planning.verification?.imageId)
       throw new Error('project_shared_supplement_test_environment_changed');
-    return planning.verification as SupplementVerification&{imageId:string};
+    return {...planning,verification:planning.verification as SupplementVerification&{imageId:string}};
+  }
+  private async sharedEnvironment(decision:SharedSupplementDecision){
+    return (await this.checkedSharedPlanning(decision)).verification;
   }
   async sharedMembers(scope:ProjectChatScope,decision:SharedSupplementDecision){
-    const selected=await this.sharedEnvironment(decision);
+    const planning=await this.checkedSharedPlanning(decision),selected=planning.verification;
     const members=await Promise.all(decision.group.members.map(async member=>{
       const controls=await this.controls(scope,member.target.source);
       const {issue}=await controls.supplementMemberMaterial(member.target);
       const repair=await this.sharedSource?.formalMember?.(scope,member.target,member.id,decision.group.text,issue.number);
       if(repair?.owned)throw new Error('project_shared_supplement_member_pending');
-      const ordinary=await controls.sharedSupplementCandidate(member.target,member.id,decision.group.text,decision.inputSha256).catch(error=>{
+      const retained=planning?.environmentReview?.members.find(row=>row.id===member.id)?.retained;
+      const adoptedDecision=retained?.decisionSha256??decision.inputSha256;
+      if(retained?.kind==='ordinary'){
+        const current=await controls.retainedSharedSupplement(member.target,'supplement-'+member.id,decision.group.text,adoptedDecision);
+        if(current.retained.requestSha256!==retained.requestSha256||current.retained.requirementSha256!==retained.requirementSha256||
+           current.retained.reviewRun!==retained.reviewRun||retained.coveringCandidate&&current.retained.coveringCandidate!==retained.coveringCandidate)
+          throw new Error('project_shared_supplement_binding_changed');
+      }
+      const ordinary=await controls.sharedSupplementCandidate(member.target,member.id,decision.group.text,adoptedDecision).catch(error=>{
         if(!(error instanceof Error)||!['implementation_request_not_registered','project_shared_supplement_member_pending'].includes(error.message))throw error;
         return null;
       });
       if(ordinary&&(!repair?.repairedH||await controls.ordinarySupplementContainsRepair(member.target,ordinary.H,repair.repairedH)))return ordinary;
       if(repair?.sharedCandidate){
         const {adoption,...candidate}=repair.sharedCandidate;
-        return {...await controls.sharedSupplementCandidate(member.target,member.id,decision.group.text,decision.inputSha256,candidate),formalAdoption:adoption};
+        if(retained?.kind==='formal'&&(retained.coveringCandidate!==candidate.H||retained.operation!==adoption.operation||
+           retained.requirementSha256!==adoption.requirementSha256||retained.reviewRun!==adoption.reviewRun))
+          throw new Error('project_shared_supplement_binding_changed');
+        return {...await controls.sharedSupplementCandidate(member.target,member.id,decision.group.text,adoptedDecision,candidate),formalAdoption:adoption};
       }
       throw new Error('project_shared_supplement_member_pending');
     }));
