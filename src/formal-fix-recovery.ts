@@ -59,7 +59,7 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
      project.projectFiles!==requested.projectFiles||project.materialView!==requested.materialView||
      canonical(await json(join(root,'request.json')))!==canonical({...requested,executionRoot:root})||
      hash(await read(join(root,'config.json')))!==request.configRef.sha256)unknown();
-  const independentPlan:TestPlan={workspace,candidate:plan.candidate,project:plan.project!};
+  let independentPlan:TestPlan={workspace,candidate:plan.candidate,project:plan.project!};
 
   const stages=state.stages as Stage[];
   const repaired=records.stage(state.operation,key('fix')),followup=stages.find(s=>s.stage.key===key('fix-supplement'));
@@ -107,6 +107,7 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
     join(root,'supplement-tests-'+hash(canonical(revisions)).slice(0,24)+'.json'),revisions);
   if(supplement&&(await read(supplement.project.testPlan)).toString()!==supplement.bytes)unknown();
   if(supplement&&effective.test)await checkFormalWorkTests(supplement.project,effective.test);
+  if(supplement?.project.expectedImage)independentPlan={...independentPlan,project:{...independentPlan.project,expectedImage:supplement.project.expectedImage}};
 
   const tests:FormalFixTest[]=[];
   const readTest=async(kind:FormalFixTest['kind'],directory:string,project:ProjectContract,callId?:string)=>{

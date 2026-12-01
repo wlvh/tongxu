@@ -47,6 +47,12 @@ export const adoptedRepairRevisions=(items:FormalRepairInboxItem[]):AdoptedRepai
 
 export const formalRepairRevisions=(prior:AdoptedRepairRevision[]|undefined,items:FormalRepairInboxItem[])=>
   [...new Map([...(prior??[]),...adoptedRepairRevisions(items)].map(item=>[item.requestId,item])).values()];
+export function formalRepairEnvironment(revisions:AdoptedRepairRevision[]){
+  const requirements=revisions.flatMap(({revision})=>revision.validationEnvironment?[revision.validationEnvironment]:[]),expected=requirements[0];
+  if(expected&&requirements.some(other=>!sameSupplementEnvironment(expected,other)))
+    throw new Error('formal_project_work_test_environment_incompatible');
+  return expected;
+}
 
 export async function verifiedRepairSupplementTests(verification:Record<string,any>,H:string,revisions:AdoptedRepairRevision[]=[]){
   const {result,imageId}=await readFailedValidationTests(verification.directory,verification.plan,false);
@@ -67,9 +73,9 @@ export async function formalRepairSupplementPlan(original:ProjectContract,path:s
 export async function formalRepairSupplementDefinition(original:ProjectContract,path:string,revisions:AdoptedRepairRevision[]){
   if(!revisions.length)return null;
   const {plan,dependencyHash}=await projectTestPlan(original);
-  const requirements=revisions.flatMap(({revision})=>revision.validationEnvironment?[revision.validationEnvironment]:[]),expected=requirements[0];
-  if(expected&&(original.expectedImage&&original.expectedImage!==expected.imageId||requirements.some(required=>
-    !sameSupplementEnvironment(required,{testPlanSha256:original.testPlanSha256,executor:plan.executor!,imageId:expected.imageId,dependencySha256:dependencyHash}))))
+  const expected=formalRepairEnvironment(revisions);
+  if(expected&&(original.expectedImage&&original.expectedImage!==expected.imageId||
+    !sameSupplementEnvironment(expected,{testPlanSha256:original.testPlanSha256,executor:plan.executor!,imageId:expected.imageId,dependencySha256:dependencyHash})))
     throw new Error('formal_project_work_test_environment_incompatible');
   const tools=revisions.map(({revision})=>({
     id:repairSupplementTest(revision),argv:[plan.executor!.node,'--input-type=module','--eval',revision.validation.script],timeoutMs:30000

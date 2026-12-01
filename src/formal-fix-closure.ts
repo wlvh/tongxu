@@ -8,6 +8,7 @@ import type {RepairPlan} from './repair.js';
 import {readRepairSession} from './repair-native.js';
 import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
 import {projectModelTestResult,type ProjectContract} from './project-repair.js';
+import {formalRepairEnvironment,formalRepairRevisions,type AdoptedRepairRevision} from './formal-repair-inbox.js';
 import {checkRepairIndex,processState,regular,tree,treeHash,type Lease} from './repair-workspace.js';
 
 type Row=Record<string,any>;
@@ -104,6 +105,8 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
   const grant=json(plan.grant),handoff=json(join(operation,'handoff-'+lease.generation+'-1.json'));
   if(handoff.to!==last!.returned!.proof.native.sessionId||handoff.sessionContinuity!=='same_fact_verifier_session'||
      canonical(handoff.lease)!==canonical(lease)||canonical(handoff.grant)!==canonical(grant)||handoff.verifiedTreeSha256!==grant.treeSha256)unknown();
+  let revisions=request.material.sourceEvidence?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
+  const turnImages=new Map<string,string>();
   for(const lane of ['correctness','impact'] as const){
     const directory=join(request.directory,'round-'+round+'-'+lane+'-initial'),codex=lane==='correctness'||!!request.peerMode;
     const laneStages=stages.filter(s=>(s.stage.role==='verifier_impact')===(lane==='impact'));
@@ -116,10 +119,15 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
       const path=join(directory,name);wire[name]=remember(path);
       if(files[path]!==ref.sha256)unknown();
     }
-    const sent=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
+    const inputs=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
       .filter(frame=>frame.method===(codex?'turn/start':'session/prompt'))
-      .map(frame=>hash(codex?frame.params.input[0].text:frame.params.prompt[0].text));
-    if(canonical(sent)!==canonical(laneStages.map(s=>s.stage.inputSha256)))unknown();
+      .map(frame=>(codex?frame.params.input[0].text:frame.params.prompt[0].text) as string);
+    if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.stage.inputSha256)))unknown();
+    if(lane==='correctness')for(const [index,s] of laneStages.entries())if(s.stage.role==='fix'){
+      revisions=formalRepairRevisions(revisions,JSON.parse(inputs[index]!).projectSupplements?.items??[]);
+      const image=formalRepairEnvironment(revisions)?.imageId;
+      if(image)turnImages.set(s.returned!.proof.native.turnId,image);
+    }
     for(const s of laneStages){
       if(s.returned!.proof.native.sessionId!==laneStages[0]!.returned!.proof.native.sessionId)unknown();
       for(const name of ['process.json','stdin.ndjson','stdout.ndjson']){
@@ -164,14 +172,17 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     const callId=pair.request.params.callId;
     if(typeof callId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(callId))unknown();
     const directory=join(toolRoot,'tool-'+callId),call=json(join(operation,'calls',callId+'.json'));
-    const result=await inspect(directory,project);
+    const expectedImage=turnImages.get(pair.request.params.turnId);
+    const result=await inspect(directory,expectedImage?{...project,expectedImage}:project);
     if(call.request.callId!==callId||call.request.tool!=='tongxu_run_tests'||canonical(call.response)!==canonical(pair.response.result)||
        call.afterTreeSha256!==treeHash(result.tested)||canonical(JSON.parse(call.response.contentItems[0].text))!==canonical(projectModelTestResult(result.result)))unknown();
   }
+  const expectedImage=formalRepairEnvironment(revisions??[])?.imageId,independent=expectedImage?{...project,expectedImage}:project;
   for(const [i,test] of tests.entries()){
     const directory=test.kind==='independent'?join(toolRoot,test.callId?'tool-'+test.callId:'formal-final'):
       join(root,test.kind==='ordinary'?'project-work-tests':'supplement-tests');
-    if(test.directory!==directory||test.kind==='independent'&&canonical(test.project)!==canonical(project)||
+    if(test.directory!==directory||test.kind==='independent'&&canonical(test.project)!==canonical(independent)||
+       expectedImage&&test.project.expectedImage!==expectedImage||
        test.callId&&!inspected.has(directory))unknown();
     const {result,tested}=await inspect(directory,test.project);
     if(files[join(directory,'result.json')]!==test.resultSha256||treeHash(tested)!==validation.treeSha256||
