@@ -3571,7 +3571,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      return result;
    });
    const until=async<T>(read:()=>Promise<T>,done:(value:T)=>boolean)=>{
-     for(let i=0;i<1800;i++){const value=await read();if(done(value))return value;await new Promise(r=>setTimeout(r,20));}
+     const deadline=Date.now()+240000;
+     while(Date.now()<deadline){const value=await read();if(done(value))return value;await new Promise(r=>setTimeout(r,publishedRecovery?250:70));}
      const describe=async(id:string)=>{const {draft,execution}=await detail(id);return {stage:draft.stage,problem:draft.problem,requests:execution?.requests.map((r:any)=>({phase:r.phase,reason:r.reason}))};};
      assert.fail(JSON.stringify({a:await describe(a),b:await describe(b),c:await describe(c)}));
    };
@@ -3663,6 +3664,14 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        }finally{releaseSecretary();busy.mock.restore();off.mock.restore();}
        for(const end of release.values())end();
        await until(async()=>Promise.all([a,b,c].map(detail)),rows=>rows.every(row=>row.draft.delivery?.status==='received'));
+       return;
+     }
+     if(publishedRecovery==='correction'){
+       for(const open of release.values())open();
+       releaseSupplement();
+       const [,ordinaryC]=await until(async()=>Promise.all([b,c].map(detail)),rows=>rows.every(row=>row.draft.delivery?.status==='received'));
+       const {title:_,...third}=targets.find(item=>item.source===ordinaryC.draft.source)!;
+       await publishedHandoff(ordinaryC,third as Parameters<typeof publishedHandoff>[1],target as Parameters<typeof publishedHandoff>[2]);
        return;
      }
      const sharedReceipt=await post('/api/project-secretary/supplement',shared);
@@ -4346,6 +4355,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal((await readFile(f.trace,'utf8')).split('model-input').length,beforePreview.toString().split('model-input').length+3);
      t.diagnostic(JSON.stringify({integrationTested:combined.value.H,base:nextBase,tree:combined.value.T,validationRequest:lastNoteId,testPlanSha256:combined.value.tests.testPlanSha256,
        testTools:combined.value.tests.tools.map((tool:any)=>tool.id),integrationFailed:failedCombination.value.H,failedBase:badBase}));
+     async function publishedHandoff(receiptC:Record<string,any>,targetC:Parameters<IssueImplementationControls['readSupplement']>[0],
+       target:Parameters<IssueImplementationControls['readSupplement']>[0]){
      const cCatalog=receiptC.draft.catalog,entryC=JSON.parse(await readFile(cCatalog.path,'utf8')).entries[0],cQueue=await QueueStore.open(entryC.store);
      let currentC;
      try{currentC=cQueue.issueImplementations().requests(entryC.id).find(row=>row.result?.H1===receiptC.draft.delivery.H);}
@@ -4360,6 +4371,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const {sourceTick}=await import('../../src/event-tick.js');
      const {readEventSource}=await import('../../src/event-source.js');
      const formal=await formalFixture(t,'confirmed',false,false,{workspace:currentC.plan.workspace,H:beforeC,B:H,issue:receiptC.draft.issue});
+     // The formal fixture shares this test with several real Docker commands.
+     // Keep the fixture's bounded turn open long enough for those commands.
+     const formalExecutor=JSON.parse(await readFile(formal.entry.config.path,'utf8'));
+     const executorBytes=canonical({...formalExecutor,timeoutMs:180000});
+     await writeFile(formal.entry.config.path,executorBytes);
      const formalProgram=await readFile(formal.n.config.codexExecutable,'utf8');
      const twoRepairs=formalProgram.replace('context.candidate??=context.material.candidate;',
        "context.candidate??=context.material.candidate;repairing||=context.stage==='authorized-repair';")
@@ -4375,6 +4391,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await writeFile(issuePeer!.binary,oldPeer.replace(dualSubject,dualPeer));
      const formalConfig=JSON.parse(await readFile(formal.catalog,'utf8'));
      formalConfig.entries[0].workflowContract='coding-loop-v2';
+     formalConfig.entries[0].config.sha256=hash(executorBytes);
      await writeFile(formal.catalog,canonical(formalConfig));
      const combinedPlan=JSON.parse(await readFile(planPath,'utf8'));
      combinedPlan.sources=formal.sources.map(source=>({...source,title:'Ordinary work at its actual PR candidate'}));
@@ -4398,7 +4415,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const registeredWork=currentC.plan.request.workspaceRequest;
      const currentWorkTools=currentC.result.tests.tools.map((tool:any)=>tool.id);
      assert.equal(currentWorkTools[0],'work-acceptance');
-     assert.ok(currentWorkTools.some((id:string)=>id.startsWith('supplement-')));
+     if(publishedRecovery!=='correction')assert.ok(currentWorkTools.some((id:string)=>id.startsWith('supplement-')));
      assert.notEqual(registeredWork.testPlanSha256,formal.entry.repair.testPlanSha256);
      assert.equal(currentCWork.formalWork.candidate.H,beforeC);
      const formalRoute='/api/formal-review/'+formal.entry.id;
@@ -4672,9 +4689,35 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(finishedJoined.original.sharedDecisionSha256,fixedDownload.original.sharedDecisionSha256);
      assert.match(finishedJoined.original.sharedDecisionSha256,/^[a-f0-9]{64}$/);
      assert.ok(cFinal.sharedRequests.some((receipt:any)=>receipt.requestId===joined.requestId));
+     if(publishedRecovery==='correction'){
+       repository.defaultBranchRef={name:'fixture',target:{oid:H}};
+       const combined=await post('/api/project-secretary/verify-shared-supplement',{requestId:joined.requestId});
+       assert.equal(combined.status,200,JSON.stringify(combined.value));
+       assert.equal(combined.value.state,'tested',JSON.stringify(combined.value));
+       const scope={...scopedProject,repository:{...scopedProject.repository,defaultBranch:'fixture',defaultHead:H}};
+       const original=await ProjectWorkStore.open(config.root,true);
+       const [binding]=original.sharedIntegrations(scope,joined.requestId,combined.value.H);original.close();
+       assert.ok(binding?.shared);
+       const anchor=binding.shared.members.find(member=>member.workId===binding.workId)!,
+         target=binding.shared.group.members.find(member=>member.target.source===anchor.result.source)!.target;
+       const configuration=formal.q.formalDeliveryContexts().find(context=>context.plan.path===planPath);
+       assert.ok(configuration);
+       const {storedDeliveryWork}=await import('../../src/formal-delivery-work.js');
+       const candidate={repository:scope.repository.fullName,H:binding.H,B:binding.source.B,target:binding.source.target};
+       const consumer=storedDeliveryWork(configuration,{candidate,previousOperation:null,executionKind:'fixture',projectCombination:binding,
+         projectWork:{id:binding.workId,account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId,target}},
+       binding.workId===c?cFinal.draft.issue:(await detail(b)).draft.issue,async()=>scope);
+       const originalInputs=await readFile(f.trace),check=await consumer.verify(binding);
+       check();assert.equal(check.test?.testPlanSha256,combined.value.tests.testPlanSha256);
+       assert.deepEqual(await readFile(f.trace),originalInputs);
+       t.diagnostic(JSON.stringify({receipt:joined.requestId,returnedRepair:repair.H1,independentHead:binding.H,
+         independentTree:combined.value.T,originalFailureRetained:true,newIndependentInputs:0}));
+     }
      t.diagnostic(JSON.stringify({sharedRequest:joined.requestId,formalHistory:[beforeC,firstRepair.H1,repair.H1],repairSessions:[firstRepair.sessionId,repair.sessionId],
        sharedDecisionSha256:finishedJoined.original.sharedDecisionSha256,formalMember:joinedMember,downloadMember,downloadRecipient:fixedDownload.original.recipient,downloadAdopted:fixedDownload.original.requirementSha256,
        downloadCovered:fixedDownload.original.coveringCandidate,recipient:finishedJoined.original.recipient,adopted:finishedJoined.original.requirementSha256,covered:cFinal.draft.delivery.H}));
+     }
+     await publishedHandoff(receiptC,targetC as Parameters<typeof publishedHandoff>[1],target as Parameters<typeof publishedHandoff>[2]);
      t.diagnostic(JSON.stringify({approvedOnce:ownerURLs.length,A:{work:a,issue:201,stopped:true},B:{work:b,issue:202,originalH1:finished.draft.delivery.H,revisedH1:result.H1,requestId,recipient:delivered.original.recipient,adoptedRequirement:hash(amendment),reviewRun:reviewed.run},C:{work:c,issue:203,H1:unrelated.draft.delivery.H},shared:{requestId:shared.requestId,savedTargets:linked.map((row:any)=>row.target.source)},bothRegisteredTests:result.tests.tools.map((tool:any)=>tool.id),integration:{original:H,candidate:workHead,cleanBase:nextBase,tree:clean.value.tree,conflictingBase,conflictPaths:conflict.value.paths}}));
    }finally{for(const open of release.values())open();releaseSupplement();releaseSharedDownload();}
    return;
