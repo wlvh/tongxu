@@ -4370,7 +4370,6 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const {formalFixture}=await import('../w5/formal-round-fixture.js');
      const {QueueFormalRoundHost}=await import('../../src/formal-review-host.js');
      const {sourceFixture}=await import('../events/source-fixture.js');
-     const {sourceTick}=await import('../../src/event-tick.js');
      const {readEventSource}=await import('../../src/event-source.js');
      const formal=await formalFixture(t,'confirmed',false,false,{workspace:currentC.plan.workspace,H:beforeC,B:H,issue:receiptC.draft.issue});
      // The formal fixture shares this test with several real Docker commands.
@@ -4434,6 +4433,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(started.status,200,JSON.stringify(started.value));
      const repairOperation=started.value.operation;
      const formalReport=(operation:string)=>get('/api/formal-review-report/'+formal.entry.id+'/'+operation);
+     const reviewRecords=formal.q.formalReviews();
+     const terminalReview=async(operation:string,phase:string)=>{
+       await until(async()=>reviewRecords.state(operation),state=>!!state.terminal&&!state.holdsTarget||state.phase==='waiting');
+       const report=await formalReport(operation);
+       assert.equal(report.status,200,JSON.stringify(report.value));
+       assert.equal(report.value.phase,phase,JSON.stringify(report.value.detail));
+       assert.equal(report.value.controllerActive,false);
+       return report.value;
+     };
      const joined={conversationId:currentCWork.draft.conversationId,requestId:randomUUID(),targets:[lateTarget,target],text:lateText};
      let joinedMember='',downloadMember='',enteredDownload=()=>{},resumeDownload=()=>{};
      const downloadWriting=new Promise<void>(resolve=>{enteredDownload=resolve;});
@@ -4463,7 +4471,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      });
      assert.equal((await post(formalRoute+'/start',{operation:repairOperation})).status,202);
      try{
-       await Promise.race([enteredFix,until(()=>formalReport(repairOperation),r=>!r.value.controllerActive).then(()=>assert.fail('formal repair did not reach its original inbox'))]);
+       await Promise.race([enteredFix,until(async()=>reviewRecords.state(repairOperation),state=>!!state.terminal||state.phase==='waiting')
+         .then(()=>assert.fail('formal repair did not reach its original inbox'))]);
        assert.equal((await post('/api/project-secretary/supplement',joined)).status,202);
        const members=(await joinedRows()).filter((row:any)=>row.originalRequestId===joined.requestId);
        assert.equal(members.length,2);
@@ -4477,7 +4486,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        assert.equal((await post('/api/project-secretary/continue-supplements',{target})).status,202);
        await Promise.race([downloadWriting,until(()=>joinedRow(downloadMember),row=>row?.original?.successful===true).then(()=>assert.fail('download work completed before the formal repair checkpoint'))]);
      }finally{resumeFix();pauseFirstFix.mock.restore();}
-     const firstRepair=(await until(()=>formalReport(repairOperation),r=>!r.value.controllerActive&&r.value.phase==='awaiting_publication')).value.result.fix;
+     const firstRepair=(await terminalReview(repairOperation,'awaiting_publication')).result.fix;
      assert.equal(firstRepair.H0,beforeC);assert.notEqual(firstRepair.H1,beforeC);assert.equal(firstRepair.tested.passed,true);
      const assertRepairTests=(fix:any)=>{
        const work=fix.reviewFixRecord.projectWorkVerification;
@@ -4498,15 +4507,25 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const fixedDownload=await until(()=>joinedRow(downloadMember),row=>!!row?.original?.coveringCandidate);
      assert.equal(fixedDownload.originalRequestId,joined.requestId);
      assert.equal(fixedDownload.original.adopted,true);
-     const remote=await sourceFixture(t,'fixture/reception');
-     formal.q.events().configure(Buffer.from(canonical(remote.profile)));
+     const remote=await sourceFixture(t,'fixture/reception',process.env.TONGXU_TEST_PRESERVE_ORIGINALS==='1');
+     // Long real-Docker rounds use a fixture source interval comparable to an
+     // installed source. Each simulated publication still polls its exact head.
+     remote.profile.pollIntervalMs=180000;
+     const events=formal.q.events();
+     events.configure(Buffer.from(canonical(remote.profile)));
      const publishRepair=async(fix:any)=>{
        await remote.change({H:fix.H1,B:H,target:formal.live.candidate.target,body:fix.proposedPRBody});
        await git(formal.entry.objects,['fetch','--no-tags',fix.workspace,fix.H1]);
        await formal.packet({H:fix.H1,B:H,sourceAt:new Date().toISOString(),executionAt:new Date().toISOString()});
-       await sourceTick(formal.store);
+       const pr=formal.live.candidate.pr,directory=join(formal.store,'source-poll-'+pr+'-'+randomUUID());
+       const poll=events.beginPoll(pr,directory,true);
+       assert.equal(poll.started,true);
+       if(!poll.started)throw new Error('fixture_pr_poll_not_started');
+       const observation=await readEventSource(remote.profile,pr,directory,poll.knownPublished);
+       assert.equal(events.observe(pr,poll.sequence,observation).complete,true);
+       events.reconcilePackets();
        formal.live.candidate.H=fix.H1;
-       formal.live.observation=await readEventSource(remote.profile,formal.live.candidate.pr,join(remote.root,'ordinary-joined-'+fix.H1));
+       formal.live.observation=observation;
        const advance=FormalReviewControls.prototype.advance;
        const overlap=publishedRecovery==='first-input'?t.mock.method(FormalReviewControls.prototype,'advance',function(this:FormalReviewControls,explicit=true,id?:string){
          if(!explicit||!id)return advance.call(this,explicit,id);
@@ -4517,16 +4536,21 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          assert.equal(check.status,200,JSON.stringify(check.value));
        }finally{overlap?.mock.restore();}
      };
-     const formalSuccessor=async(operation:string)=>(await get('/api/formal-review')).value.entries[0]?.requests.find((review:any)=>review.previousOperation===operation);
+     const formalSuccessor=async(operation:string,phase:string)=>{
+       const successor=await until(async()=>reviewRecords.latestEntryOperation(formal.entry.id),id=>!!id&&id!==operation);
+       assert.ok(successor);
+       assert.equal(reviewRecords.state(successor).request.previousOperation,operation);
+       return terminalReview(successor,phase);
+     };
      await publishRepair(firstRepair);
-     const intermediate=await until(()=>formalSuccessor(repairOperation),review=>review?.phase==='awaiting_publication'&&!review.controllerActive);
-     const repair=(await formalReport(intermediate.operation)).value.result.fix;
+     const intermediate=await formalSuccessor(repairOperation,'awaiting_publication');
+     const repair=intermediate.result.fix;
      assert.equal(repair.H0,firstRepair.H1);assert.notEqual(repair.H1,firstRepair.H1);assert.equal(repair.tested.passed,true);
      assertRepairTests(repair);
      assert.notEqual(firstRepair.sessionId,repair.sessionId);
      await publishRepair(repair);
-     const reviewedRepair=await until(()=>formalSuccessor(intermediate.operation),review=>review?.phase==='pass'&&!review.controllerActive);
-     const currentProof=(await formalReport(reviewedRepair.operation)).value.material.sourceEvidence.projectWorkTests;
+     const reviewedRepair=await formalSuccessor(intermediate.operation,'pass');
+     const currentProof=reviewedRepair.material.sourceEvidence.projectWorkTests;
      assert.equal(currentProof.candidate,repair.H1);
      assert.equal(currentProof.binding.testPlanSha256,registeredWork.testPlanSha256);
      const fresh={conversationId:joined.conversationId,requestId:randomUUID(),target:lateTarget,text:'Fresh supplement after both repairs.'};
