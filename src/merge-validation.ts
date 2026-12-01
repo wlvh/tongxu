@@ -13,11 +13,14 @@ const validations=new WeakSet<object>();
 /** A matching tree can reuse the original comparison only while its actual
  * verification definition, runtime and observed behavior still match. */
 export function mergeVerificationIdentity(report:Row,read:(sha256:string)=>Buffer){
-  return hash(canonical({plan:report.planHash,dependencies:report.dependencyHash,runtime:report.toolVersions,
-    tools:report.stages.at(-1).tools.map((tool:Row)=>{
+  const tools=report.stages.at(-1).tools as Row[],docker=report.schemaVersion===2&&tools.length&&tools.every(tool=>tool.sandbox);
+  const runtime=docker?Object.fromEntries(Object.entries(report.toolVersions??{}).filter(([key])=>key.startsWith('runner_'))):report.toolVersions;
+  return hash(canonical({plan:report.planHash,dependencies:report.dependencyHash,runtime,
+    tools:tools.map(tool=>{
       const connection=tool.sandbox&&JSON.parse(read(tool.sandbox.sha256).toString()).connection;
-      return {id:tool.id,argv:tool.argv,status:tool.status,exit:tool.exitCode,stdout:tool.stdout?.sha256,stderr:tool.stderr?.sha256,
-        samples:tool.sampleSet,environment:connection&&{image:connection.imageId??connection.config.image,engine:connection.engineId,
+      return {id:tool.id,argv:tool.argv,status:tool.status,exit:tool.exitCode,
+        ...(tool.sampleSet?{samples:tool.sampleSet}:{stdout:tool.stdout?.sha256,stderr:tool.stderr?.sha256}),
+        environment:connection&&{image:connection.imageId??connection.config.image,engine:connection.engineId,
           server:connection.serverVersion,config:connection.config}};
     })}));
 }
