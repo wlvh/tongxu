@@ -700,7 +700,14 @@ test('ordinary project reception isolates an offline same-repository PR by its e
         {...entries[0],id:'second-review-source',source:other.id}]});
       await writeFile(path,bytes);formalReview={path,sha256:hash(bytes)};
     }
-    await writeFile(plan,canonical({...definition,formalReview,githubProjects:true,
+    let receptionControls=definition.receptionControls;
+    if(mode==='other-pr'){
+      const path=join(f.root,'reception-with-offline.json'),catalog=JSON.parse(await readFile(receptionControls.path,'utf8'));
+      const bytes=canonical({...catalog,entries:[...catalog.entries,{...catalog.entries[0],id:'offline-receiver',source:other.id,
+        template:{path:join(other.store,'unavailable-receive.json'),sha256:'a'.repeat(64)}}]});
+      await writeFile(path,bytes);receptionControls={path,sha256:hash(bytes)};
+    }
+    await writeFile(plan,canonical({...definition,formalReview,receptionControls,githubProjects:true,
       ...(mode==='other-pr'?{eventPolling:[{source:other.id,profileSha256:'a'.repeat(64),maxTicks:1}]}:{}),
       sources:[mode==='selected-unavailable'?{...source,store:join(f.root,'selected-offline'),
       formalPR:{repository:candidate.repository,pr:candidate.pr}}:source,other]}));
@@ -716,6 +723,9 @@ test('ordinary project reception isolates an offline same-repository PR by its e
       assert.equal(check.status,mode==='other-pr'?200:503,JSON.stringify({mode,checked}));
       if(mode==='other-pr'){
         assert.equal(checked.newModelInputs,0);
+        const offline=await fetch(url.origin+'/api/reception/offline-receiver/check',{method:'POST',headers,body:'{}'});
+        assert.equal(offline.status,503);
+        assert.equal((await offline.json() as any).error,'workbench_project_sources_unknown');
         const start=await post('start',{expectedPacket});assert.equal(start.status,202,await start.text());
         for(let i=0;;i++){
           const state=await (await fetch(url.origin+'/api/state',{headers})).json() as any;

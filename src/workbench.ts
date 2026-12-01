@@ -256,7 +256,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       scope&&p.projectWork?async (binding,readTest,supplement)=>(await openProjectWork()).checkFormalCombination(scope,binding,readTest,supplement):undefined,
       scope&&p.projectWork?async (...args)=>(await openProjectWork()).recoverFormalCombination(scope,...args):undefined,p.projectWork):null;
     const receptions=plan.receptionControls?await ReceptionControls.load(plan.receptionControls.path,plan.receptionControls.sha256,p.sources,selectedSources,readPreferences,formal??undefined,
-      verify,()=>{if(scope)github!.assertSelection(scope);},project):null;
+      verify,()=>{if(scope)github!.assertSelection(scope);},project,contactContext?.unavailableSources):null;
     return {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions};
   };
   type Local=Awaited<ReturnType<typeof loadLocal>>;

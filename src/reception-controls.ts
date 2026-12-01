@@ -21,8 +21,15 @@ type Row=Record<string,any>;
 type Source={id:string;store:string;item:string};
 type ReceiverSettings={template:{path:string;sha256:string};authorization:string;budgets:Array<{ledgerId:string;resourceRef:string;unit:string;quantity:number}>};
 type Entry={id:string;source:string;compositionReview?:CompositionReviewProfile}&Partial<ReceiverSettings>;
-type SelectedEntry={entry:Entry;source:Source;receiver?:{settings:ReceiverSettings;plan:ReceiverPlan}};
+type SelectedEntry={entry:Entry;source:Source;receiver?:{settings:ReceiverSettings;plan?:ReceiverPlan}};
 type FormalControls=Pick<FormalReviewControls,'hasConfiguredDualReview'|'deliveryWorkCheckpoint'>;
+async function receiverTemplate(ref:ReceiverSettings['template'],source:Source){
+  const bytes=await regular(ref.path);
+  if(hash(bytes)!==ref.sha256)throw new Error('reception_control_template_binding_invalid');
+  const plan=parseReceiverPlan(bytes);
+  if(plan.store!==source.store||plan.item!==source.item||plan.governance)throw new Error('reception_control_template_binding_invalid');
+  return plan;
+}
 
 /** The source checker still never dispatches a model. This one explicit
  * registered action prepares an exact current packet for the existing governed
@@ -38,7 +45,7 @@ export class ReceptionControls{
     return p.entries as Entry[];
   }
   static async load(path:string,sha256:string,sources:Source[],selected?:ReadonlySet<string>,readPreferences?:()=>AIPreferenceSnapshot,formal?:FormalControls,
-    verify:()=>Promise<void>=async()=>{},assertSelection:()=>void=()=>{},project?:FormalWorkbenchProject){
+    verify:()=>Promise<void>=async()=>{},assertSelection:()=>void=()=>{},project?:FormalWorkbenchProject,unavailable?:ReadonlySet<string>){
     const entries=[];
     for(const e of await this.catalog(path,sha256)){
       const receiverKeys=['template','authorization','budgets'],hasReceiver=e&&receiverKeys.some(k=>Object.hasOwn(e,k));
@@ -52,8 +59,8 @@ export class ReceptionControls{
       if(selected&&!selected.has(e.source))continue;
       const source=sources.find(s=>s.id===e.source)!,control:SelectedEntry={entry:e,source};
       if(hasReceiver){
-        const {template,authorization,budgets}=e as ReceiverSettings,bytes=await regular(template.path),plan=parseReceiverPlan(bytes);
-        if(hash(bytes)!==template.sha256||plan.store!==source.store||plan.item!==source.item||plan.governance)throw new Error('reception_control_template_binding_invalid');
+        const {template,authorization,budgets}=e as ReceiverSettings;
+        const plan=unavailable?.has(source.id)?undefined:await receiverTemplate(template,source);
         control.receiver={settings:{template,authorization,budgets},plan};
       }
       if(e.compositionReview!==undefined)validateCompositionReviewProfile(source,e.compositionReview);
@@ -81,7 +88,8 @@ export class ReceptionControls{
     try{const snapshot=await QueueStore.observe(f.source.store,[f.source.item]),item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item)throw new Error('reception_source_not_found');
       const operation=snapshot.operations.filter((o:Row)=>o.item===f.source.item&&o.packet===item.currentPacket).at(-1),receiver=operation?.result?.receiver;
       const review=f.entry.compositionReview&&(item.summary.composition||item.summary.actualMerge)?await this.reviewState(f.source,f.entry.id,item.currentPacket):undefined;
-      return {id:f.entry.id,source:f.source.id,available:true,investmentStopped:snapshot.controls.some((c:Row)=>c.scope===item.context.scope.id&&c.kind==='investment'&&c.stopped),executionKind:f.receiver?.plan.executionKind,packet:item.currentPacket,candidate:item.candidate,eventSource:item.eventSource,phase:receiver?.phase??'not_started',operation:operation?.id??null,currentMaterialMatches:receiver?.currentMaterialMatches??null,verdict:receiver?.judgment?.verdict??null,controllerActive:this.active.has(f.entry.id),problem:this.problems.get(f.entry.id)??null,...(f.receiver?{}:{receiverEnabled:false}),...(review?{review}:{})};
+      const template=f.receiver&&(f.receiver.plan??=await receiverTemplate(f.receiver.settings.template,f.source));
+      return {id:f.entry.id,source:f.source.id,available:true,investmentStopped:snapshot.controls.some((c:Row)=>c.scope===item.context.scope.id&&c.kind==='investment'&&c.stopped),executionKind:template?.executionKind,packet:item.currentPacket,candidate:item.candidate,eventSource:item.eventSource,phase:receiver?.phase??'not_started',operation:operation?.id??null,currentMaterialMatches:receiver?.currentMaterialMatches??null,verdict:receiver?.judgment?.verdict??null,controllerActive:this.active.has(f.entry.id),problem:this.problems.get(f.entry.id)??null,...(f.receiver?{}:{receiverEnabled:false}),...(review?{review}:{})};
     }catch(error){return {id:f.entry.id,source:f.source.id,available:false,problem:error instanceof Error?error.message:'reception_unavailable',controllerActive:this.active.has(f.entry.id),...(f.receiver?{}:{receiverEnabled:false})};}
   }));}
   private async reviewState(source:Source,id:string,packet:number){
@@ -143,7 +151,7 @@ export class ReceptionControls{
   private async execute(id:string,expectedPacket:number){
     const f=this.selected(id);await this.fixed();
     if(!f.receiver)throw new Error('reception_not_configured');
-    const {plan:template,settings:{authorization,budgets}}=f.receiver;
+    const {authorization,budgets}=f.receiver.settings,template=f.receiver.plan??=await receiverTemplate(f.receiver.settings.template,f.source);
     const q=await QueueStore.open(f.source.store);try{
       let snapshot=q.status(),item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
       const original=snapshot.operations.find((o:Row)=>o.item===f.source.item&&o.packet===expectedPacket);
