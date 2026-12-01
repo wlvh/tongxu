@@ -63,10 +63,10 @@ export class ReceptionControls{
     return new ReceptionControls(path,sha256,entries,verify,assertSelection,project,readPreferences,formal);
   }
   static async namedSource<T extends Source>(path:string,sha256:string,sources:T[],id:string){
-    const entries=(await this.catalog(path,sha256)).filter(e=>e?.id===id),entry=entries[0];
+    const catalog=await this.catalog(path,sha256),entries=catalog.filter(e=>e?.id===id),entry=entries[0];
     const source=entry&&sources.find(s=>s.id===entry.source);
     if(entries.length!==1||!entry||!source)throw new Error('reception_source_not_selected');
-    return {entry,source};
+    return {entry,source,receivers:new Set(catalog.filter(row=>row?.template).map(row=>row.source))};
   }
   static async stopOriginal(path:string,sha256:string,sources:Source[],id:string,body:Row,
     project?:Pick<FormalWorkbenchProject,'account'|'repository'>,legacyProject?:FormalWorkbenchProject){

@@ -312,7 +312,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   const checkReceptionScope=async(context:Awaited<ReturnType<typeof projectPlan>>,id:string)=>{
     const catalog=p.receptionControls;
     if(!catalog)throw new Error('reception_not_configured');
-    const {source:selected}=await ReceptionControls.namedSource(catalog.path,catalog.sha256,p.sources,id);
+    const {source:selected,receivers}=await ReceptionControls.namedSource(catalog.path,catalog.sha256,p.sources,id);
     if(context.unavailableSources.has(selected.id))throw new Error('workbench_project_sources_unknown');
     if(!context.allowed.has(selected.id))throw new Error('reception_source_not_selected');
     const observe=async(source:typeof selected)=>{
@@ -338,9 +338,14 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         return null;
       });
       if(observed?.individual&&observed.anchor&&matches([observed.anchor])){
-        const key=canonical([observed.anchor.repository.toLowerCase(),observed.anchor.pr]),originals=exact.get(key)??new Set<string>();
-        originals.add(canonical([store,item]));exact.set(key,originals);
-        if(originals.size>1)throw new Error('formal_delivery_source_ambiguous');
+        // One formal-review source and a separate receiver can legitimately
+        // share the same packet identity. Competing originals in either role
+        // still need resolution.
+        for(const role of [...(formalSources.has(id)?['formal']:[]),...(receivers.has(id)?['receiver']:[])]){
+          const key=canonical([observed.anchor.repository.toLowerCase(),observed.anchor.pr,role]),originals=exact.get(key)??new Set<string>();
+          originals.add(canonical([store,item]));exact.set(key,originals);
+          if(originals.size>1)throw new Error('formal_delivery_source_ambiguous');
+        }
       }
     }
   };

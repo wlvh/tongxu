@@ -692,7 +692,15 @@ test('ordinary project reception isolates an offline same-repository PR by its e
     const other=mode==='possible-match'?fixtureSource:mode==='two-readable'?{...fixtureSource,store:duplicate.store,item:duplicate.item}:
       {...fixtureSource,formalPR:{repository:candidate.repository,pr:mode==='same-pr'?candidate.pr:candidate.pr+1}};
     const source=definition.sources[0]!;
-    await writeFile(plan,canonical({...definition,githubProjects:true,sources:[mode==='selected-unavailable'?{...source,store:join(f.root,'selected-offline'),
+    let formalReview=definition.formalReview;
+    if(mode==='two-readable'){
+      const path=join(f.root,'overlapping-formal-catalog.json');
+      const entries=JSON.parse(await readFile(definition.formalReview.path,'utf8')).entries;
+      const bytes=canonical({schemaVersion:1,kind:'tongxu-formal-review-catalog',entries:[...entries,
+        {...entries[0],id:'second-review-source',source:other.id}]});
+      await writeFile(path,bytes);formalReview={path,sha256:hash(bytes)};
+    }
+    await writeFile(plan,canonical({...definition,formalReview,githubProjects:true,sources:[mode==='selected-unavailable'?{...source,store:join(f.root,'selected-offline'),
       formalPR:{repository:candidate.repository,pr:candidate.pr}}:source,other]}));
     const app=await startWorkbench(plan,undefined,{githubReader:async()=>({query:async op=>({status:200,headers:{},provenance:'local fixture',
       body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository}})})})});
