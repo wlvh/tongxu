@@ -700,7 +700,9 @@ test('ordinary project reception isolates an offline same-repository PR by its e
         {...entries[0],id:'second-review-source',source:other.id}]});
       await writeFile(path,bytes);formalReview={path,sha256:hash(bytes)};
     }
-    await writeFile(plan,canonical({...definition,formalReview,githubProjects:true,sources:[mode==='selected-unavailable'?{...source,store:join(f.root,'selected-offline'),
+    await writeFile(plan,canonical({...definition,formalReview,githubProjects:true,
+      ...(mode==='other-pr'?{eventPolling:[{source:other.id,profileSha256:'a'.repeat(64),maxTicks:1}]}:{}),
+      sources:[mode==='selected-unavailable'?{...source,store:join(f.root,'selected-offline'),
       formalPR:{repository:candidate.repository,pr:candidate.pr}}:source,other]}));
     const app=await startWorkbench(plan,undefined,{githubReader:async()=>({query:async op=>({status:200,headers:{},provenance:'local fixture',
       body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository}})})})});

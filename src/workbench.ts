@@ -217,7 +217,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   const ai=p.aiSettings?await AISettings.open(p.aiSettings,dependencies?.aiProbe,p.projectSecretary?.codexExecutable,dependencies?.workflowPackage):null;
   let closing=false,host='';
   const workOwner=new ProjectWorkOwner(()=>host,dependencies?.ownerWindowOpen);
-  type ContactContext={sources:WorkbenchPlan['sources'];originalImplementation?:OriginalImplementationContactHost;scope?:ReturnType<GitHubProjects['selection']>};
+  type ContactContext={sources:WorkbenchPlan['sources'];originalImplementation?:OriginalImplementationContactHost;scope?:ReturnType<GitHubProjects['selection']>;unavailableSources?:ReadonlySet<string>};
   const loadLocal=async(plan:WorkbenchPlan,selectedSources?:ReadonlySet<string>,verify:()=>Promise<void>=async()=>{},project?:FormalWorkbenchProject,readPreferences?:()=>AIPreferenceSnapshot,contactContext?:ContactContext)=>{
     // Catalogue hashes still cover the original complete files. Only entries
     // belonging to this project's original sources load templates or controls.
@@ -229,7 +229,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     const organization=plan.organization?await OrganizationControls.load(plan.organization.path,plan.organization.sha256,p.sources,selectedSources):null;
     const overall=plan.overallReviews?await OverallControls.load(plan.overallReviews,plan.sources,plan.ownerControls??[]):null;
     const queueActions=plan.eventControls?await QueueEventControls.load(plan.eventControls.path,plan.eventControls.sha256,p.sources,undefined,undefined,selectedSources):null;
-    const polling=plan.eventPolling?await SourceTickLoop.load(plan.eventPolling,plan.sources):null;
+    const polling=plan.eventPolling?await SourceTickLoop.load(plan.eventPolling,plan.sources,contactContext?.unavailableSources):null;
     const secretary=plan.secretary?await SecretaryControls.load(plan.secretary.path,plan.secretary.sha256,p.sources,selectedSources):null;
     const returns=plan.returnControls?await ReturnControls.load(plan.returnControls.path,plan.returnControls.sha256,p.sources,selectedSources):null;
     const scope=contactContext?.scope;
@@ -1010,7 +1010,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(receptionRoute)await checkReceptionScope(context,receptionAction[1]!);
       else if(req.method!=='GET'&&((formalRoute?context?.formalSourcesUnknown:context?.selectedSourcesUnknown)||deferred))throw new Error('workbench_project_sources_unknown');
       const localPlan:WorkbenchPlan={...plan,sources:plan.sources.filter(source=>p.sources.some(original=>original.id===source.id))};
-      const {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions}=await openLocal(localPlan,selection?'project:'+selection.repository.id:'legacy',context?.allowed,!!receptionRoute||!deferred,selection?()=>verifyProject(selection):async()=>{},selection?{account:selection.account.id,repository:selection.repository.id,fullName:selection.repository.fullName}:undefined,ai&&selection?()=>ai.snapshot(selection):undefined,{sources:plan.sources,scope:selection??undefined,...(selection&&(p.issueImplementation||p.projectWork)?{originalImplementation:{
+      const {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions}=await openLocal(localPlan,selection?'project:'+selection.repository.id:'legacy',context?.allowed,!!receptionRoute||!deferred,selection?()=>verifyProject(selection):async()=>{},selection?{account:selection.account.id,repository:selection.repository.id,fullName:selection.repository.fullName}:undefined,ai&&selection?()=>ai.snapshot(selection):undefined,{sources:plan.sources,scope:selection??undefined,unavailableSources:context?.unavailableSources,...(selection&&(p.issueImplementation||p.projectWork)?{originalImplementation:{
         target:async(store,target)=>(await openImplementation(selection)).ownerFeedbackTarget(store,target),
         proof:async(store,target)=>(await openImplementation(selection)).ownerFeedbackProof(store,target)
       }}:{})});
