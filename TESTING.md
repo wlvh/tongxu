@@ -51,6 +51,10 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 `tests/w7/ai-settings.test.ts` 和 `tests/w7/ai-settings-ui.test.ts` 核工作流源包暂缺、已固定观察尚未登记结果时的冷开、同一请求取回以及显式另查。首次采用比较里核旧宿主准备指令和实际基础提示。后续比较使用两份按摘要登记的实际源包，检查文件原差异、受影响的装配和当前源包不可读时的待核提示。采用测试继续核准确安装、原合并、跨库写锁及项目身份。上游、本人授权和模型使用协议夹具。
 
+工作流预检还使用摘要正确但缺少 Issue 验收计划指令的候选源包，检查原版本比较仍可读，启用被拒绝。合后补验证据在 `tests/merge/formal-admission.test.ts` 从实际 Git 两父提交的末树、登记 Docker 测试、准确双审和独立接收走到原合并结清。该文件也核同仓无关来源离线时的接收、两席已返和分页回合结束后的原操作结清。正式角色和远端使用明确的本地协议夹具。
+
+`tests/project-repair/integration.test.ts` 从普通秘书 HTTP 入口核忙时保存原话、冷打开关联两个原工作及保留原收件。旧共同收件的环境补审覆盖已结清、仅登记、确证未发和已返回返工的原记录。普通实现、补充和 `tests/w7/formal-workbench.test.ts` 的正式修复分别读取两枚本地镜像，用临时标签验证 Docker 最终实际使用的镜像。配置由 `TONGXU_TEST_DOCKER_CONFIG` 和 `TONGXU_TEST_COMPOSITION_ALTERNATE_IMAGE` 提供，临时标签可回收，原源包和镜像无需改动。
+
 `tests/coordination/receiver-currentness.test.ts` 复用原接收与消息 fixture，覆盖同一上游H的证据失效、登记未消费/已消费、旧式和命名阶段消费预备未发、runtime启动后的最后输入门、初次调查携历史未来产物、已发后的完整回复与原run零新增恢复，以及报告SHA不变时的声明依赖传播。断言实际协议输入数量、原产物与消费出处、历史全文和独立A3。Git、SQLite、CLI及子进程真实执行，验证材料和模型为明确协议样例。
 
 `tests/integration/conditional-report-revisions.test.ts` 复用同一 integration/message fixture，验证正常 CLI 中 R1→R2→R3 的报告自身固定输入、新完整回复与原 output 版本、已消费旧报告的下游有限接续，以及旧准备未发的配额等待。分别核显式允许刷新后首次实际输入收到新报告、未允许刷新时具体等待、正常 ownerFeedback callback 发布新版本、历史全文、重复零新增与原三批接收限制。`receiver-currentness` 还核 `refreshUnsent` 下已发原 run 的源失效恢复、完整回复在源失效时不发布新报告，以及无关变化不替换独立未发选择。模型与外部服务为协议样例，Git/SQLite/CLI/子进程和所需 Docker 隔离真实执行。
