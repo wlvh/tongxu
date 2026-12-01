@@ -129,6 +129,28 @@ function readPackage(root:string,revision:string,packageSha256:string){
 }
 
 export type CodingWorkflowPrompt=ReturnType<Awaited<ReturnType<typeof readCodingWorkflowSource>>['prompt']>;
+type CodingWorkflowPackage=Awaited<ReturnType<typeof readCodingWorkflowSource>>;
+
+export function issueAcceptancePlanPrompt(source:CodingWorkflowPackage){
+  const {entrypointSource:readme}=source;
+  const matches=[...readme.text.matchAll(/\*\*另一个 LLM 对话制定用户视角验收计划[^\n]*\n\n *```text\n([\s\S]*?)\n *```/g)];
+  const plan=matches.length===1?matches[0]![1]!.split('\n').map(line=>line.trim()).join('\n'):'';
+  if(!plan.trim())throw new Error('coding_workflow_acceptance_plan_prompt_missing');
+  return {plan,readmeSha256:readme.sha256};
+}
+
+/** Validate the entrances this host actually assembles before offering adoption. */
+export function assertCodingWorkflowControls(source:CodingWorkflowPackage){
+  issueAcceptancePlanPrompt(source);
+  for(const use of uses){
+    const role=source.manifest.find(role=>role.use===use),prompt=source.prompt(use);
+    if(prompt.use!==use||prompt.revision!==source.identity.revision||prompt.executionContract!==executionContract||
+       prompt.packageSha256!==source.identity.packageSha256||!prompt.system.trim()||hash(prompt.system)!==prompt.sha256||
+       canonical(role?.promptPaths)!==canonical(prompt.parts.map(part=>part.path))||prompt.parts.some(part=>
+          source.source(part.path)?.sha256!==part.sha256||hash(part.text)!==part.sha256))
+      throw new Error('coding_workflow_control_source_invalid');
+  }
+}
 
 // This role is also checked synchronously inside the queue transaction.
 export function inspectIntegrationAcceptance(value:CodingWorkflowPrompt){

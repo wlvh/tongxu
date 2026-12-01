@@ -1,6 +1,6 @@
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
-import {readCodingWorkflowRevision} from './coding-workflow-source.js';
+import {issueAcceptancePlanPrompt,readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {BoundedCodexSession,projectIssueDraftSchema,deliveryExplanationSchema,deliveryExplanationOutputSchema,readRepairSession} from './repair-native.js';
 import {exists,regular} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
@@ -11,10 +11,7 @@ type Draft={requestId:string;repository:string;head:string;goal:string};
 const candidate=(d:Draft)=>({kind:'local-git' as const,repository:'local/project-issue-draft',pr:null,H:d.head,B:d.head,target:'issue-draft'});
 async function sourceParts(revision:string){
   const source=await readCodingWorkflowRevision(revision),author=source.prompt('issue_author');
-  const readme=source.entrypointSource;
-  const plan=readme.text.match(/\*\*另一个 LLM 对话制定用户视角验收计划[^\n]*\n\n *```text\n([\s\S]*?)\n *```/)?.[1]?.split('\n').map(line=>line.trim()).join('\n');
-  if(!plan)throw new Error('coding_workflow_acceptance_plan_prompt_missing');
-  return {author,plan,readmeSha256:readme.sha256};
+  return {author,...issueAcceptancePlanPrompt(source)};
 }
 type Manifest={draft:Draft;workflow:Awaited<ReturnType<typeof sourceParts>>;acceptanceCandidateInInput?:true};
 

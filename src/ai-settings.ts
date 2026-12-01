@@ -14,7 +14,7 @@ import {selectExternalExecutable} from './external-executable.js';
 import {externalExecutableFamily} from './external-executable.js';
 import type {MessageParticipant} from './message-contract.js';
 import {assembleRolePrompt, upstreamRevision} from './role-prompts.js';
-import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowUpstream} from './coding-workflow-source.js';
+import {assertCodingWorkflowControls,firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowUpstream} from './coding-workflow-source.js';
 import {compareCodingWorkflow} from './coding-workflow-comparison.js';
 
 export const aiRoles=[
@@ -162,7 +162,7 @@ export class AISettings{
       return saved;
     };
     const original=current();
-    if(original&&(original.packageSha256||original.reason==='coding_workflow_first_revision_not_merged'))return original;
+    if(original&&(original.packageSha256&&typeof original.compatible==='boolean'||original.reason==='coding_workflow_first_revision_not_merged'))return original;
     const scopeId=scopeKey(scope);
     const observation=()=>{
       const row=this.db.prepare('SELECT body FROM workflow_observations WHERE scope=? AND request=?').get(scopeId,b.requestId);
@@ -181,22 +181,24 @@ export class AISettings{
     }
     const selected=b.mode==='first-adoption'?firstCodingWorkflowRevision:observed.main;
     if(original&&original.selectedRevision!==selected)throw new Error('coding_workflow_request_changed');
-    let packageSha256:string|null=null,reason:string;
+    let packageSha256:string|null=null,compatible=false,reason:string;
     if(b.mode==='first-adoption'&&!observed.firstMerged)reason='coding_workflow_first_revision_not_merged';
     else try{
-      const {identity}=await this.workflowPackage(selected);
-      if(identity.revision!==selected||!isAuthorityDigest(identity.packageSha256))throw new Error('coding_workflow_checked_candidate_required');
-      packageSha256=identity.packageSha256;reason='coding_workflow_controls_pending';
+      const selectedPackage=await this.workflowPackage(selected),{identity}=selectedPackage;
+      if(identity.revision!==selected||!isAuthorityDigest(identity.packageSha256)||original?.packageSha256&&original.packageSha256!==identity.packageSha256)
+        throw new Error('coding_workflow_checked_candidate_required');
+      packageSha256=identity.packageSha256;
+      assertCodingWorkflowControls(selectedPackage);compatible=true;reason='coding_workflow_controls_pending';
     }catch(error){reason=error instanceof Error?error.message:'coding_workflow_source_unavailable';}
     await verify();
     const record={requestId:b.requestId,mode:b.mode,selectedRevision:selected,observedMain:observed.main,
-      observedAt:observed.observedAt,packageSha256,reason,activeRevision:this.workflowRevision(scope),activated:false,modelInputs:0};
+      observedAt:observed.observedAt,packageSha256,compatible,reason,activeRevision:this.workflowRevision(scope),activated:false,modelInputs:0};
     this.db.prepare('INSERT OR IGNORE INTO workflow_checks(scope,request,body) VALUES (?,?,?)').run(scopeKey(scope),b.requestId,canonical(record));
     const saved=current();
-    if(!saved.packageSha256&&packageSha256&&saved.selectedRevision===selected&&saved.observedMain===observed.main&&
+    if((!saved.packageSha256||saved.compatible===undefined&&saved.packageSha256===packageSha256)&&packageSha256&&saved.selectedRevision===selected&&saved.observedMain===observed.main&&
        saved.observedAt===observed.observedAt&&saved.reason!=='coding_workflow_first_revision_not_merged'){
       this.db.prepare('UPDATE workflow_checks SET body=? WHERE scope=? AND request=? AND body=?')
-        .run(canonical({...saved,packageSha256,reason,initialCheck:saved}),scopeId,b.requestId,canonical(saved));
+        .run(canonical({...saved,packageSha256,compatible,reason,initialCheck:saved}),scopeId,b.requestId,canonical(saved));
     }
     return current();
   }
@@ -212,11 +214,12 @@ export class AISettings{
       throw new Error('coding_workflow_request_invalid');
     const check=this.workflowCheck(scope,b.checkRequestId);
     if(!check||check.selectedRevision!==b.revision||!check.packageSha256)throw new Error('coding_workflow_checked_candidate_required');
-    const {identity}=await this.workflowPackage(b.revision);
+    const selected=await this.workflowPackage(b.revision),{identity}=selected;
     if(identity.revision!==b.revision||check.packageSha256!==identity.packageSha256)
       throw new Error('coding_workflow_checked_candidate_required');
     const original=this.adoptedWorkflow(scope);
     if(original?.revision===b.revision&&original.packageSha256===identity.packageSha256)return original;
+    assertCodingWorkflowControls(selected);
     const priorRevision=original?.revision??upstreamRevision;
     if(check.activeRevision!==priorRevision||
        (priorRevision===upstreamRevision?(check.mode!=='first-adoption'||b.revision!==firstCodingWorkflowRevision):check.mode!=='upstream-main'))
@@ -229,9 +232,10 @@ export class AISettings{
        !/^[a-f0-9]{64}$/.test(evidence.materialSha256)||typeof evidence.testReport!=='string'||!evidence.testReport)
       throw new Error('coding_workflow_activation_evidence_required');
     await verify();
-    const refreshed=(await this.workflowPackage(b.revision)).identity;
+    const refreshedPackage=await this.workflowPackage(b.revision),refreshed=refreshedPackage.identity;
     if(refreshed.revision!==b.revision||refreshed.packageSha256!==identity.packageSha256)
       throw new Error('coding_workflow_checked_candidate_required');
+    assertCodingWorkflowControls(refreshedPackage);
     const adoption={revision:b.revision,previousRevision:priorRevision,packageSha256:identity.packageSha256,
       checkRequestId:b.checkRequestId,evidence,activatedAt:new Date().toISOString()};
     const key=scopeKey(scope);
@@ -286,11 +290,14 @@ export class AISettings{
         comparison=await compareCodingWorkflow(active,loaded);
       }catch(error){comparison=unavailable('active',errorReason(error));}
     }
-    const canAdopt=check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&
+    let compatibility:{ready:boolean;reason?:string};
+    try{assertCodingWorkflowControls(loaded);compatibility={ready:true};}
+    catch(error){compatibility={ready:false,reason:errorReason(error)};}
+    const canAdopt=compatibility.ready&&check?.compatible!==false&&check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&
       check.activeRevision===activeRevision&&identity.revision!==activeRevision&&
       (adopted?check.mode==='upstream-main':check.mode==='first-adoption'&&identity.revision===firstCodingWorkflowRevision);
     const installationEvidence=canAdopt&&proof?await proof(identity.revision,identity.packageSha256).catch(()=>null):null;
-    return {...state,candidate:source,...(use?{assembly:prompt(use)}:{}),...(comparison?{comparison}:{}),...(canAdopt&&proof?{installationEvidence}:{})};
+    return {...state,candidate:source,compatibility,...(use?{assembly:prompt(use)}:{}),...(comparison?{comparison}:{}),...(canAdopt&&proof?{installationEvidence}:{})};
   }
   async scan(scope:AISettingsScope){if(!this.scanning){this.scanning=(async()=>{const entries=await discoverAIEntries(this.config.configured),out:AIProvider[]=[];for(const entry of entries){const directory=join(this.config.root,'discovery',randomUUID());await mkdir(join(this.config.root,'discovery'),{recursive:true,mode:0o700});out.push(await this.probe(entry.tool,entry.path,directory,this.config.disabledMcpServers));}for(const tool of additionalPrograms)if(!entries.some(e=>e.tool===tool))out.push({id:'missing-'+tool,tool,path:'',installed:false,version:null,available:false,reason:'ai_program_not_installed',authentication:'unknown',models:[],observedAt:new Date().toISOString(),capabilities:{readonlyMessages:false,scopedTools:false,ownedControl:false,controlledReports:false,impactReports:false},evidence:''});this.db.prepare('INSERT INTO catalogs(observed,body) VALUES (?,?)').run(new Date().toISOString(),canonical(out));return out;})().finally(()=>{this.scanning=undefined;});}await this.scanning;return this.state(scope);}
   async change(scope:AISettingsScope,body:unknown){

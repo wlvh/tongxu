@@ -40,7 +40,7 @@ async function openAIRolePrompt(role){
   catch(e){if(nonce===reportNonce)$('report-body').textContent='提示词读取未完成：'+aiError(e);}
 }
 const workflowCheckReasons={
-  coding_workflow_controls_pending:'固定版本的源包已验证。',
+  coding_workflow_controls_pending:'固定源包及工作台必需入口已核对。',
   coding_workflow_check_incomplete:'已固定上游观察，尚未完成这次检查。',
   coding_workflow_first_revision_not_merged:'已选的首次采用提交无法证明在上游 main 中。',
   coding_workflow_candidate_package_unavailable:'已固定本次选择的提交，本机尚无对应的兼容源包。',
@@ -53,6 +53,8 @@ const workflowCheckReasons={
   coding_workflow_uses_mismatch:'源索引缺少必要角色或包含未知角色。',
   coding_workflow_use_invalid:'源索引中的角色配置无效。',
   coding_workflow_source_path_invalid:'源索引包含无效文件路径。',
+  coding_workflow_acceptance_plan_prompt_missing:'源包可读，但无法找到唯一可用的 Issue 验收计划指令，暂不能启用。',
+  coding_workflow_control_source_invalid:'源包可读，但宿主所需角色无法从登记来源装配，暂不能启用。',
   coding_workflow_checked_candidate_required:'请先核对本轮要采用的准确提交。',
   coding_workflow_activation_evidence_required:'当前安装还缺准确候选的验证记录或独立双审，启用待完成。',
   coding_workflow_installation_source_unavailable:'可能对应当前安装的原队列暂不可核对，启用待核。',
@@ -113,7 +115,7 @@ async function openCodingWorkflowSource(requestId,error){
   $('report-body').textContent='';$('report-raw').textContent='';$('report-original').hidden=true;$('report-original').open=false;
   showWorkbenchReport();
   try{
-    const {activeRevision,candidate,assembly,check,adopted,installationEvidence,comparison,pendingChecks=[]}=await api(
+    const {activeRevision,candidate,assembly,check,adopted,installationEvidence,comparison,compatibility,pendingChecks=[]}=await api(
       '/api/ai-settings/workflow/engineering_owner'+(requestId?'?checkRequestId='+encodeURIComponent(requestId):''));
     if(nonce!==reportNonce||!$('report-dialog').open)return;
     const {identity,manifest}=candidate??{};
@@ -142,7 +144,9 @@ async function openCodingWorkflowSource(requestId,error){
     }
     $('report-meta').append(...buttons);
     if(error)$('report-meta').append(el('p',error,'github-error'));
-    if(identity&&check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&check.activeRevision===activeRevision&&activeRevision!==identity.revision&&check.mode===(adopted?'upstream-main':'first-adoption')){
+    if(compatibility?.ready===false&&compatibility.reason!==check?.reason)
+      $('report-meta').append(el('p',workflowCheckReasons[compatibility.reason]||compatibility.reason,'github-error'));
+    if(compatibility?.ready!==false&&check?.compatible!==false&&identity&&check?.selectedRevision===identity.revision&&check.packageSha256===identity.packageSha256&&check.activeRevision===activeRevision&&activeRevision!==identity.revision&&check.mode===(adopted?'upstream-main':'first-adoption')){
       const activate=el('button','启用这个固定版本','outline');
       activate.type='button';activate.onclick=()=>activateCodingWorkflow(check,nonce,activate);
       $('report-meta').append(activate);

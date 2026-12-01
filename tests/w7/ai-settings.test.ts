@@ -494,7 +494,7 @@ test('a fixed workflow check can acquire its missing package after main advances
   wrong=false;
   const before=reads.length;
   const completed=await Promise.all([left,right].map(s=>s.checkWorkflow(project,request,verify,observe)));
-  const fixed={...missing,packageSha256:candidate.identity.packageSha256,reason:'coding_workflow_controls_pending',initialCheck:missing};
+  const fixed={...missing,packageSha256:candidate.identity.packageSha256,compatible:true,reason:'coding_workflow_controls_pending',initialCheck:missing};
   assert.deepEqual(completed,[fixed,fixed]);
   assert.deepEqual(reads.slice(before),[X,X]);
   assert.deepEqual(observations,[X]);
@@ -550,6 +550,12 @@ test('normal workflow check pins the first adoption even after upstream main mov
     defaultBranchRef:{name:'main',target:{oid:'c'.repeat(40)}},updated_at:new Date().toISOString()
   };
   const account={id:7,login:'fixture'};
+  const initial=await readCodingWorkflowRevision(),broken='e'.repeat(40),packages=join(root,'packages');
+  await cp(new URL('../../../workflow-candidates/'+firstCodingWorkflowRevision,import.meta.url),join(packages,broken),{recursive:true});
+  const readme=join(packages,broken,initial.entrypoint);
+  await writeFile(readme,(await readFile(readme,'utf8')).replace('另一个 LLM 对话制定用户视角验收计划','已移走原验收计划入口'));
+  const brokenDigest=hash(canonical(await Promise.all(initial.sources.map(async ({path})=>[path,hash(await readFile(join(packages,broken,path)))]))));
+  await writeFile(join(packages,'releases.json'),canonical({[broken]:brokenDigest}));
   let main='a'.repeat(40),firstMerged=true,observations=0,packageAvailable=true;
   const dependencies:NonNullable<Parameters<typeof startWorkbench>[2]>={
     githubReader:async()=>({query:async op=>({
@@ -557,7 +563,7 @@ test('normal workflow check pins the first adoption even after upstream main mov
       body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repo],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository:repo}})
     })}),
     workflowUpstream:async()=>{observations++;return {main,firstMerged};},
-    workflowPackage:revision=>packageAvailable?readCodingWorkflowRevision(revision):
+    workflowPackage:revision=>packageAvailable?(revision===broken?readCodingWorkflowRevision(revision,packages):readCodingWorkflowRevision(revision)):
       Promise.reject(new Error('coding_workflow_candidate_package_unavailable'))
   };
   await writeFile(path,JSON.stringify({
@@ -624,6 +630,18 @@ test('normal workflow check pins the first adoption even after upstream main mov
   assert.deepEqual(retry.data.initialCheck,missing);
   assert.equal(retry.data.activeRevision,chosen.data.activeRevision);
   assert.equal(observations,4);
+  main=broken;
+  const invalid={requestId:randomUUID(),mode:'upstream-main'},checkedBroken=(await http(route,invalid)).data;
+  assert.deepEqual([checkedBroken.selectedRevision,checkedBroken.packageSha256,checkedBroken.compatible,checkedBroken.reason],
+    [broken,brokenDigest,false,'coding_workflow_acceptance_plan_prompt_missing']);
+  const preview=(await http('/api/ai-settings/workflow/engineering_owner?checkRequestId='+invalid.requestId)).data;
+  assert.equal(preview.candidate.identity.revision,broken);
+  assert.equal(preview.compatibility.ready,false);
+  assert.ok(preview.comparison.changes.some((change:any)=>change.path===initial.entrypoint));
+  assert.equal((await http('/api/ai-settings/workflow/activate',{checkRequestId:invalid.requestId,revision:broken})).data.error,
+    'coding_workflow_acceptance_plan_prompt_missing');
+  assert.deepEqual((await http(route,invalid)).data,checkedBroken);
+  assert.equal(observations,5);
 });
 test('current tool catalogs determine model IDs and per-model efforts, without a release or model-name allowlist',async()=>{
   const codex=parseAIModels('codex',[{model:'future-model-z',displayName:'Future',supportedReasoningEfforts:[{reasoningEffort:'new-depth'}],defaultReasoningEffort:'new-depth'}]);
