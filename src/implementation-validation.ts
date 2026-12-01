@@ -36,6 +36,8 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
  const checkout=result.sourceInput.executionView==='project_candidate_checkout'?join(directory,'candidate-checkout'):null;
  if(checkout&&(!plan.project.projectFiles||result.sourceInput.gitMetadataMounted!==false||await exists(join(checkout,'.git'))||treeHash(await tree(checkout,true))!==frozen))throw new Error('implementation_validation_test_unknown');
  const probeDir=join(directory,'runtime/probe'),probeBytes=await regular(join(probeDir,'execution.json')),probe=JSON.parse(probeBytes.toString());
+ if(plan.project.expectedImage!==undefined&&probe.connection?.imageId!==plan.project.expectedImage)
+  throw new Error('project_work_test_image_changed');
  if(dockerTerminalEvidence(probeBytes,fixed.plan.executor!,probeDir)!=='ended'||processState(probe.clientPid)!=='ended'||probe.status!=='completed'||probe.exitCode!==0||probe.capture?.complete!==true||hash(await regular(join(probeDir,'stdout')))!==probe.capture.stdoutSha256||hash(await regular(join(probeDir,'stderr')))!==probe.capture.stderrSha256)throw new Error('implementation_validation_test_unknown');
  const originals:Array<{stdoutOriginal:LogOriginal;stderrOriginal:LogOriginal}>=[];
  let log:Buffer|undefined;

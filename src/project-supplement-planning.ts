@@ -277,13 +277,17 @@ function approvedRequirement(result:NonNullable<Awaited<ReturnType<typeof readPl
   return {inputSha256:material.issue.bodySha256,reviewRun:hash(canonical({material,replies})),...revision,replies,
     ...(shared?{shared}:{})};
 }
-export async function readPlannedSupplement(root:string,input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext,verification?:SupplementVerification):Promise<ReviewedSupplement|null>{
+export async function readPlannedSupplement(root:string,input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext,verification?:SupplementVerification,
+  freezeEnvironment=false):Promise<ReviewedSupplement|null>{
   const planning=await readPlanning(root,input);
   if(!planning||canonical(planning.source.context??null)!==canonical(context??null))return null;
   if(verification&&planning.source.verification&&canonical(verification)!==canonical(planning.source.verification))
     throw new Error('project_supplement_test_environment_changed');
   if(legacyEnvironmentChanged(planning.source,planning.observed,verification))throw new Error('project_supplement_test_environment_changed');
-  return approvedRequirement(planning.result,executionKind,context?.kind==='member'?context.decision:undefined);
+  const approved=approvedRequirement(planning.result,executionKind,context?.kind==='member'?context.decision:undefined);
+  if(!freezeEnvironment||!approved)return approved;
+  const environment=planning.result.state==='returned'?planning.result.verification:undefined;
+  return environment?.imageId?{...approved,validationEnvironment:{...environment,imageId:environment.imageId}}:null;
 }
 export async function readSharedSupplementPlanning(root:string,group:SupplementGroup,verification:DockerConfig,executionKind:string){
   if(!group.anchor)return null;

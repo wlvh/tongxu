@@ -474,6 +474,7 @@ test('ordinary project closes an ended tested timeout after grant expiry and req
 test('ordinary project can prepare again when the grant expires after timeout closure before successor registration',t=>firstUseProjectWork(t,'readonly-project-grant-expires-after-close'));
 for(const mode of ['validation-restart','validation-restart-failed','validation-restart-current','validation-restart-intent','validation-restart-terminal','validation-restart-release','validation-restart-version','validation-restart-check'])test('first use expired failure same-work zero-round restart '+mode,t=>firstUseProjectWork(t,mode));
 test('first use expired complete preparation host recheck without model',t=>firstUseProjectWork(t,'expiry-a'));
+test('ordinary preparation, recheck and implementation keep the tested image when its Docker tag moves',t=>firstUseProjectWork(t,'preparation-image-retag'));
 
 for(const mode of ['validation-legacy','validation-future','validation-failed','validation-interrupt','validation-stopped','validation-cross-process-stop','validation-authority','validation-large'])test('first use bounded known validation correction '+mode,t=>firstUseProjectWork(t,mode));
 

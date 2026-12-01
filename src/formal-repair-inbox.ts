@@ -10,6 +10,7 @@ import {hash} from './snapshot.js';
 import {readFailedValidationTests} from './implementation-validation.js';
 import type {ValidationFailureProof} from './implementation-validation.js';
 import type {FirstSendProof} from './implementation-first-send.js';
+import {sameSupplementEnvironment} from './project-supplement-planning.js';
 
 export type FormalProjectWork={id:string;account:number;repository:number;nodeId:string;target:SupplementTarget};
 // Only the consuming controller may supply liveOperation, after its own turn starts.
@@ -47,9 +48,11 @@ export const adoptedRepairRevisions=(items:FormalRepairInboxItem[]):AdoptedRepai
 export const formalRepairRevisions=(prior:AdoptedRepairRevision[]|undefined,items:FormalRepairInboxItem[])=>
   [...new Map([...(prior??[]),...adoptedRepairRevisions(items)].map(item=>[item.requestId,item])).values()];
 
-export async function verifiedRepairSupplementTests(verification:Record<string,any>,H:string){
-  const {result}=await readFailedValidationTests(verification.directory,verification.plan,false);
-  if(!result.passed||verification.binding.candidate.H!==H||hash(canonical(result))!==verification.binding.testResultCanonicalSha256)
+export async function verifiedRepairSupplementTests(verification:Record<string,any>,H:string,revisions:AdoptedRepairRevision[]=[]){
+  const {result,imageId}=await readFailedValidationTests(verification.directory,verification.plan,false);
+  const environment=revisions.flatMap(({revision})=>revision.validationEnvironment?[revision.validationEnvironment]:[]);
+  if(!result.passed||verification.binding.candidate.H!==H||hash(canonical(result))!==verification.binding.testResultCanonicalSha256||
+     environment.some(expected=>expected.imageId!==imageId||expected.imageId!==verification.plan.project.expectedImage))
     throw new Error('formal_fixed_supplement_test_capture_changed');
   return result;
 }
@@ -63,10 +66,14 @@ export async function formalRepairSupplementPlan(original:ProjectContract,path:s
 
 export async function formalRepairSupplementDefinition(original:ProjectContract,path:string,revisions:AdoptedRepairRevision[]){
   if(!revisions.length)return null;
-  const {plan}=await projectTestPlan(original);
+  const {plan,dependencyHash}=await projectTestPlan(original);
+  const requirements=revisions.flatMap(({revision})=>revision.validationEnvironment?[revision.validationEnvironment]:[]),expected=requirements[0];
+  if(expected&&(original.expectedImage&&original.expectedImage!==expected.imageId||requirements.some(required=>
+    !sameSupplementEnvironment(required,{testPlanSha256:original.testPlanSha256,executor:plan.executor!,imageId:expected.imageId,dependencySha256:dependencyHash}))))
+    throw new Error('formal_project_work_test_environment_incompatible');
   const tools=revisions.map(({revision})=>({
     id:repairSupplementTest(revision),argv:[plan.executor!.node,'--input-type=module','--eval',revision.validation.script],timeoutMs:30000
   }));
   const bytes=canonical({...plan,tools});
-  return {bytes,project:{...original,testPlan:path,testPlanSha256:hash(bytes)}};
+  return {bytes,project:{...original,testPlan:path,testPlanSha256:hash(bytes),...(expected?{expectedImage:expected.imageId}:{})}};
 }

@@ -84,8 +84,23 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
    }catch{throw new Error('implementation_validation_capture_changed');}
   }
  }
- if(state.result.status==='completed'&&state.plan.request.workspaceRequest.materialView==='selected_files')await assertUnselectedGitUnchanged(state.plan.workspace,state.H0,state.result.H1,[...state.plan.request.workspaceRequest.materialPaths,...state.plan.request.workspaceRequest.protectedPaths]);
- if(state.result.status==='failed'){const p=JSON.parse((await regular(state.plan.path)).toString()),t=await readFailedValidationTests(state.result.testsDirectory,p);if(canonical(t.result)!==canonical(state.result.tests)||state.result.H1!==null)throw new Error('implementation_validation_capture_changed');}
+ if(state.result.status==='completed'&&state.plan.request.workspaceRequest.materialView==='selected_files'){
+  const project=state.plan.request.workspaceRequest;
+  await assertUnselectedGitUnchanged(state.plan.workspace,state.H0,state.result.H1,[...project.materialPaths,...project.protectedPaths]);
+  if(project.expectedImage){
+   const plan=JSON.parse((await regular(state.plan.path)).toString()),directory=state.result.testsDirectory;
+   const observed=await readFailedValidationTests(directory,plan,false);
+   if(plan.project.expectedImage!==project.expectedImage||observed.imageId!==project.expectedImage||!observed.result.passed||
+      canonical(observed.result)!==canonical(state.result.tests)||hash(canonical(observed.result))!==state.result.testCandidateBinding?.testResultCanonicalSha256)
+    throw new Error('implementation_validation_capture_changed');
+   inspectTestImage?.(observed.imageId,{directory,plan:{project:plan.project},tests:projectModelTestResult(observed.result)});
+  }
+ }
+ if(state.result.status==='failed'){
+  const p=JSON.parse((await regular(state.plan.path)).toString()),directory=state.result.testsDirectory,t=await readFailedValidationTests(directory,p);
+  if(canonical(t.result)!==canonical(state.result.tests)||state.result.H1!==null)throw new Error('implementation_validation_capture_changed');
+  inspectTestImage?.(t.imageId,{directory,plan:{project:p.project},tests:projectModelTestResult(t.result)});
+ }
  return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,...state.result,...(state.validationFailure?{originalValidationFailure:{report:state.validationFailure.report,tests:state.validationFailure.tests,sessionId:state.validationFailure.sessionId}}:{})};
 }
 

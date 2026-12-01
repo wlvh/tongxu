@@ -44,6 +44,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  private dualFixPeerCheck?:()=>void;
  private checkCombination?:(()=>void)&{workTest?:FormalWorkTest};
  private observations:OwnerObservation[]=[];private active?:FormalStage;private fact:OwnedFormalFact|null=null;private gate?:RepairTools;private plan?:RepairPlan;private readCalls=0;private readBytes=0;private tests=0;private projectPromise?:Promise<RepairTools>;
+ private repairImage?:string;
  private finalFixValidation?:FormalFixValidation;
  constructor(readonly q:QueueStore,readonly operation:string,readonly request:FormalFrozenRequest,private live:()=>Promise<void>,private accepting:()=>void,round=request.round,private refreshCombination?:()=>Promise<(()=>void)&{workTest?:FormalWorkTest}>){this.directory=request.directory;this.round=round;this.material=request.material;this.config=request.config;this.systems=request.prompts.prompts;this.aiSelections=request.aiSelections;}
  private records(){return this.q.formalReviews();}
@@ -195,6 +196,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const root=this.projectRoot(),registeredWork=this.request.projectWorkTest??this.checkCombination?.workTest;
   const work=await effectiveFormalWorkTest(registeredWork,revisions,root);
   const supplement=revisions.length?await formalRepairSupplementPlan(this.plan!.project!,join(root,'supplement-tests-'+hash(canonical(revisions)).slice(0,24)+'.json'),revisions):null;
+  if(this.repairImage&&supplement?.expectedImage!==this.repairImage)throw new Error('formal_project_work_test_environment_incompatible');
+  this.repairImage=supplement?.expectedImage;
   if(work.bytes&&work.test)await writeFixed(work.test.testPlan,work.bytes);
   if(supplement&&work.test)await checkFormalWorkTests(supplement,work.test);
   await this.refresh();
@@ -342,8 +345,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const refresh=async()=>{if(!this.active)throw new Error('formal_active_stage_required');await this.refresh(this.active);},effect=(run?:()=>void)=>{return this.effect(this.activeStage(),run??(()=>{}));};
   this.gate=new RepairTools(plan.workspace,join(root,'operation'),grant,lease,plan.nodeExecutable,current,grant.H,async(directory,checkNative)=>projectModelTestResult(await this.test(directory,checkNative)),effect,refresh);return this.gate;
  }
- private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');await this.refresh(this.active);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
-  const start={refresh:async()=>{await this.refresh(this.active);this.q.authority().refreshReservedAction(intent,this.observations);beforeRegistration?.();},start:(effect:()=>void)=>{this.accepting();beforeRegistration?.();this.q.authority().refreshReservedAction(intent,this.observations);this.effect(this.activeStage(),effect);}};
+ private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract,expectedImage=this.repairImage){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');await this.refresh(this.active);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
+  const start={expectedImage,refresh:async()=>{await this.refresh(this.active);this.q.authority().refreshReservedAction(intent,this.observations);beforeRegistration?.();},start:(effect:()=>void)=>{this.accepting();beforeRegistration?.();this.q.authority().refreshReservedAction(intent,this.observations);this.effect(this.activeStage(),effect);}};
   const result=await testProject(this.plan.workspace,directory,supplement??this.plan.project!,start);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');this.progress('registered_test',{stage:this.active.key,testPlanSha256:result.testPlanSha256,passed:result.passed,H:result.H,T:result.T});return result;
  }
  async fixAvailable(){try{await this.refresh();this.q.reviewRecords().formalFixAllowed(this.operation);const action=this.action('fix'),test=this.action('fix',true);this.q.authority().reserveAction(this.intent('fix'),action,action.projectFiles?'implementer':'background',this.request.authorization.implement,this.observations);this.q.authority().reserveAction(this.intent('fix-test'),test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
@@ -440,7 +443,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(!previous?.returned||!this.records().state(this.operation).resourcesSettled)await this.phaseEnded('candidate');
   return result.passed;
  }
- private async latestFixTest(fact:OwnedFormalFact,currentTree:string){
+ private async latestFixTest(fact:OwnedFormalFact,currentTree:string,expectedImage?:string){
   const plan=this.plan!,project=plan.project!;
   if(!project.projectFiles||project.generatedDirectories.length)return null;
   const stages=this.roundStages(this.records().state(this.operation));
@@ -452,7 +455,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const latest=await readLatestProjectToolValidation(fact.gate.operation,fact.session.controlState().directory,plan,undefined,{pairs,turns:turnIds});
   if(treeHash(latest.tested)!==currentTree)return null;
   const {plan:registered}=await projectTestPlan(project);
-  const current=await DockerRuntime.observe(registered.executor,join(this.projectRoot(),'reuse-test-runtime'));
+  const current=await DockerRuntime.observe(registered.executor,join(this.projectRoot(),'reuse-test-runtime'),expectedImage??project.expectedImage);
   const saved=JSON.parse((await regular(join(latest.directory,'runtime','probe','execution.json'))).toString()).connection;
   return canonical(saved)===canonical(current.connection)?latest:null;
  }
@@ -476,14 +479,16 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    }
    throw new Error(formalFixFailureReason(validation));
   };
-  const reused=await this.latestFixTest(fact,treeHash(current));
+  const supplement=plans?.supplement,expectedImage=supplement?.expectedImage;
+  const independent=expectedImage?{...plan.project!,expectedImage}:plan.project!;
+  const reused=await this.latestFixTest(fact,treeHash(current),expectedImage);
   const finalTest=reused?.directory??join(fact.gate.operation,'tests','formal-final');
-  const tested=reused?.result??await this.test(finalTest);
-  await check('independent',finalTest,plan.project!,tested,reused?.callId);
+  const tested=reused?.result??await this.test(finalTest,undefined,undefined,expectedImage);
+  await check('independent',finalTest,independent,tested,reused?.callId);
   const workDirectory=join(this.projectRoot(),'project-work-tests'),workTest=plans?plans.workTest:this.request.projectWorkTest;
   const workValidationPlan=workTest?{workspace:this.plan.workspace,candidate:this.plan.candidate,
-    project:{...this.plan.project!,...workTest,projectFiles:true as const,generatedDirectories:workTest.generatedDirectories??[]}}:null;
-  const independentPlan={workspace:this.plan.workspace,candidate:this.plan.candidate,project:this.plan.project!};
+    project:{...independent,...workTest,projectFiles:true as const,generatedDirectories:workTest.generatedDirectories??[]}}:null;
+  const independentPlan={workspace:this.plan.workspace,candidate:this.plan.candidate,project:independent};
   const originalWork=this.request.projectWorkTest??this.checkCombination?.workTest;
   const shared=workValidationPlan&&originalWork?await equivalentFormalWorkExecution(originalWork,{plan:independentPlan,directory:finalTest}).catch(()=>undefined):undefined;
   const workResult=shared??(workValidationPlan?await this.test(workDirectory,undefined,workValidationPlan.project):null);
@@ -496,7 +501,6 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    await check('ordinary',workDirectory,workValidationPlan!.project,workResult);
   }
   const directory=join(this.projectRoot(),'supplement-tests');
-  const supplement=plans?.supplement;
   const updated=supplement?await this.test(directory,undefined,supplement):null;
   const validationPlan=supplement?{workspace:this.plan.workspace,candidate:this.plan.candidate,project:supplement}:null;
   if(updated&&canonical((await readFailedValidationTests(directory,validationPlan!,false)).result)!==canonical(updated))

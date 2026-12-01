@@ -2065,7 +2065,25 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  const newAfter=mode==='fix-new-after-published',publishedLate=mode==='fix-late-published'||newAfter;
  const dockerConfig=process.env.TONGXU_TEST_DOCKER_CONFIG;
  const protocol=publishedLate&&!dockerConfig?await dockerProtocolFixture(t):null;
- const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config);
+ const alternateImage=process.env.TONGXU_TEST_COMPOSITION_ALTERNATE_IMAGE;
+ const docker=mode==='fix'&&dockerConfig&&alternateImage?JSON.parse(await readFile(dockerConfig,'utf8')) as DockerConfig:undefined;
+ let testImage:Awaited<ReturnType<typeof setupRetag>>|undefined;
+ async function setupRetag(original:DockerConfig,alternate:string){
+   const settings=await realpath(await mkdtemp(join(tmpdir(),'tongxu-formal-image-'))),tag='tongxu-formal-fixture:'+randomUUID();
+   const command=async(...args:string[])=>(await promisify(execFile)(original.client,['--host',original.endpoint,'--config',settings,...args])).stdout.trim();
+   const imageId=(image:string)=>command('image','inspect','--format','{{.Id}}',image);
+   const initial=await imageId(original.image),next=await imageId(alternate);
+   assert.notEqual(initial,next);
+   await command('image','tag',initial,tag);
+   t.after(async()=>{await command('image','rm',tag);await rm(settings,{recursive:true,force:true});});
+   return {initial,next,executor:{...original,image:tag},move:async()=>{
+     await command('image','tag',next,tag);assert.equal(await imageId(tag),next);
+   }};
+ }
+ if(docker&&alternateImage)testImage=await setupRetag(docker,alternateImage);
+ const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config??testImage?.executor);
+ const approvedEnvironment=testImage?{executor:testImage.executor,imageId:testImage.initial,
+   testPlanSha256:hash(await readFile(f.entry.repair.testPlan)),dependencySha256:null}:undefined;
  const ordinary={...f.live.candidate};
  let tested:Awaited<ReturnType<typeof testedCombinationPacket>>|undefined;
  if(combined){
@@ -2122,7 +2140,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
  if(mode==='fix'||late||combined){
    const {repository:_,issue:_issue,kind:_kind,schemaVersion:_schema,...owner}=f.q.authority().configuration().profile;
    const configPath=join(f.root,'work-config.json');
-   const verification=protocol?.config??(dockerConfig?JSON.parse(await readFile(dockerConfig,'utf8')):unusedDockerFixture);
+   const verification=protocol?.config??testImage?.executor??(dockerConfig?JSON.parse(await readFile(dockerConfig,'utf8')):unusedDockerFixture);
    await writeFile(configPath,canonical({root:join(f.root,'works'),executor:f.entry.config,verification,owner}));
    projectControls={
      projectWork:{path:configPath,sha256:hash(await readFile(configPath))},
@@ -2167,6 +2185,8 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
      const check=()=>{if(combined)this['assertIntegrationTarget']!(scope,binding.source);};check();return Object.assign(check,readTest?{test:ordinaryTest}:{});
    });
    t.mock.method(IssueImplementationControls.prototype,'supplementTargets',async()=>[{...a,title:'A'},{...b,title:'B'},...(mode==='fix'?[{...c,title:'C'}]:[])]);
+   t.mock.method(IssueImplementationControls.prototype,'registeredSupplementTarget',async(target:SupplementTarget)=>
+     [a,b,...(mode==='fix'?[c]:[])].some(original=>canonical(original)===canonical(target)));
    if(late){
      const ordinaryH=f.live.candidate.H;
      t.mock.method(IssueImplementationControls.prototype,'readSupplement',async(_target:unknown,_compiled:unknown,_text:unknown,_id:unknown,proof?:EndedRepairSupplement)=>{
@@ -2203,10 +2223,16 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
    };
    if(mode==='fix'){
      const issue={...f.live.issue,bodySha256:f.entry.issue.bodySha256},workflowPrompt=(await readCodingWorkflowSource()).prompt('engineering_owner');
+     const memberEnvironment=approvedEnvironment??{executor:verification,testPlanSha256:ordinaryTest.testPlanSha256,
+       imageId:verification.image,dependencySha256:null};
+     t.mock.method(IssueImplementationControls.prototype,'supplementMemberVerification',async(target:SupplementTarget)=>{
+       assert.deepEqual(target,target.source===a.source?a:b);
+       return memberEnvironment;
+     });
      t.mock.method(IssueImplementationControls.prototype,'supplementPlanningInput',async(target:SupplementTarget,id:string,goal:string)=>{
        assert.deepEqual(target,b);assert.equal(id,groupId);assert.equal(goal,text);
        return {input:{repository:received.repository,target,H1:received.H,requestId:'supplement-'+id,text:goal},
-         source:{path:f.entry.objects,H:received.H,repository:received.repository},issue,workflowPrompt};
+         source:{path:f.entry.objects,H:received.H,repository:received.repository},issue,workflowPrompt,verification:memberEnvironment};
      });
      t.mock.method(IssueImplementationControls.prototype,'supplementMemberMaterial',async(target:SupplementTarget)=>{
        assert.deepEqual(target,target.source===a.source?a:b);
@@ -2232,7 +2258,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
      t.mock.method(ProjectWork.prototype,'sharedSupplementPlanning',async(group:SupplementGroup)=>{
        if(!sharedDecision)return null;
        assert.deepEqual(group,sharedDecision.group);
-       return {status:{state:'returned'},decision:sharedDecision};
+       return {status:{state:'returned'},decision:sharedDecision,verification:approvedEnvironment};
      });
    }
    t.mock.method(ProjectWork.prototype,'supplementReview',async(input:SupplementReviewInput,kind:string,context?:SupplementPlanningContext)=>{
@@ -2244,7 +2270,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
      assert.deepEqual(context.decision,sharedDecision);
      const member=context.decision.group.members.find(member=>input.requestId==='supplement-'+member.id);
      assert.deepEqual(member?.target,a);
-     return {...amendment,shared:context.decision};
+     return {...amendment,shared:context.decision,...(approvedEnvironment?{validationEnvironment:approvedEnvironment}:{})};
    });
  }
  await writeFile(path,canonical({
@@ -2488,6 +2514,7 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
      assert.equal(reviewed.data.state,'returned');
      assert.equal(sharedDecision?.group.anchor,member);
      assert.deepEqual(await f.calls(),before);
+     await testImage?.move();
      t.diagnostic(JSON.stringify({request:groupId,originalOperation:operation,unavailablePr:2,AUnknownModelInputs:0,ordinaryTargets:ordinarySupplements.map(row=>row.target.source)}));
    }finally{release();}
  }
@@ -2511,6 +2538,16 @@ for(const mode of ['pass','missing-peer','combination-stale','fix-late-approved'
   assert.equal(stage('impact-1').proof.native.sessionId,second.proof.native.sessionId);
   assert.equal(complete.result.fix.tested.passed,true);
   assert.notEqual(complete.result.fix.H1,complete.candidate.H);
+  if(testImage){
+    const proof=complete.result.fix.reviewFixRecord.supplementVerification;
+    const runtime=JSON.parse(await readFile(join(proof.directory,'tool-0','execution.json'),'utf8'));
+    assert.equal(proof.plan.project.expectedImage,testImage.initial);
+    assert.equal(runtime.before.Image,testImage.initial);
+    assert.equal(runtime.connection.config.image,testImage.executor.image);
+    assert.notEqual(runtime.before.Image,testImage.next);
+    assert.equal(proof.binding.testedTree,complete.result.fix.testCandidateBinding.testedTree);
+    t.diagnostic(JSON.stringify({reviewedImage:testImage.initial,retargetedImage:testImage.next,DockerImage:runtime.before.Image,H:proof.binding.candidate.H}));
+  }
   const saved=await inbox(),arrived=saved.find((item:any)=>item.target.source===a.source);
   assert.equal(arrived.original.recipient.sessionId,first.proof.native.sessionId);
   assert.equal(arrived.original.recipient.role,'formal-repair');

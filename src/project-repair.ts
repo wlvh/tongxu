@@ -18,6 +18,7 @@ const paths = (p: unknown, max: number): p is string[] => Array.isArray(p) && p.
 export type ProjectContract = {
   sourceCandidate: Candidate; materialPaths: string[]; protectedPaths: string[]; contract: string;
   testPlan: string; testPlanSha256: string; dependencyHash: string | null; generatedDirectories: string[];
+  expectedImage?:string;
   priorReview?: { operation: string; packet: number; judgmentId: string; bindingHash: string; inputSha256: string; report: string; findings: unknown[]; context: unknown;integrationMember?:unknown;continuation?:unknown };
   queueOperation?: { store: string; operation: string;sourceReviewOperation?:string;memberReturnSha256?:string };
   materialView?: 'selected_files';
@@ -29,6 +30,7 @@ export type ProjectRequest = {
   testPlan: string; testPlanSha256: string; findings: Array<{ id: string; description: string }>;
   authorization: { source: string; allowRepair: boolean; allowReconcileEnded: boolean; maxRepairRounds: number };
   demonstrationFixture: boolean; generatedDirectories: string[]; dependencyHash?: string | null;
+  expectedImage?:string;
   priorReview?: ProjectContract['priorReview'];
   queueOperation?: ProjectContract['queueOperation'];
   materialView?: 'selected_files';
@@ -40,6 +42,7 @@ export function validProjectOutputDirectories(value:unknown):value is string[] {
     !value.some(x => value.some(y => y !== x && x.startsWith(y + '/')));
 }
 export function validateProjectContract(p: ProjectContract, grant: Grant) {
+  if(p.expectedImage!==undefined&&(typeof p.expectedImage!=='string'||!/^sha256:[a-f0-9]{64}$/.test(p.expectedImage)))throw new Error('invalid_project_test_image');
   if(p.materialView!==undefined&&p.materialView!=='selected_files')throw new Error('invalid_project_material_view');
   const c = p?.sourceCandidate;
   if (!c || !/^[\w.-]+\/[\w.-]+$/.test(c.repository) || !commit.test(c.H) || !commit.test(c.B) || typeof c.target !== 'string' || !c.target || /[\x00-\x20]/.test(c.target) || !(c.kind === 'local-git' ? c.repository.startsWith('local/') && c.pr === null : (c.kind == null || c.kind === 'github-pr') && Number.isSafeInteger(c.pr) && c.pr! > 0)) throw new Error('invalid_project_source_candidate');
@@ -161,7 +164,7 @@ export async function prepareProjectRepair(configPath: string, requestPath: stri
   if(r.dependencyHash!==undefined&&r.dependencyHash!==dependencyHash)throw new Error('project_dependencies_changed');
   const workspace = join(root, 'workspace');
   const grant: Grant = { id: randomUUID(), source: a.source, workspace, H: r.candidate.H, treeSha256: '', allowedPaths: r.allowedPaths, allowRepair: a.allowRepair, allowReconcileEnded: a.allowReconcileEnded, maxRepairRounds: a.maxRepairRounds, profile: 'project-v1', materialPaths: r.materialPaths, ...(r.projectFiles?{projectFiles:{protectedPaths:r.protectedPaths}}:{}) };
-  const project: ProjectContract = { sourceCandidate: r.candidate, materialPaths: r.materialPaths, protectedPaths: r.protectedPaths, contract: r.contract, testPlan: join(root, 'test-plan.json'), testPlanSha256: hash(testBytes), dependencyHash, generatedDirectories: r.generatedDirectories, ...(r.priorReview ? { priorReview: r.priorReview } : {}), ...(r.queueOperation ? { queueOperation: r.queueOperation } : {}),...(r.materialView?{materialView:r.materialView}:{}),...(r.projectFiles?{projectFiles:true as const}:{}) };
+  const project: ProjectContract = { sourceCandidate: r.candidate, materialPaths: r.materialPaths, protectedPaths: r.protectedPaths, contract: r.contract, testPlan: join(root, 'test-plan.json'), testPlanSha256: hash(testBytes), dependencyHash, generatedDirectories: r.generatedDirectories, ...(r.expectedImage!==undefined?{expectedImage:r.expectedImage}:{}),...(r.priorReview ? { priorReview: r.priorReview } : {}), ...(r.queueOperation ? { queueOperation: r.queueOperation } : {}),...(r.materialView?{materialView:r.materialView}:{}),...(r.projectFiles?{projectFiles:true as const}:{}) };
   validateProjectContract(project, grant);
   for (const h of [r.candidate.H, r.candidate.B]) if (await git(r.objects, ['rev-parse', h + '^{commit}']) !== h) throw new Error('project_source_object_changed');
   const sourceMergeBase = await git(r.objects, ['merge-base', r.candidate.B, r.candidate.H]);
@@ -201,6 +204,10 @@ type ProjectTestPreparation={startGit:(directory:string,effect:()=>void)=>void;r
 /** Run unchanged registered tools against a disposable exact Git input. The
  * writable repair workspace and all trusted controller records stay unmounted. */
 export async function testProject(workspace: string, directory: string, p: ProjectContract,startGate?:DockerStartGate,preparation?:ProjectTestPreparation) {
+  if(p.expectedImage!==undefined){
+    if(startGate?.expectedImage!==undefined&&startGate.expectedImage!==p.expectedImage)throw new Error('project_work_environment_changed_prepare_again');
+    startGate={...startGate,expectedImage:p.expectedImage};
+  }
   const fixed = await projectTestPlan(p), current = await tree(workspace, true), inputHash = treeHash(current);
   const sourceHead = await git(workspace, ['rev-parse', 'HEAD']), sourceHeadTree = await git(workspace, ['rev-parse', sourceHead + '^{tree}']);
   if (fixed.dependencies && Object.keys(current).some(path => path === 'node_modules' || path.startsWith('node_modules/'))) throw new Error('project_dependency_overlaps_source');

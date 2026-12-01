@@ -116,8 +116,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const sharedPreviewRecovery=fault==='shared-verification-recover-init';
  const sharedInstallation=fault==='shared-installation';
  const sharedRetag=fault==='shared-interface-retag';
+ const preparationRetag=fault==='preparation-image-retag';
  const sharedEnvironmentMismatch=fault==='shared-work-environment-mismatch';
- const sharedLegacy=fault==='shared-legacy-no-config'||fault==='shared-legacy-old-envelope';
+ const sharedLegacy=fault?.startsWith('shared-legacy-');
+ const legacyBound=fault==='shared-legacy-bound-member',legacyRetry=fault==='shared-legacy-retry-review';
  const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery||sharedEnvironmentMismatch||sharedRetag||sharedLegacy;
  const projectRepository=sharedInstallation?'wlvh/tongxu':'fixture/reception';
  const supplementEnvironment=fault==='supplement-work-environment';
@@ -465,7 +467,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const dockerCommand=(...args:string[])=>childProcess.execFileSync(docker.client,['--host',docker.endpoint,'--config',dockerSettings,...args],{encoding:'utf8'}).trim();
  const imageId=(image:string)=>dockerCommand('image','inspect','--format','{{.Id}}',image);
  let tag:string|undefined;
- if(supplementEnvironment||sharedRetag){
+ if(supplementEnvironment||sharedRetag||preparationRetag){
    await mkdir(dockerSettings,{mode:0o700});
    tag='tongxu-correctness-fixture:'+randomUUID();
    dockerCommand('image','tag',supplementEnvironment?registeredImage:docker.image,tag);
@@ -4638,6 +4640,18 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal((await post('/api/project-work/'+id+'/prepare',{goal:'Explicit answer for the same work next version.'})).status,202);await wait(id,'prepared');const next=(await get('/api/project-work/'+id)).value;assert.equal(next.draft.version,2);assert.equal(next.history[0].version,1);assert.deepEqual(next.history[0].preparationDiagnostic,rejected.preparationDiagnostic);assert.deepEqual(await readFile(join(originalDirectory,'native/stdout.ndjson')),original);assert.equal(JSON.parse(await readFile(originals,'utf8')).length,0);assert.equal((await readFile(f.trace,'utf8')).split('model-input').length-1,2);return;
    }
    await wait(id,'prepared');let detail=(await get('/api/project-work/'+id)).value;
+   if(preparationRetag){
+     const original=imageId(tag!),alternate=imageId(registeredImage),preparation=detail.draft.preparation.directory;
+     assert.notEqual(original,alternate);
+     assert.equal(JSON.parse(await readFile(join(preparation,'input.json'),'utf8')).validationEnvironment.imageId,original);
+     dockerCommand('image','tag',registeredImage,tag!);
+     assert.equal(imageId(tag!),alternate);
+     assert.equal((await post('/api/project-work/'+id+'/recheck',{})).status,202);
+     await wait(id,'prepared');detail=(await get('/api/project-work/'+id)).value;
+     const receipt=detail.draft.currentCheck;
+     assert.ok(receipt);
+     assert.equal(JSON.parse(await readFile(join(dirname(receipt.path),'environment','observation.json'),'utf8')).imageId,original);
+   }
    if(fault==='preparation-large-file'){
      const directory=detail.draft.preparation.directory,original=await readFile(join(directory,'native/completed.json'));
      const reads=JSON.parse(await readFile(join(directory,'observations.json'),'utf8')).map((entry:any)=>entry.data);
@@ -5377,6 +5391,20 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    if(fault==='literal-large'){const c=JSON.parse(await readFile(done.draft.catalog.path,'utf8')),q=await QueueStore.open(c.entries[0].store);try{const state=q.issueImplementations().state(done.draft.source,done.draft.requestId),p=JSON.parse(await readFile(state.plan.path,'utf8')),manifest=JSON.parse(await readFile(join(state.plan.operationRoot,'input-manifest.json'),'utf8')),source=await readFile(join(state.plan.workspace,'src/normalize.mjs'),'utf8'),before=await readFile(join(f.objects,'src/normalize.mjs'),'utf8');assert.equal(state.plan.request.editProfile,'literal-edits-v1');assert.equal(p.editProfile,'literal-edits-v1');assert.equal(manifest.editProfile,'literal-edits-v1');assert.ok(Buffer.byteLength(source)>180000);assert.equal(source.split('\n// padding\n')[1],before.split('\n// padding\n')[1]);const calls=await readdir(join(state.plan.operationRoot,'calls'));for(const name of calls){const call=JSON.parse(await readFile(join(state.plan.operationRoot,'calls',name),'utf8'));if(call.request.tool==='tongxu_replace_file'){assert.ok(call.request.arguments.edits);assert.equal(call.request.arguments.text,undefined);assert.ok(Buffer.byteLength(JSON.stringify(call.request))<1500);assert.equal(call.beforeExecutable,call.afterExecutable);}}}finally{q.close();}}
    if(fault==='implementation-ai'){const catalog=JSON.parse(await readFile(done.draft.catalog.path,'utf8')),queue=await QueueStore.open(catalog.entries[0].store);try{const state=queue.issueImplementations().state(done.draft.source,done.draft.requestId),plan=JSON.parse(await readFile(state.plan.path,'utf8')),manifest=JSON.parse(await readFile(join(state.plan.operationRoot,'input-manifest.json'),'utf8'));if(n===201){assert.equal(state.plan.request.implementationAI,undefined);assert.equal(plan.implementationAI,undefined);assert.equal(await exists(join(state.plan.operationRoot,'implementer/model-choice.json')),false);}else{assert.equal(state.plan.request.implementationAI.roles.implementer.model,'fixture-astra');assert.deepEqual(plan.implementationAI,state.plan.request.implementationAI);assert.deepEqual(manifest.implementationAI,state.plan.request.implementationAI);const actual=JSON.parse(await readFile(join(state.plan.operationRoot,'implementer/model-choice.json'),'utf8'));assert.equal(actual.actualModel,'fixture-astra');assert.equal(actual.actualEffort,'max');await chooseImplementer('fixture-second');}}finally{queue.close();}}
    assert.equal(done.execution.reports.length,1);assert.equal(done.execution.reports[0].tests.passed,true);assert.equal(await git(f.objects,['rev-parse',done.draft.delivery.branch]),done.execution.reports[0].H1);assert.equal(await git(f.objects,['rev-parse','HEAD']),H);
+   if(preparationRetag){
+     const entry=JSON.parse(await readFile(done.draft.catalog.path,'utf8')).entries[0],q=await QueueStore.open(entry.store);
+     try{
+       const state=q.issueImplementations().state(entry.id,done.draft.requestId),expected=imageId(docker.image);
+       const execution=JSON.parse(await readFile(join(state.result.testsDirectory,'tool-0','execution.json'),'utf8'));
+       assert.equal(entry.expectedImage,expected);
+       assert.equal(execution.before.Image,expected);
+       assert.equal(execution.connection.config.image,tag);
+       assert.notEqual(execution.before.Image,imageId(tag!));
+       assert.equal(state.result.H1,done.draft.delivery.H);
+       t.diagnostic(JSON.stringify({preparedImage:expected,retargetedImage:imageId(tag!),actualImage:execution.before.Image,H:state.result.H1}));
+     }finally{q.close();}
+     return;
+   }
    const trace=await readFile(f.trace);await post('/api/project-work/'+id+'/start',confirm);for(let i=0;i<100&&((await get('/api/project-work')).value.works.find((w:any)=>w.id===id).active);i++)await new Promise(r=>setTimeout(r,20));assert.deepEqual(await readFile(f.trace),trace);
  }
  const original=(await get('/api/project-work/'+(fault==='implementation-ai'?secondWorkId:first.requestId))).value,secretary=(await get('/api/project-secretary')).value,target=secretary.supplementTargets.find((x:any)=>x.source===original.draft.source&&x.requestId===original.draft.requestId);assert.ok(target);const {title,...identity}=target,supplementId=randomUUID();

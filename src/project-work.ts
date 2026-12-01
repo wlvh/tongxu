@@ -95,11 +95,12 @@ export class ProjectWork{
     c.verification=parseDockerConfig(c.verification);workAuthorityProfile(c.owner,{account:{id:c.owner.ownerId,login:'configuration'},repository:{id:1,nodeId:'configuration',fullName:'local/configuration'}} as ProjectChatScope,1);
     return new ProjectWork(c,await ProjectWorkStore.open(c.root,readOnly),readIssue,verify,controls,workflowRevision,assertIntegrationTarget,readOnly,sharedSource);
   }
-  async supplementReview(input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext,verification?:SupplementVerification){
+  async supplementReview(input:SupplementReviewInput,executionKind:string,context?:SupplementPlanningContext,verification?:SupplementVerification,freezeEnvironment=false){
     if(this.issueReviews.has(supplementPlanningDirectory(this.config.root,input)))return null;
-    const key=hash(canonical([input,executionKind,context??null,verification??null])),ongoing=this.supplementReads.get(key);
+    const key=hash(canonical([input,executionKind,context??null,verification??null,freezeEnvironment])),ongoing=this.supplementReads.get(key);
     if(ongoing)return ongoing;
-    const read=(async()=> (context?null:await readReviewedSupplement(this.config.root,input,executionKind))??await readPlannedSupplement(this.config.root,input,executionKind,context,verification))();
+    const read=(async()=> (context||freezeEnvironment?null:await readReviewedSupplement(this.config.root,input,executionKind))??
+      await readPlannedSupplement(this.config.root,input,executionKind,context,verification,freezeEnvironment))();
     this.supplementReads.set(key,read);
     try{return await read;}finally{this.supplementReads.delete(key);}
   }
@@ -114,8 +115,8 @@ export class ProjectWork{
     return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture');
   }
   async approvedSupplement(group:SupplementGroup|null,input:SupplementReviewInput,executionKind:string,
-    verification:SupplementVerification|undefined,observeEnvironment:()=>Promise<SupplementVerification>){
-    if(!group)return this.supplementReview(input,executionKind,undefined,verification);
+    verification:SupplementVerification|undefined,observeEnvironment:()=>Promise<SupplementVerification>,freezeEnvironment=false){
+    if(!group)return this.supplementReview(input,executionKind,undefined,verification,freezeEnvironment);
     const id=input.requestId.slice('supplement-'.length);
     if(group.text!==input.text||!group.members.some(member=>member.id===id&&canonical(member.target)===canonical(input.target)))
       throw new Error('project_shared_supplement_binding_changed');
@@ -128,7 +129,10 @@ export class ProjectWork{
       if(!member||input.H1!==member.head||canonical(member.verification)!==canonical(current))
         throw new Error('project_shared_supplement_test_environment_changed');
     }
-    return this.supplementReview(input,executionKind,{kind:'member',decision:planning.decision},verification);
+    const approved=await this.supplementReview(input,executionKind,{kind:'member',decision:planning.decision},verification,freezeEnvironment);
+    if(approved?.validationEnvironment&&(!planning.verification?.imageId||!sameSupplementEnvironment(approved.validationEnvironment,planning.verification)))
+      throw new Error('project_shared_supplement_test_environment_changed');
+    return approved;
   }
   private async sharedEnvironment(decision:SharedSupplementDecision){
     const planning=await this.sharedSupplementPlanning(decision.group);
@@ -401,13 +405,10 @@ export class ProjectWork{
     return verified;
   }
   private verificationFor(draft:ProjectWorkDraft){
-    const registered=draft.preparation?.registeredValidation;
-    if(registered&&'kind' in registered&&registered.kind==='project_registered_tests'){
-      const verification=draft.preparation?.verification;
-      if(!verification)throw new Error('project_work_registered_test_environment_changed');
-      return verification;
-    }
-    return this.config.verification;
+    const preparation=draft.preparation,registered=preparation?.registeredValidation;
+    if(registered&&'kind' in registered&&registered.kind==='project_registered_tests'&&!preparation?.verification)
+      throw new Error('project_work_registered_test_environment_changed');
+    return preparation?.verification??this.config.verification;
   }
   private restartDevelopment(scope:ProjectChatScope,draft:ProjectWorkDraft,project:boolean){
     if(!draft.restart)return null;
@@ -1569,10 +1570,11 @@ export class ProjectWork{
     if(!p.ready||canonical(p.proposal)!==canonical(d.preparation!.proposal))throw new Error('project_work_source_changed_prepare_again');
     if(p.validationEnvironment&&p.validationEnvironment.configurationSha256!==hash(canonical(this.verificationFor(d))))throw new Error('project_work_environment_changed_prepare_again');
     await verifyRepositoryPath(scope,d.preparation!.repositoryPath);await this.executor();this.currentGate(scope,d,allowExpired);
+    return p;
   }
   private async buildCurrent(scope:ProjectChatScope,id:string){
     let d=this.store.get(scope,id);this.checkRestartMode(scope,d,!!d.projectDevelopment);if(d.currentCheck){await this.unchanged(scope,d);return d.stage==='needs_input'?this.save(scope,{...d,stage:'prepared',problem:null},'current_check_recovered','Original current check retained; no new observation or model'):d;}
-    await this.unchanged(scope,d);
+    const prepared=await this.unchanged(scope,d),expectedImage=prepared.validationEnvironment?.imageId;
     if(!d.checking){const selected=captureImplementationAI(scope.repository.fullName);d=this.save(scope,{...d,checking:{directory:join(this.directory(d),'current-'+randomUUID()),...(selected?{implementationAI:selected}:{})}},'current_check_started','Explicit host recheck; no preparation model or historical timestamp changes');}
     const directory=d.checking!.directory,binding=this.currentBinding(d),path=join(directory,'check.json');await mkdir(directory,{recursive:true,mode:0o700});
     if(await exists(path)){const ref={path,sha256:hash(await regular(path))};assertWorkCurrent(ref,binding);return this.save(scope,{...d,currentCheck:ref,stage:'prepared',problem:null},'current_check_recovered','Read original complete current check; no new metadata or model input');}
@@ -1582,10 +1584,11 @@ export class ProjectWork{
     const T=(await fixedGit(sourceFor(scope,d),['rev-parse',d.preparation!.H+'^{tree}'])).toString().trim(),environment=join(directory,'environment');
     const nodeSuite=d.preparation!.proposal?.validation.script===projectNodeTestScript;
     const observed=await exists(join(environment,'observation.json'))?await readWorkEnvironment(environment,d.preparation!.H,T):
-      await prepareWorkEnvironment(this.verificationFor(d),environment,d.preparation!.H,T,{start:effect=>{
+      await prepareWorkEnvironment(this.verificationFor(d),environment,d.preparation!.H,T,{expectedImage,start:effect=>{
         this.store.withIntegrationStart(()=>{this.currentGate(scope,d);effect();});
       }},nodeSuite);
-    if(observed.configurationSha256!==binding.configurationSha256)throw new Error('project_work_environment_changed_prepare_again');
+    if(observed.configurationSha256!==binding.configurationSha256||expectedImage&&observed.imageId!==expectedImage)
+      throw new Error('project_work_environment_changed_prepare_again');
     if(nodeSuite&&(!observed.observed.childProcess||observed.observed.nodeTest!==true))throw new Error('project_work_node_test_capability_required');
     await this.unchanged(scope,d);const predecessorFiles=d.restart?await(await this.controls(scope,d.restart.predecessor.source)).failureRestartFiles(d.restart.predecessor.source,d.restart.predecessor.requestId,d.restart.predecessor):[];
     const directories=[billingDirectory,environment,...(d.preparation!.registeredDevelopment?[]:[join(d.preparation!.directory,'native')])];
@@ -1721,7 +1724,18 @@ export class ProjectWork{
       if(b.projectDevelopment===true&&!verified.workflowPrompt)throw new Error('project_work_workflow_migration_required');
       if(verified.validationProblem)throw new Error(verified.validationProblem);
       if(!b.projectDevelopment&&verified.fileScopedProblem)throw new Error(verified.fileScopedProblem);
-      if(verified.validationEnvironment&&verified.validationEnvironment.configurationSha256!==hash(canonical(this.verificationFor(draft))))throw new Error('project_work_environment_changed_prepare_again');
+      const configurationSha256=hash(canonical(this.verificationFor(draft)));
+      let expectedImage=verified.validationEnvironment?.imageId;
+      if(verified.validationEnvironment&&verified.validationEnvironment.configurationSha256!==configurationSha256)throw new Error('project_work_environment_changed_prepare_again');
+      if(draft.currentCheck){
+        const current=assertWorkCurrent(draft.currentCheck,this.currentBinding(draft)),directory=join(draft.checking!.directory,'environment');
+        const T=(await fixedGit(sourceFor(scope,draft),['rev-parse',draft.preparation!.H+'^{tree}'])).toString().trim();
+        const observed=await readWorkEnvironment(directory,draft.preparation!.H,T);
+        if(current.files[join(directory,'observation.json')]!==observed.evidenceSha256||
+           observed.configurationSha256!==configurationSha256||expectedImage&&observed.imageId!==expectedImage)
+          throw new Error('project_work_environment_changed_prepare_again');
+        expectedImage=observed.imageId;
+      }
       const issue=await this.readCurrentIssue(scope,draft.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;await this.checkPreparedSource(scope,draft,issue,head);
       await verifyRepositoryPath(scope,draft.preparation!.repositoryPath);await checkWorkMaterial(sourceFor(scope,draft),verified.proposal,b.projectDevelopment===true&&verified.preparationVersion===5);
       await this.requireIssueReview(scope,draft);
@@ -1770,6 +1784,7 @@ export class ProjectWork{
       const entry:ImplementationEntry={id:source,repository:scope.repository.fullName,store,root:join(this.directory(draft),'executions'),objects:draft.preparation!.repositoryPath,H0:draft.preparation!.H,base:draft.preparation!.H,target,context:{schemaVersion:1,scope:{id:scopeId,version:scopeVersion,source:draft.issue.url+' adopted scope '+adoption},arrangement:{id:source,version:'1',source:draft.issue.url+' explicit project work'},decisionKind:'delegated_action',requires:[]},config:{path:configPath,sha256:hash(canonical(config))},allowedPaths:grant?[]:proposal.allowedPaths,materialPaths:proposal.materialPaths,protectedPaths:proposal.protectedPaths,testPlan,testPlanSha256,approvedIssues:[{number:draft.issue.number,bodySha256:draft.issue.bodySha256,adjudication:adjudication+(issueApproval?' · exchanged Issue review '+draft.issue.bodySha256:''),goal:proposal.goal,acceptance:proposal.acceptance}],authorization:{implement:delegation,test:delegation},budgets:[],executionKind:config.executionKind??'native_capture',demonstrationFixture:false,...(grant?{projectFiles:true as const}:{materialView:'selected_files' as const}),...(verified.workflowPrompt?{workflowPrompt:verified.workflowPrompt}:{}),workRequestId:draft.requestId,...(issueApproval?{issueReviewSha256:issueApproval.sha256}:{}),...(draft.currentCheck?{currentCheck:draft.currentCheck}:{}),...(draft.restart?{initialRepairRounds:0 as const}:{})};
       if(registered&&'kind' in registered&&registered.kind==='project_registered_tests')
         entry.testEnvironment={dependencyHash:registered.dependencyHash,generatedDirectories:registered.generatedDirectories};
+      if(expectedImage)entry.expectedImage=expectedImage;
       const bytes=canonical({schemaVersion:1,kind:'tongxu-issue-implementation-catalog',entries:[entry]}),path=join(this.directory(draft),'implementation.json');await writeFixed(path,bytes);
       beforePost();
       issueApproval?.assertCurrent();

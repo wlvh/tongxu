@@ -200,7 +200,7 @@ export class FormalReviewControls{
    try{
     if(!s.request.supplementVerification)throw new Error('formal_fixed_supplement_test_capture_changed');
     const original=releaseOriginals?historicalWorkOriginals(s.request.supplementVerification):undefined;
-    await verifiedRepairSupplementTests(s.request.supplementVerification,s.request.candidate.H);
+    await verifiedRepairSupplementTests(s.request.supplementVerification,s.request.candidate.H,s.request.material.sourceEvidence.adoptedProjectSupplements);
     if(original){original();releaseOriginals!.push(original);}
    }
    catch{return {...s,terminal:{result:{...s.terminal.result,status:'needs_evidence',recordedStatus:'pass',reason:'formal_fixed_supplement_test_capture_changed'}}};}
@@ -618,7 +618,7 @@ export class FormalReviewControls{
      throw new Error('formal_repair_supplement_evidence_missing');
    }
    if(verification){
-     const tested=await verifiedRepairSupplementTests(verification,H);
+     const tested=await verifiedRepairSupplementTests(verification,H,revisions);
      if(canonical(verification)!==canonical(successor.request.supplementVerification)||
         canonical(tested.tools.map((tool:Row)=>tool.id))!==canonical(revisions.map(item=>repairSupplementTest(item.revision))))
        throw new Error('formal_repair_supplement_evidence_missing');
@@ -733,8 +733,9 @@ export class FormalReviewControls{
       if(revision&&fix?.reviewFixRecord?.supplementVerification){
        const verified=fix.reviewFixRecord.supplementVerification;
        try{
-        const {result}=await readFailedValidationTests(verified.directory,verified.plan,false);
+        const {result,imageId}=await readFailedValidationTests(verified.directory,verified.plan,false);
         if(hash(canonical(fix.reviewFixRecord))!==fix.recordSha256||verified.binding.candidate.H!==fix.H1||
+           revision.validationEnvironment&&(revision.validationEnvironment.imageId!==imageId||verified.plan.project.expectedImage!==imageId)||
            hash(canonical(result))!==verified.binding.testResultCanonicalSha256||
            canonical(projectModelTestResult(result))!==canonical(verified.tests))throw new Error('formal_fixed_supplement_test_capture_changed');
         if(result.passed&&result.tools.some((tool:Row)=>tool.id===repairSupplementTest(revision)&&tool.exitCode===0))coveringCandidate=fix.H1;
@@ -865,7 +866,7 @@ export class FormalReviewControls{
     if(items)originalInbox.push(...items);
    }
    const adopted=[...new Map([...previous,...adoptedRepairRevisions(originalInbox)].map(item=>[item.requestId,item])).values()];
-   const proof=await verifiedRepairSupplementTests(supplementVerification,fix.H1);
+   const proof=await verifiedRepairSupplementTests(supplementVerification,fix.H1,adopted);
    if(!adopted.length||canonical(proof.tools.map((tool:Row)=>tool.id))!==canonical(adopted.map(item=>repairSupplementTest(item.revision))))
      throw new Error('formal_fixed_supplement_test_capture_changed');
    return {supplementVerification,adopted};
@@ -1103,7 +1104,8 @@ export class FormalReviewControls{
     if(canonical(integration?await readFormalIntegrationReview(q.directory,integration):null)!==
        canonical((request.material.sourceEvidence as Row)?.integrationReview??null))
      throw new Error('formal_integration_review_material_changed');
-    if(request.supplementVerification)await verifiedRepairSupplementTests(request.supplementVerification,request.candidate.H);
+    if(request.supplementVerification)await verifiedRepairSupplementTests(request.supplementVerification,request.candidate.H,
+      (request.material.sourceEvidence as Row)?.adoptedProjectSupplements);
     if(request.historicalWorkTestSource)await this.verifyHistoricalWork(q,state);
     if(request.previousOperation&&request.projectWorkTest&&!request.historicalWorkRevalidation)
      await verifiedFormalWorkTests(request.projectWorkTest,request.projectWorkVerification,request.candidate.H,(request.material.sourceEvidence as Row)?.adoptedProjectSupplements,undefined,request.project);

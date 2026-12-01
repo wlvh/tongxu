@@ -248,7 +248,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       const receipts=chat.repairInbox(scope,work.target,operation,round,recheck,settled);
       return Promise.all(receipts.map(async receipt=>{
         const approved=await approvedSupplement(scope,{repository:scope.repository.fullName,target:work.target,H1:H,
-          requestId:'supplement-'+receipt.requestId,text:receipt.text},executionKind);
+          requestId:'supplement-'+receipt.requestId,text:receipt.text},executionKind,undefined,true);
         return {...receipt,...(approved?{revision:approved}:{})};
       }));
     }:undefined;
@@ -482,10 +482,10 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     if(!member||input.H1!==member.head||canonical(member.verification)!==canonical(current))
       throw new Error('project_shared_supplement_test_environment_changed');
   };
-  const approvedSupplement=async(scope:ProjectChatScope,input:SupplementReviewInput,executionKind:string,verification?:SupplementVerification)=>{
+  const approvedSupplement=async(scope:ProjectChatScope,input:SupplementReviewInput,executionKind:string,verification?:SupplementVerification,freezeEnvironment=false)=>{
     const work=await openProjectWork(),group=await memberGroup(scope,input.requestId.slice('supplement-'.length));
     return work.approvedSupplement(group,input,executionKind,verification,async()=>
-      (await openImplementation(scope,input.target.source)).supplementMemberVerification(input.target));
+      (await openImplementation(scope,input.target.source)).supplementMemberVerification(input.target),freezeEnvironment);
   };
   const sharedDeliveryView=async(scope:ProjectChatScope,receipt:string,H?:string,workId?:string)=>{
     const value=await (await openProjectWork()).sharedDelivery(scope,receipt,H,workId);
