@@ -144,10 +144,10 @@ export async function workbenchState(p: WorkbenchPlan) {
       recovery: o.recovery, productionActionAllowed: false
     }));
     let judgmentFeedback:Row;try{judgmentFeedback={available:true,...await QueueStore.observeJudgmentFeedback(s.store,s.item)};}catch(e){judgmentFeedback={available:false,reason:safeError(e)};}
-    const compositionReview=item.summary.composition?await QueueStore.observeCompositionReview(s.store,s.item)
+    const compositionReview=item.summary.composition||item.summary.actualMerge?await QueueStore.observeCompositionReview(s.store,s.item)
       .then(view=>view.packet===item.currentPacket?view:{state:'waiting',reason:'reception_material_changed_refresh_required',reports:[]})
       .catch(error=>({state:'waiting',reason:safeError(error),reports:[]})):null;
-    tasks.push({ ...base, available: true, judgmentFeedback,candidate: item.candidate, ...(item.developmentTask?{developmentTask:item.developmentTask}:{}), ...(item.summary.composition?{composition:item.summary.composition,compositionCurrent:item.compositionCurrent,compositionReview}:{}), currentPacket: item.currentPacket,
+    tasks.push({ ...base, available: true, judgmentFeedback,candidate: item.candidate, ...(item.developmentTask?{developmentTask:item.developmentTask}:{}), ...(item.summary.composition?{composition:item.summary.composition,compositionCurrent:item.compositionCurrent}:{}),...(compositionReview?{compositionReview}:{}), currentPacket: item.currentPacket,
       observationConflict: item.observationConflict, evidenceComplete: item.summary.evidenceComplete,
       sourceObservedAt: item.latestSourceObservation, executionObservedAt: item.latestObservation,
       scope: item.context.scope, arrangement: item.context.arrangement, dependencyGaps: item.dependencyGaps,
@@ -261,6 +261,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   };
   type Local=Awaited<ReturnType<typeof loadLocal>>;
   const locals=new Map<string,{sources:string;value:Promise<Local>}>(),knownRepositories=new Map<string,string>();
+  const receptionBindings=new Map<string,Awaited<ReturnType<typeof QueueStore.observeReceptionScope>>>();
   const openLocal=(plan:WorkbenchPlan,key='legacy',selectedSources?:ReadonlySet<string>,cacheable=true,verify:()=>Promise<void>=async()=>{},project?:FormalWorkbenchProject,readPreferences?:()=>AIPreferenceSnapshot,contactContext?:ContactContext)=>{
     if(closing)throw new Error('workbench_closing');const sources=plan.sources.map(s=>s.id).sort().join(','),old=locals.get(key);
     if(old){if(old.sources!==sources)throw new Error('workbench_project_sources_changed');return old.value;}
@@ -305,8 +306,43 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(plan.overallReviews){plan.overallReviews=plan.overallReviews.filter(r=>allowed.has(r.source));if(!plan.overallReviews.length)delete plan.overallReviews;}
       if(plan.eventPolling){plan.eventPolling=plan.eventPolling.filter(r=>allowed.has(r.source));if(!plan.eventPolling.length)delete plan.eventPolling;}
     }
-    return {plan,allowed,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown,readOnlySources,
+    return {plan,allowed,unclassifiedSource,selectedSourcesUnknown,formalSourcesUnknown,readOnlySources,unavailableSources:availability.unavailableSources,
       project:{account:selection.account,repository:selection.repository,unresolvedSourceCount}};
+  };
+  const checkReceptionScope=async(context:Awaited<ReturnType<typeof projectPlan>>,id:string)=>{
+    const catalog=p.receptionControls;
+    if(!catalog)throw new Error('reception_not_configured');
+    const {source:selected}=await ReceptionControls.namedSource(catalog.path,catalog.sha256,p.sources,id);
+    if(context.unavailableSources.has(selected.id))throw new Error('workbench_project_sources_unknown');
+    if(!context.allowed.has(selected.id))throw new Error('reception_source_not_selected');
+    const observe=async(source:typeof selected)=>{
+      const observed=await QueueStore.observeReceptionScope(source.store,source.item);
+      if(source.formalPR&&(!observed.anchor||!sameFormalPR(observed.anchor,source.formalPR)))throw new Error('formal_delivery_source_changed');
+      receptionBindings.set(source.id,observed);
+      return observed;
+    };
+    const scope=await observe(selected),matches=(others:FormalPRIdentity[])=>scope.subjects.some(subject=>others.some(other=>sameFormalPR(subject,other)));
+    if(scope.anchor?.repository.toLowerCase()!==context.project.repository.fullName.toLowerCase())throw new Error('reception_source_not_selected');
+    const exact=new Map<string,Set<string>>();
+    for(const source of p.sources){
+      const {id,store,item,formalPR}=source;
+      if(!context.allowed.has(id)&&!context.unavailableSources.has(id))continue;
+      const bound=receptionBindings.get(id);
+      if(context.unavailableSources.has(id)){
+        const subjects=bound?.subjects??(formalPR?[formalPR]:[]);
+        if(!bound&&!formalPR||matches(subjects))throw new Error('workbench_project_sources_unknown');
+        continue;
+      }
+      const observed=id===selected.id?scope:await observe(source).catch(error=>{
+        if((error as Error).message==='formal_delivery_source_changed'||!bound&&!formalPR||matches(bound?.subjects??[formalPR!]))throw error;
+        return null;
+      });
+      if(observed?.individual&&observed.anchor&&matches([observed.anchor])){
+        const key=canonical([observed.anchor.repository.toLowerCase(),observed.anchor.pr]),originals=exact.get(key)??new Set<string>();
+        originals.add(canonical([store,item]));exact.set(key,originals);
+        if(originals.size>1)throw new Error('formal_delivery_source_ambiguous');
+      }
+    }
   };
   const verifyProject=async(scope:ReturnType<GitHubProjects['selection']>)=>{if(closing)throw new Error('workbench_closing');await github!.confirmSelection(scope.account.id,scope.repository.id);github!.assertSelection(scope);};
   const installedWorkflowProof=async(scope:ReturnType<GitHubProjects['selection']>,revision:string,packageSha256:string)=>{
@@ -970,10 +1006,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       }
       const context=selection?await projectPlan(selection):null,plan=context?.plan??p;
       const formalRoute=url.pathname.startsWith('/api/formal-review');
+      const receptionRoute=req.method==='POST'&&receptionAction&&context;
       const deferred=!!(formalRoute?context?.unclassifiedSource:context?.project.unresolvedSourceCount)&&!locals.has('project:'+selection?.repository.id);
-      if(req.method!=='GET'&&((formalRoute?context?.formalSourcesUnknown:context?.selectedSourcesUnknown)||deferred))throw new Error('workbench_project_sources_unknown');
+      if(receptionRoute)await checkReceptionScope(context,receptionAction[1]!);
+      else if(req.method!=='GET'&&((formalRoute?context?.formalSourcesUnknown:context?.selectedSourcesUnknown)||deferred))throw new Error('workbench_project_sources_unknown');
       const localPlan:WorkbenchPlan={...plan,sources:plan.sources.filter(source=>p.sources.some(original=>original.id===source.id))};
-      const {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions}=await openLocal(localPlan,selection?'project:'+selection.repository.id:'legacy',context?.allowed,!deferred,selection?()=>verifyProject(selection):async()=>{},selection?{account:selection.account.id,repository:selection.repository.id,fullName:selection.repository.fullName}:undefined,ai&&selection?()=>ai.snapshot(selection):undefined,{sources:plan.sources,scope:selection??undefined,...(selection&&(p.issueImplementation||p.projectWork)?{originalImplementation:{
+      const {controls,deliveryControls,deliveryExecution,ownerControls,scopeFollowups,organization,overall,queueActions,polling,secretary,returns,formal,receptions}=await openLocal(localPlan,selection?'project:'+selection.repository.id:'legacy',context?.allowed,!!receptionRoute||!deferred,selection?()=>verifyProject(selection):async()=>{},selection?{account:selection.account.id,repository:selection.repository.id,fullName:selection.repository.fullName}:undefined,ai&&selection?()=>ai.snapshot(selection):undefined,{sources:plan.sources,scope:selection??undefined,...(selection&&(p.issueImplementation||p.projectWork)?{originalImplementation:{
         target:async(store,target)=>(await openImplementation(selection)).ownerFeedbackTarget(store,target),
         proof:async(store,target)=>(await openImplementation(selection)).ownerFeedbackProof(store,target)
       }}:{})});

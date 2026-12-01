@@ -62,11 +62,16 @@ export class ReceptionControls{
     if(new Set(entries.map(e=>e.entry.id)).size!==entries.length)throw new Error('reception_control_duplicate_id');
     return new ReceptionControls(path,sha256,entries,verify,assertSelection,project,readPreferences,formal);
   }
-  static async stopOriginal(path:string,sha256:string,sources:Source[],id:string,body:Row,
-    project?:Pick<FormalWorkbenchProject,'account'|'repository'>,legacyProject?:FormalWorkbenchProject){
+  static async namedSource<T extends Source>(path:string,sha256:string,sources:T[],id:string){
     const entries=(await this.catalog(path,sha256)).filter(e=>e?.id===id),entry=entries[0];
     const source=entry&&sources.find(s=>s.id===entry.source);
-    if(entries.length!==1||!entry?.compositionReview||!source)throw new Error('reception_source_not_selected');
+    if(entries.length!==1||!entry||!source)throw new Error('reception_source_not_selected');
+    return {entry,source};
+  }
+  static async stopOriginal(path:string,sha256:string,sources:Source[],id:string,body:Row,
+    project?:Pick<FormalWorkbenchProject,'account'|'repository'>,legacyProject?:FormalWorkbenchProject){
+    const {entry,source}=await this.namedSource(path,sha256,sources,id);
+    if(!entry.compositionReview)throw new Error('reception_source_not_selected');
     const q=await QueueStore.open(source.store);
     try{return stopOriginalCompositionReview(q,source,body,project,legacyProject);}finally{q.close();}
   }
@@ -75,7 +80,7 @@ export class ReceptionControls{
   async state(){return Promise.all(this.entries.map(async f=>{
     try{const snapshot=await QueueStore.observe(f.source.store,[f.source.item]),item=snapshot.items.find((i:Row)=>i.id===f.source.item);if(!item)throw new Error('reception_source_not_found');
       const operation=snapshot.operations.filter((o:Row)=>o.item===f.source.item&&o.packet===item.currentPacket).at(-1),receiver=operation?.result?.receiver;
-      const review=f.entry.compositionReview&&item.summary.composition?await this.reviewState(f.source,f.entry.id,item.currentPacket):undefined;
+      const review=f.entry.compositionReview&&(item.summary.composition||item.summary.actualMerge)?await this.reviewState(f.source,f.entry.id,item.currentPacket):undefined;
       return {id:f.entry.id,source:f.source.id,available:true,investmentStopped:snapshot.controls.some((c:Row)=>c.scope===item.context.scope.id&&c.kind==='investment'&&c.stopped),executionKind:f.receiver?.plan.executionKind,packet:item.currentPacket,candidate:item.candidate,eventSource:item.eventSource,phase:receiver?.phase??'not_started',operation:operation?.id??null,currentMaterialMatches:receiver?.currentMaterialMatches??null,verdict:receiver?.judgment?.verdict??null,controllerActive:this.active.has(f.entry.id),problem:this.problems.get(f.entry.id)??null,...(f.receiver?{}:{receiverEnabled:false}),...(review?{review}:{})};
     }catch(error){return {id:f.entry.id,source:f.source.id,available:false,problem:error instanceof Error?error.message:'reception_unavailable',controllerActive:this.active.has(f.entry.id),...(f.receiver?{}:{receiverEnabled:false})};}
   }));}
@@ -148,7 +153,7 @@ export class ReceptionControls{
       if(composition&&(template.schemaVersion!==2||!template.memberSources||template.memberSources.length!==composition.subject.members.length||
          template.memberSources.some((source,i)=>source.manifestHash!==composition.subject.members[i].manifestHash)))
         throw new Error('reception_control_template_binding_invalid');
-      if(composition){
+      if(composition||item.summary.actualMerge){
         const current=await checkFormalReception(q,f.source.item,expectedPacket,template.executionKind,template.objects);
         current?.assertCurrent();
       }else if(!q.formalDeliveryReview(f.source.item,expectedPacket,template.executionKind)&&

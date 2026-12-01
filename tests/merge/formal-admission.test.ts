@@ -639,7 +639,7 @@ for(const change of ['packet','head','base','target','adoption','scope'] as cons
   assert.equal(f.q.status().claims.length,0);
 });
 
-test('the normal reception HTTP action recognizes a configured dual workflow before its first review',async t=>{
+async function receptionHttpFixture(t:TestContext){
   const f=await formalFixture(t),remote=await sourceFixture(t,f.live.candidate.repository);
   const {H,B,target}=f.live.candidate;
   await remote.change({H,B,target});
@@ -654,10 +654,15 @@ test('the normal reception HTTP action recognizes a configured dual workflow bef
   const receptions=join(f.root,'http-reception-controls.json'),receptionBytes=canonical({schemaVersion:1,kind:'tongxu-reception-controls',
     entries:[{id:'explicit-receiver',source:f.entry.source,template:{path:template,sha256:hash(templateBytes)},authorization,budgets:[]}]});
   await writeFile(receptions,receptionBytes);
-  const plan=join(f.root,'http-workbench.json');
-  await writeFile(plan,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Explicit fixture',goal:'Review admission',
+  const plan=join(f.root,'http-workbench.json'),definition={schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Explicit fixture',goal:'Review admission',
     sources:f.sources.map(s=>({...s,title:'Fixture PR'})),formalReview:{path:f.catalog,sha256:hash(catalog)},
-    receptionControls:{path:receptions,sha256:hash(receptionBytes)}}));
+    receptionControls:{path:receptions,sha256:hash(receptionBytes)}};
+  await writeFile(plan,canonical(definition));
+  return {f,remote,definition,plan,H,B,target};
+}
+
+test('the normal reception HTTP action recognizes a configured dual workflow before its first review',async t=>{
+  const {f,plan}=await receptionHttpFixture(t);
   const app=await startWorkbench(plan);
   t.after(()=>app.close());
   const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
@@ -676,6 +681,48 @@ test('the normal reception HTTP action recognizes a configured dual workflow bef
   assert.equal(reception.phase,'not_started');
   assert.equal(await f.count(),0);
   assert.equal(f.q.status().claims.length,0);
+});
+
+test('ordinary project reception isolates an offline same-repository PR by its exact recorded identity',async t=>{
+  const {f,definition,plan,B,target}=await receptionHttpFixture(t),candidate=f.live.candidate,account={id:7,login:'fixture'},
+    repository={id:99,nodeId:'R_FIXTURE',full_name:candidate.repository,description:'Reception fixture',private:true,archived:false,
+      defaultBranchRef:{name:target,target:{oid:B}},updated_at:new Date().toISOString()};
+  const duplicate=await receiverFixture(t),fixtureSource={id:'other-source',title:'Other origin',store:join(f.root,'offline'),item:f.item};
+  for(const mode of ['other-pr','possible-match','selected-unavailable','same-pr','two-readable'] as const){
+    const other=mode==='possible-match'?fixtureSource:mode==='two-readable'?{...fixtureSource,store:duplicate.store,item:duplicate.item}:
+      {...fixtureSource,formalPR:{repository:candidate.repository,pr:mode==='same-pr'?candidate.pr:candidate.pr+1}};
+    const source=definition.sources[0]!;
+    await writeFile(plan,canonical({...definition,githubProjects:true,sources:[mode==='selected-unavailable'?{...source,store:join(f.root,'selected-offline'),
+      formalPR:{repository:candidate.repository,pr:candidate.pr}}:source,other]}));
+    const app=await startWorkbench(plan,undefined,{githubReader:async()=>({query:async op=>({status:200,headers:{},provenance:'local fixture',
+      body:JSON.stringify({data:op==='projects'?{account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository}})})})});
+    try{
+      const url=new URL(app.url),headers={Authorization:'Bearer '+url.hash.slice(1),Origin:url.origin,'Content-Type':'application/json',
+        'X-Tongxu-Account':String(account.id),'X-Tongxu-Project':String(repository.id)};
+      const projects=await fetch(url.origin+'/api/github/projects',{headers});assert.equal(projects.status,200,await projects.text());
+      const expectedPacket=f.q.formalReviews().currentSource(f.item).packet;
+      const post=(action:string,body:unknown)=>fetch(url.origin+'/api/reception/explicit-receiver/'+action,{method:'POST',headers,body:canonical(body)});
+      const check=await post('check',{}),checked=await check.json() as any;
+      assert.equal(check.status,mode==='other-pr'?200:503,JSON.stringify({mode,checked}));
+      if(mode==='other-pr'){
+        assert.equal(checked.newModelInputs,0);
+        const start=await post('start',{expectedPacket});assert.equal(start.status,202,await start.text());
+        for(let i=0;;i++){
+          const state=await (await fetch(url.origin+'/api/state',{headers})).json() as any;
+          const received=state.receptions.find((x:any)=>x.id==='explicit-receiver');
+          if(!received.controllerActive){assert.equal(received.problem,'formal_delivery_review_required');break;}
+          if(i>=80)assert.fail('reception controller did not finish');
+          await delay(25);
+        }
+      }else{
+        const expected=mode==='two-readable'?'formal_delivery_source_ambiguous':'workbench_project_sources_unknown';
+        assert.equal(checked.error,expected,mode);
+        const start=await post('start',{expectedPacket});assert.equal(start.status,503);
+        assert.equal((await start.json() as any).error,expected,mode);
+      }
+    }finally{await app.close();}
+  }
+  assert.equal(await f.count(),0);
 });
 
 for(const split of [false,true])test('a reviewed member cannot authorize reception of the separately tested ordered composition'+(split?' from another configured queue':''),async t=>{

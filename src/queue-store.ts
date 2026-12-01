@@ -193,6 +193,18 @@ export class QueueStore {
       return repository.toLowerCase() as string;
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
+  static async observeReceptionScope(directory:string,item:string){
+    const q=await this.connect(directory,true);
+    try{
+      q.db.exec('BEGIN');
+      const selected=q.item(item),candidate=parse(selected,'candidate');
+      if(candidate.kind==='development-task')return {anchor:null,individual:false,subjects:[]};
+      const anchor=q.formalDeliveryAnchor(item),packet=q.packet(selected.current_packet),summary=parse(packet,'summary');
+      const composition=(summary.composition??(summary.integration?q.integrationMaterial(packet,true)?.source.composition:null)) as Composition|undefined;
+      if(summary.integration&&!composition)throw new Error('formal_delivery_source_unavailable');
+      return {anchor,individual:!composition,subjects:composition?currentMembers(composition):[anchor]};
+    }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
   static async observeManagedRelease(directory:string,query:ManagedReleaseQuery){
     const q=await this.connect(directory,true);
     try{q.db.exec('BEGIN');return q.merges().releaseProof(query);}
@@ -944,7 +956,9 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return this.transaction(()=>{
       const current=this.packet(this.item(item).current_packet);
       if(packet!==undefined&&current.id!==packet)throw new Error('reception_material_changed_refresh_required');
-      const composition=parse(current,'summary').composition as Composition|undefined;
+      const summary=parse(current,'summary');
+      if(summary.actualMerge)return []; // The closed PR's actual merge and Issue have their own evidence gate.
+      const composition=summary.composition as Composition|undefined;
       if(!composition)return null;
       const matches=this.matchingFormalDeliverySources(this.formalDeliveryContexts(),currentMembers(composition));
       for(const {source,context} of matches){
