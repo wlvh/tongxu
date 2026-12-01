@@ -11,7 +11,8 @@ export type ActualMergeValidation={referenceSha256:string;executionKind:'fixture
 const validations=new WeakSet<object>();
 
 /** A matching tree can reuse the original comparison only while its actual
- * verification definition, runtime and observed behavior still match. */
+ * verification definition, runtime and declared results still match. The W2
+ * reader validates stream originals separately from this comparison. */
 export function mergeVerificationIdentity(report:Row,read:(sha256:string)=>Buffer){
   const tools=report.stages.at(-1).tools as Row[],docker=report.schemaVersion===2&&tools.length&&tools.every(tool=>tool.sandbox);
   const runtime=docker?Object.fromEntries(Object.entries(report.toolVersions??{}).filter(([key])=>key.startsWith('runner_'))):report.toolVersions;
@@ -19,7 +20,7 @@ export function mergeVerificationIdentity(report:Row,read:(sha256:string)=>Buffe
     tools:tools.map(tool=>{
       const connection=tool.sandbox&&JSON.parse(read(tool.sandbox.sha256).toString()).connection;
       return {id:tool.id,argv:tool.argv,status:tool.status,exit:tool.exitCode,
-        ...(tool.sampleSet?{samples:tool.sampleSet}:{stdout:tool.stdout?.sha256,stderr:tool.stderr?.sha256}),
+        ...(tool.sampleSet?{samples:tool.sampleSet}:{}),
         environment:connection&&{image:connection.imageId??connection.config.image,engine:connection.engineId,
           server:connection.serverVersion,config:connection.config}};
     })}));

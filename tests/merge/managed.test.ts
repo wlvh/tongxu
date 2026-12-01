@@ -17,6 +17,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { canonical } from '../../src/comparison.js';
+import { mergeVerificationIdentity } from '../../src/merge-validation.js';
 import { actionHash } from '../../src/authority-contract.js';
 import { resourceRequestHash } from '../../src/resource-contract.js';
 import { queueFeatureVersion,queueFormatVersion,enableAssessmentFormat,enableIntegrationFormat,enableMemberRepairFormat,enableMemberRecompositionFormat,enableMemberRefutationFormat } from '../../src/queue-format.js';
@@ -279,11 +280,30 @@ test('actual-version validation consumes a new explicit fixture W2 packet and a 
   const manifestBytes=Buffer.from(JSON.stringify(manifest));await writeFile(join(snapshot,'manifest.json'),manifestBytes);
   const report=JSON.parse((await readFile(join(verification,'verification.json'))).toString());report.id='explicit-actual-version-fixture';report.startedAt=at;report.finishedAt=at;report.inputs[0].candidate=manifest.candidate;report.inputs[0].manifestHash=hash(manifestBytes);report.inputs[0].manifest={sha256:hash(manifestBytes),path:`raw/${hash(manifestBytes)}.bin`,bytes:manifestBytes.length};await writeFile(join(verification,report.inputs[0].manifest.path),manifestBytes,{mode:0o600});
   if(format==='changed-environment')report.toolVersions={...report.toolVersions,node:'v99.1.0'};
+  const finalTool=report.stages.at(-1).tools[0];
+  if(format==='current')for(const stream of ['stdout','stderr']){
+    const output=Buffer.from(`Explicit fixture ${stream} with reporter timing 21.7ms\n`),sha256=hash(output);
+    finalTool[stream]={sha256,path:`raw/${sha256}.bin`,bytes:output.length};
+    await writeFile(join(verification,finalTool[stream].path),output,{mode:0o600});
+  }
   report.stages[0].inputHead=actual.actualBase;report.stages[0].parent=actual.actualBase;report.stages[0].head=actual.actualBase;report.stages[1].parent=actual.actualBase;await writeFile(join(verification,'verification.json'),JSON.stringify(report));
   const store=join(root,'queue'),q=await QueueStore.create(store,'fixture/reception');t.after(()=>q.close());q.enableReceiver();const item=q.import(await readPacket(snapshot,verification,join(f.root,'context-1.json')));
   const material=join(root,'actual-merge-readback.json');await writeFile(material,reference,{mode:0o600});const plan=join(root,'receiver.json');await writeFile(plan,JSON.stringify({...f.receiverPlan,store,item:item.item,material:[{path:material,sha256:hash(reference)}]}),{mode:0o600});
   const received=await runReception(plan);assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
   const calls=await f.count(),requests=f.publisher.requests.length;
+  if(format==='current'){
+    const db=new DatabaseSync(join(store,'queue.sqlite'));
+    try{
+      const replace=db.prepare('UPDATE blobs SET bytes=? WHERE hash=?');
+      for(const stream of ['stdout','stderr']){
+        const {sha256,path}=finalTool[stream],original=await readFile(join(verification,path));
+        assert.equal(replace.run(Buffer.from('damaged fixture '+stream),sha256).changes,1);
+        try{await assert.rejects(validateManagedMerge(f.store,f.operation,store,received.operation),/stored_evidence_hash_mismatch/);}
+        finally{replace.run(original,sha256);}
+      }
+      assert.equal(f.q.merges().status(f.operation).merge.phase,'merged_pending_verification');
+    }finally{db.close();}
+  }
   if(format==='changed-environment'){
     await assert.rejects(validateManagedMerge(f.store,f.operation,store,received.operation),/actual_merge_formal_review_required/);
     assert.equal(f.q.merges().status(f.operation).merge.phase,'merged_pending_verification');
@@ -297,6 +317,22 @@ test('actual-version validation consumes a new explicit fixture W2 packet and a 
   assert.equal((await validateManagedMerge(f.store,f.operation,store,received.operation)).duplicate,true);assert.equal(await f.count(),calls);assert.equal(f.publisher.requests.length,requests);
   const settled=await resourceAction(f.store,f.binding.resourceRequests[0]!,'record-result','background');assert.equal(settled.state,'consumed');
   }
+});
+test('actual-version equivalence keeps declared observations, exit results and actual Docker image identity',()=>{
+  const originals=new Map<string,Buffer>();
+  const sandbox=(imageId:string)=>{
+    const bytes=Buffer.from(canonical({connection:{imageId,engineId:'fixture-engine',serverVersion:'fixture-server',config:{image:'fixture:tag'}}}));
+    const sha256=hash(bytes);originals.set(sha256,bytes);return {sha256};
+  };
+  const sampleSet=(content:string)=>({complete:true,samples:[{id:'behavior',status:'ok',content,identity:null,source:'fixture',sideEffects:null}],gaps:[]});
+  const tool={id:'fixture',argv:['/fixture/runner'],status:'completed',exitCode:0,
+    sandbox:sandbox('sha256:'+hash('fixture image X')),sampleSet:sampleSet('expected behavior')};
+  const report={schemaVersion:2,planHash:hash('fixture plan'),dependencyHash:hash('fixture dependencies'),toolVersions:{runner_verification_sha256:hash('fixture runner')}};
+  const identity=(observation:typeof tool)=>mergeVerificationIdentity({...report,stages:[{tools:[observation]}]},sha=>originals.get(sha)!);
+  const expected=identity(tool);
+  assert.notEqual(identity({...tool,sampleSet:sampleSet('changed behavior')}),expected);
+  assert.notEqual(identity({...tool,sandbox:sandbox('sha256:'+hash('fixture image Y'))}),expected);
+  assert.notEqual(identity({...tool,exitCode:1}),expected);
 });
 test('confirmed unsent cancellation releases the queue target and reports original resource facts without assuming a refund',async t=>{
   const f=await ready(t,'draft');await managedMergeAction(f.store,f.operation,'run');assert.equal(f.ledger.state().claims.length,1);
