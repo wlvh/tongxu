@@ -484,15 +484,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   };
   const approvedSupplement=async(scope:ProjectChatScope,input:SupplementReviewInput,executionKind:string,verification?:SupplementVerification)=>{
     const work=await openProjectWork(),group=await memberGroup(scope,input.requestId.slice('supplement-'.length));
-    if(!group)return work.supplementReview(input,executionKind,undefined,verification);
-    if(group.text!==input.text||!group.members.some(member=>member.id===input.requestId.slice('supplement-'.length)&&
-       canonical(member.target)===canonical(input.target)))throw new Error('project_shared_supplement_binding_changed');
-    const planning=await work.sharedSupplementPlanning(group,executionKind);
-    if(!planning?.decision)return null;
-    if(verification&&(!planning.verification?.imageId||!verification.imageId||!sameSupplementEnvironment(verification,planning.verification)))
-      throw new Error('project_shared_supplement_test_environment_changed');
-    await assertCoveredMemberEnvironment(scope,planning,input,verification);
-    return work.supplementReview(input,executionKind,{kind:'member',decision:planning.decision},verification);
+    return work.approvedSupplement(group,input,executionKind,verification,async()=>
+      (await openImplementation(scope,input.target.source)).supplementMemberVerification(input.target));
   };
   const sharedDeliveryView=async(scope:ProjectChatScope,receipt:string,H?:string,workId?:string)=>{
     const value=await (await openProjectWork()).sharedDelivery(scope,receipt,H,workId);

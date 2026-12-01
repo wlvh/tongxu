@@ -354,21 +354,27 @@ export class ProjectChat{
   supplementGroup(scope:ProjectChatScope,id:string,member=false):SupplementGroup|null{
     return savedSupplementGroup(this.db,scope,id,member)?.group??null;
   }
+  private static readSharedSupplement<T>(root:string,read:(db:DatabaseSync)=>T){
+    const path=join(root,'conversations.sqlite'),st=lstatSync(path);
+    if(!st.isFile()||st.nlink!==1||st.size>64*1024*1024||realpathSync(path)!==path)
+      throw new Error('project_shared_supplement_binding_changed');
+    const db=new DatabaseSync(path,{readOnly:true});
+    try{db.exec('BEGIN');return read(db);}finally{db.close();}
+  }
+  static observeSharedSupplementMember(root:string,scope:ProjectChatScope,id:string){
+    return this.readSharedSupplement(root,db=>{
+      const original=savedSupplementGroup(db,scope,id,true);
+      if(original?.receipts.some(row=>row.cancelled))throw new Error('project_shared_supplement_binding_changed');
+      return original?.group??null;
+    });
+  }
   static sharedCombinationCheckpoint(root:string,scope:ProjectChatScope,group:SupplementGroup){
-    const path=join(root,'conversations.sqlite');
-    const read=()=>{
-      const st=lstatSync(path);
-      if(!st.isFile()||st.nlink!==1||st.size>64*1024*1024||realpathSync(path)!==path)
+    const read=()=>this.readSharedSupplement(root,db=>{
+      const original=savedSupplementGroup(db,scope,group.id);
+      if(!original||canonical(original.group)!==canonical(group)||original.receipts.some(row=>row.cancelled))
         throw new Error('project_shared_supplement_binding_changed');
-      const db=new DatabaseSync(path,{readOnly:true});
-      try{
-        db.exec('BEGIN');
-        const original=savedSupplementGroup(db,scope,group.id);
-        if(!original||canonical(original.group)!==canonical(group)||original.receipts.some(row=>row.cancelled))
-          throw new Error('project_shared_supplement_binding_changed');
-        return canonical(original.receipts);
-      }finally{db.close();}
-    };
+      return canonical(original.receipts);
+    });
     const expected=read();
     return ()=>{if(read()!==expected)throw new Error('project_shared_supplement_binding_changed');};
   }

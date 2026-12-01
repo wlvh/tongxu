@@ -9,7 +9,7 @@ import type {FormalCombinationBinding} from './project-work.js';
 import {ProjectWorkStore,type ProjectDevelopment,type ProjectIssue,type ProjectWorkDraft} from './project-work-store.js';
 import {matchesWorkIssue,withSharedIssueFacts,workIssueFactView} from './project-issue-facts.js';
 import {hash} from './snapshot.js';
-import type {ProjectChatScope} from './project-chat.js';
+import {ProjectChat,type ProjectChatScope} from './project-chat.js';
 import {QueueStore} from './queue-store.js';
 import {FormalReviewControls} from './formal-review-controls.js';
 import type {FormalDeliveryContext} from './formal-delivery-context.js';
@@ -177,6 +177,11 @@ export function storedDeliveryWork(
       const ref=configuration.implementation??work.emptyCatalogReference();
       controls=await IssueImplementationControls.load(ref.path,ref.sha256,scope.repository.fullName,reader,async()=>{});
       controls.setWorkIssue((source,basis,observed)=>work.implementationIssueBasis(scope,source,basis,observed));
+      const original=controls;
+      controls.setSupplementReview((input,kind,verification)=>{
+        const group=shared?ProjectChat.observeSharedSupplementMember(plan.projectSecretary.root,scope,input.requestId.slice('supplement-'.length)):null;
+        return work.approvedSupplement(group,input,kind,verification,()=>original.supplementMemberVerification(input.target));
+      });
       await controls.includeGenerated(shared?members.map(({catalog})=>catalog):[work.storedDeliveryCatalog(scope,target.id)]);
     }
     return controls;

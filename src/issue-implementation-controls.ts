@@ -1327,7 +1327,7 @@ export class IssueImplementationControls{
       const planning=amendment&&!historical?await this.supplementReviewStatus?.(supplementReviewInput(entry.repository,
         target,supplementBase(continuation),compiled,text,continuation.endedRepair)):null;
       let recipient:null|{role:string;work:string;sessionId:string}=null;
-      if(amendment&&(report||state.phase==='active_or_unknown'))try{
+      if(amendment&&(report||state.phase==='active_or_unknown'||state.validationFailure))try{
         const native=report?await validationResultCapture(state):join(state.plan.operationRoot,'implementer');
         const capture=await readRepairSession(native);
         const sent=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line)).filter(message=>message.method==='turn/start');
@@ -1347,8 +1347,7 @@ export class IssueImplementationControls{
           await this.predecessorVerification(q,continuation)))===canonical(amendment);
       const ordinaryRepairSettled=approvalVerified&&successful&&!!recipient&&!this.active.has(target.source+':'+compiled)&&
         !await exists(join(state.plan.workspace,'.git','tongxu-writer.json'))&&state.plan.resourceRequests.every((resource:string)=>!!q.resources().settledOutcome(resource));
-      const adopted=!!amendment&&(!endedRepair||approvalVerified&&!!recipient)&&
-        (!amendment.shared||!!recipient&&!!report&&['completed','no_change'].includes(state.result?.status));
+      const adopted=!!amendment&&!!recipient&&(!endedRepair||approvalVerified);
       return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null,...(amendment.shared?{sharedDecisionSha256:amendment.shared.inputSha256}:{})}:{}),status:state.phase,reason:state.reason||(environmentChanged?'project_supplement_test_environment_changed':endedRepair&&!approvalVerified?'project_supplement_review_required':original.reason),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:true,nativeSessionResumed:false,...(historical?{historical:true}:{})};
     }finally{q.close();}
   }

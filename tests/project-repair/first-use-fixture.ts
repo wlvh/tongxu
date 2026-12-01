@@ -3763,7 +3763,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        row=>row.original.dispatchRecorded
      );
      assert.equal(activeSupplement.id,requestId);
-     assert.equal(activeSupplement.original.adopted,true);
+     assert.equal(activeSupplement.original.adopted,false);
      assert.equal(activeSupplement.original.coveringCandidate,null);
      const underway=await detail(b);
      assert.equal(underway.draft.delivery.H,finished.draft.delivery.H);
@@ -3776,6 +3776,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(failedSupplement.validationFailure.report.decision,'no_change');
      assert.equal(failedSupplement.resultStatus.current,false);
      assert.equal(failedSupplement.draft.delivery.H,finished.draft.delivery.H);
+     const provedAdoption=(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements[0].original;
+     assert.deepEqual([provedAdoption.delivered,provedAdoption.adopted,provedAdoption.coveringCandidate],[true,true,null]);
+     assert.equal(provedAdoption.requirementSha256,hash(amendment));
      assert.equal((await post('/api/project-work/'+b+'/correct-validation',{requestId:finished.draft.requestId})).status,503);
      assert.equal((await post('/api/project-work/'+b+'/correct-validation',{requestId:compiled})).status,202);
      const updated=await until(()=>detail(b),r=>r.draft.delivery?.status==='received'&&r.draft.delivery.H!==finished.draft.delivery.H);
@@ -4567,6 +4570,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        const prior=await checkOrdinary(),failedResult=prior.validationFailure.testsDirectory+'/result.json';
        const originalFailure=await readFile(failedResult),originalWire=await readFile(join(native,'stdin.ndjson'));
        assert.equal((await modelTurns(native)).length,1);
+       const failedMember=(await joinedRow()).original;
+       assert.deepEqual([failedMember.delivered,failedMember.adopted,failedMember.coveringCandidate],[true,true,null]);
+       assert.equal(failedMember.recipient.work,lateTarget.source);
        await app.close();app=await startWorkbench(planPath,undefined,formalDependencies);
        url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
        await get('/api/github/projects');

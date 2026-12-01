@@ -113,6 +113,23 @@ export class ProjectWork{
       return {input:null,source:null,status:{state:'running' as const},decision:null,historicalDecision:null,environmentReview:undefined};
     return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture');
   }
+  async approvedSupplement(group:SupplementGroup|null,input:SupplementReviewInput,executionKind:string,
+    verification:SupplementVerification|undefined,observeEnvironment:()=>Promise<SupplementVerification>){
+    if(!group)return this.supplementReview(input,executionKind,undefined,verification);
+    const id=input.requestId.slice('supplement-'.length);
+    if(group.text!==input.text||!group.members.some(member=>member.id===id&&canonical(member.target)===canonical(input.target)))
+      throw new Error('project_shared_supplement_binding_changed');
+    const planning=await this.sharedSupplementPlanning(group,executionKind);
+    if(!planning?.decision)return null;
+    if(verification&&(!planning.verification?.imageId||!verification.imageId||!sameSupplementEnvironment(verification,planning.verification)))
+      throw new Error('project_shared_supplement_test_environment_changed');
+    if(planning.environmentReview){
+      const member=planning.environmentReview.members.find(row=>row.id===id),current=verification??await observeEnvironment();
+      if(!member||input.H1!==member.head||canonical(member.verification)!==canonical(current))
+        throw new Error('project_shared_supplement_test_environment_changed');
+    }
+    return this.supplementReview(input,executionKind,{kind:'member',decision:planning.decision},verification);
+  }
   private async sharedEnvironment(decision:SharedSupplementDecision){
     const planning=await this.sharedSupplementPlanning(decision.group);
     if(!planning?.decision||canonical(planning.decision)!==canonical(decision)||!planning.verification?.imageId)
