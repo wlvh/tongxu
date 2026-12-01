@@ -22,6 +22,32 @@ function chatData(){const key=chatKey();if(!key)return null;if(!projectChats.has
 const sharedSupplementOption=JSON.stringify({kind:'shared_supplement'});
 const chatWorkTarget=draft=>{if(!draft?.target)return null;const p=JSON.parse(draft.target);return p.kind==='project_work'?p.target:null;};
 function chatDraft(data){if(!data.conversationId)data.conversationId=crypto.randomUUID();if(!data.drafts.has(data.conversationId))data.drafts.set(data.conversationId,{question:'',requestId:crypto.randomUUID()});return data.drafts.get(data.conversationId);}
+function appendSupplementAssociation(data,message,row,targets){
+  if(!message.canAssociateSupplement||!targets.length)return;
+  const control=append(el('details'),el('summary','关联受影响的工作'));
+  const drafts=data.associations??=new Map();
+  if(!drafts.has(message.id))drafts.set(message.id,{open:false,targets:new Set()});
+  const draft=drafts.get(message.id),selected=new Map(),save=el('button','保存原话与所选工作的关联','outline');
+  control.open=draft.open;control.ontoggle=()=>{draft.open=control.open;};
+  const enable=()=>{
+    const count=[...selected.values()].filter(input=>input.checked).length;
+    for(const input of selected.values())input.disabled=!input.checked&&count>=8;
+    save.disabled=count===0;
+  };
+  for(const {title,value} of targets){
+    const checkbox=el('input');checkbox.type='checkbox';checkbox.checked=draft.targets.has(value);
+    checkbox.onchange=()=>{
+      draft.targets=new Set([...selected].filter(([,input])=>input.checked).map(([id])=>id));
+      enable();
+    };
+    selected.set(value,checkbox);
+    control.append(append(el('label'),checkbox,document.createTextNode(title)));
+  }
+  save.type='button';enable();
+  save.onclick=()=>projectSupplementAction('associate-supplement',{requestId:message.id,
+    targets:[...selected].filter(([,input])=>input.checked).map(([value])=>JSON.parse(value))});
+  control.append(save);row.append(control);
+}
 const chatError=e=>({
   project_supplement_test_environment_changed:'原工作登记的验证环境已变化，补充保留，等待核对。',
   project_shared_supplement_test_environment_changed:'原工作的验证环境已变化，或两项工作不能使用同一验证环境，补充保留。',
@@ -206,7 +232,7 @@ function renderProjectChat(){
     if(!original?.historical&&!closed){if(!receipt.secretaryStatus&&!original?.controllerActive&&!['active_or_unknown','returned'].includes(original?.phase)){const resume=el('button','继续原工作请求','outline');resume.onclick=()=>projectSupplementAction('continue-work',{requestId:receipt.id});row.append(resume);}if(!original||['registered','prepared'].includes(original.phase)){const cancel=el('button','撤回原未发送工作','outline');cancel.onclick=()=>projectSupplementAction('cancel-work',{requestId:receipt.id});row.append(cancel);}if(original&&!original.stopped&&!original.status){const stop=el('button','停止原实施后续动作','outline');stop.onclick=()=>projectSupplementAction('stop-work',{requestId:receipt.id});row.append(stop);}}
     workLines.append(row);}workLines.dataset.signature=workSignature;}
   const chatNotice=data.error||(!data.ready?'正在读取项目对话…':data.executionKind==='fixture'?'明确测试样例，不是真实模型回答。':data.busy.some(b=>b.status==='unknown')?'原执行状态尚未核清。新消息可以先保存，待原执行核清后处理。':data.busy.length?'秘书正在处理上一轮。你可以先提交新消息。':'可以继续追问。对话保存在当前项目中，刷新或重开不会重复发送。');if($('project-chat-notice').textContent!==chatNotice)$('project-chat-notice').textContent=chatNotice;
-  const signature=JSON.stringify([!!data.busy.length,data.nextQuestion?.requestId,data.messages.map(m=>[m.id,m.status,m.problem,m.receipt?.reportSha256,m.active,m.owned])]);const lines=$('project-chat-lines');if(lines.dataset.messages!==signature){const followBottom=lines.scrollHeight-lines.scrollTop-lines.clientHeight<80;lines.replaceChildren();for(const m of data.messages){const user=append(el('article',null,'chat-message chat-user'),el('strong','你'),el('p',m.question,'chat-text'),el('small',date(m.createdAt)));lines.append(user);const answer=append(el('article',null,'chat-message chat-assistant'),el('strong','工作秘书'));
+  const signature=JSON.stringify([!!data.busy.length,data.nextQuestion?.requestId,available,data.messages.map(m=>[m.id,m.status,m.problem,m.receipt?.reportSha256,m.active,m.owned,m.canAssociateSupplement])]);const lines=$('project-chat-lines');if(lines.dataset.messages!==signature){const followBottom=lines.scrollHeight-lines.scrollTop-lines.clientHeight<80;lines.replaceChildren();for(const m of data.messages){const user=append(el('article',null,'chat-message chat-user'),el('strong','你'),el('p',m.question,'chat-text'),el('small',date(m.createdAt)));appendSupplementAssociation(data,m,user,available);lines.append(user);const answer=append(el('article',null,'chat-message chat-assistant'),el('strong','工作秘书'));
       if(m.status==='completed'){append(answer,el('div',m.answer,'chat-text'));const detail=append(el('details'),el('summary','查看来源与运行记录'),el('pre',JSON.stringify(m.receipt,null,2),'chat-evidence'));answer.append(detail);}
       else if(m.status==='queued'){
         const awaitingConnection=['github_connection_unavailable','github_service_unavailable'].includes(m.problem);

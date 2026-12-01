@@ -209,7 +209,7 @@ export class ProjectChat{
   }
   async conversation(scope:ProjectChatScope,id:string){
     const c=this.conversationRow(scope,id);for(const row of this.rows(id))await this.recover(row);
-    const messages=[];for(const r of this.rows(id)){let answer=r.report,receipt=r.receipt?JSON.parse(r.receipt):null,status=r.phase,problem=r.problem;if(status==='completed')try{const checked=await this.verified(r.id);if(checked.report!==answer||canonical(checked.receipt)!==canonical(receipt))throw new Error('project_chat_saved_answer_changed');}catch(e){answer=null;receipt=null;status='unavailable';problem=reason(e);}messages.push({id:r.id,parent:r.parent,question:r.question,status,createdAt:r.created_at,finishedAt:r.finished_at,problem,answer,receipt,active:activePhase(r.phase)&&!!(this.active.has(r.id)||r.phase!=='unknown'&&r.pid&&alive(r.pid)),owned:this.active.has(r.id)});}
+    const messages=[];for(const r of this.rows(id)){let answer=r.report,receipt=r.receipt?JSON.parse(r.receipt):null,status=r.phase,problem=r.problem;if(status==='completed')try{const checked=await this.verified(r.id);if(checked.report!==answer||canonical(checked.receipt)!==canonical(receipt))throw new Error('project_chat_saved_answer_changed');}catch(e){answer=null;receipt=null;status='unavailable';problem=reason(e);}messages.push({id:r.id,parent:r.parent,question:r.question,status,createdAt:r.created_at,finishedAt:r.finished_at,problem,answer,receipt,active:activePhase(r.phase)&&!!(this.active.has(r.id)||r.phase!=='unknown'&&r.pid&&alive(r.pid)),owned:this.active.has(r.id),canAssociateSupplement:!!this.supplements&&!this.workRow(r.id)&&!this.supplementUsesId(r.id)});}
     const supplements=await this.supplementState(scope,id);
     const sharedSupplements:Row[]=this.supplements?.group?await Promise.all((this.db.prepare('SELECT id FROM task_supplement_groups WHERE conversation=? AND coordination IS NOT NULL').all(id) as Row[])
       .map(async row=>{
@@ -235,9 +235,8 @@ export class ProjectChat{
     if(!this.accepting)throw new Error('project_chat_closing');const b=structuredClone(body) as Row;
     if(!exactKeys(b,['conversationId','requestId','parent','question',...(b&&Object.hasOwn(b,'workTarget')?['workTarget']:[])])||!chatId(b.conversationId)||!chatId(b.requestId)||!(b.parent===null||chatId(b.parent))||typeof b.question!=='string'||!b.question.trim()||b.question.length>8192||b.question.includes('\0')||Object.hasOwn(b,'workTarget')&&!projectWorkTarget(b.workTarget))throw new Error('project_chat_question_invalid');
     const duplicate=()=>{
-      if(this.db.prepare('SELECT id FROM task_supplements WHERE id=? UNION SELECT id FROM task_supplement_groups WHERE id=?').get(b.requestId,b.requestId))throw new Error('project_chat_request_changed');
       const old=this.db.prepare('SELECT * FROM messages WHERE id=?').get(b.requestId) as Row|undefined;
-      if(!old)return null;
+      if(!old){if(this.supplementUsesId(b.requestId))throw new Error('project_chat_request_changed');return null;}
       this.conversationRow(scope,old.conversation);
       if(old.conversation!==b.conversationId||old.question!==b.question||old.parent!==b.parent||(this.workRow(b.requestId)?.target??null)!==(b.workTarget?canonical(b.workTarget):null))throw new Error('project_chat_request_changed');
       return {conversationId:b.conversationId,requestId:b.requestId,duplicate:true,status:old.phase as string,newModelInputs:0};
@@ -464,22 +463,45 @@ export class ProjectChat{
   async receiveSupplement(scope:ProjectChatScope,body:unknown){
     if(!this.accepting||!this.supplements)throw new Error('project_supplement_consumer_unavailable');const b=body as Row;
     if(b&&Object.hasOwn(b,'targets'))return this.receiveSharedSupplement(scope,b);
+    return this.receiveSingleSupplement(scope,b);
+  }
+  private supplementUsesId(id:string){
+    return this.db.prepare('SELECT id FROM task_supplements WHERE id=? UNION SELECT id FROM task_supplement_groups WHERE id=?').get(id,id);
+  }
+  async associateSupplement(scope:ProjectChatScope,body:unknown){
+    if(!this.accepting||!this.supplements)throw new Error('project_supplement_consumer_unavailable');
+    const b=body as Row;
+    if(!exactKeys(b,['requestId','targets'])||!chatId(b.requestId)||!Array.isArray(b.targets)||!b.targets.length||
+      b.targets.length>8||!b.targets.every(supplementTarget))throw new Error('project_supplement_invalid');
+    const readQuestion=()=>{
+      const message=this.db.prepare('SELECT conversation,question FROM messages WHERE id=?').get(b.requestId) as Row|undefined;
+      if(!message||this.workRow(b.requestId))throw new Error('project_supplement_question_not_registered');
+      this.conversationRow(scope,message.conversation);
+      return message;
+    };
+    const question=readQuestion(),input={requestId:b.requestId,conversationId:question.conversation,text:question.question};
+    const checkQuestion=()=>{if(canonical(readQuestion())!==canonical(question))throw new Error('project_chat_request_changed');};
+    return b.targets.length===1?this.receiveSingleSupplement(scope,{...input,target:b.targets[0]},checkQuestion):
+      this.receiveSharedSupplement(scope,{...input,targets:b.targets},checkQuestion);
+  }
+  private async receiveSingleSupplement(scope:ProjectChatScope,b:Row,checkQuestion?:()=>void){
     if(!exactKeys(b,['conversationId','requestId','target','text'])||!chatId(b.conversationId)||!chatId(b.requestId)||!supplementTarget(b.target)||typeof b.text!=='string'||!b.text.trim()||b.text.length>8192||b.text.includes('\0'))throw new Error('project_supplement_invalid');
     const target=canonical(b.target),old=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(b.requestId) as Row|undefined;
     if(old){this.conversationRow(scope,old.conversation);if(old.conversation!==b.conversationId||old.target!==target||old.text!==b.text)throw new Error('project_supplement_id_is_fixed');return {requestId:b.requestId,received:true,duplicate:true,newModelInputs:0};}
     await this.verify(scope);
-    if(!await this.supplements.registered(scope,b.target))throw new Error('project_supplement_target_not_registered');
+    if(!await this.supplements!.registered(scope,b.target))throw new Error('project_supplement_target_not_registered');
     await this.verify(scope);
     this.transaction(()=>{
       const repeated=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(b.requestId) as Row|undefined;if(repeated){this.conversationRow(scope,repeated.conversation);if(repeated.conversation!==b.conversationId||repeated.target!==target||repeated.text!==b.text)throw new Error('project_supplement_id_is_fixed');return;}
-      if(this.db.prepare('SELECT id FROM messages WHERE id=? UNION SELECT id FROM task_supplement_groups WHERE id=?').get(b.requestId,b.requestId))throw new Error('project_chat_request_changed');
+      checkQuestion?.();
+      if(this.supplementUsesId(b.requestId)||!checkQuestion&&this.db.prepare('SELECT id FROM messages WHERE id=?').get(b.requestId))throw new Error('project_chat_request_changed');
       const c=this.db.prepare('SELECT id FROM conversations WHERE id=?').get(b.conversationId);if(c)this.conversationRow(scope,b.conversationId);else{const count=this.db.prepare('SELECT COUNT(*) n FROM conversations WHERE account=? AND repository=?').get(scope.account.id,scope.repository.id) as Row;if(count.n>=128)throw new Error('project_chat_history_limit');this.db.prepare('INSERT INTO conversations VALUES (?,?,?,?,?,?,?)').run(b.conversationId,scope.account.id,scope.repository.id,scope.repository.nodeId,scope.repository.fullName,b.text.slice(0,80),now());}
       const rows=this.supplementRows(b.conversationId);if(rows.length>=32||Buffer.byteLength(canonical([...new Map(rows.map(row=>[row.original_id??row.id,this.supplementText(row)])).values()]))+Buffer.byteLength(b.text)>192*1024)throw new Error('project_supplement_history_limit');
       this.db.prepare('INSERT INTO task_supplements(id,conversation,target,text,created_at) VALUES(?,?,?,?,?)').run(b.requestId,b.conversationId,target,b.text,now());
     });
     return {requestId:b.requestId,received:true,duplicate:false,newModelInputs:0,meaning:'saved_intent_not_native_delivery'};
   }
-  private async receiveSharedSupplement(scope:ProjectChatScope,b:Row){
+  private async receiveSharedSupplement(scope:ProjectChatScope,b:Row,checkQuestion?:()=>void){
     if(!exactKeys(b,['conversationId','requestId','targets','text'])||!chatId(b.conversationId)||!chatId(b.requestId)||
       !Array.isArray(b.targets)||b.targets.length<2||b.targets.length>8||
       !b.targets.every(supplementTarget)||
@@ -500,8 +522,9 @@ export class ProjectChat{
     await this.verify(scope);
     return this.transaction(()=>{
       if(duplicate())return receipt(true);
-      const occupied=(id:string)=>this.db.prepare('SELECT id FROM messages WHERE id=? UNION SELECT id FROM task_supplements WHERE id=? UNION SELECT id FROM task_supplement_groups WHERE id=?').get(id,id,id);
-      if(occupied(b.requestId))throw new Error('project_chat_request_changed');
+      const occupied=(id:string)=>this.supplementUsesId(id)||this.db.prepare('SELECT id FROM messages WHERE id=?').get(id);
+      checkQuestion?.();
+      if(this.supplementUsesId(b.requestId)||!checkQuestion&&occupied(b.requestId))throw new Error('project_chat_request_changed');
       this.ensureConversation(scope,b.conversationId,b.text.slice(0,80));
       const rows=this.supplementRows(b.conversationId),texts=[...new Map(rows.map(row=>[row.original_id??row.id,this.supplementText(row)])).values()];
       if(rows.length+targets.length>32||Buffer.byteLength(canonical(texts))+Buffer.byteLength(b.text)>192*1024)throw new Error('project_supplement_history_limit');

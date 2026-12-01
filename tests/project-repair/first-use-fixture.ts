@@ -20,7 +20,7 @@ import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {ProjectChat,type ProjectChatScope} from '../../src/project-chat.js';
 import type {GitHubReaderFactory} from '../../src/github-projects.js';
 import {canonical} from '../../src/comparison.js';
-import {BoundedCodexSession,findingSchema} from '../../src/repair-native.js';
+import {BoundedCodexSession,findingSchema,projectSecretarySchema} from '../../src/repair-native.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {AISettings,currentAIChoice} from '../../src/ai-settings.js';
 import {prepareWorkProposal} from '../../src/project-work-preparation.js';
@@ -1825,9 +1825,17 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }
      return;
    }
-   const b=await originalWork(202),beforeTrace=await readFile(f.trace),text=sharedText;
+   const b=await originalWork(202),text=sharedText;
    const body={conversationId,requestId:id,targets:[a.target,b.target],text};
-   assert.equal((await ask('supplement',body)).status,202);
+   if(fault==='shared-interface-pass'){
+     assert.equal((await ask('ask',{conversationId,requestId:id,parent:null,question:text})).status,202);
+     await until(value=>value.messages[0]&&!['registered','running','queued'].includes(value.messages[0].status));
+     await reopen();
+     const saved=(await get(conversation)).value.messages[0];
+     assert.deepEqual([saved.id,saved.question,saved.canAssociateSupplement],[id,text,true]);
+     assert.equal((await ask('associate-supplement',{requestId:id,targets:body.targets})).status,202);
+   }else assert.equal((await ask('supplement',body)).status,202);
+   const beforeTrace=await readFile(f.trace);
    const group=async()=>(await get(conversation)).value.sharedSupplements?.[0];
    let receipt=await group();assert.equal(receipt?.state,'awaiting_shared_review');
    const anchor=receipt.members.find((member:any)=>member.target.source===a.target.source).id;
@@ -3535,13 +3543,27 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          if(args[0]===other.catalog.path)throw new Error('fixture_unrelated_work_catalog_unavailable');
          return originalLoad(...args);
        });
+       let reachedSecretary!:()=>void,releaseSecretary!:()=>void;
+       const busyReached=new Promise<void>(resolve=>{reachedSecretary=resolve;}),busyGate=new Promise<void>(resolve=>{releaseSecretary=resolve;});
+       const secretaryTurn=BoundedCodexSession.prototype.turn,busyId=randomUUID(),busyText='请核对项目中的原工作。';
+       const busy=t.mock.method(BoundedCodexSession.prototype,'turn',async function(this:BoundedCodexSession,...args:Parameters<typeof secretaryTurn>){
+         if(args[2]===projectSecretarySchema&&JSON.parse(args[0]).question===busyText){reachedSecretary();await busyGate;}
+         return secretaryTurn.apply(this,args);
+       });
        try{
          const {title:_,...targetC}=targets.find(t=>t.source===other.source)!;
+         const ask='/api/project-secretary/ask',associate='/api/project-secretary/associate-supplement';
+         assert.equal((await post(ask,{conversationId:shared.conversationId,requestId:busyId,parent:null,question:busyText})).status,202);
+         await busyReached;
+         const freeText={conversationId:shared.conversationId,requestId:shared.requestId,parent:busyId,question:shared.text};
+         const queued=await post(ask,freeText);assert.equal(queued.status,202);assert.equal(queued.value.status,'queued');
          const before=await readFile(f.trace);
-         const receipt=await post('/api/project-secretary/supplement',shared);
+         const receipt=await post(associate,{requestId:shared.requestId,targets:shared.targets});
          assert.equal(receipt.status,202,JSON.stringify(receipt.value));
          assert.equal(receipt.value.newModelInputs,0);
-         assert.equal((await post('/api/project-secretary/supplement',{...shared,targets:[target,targetA]})).value.duplicate,true);
+         assert.equal((await post(associate,{requestId:shared.requestId,targets:[target,targetA]})).value.duplicate,true);
+         assert.equal((await post(associate,{requestId:shared.requestId,targets:[targetA]})).status,503);
+         assert.equal((await post(ask,freeText)).value.duplicate,true);
          const single={conversationId:shared.conversationId,requestId:randomUUID(),target,text:'Keep this original single receipt.'};
          assert.equal((await post('/api/project-secretary/supplement',single)).status,202);
          const invalid={...shared,requestId:randomUUID(),targets:[targetA,{...target,operation:targetA.operation}]};
@@ -3558,14 +3580,22 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          assert.ok(cold.value.conversations.some((row:any)=>row.id===shared.conversationId));
          assert.deepEqual(cold.value.supplementTargetProblems.map(({source,reason}:any)=>[source,reason]),
            [[targetC.source,'fixture_unrelated_work_catalog_unavailable']]);
-         const reopened=await get('/api/project-secretary/conversations/'+shared.conversationId);
-         assert.deepEqual(reopened.value.supplements.map((row:any)=>[row.id,row.originalRequestId,row.text]),
-           saved.map((row:any)=>[row.id,row.originalRequestId,row.text]));
+         const coldApp=await startWorkbench(planPath,undefined,dependencies);
+         try{
+           const coldUrl=new URL(coldApp.url),coldHeaders={...headers,Authorization:'Bearer '+coldUrl.hash.slice(1),Origin:coldUrl.origin};
+           assert.equal((await fetch(coldUrl.origin+'/api/github/projects',{headers:coldHeaders})).status,200);
+           const response=await fetch(coldUrl.origin+'/api/project-secretary/conversations/'+shared.conversationId,{headers:coldHeaders});
+           assert.equal(response.status,200);
+           const reopened=await response.json() as any;
+           assert.deepEqual(reopened.supplements.map((row:any)=>[row.id,row.originalRequestId,row.text]),saved.map((row:any)=>[row.id,row.originalRequestId,row.text]));
+           assert.deepEqual(reopened.messages.map((row:any)=>[row.id,row.question,row.canAssociateSupplement]),
+             [[busyId,busyText,true],[shared.requestId,shared.text,false]]);
+         }finally{await coldApp.close();}
          assert.deepEqual(await readFile(f.trace),before);
          for(const row of saved)assert.equal((await post('/api/project-secretary/cancel-supplement',{requestId:row.id})).status,200);
          release.get(b)!();
          await until(()=>detail(b),row=>row.draft.delivery?.status==='received');
-       }finally{off.mock.restore();}
+       }finally{releaseSecretary();busy.mock.restore();off.mock.restore();}
        for(const end of release.values())end();
        await until(async()=>Promise.all([a,b,c].map(detail)),rows=>rows.every(row=>row.draft.delivery?.status==='received'));
        return;
