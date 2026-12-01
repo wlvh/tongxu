@@ -191,6 +191,32 @@ test('a busy secretary keeps the bounded task supplement composer available and 
  p.run(`chatData().supplements=[${JSON.stringify(receipt)}];renderProjectChat()`);assert.equal(p.nodes.get('project-chat-supplements')!.children[0]!.children[0]!.textContent,'补充已收件');assert.equal(p.mainRenders(),0);
 });
 
+test('a saved ordinary question can select two affected works while the secretary is busy',async()=>{
+  const p=await page(),targets=[{source:'work-a',requestId:A,task:'A',operation:A},{source:'work-b',requestId:B,task:'B',operation:B}];
+  p.document.createTextNode=(text:string)=>({textContent:text,children:[]});
+  const message={id:B,question:'  保留这条原话，再补充两项工作。\n',status:'queued',canAssociateSupplement:true};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:[message],
+    busy:[{requestId:A,status:'running'}],supplementTargets:targets.map((target,i)=>({...target,title:'工作 '+(i+1)}))})});renderProjectChat()`);
+  const control=()=>p.nodes.get('project-chat-lines')!.children[0]!.children.find(el=>el.tag==='details')!;
+  const button=()=>control().children.find(el=>el.tag==='button')!;
+  assert.equal(control().children[0]!.textContent,'关联受影响的工作');
+  assert.equal(button().disabled,true);
+  control().open=true;control().ontoggle();
+  for(const label of control().children.filter(el=>el.tag==='label')){
+    const input=label.children[0]!;input.checked=true;input.onchange();
+  }
+  p.run("chatData().messages[0].active=true;renderProjectChat();loadProjectChat=async()=>{}");
+  assert.equal(control().open,true);
+  assert.equal(button().disabled,false);
+  const save=button().onclick();
+  assert.equal(p.sends[0]!.path,'/api/project-secretary/associate-supplement');
+  assert.deepEqual(JSON.parse(p.sends[0]!.options.body),{requestId:B,targets});
+  p.sends[0]!.resolve({ok:true,json:async()=>({received:true,newModelInputs:0})});await save;
+  p.run('chatData().messages[0].canAssociateSupplement=false;renderProjectChat()');
+  assert.equal(control(),undefined);
+  assert.equal(p.sends.length,1);
+});
+
 
 
 test('S2 supplement readback preserves full original receipt IDs and cancellation identity', async () => {
