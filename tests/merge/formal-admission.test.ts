@@ -750,7 +750,7 @@ test('ordinary project reception isolates an offline same-repository PR by its e
   assert.equal(await f.count(),0);
 });
 
-test('the normal workbench isolates a corrupt composition report in the same queue while a selected corrupt report blocks',async t=>{
+for(const polling of [false,true])test('the normal workbench isolates a corrupt composition report in the same queue while a selected corrupt report blocks'+(polling?' with timed source checks':''),async t=>{
   const {f,remote,definition,plan,H,B,target}=await receptionHttpFixture(t);
   const docker=await dockerProtocolFixture(t),repo=f.live.candidate.repository;
   const heads=[H,await f.newHead()],snapshots=[];
@@ -782,6 +782,7 @@ test('the normal workbench isolates a corrupt composition report in the same que
       peer:{tool:'kimi',executable:peer.binary,model:'fixture/model',effort:'future-depth'},budgets:[]}}]});
   await writeFile(catalogPath,catalogBytes);
   await writeFile(plan,canonical({...definition,sources:[...definition.sources,other],githubProjects:true,
+    ...(polling?{eventPolling:[{source:f.entry.source,profileSha256:hash(canonical(remote.profile)),maxTicks:1}]}:{}),
     aiSettings:{root:join(f.root,'ai-settings'),configured:[{tool:'kimi',path:peer.binary}],disabledMcpServers:[]},
     receptionControls:{path:catalogPath,sha256:hash(catalogBytes)}}));
   const db=new DatabaseSync(join(f.store,'queue.sqlite'));
@@ -806,6 +807,15 @@ test('the normal workbench isolates a corrupt composition report in the same que
     };
     await request('/api/github/projects');
     const state=()=>request('/api/state');
+    if(polling){
+      const deadline=Date.now()+5000;
+      for(;;){
+        const tick=(await state()).sourcePolling?.[0];
+        if(tick?.checksFinished===1){assert.deepEqual(tick.prs,remote.profile.prs);assert.equal(tick.lastError,null);break;}
+        if(Date.now()>deadline)assert.fail(JSON.stringify(tick));
+        await delay(30);
+      }
+    }
     const selected=(await state()).tasks;
     assert.equal(selected.find((task:any)=>task.id===f.entry.source).available,true);
     assert.equal(selected.find((task:any)=>task.id===other.id).available,false);

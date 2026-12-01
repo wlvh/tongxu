@@ -470,6 +470,7 @@ test('first use explicit implementer settings freeze new plans while owner and l
 for(const mode of ['readonly-restart','readonly-index','readonly-flags','readonly-wire','readonly-nonread','readonly-terminal','readonly-release','readonly-check','readonly-zero-failed','readonly-project-restart'])test('first use ended readonly timeout strict host evidence '+mode,t=>firstUseProjectWork(t,mode));
 test('ordinary project restarts after an ended timeout with a healthy failed registered test',t=>firstUseProjectWork(t,'readonly-project-test'));
 test('first reviewed test runs without preparation input and restarts from the same H0 under its original Owner grant',t=>firstUseProjectWork(t,'readonly-first-registered-test'));
+for(const mode of ['valid','expired','replaced'])test('later work closes its original reused project grant when '+mode,t=>firstUseProjectWork(t,'readonly-reused-grant-'+mode));
 test('first reviewed test cannot start its prepared successor after the original Owner grant is revoked',t=>firstUseProjectWork(t,'readonly-first-registered-revoked'));
 test('stopped ordinary project cold-closes the original ended readonly timeout',t=>firstUseProjectWork(t,'readonly-project-stop'));
 test('ordinary project closes an ended tested timeout after grant expiry and requires fresh preparation and Owner approval',t=>firstUseProjectWork(t,'readonly-project-expired-grant'));
@@ -533,6 +534,7 @@ test('both formal review entries and reception follow the exact linked work past
 test('both formal review pages and delivery track an updated material packet on the same candidate',t=>firstUseProjectWork(t,'ordinary-formal-material-change'));
 test('normal project work reuses reviewed validation and starts after a separate preparation interruption',t=>firstUseProjectWork(t,'project-new-file-registered-validation'));
 test('first reviewed Issues run linked or project validation with one engineering owner each',t=>firstUseProjectWork(t,'project-new-file-first-validation'));
+test('the normal registered preparation resumes a closed partial preparation at its reviewed H0 after a fast-forward',t=>firstUseProjectWork(t,'project-reviewed-partial-preparation'));
 test('the first reviewed Issue fixes its registered test before the first Owner approval and sends one engineering input',t=>firstUseProjectWork(t,'project-new-file-first-without-delegation'));
 test('first reviewed TypeScript work waits for its registered environment and builds the actual tested candidate',async t=>{
  if(!process.env.TONGXU_TEST_REGISTERED_NODE_MODULES)return t.skip('Requires registered Node dependencies for the configured Docker platform');

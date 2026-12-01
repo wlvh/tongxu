@@ -438,17 +438,22 @@ export class ProjectWork{
       throw new Error('project_work_registered_test_environment_changed');
     return preparation?.verification??this.config.verification;
   }
-  private restartDevelopment(scope:ProjectChatScope,draft:ProjectWorkDraft,project:boolean){
+  private restartDevelopment(scope:ProjectChatScope,draft:ProjectWorkDraft,project:boolean,closingOriginal=false){
     if(!draft.restart)return null;
     const original=draft.restart.predecessor.project;
     if(Boolean(original)!==project||Boolean(draft.projectDevelopment)!==project)throw new Error('project_development_restart_requires_original_scope');
     if(!original)return null;
-    const grant=this.store.development(scope);
+    // Reused work records its grant at preparation. The project's current
+    // grant can change without changing that already registered operation.
+    const grant=(closingOriginal?draft.preparation?.registeredDevelopment:undefined)??this.store.development(scope);
     if(!isRestartableHostFailure(draft.restart.predecessor.failureKind)||!grant?.approval||grant.approval.adoption!==original.adoption||
        grant.approval.delegation!==original.delegation||!Number.isFinite(Date.parse(grant.expiresAt))||
        join(this.config.root,'works',grant.work,'version-'+grant.version,'development','queue')!==original.store)
       throw new Error('project_work_restart_project_authorization_changed');
     return grant;
+  }
+  private mayRestartWithDevelopment(scope:ProjectChatScope,grant:ProjectDevelopment){
+    return Date.parse(grant.expiresAt)>Date.now()&&canonical(this.activeDevelopment(scope))===canonical(grant);
   }
   private checkRestartMode(scope:ProjectChatScope,draft:ProjectWorkDraft,project:boolean,starting=false){
     const grant=this.restartDevelopment(scope,draft,project);
@@ -469,8 +474,8 @@ export class ProjectWork{
   private expiredPreparedRestart(scope:ProjectChatScope,d:ProjectWorkDraft){
     if(!d.restart||d.catalog||d.version!==d.restart.successor.version)return null;
     this.checkRestartIdentity(d);
-    const grant=this.restartDevelopment(scope,d,!!d.projectDevelopment);
-    return grant&&Date.parse(grant.expiresAt)<=Date.now()?d.restart.predecessor:null;
+    const grant=this.restartDevelopment(scope,d,!!d.projectDevelopment,true);
+    return grant&&!this.mayRestartWithDevelopment(scope,grant)?d.restart.predecessor:null;
   }
   private developmentScope(grant:ProjectDevelopment){return 'development-'+grant.work+'-v'+grant.version;}
   private async executor(preparation=false){const b=await regular(this.config.executor.path);if(hash(b)!==this.config.executor.sha256)throw new Error('project_work_executor_changed');const config=JSON.parse(b.toString()) as RepairConfig;return preparation&&this.config.preparationTimeoutMs!==undefined?{...config,timeoutMs:this.config.preparationTimeoutMs}:config;}
@@ -1029,15 +1034,26 @@ export class ProjectWork{
       workflowRevision,
       ...(linked?{issueReviewRequired:true as const}:{}),createdAt:at,updatedAt:at,revision:0,version:0,requestId:randomUUID(),stage:failure?'needs_input':'draft',problem:failure,events:[{at,kind:'draft_saved',detail:'Saved without model input or implementation'}]},!b.newWork);
   }
+  private async preparationEnded(prepared:NonNullable<ProjectWorkDraft['preparation']>){
+    if(processState(prepared.pid)!=='ended')return false;
+    const native=join(prepared.directory,'native');
+    if(!await exists(native))return true;
+    try{
+      const {pid}=JSON.parse((await regular(join(native,'process.json'),4096)).toString());
+      const exit=JSON.parse((await regular(join(native,'exit.json'),4096)).toString());
+      if(processState(pid)!=='ended'||!(Number.isInteger(exit.code)||typeof exit.signal==='string')||
+         !Number.isFinite(Date.parse(exit.at)))return false;
+      process.kill(-pid,0);
+      return false;
+    }catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}
+  }
   private async recover(scope:ProjectChatScope,d:ProjectWorkDraft){
     if(d.stage!=='preparing'||this.active.has(d.id))return d;
     const prepared=d.preparation as Row|undefined;if(!prepared)return this.save(scope,{...d,stage:'needs_input',problem:'project_work_preparation_interrupted'},'preparation_interrupted','No native preparation was registered');
     try{
       const result=await readWorkProposal(prepared.directory,sourceFor(scope,d));return this.save(scope,{...d,preparation:{...d.preparation!,...result},stage:result.ready?'prepared':'needs_input',problem:result.ready?null:result.validationProblem??'project_work_requirements_need_clarification'},'preparation_recovered','Read original complete preparation; no new model input');
     }catch{}
-    if(processState(prepared.pid)!=='ended')return {...d,problem:'project_work_preparation_active_or_unknown'};
-    const native=join(prepared.directory,'native');
-    if(await exists(native)&&!await exists(join(native,'exit.json')))return {...d,problem:'project_work_preparation_active_or_unknown'};
+    if(!await this.preparationEnded(d.preparation!))return {...d,problem:'project_work_preparation_active_or_unknown'};
     return this.save(scope,{...d,stage:'needs_input',problem:'project_work_preparation_interrupted'},'preparation_interrupted','Original incomplete preparation retained; a new version requires an explicit action');
   }
   async state(scope:ProjectChatScope){
@@ -1489,11 +1505,17 @@ export class ProjectWork{
       d=this.store.get(scope,id);
       if(reuseValidation&&!original(d))return;
       if(!observedHead||!/^[a-f0-9]{40}$/.test(observedHead))throw new Error('project_work_repository_commit_required');
-      const reviewedHead=d.issue.defaultHead,bodySha256=hash(live.body);
-      const keepReviewedHead=reuseValidation&&!d.preparation&&reviewedHead&&/^[a-f0-9]{40}$/.test(reviewedHead)&&
+      const reviewedHead=d.issue.defaultHead,bodySha256=hash(live.body),previousPreparation=d.preparation;
+      const interrupted=reuseValidation&&previousPreparation&&!previousPreparation.proposal&&
+        d.events.findLast(event=>['preparation_started','preparation_interrupted','preparation_completed','preparation_recovered'].includes(event.kind))?.kind==='preparation_interrupted';
+      const sameReviewedIssue=reviewedHead&&/^[a-f0-9]{40}$/.test(reviewedHead)&&
         d.issue.defaultBranch&&d.issue.defaultBranch===live.defaultBranch&&d.issue.number===live.number&&d.issue.url===live.url&&
         (!d.issue.githubIssue||d.issue.githubIssue.id===live.githubIssue?.id)&&d.issue.bodySha256===bodySha256;
-      const H=keepReviewedHead?reviewedHead:observedHead;
+      if(interrupted&&(!await this.preparationEnded(previousPreparation)||!sameReviewedIssue||
+        previousPreparation.H!==reviewedHead||previousPreparation.repositoryPath!==repositoryPath||d.goal!==b.goal))
+        throw new Error('project_work_source_changed_prepare_again');
+      const keepReviewedHead=reuseValidation&&(!previousPreparation||interrupted)&&sameReviewedIssue;
+      const H=keepReviewedHead?reviewedHead!:observedHead;
       const issue=keepReviewedHead?{...live,defaultHead:H}:live;
       const source:FixedRepository={path:repositoryPath,H,repository:scope.repository.fullName};
       const profile=workAuthorityProfile(this.config.owner,scope,d.issue.number);
@@ -1531,8 +1553,12 @@ export class ProjectWork{
         if(job.stop||!this.accepting)throw new Error('project_work_stopped');
       }
       const verification=(registered&&'verification' in registered?registered.verification:undefined)??this.config.verification;
+      if(interrupted&&(previousPreparation.registeredValidation&&canonical(previousPreparation.registeredValidation)!==canonical(registered?.reference)||
+         previousPreparation.verification&&canonical(previousPreparation.verification)!==canonical(verification)||
+         previousPreparation.workflowPrompt&&canonical(previousPreparation.workflowPrompt)!==canonical(workflowPrompt)))
+        throw new Error('project_work_registered_validation_changed');
       try{
-        d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,sourceStore:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},issueFacts:undefined,...(issueReviewRequired||registered?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),...(registered?.grant?{registeredDevelopment:registered.grant}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started',registered?'Host checks for a fixed registered validation':'Explicit read-only engineering preparation');
+        d=this.save(scope,{...d,prior,catalog:undefined,source:undefined,sourceStore:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,restart:undefined,stopRequested:false,projectDevelopment:undefined,goal:b.goal,draftGoal:undefined,issue:{...issue,bodySha256},issueFacts:undefined,...(issueReviewRequired||registered?{issueReviewRequired:true as const}:{}),version,requestId:randomUUID(),stage:'preparing',problem:null,preparation:{directory,H,repositoryPath,verification,issueReviewRequired:issueReviewRequired||useSourcedWorkflow,...(workflowPrompt?{workflowPrompt}:{}),...(workflowActive?{workflowActive:true as const}:{}),...(workflowProblem?{workflowProblem}:{}),...(registered?{registeredValidation:registered.reference}:{}),...(registered?.grant?{registeredDevelopment:registered.grant}:{}),inputSha256:'',pid:process.pid,observedAt:now()}},'preparation_started',registered?'Host checks for a fixed registered validation':'Explicit read-only engineering preparation');
       }catch(error){
         if(reuseValidation&&problem(error)==='project_work_revision_changed')return;
         throw error;
@@ -1592,7 +1618,7 @@ export class ProjectWork{
     if(current.version!==d.version||current.requestId!==d.requestId||canonical(current.issue)!==canonical(d.issue)||
        canonical(current.preparation)!==canonical(d.preparation)||canonical(current.checking)!==canonical(d.checking)||
        canonical(current.restart)!==canonical(d.restart))throw new Error('project_work_preparation_changed');
-    if(d.preparation?.registeredValidation)this.registeredStartGrant(scope,d,allowExpired);
+    if(d.preparation?.registeredValidation&&!allowExpired)this.registeredStartGrant(scope,d);
     if(d.currentCheck){
       if(canonical(current.currentCheck)!==canonical(d.currentCheck))throw new Error('project_work_current_check_changed');
       assertWorkCurrent(d.currentCheck,this.currentBinding(d),allowExpired);
@@ -1687,16 +1713,17 @@ export class ProjectWork{
     return this.job(scope,id,async()=>{
       let d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');
       this.checkRestartIdentity(d);
-      if(d.events.some(e=>e.kind==='expired_grant_failure_closed'&&e.detail===d.requestId))return;
+      if(d.events.some(e=>['expired_grant_failure_closed','superseded_grant_failure_closed'].includes(e.kind)&&e.detail===d.requestId))return;
       if(d.restart&&d.version===d.restart.successor.version){this.checkRestartMode(scope,d,!!d.projectDevelopment);if(d.catalog){await(await this.controls(scope,d.source)).settleClosedFailure(d.source!,d.requestId);return;}await this.buildCurrent(scope,id);return;}
       if(!d.catalog||!d.source||!d.preparation?.proposal)throw new Error('project_work_original_not_registered');await this.unchanged(scope,d,true);const controls=await this.controls(scope,d.source);
-      if(!d.restart){const info=await controls.failureRestartInfo(d.source,d.requestId);const restart={predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}};this.restartDevelopment(scope,{...d,restart},!!d.projectDevelopment);d=this.save(scope,{...d,restart},'failure_restart_requested','Explicitly settle strictly proved ended failure and redo once from original H0 if authorized; original WIP retained, not transferred');}
-      const intent=d.restart!,guard=()=>{this.currentGate(scope,d,true);return this.restartDevelopment(scope,d,!!d.projectDevelopment);};
+      if(!d.restart){const info=await controls.failureRestartInfo(d.source,d.requestId);const restart={predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}};this.restartDevelopment(scope,{...d,restart},!!d.projectDevelopment,true);d=this.save(scope,{...d,restart},'failure_restart_requested','Explicitly settle strictly proved ended failure and redo once from original H0 if authorized; original WIP retained, not transferred');}
+      const intent=d.restart!,guard=()=>{this.currentGate(scope,d,true);return this.restartDevelopment(scope,d,!!d.projectDevelopment,true);};
       // Closing the old claim requires its original authority binding. Only the successor needs an unexpired grant.
       guard();await controls.closeKnownFailure(intent.predecessor.source,intent.predecessor.requestId,intent.predecessor,guard);
       const grant=guard();
-      if(grant&&Date.parse(grant.expiresAt)<=Date.now()){
-        this.save(scope,{...d,restart:undefined,stage:'execution',problem:null},'expired_grant_failure_closed',d.requestId);
+      if(grant&&!this.mayRestartWithDevelopment(scope,grant)){
+        const kind=Date.parse(grant.expiresAt)<=Date.now()?'expired_grant_failure_closed':'superseded_grant_failure_closed';
+        this.save(scope,{...d,restart:undefined,stage:'execution',problem:null},kind,d.requestId);
         return;
       }
       const prior=[...(d.prior??[]),{version:d.version,requestId:d.requestId,source:d.source,sourceStore:d.sourceStore,catalog:d.catalog,preparation:d.preparation,delivery:d.delivery,issue:d.issue,issueFacts:d.issueFacts}];if(prior.length>32)throw new Error('project_work_history_limit');
@@ -1753,11 +1780,11 @@ export class ProjectWork{
     const current=d.currentCheck?assertWorkCurrent(d.currentCheck,this.currentBinding(d)):null,expiresAt=current?Date.parse(current.expiresAt):Date.parse(d.preparation.observedAt!)+Math.min(profile.maxGrantDurationMs,86400000);if(!Number.isFinite(expiresAt)||expiresAt<=Date.now())throw new Error('project_work_preparation_expired_recheck');
     return {active:undefined,alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel:current.binding.implementationAI?['Codex',current.binding.implementationAI.roles.implementer.model,current.binding.implementationAI.roles.implementer.effort??'程序默认强度'].join(' / ')+'（本次核对已固定）':'Codex CLI 默认模型与强度（实际发送时回报）'}:{}),...(d.restart?{restartNotice:'原失败已结清，原改动和报告保留；从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。'}:{}),expiresAt:new Date(expiresAt).toISOString(),project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:verified.proposal.goal,originalGoal:d.goal,acceptance:verified.proposal.acceptance,allowedPaths:verified.proposal.allowedPaths,validation:verified.proposal.validation.description,readableDefinition:{script:verified.proposal.validation.script,sha256:hash(verified.proposal.validation.script),notice:'同意后，这份准确验收定义会只读提供给原工作实施者；定义和测试计划不可修改。'},identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
   }
-  private registeredStartGrant(scope:ProjectChatScope,draft:ProjectWorkDraft,allowExpired=false){
+  private registeredStartGrant(scope:ProjectChatScope,draft:ProjectWorkDraft){
     if(draft.restart){
       this.checkRestartIdentity(draft);
       const grant=this.restartDevelopment(scope,draft,true);
-      if(!grant||!allowExpired&&Date.parse(grant.expiresAt)<=Date.now())
+      if(!grant||Date.parse(grant.expiresAt)<=Date.now())
         throw new Error('project_work_restart_project_authorization_changed');
       return grant;
     }

@@ -17,7 +17,7 @@ export class SourceTickLoop {
   private accepting=false;
   private constructor(private entries:Entry[]){}
   private static async binding(selection:EventPollingSelection,source:Source){
-    const observed=await QueueStore.observe(source.store,[],[],[source.item]),item=observed.items.find((i:any)=>i.id===source.item);
+    const observed=await QueueStore.observe(source.store,[],[],[],[source.item]),item=observed.items.find((i:any)=>i.id===source.item);
     if(!item)throw new Error('event_polling_task_missing');
     const q=await QueueStore.open(source.store);
     try{

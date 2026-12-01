@@ -542,7 +542,7 @@ export class IssueImplementationControls{
       if(project&&(s.plan.request.workspaceRequest.projectFiles!==true||project.delegation!==s.plan.authorization.test))throw new Error('implementation_readonly_binding_changed');
       const identity={operation:s.operation,requestSha256:s.requestSha256,planSha256:s.plan.sha256,...(project?{project}:{})};
       await this.knownFailureSource(q,s);
-      if(ended){await this.retainedHostFailureWorkspace(s);await this.releaseClosedFailure(s);return {...identity,failureSha256:hash(canonical(recordedHostFailure(s).record)),failureKind:s.result.failureKind as 'ended_readonly_timeout'|typeof rejectedEditKind};}
+      if(ended){await this.retainedHostFailureWorkspace(s);return {...identity,failureSha256:hash(canonical(recordedHostFailure(s).record)),failureKind:s.result.failureKind as 'ended_readonly_timeout'|typeof rejectedEditKind};}
       if(unresolved){const p=await this.hostFailureProof(q,id,requestId,!!edit);if(!isRestartableHostFailure(p.record.failureKind))throw new Error('implementation_host_failure_kind_changed');return {...identity,failureSha256:hash(canonical(p.record)),failureKind:p.record.failureKind};}
       const p=await observeValidationFailure(s);if(s.result){if(!s.result.failureClosure)throw new Error('project_work_restart_limit');await checkValidationTree(p);await this.releaseClosedFailure(s);}else await checkValidationWorkspace(p,true);
       return {...identity,failureSha256:hash(canonical(p.record))};
@@ -553,7 +553,10 @@ export class IssueImplementationControls{
       let s=q.issueImplementations().state(id,requestId);if(s.stopped)throw new Error('implementation_stopped');await this.knownFailureSource(q,s);
       if(entry.projectFiles&&(!isRestartableHostFailure(expected.failureKind)||canonical(expected.project)!==canonical({store:entry.store,adoption:s.plan.request.adoptedScope.adoption,delegation:s.plan.authorization.implement})||s.plan.authorization.implement!==s.plan.authorization.test))throw new Error('implementation_readonly_binding_changed');
       if(isRestartableHostFailure(expected.failureKind)){
-        if(s.result){await this.retainedHostFailureWorkspace(s);if(s.result.failureKind!==expected.failureKind||hash(canonical(recordedHostFailure(s).record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');await this.releaseClosedFailure(s);return;}
+        if(s.result){await this.retainedHostFailureWorkspace(s);if(s.operation!==expected.operation||s.requestSha256!==expected.requestSha256||
+          s.plan.sha256!==expected.planSha256||s.result.failureKind!==expected.failureKind||
+          hash(canonical(recordedHostFailure(s).record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');
+          beforeClose();await this.releaseClosedFailure(s);return;}
         const proof=await this.hostFailureProof(q,id,requestId,expected.failureKind===rejectedEditKind);requireEndedHostProof(proof);if(proof.record.failureKind!==expected.failureKind||s.operation!==expected.operation||s.requestSha256!==expected.requestSha256||s.plan.sha256!==expected.planSha256||hash(canonical(proof.record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');if(this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');beforeClose();s=q.issueImplementations().closeEndedHostFailure(id,requestId,proof);await this.releaseClosedFailure(s);return;
       }
       const p=await observeValidationFailure(s);

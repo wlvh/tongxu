@@ -111,7 +111,10 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const materialChange=fault==='ordinary-formal-material-change';
  const deliveryBinding=fault==='ordinary-delivery-binding'||factualDelivery||historicalDirectory||materialChange;
  const adoptionBinding=fault==='workflow-adoption-binding'||deliveryBinding,registeredStart=fault==='project-new-file-registered-validation';
- const registeredNoDelegation=fault==='project-new-file-first-without-delegation';
+ const resumedPreparation=fault==='project-reviewed-partial-preparation';
+ const reusedGrantRestart=fault?.startsWith('readonly-reused-grant-')===true;
+ let reusedWorkId:string|undefined;
+ const registeredNoDelegation=fault==='project-new-file-first-without-delegation'||resumedPreparation||reusedGrantRestart;
  const registeredFirst=fault==='project-new-file-first-validation'||registeredNoDelegation,registeredBuild=fault==='project-new-file-registered-build';
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
  const sharedPreviewRecovery=fault==='shared-verification-recover-init';
@@ -177,7 +180,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
   proposal.materialPaths.push('AGENTS.md','src/AGENTS.md');
   proposal.protectedPaths.push('AGENTS.md','src/AGENTS.md');
  }
- if(fault?.startsWith('project-new-file')){
+ if(fault?.startsWith('project-new-file')||resumedPreparation||reusedGrantRestart){
    proposal.allowedPaths=[];
    proposal.materialPaths=['README.md'];
    proposal.protectedPaths=['README.md'];
@@ -321,12 +324,17 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  }
  if(fault==='literal-large'||fault==='validation-literal'){code=code.replace("if(stage==='tongxu_read_file'){","if(stage==='tongxu_read_file'){globalThis.literalBefore=v.text;");code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'){args.edits=[{oldText:globalThis.literalBefore.split('\\n// padding\\n')[0],newText:args.text.trimEnd()}];globalThis.literalBefore=args.text.trimEnd()+globalThis.literalBefore.slice(args.edits[0].oldText.length);delete args.text;}stage=name;const serial=");}
  if(readonlyFault){
-  code=readonlyImplementationFixture(code,expiredRestart||stoppedReadonly||readonlyFirstRegistered?'readonly-project-test':fault!,false,expiredRestart);
+  code=readonlyImplementationFixture(code,expiredRestart||stoppedReadonly||readonlyFirstRegistered||reusedGrantRestart?'readonly-project-test':fault!,false,expiredRestart||reusedGrantRestart);
+  if(reusedGrantRestart)code=code.replace("if(process.cwd().includes('/version-1/')&&!context.request?.continuation&&",
+    "if(context.request?.issue?.number===202&&process.cwd().includes('/version-1/')&&!context.request?.continuation&&");
   if(expiredRestart){
     const account="if(m.method==='account/read')";assert.ok(code.includes(account));
     code=code.replace(account,`if(m.method==='account/read'&&fs.existsSync(${JSON.stringify(join(f.root,'refuse-account-read'))})){emit({id:m.id,error:{code:-32603,message:'fixture account read failed'}});return;}\n`+account);
   }
-  const wait=LiveProcess.prototype.waitFor;t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:any,budget:number){if(this.directory.startsWith(f.root+'/project-work/')&&(this.directory.includes('/version-1/')||fault==='readonly-zero-failed')&&(this.directory.endsWith('/implementer')||expiredRestart&&this.directory.endsWith('/first-input/native')))return readonlyTests?waitForTestThenTimeout(this,wait,predicate):wait.call(this,predicate,1200);return wait.call(this,predicate,budget);});
+  const wait=LiveProcess.prototype.waitFor;t.mock.method(LiveProcess.prototype,'waitFor',function(this:LiveProcess,predicate:any,budget:number){
+   if(reusedGrantRestart)return reusedWorkId&&this.directory.startsWith(join(config.root,'works',reusedWorkId,'version-1')+'/')&&this.directory.endsWith('/implementer')?
+     waitForTestThenTimeout(this,wait,predicate):wait.call(this,predicate,budget);
+   if(this.directory.startsWith(f.root+'/project-work/')&&(this.directory.includes('/version-1/')||fault==='readonly-zero-failed')&&(this.directory.endsWith('/implementer')||expiredRestart&&this.directory.endsWith('/first-input/native')))return readonlyTests?waitForTestThenTimeout(this,wait,predicate):wait.call(this,predicate,1200);return wait.call(this,predicate,budget);});
  }
  if(adoptedReview&&fault!=='project-development')code=code.replace("if(mode==='host-unavailable'&&turn===1)",
    "if(context.material?.issue&&context.reviewedInputSha256){finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:'PASS',report:'Explicit fixture review of the exact Issue and plan.',findings:[],coverageGaps:[],ownerQuestions:[]});return;}if(mode==='host-unavailable'&&turn===1)");
@@ -382,7 +390,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        report:'Cover nonblank input as well.',findings:[{id:'nonblank',priority:1,description:'Keep the nonblank behavior.',evidence:['Acceptance review']}],coverageGaps:[],ownerQuestions:[]});return;
    }`+review);
  }
- if(fault?.startsWith('project-new-file')){
+ if(fault?.startsWith('project-new-file')||resumedPreparation||reusedGrantRestart){
    const lookup=fault==='project-new-file'?`
      if(context.protocol?.writeHandoff?.state!=='completed'||context.protocol.writeHandoff.requestId!==context.request.id){
        finish({candidateH:context.candidate.H,decision:'needs_owner',report:'No host write handoff in this input.'});return;
@@ -464,7 +472,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  await writeFile(f.config.codexExecutable,code);
  const originals=join(f.root,'work-owner-comments.json'),gh=join(f.root,'work-owner.mjs');await writeFile(originals,'[]');
  const ghCode=`#!${process.execPath}\nimport fs from 'node:fs';const a=process.argv.slice(2),file=${JSON.stringify(originals)},rows=JSON.parse(fs.readFileSync(file,'utf8')),out=x=>console.log(JSON.stringify(x));const fault=fs.existsSync(file+'.fault')?JSON.parse(fs.readFileSync(file+'.fault','utf8')):null,p=a.find(x=>x.startsWith('repos/')),point=a.at(-1)==='user'?'adopt-user':p?.includes('/comments?')?(rows.length?'delegate-comments':'adopt-comments'):null;if(fault?.hold===point&&fs.existsSync(file+'.hold')){fs.writeFileSync(file+'.waiting','1');while(fs.existsSync(file+'.hold'))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}if(a.includes('graphql')){const id=a.find(x=>x.startsWith('id=')).slice(3);out(rows.find(x=>x.comment.node_id===id).graph);}else if(a.at(-1)==='user')out({id:101});else{const p=a.find(x=>x.startsWith('repos/'));if(p.includes('/issues/comments/'))out(rows.find(x=>String(x.comment.id)===p.split('/').at(-1)).comment);else if(a.includes('POST')){const n=Number(p.split('/')[4]),id=7000000001+rows.length,node='IC_'+id,time=new Date().toISOString(),body=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1],'utf8')).body,url='https://github.com/fixture/reception/issues/'+n+'#issuecomment-'+id,comment={id,node_id:node,body,user:{id:101,type:'User'},created_at:time,updated_at:time,issue_url:'https://api.github.com/repos/fixture/reception/issues/'+n,html_url:url},graph={data:{viewer:{databaseId:101},node:{__typename:'IssueComment',id:node,fullDatabaseId:String(id),author:{__typename:'User',databaseId:101},editor:null,lastEditedAt:null,body,createdAt:time,updatedAt:time,url,issue:{number:n,repository:{nameWithOwner:'fixture/reception'}}}}};if(fault?.unknown){process.exit(17);}rows.push({comment,graph});fs.writeFileSync(file,JSON.stringify(rows));if(rows.length===fault?.lose){fs.unlinkSync(file+'.fault');process.exit(17);}out(comment);}else out(rows.filter(x=>x.comment.issue_url.endsWith('/'+Number(p.split('/')[4]))).map(x=>x.comment));}`;
- const publisher=expiredRestart?ghCode.replace('time=new Date().toISOString()',"time=new Date(Date.now()+Number(fs.existsSync(file+'.clock')?fs.readFileSync(file+'.clock','utf8'):0)).toISOString()"):issueRevisionCase?ghCode.replace("if(a.includes('graphql'))",`if(a.includes('PATCH')){
+ const publisher=expiredRestart||reusedGrantRestart?ghCode.replace('time=new Date().toISOString()',"time=new Date(Date.now()+Number(fs.existsSync(file+'.clock')?fs.readFileSync(file+'.clock','utf8'):0)).toISOString()"):issueRevisionCase?ghCode.replace("if(a.includes('graphql'))",`if(a.includes('PATCH')){
    if(p!=='repos/fixture/reception/issues/204')throw Error('fixture_wrong_issue');
    const body=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1],'utf8')).body;
    fs.appendFileSync(file+'.patches','1\\n');fs.writeFileSync(file+'.issue204',body);process.exit(17);
@@ -490,7 +498,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  }
  const verification=direct?(await (await import('../w2/docker-protocol-fixture.js')).dockerProtocolFixture(t,docker.endpoint)).config:
    tag||sharedEnvironmentMismatch||legacySupplementEnvironment?{...docker,image:tag??registeredImage}:docker;
- const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(ownerProgram),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:expiredRestart?120000:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
+ const config={...(fault==='validation-future'?{preparationTimeoutMs:900000}:{}),root:join(f.root,'project-work'),executor:{path:f.configPath,sha256:hash(await readFile(f.configPath))},verification,owner:{ownerId:101,executorId:101,ghExecutable:gh,ghSha256:hash(ownerProgram),executionKind:'fixture',maxObservationAgeMs:300000,maxGrantDurationMs:expiredRestart||reusedGrantRestart?120000:86400000,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}}},configPath=join(f.root,'project-work-config.json');await writeFile(configPath,canonical(config));
  const issuePeer=adoptedReview||issueRevisionCase?await additionalFixture(t,'kimi'):null;
  if(issuePeer){
    const source=await readFile(issuePeer.binary,'utf8');
@@ -1399,16 +1407,50 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const before=await modelInputs();
      assert.equal((await prepare(empty,true,'needs_input')).problem,'project_work_registered_validation_project_required');
      assert.equal((await prepare(inexact,true,'needs_input')).problem,'project_work_reviewed_test_source_changed');
-     await git(f.objects,['-c','user.name=Fixture','-c','user.email=f@local','commit','--allow-empty','-m','Advance default after the first Issue was reviewed']);
-     const nextHead=await git(f.objects,['rev-parse','HEAD']);
-     assert.notEqual(nextHead,H);
-     assert.equal(await git(f.objects,['rev-parse',nextHead+'^']),H);
-     repository.defaultBranchRef.target.oid=nextHead;
+     const initial=(await detail(id)).draft;
+     if(resumedPreparation){
+       const workStore=await ProjectWorkStore.open(config.root),routeScope={account,repository:scopedProject.repository,generation:1} as ProjectChatScope;
+       const child=childProcess.spawn(process.execPath,['-e',''],{stdio:'ignore'}),endedPid=child.pid;
+       await new Promise<void>((done,reject)=>{child.once('error',reject);child.once('close',()=>done());});
+       assert.ok(endedPid);
+       const directory=join(config.root,'works',id,'version-1','preparation');
+       await mkdir(directory,{recursive:true,mode:0o700});
+       try{
+         const saved=workStore.save(routeScope,{...initial,goal:first.goal,version:1,stage:'preparing',problem:null,
+           preparation:{directory,H,repositoryPath:f.objects,inputSha256:'',pid:process.pid,verification},
+           events:[...initial.events,{at:new Date().toISOString(),kind:'preparation_started',detail:'Fixture stopped after the original preparation reservation'}]},initial.revision);
+         await reopen();
+         const active=await post(route(id)+'/prepare',{goal:first.goal,projectDevelopment:true});
+         assert.equal(active.value.originalRetained,true);
+         assert.equal((await detail(id)).draft.problem,'project_work_preparation_active_or_unknown');
+         workStore.save(routeScope,{...saved,preparation:{...saved.preparation!,pid:endedPid}},saved.revision);
+       }finally{workStore.close();}
+       await reopen();
+       assert.equal((await detail(id)).draft.problem,'project_work_preparation_interrupted');
+     }
+     let nextHead=H;
+     if(!reusedGrantRestart){
+       await git(f.objects,['-c','user.name=Fixture','-c','user.email=f@local','commit','--allow-empty','-m','Advance default after the first Issue was reviewed']);
+       nextHead=await git(f.objects,['rev-parse','HEAD']);
+       assert.notEqual(nextHead,H);
+       assert.equal(await git(f.objects,['rev-parse',nextHead+'^']),H);
+       repository.defaultBranchRef.target.oid=nextHead;
+     }
      correctionIssueEdit='\n- Acceptance now requires a different output.';
-     assert.equal((await prepare(id,true,'needs_input')).problem,'project_issue_review_approval_pending');
-     assert.equal((await detail(id)).draft.version,0);
+     const bodyProblem=(await prepare(id,true,'needs_input')).problem;
+     assert.ok(resumedPreparation?['project_work_source_changed_prepare_again','project_issue_review_approval_pending'].includes(bodyProblem):
+       bodyProblem==='project_issue_review_approval_pending',bodyProblem);
+     assert.equal((await detail(id)).draft.version,resumedPreparation?1:0);
      assert.deepEqual(await modelInputs(),before);
      correctionIssueEdit='';
+     if(resumedPreparation){
+       repository.defaultBranchRef.name='other-branch';
+       assert.match((await prepare(id,true,'needs_input')).problem,/project_work_source_changed_prepare_again|project_issue_review_approval_pending/);
+       repository.defaultBranchRef.name='main';
+       repository.defaultBranchRef.target.oid=await git(f.objects,['rev-parse',H+'^']);
+       assert.match((await prepare(id,true,'needs_input')).problem,/project_work_source_changed_prepare_again|project_issue_review_approval_pending/);
+       repository.defaultBranchRef.target.oid=nextHead;
+     }
      const prepared=await prepare(id,true),registered=prepared.preparation.registeredValidation;
      assert.equal(prepared.preparation.registeredDevelopment,undefined);
      assert.equal(registered.kind,'reviewed_issue_test');
@@ -1417,7 +1459,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(prepared.preparation.H,H);
      assert.equal(prepared.issue.bodySha256,approval.issueBodySha256);
      assert.equal(await exists(join(prepared.preparation.directory,'native')),false);
-     assert.equal(await exists(join(config.root,'works',id,'version-1','development','queue')),false);
+     assert.equal(await exists(join(config.root,'works',id,'version-'+prepared.version,'development','queue')),false);
      assert.deepEqual(await modelInputs(),before);
      assert.equal(ownerURLs.length,0);
      await reopen();
@@ -1437,6 +1479,77 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(done.state.result.testCandidateBinding.testedTree,testedTree);
      assert.equal((await modelInputs()).length,before.length+1);
      assert.equal(ownerURLs.length,1);
+     if(reusedGrantRestart){
+       const b=reusedWorkId=await create(202),bRoute=route(b),grantScope={account,repository:scopedProject.repository,generation:1} as ProjectChatScope;
+       await review(b);
+       const fixed=await prepare(b,true);
+       const originalGrant=fixed.preparation.registeredDevelopment;
+       assert.equal(originalGrant.work,id);
+       assert.equal(originalGrant.approval.delegation,done.entry.authorization.implement);
+       assert.equal((await start(b,true)).status,202);
+       const until=async(check:()=>Promise<any>,accept:(value:any)=>boolean)=>{
+         for(let i=0;i<1500;i++){const v=await check();if(accept(v))return v;await new Promise(resolve=>setTimeout(resolve,20));}
+         return assert.fail(JSON.stringify(await check()));
+       };
+       const failed=await until(()=>detail(b),v=>v.execution?.requests[0]?.reason==='executor_wait_timeout'&&!v.execution.requests[0].controllerActive);
+       const source=failed.draft.source,request=failed.draft.requestId,store=failed.draft.sourceStore;
+       assert.equal(store,done.entry.store);
+       const q=await QueueStore.open(store),workStore=await ProjectWorkStore.open(config.root);
+       try{
+         const old=q.issueImplementations().state(source,request),wirePath=join(old.plan.operationRoot,'implementer','stdin.ndjson');
+         const original=await readFile(wirePath),lease=join(old.plan.workspace,'.git/tongxu-writer.json');
+         assert.ok(implementationClaim(store,old.operation));assert.equal(await exists(lease),true);
+         await endedTimeoutTest(old,t);
+         const expired=fault!=='readonly-reused-grant-valid';
+         if(expired){
+           const Clock=Date,offset=Date.parse(originalGrant.expiresAt)-Clock.now()+1;
+           assert.ok(offset>0);
+           await writeFile(originals+'.clock',String(offset));
+           globalThis.Date=new Proxy(Clock,{
+             get(target,key,receiver){return key==='now'?()=>Clock.now()+offset:Reflect.get(target,key,receiver);},
+             construct(target,args){return Reflect.construct(target,args.length?args:[Clock.now()+offset]);}
+           });
+           t.after(()=>{globalThis.Date=Clock;});
+         }
+         if(fault==='readonly-reused-grant-replaced'){
+           const c=await create(201);await review(c);await prepare(c,true);
+           assert.equal((await start(c,true)).value.waitingForOwner,true);
+           await approveOwner();await implementation(c);
+           assert.equal(workStore.development(grantScope)?.work,c);
+           assert.notEqual(workStore.development(grantScope)?.approval?.delegation,originalGrant.approval.delegation);
+         }
+         await reopen();
+         const noModel=await modelInputs(),settle=async()=>{
+           await until(()=>get('/api/project-work'),v=>!v.value.works.find((row:any)=>row.id===b).active);
+           return detail(b);
+         };
+         if(fault==='readonly-reused-grant-expired'){
+           const sourceBytes=await readFile(originals);
+           await writeFile(originals,'[]');
+           try{
+             assert.equal((await post(bRoute+'/restart-failure',{})).status,202);
+             const refused=await settle();
+             assert.match(refused.draft.problem,/owner_original_source_unavailable|project_work_registered_validation_project_required/);
+             assert.equal(q.issueImplementations().state(source,request).result,null);
+             assert.ok(implementationClaim(store,old.operation));
+             assert.deepEqual(await modelInputs(),noModel);
+           }finally{await writeFile(originals,sourceBytes);}
+         }
+         assert.equal((await post(bRoute+'/restart-failure',{})).status,202);
+         const recovered=await settle(),terminal=q.issueImplementations().state(source,request);
+         assert.equal(terminal.result?.failureKind,'ended_readonly_timeout',recovered.draft.problem);
+         assert.equal(terminal.result.H1,null);
+         assert.equal(await exists(lease),false);
+         assert.equal(recovered.draft.version,expired?fixed.version:fixed.version+1);
+         if(expired)assert.equal(recovered.draft.restart,null);
+         else assert.ok(recovered.draft.currentCheck);
+         assert.deepEqual(await readFile(wirePath),original);
+         assert.deepEqual(await modelInputs(),noModel);
+         t.diagnostic(JSON.stringify({work:b,source,request,operation:old.operation,originalGrant:originalGrant.work,expired,
+           currentGrant:workStore.development(grantScope)?.work,close:terminal.result.failureKind,successorStarted:false}));
+       }finally{q.close();workStore.close();}
+       return;
+     }
      t.diagnostic(JSON.stringify({issue:prepared.issue.number,H0:H,observedDefault:nextHead,H1:done.draft.delivery.H,testedTree,
        testPlanSha256:registered.testPlanSha256,ownerApprovals:ownerURLs.length,separatePreparationInputs:0,implementationInputs:1}));
      return;
