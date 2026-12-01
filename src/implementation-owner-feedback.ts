@@ -88,7 +88,8 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   const project=state.plan.request.workspaceRequest;
   await assertUnselectedGitUnchanged(state.plan.workspace,state.H0,state.result.H1,[...project.materialPaths,...project.protectedPaths]);
   if(project.expectedImage){
-   const plan=JSON.parse((await regular(state.plan.path)).toString()),directory=state.result.testsDirectory;
+   const plan=JSON.parse((await regular(state.plan.path)).toString()),root=state.plan.operationRoot;
+   const directory=state.result.validationCorrection?join(root,'validation-correction','post-repair'):join(root,'attempt-1','post-repair-1');
    const observed=await readFailedValidationTests(directory,plan,false);
    if(plan.project.expectedImage!==project.expectedImage||observed.imageId!==project.expectedImage||!observed.result.passed||
       canonical(observed.result)!==canonical(state.result.tests)||hash(canonical(observed.result))!==state.result.testCandidateBinding?.testResultCanonicalSha256)

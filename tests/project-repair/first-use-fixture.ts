@@ -5458,7 +5458,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const entry=JSON.parse(await readFile(done.draft.catalog.path,'utf8')).entries[0],q=await QueueStore.open(entry.store);
      try{
        const state=q.issueImplementations().state(entry.id,done.draft.requestId),expected=imageId(docker.image);
-       const execution=JSON.parse(await readFile(join(state.result.testsDirectory,'tool-0','execution.json'),'utf8'));
+       const execution=JSON.parse(await readFile(join(state.plan.operationRoot,'attempt-1','post-repair-1','tool-0','execution.json'),'utf8'));
        assert.equal(entry.expectedImage,expected);
        assert.equal(execution.before.Image,expected);
        assert.equal(execution.connection.config.image,tag);
