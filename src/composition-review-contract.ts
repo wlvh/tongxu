@@ -14,6 +14,7 @@ import type {ResourceRequest} from './resource-contract.js';
 import {hash} from './snapshot.js';
 import type {OrdinaryCompositionWork} from './formal-delivery-work.js';
 import type {ReviewCaptureFiles} from './project-review-recovery.js';
+import type {ActualMergeReviewBasis} from './actual-merge-evidence.js';
 
 type Peer=Pick<AIRuntimeChoice,'tool'|'executable'|'model'|'effort'>;
 type Budget=Pick<ResourceRequest,'ledgerId'|'resourceRef'|'unit'|'quantity'>;
@@ -27,7 +28,7 @@ export type CompositionReviewBasis={item:string;packet:number;fingerprint:string
     registeredTools:Array<{id:string;argv:string[];timeoutMs:number;expectedSampleIds?:string[]}>;
     stages:Array<{index:number;tools:Array<{id:string;exitCode:number;stdoutSha256:string;stderrSha256:string;sandboxSha256:string;
       structured?:{sha256:string;observations:SampleSet}}>}>};
-  sources:CompositionReviewSource[]};
+  sources:CompositionReviewSource[];actualMerge?:ActualMergeReviewBasis};
 export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:string;sourceSha256:string;material:ReviewMaterial;
   operation:string;intent:string;directory:string;executionKind:'fixture'|'native_capture';workflowPackageSha256:string;resources:ResourceRequest[];
   captureStartRequired?:true;memberWorkSha256?:string;workbenchProject?:{account:number;repository:number;fullName:string}};

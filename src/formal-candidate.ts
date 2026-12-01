@@ -24,7 +24,7 @@ import type {FormalStage} from './formal-review-store.js';
 import type {W2ExecutionIntent} from './w2-execution-contract.js';
 type Row=Record<string,any>;
 
-export async function readFormalIssue(profile:EventProfile,candidate:FormalSource['candidate'],number:number,directory:string):Promise<FormalSource['issue']>{
+export async function readFormalIssue(profile:Pick<EventProfile,'repository'|'ghExecutable'|'ghSha256'|'executionKind'>,candidate:FormalSource['candidate'],number:number,directory:string):Promise<FormalSource['issue']>{
   await privateDirectory(directory,true);
   const http=new PublicationHttp(directory,profile.ghExecutable,profile.ghSha256,profile.repository,candidate.pr,candidate.H,candidate.target,
     true,profile.executionKind==='github',{issues:[number],collection:false});

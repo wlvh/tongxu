@@ -37,7 +37,9 @@ const verdictProtocol={PASS:'Return PASS only with an empty coverageGaps and own
   REWORK_REQUIRED:'Use for any blocking defect or missing acceptance coverage.',OWNER_DECISION_REQUIRED:'Use for a decision that only the Owner can make. Include at least one concrete owner question.'};
 const envelope=(request:ReviewRequest,peer:unknown,material=request.material)=>{
   return canonical({material,reviewedInputSha256:hash(canonical(material)),peer,responseShape:formalReviewSchema,
-    ...(material.orderedComposition?{subjectInstruction:'Review the exact local tested composition, its complete delta, all ordered members and current requirements. The member PRs are source evidence. An independent group verdict must cover the effects of their combination.'}:{}),
+    ...(material.orderedComposition?{subjectInstruction:material.orderedComposition.subject.kind==='actual-merged-verification'?
+      'Review the exact tree of the observed managed merge. The local tested head reproduces that tree and both parents. Assess the target movement and actual integrated behavior under the adopted requirements. The original PR or its earlier verdict is not evidence for a different tree.':
+      'Review the exact local tested composition, its complete delta, all ordered members and current requirements. The member PRs are source evidence. An independent group verdict must cover the effects of their combination.'}:{}),
     ...(request.verdictProtocol===1?{verdictProtocol}:{}),
     ...reviewPageProtocol(material.integration?.reviewPages,request.pageQueue),
     ...(request.integrationObjects&&!material.integration?.reviewPages?{sourceLookup:peer===null?

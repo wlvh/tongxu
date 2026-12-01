@@ -6,6 +6,7 @@ import type {CompositionCoverageReference} from './composition-coverage.js';
 import type {Composition} from './composition.js';
 import type {CompositionReviewRecord,CompositionReviewResult} from './composition-review-contract.js';
 
+type OwnReviewReference={workSha256:string;originalsSha256:string;materialSha256:string;sourceSha256:string};
 type CompositionReference={
   subjectSha256:string;packet:number;verificationSha256:string;
   testedHead:string;testedTree:string;
@@ -14,7 +15,8 @@ type CompositionReference={
 };
 export type FormalCompositionReference=CompositionReference & (
   {kind:'ordered-member-review-reuse';coverage?:CompositionCoverageReference;members:Array<{index:number;manifestSha256:string;sourceSha256:string;review:FormalDeliveryReference}>}|
-  {kind:'ordered-composition-review';review:{workSha256:string;originalsSha256:string;materialSha256:string;sourceSha256:string}});
+  {kind:'ordered-composition-review';review:OwnReviewReference}|
+  {kind:'actual-merge-review';review:OwnReviewReference;actualMerge:{commit:string;referenceSha256:string}});
 type MemberReview={
   composition:FormalCompositionReference;
   git?:{original:CompositionGitOriginal;subject:Composition};

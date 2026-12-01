@@ -54,14 +54,18 @@ function changes(objects:string,from:string,to:string){
 /** Read the actual W2 Git objects, including its synthetic commits. NUL
  * separators give a lossless comparison even for paths Git would quote.
  * Independent file deltas establish provenance only. */
+export function assertGitTreeParents(objects:string,head:string,tree:string,parents?:string[]){
+  const object=git(objects,['cat-file','commit',head]),end=object.indexOf('\n\n');
+  const header=end<0?[]:object.toString('ascii',0,end).split('\n');
+  if(header[0]!==`tree ${tree}`||parents&&canonical(header.filter(line=>line.startsWith('parent ')))!==
+     canonical(parents.map(parent=>`parent ${parent}`)))throw new Error('formal_delivery_composition_verification_changed');
+}
+
 export function compositionGitProof(objects:string,composition:Composition,prefixes:CompositionPrefix[],verificationSha256:string):CompositionGitProof{
   const {B,members,testedHead}=composition.subject;
   const revision=(oid:string)=>git(objects,['rev-parse','--verify',oid+'^{tree}']).toString('ascii').trim();
   for(const prefix of prefixes){
-    const object=git(objects,['cat-file','commit',prefix.head]),end=object.indexOf('\n\n');
-    const header=end<0?[]:object.toString('ascii',0,end).split('\n');
-    if(header[0]!==`tree ${prefix.tree}`||prefix.index>0&&canonical(header.filter(line=>line.startsWith('parent ')))!==
-       canonical([`parent ${prefix.parent}`,`parent ${prefix.inputHead}`]))throw new Error('formal_delivery_composition_verification_changed');
+    assertGitTreeParents(objects,prefix.head,prefix.tree,prefix.index>0?[prefix.parent,prefix.inputHead]:undefined);
   }
   const final=changes(objects,B,testedHead!).rows,seen=new Set<string>();
   let exact=true,disjoint=true,preserved=true;

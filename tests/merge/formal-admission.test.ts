@@ -19,13 +19,14 @@ import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews} from '../../src/formal-review-store.js';
 import {MergeRecords} from '../../src/merge-store.js';
 import {mergeMain} from '../../src/merge-cli.js';
+import {managedMergeAction,validateManagedMerge} from '../../src/managed-merge.js';
 import type {FormalProjectWork} from '../../src/formal-repair-inbox.js';
 import type {FormalWorkTest} from '../../src/formal-project-work-tests.js';
 import {ProjectWork,type FormalCombinationBinding} from '../../src/project-work.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {checkFormalDelivery} from '../../src/formal-delivery.js';
 import {receiverMain} from '../../src/receiver-cli.js';
-import type {ReceiverPlan} from '../../src/receiver.js';
+import {runReception,type ReceiverPlan} from '../../src/receiver.js';
 import {readPacket} from '../../src/queue-evidence.js';
 import {resourceAction} from '../../src/resource-claims.js';
 import {Snapshot,hash} from '../../src/snapshot.js';
@@ -42,6 +43,8 @@ import {merge,receive,reserve} from './formal-delivery-fixture.js';
 import {ProjectWorkStore} from '../../src/project-work-store.js';
 import type {CompositionMemberProbe} from '../project-repair/first-use-fixture.js';
 import {linkTaskCandidate} from '../../src/tasks.js';
+import {setup as receiverFixture} from '../w3/receiver-fixture.js';
+import {readyFromReception} from './fixture.js';
 
 type Fixture=Awaited<ReturnType<typeof formalFixture>>;
 type OrdinaryResult={work:FormalProjectWork;binding:FormalCombinationBinding;test:FormalWorkTest};
@@ -1099,6 +1102,80 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode
   };
   return {f,group,plan,run,modelInputs,refresh,authorize,correctness,impact,resource};
 }
+
+test('actual managed merge closes once with real Git and Docker evidence and a new exact two-company review',realCompositionDocker,async t=>{
+  const docker=await dockerProtocolFixture(t);
+  const f=await receiverFixture(t),objects=f.plan.objects,original=await runReception(f.path);
+  const git=(...args:string[])=>execFileSync('/usr/bin/git',['-C',objects,'-c','user.name=fixture','-c','user.email=fixture@localhost',...args],
+    {encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  git('switch','-c','actual-base',f.H+'^');
+  await writeFile(join(objects,'integrated.txt'),'Observed only on the real merge base\n');
+  git('add','integrated.txt');git('commit','-m','advance actual target');
+  const base=git('rev-parse','HEAD');
+  const ready=await readyFromReception(t,f,original,'normal',async()=>{
+    git('merge','--no-ff','-m','actual Git merge in the isolated fixture',f.H);
+    return {commit:git('rev-parse','HEAD'),base,tree:git('rev-parse','HEAD^{tree}')};
+  });
+  assert.equal((await managedMergeAction(f.store,ready.operation,'run')).merge.phase,'merged_pending_verification');
+  const originalBytes=f.q.merges().validationInput(ready.operation),actual=JSON.parse(originalBytes.toString()).actual;
+  const readback=join(f.root,'actual-readback.json'),verification=join(f.root,'actual-verification');
+  await writeFile(readback,originalBytes);
+  await f.packet({B:base,executionAt:new Date().toISOString()});
+  const snapshot=join(f.root,'snapshot-2'),context=join(f.root,'context-2.json'),tests=join(f.root,'actual-tests.json');
+  await writeFile(tests,canonical({schemaVersion:2,executor:docker.config,tools:[{id:'actual-tree-check',timeoutMs:15000,
+    argv:[docker.config.node,'-e',"require('node:assert/strict').match(require('node:fs').readFileSync('integrated.txt','utf8'),/real merge base/)"]}]}));
+  const tested=await verify({snapshots:[snapshot],objects,output:verification,plan:tests});
+  assert.equal(tested.exit,0,JSON.stringify(tested.report.gaps));
+  assert.equal(tested.report.stages.at(-1)?.tree,actual.actualTree);
+  const queue=join(f.root,'actual-queue'),q=await QueueStore.create(queue,'fixture/reception');
+  t.after(()=>q.close());q.enableReceiver();q.enableSupplements();q.reviewRecords().enable();q.enableCompositions();q.enableReceiverCorrections();
+  const adoption=ready.adoptScopeFor(q),cli=fileURLToPath(new URL('../../src/composition-cli.js',import.meta.url)),planPath=join(f.root,'actual-plan.json');
+  const run=async(action:string,value:unknown)=>{
+    await writeFile(planPath,canonical(value));
+    const {stdout}=await promisify(execFile)(process.execPath,[cli,action,'--plan',planPath],{timeout:120000,maxBuffer:4*1024*1024});
+    return JSON.parse(stdout);
+  };
+  const importPlan={schemaVersion:1,kind:'tongxu-composition-import',store:queue,snapshots:[snapshot],verification,context,
+    actualMerge:{path:readback,sha256:hash(originalBytes),objects}};
+  await assert.rejects(run('import',{...importPlan,actualMerge:{...importPlan.actualMerge,sha256:'0'.repeat(64)}}),error=>/actual_merge_readback_changed/.test((error as any).stderr));
+  const imported=await run('import',importPlan);
+  const reviewer=await formalFixture(t,'pass'),codex=reviewer.n.config.codexExecutable;
+  await writeFile(codex,(await readFile(codex,'utf8')).replace('context.candidate??=context.material.candidate;',
+    'context.candidate??={H:context.material.head};').replace('reviewedInputSha256:context.material.sha256','reviewedInputSha256:context.reviewedInputSha256'));
+  const peer=await additionalFixture(t,'kimi','complete'),marker="if(responseKind==='message')output={messageId:envelope.messageId,consumed:envelope.replyReferences,report:'Explicit '+tool+' fixture complete material report '+turn};";
+  const peerCode=await readFile(peer.binary,'utf8');assert.ok(peerCode.includes(marker));
+  await writeFile(peer.binary,peerCode.replace(marker,`if(responseKind==='message')output={candidateH:envelope.material.head,
+    reviewedInputSha256:envelope.reviewedInputSha256,verdict:'PASS',report:'Explicit exact actual-tree fixture',findings:[],coverageGaps:[],ownerQuestions:[]};`));
+  const review:CompositionReviewPlan={schemaVersion:1,kind:'tongxu-ordered-composition-review',store:queue,item:imported.item,
+    packet:imported.packet,subjectSha256:imported.subjectSha256,config:reviewer.entry.config,
+    issue:{number:ready.issue.number,bodySha256:hash(ready.issue.body)},workflowRevision:firstCodingWorkflowRevision,
+    peer:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth'},budgets:[]};
+  const reception=join(f.root,'actual-reception.json');
+  const receiveRequest:ActionRequest={...ready.action,action:'receive',item:imported.item,
+    candidate:{H:f.H,B:base,subjectSha256:null},resourceRefs:[]};
+  const authority=q.authority(),intent='receive-exact-actual-merge';
+  const receiveGrant=ready.adopt({kind:'confirm_action',adoption:adoption.sha,performerRole:'receiver',request:receiveRequest,
+    expiresAt:new Date(Date.now()+3600000).toISOString()},authority);
+  authority.reserveAction(intent,receiveRequest,'receiver',receiveGrant.sha,[adoption.observation,receiveGrant.observation]);
+  const receptionPlan={...f.plan,store:queue,item:imported.item,objects:join(verification,'objects'),material:[{path:readback,sha256:hash(originalBytes)}],
+    governance:{authorityIntent:intent,resourceRequests:[]}};
+  await writeFile(reception,canonical(receptionPlan));
+  await assert.rejects(runReception(reception),/formal_delivery_composition_review_required/);
+  const prepared=await run('review-prepare',review);
+  assert.equal(prepared.subject.testedTree,actual.actualTree);
+  assert.equal(prepared.action.candidate.B,base);
+  const grant=ready.adopt({kind:'confirm_action',adoption:adoption.sha,performerRole:'background',request:prepared.action,
+    expiresAt:new Date(Date.now()+3600000).toISOString()},q.authority());
+  const reviewed=await run('review',{...review,authorization:grant.sha});
+  assert.equal(reviewed.state,'pass',JSON.stringify(reviewed));
+  const accepted=await runReception(reception);
+  const done=await validateManagedMerge(f.store,ready.operation,queue,accepted.operation);
+  assert.equal(done.merge.phase,'actual_merge_result_verified');
+  assert.equal(ready.publisher.state().merges,1);
+  assert.equal(f.q.status().claims.length,0);
+  assert.equal((await validateManagedMerge(f.store,ready.operation,queue,accepted.operation)).duplicate,true);
+  assert.equal(await f.count(),2);
+});
 
 async function compositionWorkbench(f:Fixture,group:{item:string;packetId:number;receiver:ReceiverPlan},compositionReview?:CompositionReviewProfile,repositoryId?:number){
   const {governance:_intent,...template}=group.receiver,templatePath=join(f.root,'group-reception-template.json');

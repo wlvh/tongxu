@@ -97,6 +97,16 @@ export async function readCompositionMembers(directory:string,composition:Compos
 
 async function refreshSources(q:QueueStore,plan:CompositionReviewPlan,basis:CompositionReviewBasis,checks?:Array<()=>void>){
   const directory=join(q.directory,'composition-review-source-'+randomUUID());
+  if(basis.actualMerge){
+    const {profile}=q.authority().configuration(),member=basis.composition.subject.members[0]!.candidate;
+    if(profile.repository.toLowerCase()!==member.repository.toLowerCase())
+      throw new Error('formal_composition_review_repository_changed');
+    await privateDirectory(directory,true);
+    const issue=await readFormalIssue(profile,{repository:member.repository,pr:member.pr,H:member.H,B:member.B,target:member.targetRef},
+      plan.issue.number,join(directory,'scope-issue'));
+    if(hash(issue.body)!==plan.issue.bodySha256)throw new Error('formal_composition_review_requirements_changed');
+    return {issue:{...issue,bodySha256:plan.issue.bodySha256},members:[basis.actualMerge]};
+  }
   const members=await readCompositionMembers(directory,basis.composition,basis.sources,checks),first=basis.sources[0]!;
   return {issue:await readCompositionIssue(first,basis.composition.subject.members[first.index]!.candidate,plan.issue,join(directory,'scope-issue')),members};
 }
@@ -138,10 +148,11 @@ export async function prepareCompositionReview(q:QueueStore,plan:CompositionRevi
   const live=await refreshSources(q,plan,basis),owner=q.authority().inspectRecordedDecision(basis.scope);
   if(owner.proposal.kind!=='adopt_scope')throw new Error('formal_adopted_scope_required');
   const {repository,B,targetRef,testedHead:H,testedTree:T}=basis.composition.subject;
-  const {inline,paged}=await formalCombinationEvidence(basis.git.objects,B,B,H!,true);
+  const originalBase=basis.actualMerge?.previousBase??B;
+  const {inline,paged}=await formalCombinationEvidence(basis.git.objects,originalBase,B,H!,true);
   const base={work:basis.composition.sha256,repository,issue:live.issue,goal:owner.proposal.body.goals.join('\n'),head:H!,workflowRevision:plan.workflowRevision,
     orderedComposition:{subject:basis.composition.subject,git:basis.git.proof,adoptedScope:{adoption:basis.scope,body:owner.proposal.body},sources:live.members}};
-  const integration={previousWorkHead:B,originalBase:B,base:B,tree:T!,target:targetRef,registeredTests:basis.verification};
+  const integration={previousWorkHead:B,originalBase,base:B,tree:T!,target:targetRef,registeredTests:basis.verification};
   const full={...base,integration:{...integration,...inline}};
   const material:ReviewMaterial=!paged.reviewPages.sources.some(file=>file.bytes>256*1024)&&Buffer.byteLength(canonical(full))<=1024*1024?
     full:{...base,integration:{...integration,...paged}};
@@ -152,7 +163,7 @@ export async function prepareCompositionReview(q:QueueStore,plan:CompositionRevi
   // subject and work digests bind the actual synthetic head, not a PR head.
   const c=basis.composition.subject.members.at(-1)!.candidate,scope=basis.context.scope;
   const action:ActionRequest={schemaVersion:1,scopeId:scope.id,scopeVersion:scope.version,scopeBodySha256:scopeBodyHash(owner.proposal.body),
-    repository,target:targetRef,action:'receive',item:plan.item,candidate:{H:c.H,B,subjectSha256:plan.subjectSha256},paths:[],
+    repository,target:targetRef,action:'receive',item:plan.item,candidate:{H:c.H,B,subjectSha256:basis.actualMerge?null:plan.subjectSha256},paths:[],
     resourceRefs:plan.budgets.map(b=>b.resourceRef),formalWorkSha256:workSha256};
   return {config,executionKind,basis,material,sourceSha256,memberWorkSha256,workSha256,workflowPackageSha256,executables,action};
 }

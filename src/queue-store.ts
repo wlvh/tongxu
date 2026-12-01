@@ -1,4 +1,5 @@
 import {controlledSourceOperationMatches} from './resource-contract.js';
+import {actualMergeSubject,type ActualMergePacket} from './actual-merge-evidence.js';
 import {installRecompositionTestGuards} from './recomposition-test-guards.js';
 import {exactKeys,scopeBodyHash,type ScopeBody} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
@@ -219,7 +220,7 @@ export class QueueStore {
     try{
       q.db.exec('BEGIN');
       const current=q.item(item).current_packet,packet=q.packet(current);
-      if(!parse(packet,'summary').composition)throw new Error('report_not_found');
+      if(!parse(packet,'summary').composition&&!parse(packet,'summary').actualMerge)throw new Error('report_not_found');
       const reports=q.db.prepare(`SELECT o.id AS operation,o.packet FROM operations o
         JOIN events e ON e.object=o.id AND e.kind IN ('composition_review_returned','composition_review_closed_partial')
         WHERE o.item=? ORDER BY e.id DESC LIMIT 64`).all(item) as Array<{operation:string;packet:number}>;
@@ -620,8 +621,9 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   }
   compositionReviewBasis(item:string,packet:number,executionKind:string,locked?:ReadonlyMap<string,QueueStore>):CompositionReviewBasis{
     const read=():CompositionReviewBasis=>{
-      const selected=this.authorityItem(item),originalPacket=this.packet(packet),composition=parse(originalPacket,'summary').composition as Composition|undefined;
-      if(!composition||selected.packet!==packet||selected.subjectSha256!==composition.sha256||!selected.current||!selected.evidenceComplete||
+      const selected=this.authorityItem(item),originalPacket=this.packet(packet),summary=parse(originalPacket,'summary');
+      const actual=this.actualMergeOriginal(originalPacket),composition=(actual?.composition??summary.composition) as Composition|undefined;
+      if(!composition||selected.packet!==packet||selected.subjectSha256!==(actual?null:composition.sha256)||!selected.current||!selected.evidenceComplete||
          selected.prerequisites.length||!composition.subject.testedHead||selected.tree!==composition.subject.testedTree)
         throw new Error('formal_composition_review_candidate_changed');
       const {report}=this.packetEvidence(originalPacket),git=this.compositionGit(originalPacket.report_hash,composition);
@@ -630,11 +632,16 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const authority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id));
       const scope=authority.forScope(selected.context.scope.id,{item,target:composition.subject.targetRef}).currentAdoption;
       if(!scope)throw new Error('formal_adopted_scope_required');
+      if(actual){
+        const proposal=authority.inspectRecordedDecision(scope).proposal;
+        if(proposal.kind!=='adopt_scope'||scopeBodyHash(proposal.body)!==actual.actualMerge.scopeBodySha256)
+          throw new Error('actual_version_scope_mismatch');
+      }
       const members=currentMembers(composition).map(c=>composition.subject.members.findLast(member=>member.candidate.pr===c.pr)!);
-      const matches=this.matchingFormalDeliverySources(this.formalDeliveryContexts(),members.map(member=>member.candidate));
+      const matches=actual?[]:this.matchingFormalDeliverySources(this.formalDeliveryContexts(),members.map(member=>member.candidate));
       const opened=new Map<string,QueueStore>([[this.directory,this]]);
       try{
-        const sources=members.map(member=>{
+        const sources=actual?[]:members.map(member=>{
           const {candidate}=member,links=matches.filter(({source})=>sameFormalPR(source,candidate));
           if(links.length>1)throw new Error('formal_delivery_source_ambiguous');
           const link=links[0],store=link?.source.store??this.directory;
@@ -658,12 +665,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
           const scopeId=link?parse(origin.item(link.source.item),'context').scope.id:selected.context.scope.id;
           return {...origin.compositionMemberSource(member,scopeId,executionKind,issue,link?undefined:item),...(work?{work}:{})};
         });
-        if(new Set(sources.map(s=>s.profile.repositoryId)).size!==1)throw new Error('formal_composition_review_repository_changed');
+        if(!actual&&new Set(sources.map(s=>s.profile.repositoryId)).size!==1)throw new Error('formal_composition_review_repository_changed');
         return {item,packet,fingerprint:selected.fingerprint,composition,git,context:selected.context,scope,sources,
+          ...(actual?{actualMerge:actual.actualMerge}:{}),
           verification:{planSha256:report.planHash,dependencySha256:report.dependencyHash,runtime:report.toolVersions,
             registeredTools:plan.tools.map(({id,argv,timeoutMs,expectedSampleIds}:Row)=>({id,argv,timeoutMs,...(expectedSampleIds?{expectedSampleIds}:{})})),
             stages:(report.stages as Row[]).map(s=>({index:s.index,tools:s.tools.map((t:Row)=>({id:t.id,exitCode:t.exitCode,
               stdoutSha256:t.stdout.sha256,stderrSha256:t.stderr.sha256,sandboxSha256:t.sandbox.sha256,
+              ...(actual?{environment:JSON.parse(this.blob(t.sandbox.sha256).toString()).connection}:{}),
               ...(t.result&&t.sampleSet?{structured:{sha256:t.result.sha256,observations:t.sampleSet}}:{})}))}))}};
       }finally{
         for(const q of opened.values())if(q!==this){if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
@@ -708,7 +717,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   preparedCompositionReviewPacket(plan:CompositionReviewPlan){
     const current=this.packet(this.item(plan.item).current_packet),summary=parse(current,'summary');
     const revision=summary.compositionReviewRequirements;
-    if(revision?.previousPacket!==plan.packet||summary.composition?.sha256!==plan.subjectSha256||
+    if(revision?.previousPacket!==plan.packet||(summary.composition?.sha256??this.actualMergeOriginal(current)?.composition.sha256)!==plan.subjectSha256||
        canonical(revision.issue)!==canonical(plan.issue))return plan.packet;
     const previous=this.packet(plan.packet);
     return current.manifest_hash===previous.manifest_hash&&current.report_hash===previous.report_hash&&
@@ -814,7 +823,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   });}
   originalCompositionReviewGit(record:CompositionReviewRecord){
     const {packet,item,subjectSha256}=record.plan,original=this.packet(packet);
-    const composition=parse(original,'summary').composition as Composition|undefined;
+    const composition=(parse(original,'summary').composition??this.actualMergeOriginal(original)?.composition) as Composition|undefined;
     if(original.item!==item||!composition||composition.sha256!==subjectSha256||
        canonical(composition.subject)!==canonical(record.material.orderedComposition?.subject))
       throw new Error('formal_composition_review_original_changed');
@@ -921,7 +930,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   });}
   formalReceptionReview(item:string,packet:number,executionKind:string):ReceiverFormalReview|null{
     const read=()=>{
-      const current=this.packet(this.item(item).current_packet),composition=parse(current,'summary').composition as Composition|undefined;
+      const current=this.packet(this.item(item).current_packet),composition=(parse(current,'summary').composition??this.actualMergeOriginal(current)?.composition) as Composition|undefined;
       return composition?this.checkedFormalComposition(item,packet,executionKind,composition):this.formalDeliveryReview(item,packet,executionKind);
     };
     return this.db.isTransaction?read():this.transaction(read);
@@ -1034,13 +1043,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
          !this.compositionReviewResourcesSettled(own))
         throw new Error('formal_composition_review_candidate_changed');
       const {testedHead,testedTree}=composition.subject;
-      const reference:FormalCompositionReference={kind:'ordered-composition-review',subjectSha256:composition.sha256,packet,
+      const reference:FormalCompositionReference={...(basis.actualMerge?{kind:'actual-merge-review' as const,
+        actualMerge:{commit:basis.actualMerge.commit,referenceSha256:basis.actualMerge.referenceSha256}}:{kind:'ordered-composition-review' as const}),subjectSha256:composition.sha256,packet,
         verificationSha256:git.verificationSha256,testedHead:testedHead!,testedTree:testedTree!,prefixes:git.prefixes,git,
         workflowRevision:record.plan.workflowRevision,workflowPackageSha256:record.workflowPackageSha256,
         review:{workSha256:record.workSha256,originalsSha256:result.originalsSha256,materialSha256:result.materialSha256,sourceSha256:record.sourceSha256}};
       return {composition:reference,own:{record,result},stores:compositionSourceStores(basis.sources)};
     }
-    if(parse(this.packet(packet),'summary').compositionReviewRequirements)
+    if(composition.subject.kind==='actual-merged-verification'||parse(this.packet(packet),'summary').compositionReviewRequirements)
       throw new Error('formal_delivery_composition_review_required');
     const {members,testedHead,testedTree}=composition.subject,contexts=this.formalDeliveryContexts();
     const records=this.formalReviewRecords(fn=>fn()),matches=this.matchingFormalDeliverySources(contexts,members.map(member=>member.candidate));
@@ -2025,7 +2035,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       }
       if(current)this.integrationAdmission(op,'merging');
       return {...r,formal,tree:summary.tree,evidenceComplete:summary.evidenceComplete};
-    },resources,(delivery,effect)=>this.withFormalDeliveryEffect(delivery,effect));
+    },resources,(delivery,effect)=>this.withFormalDeliveryEffect(delivery,effect),(value,effect)=>
+      this.withFormalCompositionEffect([value.store],(locked,assertFiles)=>{
+        value.assertCurrent(locked.get(value.store)!);
+        assertFiles();
+        return effect();
+      }));
   }
   private managedMergeResourceGate(action:Row,request:ResourceRequest){
     if(!action.binding||!this.formalDeliveryReview(action.request.item,action.binding.packet,
@@ -2494,6 +2509,33 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return { ...result, duplicate: false, currentPacket: packetId, modelDispatched: false };
   }
   import(packet: Packet): Row {return this.importPacket(packet);}
+  importActualMerge(packet:Packet,objects:string,mergeObjects:string,reference:Buffer):Row{
+    if(packet.summary.composition||!packet.summary.evidenceComplete)throw new Error('actual_version_test_binding_mismatch');
+    const report=JSON.parse(packet.blobs.get(packet.reportHash)!.toString());
+    const {composition,actualMerge}=actualMergeSubject(reference,packet.candidate,packet.context,packet.manifestHash,report,mergeObjects);
+    const proof=compositionGitProof(objects,composition,compositionPrefixes(composition,report.stages),packet.reportHash);
+    const receipt:ActualMergePacket={referenceSha256:actualMerge.referenceSha256,objects,mergeObjects};
+    return this.transaction(()=>{
+      const blobs=new Map(packet.blobs).set(receipt.referenceSha256,reference);
+      const result=this.importPacket({...packet,blobs,fingerprint:hash(canonical([packet.fingerprint,receipt])),
+        summary:{...packet.summary,actualMerge:receipt}},undefined,fn=>fn());
+      const saved=this.packet(result.packet);
+      if(saved.report_hash!==packet.reportHash||canonical(parse(saved,'summary').actualMerge)!==canonical(receipt)||result.archived||result.observationConflict)
+        throw new Error('actual_version_test_binding_mismatch');
+      const bytes=Buffer.from(canonical({objects,proof})),sha=hash(bytes),key='composition-git:'+packet.reportHash;
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);
+      this.db.prepare('INSERT OR IGNORE INTO meta VALUES(?,?)').run(key,sha);
+      if((this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as Row).value!==sha)
+        throw new Error('formal_delivery_composition_git_original_is_fixed');
+      return {...result,subjectSha256:composition.sha256,verificationSha256:packet.reportHash};
+    });
+  }
+  private actualMergeOriginal(packet:Row){
+    const original=parse(packet,'summary').actualMerge as ActualMergePacket|undefined;
+    if(!original)return;
+    const {context,manifest,report}=this.packetEvidence(packet);
+    return actualMergeSubject(this.blob(original.referenceSha256),manifest.candidate,context,packet.manifest_hash,report,original.mergeObjects);
+  }
   importComposition(packet:Packet,objects:string):Row{
     const composition=packet.summary.composition;
     if(!composition||!packet.summary.evidenceComplete)throw new Error('formal_delivery_composition_verification_changed');
@@ -2833,17 +2875,19 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   }
   receiverState(id: string): Row {
     this.requireReceiverMode();
-    return this.transaction(() => {
+    const read=()=>{
       const { op, result, receiver } = this.receiverOperation(id);
       if (receiver) for (const ref of Object.values(receiver.blobs ?? {}) as Row[]) this.blob(ref.sha256);
       return { operation: id, status: op.status, result: this.currentReceiverResult(op, result), receiver, currentPacket: this.item(op.item).current_packet,
         ...(receiver ? { input: this.blob(receiver.inputSha256), system: this.blob(receiver.systemSha256), plan: this.blob(receiver.planSha256),...(receiver.promptAssemblySha256?{promptAssembly:this.blob(receiver.promptAssemblySha256)}:{}) } : {}) };
-    });
+    };
+    return this.db.isTransaction?read():this.transaction(read);
   }
   private receiverGate(op: Row,executionKind:string,planSha256?:string,locked?:ReadonlyMap<string,QueueStore>) {
     const item = this.item(op.item), packet = this.packet(op.packet), { context } = this.packetEvidence(packet);
-    const composition=parse(packet,'summary').composition as Composition|undefined;
-    if(composition)this.requireCompositionMode();
+    const ordinaryComposition=parse(packet,'summary').composition as Composition|undefined;
+    const composition=ordinaryComposition??this.actualMergeOriginal(packet)?.composition;
+    if(ordinaryComposition)this.requireCompositionMode();
     this.basePacketFingerprint(packet); this.pairedPrerequisite(op.item);this.memberRefutationEvidence(packet,true);
     if(!this.memberReceptionCurrent(item.id))throw new Error('member_return_requires_repair_or_refutation_reception');
     if (item.current_packet !== op.packet || item.observation_conflict || !this.effectiveSummary(item, packet).evidenceComplete || !this.receiverCandidateCurrent(item)) throw new Error('receiver_current_material_unverified');

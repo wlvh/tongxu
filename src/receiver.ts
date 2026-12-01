@@ -85,7 +85,8 @@ async function prepare(p: ReceiverPlan, q: QueueStore, operation: string,deliver
   if(p.ai&&p.ai.scope.repository.fullName.toLowerCase()!==candidate.repository.toLowerCase())throw new Error('ai_settings_outside_project');
   if(evidence.composition?(p.schemaVersion!==2||p.memberSources!.length!==evidence.composition.subject.members.length||p.memberSources!.some((m:any,i:number)=>m.manifestHash!==evidence.composition.subject.members[i].manifestHash)):p.schemaVersion!==1)throw new Error('receiver_subject_plan_mismatch');
   const sources = [];
-  const selections=evidence.composition?p.memberSources!.flatMap(m=>m.sourcePaths.map(path=>({path,H:evidence.composition.subject.members[m.index].candidate.H,memberIndex:m.index,manifestHash:m.manifestHash}))):p.sourcePaths.map(path=>({path,H:candidate.H}));
+  const testedMerge=delivery&&'composition' in delivery&&delivery.composition.kind==='actual-merge-review'?delivery.composition.testedHead:null;
+  const selections=evidence.composition?p.memberSources!.flatMap(m=>m.sourcePaths.map(path=>({path,H:evidence.composition.subject.members[m.index].candidate.H,memberIndex:m.index,manifestHash:m.manifestHash}))):p.sourcePaths.map(path=>({path,H:testedMerge??candidate.H}));
   for (const selected of selections) {
     const r = await exec('/usr/bin/git', ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', 'show', `${selected.H}:${selected.path}`], { cwd: p.objects, encoding: 'buffer', maxBuffer: 2 * 1024 * 1024, timeout: 10000, env: { PATH: '/usr/bin:/bin', HOME: p.objects, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
     sources.push({ ...selected, sha256: hash(r.stdout), text: new TextDecoder('utf8', { fatal: true }).decode(r.stdout) });
@@ -106,7 +107,8 @@ async function prepare(p: ReceiverPlan, q: QueueStore, operation: string,deliver
   const binding = { operation, judgmentId, candidate,...(p.ai?{aiPreferencesSha256:hash(canonical(p.ai))}:{}),...(evidence.memberRefutation?{memberRefutationSha256:evidence.memberRefutation.sha256}:{}), ...(evidence.integration?{integrationSha256:evidence.integration.sha256,memberReturnEvidenceSha256:evidence.integration.memberReturnEvidenceSha256,...(evidence.integration.memberRepairEvidenceSha256?{memberRepairEvidenceSha256:evidence.integration.memberRepairEvidenceSha256}:{})}:{}), ...(evidence.composition?{subject:evidence.composition.subject,subjectSha256:evidence.composition.sha256}:{}), ...(evidence.correction?{correctionSha256:evidence.correction.sha256}:{}),
     ...(formalCompositionSha256?{formalCompositionSha256}:{}),context: evidence.context, packet: evidence.packet, fingerprint: evidence.fingerprint, materialSha256: hash(canonical(data)), systemSha256: hash(system), promptAssemblySha256:hash(promptAssembly),role: 'receiver' };
   const bindingHash = hash(canonical(binding));
-  const reportInstruction=group?.composition.kind==='ordered-composition-review'?
+  const reportInstruction=testedMerge?
+    'Read both full reports for the actual merged tree. Reconcile the original merge readback, the new verification and the differences in target baseline before accepting this result.':group?.composition.kind==='ordered-composition-review'?
     'Read both full reports for the exact local tested composition in data.formalCompositionReview. Judge this composition independently, including its requirements, ordered members and recorded integration effects.':group?
     'Read both full reports for each ordered member in data.formalCompositionReview. Judge the actual tested composition independently, including its prefix results, requirements and any change affecting the applicability of those reviews. Member verdicts confer no group acceptance.':
     'If present, read both full reports in data.formalReviewReports and consider their applicability in your independent judgment.';

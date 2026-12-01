@@ -125,7 +125,9 @@ node dist/src/merge-cli.js reconcile --store /absolute/private/queue --operation
 
 `recover-controller` 检查原控制器/原子进程确已结束。仅原固定输入完整、没有 launch/process/exit 或非空流时，才能记为这次已登记但未启动，沿原操作再试。已启动、活动、未知均不能改成未发。`cancel-unstarted` 还检查原资源状态；取消释放本地目标占用并报告已知事实，是否消费由原账本决定。
 
-base/tree 变化时，用 `validation-input` 取得完整原回读材料，交给独立补验。补验必须是另一个已完成的原接收 operation，具备匹配实际 B/H/T 的 W2 原件、新独立判断、相同 S/r，并实际消费这份材料；`validate --validation-store ... --validation-operation ...` 重新消费其完整捕获后登记实际版本已核。不接受离散 PASS 文件或 CLI 布尔，也不再次 merge。生产补验入口的授权与执行仍遵守相应运行器的边界。
+base/tree 变化时，用 `validation-input` 取得完整原回读材料，交给独立补验。补验须在相同 S/r 下独立测试实际 B/H/T，并由另一个接收操作消费该材料。实际树、验证环境和行为结果均与原验收相符时，原适用结论可继续使用。
+
+其余情况使用 `composition-cli import`，传入单份实际 B/H 的快照、登记的 Docker 验证和 `actualMerge: {path, sha256, objects}`。`path` 保存 `validation-input` 的 JSON 原件，摘要使用去掉 CLI 最后一个换行的字节，`objects` 包含已发生合并的 Git 提交。宿主独立比对提交的父提交、树和 W2 的受测树。对导入返回的对象用 `review-prepare` 取得准确授权，再以 `review` 登记两家公司在原会话交换后的报告。接收读回须消费这份新双审和同一回读材料。`validate --validation-store ... --validation-operation ...` 核完整捕获和当前证据后结清第一次合并。生产补验沿相应运行器的既有授权，仅产生验证证据。
 
 ## 验证与未完成部分
 

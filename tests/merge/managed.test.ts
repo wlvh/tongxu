@@ -228,7 +228,7 @@ test('changed actual base/tree keeps target occupied for actual-version verifica
     const f=await ready(t,mode),done=await managedMergeAction(f.store,f.operation,'run');
     assert.equal(done.merge.phase,mode==='wrong-target'?'merged_wrong_target':'merged_pending_verification');assert.equal(done.merge.readback.result.productionActionAllowed,false);
     if(mode==='wrong-target'){assert.throws(()=>f.q.merges().validationInput(f.operation),/not_applicable/);assert.equal(f.q.status().claims.length,0);}
-    else{assert.equal(f.q.status().claims.length,1);const input=JSON.parse(f.q.merges().validationInput(f.operation).toString());assert.equal(input.actual.mergeCommit,f.publisher.state().M);assert.equal(input.actual.reason,'actual_version_requires_own_validation');assert.throws(()=>f.q.merges().completeValidation(f.operation,{referenceSha256:'0'.repeat(64),executionKind:'fixture',proof:Buffer.from('{}'),proofSha256:hash('{}'),observedAt:new Date().toISOString()}),/actual_independent/);}
+    else{assert.equal(f.q.status().claims.length,1);const input=JSON.parse(f.q.merges().validationInput(f.operation).toString());assert.equal(input.actual.mergeCommit,f.publisher.state().M);assert.equal(input.actual.reason,'actual_version_requires_own_validation');assert.throws(()=>f.q.merges().completeValidation(f.operation,{referenceSha256:'0'.repeat(64),executionKind:'fixture',proof:Buffer.from('{}'),proofSha256:hash('{}'),observedAt:new Date().toISOString(),store:f.store,operation:f.operation,assertCurrent:()=>assert.fail('Unissued validation reached closeout')}),/actual_independent/);}
     assert.equal((await managedMergeAction(f.store,f.operation,'run')).newMergeCall,false);assert.equal(f.publisher.state().merges,1);
   }
 });
@@ -267,7 +267,7 @@ test('serialized provider receipts and request path/payload overrides cannot cre
   const q=await QueueStore.open(f.store);try{assert.equal(q.merges().status(f.operation).operation,f.operation);}finally{q.close();}
 });
 test('actual-version validation consumes a new explicit fixture W2 packet and a separately executed fixture receiver, never an old PASS',async t=>{
-  for(const format of ['current','legacy']){
+  for(const format of ['current','legacy','changed-environment']){
   const f=await ready(t,'base-race');await managedMergeAction(f.store,f.operation,'run');if(format==='legacy')expandedIndexFixture(f);
   const reference=format==='legacy'?f.q.merges().validationReferences(f.operation)[1]!:f.q.merges().validationInput(f.operation),actual=JSON.parse(reference.toString()).actual;
   await assert.rejects(validateManagedMerge(f.store,f.operation,f.store,f.operation),/separate_actual_version/);
@@ -278,11 +278,21 @@ test('actual-version validation consumes a new explicit fixture W2 packet and a 
   const manifest=JSON.parse((await readFile(join(snapshot,'manifest.json'))).toString()),at=new Date().toISOString();manifest.candidate.B=actual.actualBase;manifest.candidate.observedAt=at;manifest.rounds.forEach((r:any)=>{r.startedAt=at;r.finishedAt=at;});
   const manifestBytes=Buffer.from(JSON.stringify(manifest));await writeFile(join(snapshot,'manifest.json'),manifestBytes);
   const report=JSON.parse((await readFile(join(verification,'verification.json'))).toString());report.id='explicit-actual-version-fixture';report.startedAt=at;report.finishedAt=at;report.inputs[0].candidate=manifest.candidate;report.inputs[0].manifestHash=hash(manifestBytes);report.inputs[0].manifest={sha256:hash(manifestBytes),path:`raw/${hash(manifestBytes)}.bin`,bytes:manifestBytes.length};await writeFile(join(verification,report.inputs[0].manifest.path),manifestBytes,{mode:0o600});
+  if(format==='changed-environment')report.toolVersions={...report.toolVersions,node:'v99.1.0'};
   report.stages[0].inputHead=actual.actualBase;report.stages[0].parent=actual.actualBase;report.stages[0].head=actual.actualBase;report.stages[1].parent=actual.actualBase;await writeFile(join(verification,'verification.json'),JSON.stringify(report));
   const store=join(root,'queue'),q=await QueueStore.create(store,'fixture/reception');t.after(()=>q.close());q.enableReceiver();const item=q.import(await readPacket(snapshot,verification,join(f.root,'context-1.json')));
   const material=join(root,'actual-merge-readback.json');await writeFile(material,reference,{mode:0o600});const plan=join(root,'receiver.json');await writeFile(plan,JSON.stringify({...f.receiverPlan,store,item:item.item,material:[{path:material,sha256:hash(reference)}]}),{mode:0o600});
   const received=await runReception(plan);assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
   const calls=await f.count(),requests=f.publisher.requests.length;
+  if(format==='changed-environment'){
+    await assert.rejects(validateManagedMerge(f.store,f.operation,store,received.operation),/actual_merge_formal_review_required/);
+    assert.equal(f.q.merges().status(f.operation).merge.phase,'merged_pending_verification');
+    assert.equal(f.q.status().claims.length,1);
+    assert.equal(f.publisher.state().merges,1);
+    assert.equal(await f.count(),calls);
+    assert.equal(f.publisher.requests.length,requests);
+    continue;
+  }
   const done=await validateManagedMerge(f.store,f.operation,store,received.operation);assert.equal(done.merge.phase,'actual_merge_result_verified');assert.equal(f.q.status().claims.length,0);assert.equal(f.publisher.state().merges,1);assert.equal(done.productionActionAllowed,false);
   assert.equal((await validateManagedMerge(f.store,f.operation,store,received.operation)).duplicate,true);assert.equal(await f.count(),calls);assert.equal(f.publisher.requests.length,requests);
   const settled=await resourceAction(f.store,f.binding.resourceRequests[0]!,'record-result','background');assert.equal(settled.state,'consumed');
