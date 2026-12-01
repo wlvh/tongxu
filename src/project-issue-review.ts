@@ -12,7 +12,8 @@ import {writeFixed} from './project-work-runtime.js';
 import {safeRelativePath} from './authority-contract.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {continueReviewPages,currentReviewPageQueue,readFormalSource,reviewPageProtocol,type ReviewPageQueue,type ReviewPages} from './formal-review-material.js';
-import {registerReviewController,reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
+import {assertReviewCaptureFiles,registerReviewController,reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
+import type {CompositionReviewPartial} from './composition-review-contract.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {RepairConfig} from './repair.js';
 import type {IssueProposalAssociation} from './project-work-store.js';
@@ -122,7 +123,7 @@ async function exchangeSources(directory:string,request:ReviewRequest,paths:stri
   return material;
 }
 
-async function peerCapture(directory:string,request:ReviewRequest){
+async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2){
   await checkCapture(directory);
   const [rawIn,rawOut,rawBoundaries,rawSession,rawExit]=await Promise.all([
     read(directory,'stdin.ndjson'),read(directory,'stdout.ndjson'),read(directory,'prompt-boundaries.ndjson'),read(directory,'session.json'),read(directory,'exit.json')
@@ -145,7 +146,7 @@ async function peerCapture(directory:string,request:ReviewRequest){
   }
   const prompts=sent.filter(item=>item.method==='session/prompt');
   const maxTurns=request.material.integration?.reviewPages?formalMaterialPageTurns+2:2;
-  if(typeof sessionId!=='string'||!sessionId||exit.code!==0||exit.signal!==null||prompts.length<2||prompts.length>maxTurns||boundaries.length!==prompts.length)throw new Error('project_issue_review_peer_incomplete');
+  if(typeof sessionId!=='string'||!sessionId||exit.code!==0||exit.signal!==null||prompts.length<minimumTurns||prompts.length>maxTurns||boundaries.length!==prompts.length)throw new Error('project_issue_review_peer_incomplete');
   checkAcpSessionEvents(received,sessionId);
   let previous=-1;
   const turns=prompts.map((prompt,index)=>{
@@ -167,7 +168,7 @@ async function peerCapture(directory:string,request:ReviewRequest){
 
 // Seal the existing reader's inputs, including absence of a capture failure.
 // Read only named files. The Kimi workspace may link to a credential store.
-function issueApprovalOriginals(directory:string,request:ReviewRequest){
+function issueReviewOriginalFiles(directory:string,request:ReviewRequest,extra:string[]=[]):Array<[string,string|null]>{
   const common=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json','capture-failure.json'];
   const names=['request.json',
     ...(request.material.orderedComposition?['integration-sources.json','review-controller.json','review-controller-ended.json',
@@ -175,8 +176,8 @@ function issueApprovalOriginals(directory:string,request:ReviewRequest){
     ...[...common,'completed.json','binding.json','reconciled-tools.json','expected-requests.json','inputs.json','native-tool-transports.json'].map(name=>'correctness/'+name),
     ...[...common,'prompt-boundaries.ndjson','session.json','launch.json','selection.json',
       ...(request.executionKind==='native_capture'?['profile.json','profile-observed.json','kimi-home/config.toml',
-        ...Object.keys(extraProfileFiles('kimi',join(directory,'minimality'),request.minimality.system))]:[])].map(name=>'minimality/'+name)];
-  return hash(canonical(names.map(name=>{
+        ...Object.keys(extraProfileFiles('kimi',join(directory,'minimality'),request.minimality.system))]:[])].map(name=>'minimality/'+name),...extra];
+  return names.map(name=>{
     const path=join(directory,name);
     let stat;
     try{stat=lstatSync(path);}catch(error){
@@ -188,8 +189,9 @@ function issueApprovalOriginals(directory:string,request:ReviewRequest){
     const bytes=readFileSync(path);
     if(bytes.length!==stat.size)throw new Error('project_issue_review_approval_pending');
     return [name,hash(bytes)];
-  })));
+  });
 }
+const issueApprovalOriginals=(directory:string,request:ReviewRequest)=>hash(canonical(issueReviewOriginalFiles(directory,request)));
 
 async function readReviewAttempt(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind']){
   if(!await exists(directory))return null;
@@ -302,6 +304,97 @@ export async function readFirstCompositionReviewTurn(directory:string,expected:P
   capture.assertCurrent();
   return {files:capture.files,assertCurrent:capture.assertCurrent,materialSha256:hash(canonical(material)),
     review:{company:'OpenAI' as const,sessionId:binding.sessionId,report,reportSha256:hash(canonical(report))}};
+}
+
+type ReviewTurn=NonNullable<CompositionReviewPartial['turns']>[number];
+class ReviewPrefixEnd extends Error {
+  constructor(readonly seat:ReviewTurn['seat'],readonly input:string){super('composition_review_prefix_end');}
+}
+
+/** Replay the original schedule through the first absent input. Every wire
+ * input before it must have a matching final in the same ended session. */
+export async function readStoppedCompositionReview(directory:string,expected:Pick<ReviewRequest,'material'|'peer'|'executionKind'|'integrationObjects'>,
+  workflowRevision:string,workflowPackageSha256:string){
+  const original=await reviewAttempt(directory),changed=()=>new Error('formal_composition_review_original_changed');
+  if(!original||!expected.material.orderedComposition)throw changed();
+  const request=JSON.parse(original.request.toString()) as ReviewRequest;
+  const {material,peer,executionKind,integrationObjects}=request,pages=material.integration?.reviewPages;
+  if(canonical({material,peer,executionKind,integrationObjects})!==canonical(expected)||
+     [request.correctness,request.minimality].some(part=>part.revision!==workflowRevision||part.packageSha256!==workflowPackageSha256))throw changed();
+  original.assertReturnedEnded();
+  const root=original.path,native=join(root,'correctness'),candidate=subject(material),limit=pages?formalMaterialPageTurns+2:2;
+  const extra=['correctness/native-boundary-failure.json','correctness/native-waiting.json','correctness/native-interrupted.json',...Array.from({length:limit},(_,i)=>i+1).flatMap(i=>
+    ['intent','final','terminal'].map(part=>`correctness/turn-${i}-${part}.json`))];
+  const sealed=original.sealReturnedFiles(issueReviewOriginalFiles(root,request,extra));
+  if(sealed.files.some(([path,digest])=>digest!==null&&/\/correctness\/(native-waiting|native-interrupted|native-tool-transports|turn-\d+-terminal)\.json$/.test('/'+path)))throw changed();
+  const [gpt,kimi]=await Promise.all([readRepairSession(native,true),peerCapture(join(root,'minimality'),request,1)]);
+  const {binding}=gpt,inputList=JSON.parse((await read(native,'inputs.json')).toString());
+  const wire=rows(await read(native,'stdin.ndjson')),received=rows(await read(native,'stdout.ndjson'));
+  const starts=wire.filter(m=>m.method==='thread/start'),sent=wire.filter(m=>m.method==='turn/start');
+  const allowed=new Set(['initialize','initialized','account/read','config/read','account/rateLimits/read','model/list','thread/start','turn/start']);
+  if(wire.some(m=>!allowed.has(m.method))||starts.length!==1||starts[0].params.baseInstructions!==request.correctness.system||
+     binding.run!==root||binding.workspace!==join(native,'workspace')||binding.role!=='reviewer'||binding.sourceKind!==executionKind||
+     binding.inputManifestSha256!==hash(canonical(request))||!binding.sessionId||binding.sessionId===kimi.sessionId||
+     !!binding.formalMaterialPaging!==!!pages||canonical(binding.candidate)!==canonical(candidate)||
+     canonical(JSON.parse((await read(native,'reconciled-tools.json')).toString()))!=='[]'||
+     !sent.length||sent.length>limit||sent.length!==gpt.turns.length||sent.length!==binding.turnIds.length||
+     !Array.isArray(inputList)||inputList.length<sent.length||inputList.length>sent.length+1||
+     binding.promptSha256!==hash(JSON.stringify({system:request.correctness.system,inputs:inputList})))throw changed();
+  for(const [index,turn] of sent.entries()){
+    const entry=inputList[index],result=gpt.turns[index]!,replies=received.filter(m=>m.id===turn.id&&!m.method);
+    if(!result.final||replies.length!==1||replies[0].error||replies[0].result?.turn?.id!==result.id||result.id!==binding.turnIds[index]||
+       turn.params.threadId!==binding.threadId||canonical(turn.params.input)!==canonical([{type:'text',text:entry.input}])||
+       canonical(turn.params.outputSchema)!==canonical(formalReviewSchema)||
+       canonical(entry)!==canonical({input:entry.input,subjectCandidate:candidate,schema:formalReviewSchema})||
+       canonical(JSON.parse((await read(native,`turn-${index+1}-intent.json`)).toString()))!==
+         canonical({subjectCandidate:candidate,inputSha256:hash(entry.input),status:'send_registered'})||
+       canonical(JSON.parse((await read(native,`turn-${index+1}-final.json`)).toString()))!==
+         canonical({turnId:result.id,subjectCandidate:candidate,final:result.final,report:JSON.parse(result.final.text)}))throw changed();
+  }
+  const turns:ReviewTurn[]=[],count={correctness:0,impact:0};
+  const next=(seat:ReviewTurn['seat'],phase:ReviewTurn['phase'],input:string,reviewed=material)=>{
+    const index=count[seat],correctness=seat==='correctness',actual=correctness?sent[index]:kimi.turns[index];
+    if(!actual)throw new ReviewPrefixEnd(seat,input);
+    if((correctness?inputList[index].input:kimi.turns[index]!.input)!==input)throw changed();
+    const report=parse(correctness?gpt.turns[index]!.final!.text:kimi.turns[index]!.final,reviewed);
+    turns.push({seat,phase,materialSha256:hash(canonical(reviewed)),review:{company:correctness?'OpenAI':'Moonshot',
+      sessionId:correctness?binding.sessionId:kimi.sessionId,report,reportSha256:hash(canonical(report))}});
+    count[seat]++;
+    return report;
+  };
+  try{
+    const initial=envelope(request,null);
+    let a=next('correctness','initial',initial),b=next('impact','initial',initial);
+    if(pages){
+      if(!integrationObjects)throw changed();
+      const version=request.pageQueue??1;
+      a=await continueReviewPages(integrationObjects,material.head,pages,a,async page=>next('correctness','page',integrationPageInput(request,page)),version);
+      b=await continueReviewPages(integrationObjects,material.head,pages,b,async page=>next('impact','page',integrationPageInput(request,page)),version);
+    }
+    // With no recorded exchange input, optional source material need only be
+    // checked if the host already prepared that next input.
+    if(!pages&&count.correctness===sent.length&&inputList.length===sent.length)
+      throw new ReviewPrefixEnd('correctness','');
+    const reviewed=integrationObjects&&!pages?await exchangeSources(root,request,requestedPaths(a,b),false):material;
+    next('correctness','exchange',envelope(request,b,reviewed),reviewed);
+    next('impact','exchange',envelope(request,a,reviewed),reviewed);
+    throw changed(); // The full exchange belongs to the complete reader.
+  }catch(error){
+    if(!(error instanceof ReviewPrefixEnd)||count.correctness!==sent.length||count.impact!==kimi.turns.length)throw error;
+    const prepared=inputList[sent.length],nextFile=`turn-${sent.length+1}-intent.json`;
+    if(prepared&&(error.seat!=='correctness'||
+       canonical(prepared)!==canonical({input:error.input,subjectCandidate:candidate,schema:formalReviewSchema})||
+       canonical(JSON.parse((await read(native,nextFile)).toString()))!==
+         canonical({subjectCandidate:candidate,inputSha256:hash(error.input),status:'send_registered'})))throw changed();
+    for(let index=sent.length+1;index<=limit;index++){
+      const suffix=`/correctness/turn-${index}-`;
+      if(sealed.files.some(([path,digest])=>digest!==null&&('/'+path).includes(suffix)&&
+         !(prepared&&index===sent.length+1&&path.endsWith('-intent.json'))))throw changed();
+    }
+  }
+  const assertCurrent=()=>{original.assertReturnedEnded();sealed.assertCurrent();};
+  assertCurrent();
+  return {...sealed,assertCurrent,materialSha256:hash(canonical(material)),review:turns[0]!.review,turns};
 }
 
 export async function readCombinationReview(parent:string,material:ReviewMaterial,running:(directory:string)=>boolean){

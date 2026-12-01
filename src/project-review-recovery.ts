@@ -145,6 +145,16 @@ export async function reviewAttempt(directory:string){
        !(await regular(join(path,'request.json'),2*1024*1024)).equals(request))throw fail();
   }
   const assertHistory=()=>{for(const {proof} of histories)proof.assertCurrent();};
+  const sealReturnedFiles=(current:ReviewCaptureFiles)=>{
+    const files:ReviewCaptureFiles=[...histories.map(({path,proof})=>({path,files:proof.files})),{path,files:current}].flatMap(({path,files},index)=>{
+      const result:ReviewCaptureFiles=files.map(([file,digest])=>[relative(directory,join(path,file)),digest]);
+      if(index)result.push([relative(directory,join(path,'previous.json')),hash(canonical({sha256:histories[index-1]!.proof.sha256}))]);
+      return result;
+    });
+    const assertCurrent=()=>{assertHistory();assertReviewCaptureFiles(directory,files);};
+    assertCurrent();
+    return {files,assertCurrent};
+  };
   const next=async()=>{
     const proof=reviewClosure(path,request);
     assertHistory();
@@ -154,7 +164,7 @@ export async function reviewAttempt(directory:string){
     fixed(join(directory,'previous.json'),{sha256:proof.sha256});
     return directory;
   };
-  return {path,request,assertHistory,next,proveUnstarted:(allowPreparedInput=false)=>{
+  return {path,request,assertHistory,next,sealReturnedFiles,proveUnstarted:(allowPreparedInput=false)=>{
     const proof=reviewClosure(path,request,allowPreparedInput?'prepared-unsent':'unsent');
     if(!allowPreparedInput)return proof;
     return {sha256:hash(canonical([...histories.map(({proof})=>proof.sha256),proof.sha256])),
@@ -175,14 +185,9 @@ export async function reviewAttempt(directory:string){
     }
   },proveFirstReturned:()=>{
     const proof=reviewClosure(path,request,'first-returned');
-    const files:ReviewCaptureFiles=[...histories,{path,proof}].flatMap(({path,proof},index)=>{
-      const result:ReviewCaptureFiles=proof.files.map(([file,digest])=>[relative(directory,join(path,file)),digest]);
-      if(index)result.push([relative(directory,join(path,'previous.json')),hash(canonical({sha256:histories[index-1]!.proof.sha256}))]);
-      return result;
-    });
-    const assertCurrent=()=>{assertHistory();proof.assertCurrent();assertReviewCaptureFiles(directory,files);};
+    const sealed=sealReturnedFiles(proof.files),assertCurrent=()=>{proof.assertCurrent();sealed.assertCurrent();};
     assertCurrent();
-    return {files,assertCurrent};
+    return {...sealed,assertCurrent};
   }};
 }
 

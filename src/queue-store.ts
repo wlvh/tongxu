@@ -273,7 +273,7 @@ export class QueueStore {
         stopped:saved?.stopped??false,reports};
       const {record,result,partial}=saved!;
       return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
-        originalsVerified,workSha256:record.workSha256,result,...(partial?{partialReview:partial.review}:{})};
+        originalsVerified,workSha256:record.workSha256,result,...(partial?{partialReview:partial.review,...(partial.turns?{partialTurns:partial.turns}:{})}:{})};
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
   static async observeCompositionReviewOwner(directory:string,item:string,prefix:string){
@@ -845,10 +845,15 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         throw new Error('formal_composition_review_stopped_or_unresolved');
       const dispatches=(this.db.prepare("SELECT data FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id").all(operation) as Row[])
         .map(row=>JSON.parse(row.data));
-      const {review,materialSha256}=partial;
-      if(canonical(dispatches)!==canonical([{seat:'correctness',workSha256:record.workSha256}])||
-         materialSha256!==hash(canonical(record.material))||review.company!=='OpenAI'||!review.sessionId||
-         review.reportSha256!==hash(canonical(validateFormalReview(review.report,record.material.head,materialSha256))))
+      const {review,materialSha256}=partial,turns=partial.turns??[{seat:'correctness',phase:'initial',materialSha256,review}];
+      const expected=turns.map(({seat})=>({seat,workSha256:record.workSha256}));
+      if(canonical(dispatches)!==canonical(expected)||materialSha256!==hash(canonical(record.material))||
+         turns[0]?.seat!=='correctness'||turns[0].phase!=='initial'||turns[0].materialSha256!==materialSha256||
+         canonical(turns[0].review)!==canonical(review)||partial.turns&&(turns[1]?.seat!=='impact'||turns[1].phase!=='initial'||
+          turns[1].materialSha256!==materialSha256||turns[1].review.sessionId===review.sessionId)||
+         turns.filter(({phase})=>phase==='exchange').length>1||turns.some(turn=>
+           turn.review.company!==(turn.seat==='correctness'?'OpenAI':'Moonshot')||!turn.review.sessionId||
+           turn.review.reportSha256!==hash(canonical(validateFormalReview(turn.review.report,record.material.head,turn.materialSha256)))))
         throw new Error('formal_composition_review_original_changed');
       assertOriginals();
       this.assertCompositionPartial(record,partial);

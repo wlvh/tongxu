@@ -34,7 +34,8 @@ export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:strin
   captureStartRequired?:true;memberWorkSha256?:string;workbenchProject?:{account:number;repository:number;fullName:string}};
 export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;
   reviews:Array<{company:'OpenAI'|'Moonshot';sessionId:string;report:FormalReview;reportSha256:string}>};
-export type CompositionReviewPartial={materialSha256:string;files:ReviewCaptureFiles;review:CompositionReviewResult['reviews'][number]};
+export type CompositionReviewPartial={materialSha256:string;files:ReviewCaptureFiles;review:CompositionReviewResult['reviews'][number];
+  turns?:Array<{seat:'correctness'|'impact';phase:'initial'|'page'|'exchange';materialSha256:string;review:CompositionReviewResult['reviews'][number]}>};
 export type CompositionReviewState={record:CompositionReviewRecord;result:CompositionReviewResult|null;stopped:boolean;holdsTarget:boolean;
   unstarted?:{at:string;originalsSha256:string|null};partial?:CompositionReviewPartial};
 

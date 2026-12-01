@@ -15,7 +15,7 @@ import {projectFormalIssue,storedDeliveryWork} from './formal-delivery-work.js';
 import {assertFormalTestPlan} from './formal-project-work-tests.js';
 import {formalWorkCriteria} from './project-work.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
-import {readFirstCompositionReviewTurn,readProjectIssueReview,runProjectIssueReview,type IssueReviewApproval,type ReviewMaterial} from './project-issue-review.js';
+import {readFirstCompositionReviewTurn,readProjectIssueReview,readStoppedCompositionReview,runProjectIssueReview,type IssueReviewApproval,type ReviewMaterial} from './project-issue-review.js';
 import {reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
 import type {QueueStore} from './queue-store.js';
 import type {RepairConfig} from './repair.js';
@@ -234,9 +234,10 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
     if(!closed){
       try{
         const integrationObjects=q.originalCompositionReviewGit(record);
-        const {assertCurrent,...partial}=await readFirstCompositionReviewTurn(record.directory,
-          {material:record.material,peer:record.plan.peer,executionKind:record.executionKind,integrationObjects},
-          record.plan.workflowRevision,record.workflowPackageSha256);
+        const expected={material:record.material,peer:record.plan.peer,executionKind:record.executionKind,integrationObjects};
+        const {assertCurrent,...partial}=await readFirstCompositionReviewTurn(record.directory,expected,
+          record.plan.workflowRevision,record.workflowPackageSha256).catch(()=>readStoppedCompositionReview(record.directory,expected,
+            record.plan.workflowRevision,record.workflowPackageSha256));
         closed=q.closePartialCompositionReview(record,partial,assertCurrent);
         assertOriginals=assertCurrent;
       }catch{
@@ -357,6 +358,6 @@ export function publicCompositionReview(state:import('./composition-review-contr
   if(!state)return {state:'unprepared',newModelInputs:0};
   return {operation:state.record.operation,subject:state.record.material.orderedComposition!.subject,
     workSha256:state.record.workSha256,stopped:state.stopped,holdsTarget:state.holdsTarget,knownUnsent:!!state.unstarted,result:state.result,
-    ...(state.partial?{partialReview:state.partial.review}:{}),
+    ...(state.partial?{partialReview:state.partial.review,...(state.partial.turns?{partialTurns:state.partial.turns}:{})}:{}),
     state:state.stopped?'stopped':!state.result?'pending_or_unknown':state.result.approved?'pass':'needs_evidence'};
 }

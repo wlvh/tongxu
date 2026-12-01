@@ -715,7 +715,7 @@ for(const split of [false,true])test('a reviewed member cannot authorize recepti
   assert.equal(f.q.status().claims.length,0);
 });
 
-async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'stacked-observed'|'stacked-parent-behavior'|'separate'|'overwrite'|'disjoint'|'disjoint-config'|'disjoint-behavior'='stacked',groupSources=false,ordinary?:Parameters<CompositionMemberProbe>[0]){
+async function orderedFormalReception(t:TestContext,split:boolean,change:'stacked'|'stacked-observed'|'stacked-parent-behavior'|'separate'|'overwrite'|'disjoint'|'disjoint-config'|'disjoint-behavior'='stacked',groupSources=false,ordinary?:Parameters<CompositionMemberProbe>[0],paged=false){
   let initial:Fixture;
   if(ordinary){
     const queue=await QueueStore.open(ordinary.store);
@@ -759,6 +759,7 @@ export function catalog(){
     }
     const B=git('rev-parse','HEAD').trim();
     await writeFile(join(objects,'A notes.txt'),'First reviewed reference.\n');
+    if(paged)await writeFile(join(objects,'A reference.txt'),'A managed reference text\n'.repeat(25000));
     const H=commit('add first independent reference');
     first=await formalFixture(t,'pass',false,false,{workspace:objects,H,B,issue:structured?
       {...issueA,body:'Expose the first reference through the catalog while preserving the disabled operating mode.'}:issueA,scopeBody:scopedBehavior});
@@ -773,6 +774,7 @@ export function catalog(){
   if(change==='overwrite')await writeFile(join(objects,'sample.js'),'export const value=3;\n');
   if(structured)await writeFile(join(objects,'B 说明.txt'),'Second reviewed reference.\n');
   else await writeFile(join(objects,'second-feature.json'),canonical({enabled:true,source:'sample.js'}));
+  if(paged)await writeFile(join(objects,'B reference.txt'),'B managed reference text\n'.repeat(25000));
   const H2=commit('second reviewed PR'),issue={number:73,body:structured?'Expose the second reference through the catalog while preserving the disabled operating mode.':'Enable the second scoped feature after testing.',url:`https://github.com/${repository}/issues/73`};
   const secondFixture=await formalFixture(t,'pass',false,false,{workspace:objects,H:H2,B,target,pr:2,issue,scopeBody:scopedBehavior,...(split?{}:{mirror:first.q})});
   const second:Fixture={...secondFixture,q:split?secondFixture.q:first.q,store:split?secondFixture.store:first.store,
@@ -1055,8 +1057,8 @@ test('a disjoint Git original unavailable at the final effect prevents all input
   assert.equal(await f.delivery.count(),0);
 });
 
-async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode='normal',ordinary?:Parameters<CompositionMemberProbe>[0]){
-  const f=await orderedFormalReception(t,true,ordinary?'stacked':'disjoint-behavior',true,ordinary),group=await f.makeComposition('formal-group',f.snapshots);
+async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode='normal',ordinary?:Parameters<CompositionMemberProbe>[0],paged=false){
+  const f=await orderedFormalReception(t,true,ordinary?'stacked':'disjoint-behavior',true,ordinary,paged),group=await f.makeComposition('formal-group',f.snapshots);
   const scopeIssue={number:74,body:'Review the integration effects of the separately built scopes on the exact combined tree.',url:`https://github.com/${f.first.live.candidate.repository}/issues/74`};
   for(const remote of [f.remote!,f.remoteB!]){
     const source=await remote.get();
@@ -1569,9 +1571,9 @@ test('a stopped group recovers both ended reports and closes its original ledger
   await loop.drain();
 });
 
-test('the normal task page closes a stopped group with exactly one proved returned input',realCompositionDocker,async t=>{
+for(const stoppedAfter of ['first-seat','both-seats','one-exchange','first-page'] as const)test(`the normal task page closes a stopped group after ${stoppedAfter}`,realCompositionDocker,async t=>{
   let close=async()=>{};t.after(()=>close());
-  const x=await ownCompositionReviewFixture(t,true),{f,group,plan}=x,loop=await x.refresh();
+  const x=await ownCompositionReviewFixture(t,true,'normal',undefined,stoppedAfter==='first-page'),{f,group,plan}=x;
   const page=await compositionWorkbench(f.delivery,group,{config:plan.config,scopeIssue:plan.issue.number,
     workflowRevision:plan.workflowRevision,peer:plan.peer,budgets:plan.budgets},f.remote!.profile.repositoryId);
   close=page.close;
@@ -1580,12 +1582,28 @@ test('the normal task page closes a stopped group with exactly one proved return
   const start={...base,proposalSha256:prepared.proposalSha256};
   await page.request(route+'owner-apply',{...start,sourceUrl:originalApproval.url});
   const {ExtraCliSession}=await import('../../src/additional-cli.js'),prompt=ExtraCliSession.prototype.prompt;
-  const boundary=t.mock.method(ExtraCliSession.prototype,'prompt',async function(this:typeof ExtraCliSession.prototype,...args:Parameters<typeof prompt>){
+  const expected={correctness:stoppedAfter==='one-exchange'||stoppedAfter==='first-page'?2:1,impact:stoppedAfter==='first-seat'?0:1,receiver:0};
+  const stopAtPrefix=async()=>{
     const original=f.delivery.q.compositionReviewState(group.item,group.packetId)!;
-    assert.deepEqual(await x.modelInputs(),{correctness:1,impact:0,receiver:0});
+    assert.deepEqual(await x.modelInputs(),expected);
     await page.request(route+'stop',{...base,operation:original.record.operation});
+  };
+  let prompts=0;
+  const boundary=t.mock.method(ExtraCliSession.prototype,'prompt',async function(this:typeof ExtraCliSession.prototype,...args:Parameters<typeof prompt>){
+    prompts++;
+    if(stoppedAfter==='first-page'||stoppedAfter==='one-exchange'&&prompts===1)return prompt.apply(this,args);
+    const result=stoppedAfter==='both-seats'?await prompt.apply(this,args):null;
+    await stopAtPrefix();
+    if(result)return result;
     return prompt.apply(this,args);
   });
+  const {BoundedCodexSession}=await import('../../src/repair-native.js'),turn=BoundedCodexSession.prototype.turn;
+  let pagedTurns=0;
+  const pageBoundary=stoppedAfter==='first-page'?t.mock.method(BoundedCodexSession.prototype,'turn',async function(this:typeof BoundedCodexSession.prototype,...args:Parameters<typeof turn>){
+    const result=await turn.apply(this,args);
+    if(JSON.parse(args[0]).page&&++pagedTurns===1)await stopAtPrefix();
+    return result;
+  }):null;
   const wait=async()=>{
     const deadline=Date.now()+60000;
     for(;;){
@@ -1600,8 +1618,9 @@ test('the normal task page closes a stopped group with exactly one proved return
     const stopped=await wait();
     assert.equal(stopped.review.state,'stopped',JSON.stringify(stopped));
     assert.equal(stopped.review.holdsTarget,true);
-    assert.equal(boundary.mock.callCount(),1);
-  }finally{boundary.mock.restore();}
+    assert.equal(boundary.mock.callCount(),stoppedAfter==='one-exchange'?2:1);
+    if(pageBoundary)assert.equal(pagedTurns,1);
+  }finally{boundary.mock.restore();pageBoundary?.mock.restore();}
   await page.reopen();
   const original=f.delivery.q.compositionReviewState(group.item,group.packetId)!,operation=original.record.operation;
   const end=join(original.record.directory,'minimality','exit.json');
@@ -1619,21 +1638,20 @@ test('the normal task page closes a stopped group with exactly one proved return
   assert.equal(old.originalsVerified,true);
   assert.equal(old.result,null);
   assert.equal(old.partialReview.company,'OpenAI');
+  if(stoppedAfter!=='first-seat')assert.deepEqual(old.partialTurns.map((turn:any)=>[turn.review.company,turn.phase]),
+    [['OpenAI','initial'],['Moonshot','initial'],...(stoppedAfter==='one-exchange'?[['OpenAI','exchange']]:stoppedAfter==='first-page'?[['OpenAI','page']]:[])]);
   assert.equal(old.subject.testedHead,group.composition.subject.testedHead);
   const settlements=x.resource!.state().settlements;
   assert.equal(settlements.length,1);
   assert.equal(JSON.parse(settlements[0]!.body as string).state,'failed');
   await page.request(route+'resume',{...base,operation},202);await wait();
   assert.deepEqual(x.resource!.state().settlements,settlements);
-  // This reception attempt refreshes the source itself. Drain the fixture's
-  // background reader before checking the review admission result.
-  await loop.drain();
   await assert.rejects(group.run,/formal_delivery_composition_review_required/);
   const fresh=await page.request(route+'prepare',{...base,retry:true});
   assert.ok(fresh.packet>base.expectedPacket&&fresh.proposalSha256);
   assert.notEqual(fresh.proposalSha256,prepared.proposalSha256);
   assert.deepEqual(await page.report(operation),old);
-  assert.deepEqual(await x.modelInputs(),{correctness:1,impact:0,receiver:0});
+  assert.deepEqual(await x.modelInputs(),expected);
 });
 
 test('an original group stop at its review send boundary settles verified zero inputs after reopening',realCompositionDocker,async t=>{

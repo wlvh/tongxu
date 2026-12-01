@@ -37,7 +37,7 @@ export function validateBinding(x: any): ResultBinding {
   // queue evidence can exceed an ID's length without changing its identity.
   if (['sessionId', 'threadId'].some(k => !text(x[k])) || !text(x.run,4096) || x.run.length>256&&(!isAbsolute(x.run)||resolve(x.run)!==x.run) || !text(x.workspace, 4096) || !isAbsolute(x.workspace) || resolve(x.workspace) !== x.workspace || !text(x.scopeSource, 2048) || !text(x.arrangementSource, 2048) || !sha.test(x.inputManifestSha256) || !sha.test(x.promptSha256)) throw new Error('incomplete_result_binding');
   if(Object.hasOwn(x,'formalMaterialPaging')&&(x.formalMaterialPaging!==true||x.role!=='reviewer'||x.protocol!=='codex-app-server/thread-turn-v1'||
-    !(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-integration-review')))throw new Error('invalid_result_binding');
+    !(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&['local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository))))throw new Error('invalid_result_binding');
   if (!Array.isArray(x.turnIds) || x.turnIds.length > 8+(x.formalMaterialPaging?formalMaterialPageTurns:0) || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
   const c = x.candidate;
   if(c?.kind==='project-conversation'){

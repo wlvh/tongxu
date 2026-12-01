@@ -80,8 +80,8 @@ async function openCompositionReviewReport(task,report,project){
     if(nonce!==reportNonce||project!==receptionProject()||!$('report-dialog').open)return;
     $('report-meta').textContent=compositionReviewLabel(r.state)+(r.executionKind==='fixture'?' · 明确协议样例':'')+
       ' · 受测 H '+r.subject.testedHead+' · 受测树 '+r.subject.testedTree+(r.originalsVerified?'':' · 原会话捕获待核');
-    const reviews=r.partialReview?[r.partialReview]:r.result.reviews;
-    if(r.partialReview)$('report-meta').textContent+=' · 仅第一席回合已核实，组合审核未完成';
+    const reviews=r.partialTurns?.map(turn=>turn.review)??(r.partialReview?[r.partialReview]:r.result.reviews);
+    if(r.partialReview)$('report-meta').textContent+=' · 已核实 '+reviews.length+' 个已结束回合，组合审核未完成';
     $('report-body').textContent=reviews.map(seat=>seat.company+' · '+seat.report.verdict+'\n'+seat.report.report).join('\n\n────────\n\n');
     $('report-raw').textContent=JSON.stringify(r,null,2);document.querySelector('#report-original summary').textContent='查看准确组合、两席原件摘要与结论';
     $('report-original').hidden=false;

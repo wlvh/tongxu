@@ -543,13 +543,18 @@ function canonicalReplies(messages: any[], raw: Buffer, pairs: ReconciledToolCal
   if (requireAll && [...counts].some(([key, count]) => used.get(key) !== count)) throw new Error('controlled_response_missing');
   return canonical;
 }
-export async function readRepairSession(directory: string) {
+export async function readRepairSession(directory: string, stoppedComposition=false) {
   await checkCapture(directory);
   const read = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8'));
-  const receipt = await read('completed.json'), binding = await read('binding.json'), pairs = await read('reconciled-tools.json'), contract = await read('expected-requests.json'), exit = await read('exit.json');
+  const binding = await read('binding.json'), pairs = await read('reconciled-tools.json'), contract = await read('expected-requests.json'), exit = await read('exit.json');
+  const stopped=stoppedComposition&&await exists(join(directory,'native-boundary-failure.json'));
+  if(stopped&&(binding.role!=='reviewer'||await exists(join(directory,'completed.json'))||
+    canonical(await read('native-boundary-failure.json'))!==canonical({reason:'formal_composition_review_stopped_or_unresolved',stage:'turn_rejected',turnIds:binding.turnIds})))
+    throw new Error('controlled_capture_integrity_failed');
+  const receipt=stopped?null:await read('completed.json');
   const raw = await readFile(join(directory, 'stdout.ndjson')), input = await readFile(join(directory, 'stdin.ndjson'));
-  if (receipt.toolTransportsSha256 && hash(await readFile(join(directory, 'native-tool-transports.json'))) !== receipt.toolTransportsSha256) throw new Error('controlled_tool_transport_changed');
-  if (exit.code !== 0 || exit.signal != null || hash(raw) !== receipt.rawSha256 || hash(input) !== receipt.inputSha256 || hash(await readFile(join(directory, 'expected-requests.json'))) !== receipt.contractSha256 || hash(await readFile(join(directory, 'reconciled-tools.json'))) !== receipt.reconciledSha256 || !isDeepStrictEqual(binding, receipt.binding)) throw new Error('controlled_capture_integrity_failed');
+  if (receipt?.toolTransportsSha256 && hash(await readFile(join(directory, 'native-tool-transports.json'))) !== receipt.toolTransportsSha256) throw new Error('controlled_tool_transport_changed');
+  if (exit.code !== 0 || exit.signal != null || receipt&&(hash(raw) !== receipt.rawSha256 || hash(input) !== receipt.inputSha256 || hash(await readFile(join(directory, 'expected-requests.json'))) !== receipt.contractSha256 || hash(await readFile(join(directory, 'reconciled-tools.json'))) !== receipt.reconciledSha256 || !isDeepStrictEqual(binding, receipt.binding))) throw new Error('controlled_capture_integrity_failed');
   const sent = input.toString().trim().split('\n').map(x => JSON.parse(x));
   if (!isDeepStrictEqual(canonicalReplies(sent, raw, pairs, true), canonicalReplies(contract, raw, pairs, false)) || pairs.some((x: any) => !sent.some(m => isDeepStrictEqual(m, x.response)))) throw new Error('controlled_request_contract_changed');
   const parsed = parseCodexResult(raw, binding, pairs); if (parsed.status !== 'final_observed') throw new Error('controlled_result_not_final');
