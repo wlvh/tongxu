@@ -14,7 +14,8 @@ import {canonical} from '../../src/comparison.js';
 import type {CompositionReviewPlan} from '../../src/composition-review-contract.js';
 import type {CompositionReviewProfile} from '../../src/composition-review-controls.js';
 import {compositionGitProof,compositionPrefixes} from '../../src/composition-git.js';
-import {firstCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
+import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
+import {gitReadOnly} from '../../src/repair-workspace.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews} from '../../src/formal-review-store.js';
 import {MergeRecords} from '../../src/merge-store.js';
@@ -451,6 +452,34 @@ test('qualified dual review supplies the bound workflow to a new CLI receiver',a
   assert.equal((await receiver.run()).receiver.bindingHash,first.receiver.bindingHash);
   assert.equal(await receiver.count(),1);
   assert.equal(f.q.status().claims.length,0);
+});
+
+test('a selected native receiver works on the exact reviewed Git checkout and cold reads the original judgment',async t=>{
+  const f=await formalFixture(t),review=await dualReview(t,f);
+  assert.equal(review.phase,'pass');
+  const native=await additionalFixture(t,'kimi','complete','receiver'),code=await readFile(native.binary,'utf8');
+  await writeFile(native.binary,code
+    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
+      "context=JSON.parse(input),envelope=context.taskAndEvidence")
+    .replace('let output;', "if(!fs.existsSync('.git')||!fs.existsSync('AGENTS.md')||context.rolePolicy.source!=='adopted_workflow'||envelope.data.formalReviewReports.reviews.length!==2)throw Error('native_receiver_originals_missing');emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call',toolCallId:'read-reviewed-worktree',status:'completed'}}});let output;"));
+  const {intent}=await reserve(f,'receive',f.item);
+  const base=JSON.parse(await readFile(join(f.root,'plan.json'),'utf8')) as ReceiverPlan;
+  const revision=review.workflowRevision,workflowPrompt=(await readCodingWorkflowRevision(revision)).prompt('integration_acceptance');
+  const choice={role:'receiver' as const,tool:'kimi' as const,executable:native.binary,model:'fixture/model-next',effort:'future-depth',
+    resolvedModel:null,settingsRevision:0,project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()};
+  const plan:ReceiverPlan={...base,item:f.item,nativeProject:true,workflowRevision:revision,workflowPrompt,
+    ai:{revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:review.candidate.repository}},roles:{receiver:choice}},
+    billing:{...base.billing,providers:['kimi']},governance:{authorityIntent:intent,resourceRequests:[]}};
+  const path=join(f.root,'native-receiver.json');await writeFile(path,canonical(plan));
+  const result=await runReception(path);
+  assert.equal(result.receiver?.judgment.verdict,'ACCEPT_WITHIN_SCOPE',JSON.stringify(result.reason));
+  const state=f.q.receiverState(result.operation),stage=join(state.receiver.directory,'kimi'),workspace=join(state.receiver.directory,'native-worktree');
+  assert.equal(JSON.parse(await readFile(join(stage,'launch.json'),'utf8')).cwd,workspace);
+  assert.equal(await gitReadOnly(workspace,['rev-parse','HEAD']),review.candidate.H);
+  assert.match(await readFile(join(stage,'stdout.ndjson'),'utf8'),/read-reviewed-worktree/);
+  assert.equal((await native.calls()).length,1);
+  assert.equal((await runReception(path)).receiver.bindingHash,result.receiver.bindingHash);
+  assert.equal((await native.calls()).length,1);
 });
 
 test('formal reviews exceeding the receiver context wait without sending or losing either original',async t=>{

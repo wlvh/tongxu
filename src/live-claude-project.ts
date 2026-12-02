@@ -15,20 +15,20 @@ import type {AIModelChoice} from './ai-catalog.js';
 const exec=promisify(execFile);
 const overrides=['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','CLAUDE_CODE_OAUTH_TOKEN','ANTHROPIC_BASE_URL',
  'CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY'];
-const argsFor=(sessionId:string,choice:AIModelChoice,schema:unknown)=>[
+const argsFor=(sessionId:string,choice:AIModelChoice|undefined,schema:unknown)=>[
  '-p','--input-format','stream-json','--output-format','stream-json','--replay-user-messages','--verbose',
  '--session-id',sessionId,'--json-schema',JSON.stringify(schema),...claudeChoiceArgs(choice)
 ];
 const initialization={type:'control_request',request_id:'tongxu-native-project',request:{subtype:'initialize'}};
 export const confirmedNativeClaudeSubscription=(auth:any)=>auth?.loggedIn===true&&auth.authMethod==='claude.ai'&&auth.apiProvider==='firstParty'&&
  auth.authenticationExit===0&&['pro','max','team','enterprise'].includes(auth.subscriptionType);
-function nativeInitialization(events:any[],version:string,modelId:string){
+function nativeInitialization(events:any[],version:string,modelId?:string){
  const responses=events.filter(frame=>frame.type==='control_response'&&frame.response?.request_id===initialization.request_id);
  const response=responses[0]?.response,observed=response?.response;
  if(responses.length!==1||response.subtype!=='success'||observed?.session_state!=='idle'||
     observed.claude_code_version!==cliVersion(version,'claude')||observed.account?.apiProvider!=='firstParty'||
     observed.account.tokenSource!=='none'||typeof observed.current_permission_mode!=='string'||
-    !Array.isArray(observed.models)||!observed.models.some((model:any)=>[model.value,model.id,model.model].includes(modelId)))
+    !Array.isArray(observed.models)||modelId&&!observed.models.some((model:any)=>[model.value,model.id,model.model].includes(modelId)))
    throw new Error('claude_native_project_metadata_changed');
  return observed;
 }
@@ -58,7 +58,7 @@ export async function nativeClaudeProjectIdentity(executable:string,directory:st
  return identity;
 }
 
-type NativeClaudeOptions={directory:string;workspace:string;executable:string;choice:AIModelChoice;
+type NativeClaudeOptions={directory:string;workspace:string;executable:string;choice?:AIModelChoice;
  resolvedModel:string|null;schema:unknown;timeoutMs:number;beforeTurn():Promise<void>;beforeSendSync():void;
  checkRunning():void;dispatchGate<T>(effect:()=>T):T};
 export async function openNativeClaudeProject(o:NativeClaudeOptions){
@@ -69,9 +69,9 @@ export async function openNativeClaudeProject(o:NativeClaudeOptions){
  try{
   runtime.send(initialization);
   await runtime.waitFor(frame=>frame.type==='control_response'&&frame.response?.request_id===initialization.request_id,15000);
-  const observed=nativeInitialization(runtime.events,identity.version,o.choice.model);
+  const observed=nativeInitialization(runtime.events,identity.version,o.choice?.model);
   save(join(o.directory,'native-project.json'),{workspace:o.workspace,source:'native_configuration',
-    provider:'Anthropic',model:o.choice.model,billingRoute:'claude_subscription',permissionMode:observed.current_permission_mode});
+    provider:'Anthropic',model:o.choice?.model??null,billingRoute:'claude_subscription',permissionMode:observed.current_permission_mode});
  }catch(error){await runtime.close();throw error;}
  let used=false;
  return {
@@ -101,7 +101,7 @@ export async function openNativeClaudeProject(o:NativeClaudeOptions){
  };
 }
 
-function nativeClaudeTurn(events:any[],sessionId:string,request:any,choice:AIModelChoice,resolvedModel:string|null){
+function nativeClaudeTurn(events:any[],sessionId:string,request:any,choice:AIModelChoice|undefined,resolvedModel:string|null){
  const echoes=events.filter(frame=>frame.type==='user'&&frame.uuid===request.uuid);
  const inits=events.filter(frame=>frame.type==='system'&&frame.subtype==='init'&&frame.session_id===sessionId);
  const results=events.filter(frame=>frame.type==='result'&&frame.session_id===sessionId);
@@ -109,18 +109,18 @@ function nativeClaudeTurn(events:any[],sessionId:string,request:any,choice:AIMod
    frame.command_uuid===request.uuid&&frame.state==='completed'&&frame.session_id===sessionId);
  if(echoes.length!==1||echoes[0].session_id!==sessionId||canonical(echoes[0].message)!==canonical(request.message)||
     inits.length!==1||init.apiKeySource!=='none'||!Array.isArray(init.tools)||!Array.isArray(init.mcp_servers)||
-    ![choice.model,resolvedModel].includes(init.model)||results.length!==1||result.subtype!=='success'||
+    typeof init.model!=='string'||!init.model||choice&&![choice.model,resolvedModel].includes(init.model)||results.length!==1||result.subtype!=='success'||
     result.is_error!==false||result.terminal_reason!=='completed'||result.stop_reason!=='end_turn'||result.api_error_status!=null||
     result.user_message_uuid!==request.uuid||canonical(result.user_message_uuids)!==canonical([request.uuid])||
     result.queued_turn_count!==0||finished.length!==1||events.indexOf(echoes[0])>events.indexOf(result)||
     events.indexOf(finished[0])<events.indexOf(result)||!result.structured_output)
    throw new Error('claude_native_original_result_unverified');
  return {input:request.message.content,final:JSON.stringify(result.structured_output),sessionId,
-   provider:'Anthropic',billingRoute:'claude_subscription',model:init.model,effort:init.effort??choice.effort,
+   provider:'Anthropic',billingRoute:'claude_subscription',model:init.model,effort:init.effort??choice?.effort??null,
    permissionMode:init.permissionMode as string|undefined};
 }
 
-export async function readNativeClaudeProject(o:{directory:string;workspace:string;executable:string;choice:AIModelChoice;resolvedModel:string|null;schema:unknown}){
+export async function readNativeClaudeProject(o:{directory:string;workspace:string;executable:string;choice?:AIModelChoice;resolvedModel:string|null;schema:unknown}){
  await checkCapture(o.directory);
  const read=(name:string)=>regular(join(o.directory,name),16*1024*1024);
  const json=async(name:string)=>JSON.parse((await read(name)).toString());
@@ -135,9 +135,9 @@ export async function readNativeClaudeProject(o:{directory:string;workspace:stri
     launch.command!==o.executable||launch.cwd!==o.workspace||canonical(launch.args)!==canonical(argsFor(sessionId,o.choice,o.schema))||
     canonical(launch.executableSelection)!==canonical(identity.externalSelection)||exit.code!==0||exit.signal!==null)
    throw new Error('claude_native_original_result_unverified');
- const observed=nativeInitialization(raw,identity.version,o.choice.model);
+ const observed=nativeInitialization(raw,identity.version,o.choice?.model);
  if(canonical(effective)!==canonical({workspace:o.workspace,source:'native_configuration',provider:'Anthropic',
-    model:o.choice.model,billingRoute:'claude_subscription',permissionMode:observed.current_permission_mode}))
+    model:o.choice?.model??null,billingRoute:'claude_subscription',permissionMode:observed.current_permission_mode}))
    throw new Error('claude_native_project_metadata_changed');
  return nativeClaudeTurn(raw,sessionId,input,o.choice,o.resolvedModel);
 }
