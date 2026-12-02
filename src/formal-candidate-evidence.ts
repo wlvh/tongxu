@@ -122,9 +122,12 @@ export async function proveUnstartedHistoricalWork(directory:string,workspace:st
   }else if(!observationFailed){
     // Older controllers left the fixed Docker info and image observations.
     // A recorded nonzero read-only call excludes reaching container creation.
-    const names=await readdir(runtime),calls=names.filter(name=>/^call-[a-f0-9-]{36}\.json$/.test(name));
+    const names=await readdir(runtime),calls=names.filter(name=>/^call-[a-f0-9-]{36}\.json$/.test(name)).sort();
     if(calls.length!==2||names.some(name=>name!=='client-config'&&!calls.includes(name)))throw unknown();
-    const rows=await Promise.all(calls.map(name=>read(join(runtime,name))));
+    // Each read appends its original bytes to the proof. Keep the two captures
+    // in a stable order across the workbench's two independent reads.
+    const rows=[];
+    for(const call of calls)rows.push(await read(join(runtime,call)));
     const config=fixed.plan.executor,base=['--host',config.endpoint,'--config',join(runtime,'client-config')];
     for(const args of [['info','--format','{{json .}}'],['image','inspect',config.image]]){
       const row=rows.find(row=>canonical(row.argv)===canonical([...base,...args]));
