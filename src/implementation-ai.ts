@@ -66,7 +66,8 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
    if(input.rolePolicy?.source!=='adopted_workflow'||input.rolePolicy.text!==manifest.prompt.system||
       input.taskAndEvidence?.task?.issue?.bodySha256!==request.issue.bodySha256||
       input.taskAndEvidence.project?.candidateH!==plan.candidate.H||
-      input.taskAndEvidence.project?.workspace!==plan.workspace)
+      input.taskAndEvidence.project?.workspace!==plan.workspace||
+      canonical(input.taskAndEvidence.continuationEvidence??null)!==canonical(request.continuation??null))
     throw new Error('implementation_native_input_changed');
   }
  }else if(starts.length!==1||canonical(starts[0].params.dynamicTools)!==canonical(tools))throw new Error('implementation_edit_profile_changed');

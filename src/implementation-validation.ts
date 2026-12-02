@@ -7,14 +7,14 @@ import {readdir} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {canonical,samples} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,exists,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,checkRepairIndex,projectTestNamespace,type Tree,type Grant,type Lease} from './repair-workspace.js';
+import {regular,exists,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,ownedProcessGroupEnded,checkRepairIndex,projectTestNamespace,projectFilePath,type Tree,type Grant,type Lease} from './repair-workspace.js';
 import {projectTestPlan,projectModelTestResult} from './project-repair.js';
 import {dockerTerminalEvidence,dockerEvidenceMatches} from './docker-sandbox.js';
 import {readRepairSession,implementationOutputSchema} from './repair-native.js';
 import {implementationCaptureDirectory} from './implementation-first-send.js';
 import {fingerprint} from './verification.js';
 import {execFile,execFileSync} from 'node:child_process';
-import {readFileSync,lstatSync,readdirSync,existsSync,realpathSync} from 'node:fs';
+import {readFileSync,lstatSync,readdirSync,existsSync,realpathSync,type Stats} from 'node:fs';
 import {promisify} from 'node:util';
 import {safeEnv,projectRepairToolsFor} from './repair-workspace.js';
 type Row=Record<string,any>;
@@ -128,7 +128,7 @@ export function requireValidationFailure(p:ValidationFailureProof){if(issued.get
  * failure. Sending is admitted separately, under the original operation lock. */
 export async function observeValidationFailure(s:Row,projectFilesReadback=false,logSelection?:ValidationLogSelection):Promise<ValidationReadback>{
  const fixed=s.plan,op=fixed.operationRoot,planBytes=await regular(fixed.path),plan=JSON.parse(planBytes.toString()),initial=await json(join(op,'initial-tree.json')),manifest=await json(join(op,'input-manifest.json')),{inputManifestSha256,...original}=manifest;
- const projectFiles=fixed.request.workspaceRequest.projectFiles===true;
+ const projectFiles=fixed.request.workspaceRequest.projectFiles===true,nativeProject=typeof fixed.request.nativeExecution==='string';
  if(projectFiles!==Boolean(plan.project?.projectFiles))throw new Error('implementation_validation_original_changed');
  if(hash(planBytes)!==fixed.sha256||(!projectFiles&&plan.project?.materialView!=='selected_files')||canonical(manifest.request)!==canonical(fixed.request)||manifest.planSha256!==fixed.sha256||hash(canonical(original))!==inputManifestSha256)throw new Error('implementation_validation_original_changed');
  const grant:Grant=await json(plan.grant);if(projectFiles&&(!grant.projectFiles||grant.allowedPaths.length||canonical(grant.projectFiles.protectedPaths)!==canonical(fixed.request.workspaceRequest.protectedPaths)||canonical(plan.project.protectedPaths)!==canonical(grant.projectFiles.protectedPaths)||canonical(manifest.prompt)!==canonical(fixed.request.workflowPrompt)))throw new Error('implementation_validation_original_changed');
@@ -136,10 +136,10 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  const native=await implementationCaptureDirectory({...s,result:s.firstInputContinuation?{firstInputContinuation:s.firstInputContinuation}:null}),capture=await readRepairSession(native),report=JSON.parse(capture.turns[0]?.final?.text??'null'),nativeProcess=await json(join(native,'process.json'));
  const tools=await verifyImplementationModel(fixed.request,plan,manifest,native);
  const unchanged=projectFiles&&report?.decision==='no_change';
- if(capture.turns.length!==1||capture.binding.role!=='implementer'||capture.binding.run!==op||capture.binding.inputManifestSha256!==inputManifestSha256||!unchanged&&report?.decision!=='implemented'||report.candidateH!==plan.candidate.H||processState(nativeProcess.pid)!=='ended')throw new Error('implementation_validation_capture_unknown');
+ if(capture.turns.length!==1||capture.binding.role!=='implementer'||capture.binding.run!==op||capture.binding.inputManifestSha256!==inputManifestSha256||!unchanged&&report?.decision!=='implemented'||report.candidateH!==plan.candidate.H||processState(nativeProcess.pid)!=='ended'||nativeProject&&!ownedProcessGroupEnded(nativeProcess.pid))throw new Error('implementation_validation_capture_unknown');
  const inputs=await json(join(native,'inputs.json')),sent=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x)),start=sent.filter(x=>x.method==='thread/start');
- if(inputs.length!==1||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate)||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||start.length!==1||start[0].params.baseInstructions!==manifest.prompt.system||canonical(start[0].params.dynamicTools)!==canonical(tools))throw new Error('implementation_validation_capture_unknown');
- if(projectFiles){
+ if(inputs.length!==1||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate)||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||start.length!==1||!nativeProject&&(start[0].params.baseInstructions!==manifest.prompt.system||canonical(start[0].params.dynamicTools)!==canonical(tools)))throw new Error('implementation_validation_capture_unknown');
+ if(projectFiles&&!nativeProject){
   const turns=sent.filter(item=>item.method==='turn/start'),input=inputs[0].input;
   if(turns.length!==1||canonical(turns[0].params.input)!==canonical([{type:'text',text:input}])||canonical(turns[0].params.outputSchema)!==canonical(inputs[0].schema)||
      capture.binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs}))||
@@ -156,9 +156,20 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  const testsDirectory=originalTest?.directory??join(op,'attempt-1/post-repair-1');
  const tests=originalTest??await readFailedValidationTests(testsDirectory,plan,true,logSelection);
  const changed=projectFiles?changedWorkspacePaths(initial,tests.tested,grant):scopeChanges(initial,tests.tested,fixed.request.workspaceRequest.allowedPaths);
- if((unchanged?changed.length!==0||!originalTest:!changed.length)||plan.project.protectedPaths.some((p:string)=>initial[p]?.sha256!==tests.tested[p]?.sha256))throw new Error('implementation_validation_tree_changed');
- const calls:Row[]=[];for(const n of await readdir(join(op,'calls'))){if(!n.endsWith('.json'))throw new Error('implementation_validation_calls_unknown');const path=join(op,'calls',n),c=await json(path);if(!c.response||c.status==='write_registered')throw new Error('implementation_validation_calls_unknown');calls.push(c);}
- const pairs=await json(join(native,'reconciled-tools.json'));let expected=structuredClone(initial) as Tree;
+ if((unchanged?changed.length!==0||!originalTest&&!nativeProject:!changed.length)||plan.project.protectedPaths.some((p:string)=>initial[p]?.sha256!==tests.tested[p]?.sha256))throw new Error('implementation_validation_tree_changed');
+ const callsDirectory=join(op,'calls'),nativeWorkingTree=join(op,'native-working-tree.json');
+ if(nativeProject){
+   const recorded=await json(nativeWorkingTree);
+   if(plan.project.nativeWorkingTree!==true||canonical(recorded)!==canonical({
+      candidate:plan.candidate,treeSha256:treeHash(tests.tested),changed,sessionId:capture.binding.sessionId,inputManifestSha256,
+      captureSha256:hash(await regular(join(native,'stdout.ndjson'),16*1024*1024))
+   }))throw new Error('implementation_validation_native_tree_changed');
+ }
+ const callNames=nativeProject&&!await exists(callsDirectory)?[]:await readdir(callsDirectory);
+ const calls:Row[]=[];for(const n of callNames){if(!n.endsWith('.json'))throw new Error('implementation_validation_calls_unknown');const path=join(op,'calls',n),c=await json(path);if(!c.response||c.status==='write_registered')throw new Error('implementation_validation_calls_unknown');calls.push(c);}
+ const pairs=await json(join(native,'reconciled-tools.json'));
+ if(nativeProject&&(pairs.length||calls.length))throw new Error('implementation_validation_calls_unknown');
+ let expected=structuredClone(nativeProject?tests.tested:initial) as Tree;
  const inspected=new Set<string>(),testDirectories=new Set<string>();
  for(const pair of pairs){const c:Row|undefined=calls.find((c:Row)=>c.request.callId===pair.request.params.callId);if(!c||c.request.tool!==pair.request.params.tool||canonical(c.request.arguments)!==canonical(pair.request.params.arguments)||canonical(c.response)!==canonical(pair.response.result))throw new Error('implementation_validation_calls_unknown');
    if(inspected.has(c.request.callId)){if(projectFiles)continue;throw new Error('implementation_validation_calls_unknown');}
@@ -175,7 +186,8 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  if(treeHash(expected)!==treeHash(tests.tested))throw new Error('implementation_validation_unregistered_change');
  if((await readdir(join(op,'attempt-1'))).some(n=>n!=='post-repair-1')||await exists(join(op,'result.json')))throw new Error('implementation_validation_commit_or_result_exists');
  const files:Record<string,string>={};let total=0;async function seal(p:string){for(const e of await readdir(p,{withFileTypes:true})){const path=join(p,e.name);if(e.isSymbolicLink())throw new Error('implementation_validation_unsafe_original');if(e.isDirectory())await seal(path);else{const b=await regular(path,32*1024*1024);if((total+=b.length)>128*1024*1024)throw new Error('implementation_validation_evidence_limit');files[path]=hash(b);}}}
- for(const p of [native,join(op,'calls'),join(op,'attempt-1')])await seal(p);
+ for(const p of [native,...(await exists(callsDirectory)?[callsDirectory]:[]),join(op,'attempt-1')])await seal(p);
+ if(nativeProject)files[nativeWorkingTree]=hash(await regular(nativeWorkingTree));
  if(originalTest)for(const directory of testDirectories)await seal(directory);
  for(const p of [failurePath,fixed.path,plan.grant,plan.project.testPlan,join(op,'input-manifest.json'),join(op,'initial-tree.json')])files[p]=hash(await regular(p,32*1024*1024));
  const lease=await exists(join(plan.workspace,'.git/tongxu-writer.json'))?await json(join(plan.workspace,'.git/tongxu-writer.json')):null;
@@ -196,7 +208,7 @@ export async function readRecordedValidationFailure(s:Row){
 }
 export async function checkValidationTree(p:ValidationFailureProof){
  requireValidationFailure(p);await verifyValidationFiles(p.record);const {plan,record,lease}=p;
- if(await gitRead(plan.workspace,['rev-parse','HEAD'])!==plan.candidate.H||treeHash(await tree(plan.workspace,true))!==record.treeSha256)throw new Error('implementation_validation_tree_changed');
+ if(await gitRead(plan.workspace,['rev-parse','HEAD'])!==plan.candidate.H||treeHash(await tree(plan.workspace,true,plan.project.nativeWorkingTree===true))!==record.treeSha256)throw new Error('implementation_validation_tree_changed');
  const projectFiles=plan.project.projectFiles===true;
  await checkRepairIndex(plan.workspace,record.operationRoot,projectFiles?record.changed:p.manifest.request.workspaceRequest.allowedPaths,p.current,
    projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]},true,projectFiles);
@@ -225,7 +237,7 @@ export type CorrectionBootstrapAttempt={binding:CorrectionBootstrapBinding;evide
 function unknownCorrectionBootstrap():never{throw new Error('implementation_validation_bootstrap_unknown');}
 const correctionMetadataFiles=new Set(['binding.json','capture-status.json','effective-config.json','executable.json',
  'exit.json','expected-requests.json','inputs.json','launch.json','model-choice.json','native-boundary-failure.json','process.json',
- 'reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json','tool-host.json','turn-1-intent.json']);
+ 'reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json','tool-host.json','turn-1-intent.json','native-project.json']);
 const correctionMetadataMethods=new Set(['initialize','initialized','account/read','config/read',
  'account/rateLimits/read','model/list','thread/start']);
 
@@ -270,7 +282,10 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
    return JSON.parse(original.toString());
  };
  const launch=read('launch.json'),process=read('process.json'),exit=read('exit.json'),capture=read('capture-status.json');
- if(!files?.workspace||launch.cwd!==join(path,'workspace')||launch.status!=='launch_registered'||!Number.isFinite(Date.parse(launch.startedAt))||
+ const nativeWorkspace=join(dirname(dirname(dirname(path))),'workspace');
+ const correctWorkspace=files?.workspace?launch.cwd===join(path,'workspace'):
+   launch.cwd===nativeWorkspace&&canonical(launch.args)===canonical(['app-server','--listen','stdio://'])&&ownedProcessGroupEnded(process.pid);
+ if(!correctWorkspace||launch.status!=='launch_registered'||!Number.isFinite(Date.parse(launch.startedAt))||
     process.status!=='spawn_attempted'||!Number.isSafeInteger(process.pid)||process.pid<=0||processState(process.pid)!=='ended'||
     !Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt)||exit.code!==0||exit.signal!==null||
     capture.status!=='complete'||capture.failure!==null)unknownCorrectionBootstrap();
@@ -289,9 +304,10 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
       typeof binding.sessionId!=='string'||binding.sessionId!==thread.thread?.sessionId)unknownCorrectionBootstrap();
    if(originals.has('inputs.json')||originals.has('turn-1-intent.json')){
      const inputs=read('inputs.json'),intent=read('turn-1-intent.json'),input=inputs[0];
-     if(inputs.length!==1||typeof input?.input!=='string'||hash(input.input)!==inputSha256||
+     const logicalInput=files?.workspace?input?.input:canonical(JSON.parse(input?.input).taskAndEvidence);
+     if(inputs.length!==1||typeof input?.input!=='string'||hash(logicalInput)!==inputSha256||
         canonical(input.subjectCandidate)!==canonical(binding.candidate)||
-        canonical(intent)!==canonical({subjectCandidate:binding.candidate,inputSha256,status:'send_registered'}))
+        canonical(intent)!==canonical({subjectCandidate:binding.candidate,inputSha256:hash(input.input),status:'send_registered'}))
        unknownCorrectionBootstrap();
    }
    if(canonical(read('native-boundary-failure.json'))!==canonical({reason,stage:'turn_rejected',turnIds:[]})||
@@ -321,15 +337,37 @@ export function checkCorrectionBootstraps(operation:string,attempts:CorrectionBo
  }catch{unknownCorrectionBootstrap();}
 }
 /** Final synchronous proof consumption before releasing the queue claim. */
-export function assertFixedWorkspaceSnapshot(workspace:string,H:string,current:Tree,index:string,lease:Row|null){
+export function assertFixedWorkspaceSnapshot(workspace:string,H:string,current:Tree,index:string,lease:Row|null,nativeGitFiles=false){
  const lock=join(workspace,'.git/tongxu-writer.json');
  if(!index||existsSync(join(workspace,'.git/index.lock'))||hash(readFileSync(join(workspace,'.git/index')))!==index||
     (lease===null?existsSync(lock):canonical(JSON.parse(readFileSync(lock,'utf8')))!==canonical(lease)))throw new Error('implementation_failure_close_proof_required');
- const seen:string[]=[];const walk=(sub:string)=>{for(const name of readdirSync(join(workspace,sub)).sort()){if(!sub&&name==='.git')continue;const path=sub?sub+'/'+name:name,full=join(workspace,path),s=lstatSync(full);if(s.isSymbolicLink())throw new Error('implementation_validation_tree_changed');if(s.isDirectory())walk(path);else{const expected=current[path];if(!s.isFile()||s.nlink!==1||!expected||s.size!==expected.bytes||(s.mode&0o111)!==expected.executable||hash(readFileSync(full))!==expected.sha256)throw new Error('implementation_validation_tree_changed');seen.push(path);}}};walk('');
- if(canonical(seen.sort())!==canonical(Object.keys(current).sort())||execFileSync('/usr/bin/git',['--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,'rev-parse','HEAD'],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:65536,encoding:'utf8'}).trim()!==H)throw new Error('implementation_validation_tree_changed');
+ const git=(args:string[])=>execFileSync('/usr/bin/git',['--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:8*1024*1024,encoding:'utf8'});
+ const seen:string[]=[];
+ const verify=(path:string,full:string,s:Stats)=>{
+   const expected=current[path];
+   if(!s.isFile()||s.nlink!==1||realpathSync(full)!==full||!expected||s.size!==expected.bytes||(s.mode&0o111)!==expected.executable||hash(readFileSync(full))!==expected.sha256)
+     throw new Error('implementation_validation_tree_changed');
+   seen.push(path);
+ };
+ if(nativeGitFiles){
+   for(const path of new Set(git(['ls-files','-z','--cached','--others','--exclude-standard']).split('\0').filter(Boolean))){
+     if(!projectFilePath(path))throw new Error('implementation_validation_tree_changed');
+     const full=join(workspace,path),s=lstatSync(full,{throwIfNoEntry:false});
+     if(s)verify(path,full,s);
+   }
+ }else{
+   const walk=(sub:string)=>{for(const name of readdirSync(join(workspace,sub)).sort()){
+     if(!sub&&name==='.git')continue;
+     const path=sub?sub+'/'+name:name,full=join(workspace,path),s=lstatSync(full);
+     if(s.isDirectory())walk(path);else verify(path,full,s);
+   }};
+   walk('');
+ }
+ if(canonical(seen.sort())!==canonical(Object.keys(current).sort())||git(['rev-parse','HEAD']).trim()!==H)
+   throw new Error('implementation_validation_tree_changed');
 }
 export function assertValidationClosure(p:ValidationFailureProof){
- requireValidationFailure(p);assertFixedWorkspaceSnapshot(p.plan.workspace,p.plan.candidate.H,p.current,closureReady.get(p)??'',p.lease);
+ requireValidationFailure(p);assertFixedWorkspaceSnapshot(p.plan.workspace,p.plan.candidate.H,p.current,closureReady.get(p)??'',p.lease,p.plan.project.nativeWorkingTree===true);
  for(const [path,sha] of Object.entries(p.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)throw new Error('implementation_validation_original_changed');}
 }
 
@@ -341,6 +379,16 @@ export async function validationResultCapture(s:Row){
  await verifyValidationFiles(s.validationFailure);if(await implementationCaptureDirectory({...s,result:s.firstInputContinuation?{firstInputContinuation:s.firstInputContinuation}:null})!==s.validationFailure.nativeDirectory)throw new Error('implementation_validation_capture_changed');const old=await readRepairSession(s.validationFailure.nativeDirectory);if(old.turns.length!==1||canonical(JSON.parse(old.turns[0]!.final!.text))!==canonical(s.validationFailure.report))throw new Error('implementation_validation_capture_changed');
  const wire=(await regular(join(ref.nativeDirectory,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x)),starts=wire.filter(x=>x.method==='thread/start');
  const turns=wire.filter(x=>x.method==='turn/start'),inputs=await json(join(ref.nativeDirectory,'inputs.json')),binding=await json(join(ref.nativeDirectory,'binding.json')),manifest=await json(join(s.plan.operationRoot,'input-manifest.json')),plan=await json(s.plan.path);
- if(starts.length!==1||starts[0].params.baseInstructions!==manifest.prompt.system||canonical(starts[0].params.dynamicTools)!==canonical(s.plan.request.workspaceRequest.projectFiles?implementationTools(s.plan.request,plan,manifest):projectRepairToolsFor(implementationEditProfile(s.plan.request,plan,manifest)))||inputs.length!==1||hash(inputs[0].input)!==ref.inputSha256||turns.length!==1||canonical(turns[0].params.input)!==canonical([{type:'text',text:inputs[0].input}])||canonical(turns[0].params.outputSchema)!==canonical(inputs[0].schema)||binding.run!==s.plan.operationRoot||binding.role!=='implementer'||binding.inputManifestSha256!==manifest.inputManifestSha256||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate))throw new Error('implementation_validation_capture_changed');
+ if(starts.length!==1||inputs.length!==1||turns.length!==1||canonical(turns[0].params.input)!==canonical([{type:'text',text:inputs[0].input}])||canonical(turns[0].params.outputSchema)!==canonical(inputs[0].schema)||binding.run!==s.plan.operationRoot||binding.role!=='implementer'||binding.inputManifestSha256!==manifest.inputManifestSha256||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate))throw new Error('implementation_validation_capture_changed');
+ if(s.plan.request.nativeExecution){
+   const envelope=JSON.parse(inputs[0].input);
+   if(hash(canonical(envelope.taskAndEvidence))!==ref.inputSha256||envelope.taskAndEvidence?.kind!=='project_implementation_correction'||
+      canonical(envelope.rolePolicy)!==canonical({source:'adopted_workflow',text:manifest.prompt.system})||
+      envelope.taskAndEvidence.originalEvidence?.retainedTreeSha256!==s.validationFailure.treeSha256)
+     throw new Error('implementation_validation_capture_changed');
+ }else if(hash(inputs[0].input)!==ref.inputSha256||starts[0].params.baseInstructions!==manifest.prompt.system||
+   canonical(starts[0].params.dynamicTools)!==canonical(s.plan.request.workspaceRequest.projectFiles?implementationTools(s.plan.request,plan,manifest):projectRepairToolsFor(implementationEditProfile(s.plan.request,plan,manifest)))){
+   throw new Error('implementation_validation_capture_changed');
+ }
  return ref.nativeDirectory;
 }

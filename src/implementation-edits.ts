@@ -55,7 +55,7 @@ export function replayToolReceipt(before:Tree,p:any,receipt:any,reply:unknown,al
  * bytes. Old profiles retain their existing consumers and wire contract. */
 export async function verifyImplementationEdits(state:any,plan:any,manifest:any,native:string){
  const request=state.plan.request,profile=implementationEditProfile(request,plan,manifest);
- if(request.nativeExecution&&!state.result?.validationCorrection){
+ if(request.nativeExecution){
   if(plan.project.nativeWorkingTree!==true||!request.workspaceRequest.nativeWorkingTree)throw new Error('implementation_native_execution_changed');
   if(state.result?.status==='completed'){
    const {H0,H1,testCandidateBinding,diff}=state.result;

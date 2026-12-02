@@ -310,7 +310,7 @@ export class IssueImplementations {
     if(!f.dispatched||!result.completeCapture||result.task!==f.request.task||result.requestId!==id||!['completed','no_change','owner_decision_required','failed'].includes(result.status))throw new Error('implementation_complete_capture_required');
     if(result.H0!==f.request.workspaceRequest.candidate.H||result.status==='completed'&&(!/^[a-f0-9]{40}$/.test(result.H1)||result.H1===result.H0||result.testCandidateBinding?.candidate?.H!==result.H1))throw new Error('implementation_success_commit_required');
     if(result.coveringCandidate!==undefined&&(result.status!=='no_change'||result.H1!==null||result.coveringCandidate!==result.H0||
-       !f.request.continuation?.amendment||!result.projectValidationCallId||result.tests?.passed!==true||
+       !f.request.continuation?.amendment||!result.projectValidationCallId&&!f.request.nativeExecution||result.tests?.passed!==true||
        result.testCandidateBinding?.candidate?.H!==result.H0||result.testCandidateBinding?.testPlanSha256!==f.request.workspaceRequest.testPlanSha256))throw new Error('implementation_validation_capture_changed');
     const continuation=f.events.find(e=>e.kind==='issue_implementation_first_input')?.data;if(canonical(result.firstInputContinuation??null)!==canonical(continuation??null))throw new Error('implementation_first_send_capture_changed');
     const correction=f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data;if(canonical(result.validationCorrection??null)!==canonical(correction??null)||result.status==='failed'&&(!correction||result.H1!==null))throw new Error('implementation_validation_capture_changed');

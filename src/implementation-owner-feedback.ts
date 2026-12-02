@@ -11,7 +11,7 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import {messageId} from './message-contract.js';
-import {regular,tree,treeHash,projectWorkspaceFileLimit,projectWorkspaceTreeLimit,type Tree} from './repair-workspace.js';
+import {regular,tree,treeHash,orderedProjectTree,projectFilePath,projectWorkspaceFileLimit,projectWorkspaceTreeLimit,type Tree} from './repair-workspace.js';
 import {readRepairSession} from './repair-native.js';
 import {observeTaskWorkspace,taskGitReadSync,type TaskObservation} from './task-source.js';
 import type {DevelopmentTask} from './task-contract.js';
@@ -23,7 +23,7 @@ export type ImplementationOwnerTarget={source:string;requestId:string;task:strin
 export type OwnerContactReference={task:string;key:string};
 export type ImplementationOwnerSnapshot={target:ImplementationOwnerTarget;state:Row;request:Row;definition:DevelopmentTask;family:Row[];resourcesSettled:boolean;currentAdoption:string|null};
 type FileRef={path:string;sha256:string|null};
-export type ImplementationOwnerProof={target:ImplementationOwnerTarget;logicalOwner:string;resultSha256:string;H:string;treeSha256:string;adoption:string;observation:TaskObservation;files:FileRef[];definition:DevelopmentTask;material:Row};
+export type ImplementationOwnerProof={target:ImplementationOwnerTarget;logicalOwner:string;resultSha256:string;H:string;treeSha256:string;adoption:string;observation:TaskObservation;files:FileRef[];definition:DevelopmentTask;material:Row;nativeGitFiles?:true};
 const issued=new WeakMap<object,string>();
 
 export function implementationOwnerTarget(value:unknown):value is ImplementationOwnerTarget{
@@ -56,7 +56,7 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
  if(!state.result)throw new Error('implementation_original_report_not_available');
  const validationCallId=state.result.projectValidationCallId;
  const covered=state.result.coveringCandidate!==undefined;
- if(covered&&(!validationCallId||state.result.status!=='no_change'||state.result.H1!==null||
+ if(covered&&(!validationCallId&&!state.plan.request.nativeExecution||state.result.status!=='no_change'||state.result.H1!==null||
     state.result.coveringCandidate!==state.H0||!state.plan.request.continuation?.amendment))
    throw new Error('implementation_validation_capture_changed');
  if(validationCallId!==undefined&&(!state.result.completeCapture||!covered&&state.result.status!=='completed'||
@@ -109,22 +109,37 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
 
 /** These are reads of the completed, bounded workspace, including ignored and
  * untracked files. Git's working-tree filters and hooks are never executed. */
-function sourceTreeSync(workspace:string):Tree{
+function sourceTreeSync(definition:DevelopmentTask,nativeGitFiles=false):Tree{
+ const {workspace}=definition;
  if(realpathSync(workspace)!==workspace)throw new Error('owner_feedback_workspace_changed');
  const result:Tree=Object.create(null);let bytes=0;
+ const record=(path:string,full:string,s:ReturnType<typeof lstatSync>)=>{
+  if(!s?.isFile()||s.nlink!==1||Number(s.size)>projectWorkspaceFileLimit||realpathSync(full)!==full)throw new Error('owner_feedback_workspace_changed');
+  const b=readFileSync(full);if(b.length!==s.size)throw new Error('owner_feedback_workspace_changed');if((bytes+=b.length)>projectWorkspaceTreeLimit)throw new Error('owner_feedback_source_limit');
+  result[path]={sha256:hash(b),bytes:b.length,text:new TextDecoder('utf8',{fatal:true}).decode(b),executable:Number(s.mode)&0o111};
+  if(Object.keys(result).length>2048)throw new Error('owner_feedback_source_limit');
+ };
  const walk=(sub:string)=>{for(const name of readdirSync(join(workspace,sub)).sort()){
   if(!sub&&name==='.git')continue;
   const path=sub?sub+'/'+name:name,full=join(workspace,path),s=lstatSync(full);
   if(s.isSymbolicLink()||!/^[-A-Za-z0-9_.\/]+$/.test(path))throw new Error('owner_feedback_workspace_changed');
   if(s.isDirectory())walk(path);
-  else{if(!s.isFile()||s.nlink!==1||s.size>projectWorkspaceFileLimit||realpathSync(full)!==full)throw new Error('owner_feedback_workspace_changed');const b=readFileSync(full);if(b.length!==s.size)throw new Error('owner_feedback_workspace_changed');if((bytes+=b.length)>projectWorkspaceTreeLimit)throw new Error('owner_feedback_source_limit');result[path]={sha256:hash(b),bytes:b.length,text:new TextDecoder('utf8',{fatal:true}).decode(b),executable:s.mode&0o111};}
-  if(Object.keys(result).length>2048)throw new Error('owner_feedback_source_limit');
- }};walk('');if(Buffer.byteLength(JSON.stringify(result))>projectWorkspaceTreeLimit)throw new Error('owner_feedback_source_limit');return result;
+  else record(path,full,s);
+ }};
+ if(nativeGitFiles){
+   for(const path of new Set(taskGitReadSync(definition,['ls-files','-z','--cached','--others','--exclude-standard']).split('\0').filter(Boolean))){
+     if(!projectFilePath(path))throw new Error('owner_feedback_workspace_changed');
+     const full=join(workspace,path),s=lstatSync(full,{throwIfNoEntry:false});
+     if(s)record(path,full,s);
+   }
+ }else walk('');
+ if(Buffer.byteLength(JSON.stringify(result))>projectWorkspaceTreeLimit)throw new Error('owner_feedback_source_limit');
+ return nativeGitFiles?orderedProjectTree(result):result;
 }
 function absent(path:string){try{lstatSync(path);return false;}catch(e){if((e as NodeJS.ErrnoException).code==='ENOENT')return true;throw e;}}
 export function assertImplementationOwnerSourceSync(proof:ImplementationOwnerProof){
  const p=proof.definition;
- if(taskGitReadSync(p,['rev-parse','--verify','HEAD^{commit}']).trim()!==proof.H||!absent(join(p.workspace,'.git','tongxu-writer.json'))||!absent(join(p.workspace,'.git','index.lock'))||treeHash(sourceTreeSync(p.workspace))!==proof.treeSha256)throw new Error('owner_feedback_source_no_longer_current');
+ if(taskGitReadSync(p,['rev-parse','--verify','HEAD^{commit}']).trim()!==proof.H||!absent(join(p.workspace,'.git','tongxu-writer.json'))||!absent(join(p.workspace,'.git','index.lock'))||treeHash(sourceTreeSync(p,proof.nativeGitFiles))!==proof.treeSha256)throw new Error('owner_feedback_source_no_longer_current');
  try{taskGitReadSync(p,['diff-index','--cached','--quiet',proof.H,'--']);}catch{throw new Error('owner_feedback_index_changed');}
  for(const f of proof.files){if(f.sha256===null){if(!absent(f.path))throw new Error('owner_feedback_original_capture_changed');continue;}const s=lstatSync(f.path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(f.path)!==f.path||hash(readFileSync(f.path))!==f.sha256)throw new Error('owner_feedback_original_capture_changed');}
 }
@@ -145,7 +160,7 @@ export async function readImplementationOwnerProof(snapshot:ImplementationOwnerS
  checkImplementationOwnerSnapshot(snapshot);
  const {state:s,request:r,definition}=snapshot,result=await readImplementationResult(s),H=result.H1??result.H0;
  if(result.H0!==r.workspaceRequest.candidate.H||result.status==='completed'&&(!result.H1||result.H1===result.H0||result.testCandidateBinding?.candidate?.H!==H)||definition.workspace!==s.plan.workspace)throw new Error('owner_feedback_original_result_changed');
- const current=await tree(definition.workspace,true),expected=result.status==='completed'?result.treeSha256:treeHash(JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString()));
+ const current=await tree(definition.workspace,true,!!r.nativeExecution),expected=result.status==='completed'?result.treeSha256:treeHash(JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString()));
  if(treeHash(current)!==expected)throw new Error('owner_feedback_source_no_longer_current');
  const native=await validationResultCapture(s),names=['completed.json','binding.json','reconciled-tools.json','expected-requests.json','exit.json','stdout.ndjson','stdin.ndjson','stderr.txt','capture-status.json','capture-failure.json','native-tool-transports.json'];
  if(s.firstInputContinuation||s.validationCorrection)names.push('inputs.json','thread.json','executable.json','effective-config.json','launch.json','process.json');
@@ -155,7 +170,7 @@ export async function readImplementationOwnerProof(snapshot:ImplementationOwnerS
  for(const [path,sha256] of Object.entries(s.validationFailure?.files??{}) as Array<[string,string]>)files.push({path,sha256});
  const observation=await observeTaskWorkspace(definition);
  if(observation.head!==H)throw new Error('owner_feedback_source_no_longer_current');
- const proof:ImplementationOwnerProof={target:snapshot.target,logicalOwner:s.logicalOwner,resultSha256:hash(canonical(s.result)),H,treeSha256:expected,adoption:r.adoptedScope.adoption,definition,observation,files,
+ const proof:ImplementationOwnerProof={target:snapshot.target,logicalOwner:s.logicalOwner,resultSha256:hash(canonical(s.result)),H,treeSha256:expected,adoption:r.adoptedScope.adoption,definition,observation,files,...(r.nativeExecution?{nativeGitFiles:true as const}:{}),
   material:{kind:'tongxu-original-implementation-owner-feedback',originalTarget:snapshot.target,logicalOwner:s.logicalOwner,originalNativeSession:result.sessionId,newReadonlyContext:true,nativeSessionResumed:false,H0:result.H0,H1:result.H1,effectiveHead:H,issue:{number:r.issue.number,bodySha256:r.issue.bodySha256,adoption:r.adoptedScope.adoption,scopeBodySha256:r.adoptedScope.bodySha256},originalReport:result.report,originalResultSha256:hash(canonical(s.result)),permissionsGranted:false}};
  assertImplementationOwnerSourceSync(proof);assertFirstInputHistory(s);
  issued.set(proof,hash(canonical(proof)));return proof;

@@ -6,7 +6,7 @@ import type {ReviewedSupplement,SupplementReviewInput} from './project-supplemen
 import {retainedProjectAdditions} from './implementation-edits.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {readEndedReadonlyImplementationFailure,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
-import {captureImplementationAI,parseImplementationAI,type ImplementationAI} from './implementation-ai.js';
+import {captureImplementationAI,parseImplementationAI,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidation} from './project-work-preparation.js';
 import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
@@ -679,9 +679,9 @@ export class IssueImplementationControls{
     if(!operation||!reference||!s.validationFailure||s.result)throw new Error('implementation_validation_recovery_evidence_required');
     const directory=join(operation,'validation-correction'),json=async(path:string)=>JSON.parse((await regular(path,32*1024*1024)).toString());
     const result=await json(join(directory,'result.json'));
-    if(!result.completeCapture||!['completed','failed'].includes(result.status)||result.requestId!==s.id||result.task!==s.task||result.H0!==s.H0||
+    if(!result.completeCapture||!['completed','failed','no_change'].includes(result.status)||result.requestId!==s.id||result.task!==s.task||result.H0!==s.H0||
        canonical(result.validationCorrection)!==canonical(reference)||canonical(result.firstInputContinuation??null)!==canonical(s.firstInputContinuation??null)||
-       result.status==='failed'&&result.H1!==null)throw new Error('implementation_validation_recovery_result_changed');
+       result.status!=='completed'&&result.H1!==null||result.status==='no_change'&&result.coveringCandidate!==s.H0)throw new Error('implementation_validation_recovery_result_changed');
     const workspace=s.plan.workspace;
     if(await exists(join(workspace,'.git','tongxu-writer.json')))throw new Error('implementation_validation_writer_active_or_unknown');
     const handoffs=(await readdir(directory)).filter(name=>/^handoff-[0-9a-f-]{36}-1\.json$/.test(name));
@@ -702,10 +702,10 @@ export class IssueImplementationControls{
       plan.project.projectFiles?await readLatestProjectToolValidation(directory,reference.nativeDirectory,plan):null;
     if(!tested||result.testsDirectory!==('directory' in tested?tested.directory:postRepair)||
        canonical(tested.result)!==canonical(result.tests)||treeHash(tested.tested)!==result.treeSha256||
-       tested.result.passed!==(result.status==='completed')||
+       tested.result.passed!==(result.status!=='failed')||
        result.status==='completed'&&canonical(await bindProjectTestToCandidate(workspace,{...plan.candidate,H:result.H1},tested.result))!==canonical(result.testCandidateBinding))
       throw new Error('implementation_validation_recovery_result_changed');
-    if(await git(workspace,['rev-parse','HEAD'])!==(result.H1??s.H0)||treeHash(await tree(workspace,true))!==result.treeSha256||
+    if(await git(workspace,['rev-parse','HEAD'])!==(result.H1??s.H0)||treeHash(await tree(workspace,true,plan.project.nativeWorkingTree===true))!==result.treeSha256||
        await exists(join(workspace,'.git','tongxu-writer.json')))throw new Error('implementation_validation_recovery_workspace_changed');
     return result;
   }
@@ -1071,7 +1071,8 @@ export class IssueImplementationControls{
           await this.checkSupplementApproval(entry as Entry,q,continuation,await supplementVerification(parentRequest.workspaceRequest,published,parentImage));
         }
         for(const resource of parent.plan.resourceRequests as string[])if(!q.resources().settledOutcome(resource))throw new Error('implementation_original_resources_unresolved');
-        if(await exists(join(parent.plan.workspace,'.git','tongxu-writer.json'))||await git(parent.plan.workspace,['rev-parse','HEAD'])!==predecessorHead(continuation.predecessor)||treeHash(await tree(parent.plan.workspace,true))!==parent.result.treeSha256||await git(parent.plan.workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('project_supplement_committed_result_changed');
+        const nativeParent=!!parent.plan.request.nativeExecution;
+        if(await exists(join(parent.plan.workspace,'.git','tongxu-writer.json'))||await git(parent.plan.workspace,['rev-parse','HEAD'])!==predecessorHead(continuation.predecessor)||treeHash(await tree(parent.plan.workspace,true,nativeParent))!==parent.result.treeSha256||await git(parent.plan.workspace,['status','--porcelain','--untracked-files=all',...(nativeParent?[]:['--ignored'])]))throw new Error('project_supplement_committed_result_changed');
       }
     }finally{q.close();}
   }
@@ -1300,7 +1301,8 @@ export class IssueImplementationControls{
       if(request.continuation?.amendment&&imageId!==(await this.predecessorVerification(q,request.continuation)).imageId)
         return {entry,root,rootRequest,latest,request,ready:false,reason:'project_supplement_test_environment_changed'};
       for(const resource of latest.plan.resourceRequests as string[])if(!q.resources().settledOutcome(resource))return {entry,root,rootRequest,latest,request,ready:false,reason:'implementation_original_resources_unresolved'};
-      const workspace=latest.plan.workspace;if(await exists(join(workspace,'.git','tongxu-writer.json'))||await git(workspace,['rev-parse','HEAD'])!==provenHead(latest.result)||treeHash(await tree(workspace,true))!==latest.result.treeSha256||await git(workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('project_supplement_committed_result_changed');
+      const workspace=latest.plan.workspace,nativeLatest=!!latest.plan.request.nativeExecution;
+      if(await exists(join(workspace,'.git','tongxu-writer.json'))||await git(workspace,['rev-parse','HEAD'])!==provenHead(latest.result)||treeHash(await tree(workspace,true,nativeLatest))!==latest.result.treeSha256||await git(workspace,['status','--porcelain','--untracked-files=all',...(nativeLatest?[]:['--ignored'])]))throw new Error('project_supplement_committed_result_changed');
       let criteria;
       if(includeCriteria){
         const base=q.tasks().definition(root.task),current=q.tasks().definition(request.task);
@@ -1378,7 +1380,12 @@ export class IssueImplementationControls{
         const sent=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line)).filter(message=>message.method==='turn/start');
         const input=sent.length===1?JSON.parse(sent[0].params.input[0].text):null;
         const {workflowPrompt:_,...expected}=request;
-        if(!input||capture.binding.run!==state.plan.operationRoot||canonical(input.request)!==canonical(report?.validationCorrection?request:expected))throw new Error('project_supplement_original_delivery_changed');
+        if(!input||capture.binding.run!==state.plan.operationRoot)throw new Error('project_supplement_original_delivery_changed');
+        if(request.nativeExecution){
+          const plan=JSON.parse((await regular(state.plan.path)).toString()),manifest=JSON.parse((await regular(join(state.plan.operationRoot,'input-manifest.json'))).toString());
+          await verifyImplementationModel(request,plan,manifest,native);
+          if(canonical(input.taskAndEvidence.continuationEvidence)!==canonical(continuation))throw new Error('project_supplement_original_delivery_changed');
+        }else if(canonical(input.request)!==canonical(report?.validationCorrection?request:expected))throw new Error('project_supplement_original_delivery_changed');
         recipient={role:'implementer',work:target.source,sessionId:capture.binding.sessionId};
       }catch(error){if(report)throw error;}
       const testedSupplement=amendment&&report?.tests?.passed===true&&report.tests.tools?.some((tool:Row)=>tool.id===supplementTestId(amendment)&&tool.exitCode===0);

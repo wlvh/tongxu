@@ -120,6 +120,27 @@ export function processState(pid: unknown): 'alive' | 'ended' | 'unknown' {
   if (!Number.isSafeInteger(pid) || Number(pid) < 2) return 'unknown';
   try { process.kill(Number(pid), 0); return 'alive'; } catch (e: any) { return e.code === 'ESRCH' ? 'ended' : 'unknown'; }
 }
+export function ownedProcessGroupEnded(pid:unknown){
+  if(!Number.isSafeInteger(pid)||Number(pid)<2)return false;
+  try{process.kill(-Number(pid),0);return false;}
+  catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}
+}
+export function takeRetainedWorkspace(workspace:string,previous:Lease){
+  const lock=join(workspace,'.git','tongxu-writer.json');
+  if(processState(previous.controllerPid)!=='ended'&&previous.controllerPid!==process.pid)
+    throw new Error('writer_active_or_unknown');
+  if(previous.status!=='held'||readFileSync(lock,'utf8')!==JSON.stringify(previous))
+    throw new Error('writer_lease_changed');
+  const lease:Lease={operation:previous.operation,controllerPid:process.pid,generation:randomUUID(),status:'held'};
+  const history=join(previous.operation,'ownership-history');
+  mkdirSync(history,{recursive:true,mode:0o700});
+  writeFileSync(join(history,previous.generation+'-lock.json'),JSON.stringify(previous),{flag:'wx',mode:0o600});
+  const pending=join(workspace,'.git','tongxu-writer-'+lease.generation+'.pending');
+  writeFileSync(pending,JSON.stringify(lease),{flag:'wx',mode:0o600});
+  if(readFileSync(lock,'utf8')!==JSON.stringify(previous))throw new Error('writer_lease_changed');
+  renameSync(pending,lock);
+  return lease;
+}
 /** A resumed writer must not silently overwrite a different staged version
  * or commit unrelated staged paths. Preserve the exact index and staged
  * blobs before refusing; matching staged bytes from registered repair tools
@@ -325,6 +346,14 @@ export class RepairTools {
     beforeHandoff?.();
     const path=join(this.operation,'handoff-'+this.lease.generation+'-'+(++this.handoffSerial)+'.json');
     await writeFile(path,this.handoffContents(sessionId,sessionContinuity,treeHash(this.expected)),{flag:'wx',mode:0o600});this.phase='write';
+  }
+  handoffVerifiedNativeCorrection(sessionId:string){
+    if(!this.nativeGitFiles||!this.grant.allowRepair||this.phase!=='read'||
+       readFileSync(join(this.workspace,'.git','tongxu-writer.json'),'utf8')!==JSON.stringify(this.lease))
+      throw new Error('implementation_write_handoff_changed');
+    const path=join(this.operation,'handoff-'+this.lease.generation+'-'+(++this.handoffSerial)+'.json');
+    writeFileSync(path,this.handoffContents(sessionId,'new_implementer_context',treeHash(this.expected)),{flag:'wx',mode:0o600});
+    this.phase='write';
   }
   assertInitialImplementationHandoff(sessionId:string|undefined){
     if(!sessionId||this.phase!=='write'||this.handoffSerial!==1)throw new Error('implementation_write_handoff_changed');
