@@ -465,7 +465,7 @@ test('an explanation material refusal is saved for cold read without starting na
   assert.ok(Buffer.byteLength(diff)>4*1024*1024);
   f.store.create(scope,{...draft,delivery:{H,previous:null,branch:'fixture-result',workspace:repo.source,status:'received',problem:null}});
   const workflow={revision:(await readCodingWorkflowSource()).identity.revision},report={id:draft.requestId,requestId:draft.requestId,status:'completed',candidate,H0:B,H1:H,diff,tests:{passed:true}};
-  Object.assign(f.work,{explanations:new Map(),executor:async()=>({codexExecutable:'/fixture/no-native-explanation-should-launch'}),
+  Object.assign(f.work,{explanations:new Map(),executor:async()=>({executionKind:'fixture',codexExecutable:'/fixture/no-native-explanation-should-launch'}),
     implementationState:async()=>({reports:[report],requests:[{id:report.id,status:report.status,H1:H,workflow,phase:'returned'}]})});
   const directory=f.work.explanationDirectory(draft,H,null);
   await mkdir(join(directory,'..'),{recursive:true,mode:0o700});

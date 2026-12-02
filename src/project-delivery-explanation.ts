@@ -4,8 +4,8 @@ import {readdir} from 'node:fs/promises';
 import {canonical} from './comparison.js';
 import {shaPattern,validBranchRef} from './contract.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
-import {BoundedCodexSession,deliveryExplanationSchema,deliveryExplanationOutputSchema,nativeCaptureFileLimit,readRepairSession} from './repair-native.js';
-import {exists,projectRepairRepository,regular} from './repair-workspace.js';
+import {BoundedCodexSession,deliveryExplanationSchema,deliveryExplanationOutputSchema,nativeCaptureFileLimit,nativeProjectInput,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
+import {exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout,projectRepairRepository,regular} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {writeFixed} from './project-work-runtime.js';
 import {readCaptureGapOriginals} from './formal-capture-gap.js';
@@ -21,7 +21,8 @@ type Material={
 };
 type ExplanationTarget={issue:Pick<Material['issue'],'number'|'url'|'bodySha256'>;B?:string;target?:string;
   criteria?:WorkIntegrationCriteria;directCriteria?:WorkIntegrationCriteria;shared?:unknown};
-type ExplanationRequest={material:Material;prompt:CodingWorkflowPrompt;boundOutput?:true};
+type NativeCheckout={objects:string;restriction?:'read-only'|'workspace-write'};
+type ExplanationRequest={material:Material;prompt:CodingWorkflowPrompt;boundOutput?:true;nativeCheckout?:NativeCheckout};
 const requestLimit=4*1024*1024;
 // The encoded input is recorded in the wire, expected requests and inputs.
 const encodedInputLimit=6*1024*1024;
@@ -213,17 +214,31 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
     const attempt=await explanationAttempt(directory,hash(bytes),request);
     if(attempt.reason&&!legacy)return {state:'ready_to_retry' as const,H,reason:attempt.reason,failedAttempts:attempt.number};
     const {input,schema}=explanationRequest(request.material,request.boundOutput),native=join(attempt.directory,'native');
+    const payload=request.nativeCheckout?nativeProjectInput(prompt.system,input):input;
+    if(request.nativeCheckout&&await exists(join(native,'native-cyber-refusal.json'))){
+      const refusal=await readCodexCyberRefusal(native,{operation:directory,H});
+      if(refusal.inputSha256!==hash(payload))throw new Error('project_delivery_explanation_capture_changed');
+      return {state:'model_policy_refused' as const,H,refusal};
+    }
     const parsed=await readRepairSession(native);
     const inputs=JSON.parse((await regular(join(native,'inputs.json'),nativeCaptureFileLimit)).toString());
     const outcome=JSON.parse(parsed.turns[0]?.final?.text??'null');
     const wire=(await regular(join(native,'stdin.ndjson'),nativeCaptureFileLimit)).toString().trim().split('\n').map(line=>JSON.parse(line));
     const sent=wire.filter(line=>line.method==='turn/start');
-    if(sent.length!==1||canonical(sent[0].params.input)!==canonical([{type:'text',text:input}])||
+    if(sent.length!==1||canonical(sent[0].params.input)!==canonical([{type:'text',text:payload}])||
       canonical(sent[0].params.outputSchema)!==canonical(schema)||
       parsed.binding.run!==directory||parsed.binding.role!=='reviewer'||parsed.binding.inputManifestSha256!==hash(canonical(request))||
       parsed.turns.length!==1||canonical(inputs.map((i:any)=>[i.input,i.subjectCandidate,i.schema]))!==
-        canonical([[input,request.material.candidate,schema]])||
+        canonical([[payload,request.material.candidate,schema]])||
       outcome?.candidateH!==H||typeof outcome.report!=='string'||!outcome.report.trim())throw new Error('project_delivery_explanation_capture_changed');
+    if(request.nativeCheckout){
+      const verification=JSON.parse((await regular(join(attempt.directory,'native-checkout-verification.json'))).toString());
+      const workspace=join(attempt.directory,'project-worktree');
+      const launch=JSON.parse((await regular(join(native,'launch.json'))).toString());
+      if(launch.cwd!==workspace||parsed.binding.workspace!==workspace||canonical(launch.args)!==canonical(['app-server','--listen','stdio://'])||
+         canonical(verification)!==canonical({H,workspace,stdoutSha256:hash(await regular(join(native,'stdout.ndjson'),nativeCaptureFileLimit)),workspaceUnchanged:true,processGroupEnded:true}))
+        throw new Error('project_delivery_explanation_capture_changed');
+    }
     return {state:'returned' as const,H,report:outcome.report,sessionId:parsed.binding.sessionId,
       workflowRevision:request.prompt.revision,promptSha256:request.prompt.sha256,executionKind:parsed.binding.sourceKind,
       ...(attempt.preLaunchFailures.length?{preLaunchFailures:attempt.preLaunchFailures}:{}),
@@ -235,10 +250,10 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
 }
 
 /** Admit and reserve exact originals before the workbench reports registration. */
-export async function registerProjectExplanation(directory:string,material:Material,allowed:()=>void,clarification?:string):Promise<ExplanationAttempt|MaterialLimit>{
+export async function registerProjectExplanation(directory:string,material:Material,allowed:()=>void,clarification?:string,nativeCheckout?:NativeCheckout):Promise<ExplanationAttempt|MaterialLimit>{
   const source=await readCodingWorkflowRevision(material.workflowRevision),prompt=source.prompt('delivery_explanation');
   if(prompt.revision!==material.workflowRevision)throw new Error('project_delivery_explanation_workflow_unavailable');
-  let request:ExplanationRequest={material,prompt,boundOutput:true},bytes=canonical(request);
+  let request:ExplanationRequest={material,prompt,boundOutput:true,...(nativeCheckout?{nativeCheckout}:{})},bytes=canonical(request);
   let attempt=1,capture=directory,assertUnsent=()=>{};
   if(await exists(directory)){
     const saved=(await regular(join(directory,'request.json'),requestLimit)).toString(),original=JSON.parse(saved);
@@ -253,7 +268,8 @@ export async function registerProjectExplanation(directory:string,material:Mater
     attempt=previous.number+1;capture=join(directory,'retry-'+attempt);request=original;bytes=saved;
     assertUnsent=previous.assertCurrent;
   }
-  const requestBytes=Buffer.byteLength(bytes),inputBytes=Buffer.byteLength(JSON.stringify(explanationRequest(request.material,request.boundOutput).input));
+  const logical=explanationRequest(request.material,request.boundOutput).input;
+  const requestBytes=Buffer.byteLength(bytes),inputBytes=Buffer.byteLength(JSON.stringify(request.nativeCheckout?nativeProjectInput(prompt.system,logical):logical));
   allowed();assertUnsent();
   if(requestBytes>requestLimit||inputBytes>encodedInputLimit){
     if(attempt!==1)throw new Error(materialLimitReason);
@@ -273,13 +289,21 @@ export async function registerProjectExplanation(directory:string,material:Mater
 export async function executeProjectExplanation(registered:ExplanationAttempt,config:RepairConfig,check:()=>Promise<void>,allowed:()=>void,onSession:(s:BoundedCodexSession)=>void){
   const {directory,capture,attempt,request,bytes,assertUnsent}=registered,{prompt,material:{candidate}}=request;
   const requestSha256=hash(bytes),{input,schema}=explanationRequest(request.material,request.boundOutput);
+  const workspace=join(capture,'project-worktree');
   let launching=false,session:BoundedCodexSession;
   try{
+    if(request.nativeCheckout){
+      await check();
+      await prepareNativeProjectCheckout(workspace,request.nativeCheckout.objects,candidate.H);
+      await check();
+    }
     session=await BoundedCodexSession.start({
       executable:config.codexExecutable,directory:join(capture,'native'),operation:directory,candidate,role:'reviewer',
       system:prompt.system,inputManifestSha256:requestSha256,scopeSource:config.scopeSource,
-      arrangementSource:'Read-only delivery explanation of the exact tested project candidate',disabledMcpServers:config.disabledMcpServers,
+      arrangementSource:'Delivery explanation of the exact tested project candidate',disabledMcpServers:config.disabledMcpServers,
       allowedInstructionSources:config.allowedInstructionSources,timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',
+      ...(request.nativeCheckout?{nativeProject:{workspace,deliveryExplanation:true as const,restriction:request.nativeCheckout.restriction,
+        checkRunning:allowed},dispatchGate:<T>(effect:()=>T)=>{assertUnsent();allowed();return effect();}}:{}),
       beforeNativeLaunch:()=>{
         assertUnsent();allowed();
         writeFileSync(join(capture,'native-launch-intent.json'),canonical({requestSha256,attempt}),{flag:'wx',mode:0o600});
@@ -297,6 +321,15 @@ export async function executeProjectExplanation(registered:ExplanationAttempt,co
   onSession(session);
   try{await session.turn(input,candidate,schema);}
   finally{await session.close();}
+  if(request.nativeCheckout){
+    const native=join(capture,'native'),process=JSON.parse((await regular(join(native,'process.json'))).toString());
+    if(!ownedProcessGroupEnded(process.pid)||await gitReadOnly(workspace,['rev-parse','HEAD'])!==candidate.H||
+       await gitReadOnly(workspace,['status','--porcelain','--untracked-files=all']))
+      throw new Error('project_delivery_explanation_capture_changed');
+    await check();
+    await writeFixed(join(capture,'native-checkout-verification.json'),canonical({H:candidate.H,workspace,
+      stdoutSha256:hash(await regular(join(native,'stdout.ndjson'),nativeCaptureFileLimit)),workspaceUnchanged:true,processGroupEnded:true}));
+  }
 }
 
 export async function runProjectExplanation(directory:string,material:Material,config:RepairConfig,check:()=>Promise<void>,allowed:()=>void,onSession:(s:BoundedCodexSession)=>void){

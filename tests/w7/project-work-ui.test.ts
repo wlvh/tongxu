@@ -229,19 +229,21 @@ test('a clean combination uses the project mode from detail and sends the exact 
   }
 });
 
-for(const state of [undefined,'ready_to_retry','pending_or_unknown','material_limit'])test('delivery explanation at '+(state??'first request')+' preserves the displayed combination commit, base and target',async()=>{
+for(const state of [undefined,'ready_to_retry','pending_or_unknown','material_limit','model_policy_refused'])test('delivery explanation at '+(state??'first request')+' preserves the displayed combination commit, base and target',async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),combined='d'.repeat(40);
   const draft={...detail.draft,stage:'delivered',delivery:{status:'received',H}};
   const value={...detail,draft,resultStatus:{current:true},execution:{requests:[{H1:H,workflow:{revision:'fixture'}}]},
     integrationSource:{H0:'c'.repeat(40),H,B,target:'release'},integrationPreview:{state:'clean',tree:'tree'},
     integrationValidation:{state:'tested',H:combined,B,target:'release'},explanationHead:combined,
-    explanation:state?{state,H:combined,...(state==='ready_to_retry'?{reason:'executor_rpc_error'}:state==='material_limit'?{reason:'project_delivery_explanation_material_limit'}:{})}:undefined};
+    explanation:state?{state,H:combined,...(state==='ready_to_retry'?{reason:'executor_rpc_error'}:state==='material_limit'?{reason:'project_delivery_explanation_material_limit'}:
+      state==='model_policy_refused'?{refusal:{provider:'fixture-provider',model:'fixture-model',message:'Original policy refusal'}}:{})}:undefined};
   p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:draft.id,works:[summary],detail:value})+
     ");view='project-work';renderProjectWork();render=()=>{};");
   const explain=find(p.nodes.get('content'),state?'接续交付解读':'生成交付解读');
-  if(state==='pending_or_unknown'||state==='material_limit'){
+  if(state==='pending_or_unknown'||state==='material_limit'||state==='model_policy_refused'){
     assert.equal(explain,undefined);assert.equal(p.fetchCalls.length,0);
     if(state==='material_limit')assert.match(bodyText(p.nodes.get('content')),/完整解读材料超过本机输入上限。.*project_delivery_explanation_material_limit/);
+    if(state==='model_policy_refused')assert.match(bodyText(p.nodes.get('content')),/模型拒绝解读此候选。来源 fixture-provider \/ fixture-model。原文 Original policy refusal/);
     return;
   }
   if(state==='ready_to_retry')assert.match(bodyText(p.nodes.get('content')),/上次解读已核实未发出模型输入。 原失败记录 executor_rpc_error/);

@@ -18,6 +18,10 @@ function projectExplanationRetry(explanation){
 }
 function projectExplanationStatus(explanation,shared=false){
   if(explanation.state==='material_limit')return el('p','完整解读材料超过本机输入上限。本次发出 0 条模型输入。原错误 '+explanation.reason,'small');
+  if(explanation.state==='model_policy_refused'){
+    const {provider,model,message}=explanation.refusal;
+    return el('p','模型拒绝解读此候选。来源 '+[provider,model].filter(Boolean).join(' / ')+'。原文 '+message,'small');
+  }
   if(explanation.state==='running')return el('p',shared?'正在解读共同成果。':'正在生成此候选的交付解读。','small');
   return el('p',shared?'原解读结果待核。':'原交付解读请求已保留，完整结果待核。','small');
 }

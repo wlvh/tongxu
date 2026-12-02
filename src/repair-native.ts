@@ -39,6 +39,7 @@ export type NativeProjectExecution = {
   restriction?: 'read-only' | 'workspace-write';
   checkRunning?: () => void;
   formalReview?:true;
+  deliveryExplanation?:true;
 };
 export const nativeProjectInput=(system:string,input:string)=>JSON.stringify({
   rolePolicy:{source:'adopted_workflow',text:system},taskAndEvidence:JSON.parse(input)
@@ -207,8 +208,10 @@ export class BoundedCodexSession {
   static async start(o: NativeOptions) {
     const nativePreparation=o.projectPreparation==='native-project'&&o.role==='verifier_fact';
     const nativeReviewer=o.nativeProject?.formalReview===true&&o.role==='reviewer'&&o.candidate.kind==='github-pr';
-    if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer ||
+    const nativeExplanation=o.nativeProject?.deliveryExplanation===true&&o.role==='reviewer'&&o.candidate.kind==='local-git';
+    if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer&&!nativeExplanation ||
       o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||
+      o.nativeProject.deliveryExplanation===true&&!nativeExplanation ||
       o.projectPreparation&&!nativePreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
       !o.arrangementSource || !o.dispatchGate || !o.beforeTurn ||
       resolve(o.nativeProject.workspace) !== o.nativeProject.workspace ||
@@ -438,7 +441,7 @@ export class BoundedCodexSession {
         const current=await this.request('thread/read',{threadId:b.threadId,includeTurns:true});save(join(o.directory,'resume-history.json'),current);
         if(!sameOwnedThread(current.thread,b)||current.thread.status?.type!=='idle'||canonical(current.thread.turns?.map((x:any)=>({id:x.id,status:x.status})))!==canonical(this.previous.parsed.turns.map(x=>({id:x.id,status:x.terminal}))))throw new Error('native_resume_history_changed_or_active');
       }
-      this.binding = this.previous?structuredClone(this.previous.binding):{ schemaVersion: 1, ...currentCodexProtocol(t.cliVersion), sourceKind: o.executionKind, role: o.role, run: o.operation, sessionId: t.sessionId, threadId: t.id, turnIds: [], workspace: cwd, scopeSource: o.scopeSource, arrangementSource: o.role === 'secretary'||o.readonlyMessage||o.role==='implementer'||o.projectPreparation ? o.arrangementSource! : 'Issue7 CW01-CW08: fact/impact/synthesis/explicit writer handoff/repair/fresh review', inputManifestSha256: o.inputManifestSha256, promptSha256: hash(o.system), candidate: o.candidate,...(o.formalMaterialPaging?{formalMaterialPaging:true as const}:{}) };
+      this.binding = this.previous?structuredClone(this.previous.binding):{ schemaVersion: 1, ...currentCodexProtocol(t.cliVersion), sourceKind: o.executionKind, role: o.role, run: o.operation, sessionId: t.sessionId, threadId: t.id, turnIds: [], workspace: cwd, scopeSource: o.scopeSource, arrangementSource: o.role === 'secretary'||o.readonlyMessage||o.role==='implementer'||o.projectPreparation||o.nativeProject?.deliveryExplanation ? o.arrangementSource! : 'Issue7 CW01-CW08: fact/impact/synthesis/explicit writer handoff/repair/fresh review', inputManifestSha256: o.inputManifestSha256, promptSha256: hash(o.system), candidate: o.candidate,...(o.formalMaterialPaging?{formalMaterialPaging:true as const}:{}) };
       save(join(o.directory, 'binding.json'), this.binding); save(join(o.directory, 'reconciled-tools.json'), this.pairs);
     } catch (e) { await this.close(); throw e; }
   }
@@ -464,6 +467,8 @@ export class BoundedCodexSession {
     return {threadId:this.binding.threadId,input:[{type:'text',text:input}],approvalPolicy:'never',sandboxPolicy:{type:'readOnly',networkAccess:false},...codexTurnChoice(this.turnModelChoice),outputSchema:schema};
   }
   private async runTurn(input: string, candidate: Candidate, schema: unknown, captureBudget?:CaptureBudget) {
+    if(this.o.nativeProject?.deliveryExplanation&&!isDeepStrictEqual(schema,deliveryExplanationOutputSchema(candidate.H)))
+      throw new Error('native_delivery_explanation_output_required');
     if (this.o.nativeProject) input = nativeProjectInput(this.o.system,input);
     const typed=preparationSchemaFamily(schema);
     let sourcedPreparation=false;

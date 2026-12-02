@@ -10,7 +10,7 @@ import {readProjectExplanation,registerProjectExplanation,executeProjectExplanat
 import {projectModelTestResult,projectTestPlan} from './project-repair.js';
 import {integrationOriginals,previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
 import {readReviewedSupplement,type SharedSupplementDecision,type SupplementReviewInput} from './project-supplement-review.js';
-import {currentAIChoice,selectedProviderOptions} from './ai-settings.js';
+import {currentAIChoice,currentAIPreferences,selectedProviderOptions} from './ai-settings.js';
 import {programNames} from './ai-programs.js';
 import {assertWorkCurrent,assertCurrentAttemptEnded,captureWorkBilling,sealWorkCurrent} from './project-work-current.js';
 import {prepareWorkEnvironment,readWorkEnvironment} from './project-work-environment.js';
@@ -2024,7 +2024,13 @@ export class ProjectWork{
     allowed();this.explanations.set(path,job);
     try{
       await check();
-      const config=await this.executor(),registered=await registerProjectExplanation(path,material,allowed,clarification);
+      const config=await this.executor();
+      const restriction=currentAIPreferences()?.nativeExecution;
+      const nativeCheckout=config.executionKind==='fixture'?undefined:{
+        objects:integration?join(integrationDirectory!,'validation','worktree'):d.delivery.workspace,
+        ...(restriction&&restriction!=='inherit'?{restriction}:{})
+      };
+      const registered=await registerProjectExplanation(path,material,allowed,clarification,nativeCheckout);
       if('state' in registered){this.explanations.delete(path);return registered;}
       job.promise=executeProjectExplanation(registered,config,check,allowed,session=>{job.session=session;})
         .catch(()=>{/* The registered capture remains readable or explicitly unknown. */}).finally(()=>this.explanations.delete(path));
