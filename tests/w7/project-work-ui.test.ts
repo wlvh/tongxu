@@ -28,6 +28,23 @@ test('ordinary work reveals the original model refusal without reporting a test 
  assert.doesNotMatch(text,/登记验证明确失败|实现与注册测试完成/);
  assert.equal(p.fetchCalls.filter(call=>call.options.method==='POST').length,0);
 });
+test('an active native command is shown without sending until its exact action is chosen',async()=>{
+ const p=await workPage(),id='pending-command',sha256='a'.repeat(64),draft={...detail.draft,stage:'execution'};
+ p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
+ const request={id,phase:'active_or_unknown',controllerActive:true,nativeCommand:{sha256,allowOnce:true,
+   command:'node --test file.test.mjs',cwd:'/isolated/worktree',reason:'The original native reason'}};
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[{...summary,execution:request}],
+   detail:{...detail,draft,execution:{requests:[request],reports:[]}}})+
+   ");view='project-work';renderProjectWork();render=()=>{};");
+ assert.equal(p.fetchCalls.filter(call=>call.options.method==='POST').length,0);
+ const view=p.nodes.get('content');assert.match(bodyText(view),/node --test file\.test\.mjs/);
+ const approve=find(view,'允许此命令一次');assert.ok(approve);
+ const action=approve.onclick(),call=p.fetchCalls[0]!;
+ assert.equal(call.path,'/api/project-work/'+summary.id+'/native-command');
+ assert.deepEqual(JSON.parse(call.options.body),{requestId:id,sha256,decision:'accept'});
+ respond(p,0,{error:'native_command_approval_changed'},503);await action;
+ assert.match(p.run('projectWorkData().actionError'),/原命令请求已经结束或发生变化/);
+});
 test('empty project offers a usable start path and an Issue detail opens the same saved work without a POST',async()=>{
   const p=await workPage(),home=p.run('overview()');assert.ok(find(home,'从 Issue 开始一项工作'));
   p.run('projectWorkData().works='+JSON.stringify([summary]));const pending=p.run("openGithubItem('issues',{number:201,title:'A useful issue'})");

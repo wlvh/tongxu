@@ -19,6 +19,7 @@ import {FormalWorkCriteriaChanged,ProjectWork,sharedCombinationEvidence} from '.
 import type {PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
 import {LiveProcess} from '../../src/live-process.js';
+import {BoundedCodexSession,implementationOutputSchema,readRepairSession} from '../../src/repair-native.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
 import {ProjectWorkOwner} from '../../src/project-work-owner.js';
@@ -451,6 +452,50 @@ test('an ended native explanation with exactly one unanswered last metadata requ
     assert.equal(await readFile(join(capture,'stdin.ndjson'),'utf8'),wire);
     assert.equal((await f.work.explain(scope,work.id,{H})).state,'returned');
     assert.equal(await count(),starts);
+  }
+});
+
+test('the original native command waits for an exact decision and only approved execution can write',async t=>{
+  const f=await repairFixture(t,'',true,6000),binary=f.config.codexExecutable,code=await readFile(binary,'utf8');
+  const marker="if(mode==='host-unavailable'&&turn===1)";
+  await writeFile(binary,code.replace("approvalPolicy:'never'","approvalPolicy:'on-request'")
+    .replace("const m=JSON.parse(line);","const m=JSON.parse(line);if(m.id==='approval-request'&&!m.method){if(m.result.decision==='accept')fs.writeFileSync('approval-receipt.txt','allowed once');emit({method:'thread/status/changed',params:{threadId:thread.id,status:{type:'active',activeFlags:[]}}});finish({candidateH:context.taskAndEvidence.H,decision:'no_change',report:'Fixture exact approval decision '+m.result.decision});return;}")
+    .replace(marker,"emit({method:'thread/status/changed',params:{threadId:thread.id,status:{type:'active',activeFlags:['waitingOnApproval']}}});emit({id:'approval-request',method:'item/commandExecution/requestApproval',params:{threadId:thread.id,turnId:current,itemId:'local-command',startedAtMs:1,command:'write the isolated receipt',cwd:thread.cwd,reason:'The original native request'}});return;"+marker));
+  const H=await gitReadOnly(f.workspace,['rev-parse','HEAD']),candidate={kind:'local-git' as const,repository:'local/project-repair',pr:null,H,B:H,target:'project-base'};
+  const receipt=join(f.workspace,'approval-receipt.txt');
+  for(const decision of ['stopped','decline','accept'] as const){
+    const restricted=decision==='decline',directory=join(f.root,'native-command-'+decision);
+    const session=await BoundedCodexSession.start({executable:binary,directory,operation:f.root,candidate,role:'implementer',
+      system:'Fixture exercise for the original native approval',inputManifestSha256:hash(H),scopeSource:'isolated fixture',arrangementSource:'original native command',
+      disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:3500,executionKind:'fixture',
+      nativeProject:{workspace:f.workspace,commandApproval:true,...(restricted?{restriction:'read-only' as const}:{})},beforeTurn:async()=>{},dispatchGate:effect=>effect()});
+    try{
+      const done=session.turn(canonical({H}),candidate,implementationOutputSchema(H));
+      let request=session.currentCommandApproval();
+      for(let check=0;check<100&&!request;check++){
+        await new Promise(resolve=>setTimeout(resolve,15));request=session.currentCommandApproval();
+      }
+      assert.ok(request);assert.equal(request.allowOnce,!restricted);assert.equal(await exists(receipt),false);
+      if(decision==='stopped'){
+        const revoked=join(f.root,'revoked.json');await writeFile(revoked,'{}');
+        assert.throws(()=>session.respondToCommandApproval(request.sha256,'accept'),/repair_revoked/);
+        await assert.rejects(done,/repair_revoked/);await session.close();await rm(revoked);
+        assert.doesNotMatch(await readFile(join(directory,'stdin.ndjson'),'utf8'),/"id":"approval-request"/);
+        assert.equal(await exists(receipt),false);
+        continue;
+      }
+      assert.throws(()=>session.respondToCommandApproval('0'.repeat(64),decision),/native_command_approval_changed/);
+      if(restricted)assert.throws(()=>session.respondToCommandApproval(request.sha256,'accept'),/native_command_approval_changed/);
+      assert.equal(session.currentCommandApproval()?.sha256,request.sha256);
+      session.respondToCommandApproval(request.sha256,decision);
+      assert.throws(()=>session.respondToCommandApproval(request.sha256,decision),/native_command_approval_changed/);
+      assert.equal((await done).report,'Fixture exact approval decision '+decision);
+    }finally{await session.close();}
+    const input=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+    assert.equal(input.filter(frame=>frame.method==='turn/start').length,1);
+    assert.deepEqual(input.filter(frame=>frame.id==='approval-request'),[{id:'approval-request',result:{decision}}]);
+    assert.equal((await readRepairSession(directory)).status,'final_observed');
+    assert.equal(await exists(receipt),!restricted);
   }
 });
 

@@ -3,6 +3,8 @@
 const implementationProjects=new Map();
 const implementationReason=value=>({
   native_model_cyber_policy_refused:'模型因网络安全规则拒绝了原回合，可查看原始拒绝信息。',
+  native_command_approval_changed:'原命令请求已经结束或发生变化。请刷新查看原工作。',
+  native_command_approval_checkout_changed:'命令的工作目录已变化，原请求仍保留。',
   native_model_refused:'原生模型拒绝了这次执行。原回合已保留。',
   native_provider_subscription_quota_exhausted:'所选 Kimi 订阅的本期额度已用尽。当前请求已送达，原失败已保留。',
   native_provider_failed:'原生提供方报告执行失败。原回合已保留。',

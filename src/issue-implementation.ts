@@ -13,7 +13,7 @@ import {hash,privateDirectory} from './snapshot.js';
 import {save} from './live-process.js';
 import {assembleRolePrompt} from './role-prompts.js';
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {BoundedCodexSession,implementationOutputSchema} from './repair-native.js';
+import {BoundedCodexSession,implementationOutputSchema,type NativeCommandDecision} from './repair-native.js';
 import {prepareProjectRepair,validateProjectContract,projectTestPlan,projectMaterial,projectModelTestResult,testProject,bindProjectTestToCandidate,type ProjectRequest} from './project-repair.js';
 import {regular,exists,git,gitReadOnly,tree,treeHash,acquireWorkspace,releaseWorkspace,takeRetainedWorkspace,RepairTools,commitScopedCandidate,assertUnselectedGitUnchanged,projectFileMovesVersion,ownedProcessGroupEnded,type Grant} from './repair-workspace.js';
 import type {ReviewedSupplement} from './project-supplement-review.js';
@@ -24,7 +24,8 @@ import type {RepairPlan} from './repair.js';
 type Row=Record<string,any>;
 type PredecessorCandidate={H1:string;coveringCandidate?:never}|{H1:null;coveringCandidate:string};
 export type ImplementationRequest={schemaVersion:1;kind:'tongxu-issue-implementation';id:string;task:string;adoptedScope:{adoption:string;body:ScopeBody;bodySha256:string;source:string};issue:{number:number;body:string;bodySha256:string;adjudication:string};workspaceRequest:ProjectRequest;workflowPrompt?:CodingWorkflowPrompt;issueReviewSha256?:string;editProfile?:EditProfile;implementationAI?:ImplementationAI;nativeExecution?:'inherit'|'read-only'|'workspace-write';origin?:ProjectWorkOrigin;continuation?:{logicalOwner:string;originalTarget:{source:string;requestId:string;task:string;operation:string};predecessor:{requestId:string;operation:string;resultSha256:string}&PredecessorCandidate;supplement:{id:string;text:string};amendment?:ReviewedSupplement;endedRepair?:EndedRepairSupplement;history:Array<{requestId:string;operation:string;H0:string;H1:string|null;coveringCandidate?:string;sessionId:string;report:Row;supplement?:{id:string;text:string}}>}};
-export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<void>;unsent():void;check(effect?:()=>void,sharedWriteTransaction?:boolean):void;dispatch():void;beforeFirstInput?():void;turnStarted?():void;dispatchGate?<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T;validationDefinition?:unknown;testImage?:string};
+export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<void>;unsent():void;check(effect?:()=>void,sharedWriteTransaction?:boolean):void;dispatch():void;beforeFirstInput?():void;turnStarted?():void;dispatchGate?<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T;validationDefinition?:unknown;testImage?:string;
+  nativeCommandSession?:(session:BoundedCodexSession,respond:(sha256:string,decision:NativeCommandDecision)=>Promise<void>)=>void};
 type ValidationCorrectionGate=ImplementationGate&{beforeFirstInput():void;correctionBootstrapEnded(evidence:CorrectionBootstrapEvidence):void};
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
   // Keep intent durable if transport or the following commit fails. A second
@@ -150,8 +151,15 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
         system:prompt.system,operation,inputManifestSha256,candidateH:plan.candidate.H,executionKind:plan.executionKind??'native_capture',
         timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),beforeTurn,beforeSendSync:beforeSend,
         dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
-    }else session=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),...(native==='inherit'?{}:{restriction:native})}} :
-      {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:beforeSend,dispatchGate});
+    }else{
+      const codex=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(native==='inherit'?{}:{restriction:native})}} :
+        {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:beforeSend,dispatchGate});
+      session=codex;
+      if(native)external.nativeCommandSession?.(codex,async(sha256,decision)=>{
+        await external.refresh();await external.refreshIssue?.();checkWriteHandoff();
+        external.check(()=>codex.respondToCommandApproval(sha256,decision));
+      });
+    }
     await gate.handoff(session.sessionId,'new_implementer_context');
     // This report belongs to its original H0. A test tool may also identify a
     // temporary tested commit; only the host can form the final H1 afterwards.

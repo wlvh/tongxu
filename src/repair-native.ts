@@ -6,7 +6,7 @@ import {checkCodexChoice,checkCodexSelected,codexThreadChoice,codexTurnChoice,ca
 import type {AIModelChoice} from './ai-catalog.js';
 import {assertExternalExecutable,type ExternalExecutable} from './external-executable.js';
 import { mkdir, readFile, realpath, stat,writeFile } from 'node:fs/promises';
-import { lstatSync } from 'node:fs';
+import { lstatSync,realpathSync } from 'node:fs';
 import {DatabaseSync} from 'node:sqlite';
 import { join, dirname, resolve } from 'node:path';
 import { isDeepStrictEqual, promisify } from 'node:util';
@@ -14,7 +14,7 @@ import { execFile } from 'node:child_process';
 import {parseNativeControlRequest,type NativeControlRequest,type NativeControlReceipt,type NativeControlPolicy} from './native-control-contract.js';
 import {canonical} from './comparison.js';
 import { hash } from './snapshot.js';
-import { parseCodexResult, currentCodexProtocol, resultCliVersion, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
+import { parseCodexResult, currentCodexProtocol, resultCliVersion, codexCommandApprovalMethod, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
 import { disabledFeatures, checkConfig, codexSubscriptionProvider, type Candidate } from './live-codex.js';
 import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,projectFileMovesVersion } from './repair-workspace.js';
@@ -40,7 +40,9 @@ export type NativeProjectExecution = {
   checkRunning?: () => void;
   formalReview?:true;
   deliveryExplanation?:true;
+  commandApproval?:true;
 };
+export type NativeCommandDecision='accept'|'decline';
 export const nativeProjectInput=(system:string,input:string)=>JSON.stringify({
   rolePolicy:{source:'adopted_workflow',text:system},taskAndEvidence:JSON.parse(input)
 });
@@ -193,6 +195,8 @@ export class BoundedCodexSession {
   private pairs: ReconciledToolCall[] = [];
   private activeTurn: string | null = null;
   private pendingTurn: Promise<any> | null = null;
+  private pendingCommandApproval: any;
+  private nativeCommandMayBeApproved=false;
   private contract: any[] = [];
   private requestId = 0;
   private closed = false;
@@ -212,6 +216,7 @@ export class BoundedCodexSession {
     if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer&&!nativeExplanation ||
       o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||
       o.nativeProject.deliveryExplanation===true&&!nativeExplanation ||
+      o.nativeProject.commandApproval===true&&(o.role!=='implementer'||o.candidate.repository!=='local/project-repair') ||
       o.projectPreparation&&!nativePreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
       !o.arrangementSource || !o.dispatchGate || !o.beforeTurn ||
       resolve(o.nativeProject.workspace) !== o.nativeProject.workspace ||
@@ -235,6 +240,32 @@ export class BoundedCodexSession {
     const session = new BoundedCodexSession(o);try{await session.initialize();return session;}catch(e){await session.close();throw e;}
   }
   get sessionId() { return this.binding.sessionId; }
+  currentCommandApproval(){
+    const request=this.pendingCommandApproval,p=request?.params;
+    if(!p||this.closed||this.rpc.exit||this.rpc.failure||!this.activeTurn||p.threadId!==this.binding?.threadId||p.turnId!==this.activeTurn||
+       this.rpc.events.some(event=>event.params?.threadId===p.threadId&&(event.method==='turn/completed'&&event.params.turn?.id===p.turnId||
+         event.method==='item/completed'&&event.params.turnId===p.turnId&&event.params.item?.id===p.itemId)))return null;
+    const workspace=this.o.nativeProject?.workspace;
+    return {sha256:hash(canonical(request)),command:p.command as string,cwd:p.cwd as string,reason:typeof p.reason==='string'?p.reason:null,
+      allowOnce:this.nativeCommandMayBeApproved&&!!workspace&&(p.cwd===workspace||p.cwd.startsWith(workspace+'/'))};
+  }
+  respondToCommandApproval(sha256:string,decision:NativeCommandDecision){
+    const active=this.currentCommandApproval(),request=this.pendingCommandApproval;
+    if(!active||active.sha256!==sha256||!['accept','decline'].includes(decision)||decision==='accept'&&!active.allowOnce)
+      throw new Error('native_command_approval_changed');
+    assertRepairNotRevoked(this.o.operation);
+    if(decision==='accept'){
+      const workspace=this.o.nativeProject!.workspace;
+      const actual=realpathSync(active.cwd);
+      if(actual!==active.cwd||actual!==workspace&&!actual.startsWith(workspace+'/'))throw new Error('native_command_approval_checkout_changed');
+    }
+    const response={id:request.id,result:{decision}};
+    this.pairs.push({request,response});this.contract.push(response);
+    save(join(this.o.directory,'reconciled-tools.json'),this.pairs);
+    save(join(this.o.directory,'expected-requests.json'),this.contract);
+    this.pendingCommandApproval=undefined;
+    this.rpc.send(response);
+  }
   get executionBinding(){return structuredClone(this.binding);}
   get exercisedTools() { return this.pairs.filter(x => x.response.result.success).map(x => x.request.params.tool); }
   canContinueTurn(){return !!this.rpc&&!this.closed&&!this.rpc.exit&&!this.rpc.failure&&!this.boundaryFailure&&!this.activeTurn&&!this.pendingTurn&&!this.turnRunning;}
@@ -384,7 +415,16 @@ export class BoundedCodexSession {
       };
       if(o.toolResponseGate){assertActiveTool(request);o.toolResponseGate(effect);}
       else effect();
-    },o.nativeProject?'native-project':undefined);
+    },o.nativeProject?'native-project':undefined,o.nativeProject?.commandApproval?request=>{
+      const p=request.params;
+      if(request.method!==codexCommandApprovalMethod||!p||p.kind!==undefined&&p.kind!=='command'||typeof p.command!=='string'||!p.command.trim()||
+         typeof p.cwd!=='string'||resolve(p.cwd)!==p.cwd||typeof p.itemId!=='string'||!p.itemId||typeof p.turnId!=='string'||
+         p.threadId!==this.binding?.threadId||!(typeof request.id==='string'&&request.id.length||Number.isSafeInteger(request.id))||
+         this.pendingCommandApproval||this.pairs.some(pair=>pair.request.id===request.id)||p.networkApprovalContext!=null||p.environmentId!=null)
+        return false;
+      this.pendingCommandApproval=request;
+      return true;
+    }:undefined);
     try {
       await this.request('initialize', { clientInfo: { name: o.readonlyMessage?'tongxu-owned-readonly-message':o.role === 'secretary' ? (o.secretaryContacts||o.secretaryQueueActions)?'tongxu-task-secretary':'tongxu-readonly-secretary' : 'tongxu-controlled-repair', version: '0.1.0' }, capabilities: { experimentalApi: true } });
       const notification = { method: 'initialized', params: {} }; this.contract.push(notification); save(join(o.directory, 'expected-requests.json'), this.contract); this.rpc.send(notification);
@@ -442,6 +482,10 @@ export class BoundedCodexSession {
         if(!sameOwnedThread(current.thread,b)||current.thread.status?.type!=='idle'||canonical(current.thread.turns?.map((x:any)=>({id:x.id,status:x.status})))!==canonical(this.previous.parsed.turns.map(x=>({id:x.id,status:x.terminal}))))throw new Error('native_resume_history_changed_or_active');
       }
       this.binding = this.previous?structuredClone(this.previous.binding):{ schemaVersion: 1, ...currentCodexProtocol(t.cliVersion), sourceKind: o.executionKind, role: o.role, run: o.operation, sessionId: t.sessionId, threadId: t.id, turnIds: [], workspace: cwd, scopeSource: o.scopeSource, arrangementSource: o.role === 'secretary'||o.readonlyMessage||o.role==='implementer'||o.projectPreparation||o.nativeProject?.deliveryExplanation ? o.arrangementSource! : 'Issue7 CW01-CW08: fact/impact/synthesis/explicit writer handoff/repair/fresh review', inputManifestSha256: o.inputManifestSha256, promptSha256: hash(o.system), candidate: o.candidate,...(o.formalMaterialPaging?{formalMaterialPaging:true as const}:{}) };
+      if(o.nativeProject?.commandApproval){
+        this.binding.nativeCommandApproval=true;
+        this.nativeCommandMayBeApproved=o.nativeProject.restriction===undefined&&thread.approvalPolicy!==undefined&&thread.approvalPolicy!=='never';
+      }
       save(join(o.directory, 'binding.json'), this.binding); save(join(o.directory, 'reconciled-tools.json'), this.pairs);
     } catch (e) { await this.close(); throw e; }
   }
@@ -534,7 +578,7 @@ export class BoundedCodexSession {
       assertRepairNotRevoked(this.o.operation);
       this.o.nativeProject?.checkRunning?.();
     }:undefined;
-    const terminal = await this.rpc.waitFor(m => m.params?.threadId === this.binding.threadId && ((m.method === 'turn/completed' && m.params?.turn?.id === currentTurn) || hostUnavailable(m) || (m.method === 'thread/status/changed' && m.params?.status?.activeFlags?.some((x: string) => x === 'waitingOnApproval' || x === 'waitingOnUserInput'))), this.o.timeoutMs, checkRunning);
+    const terminal = await this.rpc.waitFor(m => m.params?.threadId === this.binding.threadId && ((m.method === 'turn/completed' && m.params?.turn?.id === currentTurn) || hostUnavailable(m) || (!this.o.nativeProject?.commandApproval&&m.method === 'thread/status/changed' && m.params?.status?.activeFlags?.some((x: string) => x === 'waitingOnApproval' || x === 'waitingOnUserInput'))), this.o.timeoutMs, checkRunning);
     if(!this.o.control||terminal.method==='turn/completed')this.activeTurn = null;
     if (hostUnavailable(terminal)) {
       this.boundaryFailure = 'native_tool_host_unavailable';
@@ -652,7 +696,7 @@ export async function readOwnedCodexSession(directory:string,ancestors:string[]=
  * Old receipts intentionally retain their original canonical contract bytes. */
 function canonicalReplies(messages: any[], raw: Buffer, pairs: ReconciledToolCall[], requireAll: boolean) {
   const counts = new Map<string, number>(), used = new Map<string, number>();
-  for (const message of raw.toString().trim().split('\n').map(x => JSON.parse(x)).filter(m => m.method === 'item/tool/call' && 'id' in m)) {
+  for (const message of raw.toString().trim().split('\n').map(x => JSON.parse(x)).filter(m => (m.method==='item/tool/call'||m.method===codexCommandApprovalMethod) && 'id' in m)) {
     const pair = pairs.find(p => isDeepStrictEqual(p.request, message)); if (!pair) throw new Error('controlled_tool_request_unreconciled');
     const key = JSON.stringify(message.id); counts.set(key, (counts.get(key) ?? 0) + 1);
   }

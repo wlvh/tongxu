@@ -46,7 +46,7 @@ export class LiveProcess {
   private acpResponses = new Set<number>();
   private acpPrompt: number | undefined;
   private pending = new Map<number, { resolve: (x: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
-  constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex',private readonly beforeToolReplay?:(result:unknown)=>void,private readonly toolResponse?:(request:any,response:any,replay:boolean,send:()=>void)=>void,private readonly requestMode?:'native-project') {
+  constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex',private readonly beforeToolReplay?:(result:unknown)=>void,private readonly toolResponse?:(request:any,response:any,replay:boolean,send:()=>void)=>void,private readonly requestMode?:'native-project',private readonly onNativeInteraction?:(request:any)=>boolean) {
     const selected=expected??selectExternalExecutable(command);
     if(selected.configuredPath!==command)throw new Error('external_executable_selection_mismatch');
     assertExternalExecutable(selected);
@@ -88,6 +88,7 @@ export class LiveProcess {
     }
     if (typeof m?.method === 'string' && 'id' in m) {
       if (this.requestMode === 'native-project' && nativeInteractionRequest(m)) {
+        if(this.onNativeInteraction?.(m))return;
         save(join(this.directory, 'native-interaction-request.json'), m);
         this.fail('native_platform_input_or_approval_required');
         if(this.acpPrompt!==undefined){

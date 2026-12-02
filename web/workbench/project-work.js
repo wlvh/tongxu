@@ -9,8 +9,9 @@ async function projectWorkPost(path,body){const r=await workspaceFetch('/api/pro
 function projectWorkDetailRunning(d){
   const detail=d.detail;
   return detail?.draft&&detail.draft.id===d.selected&&
-    [detail.explanation,detail.issueReview,detail.issueRevision,detail.integrationReview,
-      ...(detail.sharedRequests||[]).map(receipt=>receipt.delivery?.explanation)].some(job=>job?.state==='running');
+    ([detail.explanation,detail.issueReview,detail.issueRevision,detail.integrationReview,
+      ...(detail.sharedRequests||[]).map(receipt=>receipt.delivery?.explanation)].some(job=>job?.state==='running')||
+      detail.execution?.requests?.some(request=>request.controllerActive));
 }
 function projectExplanationRetry(explanation){
   const reason=explanation.reason;
@@ -330,6 +331,16 @@ function renderProjectWork(){
     }
     if(current?.execution?.status==='failed')section.append(el('p',current.execution.failureKind==='ended_project_edit_rejected_before_registration'?'实施者尝试替换文件时缺少原摘要，宿主在登记写入前拒绝了该次调用。原文件已核实，尚无成功提交。':current.execution.failureKind==='ended_project_read_rejection'?'本次项目读取被拒绝，已核实原执行结束，文件保持原提交。':current.execution.failureKind==='ended_readonly_timeout'?'本次实施超时已结束。没有完整模型报告、改动或成功提交。':'登记验证明确失败。完整报告与原改动保留，未生成成功提交。','github-error'));
     if(current?.execution?.reason&&!active)section.append(el('p',projectWorkError(current.execution.reason),'github-error'));
+    const nativeCommand=current?.execution?.nativeCommand;
+    if(nativeCommand&&!item.stopRequested){
+      const prompt=append(el('div'),el('h3','Codex 正等待这条命令的决定'),el('pre',nativeCommand.command),el('p',nativeCommand.cwd,'small'));
+      if(nativeCommand.reason)prompt.append(el('p',nativeCommand.reason));
+      const decisions=nativeCommand.allowOnce?[['允许此命令一次','accept'],['拒绝此命令','decline']]:[['拒绝此命令','decline']];
+      for(const [label,decision] of decisions){const button=el('button',label);button.disabled=d.pending;
+        button.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/native-command',
+          {requestId:current.execution.id,sha256:nativeCommand.sha256,decision}));prompt.append(button);}
+      section.append(prompt);
+    }
     const refusal=d.detail.execution?.reports?.find(report=>report.requestId===current?.execution?.id)?.refusal;
     if(refusal){
       section.append(append(el('details'),el('summary','查看模型对原回合的网络安全拒绝'),

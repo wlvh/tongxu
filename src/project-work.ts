@@ -30,6 +30,7 @@ import type {FormalWorkTest} from './formal-project-work-tests.js';
 import {hash} from './snapshot.js';
 import {exists,regular,processState,gitReadOnly} from './repair-workspace.js';
 import {chatId} from './project-chat-contract.js';
+import {messageId} from './message-contract.js';
 import {QueueStore} from './queue-store.js';
 import {parseDockerConfig,type DockerConfig} from './docker-sandbox.js';
 import type {RepairConfig} from './repair.js';
@@ -1898,7 +1899,7 @@ export class ProjectWork{
     });
   }
   private async implementationState(scope:ProjectChatScope,d:ProjectWorkDraft){
-    const controls=await this.controls(scope,d.source),entry=(await controls.state(d.source)).find(e=>e.id===d.source),requests=entry?.requests??[];
+    const controls=await this.controls(scope,d.source),entry=(await controls.state(d.source,true)).find(e=>e.id===d.source),requests=entry?.requests??[];
     const reports=[],reportGaps=[];
     for(const r of requests){
       if(!r.completeCapture&&!r.hostEvidenceComplete&&r.reason!=='native_model_cyber_policy_refused')continue;
@@ -1909,6 +1910,16 @@ export class ProjectWork{
       }
     }
     return {requests,reports,...(reportGaps.length?{reportGaps}:{})};
+  }
+  async answerNativeCommand(scope:ProjectChatScope,id:string,value:unknown){
+    const body=value as Row,d=this.store.get(scope,id);
+    if(!exactKeys(body,['requestId','sha256','decision'])||!messageId(body.requestId)||!isAuthorityDigest(body.sha256)||
+       !['accept','decline'].includes(body.decision)||!d.source||!d.catalog||d.stopRequested)
+      throw new Error('native_command_approval_changed');
+    await this.verify(scope);
+    const current=this.store.get(scope,id);
+    if(current.source!==d.source||current.stopRequested||current.version!==d.version)throw new Error('native_command_approval_changed');
+    return (await this.controls(scope,d.source)).answerNativeCommand(d.source,body.requestId,body.sha256,body.decision);
   }
   private resultStatus(d:ProjectWorkDraft,actual:Awaited<ReturnType<ProjectWork['implementationState']>>|null){
     const latest=actual?.requests?.findLast(r=>r.status!=='cancelled_unstarted'),delivery=d.delivery;
