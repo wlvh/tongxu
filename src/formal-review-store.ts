@@ -24,6 +24,7 @@ import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.j
 import {formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalIntegrationStores} from './formal-integration-review.js';
+import {ownedProcessGroupEnded} from './repair-workspace.js';
 import type {QueueStore} from './queue-store.js';
 type Row=Record<string,any>;
 function assertIntegrationMaterial(request:Row,source:Row){
@@ -196,6 +197,7 @@ export class FormalReviews{
           return bytes;
         };
         const stdin=read('stdin.ndjson'),stdout=read('stdout.ndjson'),process=read('process.json');
+        if(lane==='impact'&&old.request.nativePeerWorkspace&&!ownedProcessGroupEnded(JSON.parse(process.toString()).pid))return false;
         const sent=stdin.toString().trim().split('\n').map(line=>JSON.parse(line))
           .filter(row=>row.method===(codex?'turn/start':'session/prompt'))
           .map(row=>hash(codex?row.params.input[0].text:row.params.prompt[0].text));
@@ -263,12 +265,15 @@ export class FormalReviews{
        original.project.testPlanSha256!==request.project.testPlanSha256||
        old.stages.some((s:Row)=>s.dispatched&&(!s.returned||s.stage.role==='fix'||s.stage.role==='test')))return null;
     if(!original.workflowReview&&result?.status==='pass'&&this.endedSingleReviewer(old))return 'single_seat_to_dual';
-    if(original.workflowReview&&(result?.reason==='formal_dual_terminal_capture_missing'&&stored.originalClosure===undefined||
-       result?.reason==='formal_dual_blocking_findings_unresolved')&&
+    if(original.workflowReview&&
        !changedFormalPeer(original,request)&&original.peerMode===request.peerMode&&
        original.workflowReview.correctness.revision===request.workflowReview.correctness.revision&&
        original.workflowReview.correctness.packageSha256===request.workflowReview.correctness.packageSha256&&
-       this.endedReadOnlyReview(old))return 'same_seat_missing_seal';
+       this.endedReadOnlyReview(old)){
+      if(result?.status==='pass')return 'same_seat_explicit_pass';
+      if(result?.reason==='formal_dual_terminal_capture_missing'&&stored.originalClosure===undefined||
+         result?.reason==='formal_dual_blocking_findings_unresolved')return 'same_seat_missing_seal';
+    }
     return null;
   }
   private bindChangedReviewInputs(item:string,packetId:number,request:Row,explicit:boolean,currentWorkChecked:boolean,checkHistoricalTest?: (old:Row)=>boolean){

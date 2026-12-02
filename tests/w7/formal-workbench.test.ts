@@ -3174,7 +3174,7 @@ for(const change of ['Codex to Kimi','Kimi to Codex','Kimi model','Kimi effort']
  assert.deepEqual(records.state(ready.operation).terminal,old.terminal);
 });
 
-for(const version of ['single','single linked work','dual old seal'] as const)test('explicit compatibility review preserves the original closed PASS '+version,async t=>{
+for(const version of ['single','single linked work','dual old seal','dual sealed'] as const)test('explicit compatibility review preserves the original closed PASS '+version,async t=>{
  const {f,peer}=await dualPrograms(t,'pass'),{snapshot}=await emergencyReviewSettings(f);
  const linked=version==='single linked work',candidate=f.live.candidate;
  const work=linked?{id:randomUUID(),account:7,repository:1,nodeId:'R_ORIGINAL_WORK',
@@ -3194,7 +3194,7 @@ for(const version of ['single','single linked work','dual old seal'] as const)te
    roles.formal_peer={...second,tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth'};
  }
  const dual=JSON.parse(await readFile(f.catalog,'utf8')),oldCatalog=structuredClone(dual);
- if(version!=='dual old seal')delete oldCatalog.entries[0].workflowContract;
+ if(!version.startsWith('dual'))delete oldCatalog.entries[0].workflowContract;
  const controller=async(catalog:any)=>{
    await writeFile(f.catalog,canonical(catalog));
    return FormalReviewControls.load(f.catalog,hash(canonical(catalog)),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot,undefined,verify);
