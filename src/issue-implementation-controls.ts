@@ -6,7 +6,7 @@ import type {ReviewedSupplement,SupplementReviewInput} from './project-supplemen
 import {retainedProjectAdditions} from './implementation-edits.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {readEndedReadonlyImplementationFailure,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
-import {captureImplementationAI,parseImplementationAI,readImplementationAcp,readImplementationCapture,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
+import {captureImplementationAI,parseImplementationAI,readExternalImplementation,readImplementationCapture,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidation} from './project-work-preparation.js';
 import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
@@ -1380,7 +1380,7 @@ export class IssueImplementationControls{
           {...state,result:state.firstInputContinuation?{firstInputContinuation:state.firstInputContinuation}:null});
         const plan=JSON.parse((await regular(state.plan.path)).toString()),manifest=JSON.parse((await regular(join(state.plan.operationRoot,'input-manifest.json'))).toString());
         const capture=await readImplementationCapture(request,plan,manifest,native,state.plan.operationRoot);
-        const acp=await readImplementationAcp(request,plan,manifest,native);
+        const acp=await readExternalImplementation(request,plan,manifest,native);
         const sent=acp?[]:(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line)).filter(message=>message.method==='turn/start');
         const input=acp?JSON.parse(acp.input):sent.length===1?JSON.parse(sent[0].params.input[0].text):null;
         const {workflowPrompt:_,...expected}=request;

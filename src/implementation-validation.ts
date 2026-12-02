@@ -2,7 +2,7 @@ import {implementationFirstInput} from './implementation-first-input.js';
 import type {RepairPlan} from './repair.js';
 import {replayImplementationWrite} from './implementation-edits.js';
 import {implementationEditProfile,replacementText} from './repair-edits.js';
-import {implementationTools,readImplementationAcp,readImplementationCapture,verifyImplementationModel} from './implementation-ai.js';
+import {implementationTools,readExternalImplementation,readImplementationCapture,verifyImplementationModel} from './implementation-ai.js';
 import {readdir} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {canonical,samples} from './comparison.js';
@@ -134,7 +134,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  const grant:Grant=await json(plan.grant);if(projectFiles&&(!grant.projectFiles||grant.allowedPaths.length||canonical(grant.projectFiles.protectedPaths)!==canonical(fixed.request.workspaceRequest.protectedPaths)||canonical(plan.project.protectedPaths)!==canonical(grant.projectFiles.protectedPaths)||canonical(manifest.prompt)!==canonical(fixed.request.workflowPrompt)))throw new Error('implementation_validation_original_changed');
  if(grant.H!==plan.candidate.H||treeHash(initial)!==grant.treeSha256)throw new Error('implementation_validation_original_changed');
  const native=await implementationCaptureDirectory({...s,result:s.firstInputContinuation?{firstInputContinuation:s.firstInputContinuation}:null}),
-   acp=await readImplementationAcp(fixed.request,plan,manifest,native),
+   acp=await readExternalImplementation(fixed.request,plan,manifest,native),
    capture=await readImplementationCapture(fixed.request,plan,manifest,native,op),
    report=JSON.parse(capture.turns[0]?.final?.text??'null'),nativeProcess=await json(join(native,'process.json'));
  const tools=await verifyImplementationModel(fixed.request,plan,manifest,native);
@@ -385,7 +385,7 @@ export async function validationResultCapture(s:Row){
  if(canonical(ref)!==canonical(s.validationCorrection)||!s.validationFailure||ref.failureSha256!==hash(canonical(s.validationFailure))||!validValidationCorrectionDirectory(s.plan.operationRoot,ref.nativeDirectory))throw new Error('implementation_validation_capture_changed');
  await readRecordedValidationFailure(s);
  const manifest=await json(join(s.plan.operationRoot,'input-manifest.json')),plan=await json(s.plan.path);
- const acp=await readImplementationAcp(s.plan.request,plan,manifest,ref.nativeDirectory);
+ const acp=await readExternalImplementation(s.plan.request,plan,manifest,ref.nativeDirectory);
  if(acp){
    if(hash(canonical(acp.logicalInput))!==ref.inputSha256||acp.logicalInput.kind!=='project_implementation_correction'||
       acp.logicalInput.originalEvidence?.retainedTreeSha256!==s.validationFailure.treeSha256)

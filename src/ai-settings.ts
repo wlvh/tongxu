@@ -69,7 +69,6 @@ export function parseAIPreferences(value:unknown):AIPreferenceSnapshot{
     if(!c||!exactKeys(c,['tool','executable','model','effort','resolvedModel','settingsRevision','role','project','catalogObservedAt'])||c.role!==role||c.settingsRevision!==v.revision||!aiPrograms.includes(c.tool)||!path(c.executable)||!(c.resolvedModel===null||typeof c.resolvedModel==='string')||!Number.isFinite(Date.parse(c.catalogObservedAt))||!exactKeys(c.project,['account','repository','nodeId'])||c.project.account!==v.scope.account.id||c.project.repository!==v.scope.repository.id||c.project.nodeId!==v.scope.repository.nodeId)throw new Error('ai_worker_preferences_invalid');
     validateModelChoice({model:c.model,effort:c.effort});
     if(role==='formal_peer'&&c.tool!=='codex'&&c.tool!=='kimi')throw new Error('ai_role_tools_not_supported');
-    if(role==='implementer'&&c.tool!=='codex'&&!isAdditionalProgram(c.tool))throw new Error('ai_role_tools_not_supported');
   }
   if(Object.hasOwn(v,'errors')&&(!v.errors||typeof v.errors!=='object'||Array.isArray(v.errors)||Object.keys(v.errors).some(id=>!aiRoles.some(r=>r.id===id))||Object.values(v.errors).some(e=>typeof e!=='string'||!e||e.length>2048||e.includes('\0'))))throw new Error('ai_worker_preferences_invalid');
   return structuredClone(v);

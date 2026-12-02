@@ -20,6 +20,7 @@ import type {AIRuntimeChoice} from './ai-settings.js';
 import {ExtraCliSession} from './additional-cli.js';
 import {isAdditionalProgram} from './ai-programs.js';
 import {modelChoice} from './ai-execution.js';
+import {confirmedNativeClaudeSubscription,nativeClaudeProjectIdentity} from './live-claude-project.js';
 export type CurrentCheckRef={path:string;sha256:string};
 type Row=Record<string,any>;
 const read=(path:string)=>{const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path)throw new Error('project_work_current_check_changed');return readFileSync(path);};
@@ -63,6 +64,14 @@ export function boundedConfigWarning(notification:Row){
   exactKeys(params,['summary','details'])&&boundedText(params.summary)&&(params.details===null||boundedText(params.details));
 }
 function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
+ if(choice?.tool==='claude'){
+  const identity=JSON.parse(read(join(directory,'executable.json')).toString()),auth=JSON.parse(read(join(directory,'auth-route.json')).toString());
+  if(identity.executable!==choice.executable||!capturedExternalExecutable(identity.externalSelection,choice.executable)||
+     !identity.supportsNativeProject||!confirmedNativeClaudeSubscription(auth)||!Number.isFinite(Date.parse(auth.observedAt)))
+    throw new Error('project_work_billing_metadata_invalid');
+  if(live)assertExternalExecutable(identity.externalSelection);
+  return {observedAt:auth.observedAt as string,identity};
+ }
  if(choice&&isAdditionalProgram(choice.tool)){
   const native=join(directory,'native'),json=(name:string)=>JSON.parse(read(join(native,name)).toString());
   const identity=json('executable.json'),launch=json('launch.json'),profile=json('profile.json'),process=json('process.json');
@@ -111,6 +120,12 @@ export async function assertCurrentAttemptEnded(directory:string,verification:Do
 }
 /** Official metadata only. No thread, prompt, turn or project execution. */
 export async function captureWorkBilling(config:RepairConfig,directory:string,check:()=>void,choice?:AIRuntimeChoice){
+ if(choice?.tool==='claude'){
+  if(await exists(directory)){const prior=metadata(directory,true,choice);check();return prior;}
+  await privateDirectory(directory,true);check();
+  await nativeClaudeProjectIdentity(choice.executable,directory,directory);
+  check();return metadata(directory,true,choice);
+ }
  if(choice&&isAdditionalProgram(choice.tool)){
   if(await exists(directory)){const prior=metadata(directory,true,choice);check();return prior;}
   await privateDirectory(directory,true);

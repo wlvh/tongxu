@@ -83,8 +83,8 @@ async function openImplementationReport(entry,request,expectedProject=implementa
     $('report-body').textContent=result.report?.report||(result.observationOnly?'尚无可核对的完整报告；以下是保留工作区的只读差异观察，不表示原执行已结束。':'本请求在发送前撤回，未产生模型报告。');
     if(result.nativeRuntime){
       const runtime=result.nativeRuntime;
-      const routes={chatgpt_subscription:'ChatGPT 订阅',subscription:'现有订阅',existing_account:'现有账号'};
-      const details=[runtime.provider+' / '+runtime.model,runtime.effort,runtime.sandbox,
+      const routes={chatgpt_subscription:'ChatGPT 订阅',claude_subscription:'Claude 订阅',subscription:'现有订阅',existing_account:'现有账号'};
+      const details=[runtime.provider+' / '+runtime.model,runtime.effort,runtime.sandbox??runtime.permissionMode,
         routes[runtime.billingRoute]??runtime.billingRoute,runtime.source==='native_configuration'?'沿用原生配置':'项目手动限制'];
       $('report-body').textContent+='\n\n实际执行配置 '+details.filter(Boolean).join(' · ');
     }

@@ -7,18 +7,20 @@ import {modelChoice,codexThreadChoice,codexTurnChoice,capturedCodexModels,checkC
 import {capturedExternalExecutable} from './external-executable.js';
 import {codexSubscriptionProvider} from './live-codex.js';
 import {ExtraCliSession,readNativeAcpTurn} from './additional-cli.js';
+import {openNativeClaudeProject,readNativeClaudeProject} from './live-claude-project.js';
 import {isAdditionalProgram} from './ai-programs.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {Candidate} from './live-codex.js';
-import {readRepairSession} from './repair-native.js';
+import {implementationOutputSchema,readRepairSession} from './repair-native.js';
 import {hash} from './snapshot.js';
 type Row=Record<string,any>;
 export type ImplementationAI=AIPreferenceSnapshot;
 export async function readImplementationNativeRuntime(directory:string,requested:string,request?:Row,plan?:Row,manifest?:Row){
  if(request&&plan&&manifest){
-   const capture=await readImplementationAcp(request,plan,manifest,directory);
+   const capture=await readExternalImplementation(request,plan,manifest,directory);
    if(capture) return {source:'native_configuration',requested,provider:capture.provider,model:capture.model,
-      billingRoute:capture.billingRoute,effort:capture.effort};
+      billingRoute:capture.billingRoute,effort:capture.effort,
+      ...('permissionMode' in capture&&capture.permissionMode?{permissionMode:capture.permissionMode}:{})};
  }
  const effective=JSON.parse((await regular(join(directory,'native-project.json'))).toString());
  return {source:effective.source,requested,sandbox:effective.sandbox?.type,approvalPolicy:effective.approvalPolicy,
@@ -27,7 +29,7 @@ export async function readImplementationNativeRuntime(directory:string,requested
 export function parseImplementationAI(value:unknown,repository?:string){
  const snapshot=parseAIPreferences(value),choice=snapshot.roles.implementer;
  if(!choice||Object.keys(snapshot.roles).join()!=='implementer'||Object.keys(snapshot.errors??{}).length||
-    choice.tool!=='codex'&&!isAdditionalProgram(choice.tool)||repository&&snapshot.scope.repository.fullName.toLowerCase()!==repository.toLowerCase())
+    repository&&snapshot.scope.repository.fullName.toLowerCase()!==repository.toLowerCase())
    throw new Error('ai_implementation_selection_invalid');
  return snapshot;
 }
@@ -58,9 +60,9 @@ function nativeImplementationInput(envelope:Row,request:Row,plan:Row,manifest:Ro
    throw new Error('implementation_native_input_changed');
  return envelope.taskAndEvidence;
 }
-function nativeAcpChoice(request:Row,plan:Row,manifest:Row){
+function externalImplementationChoice(request:Row,plan:Row,manifest:Row){
  const choice=implementationChoice(request,plan,manifest);
- return request.nativeExecution&&choice&&isAdditionalProgram(choice.tool)?choice as AIRuntimeChoice&{tool:typeof choice.tool}:undefined;
+ return request.nativeExecution&&choice?.tool!=='codex'?choice:undefined;
 }
 function implementationAcpReport(text:string,H:string){
  const report=JSON.parse(text);
@@ -72,9 +74,23 @@ function implementationAcpReport(text:string,H:string){
 const implementationAcpSchema=(H:string)=>({
  candidateH:H,decision:['implemented','no_change','needs_owner'],report:'complete text'
 });
-export async function openImplementationAcp(o:{choice:AIRuntimeChoice;workspace:string;directory:string;system:string;executionKind:string;
+export async function openExternalImplementation(o:{choice:AIRuntimeChoice;workspace:string;directory:string;system:string;executionKind:string;candidateH:string;
   operation:string;inputManifestSha256:string;checkRunning():void;timeoutMs:number;
   beforeTurn():Promise<void>;beforeSendSync():void;dispatchGate<T>(effect:()=>T):T}){
+ const envelope=(input:string,H:string)=>JSON.stringify({
+   rolePolicy:{source:'adopted_workflow',text:o.system},
+   taskAndEvidence:JSON.parse(input),
+   executionBinding:{role:'implementer',operation:hash(o.operation),inputManifestSha256:o.inputManifestSha256},
+   responseInstruction:'Return one JSON object matching responseSchema, with the exact candidateH, one decision, and the complete report.',
+   responseSchema:implementationAcpSchema(H)
+ });
+ if(o.choice.tool==='claude'){
+   const session=await openNativeClaudeProject({...o,executable:o.choice.executable,choice:modelChoice(o.choice),
+     resolvedModel:o.choice.resolvedModel,schema:implementationOutputSchema(o.candidateH)});
+   return {...session,async turn(input:string,candidate:Candidate){
+     return implementationAcpReport(await session.turn(envelope(input,candidate.H)),candidate.H);
+   }};
+ }
  if(!isAdditionalProgram(o.choice.tool))throw new Error('ai_selected_provider_not_supported_by_operation');
  const session=await ExtraCliSession.open(o.choice.tool,o.choice.executable,o.directory,o.system,o.executionKind==='fixture',false,undefined,o.workspace);
  try{
@@ -85,23 +101,20 @@ export async function openImplementationAcp(o:{choice:AIRuntimeChoice;workspace:
    sessionId:session.session.sessionId as string,exercisedTools:[] as string[],
    close:()=>session.close(),
    async turn(input:string,candidate:Candidate){
-     const envelope=JSON.stringify({
-       rolePolicy:{source:'adopted_workflow',text:o.system},
-       taskAndEvidence:JSON.parse(input),
-       executionBinding:{role:'implementer',operation:hash(o.operation),inputManifestSha256:o.inputManifestSha256},
-       responseInstruction:'Return one JSON object matching responseSchema, with the exact candidateH, one decision, and the complete report.',
-       responseSchema:implementationAcpSchema(candidate.H)
-     });
-     const result=await session.prompt(envelope,o.timeoutMs,o.beforeSendSync,o.beforeTurn,o.dispatchGate,o.checkRunning);
+     const result=await session.prompt(envelope(input,candidate.H),o.timeoutMs,o.beforeSendSync,o.beforeTurn,o.dispatchGate,o.checkRunning);
      return implementationAcpReport(result.final,candidate.H);
    }
  };
 }
-export async function readImplementationAcp(request:Row,plan:Row,manifest:Row,directory:string){
- const choice=nativeAcpChoice(request,plan,manifest);
- if(!choice||!isAdditionalProgram(choice.tool))return null;
+export async function readExternalImplementation(request:Row,plan:Row,manifest:Row,directory:string){
+ const choice=externalImplementationChoice(request,plan,manifest);
+ if(!choice)return null;
  if(request.nativeExecution!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
- const capture=await readNativeAcpTurn(directory,plan.workspace,choice.tool,choice.executable,modelChoice(choice));
+ const selected=modelChoice(choice);
+ const capture=choice.tool==='claude'?await readNativeClaudeProject({directory,workspace:plan.workspace,
+   executable:choice.executable,choice:selected,resolvedModel:choice.resolvedModel,schema:implementationOutputSchema(plan.candidate.H)}):
+   isAdditionalProgram(choice.tool)?await readNativeAcpTurn(directory,plan.workspace,choice.tool,choice.executable,selected):null;
+ if(!capture)throw new Error('ai_selected_provider_not_supported_by_operation');
  const envelope=JSON.parse(capture.input),logicalInput=nativeImplementationInput(envelope,request,plan,manifest);
  const {inputManifestSha256,...original}=manifest;
  if(canonical(original.request)!==canonical(request)||hash(canonical(original))!==inputManifestSha256||
@@ -111,7 +124,7 @@ export async function readImplementationAcp(request:Row,plan:Row,manifest:Row,di
  return {...capture,logicalInput,report:implementationAcpReport(capture.final,plan.candidate.H)};
 }
 export async function readImplementationCapture(request:Row,plan:Row,manifest:Row,directory:string,operation:string){
- const native=await readImplementationAcp(request,plan,manifest,directory);
+ const native=await readExternalImplementation(request,plan,manifest,directory);
  if(!native)return readRepairSession(directory);
  if(operation!==join(request.workspaceRequest.executionRoot,'operation'))throw new Error('implementation_native_input_changed');
  return {binding:{role:'implementer',run:operation,sessionId:native.sessionId,inputManifestSha256:manifest.inputManifestSha256},
@@ -120,9 +133,9 @@ export async function readImplementationCapture(request:Row,plan:Row,manifest:Ro
 /** Frozen settings are proved against original wire replies, never today's UI. */
 export async function verifyImplementationModel(request:Row,plan:Row,manifest:Row,directory:string,unsent=false){
  const choice=implementationChoice(request,plan,manifest),tools=request.nativeExecution?[]:implementationTools(request,plan,manifest);
- if(nativeAcpChoice(request,plan,manifest)){
+ if(externalImplementationChoice(request,plan,manifest)){
    if(unsent)throw new Error('implementation_native_acp_first_input_unverified');
-   await readImplementationAcp(request,plan,manifest,directory);
+   await readExternalImplementation(request,plan,manifest,directory);
    return tools;
  }
  const read=async(name:string)=>JSON.parse((await regular(join(directory,name),16*1024*1024)).toString()),frames=async(name:string)=>(await regular(join(directory,name),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x));

@@ -1,5 +1,5 @@
 import {implementationEditProfile,type EditProfile} from './repair-edits.js';
-import {implementationChoice,implementationProjectFileToolsVersion,openImplementationAcp,readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
+import {implementationChoice,implementationProjectFileToolsVersion,openExternalImplementation,readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {selectedProviderOptions} from './ai-settings.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import {assertFirstSendFilesSync,checkFirstSendFiles,forgetEndedFirstSendReplacements,recordEndedFirstSendReplacement,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
@@ -126,7 +126,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   if(baseline&&!baseline.executionHealthy)throw new Error('implementation_baseline_environment_failed');
   await external.refresh();external.unsent();await originalPreparation();
   const lease=await acquireWorkspace(plan.workspace,operation,false,grant);
-  let session:BoundedCodexSession|Awaited<ReturnType<typeof openImplementationAcp>>|undefined;
+  let session:BoundedCodexSession|Awaited<ReturnType<typeof openExternalImplementation>>|undefined;
   let projectValidationCallId:string|undefined,failedReplacement=false;
   const testGate={refresh:()=>external.refresh(),start:(effect:()=>void)=>external.check(effect),expectedImage:external.testImage};
   const gate=new RepairTools(plan.workspace,operation,grant,lease,plan.nodeExecutable,structuredClone(initial),plan.candidate.H,
@@ -146,8 +146,8 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     const dispatchGate=<T>(send:()=>T)=>dispatchImplementation(external,send,()=>{verifyFirstSend();external.beforeFirstInput?.();checkWriteHandoff();});
     if(selectedAI&&selectedAI.tool!=='codex'){
       if(native!=='inherit'||firstSend)throw new Error('ai_provider_native_restriction_unsupported');
-      session=await openImplementationAcp({choice:selectedAI,workspace:plan.workspace,directory:nativeDirectory,
-        system:prompt.system,operation,inputManifestSha256,executionKind:plan.executionKind??'native_capture',
+      session=await openExternalImplementation({choice:selectedAI,workspace:plan.workspace,directory:nativeDirectory,
+        system:prompt.system,operation,inputManifestSha256,candidateH:plan.candidate.H,executionKind:plan.executionKind??'native_capture',
         timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),beforeTurn,beforeSendSync:beforeSend,
         dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
     }else session=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),...(native==='inherit'?{}:{restriction:native})}} :
@@ -268,7 +268,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
  const record=requireValidationFailure(proof),plan=proof.plan as RepairPlan,operation=record.operationRoot,directory=join(operation,'validation-correction');
  const native=request.nativeExecution;
  if(!validValidationCorrectionDirectory(operation,reference.nativeDirectory))throw new Error('implementation_validation_binding_changed');
- let session:BoundedCodexSession|Awaited<ReturnType<typeof openImplementationAcp>>|undefined,sessionId:string,dispatched=false,dispatchRegistered=false,launchAttempted=false,turnEntered=false;
+ let session:BoundedCodexSession|Awaited<ReturnType<typeof openExternalImplementation>>|undefined,sessionId:string,dispatched=false,dispatchRegistered=false,launchAttempted=false,turnEntered=false;
  try{
   const grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
   const projectFiles=plan.project?.projectFiles===true,projectFileToolsVersion=projectFiles?implementationProjectFileToolsVersion(request,proof.manifest):undefined;
@@ -302,8 +302,9 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   if(choice&&choice.tool!=='codex'){
     if(native!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
     launchAttempted=true;
-    session=await openImplementationAcp({choice,workspace:plan.workspace,directory:reference.nativeDirectory,
+    session=await openExternalImplementation({choice,workspace:plan.workspace,directory:reference.nativeDirectory,
       system:proof.manifest.prompt.system,operation,inputManifestSha256:proof.manifest.inputManifestSha256,
+      candidateH:plan.candidate.H,
       executionKind:plan.executionKind??'native_capture',timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),
       beforeTurn,beforeSendSync:()=>external.check(),
       dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});

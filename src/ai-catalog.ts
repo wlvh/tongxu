@@ -1,5 +1,6 @@
 import {additionalPrograms,isAdditionalProgram,aiPrograms,type AIProgram} from './ai-programs.js';
 import {probeAdditionalProgram} from './additional-cli.js';
+import {nativeClaudeProjectIdentity} from './live-claude-project.js';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {access,mkdir,readdir,readFile} from 'node:fs/promises';
@@ -69,7 +70,12 @@ export async function inspectAIProvider(tool:AIProgram,path:string,directory:str
       result.authentication=auth?.loggedIn&&auth.authMethod==='claude.ai'&&auth.apiProvider==='firstParty'?'subscription':auth?.loggedIn?'other':auth?.loggedIn===false?'not_logged_in':'unknown';
       const metadata=(identity.capabilities as any).initialization??await claudeMetadata(identity.realpath,process.env);result.models=parseAIModels('claude',metadata.models);
       save(join(directory,'catalog-metadata.json'),{reportedVersion:metadata.reportedVersion,rawResponseSha256:metadata.rawResponseSha256,models:metadata.models,rawOutput:metadata.rawOutput,userMessagesSent:0});
-      result.capabilities={readonlyMessages:true,scopedTools:false,ownedControl:false,controlledReports:false,impactReports:true,receptionReports:true};
+      const native=join(directory,'native-project-account');await mkdir(native,{mode:0o700});
+      const nativeProject=await nativeClaudeProjectIdentity(path,native,native).then(()=>true,error=>{
+        save(join(native,'observation-problem.json'),{reason:error instanceof Error?error.message:'claude_native_project_interface_unavailable',newModelInputs:0});
+        return false;
+      });
+      result.capabilities={readonlyMessages:true,scopedTools:false,nativeProject,ownedControl:false,controlledReports:false,impactReports:true,receptionReports:true};
     }
     result.available=result.models.length>0&&result.authentication==='subscription';result.reason=result.available?null:result.authentication!=='subscription'?'ai_subscription_not_confirmed':'ai_model_catalog_empty';
   }catch(e){result.reason=e instanceof Error&&/^[a-z0-9_]+$/.test(e.message)?e.message:'ai_probe_unavailable';}

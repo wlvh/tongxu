@@ -38,6 +38,7 @@ import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-na
 import {kimiOriginalProviderFailure,parseAcpPrompt} from '../../src/additional-cli.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
+import {openNativeClaudeProject,readNativeClaudeProject} from '../../src/live-claude-project.js';
 
 const scope=(id=1)=>({account:{id:7},repository:{id,nodeId:'R_'+id,fullName:'fixture/project-'+id}});
 test('a cyber policy result requires the failed terminal of its original turn',()=>{
@@ -901,7 +902,7 @@ test('native implementer setting holds the selected provider and model independe
  assert.equal(selected.roles.implementer!.tool,'kimi');
  const request={implementationAI:frozen,adoptedScope:{source:'https://github.com/fixture/project-1/issues/9#issuecomment-101'},issue:{number:74}},plan={implementationAI:frozen};withAIPreferences(settings.snapshot(scope()),()=>assert.equal(implementationChoice(request,plan,{implementationAI:frozen})!.model,'model-a'));
  withAIPreferences(settings.snapshot(scope()),()=>assert.throws(()=>captureImplementationAI('fixture/another-project'),/outside_project/));
- assert.throws(()=>parseImplementationAI({...frozen,roles:{implementer:{...frozen.roles.implementer!,tool:'claude'}}}),/ai_role_tools_not_supported/);
+ assert.equal(parseImplementationAI({...frozen,roles:{implementer:{...frozen.roles.implementer!,tool:'claude'}}}).roles.implementer?.tool,'claude');
  assert.throws(()=>implementationChoice(request,{implementationAI:settings.snapshot(scope())}),/original_model_changed/);
  assert.equal(implementationChoice({},{}),undefined);
 });
@@ -928,6 +929,53 @@ test('OpenCode native login is not a subscription authorization and submits zero
  const input=await readFile(join(directory,'native','stdin.ndjson'),'utf8');
  assert.doesNotMatch(input,/"method":"session\/prompt"/);
  assert.equal((await f.calls()).length,0);
+});
+test('Claude native project execution captures the selected account and original structured output',async t=>{
+ const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-native-claude-project-')));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const executable=join(root,'claude.mjs'),workspace=join(root,'workspace'),directory=join(root,'native');
+ await mkdir(workspace,{mode:0o700});
+ await writeFile(join(workspace,'AGENTS.md'),'Read the local instructions before editing.');
+ const source=`#!${process.execPath}
+import {createInterface} from 'node:readline';
+import {readFileSync,writeFileSync} from 'node:fs';
+if(process.argv.includes('--version')){console.log('2.1.331 (Claude Code)');process.exit(0);}
+if(process.argv.includes('--help')){console.log('--input-format --output-format --replay-user-messages --session-id --json-schema');process.exit(0);}
+if(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}
+if(['--safe-mode','--tools','--setting-sources','--strict-mcp-config','--permission-mode'].some(flag=>process.argv.includes(flag)))throw Error('unexpected_permission_override');
+const id=process.argv[process.argv.indexOf('--session-id')+1],send=frame=>console.log(JSON.stringify(frame));
+for await(const line of createInterface({input:process.stdin})){
+ const m=JSON.parse(line);
+ if(m.type==='control_request'){
+  send({type:'control_response',response:{request_id:m.request_id,subtype:'success',
+    response:{claude_code_version:'2.1.331',current_permission_mode:'default',session_state:'idle',
+      account:{apiProvider:'firstParty',tokenSource:'none'},models:[{value:'fixture-model'}]}}});
+  continue;
+ }
+ if(m.session_id!==id||!readFileSync('AGENTS.md','utf8').startsWith('Read the local'))throw Error('wrong_native_project');
+ send({type:'user',session_id:id,uuid:m.uuid,message:m.message});
+ send({type:'system',subtype:'init',session_id:id,model:'fixture-model',apiKeySource:'none',
+   permissionMode:'default',tools:['Read','Edit','Bash'],mcp_servers:[]});
+ writeFileSync('change.txt','Edited by the native protocol fixture');
+ send({type:'result',session_id:id,subtype:'success',is_error:false,terminal_reason:'completed',stop_reason:'end_turn',
+   user_message_uuid:m.uuid,user_message_uuids:[m.uuid],queued_turn_count:0,structured_output:{report:'Native fixture complete'}});
+ send({type:'command_lifecycle',session_id:id,command_uuid:m.uuid,state:'completed'});
+}
+`;
+ await writeFile(executable,source,{mode:0o700});
+ const bound={directory,workspace,executable,choice:{model:'fixture-model',effort:null},
+   resolvedModel:null,schema:{type:'object',properties:{report:{type:'string'}}}};
+ let dispatches=0;
+ const session=await openNativeClaudeProject({...bound,timeoutMs:3000,beforeTurn:async()=>{},beforeSendSync:()=>{},
+   checkRunning:()=>{},dispatchGate:effect=>{dispatches++;return effect();}});
+ try{assert.equal(await session.turn('Fixture input'),JSON.stringify({report:'Native fixture complete'}));}
+ finally{await session.close();}
+ const result=await readNativeClaudeProject(bound);
+ assert.equal(result.input,'Fixture input');
+ assert.equal(result.provider,'Anthropic');
+ assert.equal(result.billingRoute,'claude_subscription');
+ assert.equal(dispatches,1);
+ assert.equal(await readFile(join(workspace,'change.txt'),'utf8'),'Edited by the native protocol fixture');
 });
 test('Kimi ACP empty terminal can be tied to the original native provider failure',()=>{
  const input='Preserve the actual input',promptId='original-prompt',agentId='main',turnId=0;
