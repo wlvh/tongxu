@@ -1,6 +1,6 @@
 import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {verifyImplementationEdits} from './implementation-edits.js';
-import {readImplementationNativeRuntime,verifyImplementationModel} from './implementation-ai.js';
+import {readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel} from './implementation-ai.js';
 import {readEndedHostReport,isEndedHostFailure} from './implementation-readonly-failure.js';
 import {assertFirstInputHistory} from './implementation-first-send.js';
 import {validationResultCapture,readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
@@ -12,7 +12,6 @@ import {hash} from './snapshot.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import {messageId} from './message-contract.js';
 import {regular,tree,treeHash,orderedProjectTree,projectFilePath,projectWorkspaceFileLimit,projectWorkspaceTreeLimit,type Tree} from './repair-workspace.js';
-import {readRepairSession} from './repair-native.js';
 import {observeTaskWorkspace,taskGitReadSync,type TaskObservation} from './task-source.js';
 import type {DevelopmentTask} from './task-contract.js';
 import type {ImplementationRequest} from './issue-implementation.js';
@@ -64,10 +63,12 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   throw new Error('implementation_validation_capture_changed');
  if(isEndedHostFailure(state.result.failureKind))return readEndedHostReport(state);
  if(state.result.completeCapture){
-  const root=state.plan.operationRoot,native=await validationResultCapture(state),capture=await readRepairSession(native);
+  const root=state.plan.operationRoot,native=await validationResultCapture(state);
   const manifest=JSON.parse((await regular(join(root,'input-manifest.json'))).toString()),{inputManifestSha256,...original}=manifest;
-  const plan=JSON.parse((await regular(state.plan.path)).toString());await verifyImplementationModel(state.plan.request,plan,manifest,native);await verifyImplementationEdits(state,plan,manifest,native);
-  if(state.plan.request.nativeExecution&&canonical(state.result.nativeRuntime)!==canonical(await readImplementationNativeRuntime(native,state.plan.request.nativeExecution)))
+  const plan=JSON.parse((await regular(state.plan.path)).toString());
+  const capture=await readImplementationCapture(state.plan.request,plan,manifest,native,root);
+  await verifyImplementationModel(state.plan.request,plan,manifest,native);await verifyImplementationEdits(state,plan,manifest,native);
+  if(state.plan.request.nativeExecution&&canonical(state.result.nativeRuntime)!==canonical(await readImplementationNativeRuntime(native,state.plan.request.nativeExecution,state.plan.request,plan,manifest)))
    throw new Error('implementation_native_execution_changed');
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');
   if((covered||state.result.status==='completed')&&manifest.request.workspaceRequest.projectFiles){
@@ -163,8 +164,9 @@ export async function readImplementationOwnerProof(snapshot:ImplementationOwnerS
  const current=await tree(definition.workspace,true,!!r.nativeExecution),expected=result.status==='completed'?result.treeSha256:treeHash(JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString()));
  if(treeHash(current)!==expected)throw new Error('owner_feedback_source_no_longer_current');
  const native=await validationResultCapture(s),names=['completed.json','binding.json','reconciled-tools.json','expected-requests.json','exit.json','stdout.ndjson','stdin.ndjson','stderr.txt','capture-status.json','capture-failure.json','native-tool-transports.json'];
+ if(r.nativeExecution)names.push('launch.json','process.json','executable.json','native-project.json','profile.json','profile-observed.json','session.json','selection.json','prompt-boundaries.ndjson');
  if(s.firstInputContinuation||s.validationCorrection)names.push('inputs.json','thread.json','executable.json','effective-config.json','launch.json','process.json');
- const files:FileRef[]=[];for(const name of names){const path=join(native,name);try{files.push({path,sha256:hash(await regular(path,32*1024*1024))});}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;files.push({path,sha256:null});}}
+ const files:FileRef[]=[];for(const name of new Set(names)){const path=join(native,name);try{files.push({path,sha256:hash(await regular(path,32*1024*1024))});}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;files.push({path,sha256:null});}}
  for(const name of ['input-manifest.json','initial-tree.json']){const path=join(s.plan.operationRoot,name);files.push({path,sha256:hash(await regular(path,20*1024*1024))});}
  for(const [name,sha256] of Object.entries(s.firstInputContinuation?.proof.files??{}) as Array<[string,string]>)files.push({path:join(r.workspaceRequest.executionRoot,name),sha256});
  for(const [path,sha256] of Object.entries(s.validationFailure?.files??{}) as Array<[string,string]>)files.push({path,sha256});

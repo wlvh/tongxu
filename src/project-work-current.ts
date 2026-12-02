@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {exactKeys} from './authority-contract.js';
 import {hash,privateDirectory} from './snapshot.js';
-import {regular,exists,processState,treeHash} from './repair-workspace.js';
+import {regular,exists,processState,treeHash,git,ownedProcessGroupEnded} from './repair-workspace.js';
 import {assertFixedWorkspaceSnapshot} from './implementation-validation.js';
 import {assertRejectedEditInventory,rejectedEditKind} from './implementation-rejected-edit.js';
 import {assertRetainedReadonlyTests,isRestartableHostFailure} from './implementation-readonly-failure.js';
@@ -16,6 +16,10 @@ import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import type {DockerConfig} from './docker-sandbox.js';
 import {DatabaseSync} from 'node:sqlite';
 import type {RepairConfig} from './repair.js';
+import type {AIRuntimeChoice} from './ai-settings.js';
+import {ExtraCliSession} from './additional-cli.js';
+import {isAdditionalProgram} from './ai-programs.js';
+import {modelChoice} from './ai-execution.js';
 export type CurrentCheckRef={path:string;sha256:string};
 type Row=Record<string,any>;
 const read=(path:string)=>{const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path)throw new Error('project_work_current_check_changed');return readFileSync(path);};
@@ -58,7 +62,27 @@ export function boundedConfigWarning(notification:Row){
   (!stamped||Number.isSafeInteger(notification.emittedAtMs)&&notification.emittedAtMs>=0)&&
   exactKeys(params,['summary','details'])&&boundedText(params.summary)&&(params.details===null||boundedText(params.details));
 }
-function metadata(directory:string,live=true){
+function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
+ if(choice&&isAdditionalProgram(choice.tool)){
+  const native=join(directory,'native'),json=(name:string)=>JSON.parse(read(join(native,name)).toString());
+  const identity=json('executable.json'),launch=json('launch.json'),profile=json('profile.json'),process=json('process.json');
+  const sent=frames(join(native,'stdin.ndjson')),received=frames(join(native,'stdout.ndjson')),status=json('capture-status.json'),exit=json('exit.json');
+  const methods=['initialize','session/new','session/set_model','session/set_config_option','session/close'];
+  const selection=json('selection.json');
+  if(identity.path!==choice.executable||!capturedExternalExecutable(identity.externalSelection,choice.executable)||
+     canonical(launch.executableSelection)!==canonical(identity.externalSelection)||launch.cwd!==join(directory,'workspace')||
+     profile.tool!==choice.tool||!['subscription','existing_account'].includes(profile.auth)||canonical(profile.files)!=='{}'||
+     canonical(selection.requested)!==canonical(modelChoice(choice))||!selection.modelSelectionAcknowledged||
+     sent.some(s=>!methods.includes(s.method))||sent[0]?.method!=='initialize'||sent[1]?.method!=='session/new'||
+     !sent.some(s=>['session/set_model','session/set_config_option'].includes(s.method))||
+     !sent.every(s=>received.filter(r=>!r.method&&r.id===s.id&&!r.error).length===1)||
+     exit.code!==0||exit.signal!==null||!ownedProcessGroupEnded(process.pid)||!Number.isFinite(Date.parse(exit.at))||
+     status.status!=='complete'||status.failure!==null)
+    throw new Error('project_work_billing_metadata_invalid');
+  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(read(join(native,name)))!==status.files?.[name])throw new Error('project_work_current_check_changed');
+  if(live)assertExternalExecutable(identity.externalSelection);
+  return {observedAt:exit.at as string,identity};
+ }
  const sent=frames(join(directory,'stdin.ndjson')),received=frames(join(directory,'stdout.ndjson')),methods=['initialize','initialized','account/read','config/read','account/rateLimits/read'];
  if(canonical(sent.map(x=>x.method))!==canonical(methods))throw new Error('project_work_billing_metadata_invalid');
  const replies=sent.filter(x=>x.id!==undefined).map(s=>{const r=received.filter(x=>x.id===s.id&&!x.method);if(r.length!==1||r[0].error||!r[0].result)throw new Error('project_work_billing_metadata_invalid');return r[0].result;});
@@ -77,10 +101,25 @@ export async function assertCurrentAttemptEnded(directory:string,verification:Do
   if(!await exists(join(native,'process.json'))||processState(JSON.parse((await regular(join(native,'process.json'))).toString()).pid)!=='ended')throw new Error('project_work_current_check_incomplete');
   const methods=frames(join(native,'stdin.ndjson')).map(x=>x.method);if(methods.some(x=>!['initialize','initialized','account/read','config/read','account/rateLimits/read'].includes(x)))throw new Error('project_work_current_check_incomplete');
  }
+ const acp=join(native,'native');
+ if(await exists(join(acp,'launch.json'))){
+  if(!await exists(join(acp,'process.json'))||!ownedProcessGroupEnded(JSON.parse((await regular(join(acp,'process.json'))).toString()).pid)||
+     frames(join(acp,'stdin.ndjson')).some(x=>x.method==='session/prompt'))
+    throw new Error('project_work_current_check_incomplete');
+ }
  if(await exists(join(directory,'environment')))await assertWorkEnvironmentEnded(join(directory,'environment'),verification);
 }
 /** Official metadata only. No thread, prompt, turn or project execution. */
-export async function captureWorkBilling(config:RepairConfig,directory:string,check:()=>void){
+export async function captureWorkBilling(config:RepairConfig,directory:string,check:()=>void,choice?:AIRuntimeChoice){
+ if(choice&&isAdditionalProgram(choice.tool)){
+  if(await exists(directory)){const prior=metadata(directory,true,choice);check();return prior;}
+  await privateDirectory(directory,true);
+  const cwd=join(directory,'workspace');
+  await mkdir(cwd,{mode:0o700});await git(cwd,['init','--quiet']);check();
+  const session=await ExtraCliSession.open(choice.tool,choice.executable,join(directory,'native'),'',config.executionKind==='fixture',false,check,cwd);
+  try{await session.select(modelChoice(choice));}finally{await session.close();}
+  check();return metadata(directory,true,choice);
+ }
  for(const key of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])if(process.env[key])throw new Error('api_billing_override_present');
  if(await exists(directory)){const prior=metadata(directory);if(prior.identity.path!==config.codexExecutable)throw new Error('project_work_billing_metadata_invalid');check();return prior;}
  await privateDirectory(directory,true);const identity=await executable(config.codexExecutable,{tool:'codex',methods:['initialize','account/read','config/read','account/rateLimits/read']},config.executionKind??'native_capture');
@@ -108,6 +147,6 @@ export function assertWorkCurrent(ref:CurrentCheckRef,binding?:Row,historical=fa
  for(const [path,sha] of Object.entries(value.files) as Array<[string,string]>)if(hash(read(path))!==sha)throw new Error('project_work_current_check_changed');
  if(value.binding.queueDirectory&&existsSync(join(value.binding.queueDirectory,'queue.sqlite'))){const q=new DatabaseSync(join(value.binding.queueDirectory,'queue.sqlite'),{readOnly:true});try{if(q.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');}finally{q.close();}}
  predecessor(value);
- const observed=metadata(value.binding.metadataDirectory,!historical);if(observed.observedAt!==value.observedAt)throw new Error('project_work_billing_metadata_invalid');
+ const observed=metadata(value.binding.metadataDirectory,!historical,value.binding.implementationAI?.roles.implementer);if(observed.observedAt!==value.observedAt)throw new Error('project_work_billing_metadata_invalid');
  return value as Row;
 }

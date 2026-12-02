@@ -34,6 +34,7 @@ import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal} from '../../src/repair-native.js';
+import {parseAcpPrompt} from '../../src/additional-cli.js';
 
 const scope=(id=1)=>({account:{id:7},repository:{id,nodeId:'R_'+id,fullName:'fixture/project-'+id}});
 test('a cyber policy result requires the failed terminal of its original turn',()=>{
@@ -849,20 +850,34 @@ test('new default requests leave model and effort to the program; resuming deriv
   assert.deepEqual(codexTurnChoice(recordedCodexTurnChoice(thread,{effort:'high'})),{model:'original-model',effort:'high'});
 });
 
-test('implementer is a distinct Codex setting; frozen project selection does not impose an Owner Issue number',async t=>{
+test('native implementer setting holds the selected provider and model independently from the task owner',async t=>{
  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-implementer-setting-')));t.after(()=>rm(root,{recursive:true,force:true}));
- const codex=join(root,'codex'),claude=join(root,'claude');for(const file of [codex,claude])await writeFile(file,'#!/bin/sh\nexit 0\n',{mode:0o700});
- const probe=async(tool:AIProgram,path:string,directory:string):Promise<AIProvider>=>({id:path===codex?'codex':path===claude?'claude':hash(path),tool,path,version:'fixture',available:[codex,claude].includes(path),reason:null,authentication:'subscription',models:['model-a','model-b'].map(id=>({id,resolvedId:null,name:id,description:'fixture',efforts:['max'],defaultEffort:'max',isDefault:false})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:true,ownedControl:true},evidence:directory});
- const settings=await AISettings.open({root:join(root,'settings'),configured:[{tool:'codex',path:codex},{tool:'claude',path:claude}],disabledMcpServers:[]},probe);t.after(()=>settings.close());await settings.scan(scope());
+ const configured=(['codex','claude','kimi'] as const).map(tool=>({tool,path:join(root,tool)}));
+ for(const {path} of configured)await writeFile(path,'#!/bin/sh\nexit 0\n',{mode:0o700});
+ const probe=async(tool:AIProgram,path:string,directory:string):Promise<AIProvider>=>({id:configured.find(entry=>entry.path===path)?.tool??hash(path),tool,path,version:'fixture',available:configured.some(entry=>entry.path===path),reason:null,authentication:'subscription',models:['model-a','model-b'].map(id=>({id,resolvedId:null,name:id,description:'fixture',efforts:['max'],defaultEffort:'max',isDefault:false})),observedAt:new Date().toISOString(),capabilities:{readonlyMessages:true,scopedTools:tool==='codex',nativeProject:tool==='kimi',ownedControl:true},evidence:directory});
+ const settings=await AISettings.open({root:join(root,'settings'),configured,disabledMcpServers:[]},probe);t.after(()=>settings.close());await settings.scan(scope());
  await settings.change(scope(),{revision:0,role:'issue_owner',choice:{providerId:'codex',model:'model-b',effort:'max'}});withAIPreferences(settings.snapshot(scope()),()=>assert.equal(captureImplementationAI(scope().repository.fullName),undefined));
- await assert.rejects(settings.change(scope(),{revision:1,role:'implementer',choice:{providerId:'claude',model:'model-a',effort:'max'}}),/implementer_codex/);
+ await assert.rejects(settings.change(scope(),{revision:1,role:'implementer',choice:{providerId:'claude',model:'model-a',effort:'max'}}),/ai_role_tools_not_supported/);
  await settings.change(scope(),{revision:1,role:'implementer',choice:{providerId:'codex',model:'model-a',effort:'max'}});const frozen=withAIPreferences(settings.snapshot(scope()),()=>captureImplementationAI(scope().repository.fullName))!;
- await settings.change(scope(),{revision:2,role:'implementer',choice:{providerId:'codex',model:'model-b',effort:'max'}});
+ await settings.change(scope(),{revision:2,role:'implementer',choice:{providerId:'kimi',model:'model-b',effort:'max'}});
+ const selected=withAIPreferences(settings.snapshot(scope()),()=>captureImplementationAI(scope().repository.fullName))!;
+ assert.equal(selected.roles.implementer!.tool,'kimi');
  const request={implementationAI:frozen,adoptedScope:{source:'https://github.com/fixture/project-1/issues/9#issuecomment-101'},issue:{number:74}},plan={implementationAI:frozen};withAIPreferences(settings.snapshot(scope()),()=>assert.equal(implementationChoice(request,plan,{implementationAI:frozen})!.model,'model-a'));
  withAIPreferences(settings.snapshot(scope()),()=>assert.throws(()=>captureImplementationAI('fixture/another-project'),/outside_project/));
- assert.throws(()=>parseImplementationAI({...frozen,roles:{implementer:{...frozen.roles.implementer!,tool:'claude'}}}),/implementer_codex/);
+ assert.throws(()=>parseImplementationAI({...frozen,roles:{implementer:{...frozen.roles.implementer!,tool:'claude'}}}),/ai_role_tools_not_supported/);
  assert.throws(()=>implementationChoice(request,{implementationAI:settings.snapshot(scope())}),/original_model_changed/);
  assert.equal(implementationChoice({},{}),undefined);
+});
+test('ACP native results retain same-session tool activity and distinguish explicit refusal',()=>{
+ const sessionId='selected-session';
+ const update=(sessionUpdate:string,properties={})=>({method:'session/update',
+   params:{sessionId,update:{sessionUpdate,...properties}}});
+ const events=[update('tool_call',{toolCallId:'read-source'}),update('tool_call_update',{toolCallId:'read-source',status:'completed'}),
+   update('agent_message_chunk',{content:{type:'text',text:'Complete result'}})];
+ assert.equal(parseAcpPrompt(events,sessionId,{stopReason:'end_turn'},undefined,true),'Complete result');
+ assert.throws(()=>parseAcpPrompt(events,sessionId,{stopReason:'end_turn'}),/external_cli_tool_boundary_failed/);
+ assert.throws(()=>parseAcpPrompt(events,'other',{stopReason:'end_turn'},undefined,true),/external_cli_wrong_session/);
+ assert.throws(()=>parseAcpPrompt(events,sessionId,{stopReason:'refusal'},undefined,true),/native_model_refused/);
 });
 
 test('formal peer has a project-scoped override, explicit revert and an independent impact prompt',async t=>{

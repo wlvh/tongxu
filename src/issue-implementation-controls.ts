@@ -6,13 +6,13 @@ import type {ReviewedSupplement,SupplementReviewInput} from './project-supplemen
 import {retainedProjectAdditions} from './implementation-edits.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {readEndedReadonlyImplementationFailure,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
-import {captureImplementationAI,parseImplementationAI,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
+import {captureImplementationAI,parseImplementationAI,readImplementationAcp,readImplementationCapture,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidation} from './project-work-preparation.js';
 import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
 import {workValidationDefinition,definitionConsentContents,definitionScopeAllows} from './work-validation-definition.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
-import {readRepairSession,readCodexCyberRefusal} from './repair-native.js';
+import {readCodexCyberRefusal} from './repair-native.js';
 import {currentAIPreferences} from './ai-settings.js';
 import {historicalWorkOriginals} from './formal-project-work-tests.js';
 import {mkdir,readdir,stat,writeFile} from 'node:fs/promises';
@@ -1376,13 +1376,14 @@ export class IssueImplementationControls{
         const failure=!report&&state.validationFailure?await readRecordedValidationFailure(state):null;
         const native=failure?.nativeDirectory??await validationResultCapture(report?state:
           {...state,result:state.firstInputContinuation?{firstInputContinuation:state.firstInputContinuation}:null});
-        const capture=await readRepairSession(native);
-        const sent=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line)).filter(message=>message.method==='turn/start');
-        const input=sent.length===1?JSON.parse(sent[0].params.input[0].text):null;
+        const plan=JSON.parse((await regular(state.plan.path)).toString()),manifest=JSON.parse((await regular(join(state.plan.operationRoot,'input-manifest.json'))).toString());
+        const capture=await readImplementationCapture(request,plan,manifest,native,state.plan.operationRoot);
+        const acp=await readImplementationAcp(request,plan,manifest,native);
+        const sent=acp?[]:(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line)).filter(message=>message.method==='turn/start');
+        const input=acp?JSON.parse(acp.input):sent.length===1?JSON.parse(sent[0].params.input[0].text):null;
         const {workflowPrompt:_,...expected}=request;
         if(!input||capture.binding.run!==state.plan.operationRoot)throw new Error('project_supplement_original_delivery_changed');
         if(request.nativeExecution){
-          const plan=JSON.parse((await regular(state.plan.path)).toString()),manifest=JSON.parse((await regular(join(state.plan.operationRoot,'input-manifest.json'))).toString());
           await verifyImplementationModel(request,plan,manifest,native);
           if(canonical(input.taskAndEvidence.continuationEvidence)!==canonical(continuation))throw new Error('project_supplement_original_delivery_changed');
         }else if(canonical(input.request)!==canonical(report?.validationCorrection?request:expected))throw new Error('project_supplement_original_delivery_changed');

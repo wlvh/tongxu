@@ -15,7 +15,7 @@ import {externalExecutableFamily,externalEntrypoint} from './external-executable
 
 const exec=promisify(execFile);
 export type AIModel={id:string;resolvedId:string|null;name:string;description:string;efforts:string[];defaultEffort:string|null;isDefault:boolean};
-export type AIProvider={id:string;tool:AIProgram;path:string;installed?:boolean;version:string|null;available:boolean;reason:string|null;authentication:'subscription'|'not_logged_in'|'other'|'unknown'|'existing_account';models:AIModel[];defaults?:{model:string|null;effort:string|null;source:'codex_config_read'|'acp_session'};observedAt:string;capabilities:{readonlyMessages:boolean;scopedTools:boolean;ownedControl:boolean;controlledReports?:boolean;impactReports?:boolean;receptionReports?:boolean};evidence:string};
+export type AIProvider={id:string;tool:AIProgram;path:string;installed?:boolean;version:string|null;available:boolean;reason:string|null;authentication:'subscription'|'not_logged_in'|'other'|'unknown'|'existing_account';models:AIModel[];defaults?:{model:string|null;effort:string|null;source:'codex_config_read'|'acp_session'};observedAt:string;capabilities:{readonlyMessages:boolean;scopedTools:boolean;ownedControl:boolean;nativeProject?:boolean;controlledReports?:boolean;impactReports?:boolean;receptionReports?:boolean};evidence:string};
 export type AIModelChoice={model:string;effort:string|null};
 export type AICatalogConfig={root:string;configured:Array<{tool:AIProgram;path:string}>};
 const word=(v:unknown):v is string=>typeof v==='string'&&v.length>0&&v.length<=256&&!v.startsWith('-')&&!/[\x00-\x20]/.test(v);
@@ -63,7 +63,7 @@ export async function inspectAIProvider(tool:AIProgram,path:string,directory:str
       result.defaults={model:word(config.config.model)?config.config.model:null,effort:word(config.config.model_reasoning_effort)?config.config.model_reasoning_effort:null,source:'codex_config_read'};
       const packageRoot=resolve(dirname(identity.realpath),'../../..'),host=join(packageRoot,'bin','codex-code-mode-host');let scopedTools=false;
       if(identity.realpath===join(packageRoot,'CodexCLI.app/Contents/MacOS/codex'))try{await access(host,constants.X_OK);scopedTools=true;}catch{}
-      result.capabilities={readonlyMessages:true,scopedTools,ownedControl:(identity.capabilities as any).optionalProfiles?.ownedControl===true,controlledReports:true,impactReports:false};
+      result.capabilities={readonlyMessages:true,scopedTools,nativeProject:true,ownedControl:(identity.capabilities as any).optionalProfiles?.ownedControl===true,controlledReports:true,impactReports:false};
     }else{
       const auth=await exec(identity.realpath,['auth','status','--json'],{timeout:15000,maxBuffer:256*1024,env:{...process.env,DISABLE_AUTOUPDATER:'1',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1'}}).then(r=>JSON.parse(r.stdout),()=>null);
       result.authentication=auth?.loggedIn&&auth.authMethod==='claude.ai'&&auth.apiProvider==='firstParty'?'subscription':auth?.loggedIn?'other':auth?.loggedIn===false?'not_logged_in':'unknown';

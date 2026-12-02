@@ -11,6 +11,7 @@ import {projectModelTestResult,projectTestPlan} from './project-repair.js';
 import {integrationOriginals,previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
 import {readReviewedSupplement,type SharedSupplementDecision,type SupplementReviewInput} from './project-supplement-review.js';
 import {currentAIChoice,selectedProviderOptions} from './ai-settings.js';
+import {programNames} from './ai-programs.js';
 import {assertWorkCurrent,assertCurrentAttemptEnded,captureWorkBilling,sealWorkCurrent} from './project-work-current.js';
 import {prepareWorkEnvironment,readWorkEnvironment} from './project-work-environment.js';
 import {projectValidationConstraint,readableValidationConstraint} from './work-validation-definition.js';
@@ -1658,9 +1659,10 @@ export class ProjectWork{
     if(!d.checking){const selected=captureImplementationAI(scope.repository.fullName);d=this.save(scope,{...d,checking:{directory:join(this.directory(d),'current-'+randomUUID()),...(selected?{implementationAI:selected}:{})}},'current_check_started','Explicit host recheck; no preparation model or historical timestamp changes');}
     const directory=d.checking!.directory,binding=this.currentBinding(d),path=join(directory,'check.json');await mkdir(directory,{recursive:true,mode:0o700});
     if(await exists(path)){const ref={path,sha256:hash(await regular(path))};assertWorkCurrent(ref,binding);return this.save(scope,{...d,currentCheck:ref,stage:'prepared',problem:null},'current_check_recovered','Read original complete current check; no new metadata or model input');}
-    const template=await this.executor(),config={...template,codexExecutable:selectedProviderOptions(d.checking?.implementationAI?.roles.implementer,'codex',template.codexExecutable).executable},billingDirectory=join(directory,'billing');
+    const template=await this.executor(),selection=d.checking?.implementationAI?.roles.implementer;
+    const config={...template,codexExecutable:selection?.tool==='codex'?selection.executable:template.codexExecutable},billingDirectory=join(directory,'billing');
     // A partial metadata capture is retained, never silently replaced.
-    const billing=await captureWorkBilling(config,billingDirectory,()=>this.currentGate(scope,d));
+    const billing=await captureWorkBilling(config,billingDirectory,()=>this.currentGate(scope,d),selection);
     const T=(await fixedGit(sourceFor(scope,d),['rev-parse',d.preparation!.H+'^{tree}'])).toString().trim(),environment=join(directory,'environment');
     const nodeSuite=d.preparation!.proposal?.validation.script===projectNodeTestScript;
     const observed=await exists(join(environment,'observation.json'))?await readWorkEnvironment(environment,d.preparation!.H,T):
@@ -1778,7 +1780,8 @@ export class ProjectWork{
     if(!verified.ready||this.requiresIssueReview(scope,d)&&verified.issueBodySha256!==d.issue.bodySha256)throw new Error('project_work_source_changed_prepare_again');
     const profile=workAuthorityProfile(this.config.owner,scope,d.issue.number);if(profile.executorId!==scope.account.id)throw new Error('project_work_owner_identity_not_configured');
     const current=d.currentCheck?assertWorkCurrent(d.currentCheck,this.currentBinding(d)):null,expiresAt=current?Date.parse(current.expiresAt):Date.parse(d.preparation.observedAt!)+Math.min(profile.maxGrantDurationMs,86400000);if(!Number.isFinite(expiresAt)||expiresAt<=Date.now())throw new Error('project_work_preparation_expired_recheck');
-    return {active:undefined,alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel:current.binding.implementationAI?['Codex',current.binding.implementationAI.roles.implementer.model,current.binding.implementationAI.roles.implementer.effort??'程序默认强度'].join(' / ')+'（本次核对已固定）':'Codex CLI 默认模型与强度（实际发送时回报）'}:{}),...(d.restart?{restartNotice:'原失败已结清，原改动和报告保留；从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。'}:{}),expiresAt:new Date(expiresAt).toISOString(),project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:verified.proposal.goal,originalGoal:d.goal,acceptance:verified.proposal.acceptance,allowedPaths:verified.proposal.allowedPaths,validation:verified.proposal.validation.description,readableDefinition:{script:verified.proposal.validation.script,sha256:hash(verified.proposal.validation.script),notice:'同意后，这份准确验收定义会只读提供给原工作实施者；定义和测试计划不可修改。'},identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
+    const implementer=current?.binding.implementationAI?.roles.implementer;
+    return {active:undefined,alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel:implementer?[programNames[implementer.tool as keyof typeof programNames],implementer.model,implementer.effort??'程序默认强度'].join(' / ')+'（本次核对已固定）':'Codex CLI 默认模型与强度（实际发送时回报）'}:{}),...(d.restart?{restartNotice:'原失败已结清，原改动和报告保留；从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。'}:{}),expiresAt:new Date(expiresAt).toISOString(),project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:verified.proposal.goal,originalGoal:d.goal,acceptance:verified.proposal.acceptance,allowedPaths:verified.proposal.allowedPaths,validation:verified.proposal.validation.description,readableDefinition:{script:verified.proposal.validation.script,sha256:hash(verified.proposal.validation.script),notice:'同意后，这份准确验收定义会只读提供给原工作实施者；定义和测试计划不可修改。'},identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
   }
   private registeredStartGrant(scope:ProjectChatScope,draft:ProjectWorkDraft){
     if(draft.restart){

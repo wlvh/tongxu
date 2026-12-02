@@ -90,6 +90,13 @@ export class LiveProcess {
       if (this.requestMode === 'native-project' && nativeInteractionRequest(m)) {
         save(join(this.directory, 'native-interaction-request.json'), m);
         this.fail('native_platform_input_or_approval_required');
+        if(this.acpPrompt!==undefined){
+          const pending=this.pending.get(this.acpPrompt);
+          if(pending){
+            clearTimeout(pending.timer);this.pending.delete(this.acpPrompt);
+            pending.reject(new Error(this.failure!));
+          }
+        }
         return;
       }
       if(this.protocol==='acp'&&m.method==='session/request_permission'){
@@ -187,7 +194,7 @@ export async function newStage(path: string) { await privateDirectory(path, true
 
 function nativeInteractionRequest(message: {method: string}) {
   return message.method.endsWith('/requestApproval') ||
-    ['item/tool/requestUserInput', 'mcpServer/elicitation/request'].includes(message.method);
+    ['item/tool/requestUserInput', 'mcpServer/elicitation/request','session/request_permission'].includes(message.method);
 }
 
 /** A recorded transport rejection is not erased by an otherwise valid final.

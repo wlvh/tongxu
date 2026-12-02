@@ -3,6 +3,8 @@
 const implementationProjects=new Map();
 const implementationReason=value=>({
   native_model_cyber_policy_refused:'模型因网络安全规则拒绝了原回合，可查看原始拒绝信息。',
+  native_model_refused:'原生模型拒绝了这次执行。原回合已保留。',
+  ai_provider_native_restriction_unsupported:'所选程序当前无法应用项目的显式沙箱设置。',
   native_platform_input_or_approval_required:'原生执行器在等待输入或批准。请查看原执行。',
   native_subscription_route_not_confirmed:'当前原生提供方的订阅路径尚未核实。',
   ordinary_usage_unavailable:'当前订阅的普通用量不可用。',
@@ -78,8 +80,10 @@ async function openImplementationReport(entry,request,expectedProject=implementa
     $('report-body').textContent=result.report?.report||(result.observationOnly?'尚无可核对的完整报告；以下是保留工作区的只读差异观察，不表示原执行已结束。':'本请求在发送前撤回，未产生模型报告。');
     if(result.nativeRuntime){
       const runtime=result.nativeRuntime;
-      $('report-body').textContent+='\n\n实际执行配置 '+runtime.provider+' / '+runtime.model+' · '+runtime.sandbox+
-        ' · '+(runtime.source==='native_configuration'?'沿用原生配置':'项目手动限制');
+      const routes={chatgpt_subscription:'ChatGPT 订阅',subscription:'现有订阅',existing_account:'现有账号'};
+      const details=[runtime.provider+' / '+runtime.model,runtime.effort,runtime.sandbox,
+        routes[runtime.billingRoute]??runtime.billingRoute,runtime.source==='native_configuration'?'沿用原生配置':'项目手动限制'];
+      $('report-body').textContent+='\n\n实际执行配置 '+details.filter(Boolean).join(' · ');
     }
     if(result.refusal){
       $('report-meta').textContent='模型因网络安全规则拒绝 · '+result.refusal.provider+' / '+result.refusal.model;

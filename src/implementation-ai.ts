@@ -6,16 +6,29 @@ import {join} from 'node:path';
 import {modelChoice,codexThreadChoice,codexTurnChoice,capturedCodexModels,checkCodexSelected} from './ai-execution.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {codexSubscriptionProvider} from './live-codex.js';
+import {ExtraCliSession,readNativeAcpTurn} from './additional-cli.js';
+import {isAdditionalProgram} from './ai-programs.js';
+import type {AIRuntimeChoice} from './ai-settings.js';
+import type {Candidate} from './live-codex.js';
+import {readRepairSession} from './repair-native.js';
+import {hash} from './snapshot.js';
 type Row=Record<string,any>;
 export type ImplementationAI=AIPreferenceSnapshot;
-export async function readImplementationNativeRuntime(directory:string,requested:string){
+export async function readImplementationNativeRuntime(directory:string,requested:string,request?:Row,plan?:Row,manifest?:Row){
+ if(request&&plan&&manifest){
+   const capture=await readImplementationAcp(request,plan,manifest,directory);
+   if(capture) return {source:'native_configuration',requested,provider:capture.provider,model:capture.model,
+      billingRoute:capture.billingRoute,effort:capture.effort};
+ }
  const effective=JSON.parse((await regular(join(directory,'native-project.json'))).toString());
  return {source:effective.source,requested,sandbox:effective.sandbox?.type,approvalPolicy:effective.approvalPolicy,
   provider:effective.modelProvider,model:effective.model,billingRoute:effective.billingRoute};
 }
 export function parseImplementationAI(value:unknown,repository?:string){
  const snapshot=parseAIPreferences(value),choice=snapshot.roles.implementer;
- if(!choice||Object.keys(snapshot.roles).join()!=='implementer'||Object.keys(snapshot.errors??{}).length||choice.tool!=='codex'||repository&&snapshot.scope.repository.fullName.toLowerCase()!==repository.toLowerCase())throw new Error('ai_implementation_selection_invalid');
+ if(!choice||Object.keys(snapshot.roles).join()!=='implementer'||Object.keys(snapshot.errors??{}).length||
+    choice.tool!=='codex'&&!isAdditionalProgram(choice.tool)||repository&&snapshot.scope.repository.fullName.toLowerCase()!==repository.toLowerCase())
+   throw new Error('ai_implementation_selection_invalid');
  return snapshot;
 }
 export function captureImplementationAI(repository:string){
@@ -36,9 +49,85 @@ export function implementationProjectFileToolsVersion(request:Row,manifest:Row){
 export function implementationTools(request:Row,plan:Row,manifest:Row){
  return projectRepairToolsFor(implementationEditProfile(request,plan,manifest),request.workspaceRequest?.projectFiles,implementationProjectFileToolsVersion(request,manifest));
 }
+function nativeImplementationInput(envelope:Row,request:Row,plan:Row,manifest:Row){
+ if(envelope.rolePolicy?.source!=='adopted_workflow'||envelope.rolePolicy.text!==manifest.prompt.system||
+    envelope.taskAndEvidence?.task?.issue?.bodySha256!==request.issue.bodySha256||
+    envelope.taskAndEvidence.project?.candidateH!==plan.candidate.H||
+    envelope.taskAndEvidence.project?.workspace!==plan.workspace||
+    canonical(envelope.taskAndEvidence.continuationEvidence??null)!==canonical(request.continuation??null))
+   throw new Error('implementation_native_input_changed');
+ return envelope.taskAndEvidence;
+}
+function nativeAcpChoice(request:Row,plan:Row,manifest:Row){
+ const choice=implementationChoice(request,plan,manifest);
+ return request.nativeExecution&&choice&&isAdditionalProgram(choice.tool)?choice as AIRuntimeChoice&{tool:typeof choice.tool}:undefined;
+}
+function implementationAcpReport(text:string,H:string){
+ const report=JSON.parse(text);
+ if(!report||Object.keys(report).sort().join()!=='candidateH,decision,report'||report.candidateH!==H||
+    !['implemented','no_change','needs_owner'].includes(report.decision)||typeof report.report!=='string'||!report.report.trim())
+   throw new Error('implementation_complete_capture_required');
+ return report;
+}
+const implementationAcpSchema=(H:string)=>({
+ candidateH:H,decision:['implemented','no_change','needs_owner'],report:'complete text'
+});
+export async function openImplementationAcp(o:{choice:AIRuntimeChoice;workspace:string;directory:string;system:string;executionKind:string;
+  operation:string;inputManifestSha256:string;checkRunning():void;timeoutMs:number;
+  beforeTurn():Promise<void>;beforeSendSync():void;dispatchGate<T>(effect:()=>T):T}){
+ if(!isAdditionalProgram(o.choice.tool))throw new Error('ai_selected_provider_not_supported_by_operation');
+ const session=await ExtraCliSession.open(o.choice.tool,o.choice.executable,o.directory,o.system,o.executionKind==='fixture',false,undefined,o.workspace);
+ try{await session.select(modelChoice(o.choice));}catch(error){await session.close();throw error;}
+ return {
+   sessionId:session.session.sessionId as string,exercisedTools:[] as string[],
+   close:()=>session.close(),
+   async turn(input:string,candidate:Candidate){
+     const envelope=JSON.stringify({
+       rolePolicy:{source:'adopted_workflow',text:o.system},
+       taskAndEvidence:JSON.parse(input),
+       executionBinding:{role:'implementer',operation:hash(o.operation),inputManifestSha256:o.inputManifestSha256},
+       responseInstruction:'Return one JSON object matching responseSchema, with the exact candidateH, one decision, and the complete report.',
+       responseSchema:implementationAcpSchema(candidate.H)
+     });
+     let timer:NodeJS.Timeout|undefined;
+     try{
+       const stopped=new Promise<never>((_resolve,reject)=>{timer=setInterval(()=>{
+         try{o.checkRunning();}catch(error){reject(error);}
+       },250);});
+       const result=await Promise.race([stopped,session.prompt(envelope,o.timeoutMs,o.beforeSendSync,o.beforeTurn,o.dispatchGate)]);
+       return implementationAcpReport(result.final,candidate.H);
+     }finally{clearInterval(timer);}
+   }
+ };
+}
+export async function readImplementationAcp(request:Row,plan:Row,manifest:Row,directory:string){
+ const choice=nativeAcpChoice(request,plan,manifest);
+ if(!choice||!isAdditionalProgram(choice.tool))return null;
+ if(request.nativeExecution!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
+ const capture=await readNativeAcpTurn(directory,plan.workspace,choice.tool,choice.executable,modelChoice(choice));
+ const envelope=JSON.parse(capture.input),logicalInput=nativeImplementationInput(envelope,request,plan,manifest);
+ const {inputManifestSha256,...original}=manifest;
+ if(canonical(original.request)!==canonical(request)||hash(canonical(original))!==inputManifestSha256||
+    canonical(envelope.executionBinding)!==canonical({role:'implementer',operation:hash(join(request.workspaceRequest.executionRoot,'operation')),inputManifestSha256})||
+    canonical(envelope.responseSchema)!==canonical(implementationAcpSchema(plan.candidate.H)))
+   throw new Error('implementation_native_input_changed');
+ return {...capture,logicalInput,report:implementationAcpReport(capture.final,plan.candidate.H)};
+}
+export async function readImplementationCapture(request:Row,plan:Row,manifest:Row,directory:string,operation:string){
+ const native=await readImplementationAcp(request,plan,manifest,directory);
+ if(!native)return readRepairSession(directory);
+ if(operation!==join(request.workspaceRequest.executionRoot,'operation'))throw new Error('implementation_native_input_changed');
+ return {binding:{role:'implementer',run:operation,sessionId:native.sessionId,inputManifestSha256:manifest.inputManifestSha256},
+   turns:[{final:{text:JSON.stringify(native.report)}}]};
+}
 /** Frozen settings are proved against original wire replies, never today's UI. */
 export async function verifyImplementationModel(request:Row,plan:Row,manifest:Row,directory:string,unsent=false){
  const choice=implementationChoice(request,plan,manifest),tools=request.nativeExecution?[]:implementationTools(request,plan,manifest);
+ if(nativeAcpChoice(request,plan,manifest)){
+   if(unsent)throw new Error('implementation_native_acp_first_input_unverified');
+   await readImplementationAcp(request,plan,manifest,directory);
+   return tools;
+ }
  const read=async(name:string)=>JSON.parse((await regular(join(directory,name),16*1024*1024)).toString()),frames=async(name:string)=>(await regular(join(directory,name),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x));
  const sent=await frames('stdin.ndjson'),received=await frames('stdout.ndjson'),starts=sent.filter(x=>x.method==='thread/start'),turns=sent.filter(x=>x.method==='turn/start');
  const selection=choice?await read('model-choice.json'):null,identity=choice?await read('executable.json'):null;
@@ -63,12 +152,7 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
     throw new Error('implementation_native_execution_changed');
   if(!unsent){
    const input=JSON.parse(turns[0].params.input[0].text);
-   if(input.rolePolicy?.source!=='adopted_workflow'||input.rolePolicy.text!==manifest.prompt.system||
-      input.taskAndEvidence?.task?.issue?.bodySha256!==request.issue.bodySha256||
-      input.taskAndEvidence.project?.candidateH!==plan.candidate.H||
-      input.taskAndEvidence.project?.workspace!==plan.workspace||
-      canonical(input.taskAndEvidence.continuationEvidence??null)!==canonical(request.continuation??null))
-    throw new Error('implementation_native_input_changed');
+   nativeImplementationInput(input,request,plan,manifest);
   }
  }else if(starts.length!==1||canonical(starts[0].params.dynamicTools)!==canonical(tools))throw new Error('implementation_edit_profile_changed');
  if(!choice)return tools;
