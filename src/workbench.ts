@@ -402,6 +402,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       })}:null;
   };
   const implementations=new Map<string,Promise<IssueImplementationControls>>();
+  const withProjectAI=<T>(scope:ProjectChatScope,fn:()=>T)=>ai?withAIPreferences(ai.snapshot(scope),fn):fn();
   const loadImplementation=async(scope:NonNullable<Awaited<ReturnType<GitHubProjects['confirmSelection']>>>)=>{
     if((!p.issueImplementation&&!p.projectWork)||!github)throw new Error('implementation_not_configured');
     const key=scope.account.id+':'+scope.repository.id;let selected=implementations.get(key);
@@ -415,7 +416,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       const local=locals.get('project:'+scope.repository.id);
       const results=await Promise.allSettled([
         local?local.value.then(value=>value.controls?.continueOriginalOwner(target)):Promise.resolve(),
-        p.projectSecretary?openProjectChat().then(chat=>chat.processSupplements(scope,target)):Promise.resolve()
+        p.projectSecretary?openProjectChat().then(chat=>withProjectAI(scope,()=>chat.processSupplements(scope,target))):Promise.resolve()
       ]);
       for(const result of results)if(result.status==='rejected')throw result.reason;
     });return controls;});implementations.set(key,selected);selected.catch(()=>implementations.delete(key));}
@@ -856,7 +857,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           github?{account:accountId,repository:projectId}:undefined,legacyProject));return;
       }
       const selection=github?await github.confirmSelection(accountId,projectId):null;
-      const withAI=<T>(fn:()=>T)=>ai&&selection?withAIPreferences(ai.snapshot(selection),fn):fn();
+      const withAI=<T>(fn:()=>T)=>selection?withProjectAI(selection,fn):fn();
       if(url.pathname.startsWith('/api/project-work')){
         if(!selection)throw new Error('project_work_requires_project');
         if(!p.projectWork){if(req.method==='GET'&&url.pathname==='/api/project-work'){json(res,200,{available:false,works:[]});return;}throw new Error('project_work_not_configured');}
@@ -1020,7 +1021,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(url.pathname.endsWith('/associate-supplement')){json(res,202,await chat.associateSupplement(selection,body));return;}
         if(url.pathname.endsWith('/supplement')){
           const result=await chat.receiveSupplement(selection,body);json(res,202,result);
-          for(const target of ('targets' in result?result.targets:[body.target])??[])void chat.processSupplements(selection,target).catch(()=>{});
+          for(const target of ('targets' in result?result.targets:[body.target])??[])void withAI(()=>chat.processSupplements(selection,target)).catch(()=>{});
           return;
         }
         if(url.pathname.endsWith('/review-supplement')){
@@ -1038,7 +1039,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           json(res,200,await chat.verifySupplementGroup(selection,body.requestId));return;
         }
         if(url.pathname.endsWith('/cancel-supplement')){if(!exactKeys(body,['requestId']))throw new Error('project_supplement_invalid');json(res,200,await chat.cancelSupplement(selection,body.requestId));return;}
-        if(url.pathname.endsWith('/continue-supplements')){if(!exactKeys(body,['target']))throw new Error('project_supplement_invalid');json(res,202,await chat.processSupplements(selection,body.target,true));return;}
+        if(url.pathname.endsWith('/continue-supplements')){if(!exactKeys(body,['target']))throw new Error('project_supplement_invalid');json(res,202,await withAI(()=>chat.processSupplements(selection,body.target,true)));return;}
         if(url.pathname.endsWith('/continue-work')||url.pathname.endsWith('/cancel-work')||url.pathname.endsWith('/stop-work')){if(!exactKeys(body,['requestId']))throw new Error('project_work_request_invalid');json(res,200,url.pathname.endsWith('/cancel-work')?await chat.cancelWork(selection,body.requestId):url.pathname.endsWith('/stop-work')?await chat.stopWork(selection,body.requestId):await withAI(()=>chat.coordinateWork(selection,body.requestId)));return;}
         json(res,202,await withAI(()=>chat.begin(selection,body)));return;
       }

@@ -110,6 +110,7 @@ export async function prepareExtraProfile(tool:AdditionalProgram,directory:strin
   }else{
     // OpenCode's provider bindings vary; only pre-existing OAuth connections
     // may be used. Auth inspection below never prints or copies credentials.
+    if(nativeWorkspace)auth='existing_account';
     if(!nativeWorkspace)Object.assign(env,{OPENCODE_CONFIG_CONTENT:files['opencode.json']!,OPENCODE_PURE:'1',OPENCODE_DISABLE_PROJECT_CONFIG:'1',OPENCODE_DISABLE_DEFAULT_PLUGINS:'1',OPENCODE_DISABLE_EXTERNAL_SKILLS:'1',OPENCODE_DISABLE_CLAUDE_CODE:'1',OPENCODE_DISABLE_AUTOUPDATE:'1',OPENCODE_DISABLE_LSP_DOWNLOAD:'1',OPENCODE_DISABLE_AUTOCOMPACT:'1'});
   }
   for(const [path,text]of Object.entries(files)){await mkdir(dirname(join(directory,path)),{recursive:true,mode:0o700});await import('node:fs/promises').then(fs=>fs.writeFile(join(directory,path),text,{flag:'wx',mode:0o600}));}

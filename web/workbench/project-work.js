@@ -34,7 +34,7 @@ async function loadProjectWorks(detail=false){
     if(!d.repositoryPath&&value.settings)d.repositoryPath=value.settings.repositoryPath;
     if(d.reloadDetail)return;
     if(!d.selected&&!d.newWork){const conversation=chatData()?.conversationId;d.selected=d.requestedIssue!==null?value.works.find(w=>w.issue.number===d.requestedIssue)?.id??null:value.works.find(w=>w.conversationId===conversation)?.id??value.works[0]?.id??null;}
-    const summary=value.works.find(w=>w.id===d.selected),signature=JSON.stringify([summary?.updatedAt,summary?.execution?.phase,summary?.execution?.status,summary?.execution?.H1]);
+    const summary=value.works.find(w=>w.id===d.selected),signature=JSON.stringify([summary?.updatedAt,summary?.execution?.phase,summary?.execution?.status,summary?.execution?.H1,summary?.execution?.lastRecordedAt,summary?.execution?.reason]);
     if(d.selected&&(detail||signature!==d.detailSignature||projectWorkDetailRunning(d))){
       const result=await api('/api/project-work/'+d.selected);
       if(!current()||d.reloadDetail||d.selected!==result.draft.id)return;
@@ -326,6 +326,11 @@ function renderProjectWork(){
     }
     if(current?.execution?.status==='failed')section.append(el('p',current.execution.failureKind==='ended_project_edit_rejected_before_registration'?'实施者尝试替换文件时缺少原摘要，宿主在登记写入前拒绝了该次调用。原文件已核实，尚无成功提交。':current.execution.failureKind==='ended_project_read_rejection'?'本次项目读取被拒绝，已核实原执行结束，文件保持原提交。':current.execution.failureKind==='ended_readonly_timeout'?'本次实施超时已结束。没有完整模型报告、改动或成功提交。':'登记验证明确失败。完整报告与原改动保留，未生成成功提交。','github-error'));
     if(current?.execution?.reason&&!active)section.append(el('p',projectWorkError(current.execution.reason),'github-error'));
+    const refusal=d.detail.execution?.reports?.find(report=>report.requestId===current?.execution?.id)?.refusal;
+    if(refusal){
+      section.append(append(el('details'),el('summary','查看模型对原回合的网络安全拒绝'),
+        el('p',[refusal.provider,refusal.model,'候选 '+refusal.candidateH].join(' · ')),el('pre',refusal.message)));
+    }
     if(d.detail.validationFailure){const failure=d.detail.validationFailure;section.append(el('h3','验证明确失败，原改动和完整报告保留'),el('pre',failure.report.report),el('p','原始测试输出保持私有；同范围修正只读取准确同意的冻结验收定义。失败不产生成功提交。','small'));if(failure.reason)section.append(el('p',projectWorkError(failure.reason),'github-error'));if(failure.eligible&&!active&&!item.stopRequested){const fix=el('button','按原范围修正验证');fix.disabled=d.pending;fix.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/correct-validation',failure.requestId?{requestId:failure.requestId}:{}));section.append(fix);if(!item.projectDevelopment){const restart=el('button','结清原失败，从原代码起点重做一次','outline');restart.disabled=d.pending;restart.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{}));section.append(restart);}}}
     if(current?.execution?.readonlyFailureBlocked&&item.projectDevelopment)section.append(el('p',projectWorkError(current.execution.readonlyFailureBlocked),'github-error'));
     const stoppedFirst=d.detail.execution?.requests?.find(request=>request.id===item.requestId);

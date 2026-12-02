@@ -71,7 +71,7 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
   const selection=json('selection.json');
   if(identity.path!==choice.executable||!capturedExternalExecutable(identity.externalSelection,choice.executable)||
      canonical(launch.executableSelection)!==canonical(identity.externalSelection)||launch.cwd!==join(directory,'workspace')||
-     profile.tool!==choice.tool||!['subscription','existing_account'].includes(profile.auth)||canonical(profile.files)!=='{}'||
+     profile.tool!==choice.tool||profile.auth!=='subscription'||canonical(profile.files)!=='{}'||
      canonical(selection.requested)!==canonical(modelChoice(choice))||!selection.modelSelectionAcknowledged||
      sent.some(s=>!methods.includes(s.method))||sent[0]?.method!=='initialize'||sent[1]?.method!=='session/new'||
      !sent.some(s=>['session/set_model','session/set_config_option'].includes(s.method))||
@@ -117,7 +117,10 @@ export async function captureWorkBilling(config:RepairConfig,directory:string,ch
   const cwd=join(directory,'workspace');
   await mkdir(cwd,{mode:0o700});await git(cwd,['init','--quiet']);check();
   const session=await ExtraCliSession.open(choice.tool,choice.executable,join(directory,'native'),'',config.executionKind==='fixture',false,check,cwd);
-  try{await session.select(modelChoice(choice));}finally{await session.close();}
+  try{
+    if(session.profile.auth!=='subscription')throw new Error('project_work_billing_route_unverified');
+    await session.select(modelChoice(choice));
+  }finally{await session.close();}
   check();return metadata(directory,true,choice);
  }
  for(const key of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])if(process.env[key])throw new Error('api_billing_override_present');

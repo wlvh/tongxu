@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hash} from '../../src/snapshot.js';
 import {parseAIModels,requireModelChoice,codexModelList,type AIProvider} from '../../src/ai-catalog.js';
-import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,participantWithAI} from '../../src/ai-settings.js';
+import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,currentAIPreferences,participantWithAI} from '../../src/ai-settings.js';
 import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice,recordedCodexTurnChoice,claudeChoiceArgs} from '../../src/ai-execution.js';
 import {captureImplementationAI,parseImplementationAI,implementationChoice} from '../../src/implementation-ai.js';
 import {setup as receiverFixture} from '../w3/receiver-fixture.js';
@@ -14,6 +14,7 @@ import {formalFixture} from '../w5/formal-round-fixture.js';
 import {FormalReviewControls,type FormalSource} from '../../src/formal-review-controls.js';
 import {FormalReviews,type FormalDeliveryReference} from '../../src/formal-review-store.js';
 import {ProjectWork} from '../../src/project-work.js';
+import {ProjectChat} from '../../src/project-chat.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {gitReadOnly,git} from '../../src/repair-workspace.js';
 import {eventMaterialHash,interpretEventSource,type SourceRead} from '../../src/event-source.js';
@@ -33,8 +34,10 @@ import {canonical} from '../../src/comparison.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
-import {codexCyberPolicyRefusal} from '../../src/repair-native.js';
+import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
 import {kimiOriginalProviderFailure,parseAcpPrompt} from '../../src/additional-cli.js';
+import {additionalFixture} from './additional-cli-fixture.js';
+import {captureWorkBilling} from '../../src/project-work-current.js';
 
 const scope=(id=1)=>({account:{id:7},repository:{id,nodeId:'R_'+id,fullName:'fixture/project-'+id}});
 test('a cyber policy result requires the failed terminal of its original turn',()=>{
@@ -45,6 +48,30 @@ test('a cyber policy result requires the failed terminal of its original turn',(
   assert.equal(codexCyberPolicyRefusal(terminal,[{...notice,params:{...notice.params,willRetry:true}}]),null);
   assert.equal(codexCyberPolicyRefusal(terminal,[{...notice,params:{...notice.params,turnId:'different'}}]),null);
   assert.equal(codexCyberPolicyRefusal(terminal,[{...notice,params:{...notice.params,error:{...error,codexErrorInfo:'rateLimitExceeded'}}}]),null);
+});
+test('a cold cyber policy refusal is tied to the actual submitted input and its native acknowledgment',async t=>{
+ const directory=await realpath(await mkdtemp(join(tmpdir(),'tongxu-original-refusal-')));
+ t.after(()=>rm(directory,{recursive:true,force:true}));
+ const operation=join(directory,'operation'),H='a'.repeat(40),threadId='source-thread',turnId='source-turn';
+ const input='Inspect the fixed local project',error={codexErrorInfo:'cyberPolicy',message:'Original refusal text.'};
+ const line=(value:unknown)=>JSON.stringify(value)+'\n';
+ const put=(name:string,value:unknown)=>writeFile(join(directory,name),line(value));
+ const original=line({id:7,method:'turn/start',params:{threadId,input:[{type:'text',text:input}]}});
+ const stdout=line({id:7,result:{turn:{id:turnId}}})+
+   line({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed',error}}});
+ const streams=async (stdin:string)=>{
+   const files={'stdin.ndjson':stdin,'stdout.ndjson':stdout,'stderr.txt':''};
+   await Promise.all(Object.entries(files).map(([name,content])=>writeFile(join(directory,name),content)));
+   await put('capture-status.json',{status:'complete',failure:null,files:Object.fromEntries(Object.entries(files).map(([name,content])=>[name,hash(content)]))});
+ };
+ await streams(original);
+ await put('inputs.json',[{input}]);
+ await put('native-cyber-refusal.json',{threadId,turnId,inputSha256:hash(input),error,candidate:{H},modelProvider:'openai',model:'fixture',observedAt:new Date().toISOString()});
+ await put('binding.json',{run:operation,candidate:{H},threadId,turnIds:[turnId]});
+ await put('thread.json',{modelProvider:'openai',model:'fixture'});
+ assert.equal((await readCodexCyberRefusal(directory,{operation,H})).message,error.message);
+ await streams(original.replace(input,'A crossed request'));
+ await assert.rejects(readCodexCyberRefusal(directory,{operation,H}),/native_refusal_original_changed/);
 });
 test('project native execution preference survives reopening and restores inheritance', async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-native-settings-')));
@@ -75,21 +102,28 @@ test('the project settings HTTP entry saves a restriction and restores native de
   };
   await writeFile(plan,canonical({schemaVersion:1,kind:'tongxu-local-workbench',title:'Native preference fixture',
     goal:'Save and reopen the project execution setting',sources:[],githubProjects:true,
-    aiSettings:{root:join(root,'settings'),configured:[],disabledMcpServers:[]}}));
+    aiSettings:{root:join(root,'settings'),configured:[],disabledMcpServers:[]},
+    projectSecretary:{root:join(root,'chat'),codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],
+      timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'}}));
+  const supplementModes:Array<string|undefined>=[];
+  t.mock.method(ProjectChat.prototype,'processSupplements',async ()=>{
+    supplementModes.push(currentAIPreferences()?.nativeExecution);
+    return {controllerActive:false};
+  });
   const dependencies:NonNullable<Parameters<typeof startWorkbench>[2]>={githubReader:async()=>({
     query:async op=>({status:200,headers:{},provenance:'gh-http-body',body:canonical({data:op==='projects'?
       {account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository}})})
   })};
   let app=await startWorkbench(plan,undefined,dependencies);
   t.after(async()=>{await app.close();await rm(root,{recursive:true,force:true});});
-  const request=async(path:string,body?:object)=>{
+  const request=async(path:string,body?:object,status=200)=>{
     const url=new URL(app.url);
     const response=await fetch(url.origin+path,{
       headers:{Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'1',
         ...(body?{Origin:url.origin,'Content-Type':'application/json'}:{})},
       ...(body?{method:'POST',body:canonical(body)}:{})
     });
-    assert.equal(response.status,200);
+    assert.equal(response.status,status);
     return response.json() as Promise<{revision:number;nativeExecution:string;modelInputsFromDiscovery:number}>;
   };
   await request('/api/github/projects');
@@ -100,9 +134,12 @@ test('the project settings HTTP entry saves a restriction and restores native de
   await request('/api/github/projects');
   const cold=await request('/api/ai-settings');
   assert.equal(cold.nativeExecution,'read-only');
+  await request('/api/project-secretary/continue-supplements',{target:{source:'fixture-work'}},202);
   const restored=await request('/api/ai-settings/native-execution',{revision:cold.revision,mode:'inherit'});
   assert.equal(restored.nativeExecution,'inherit');
   assert.equal(restored.modelInputsFromDiscovery,0);
+  await request('/api/project-secretary/continue-supplements',{target:{source:'fixture-work'}},202);
+  assert.deepEqual(supplementModes,['read-only',undefined]);
 });
 for(const mode of ['controller','listed','unlisted'] as const)test('installed Tongxu proof is looked up across repositories '+mode,async t=>{
  const business=await formalFixture(t),release=await receiverFixture(t,'complete',1,true,'wlvh/tongxu');
@@ -878,6 +915,19 @@ test('ACP native results retain same-session tool activity and distinguish expli
  assert.throws(()=>parseAcpPrompt(events,sessionId,{stopReason:'end_turn'}),/external_cli_tool_boundary_failed/);
  assert.throws(()=>parseAcpPrompt(events,'other',{stopReason:'end_turn'},undefined,true),/external_cli_wrong_session/);
  assert.throws(()=>parseAcpPrompt(events,sessionId,{stopReason:'refusal'},undefined,true),/native_model_refused/);
+});
+test('OpenCode native login is not a subscription authorization and submits zero model inputs',async t=>{
+ const f=await additionalFixture(t,'opencode'),directory=join(f.root,'native-account-check');
+ const selected=scope(),choice={tool:'opencode' as const,executable:f.binary,model:'fixture/model-next',effort:'future-depth',
+   resolvedModel:null,settingsRevision:0,role:'implementer' as const,project:{account:selected.account.id,repository:selected.repository.id,nodeId:selected.repository.nodeId},
+   catalogObservedAt:new Date().toISOString()};
+ const config={executionKind:'fixture'} as Parameters<typeof captureWorkBilling>[0];
+ await assert.rejects(captureWorkBilling(config,directory,()=>{},choice),/project_work_billing_route_unverified/);
+ const profile=JSON.parse(await readFile(join(directory,'native','profile.json'),'utf8'));
+ assert.equal(profile.auth,'existing_account');
+ const input=await readFile(join(directory,'native','stdin.ndjson'),'utf8');
+ assert.doesNotMatch(input,/"method":"session\/prompt"/);
+ assert.equal((await f.calls()).length,0);
 });
 test('Kimi ACP empty terminal can be tied to the original native provider failure',()=>{
  const input='Preserve the actual input',promptId='original-prompt',agentId='main',turnId=0;

@@ -77,7 +77,10 @@ export async function openImplementationAcp(o:{choice:AIRuntimeChoice;workspace:
   beforeTurn():Promise<void>;beforeSendSync():void;dispatchGate<T>(effect:()=>T):T}){
  if(!isAdditionalProgram(o.choice.tool))throw new Error('ai_selected_provider_not_supported_by_operation');
  const session=await ExtraCliSession.open(o.choice.tool,o.choice.executable,o.directory,o.system,o.executionKind==='fixture',false,undefined,o.workspace);
- try{await session.select(modelChoice(o.choice));}catch(error){await session.close();throw error;}
+ try{
+   if(session.profile.auth!=='subscription')throw new Error('project_work_billing_route_unverified');
+   await session.select(modelChoice(o.choice));
+ }catch(error){await session.close();throw error;}
  return {
    sessionId:session.session.sessionId as string,exercisedTools:[] as string[],
    close:()=>session.close(),

@@ -6,6 +6,7 @@ const implementationReason=value=>({
   native_model_refused:'原生模型拒绝了这次执行。原回合已保留。',
   native_provider_subscription_quota_exhausted:'所选 Kimi 订阅的本期额度已用尽。当前请求已送达，原失败已保留。',
   native_provider_failed:'原生提供方报告执行失败。原回合已保留。',
+  project_work_billing_route_unverified:'当前项目的执行授权覆盖已有订阅。所选程序只核到了登录账号，具体订阅或计费路径仍待核。',
   ai_provider_native_restriction_unsupported:'所选程序当前无法应用项目的显式沙箱设置。',
   native_platform_input_or_approval_required:'原生执行器在等待输入或批准。请查看原执行。',
   native_subscription_route_not_confirmed:'当前原生提供方的订阅路径尚未核实。',

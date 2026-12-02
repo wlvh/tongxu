@@ -7,7 +7,7 @@ import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBud
 import {checkCapture} from './live-process.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {exists,gitReadOnly,prepareNativeProjectCheckout,processState,regular} from './repair-workspace.js';
+import {exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout,processState,regular} from './repair-workspace.js';
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
 import type {OwnedFormalFact} from './formal-review.js';
 import type {QueueFormalRoundHost} from './formal-review-host.js';
@@ -274,6 +274,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     await retainKimiDataConfig(directory,JSON.parse((await regular(join(directory,'profile.json'))).toString()),data);
     const status=JSON.parse(parts['capture-status.json']!.toString()),process=JSON.parse(parts['process.json']!.toString()),
       exit=JSON.parse(parts['exit.json']!.toString());
+    if(nativePeer&&!ownedProcessGroupEnded(process.pid))
+      throw new Error('formal_native_peer_process_group_active_or_unknown');
     if(exit.code!==0||exit.signal!==null||status.status!=='complete'||status.failure!==null||process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||
        captureFiles.slice(0,3).some(name=>hash(parts[name]!)!==status.files?.[name]))
       throw new Error('formal_original_impact_capture_unbound');
@@ -318,6 +320,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const directory=laneDirectory(lane);
       if(!await exists(directory))continue;
       await checkCapture(directory);
+      if(lane==='impact'&&nativePeer&&!ownedProcessGroupEnded(JSON.parse((await regular(join(directory,'process.json'))).toString()).pid))
+        throw new Error('formal_native_peer_process_group_active_or_unknown');
       const role=lane==='correctness'?'reviewer':'verifier_impact';
       const codex=lane==='correctness'||!!contingency;
       const inputMethod=codex?'turn/start':'session/prompt';

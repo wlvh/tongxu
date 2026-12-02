@@ -14,6 +14,20 @@ const list={available:true,settings:null,works:[summary]},detail={draft:{...summ
 const respond=(p:Awaited<ReturnType<typeof workPage>>,index:number,body:unknown,status=200)=>
   p.fetchCalls[index]!.resolve({ok:status<400,status,json:async()=>body});
 const bodyText=(node:any):string=>[node.textContent,...(node.children??[]).map(bodyText)].join('\n');
+test('ordinary work reveals the original model refusal without reporting a test result or sending work',async()=>{
+ const p=await workPage(),id='refused-request',reason='native_model_cyber_policy_refused';
+ p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
+ const execution={id,phase:'active_or_unknown',controllerActive:false,reason},draft={...detail.draft,stage:'execution'};
+ const refusal={message:'The original platform refusal remains visible.',provider:'openai',model:'fixture',candidateH:'a'.repeat(40)};
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[{...summary,execution}],
+   detail:{...detail,draft,execution:{requests:[execution],reports:[{requestId:id,status:'model_refused',refusal}]}}})
+   +");view='project-work';renderProjectWork();");
+ const text=bodyText(p.nodes.get('content'));
+ assert.match(text,/查看模型对原回合的网络安全拒绝/);
+ assert.match(text,/The original platform refusal remains visible/);
+ assert.doesNotMatch(text,/登记验证明确失败|实现与注册测试完成/);
+ assert.equal(p.fetchCalls.filter(call=>call.options.method==='POST').length,0);
+});
 test('empty project offers a usable start path and an Issue detail opens the same saved work without a POST',async()=>{
   const p=await workPage(),home=p.run('overview()');assert.ok(find(home,'从 Issue 开始一项工作'));
   p.run('projectWorkData().works='+JSON.stringify([summary]));const pending=p.run("openGithubItem('issues',{number:201,title:'A useful issue'})");

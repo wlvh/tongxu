@@ -23,7 +23,7 @@ import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
 import type {RepairPlan} from './repair.js';
-import {regular,exists,tree,treeHash,git,checkRepairIndex,acquireWorkspace,releaseWorkspace,RepairTools,commitScopedCandidate,processState,type Grant,type Lease} from './repair-workspace.js';
+import {regular,exists,tree,treeHash,git,checkRepairIndex,acquireWorkspace,releaseWorkspace,RepairTools,commitScopedCandidate,processState,ownedProcessGroupEnded,type Grant,type Lease} from './repair-workspace.js';
 import {prepareProjectRepair,testProject,projectTestPlan,projectModelTestResult,bindProjectTestToCandidate,reconcileProjectTests,type ProjectRequest,type ProjectContract} from './project-repair.js';
 import {readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
@@ -103,6 +103,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     const bytes=await regular(join(directory,'process.json')),process=JSON.parse(bytes.toString());
     const exit=await regular(join(directory,'exit.json')),capture=await regular(join(directory,'capture-status.json'));
     if(process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||!Number.isFinite(Date.parse(JSON.parse(exit.toString()).at)))throw new Error('formal_dual_replacement_process_unresolved');
+    if(lane==='verifier_impact'&&this.request.nativePeerWorkspace&&!ownedProcessGroupEnded(process.pid))
+      throw new Error('formal_native_peer_process_group_active_or_unknown');
     const stdin=await regular(join(directory,'stdin.ndjson'),24*1024*1024),stdout=await regular(join(directory,'stdout.ndjson'),16*1024*1024);
     if(stdin.toString().split('\n').filter(line=>line&&JSON.parse(line).method===method).length!==returned.length)throw new Error('formal_dual_replacement_dispatch_unresolved');
     for(const stage of returned){

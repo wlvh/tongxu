@@ -296,13 +296,16 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
  return {f,peer};
 }
 
-test('formal Kimi peer opens an independent native checkout and retains actual same-session tool events',async t=>{
+for(const activeChild of [false,true])test('formal Kimi peer uses an independent native checkout and checks its group at closure, active child='+activeChild,async t=>{
  const {f,peer}=await dualPrograms(t,'pass');
  const original=await readFile(peer.binary,'utf8');
  const marker="envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))";
  assert.ok(original.includes(marker));
- await writeFile(peer.binary,original.replace(marker,"context=JSON.parse(input),envelope=context.taskAndEvidence")
-   .replace("let output;","if(context.workspace!==process.cwd()||context.rolePolicy.source!=='adopted_workflow'||!fs.existsSync('.git'))throw Error('native_peer_workspace_missing');emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call',toolCallId:'native-review-read',status:'completed'}}});let output;"));
+ let code=original.replace(marker,"context=JSON.parse(input),envelope=context.taskAndEvidence")
+   .replace("let output;","if(context.workspace!==process.cwd()||context.rolePolicy.source!=='adopted_workflow'||!fs.existsSync('.git'))throw Error('native_peer_workspace_missing');emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call',toolCallId:'native-review-read',status:'completed'}}});let output;");
+ if(activeChild)code=code.replace("import fs from 'node:fs';","import fs from 'node:fs';import {spawn} from 'node:child_process';")
+   .replace("if(m.method==='session/close'&&","if(m.method==='session/close'){spawn(process.execPath,['-e','setTimeout(()=>{},20000)'],{stdio:'ignore'}).unref();}if(m.method==='session/close'&&");
+ await writeFile(peer.binary,code);
  const register=FormalReviews.prototype.register;
  t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
    args[2]={...args[2],nativePeerWorkspace:true};
@@ -315,13 +318,24 @@ test('formal Kimi peer opens an independent native checkout and retains actual s
  const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
  t.after(()=>controls.drain());
  const prepared=await controls.prepare(f.entry.id,'native-peer');
- await controls.begin(f.entry.id,prepared.operation);
- await waitFor(async()=>!(await controls.report(f.entry.id,prepared.operation)).controllerActive);
- const report=await controls.report(f.entry.id,prepared.operation);
- assert.equal(report.phase,'pass',JSON.stringify(report.detail));
  const state=f.q.formalReviews().state(prepared.operation);
  const workspace=join(state.request.directory,'round-1-impact-project-worktree');
  const capture=join(state.request.directory,'round-1-impact-initial');
+ if(activeChild)t.after(async()=>{
+   const path=join(capture,'process.json');
+   if(!await exists(path))return;
+   const pid=JSON.parse(await readFile(path,'utf8')).pid;
+   try{process.kill(-pid,'SIGKILL');}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}
+ });
+ await controls.begin(f.entry.id,prepared.operation);
+ await waitFor(async()=>!(await controls.report(f.entry.id,prepared.operation)).controllerActive);
+ const report=await controls.report(f.entry.id,prepared.operation);
+ assert.equal(report.phase,activeChild?'waiting':'pass',JSON.stringify(report.detail));
+ if(activeChild){
+   assert.equal(report.detail.reason,'formal_native_peer_process_group_active_or_unknown');
+   assert.equal(report.result,null);
+   assert.equal(report.holdsTarget,true);
+ }
  assert.equal(await git(workspace,['rev-parse','HEAD']),report.candidate.H);
  assert.equal(JSON.parse(await readFile(join(capture,'launch.json'),'utf8')).cwd,workspace);
  assert.match(await readFile(join(capture,'stdout.ndjson'),'utf8'),/native-review-read/);

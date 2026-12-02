@@ -87,11 +87,16 @@ export async function readCodexCyberRefusal(directory:string,expected:{operation
   const json=async(name:string)=>JSON.parse((await regular(join(directory,name),nativeCaptureFileLimit)).toString());
   const record=await json('native-cyber-refusal.json'),binding=await json('binding.json'),provider=await json('thread.json');
   const wire=(await regular(join(directory,'stdout.ndjson'),nativeCaptureFileLimit)).toString().trim().split('\n').map(line=>JSON.parse(line));
+  const sent=(await regular(join(directory,'stdin.ndjson'),nativeCaptureFileLimit)).toString().trim().split('\n').map(line=>JSON.parse(line));
   const terminals=wire.filter(event=>event.method==='turn/completed'&&event.params?.threadId===record.threadId&&event.params?.turn?.id===record.turnId);
   const refusal=terminals.length===1?codexCyberPolicyRefusal(terminals[0],wire):null;
   const inputs=await json('inputs.json'),turnIndex=binding.turnIds.indexOf(record.turnId);
+  const request=sent.filter(frame=>frame.method==='turn/start')[turnIndex],response=request&&
+    wire.filter(frame=>!frame.method&&frame.id===request.id&&frame.result?.turn?.id===record.turnId);
   if(!refusal||binding.run!==expected.operation||binding.candidate.H!==expected.H||binding.threadId!==record.threadId||
     turnIndex<0||typeof inputs[turnIndex]?.input!=='string'||hash(inputs[turnIndex].input)!==record.inputSha256||
+    request?.params?.threadId!==record.threadId||response?.length!==1||
+    canonical(request.params.input)!==canonical([{type:'text',text:inputs[turnIndex].input}])||
     canonical(refusal.error)!==canonical(record.error)||record.candidate.H!==expected.H||
     provider.modelProvider!==record.modelProvider||provider.model!==record.model||
     !Number.isFinite(Date.parse(record.observedAt)))throw new Error('native_refusal_original_changed');

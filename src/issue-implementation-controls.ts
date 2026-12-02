@@ -1020,18 +1020,18 @@ export class IssueImplementationControls{
           acceptance:shared.acceptance,originalResponsibility:request.continuation!.originalTarget}}:{})};
     }
     const projectFiles=state.plan?.request.workspaceRequest.projectFiles===true;
+    const refusal=state.plan&&state.reason==='native_model_cyber_policy_refused'?
+      await readCodexCyberRefusal(state.validationCorrection?.nativeDirectory??state.firstInputContinuation?.nativeDirectory??join(state.plan.operationRoot,'implementer'),
+        {operation:state.plan.operationRoot,H:state.H0}).catch(()=>null):null;
     try{
       const proof=projectFiles||!state.validationFailure?await observeValidationFailure(state,projectFiles):null;
       const record=proof?.record??await readRecordedValidationFailure(state);
-      return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,status:'validation_failed',completeCapture:true,H0:state.H0,H1:null,report:record.report,tests:record.tests,changed:record.changed,validationFailed:true,...proof?.readback,...(state.validationCorrection?{correctionState:'sent_or_unknown'}:{})};
+      return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,status:'validation_failed',completeCapture:true,H0:state.H0,H1:null,report:record.report,tests:record.tests,changed:record.changed,validationFailed:true,...proof?.readback,...(state.validationCorrection?{correctionState:refusal?'model_refused':'sent_or_unknown'}:{}),...(refusal?{refusal}:{})};
     }catch{/* Incomplete originals remain an observation. */}
     if(!state.plan)throw new Error('implementation_original_report_not_available');
     const {workspaceRequest}=state.plan.request;
     const diff=await git(state.plan.workspace,['diff','--no-ext-diff','--no-textconv',state.H0,'--',...workspaceRequest.allowedPaths]);
     const added=projectFiles?await retainedProjectAdditions(state.plan.workspace,state.plan.operationRoot,state.H0,{protectedPaths:workspaceRequest.protectedPaths},state.plan.request.editProfile).catch(()=>null):null;
-    const refusal=state.reason==='native_model_cyber_policy_refused'?
-      await readCodexCyberRefusal(state.firstInputContinuation?.nativeDirectory??join(state.plan.operationRoot,'implementer'),
-        {operation:state.plan.operationRoot,H:state.H0}).catch(()=>null):null;
     return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,status:refusal?'model_refused':'partial_or_unknown',completeCapture:false,H0:state.H0,H1:null,report:null,reason:state.reason,...(refusal?{refusal}:{}),diff:[diff,added?.diff].filter(Boolean).join('\n'),...(added?{retainedAdditions:added.additions}:{}),...(projectFiles&&(!added||added.incomplete)?{evidenceGap:'retained_additions_unverified'}:{}),observationOnly:true,originalExecutionRetained:true};
   }finally{q.close();}}
   async failureLog(id:string,requestId:string,selection:ValidationLogSelection){const entry=this.entry(id),q=await QueueStore.open(entry.store);try{
