@@ -18,6 +18,7 @@ import {docker,implementationProject,test} from './fixture.js';
 for(const tested of [true,false])test('a no-change clarification binds only its own verified test on the existing commit '+tested,async t=>{
  const f=await implementationProject(t),root=join(f.root,'clarification'),H=f.request.candidate.H;
  const protocol=await dockerProtocolFixture(t,docker.endpoint);
+ const originalImage=(await protocol.read()).image as string;
  const requirement='Document the existing default label',inputSha256=hash(requirement),requestId='supplement-'+randomUUID();
  const scope={goals:[requirement],nonGoals:[],preserve:[],acceptance:['A blank label defaults to Untitled'],constraints:[]};
  const script="import assert from 'node:assert/strict';import {normalizeLabel} from './src/normalize.mjs';assert.equal(normalizeLabel('  '),'Untitled');assert.equal(normalizeLabel(' X '),'X');";
@@ -52,8 +53,10 @@ for(const tested of [true,false])test('a no-change clarification binds only its 
  const records={findState:()=>state,state:()=>state};
  const stored=t.mock.method(QueueStore,'open',async()=>({issueImplementations:()=>records,close(){}} as unknown as QueueStore));
  try{
+   let predecessorImage=originalImage;
    const reader={readEntry:async()=>({entry:{store:'fixture',repository:'fixture/project'},historical:false}),
-     boundSupplement:async()=>request,supplementSource:async()=>({ready:true,reason:null}),active:new Map()};
+     boundSupplement:async()=>request,supplementSource:async()=>({ready:true,reason:null}),
+     predecessorVerification:async()=>({imageId:predecessorImage}),active:new Map()};
    const outcome=await IssueImplementationControls.prototype.readSupplement.call(reader as any,target,requestId,requirement);
    assert.equal(outcome.delivered,true);assert.equal(outcome.adopted,true);
    assert.equal(outcome.coveringCandidate,tested?H:null);assert.equal(outcome.successful,tested);
@@ -63,6 +66,12 @@ for(const tested of [true,false])test('a no-change clarification binds only its 
      supplements:{read:async(_scope:unknown,_target:unknown,compiled:string|null)=>{visits.push(compiled??'next');return compiled?outcome:{ready:false};}}});
    await chat.processSupplements({account:{id:1},repository:{id:2,nodeId:'fixture'}} as ProjectChatScope,target,true);
    assert.deepEqual(visits,tested?[requestId,'next']:[requestId]);
+   if(tested){
+     predecessorImage='sha256:'+'b'.repeat(64);
+     const changed=await IssueImplementationControls.prototype.readSupplement.call(reader as any,target,requestId,requirement);
+     assert.equal(changed.coveringCandidate,null);
+     assert.equal(changed.successful,false);
+   }
  }finally{stored.mock.restore();}
  if(tested){
    assert.equal(report.testCandidateBinding.candidate.H,H);assert.equal(report.testCandidateBinding.testPlanSha256,hash(bytes));
