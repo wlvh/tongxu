@@ -1,6 +1,8 @@
 const formalPeerName=record=>record.formalPeer?'OpenAI 第二席 · '+record.formalPeer.label:'Moonshot';
 const formalMaterialLabel=status=>status==='historical'?'历史材料':status==='unknown'?'材料待核':'';
 const formalTestReasons={
+  native_provider_subscription_quota_exhausted:'Kimi 已收到本轮输入并报告本期订阅额度用尽。原失败已保留，可在额度恢复后重新准备正式审核。',
+  formal_native_peer_process_group_active_or_unknown:'第二席的原会话已返回，仍有同组进程活动或待核。当前审核占用保留。',
   formal_peer_selection_invalid:'第二席选择无法核对。使用 Codex 时须在正式审核第二席显式选择。',
   formal_peer_prompt_not_distinct:'两个审核会话的实际提示未区分，本轮暂停。',
   formal_peer_session_not_distinct:'两个审核席位的原会话身份冲突，本轮暂停。',

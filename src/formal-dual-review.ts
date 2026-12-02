@@ -13,7 +13,7 @@ import type {OwnedFormalFact} from './formal-review.js';
 import type {QueueFormalRoundHost} from './formal-review-host.js';
 import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.js';
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
-import {readCaptureGapOriginals,requireUnsentCapture} from './formal-capture-gap.js';
+import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
 import {dualFormalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
@@ -312,9 +312,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     await host.closeDual();
     const records=host.q.formalReviews();
     const stages=(records.state(host.operation).stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(key('')));
+    const quota=reason==='native_provider_subscription_quota_exhausted';
+    const failedPeerPrompt=quota?frames(readFileSync(join(laneDirectory('impact'),'stdin.ndjson'))).findLast(row=>row.method==='session/prompt')?.id:undefined;
+    if(quota&&(!nativePeer||!attemptedStage||!Number.isSafeInteger(failedPeerPrompt)||
+       !stages.some(s=>s.stage.key===attemptedStage&&s.stage.role==='verifier_impact'&&s.dispatched&&!s.returned)))
+      throw new Error('formal_capture_gap_unbound');
     const gap:FormalCaptureGap={round:host.round,reason,lanes:[],...(peerMode?{peerMode}:{}),
       ...(reason==='formal_review_capture_budget'&&attemptedStage?{unsentStage:attemptedStage}:{}),
-      ...(reason==='formal_review_capture_retention_limit'&&completedStage&&
+      ...(quota?{unretainedStage:attemptedStage,failedPeerPrompt}:reason==='formal_review_capture_retention_limit'&&completedStage&&
         stages.some(s=>s.stage.key===completedStage&&s.dispatched&&!s.returned)?{unretainedStage:completedStage}:{})};
     for(const lane of ['correctness','impact'] as const){
       const directory=laneDirectory(lane);
@@ -340,6 +345,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
              completed.turns.length!==inputs.length||canonical(JSON.parse(last.text))!==canonical(lane==='correctness'?lastCorrectness:lastCodexPeer))
             throw new Error('formal_capture_gap_unbound');
           sessionId=completed.binding.sessionId;
+        }else if(quota){
+          const failure=readFormalPeerQuota(directory,failedPeerPrompt);
+          if(failure.inputSha256!==inputs.at(-1))throw new Error('formal_capture_gap_unbound');
+          sessionId=failure.sessionId;
         }else{
           await closedPeer();
           sessionId=peerFinal!.sessionId;
@@ -349,6 +358,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const names=codex?[...codexTurnCaptureFiles.filter(file=>file!=='inputs.json'||inputs.length),
           ...captureFiles,...(inputs.length?['completed.json']:[]),...(toolTransports?['native-tool-transports.json']:[])]:
         [...impactFiles().filter(file=>file!=='prompt-boundaries.ndjson'||inputs.length),...captureFiles];
+      if(quota&&!codex)names.push('provider-failure-'+failedPeerPrompt+'.json','provider-wire-'+failedPeerPrompt+'.ndjson');
       // Also verify that each recorded return is a prefix of the final wire.
       const stdout=readFileSync(join(directory,'stdout.ndjson'));
       for(const stage of stagesForLane.filter(s=>s.returned)){
@@ -498,6 +508,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     await host.phaseEnded('fix');
     return await host.finish({status:'awaiting_publication',candidate:source,...batchResult,fix:fixed});
   }catch(error){
+    if(nativePeer&&error instanceof Error&&error.message==='native_provider_subscription_quota_exhausted')
+      return await captureGap('native_provider_subscription_quota_exhausted');
     if(error instanceof FormalCaptureRetentionExceeded)return await captureGap('formal_review_capture_retention_limit');
     if(error instanceof FormalCaptureBudgetExceeded||error instanceof FormalMaterialPageBudgetExceeded){
       const reason=error instanceof FormalCaptureBudgetExceeded?'formal_review_capture_budget':'formal_material_page_budget';

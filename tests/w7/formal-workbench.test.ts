@@ -296,7 +296,8 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
  return {f,peer};
 }
 
-for(const activeChild of [false,true])test('formal Kimi peer uses an independent native checkout and checks its group at closure, active child='+activeChild,async t=>{
+for(const scenario of ['completed','active child','known quota'])test('formal Kimi peer uses an independent native checkout and checks its closure: '+scenario,async t=>{
+ const activeChild=scenario==='active child',quota=scenario==='known quota';
  const {f,peer}=await dualPrograms(t,'pass');
  const original=await readFile(peer.binary,'utf8');
  const marker="envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))";
@@ -305,6 +306,27 @@ for(const activeChild of [false,true])test('formal Kimi peer uses an independent
    .replace("let output;","if(context.workspace!==process.cwd()||context.rolePolicy.source!=='adopted_workflow'||!fs.existsSync('.git'))throw Error('native_peer_workspace_missing');emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call',toolCallId:'native-review-read',status:'completed'}}});let output;");
  if(activeChild)code=code.replace("import fs from 'node:fs';","import fs from 'node:fs';import {spawn} from 'node:child_process';")
    .replace("if(m.method==='session/close'&&","if(m.method==='session/close'){spawn(process.execPath,['-e','setTimeout(()=>{},20000)'],{stdio:'ignore'}).unref();}if(m.method==='session/close'&&");
+ if(quota){
+   code=code.replace("import fs from 'node:fs';","import fs from 'node:fs';import {createHash} from 'node:crypto';")
+     .replace('let output;',''
+       +"const dir=process.cwd().replace(/-project-worktree$/,'-initial'),promptId='fixture-provider-prompt',turnId=0,agentId='main';"
+       +"const original={type:'turn.ended',agentId,turnId,time:2,reason:'failed',error:{name:'APIProviderQuotaExhaustedError',code:'provider.api_error',message:'Monthly quota used in explicit protocol fixture',retryable:false,details:{statusCode:429}}};"
+       +"const promptCompletion={type:'prompt.completed',agentId,promptId,time:3,reason:'failed'};"
+       +"const wire=[{type:'turn.prompt',agentId,turnId,promptId,time:1,origin:{kind:'user'},input:[{type:'text',text:input}]},original,promptCompletion].map(row=>JSON.stringify(row)+'\\n').join('');"
+       +"const hash=value=>createHash('sha256').update(value).digest('hex');"
+       +"fs.writeFileSync(dir+'/provider-wire-'+m.id+'.ndjson',wire);"
+       +"fs.writeFileSync(dir+'/provider-failure-'+m.id+'.json',JSON.stringify({reason:'native_provider_subscription_quota_exhausted',turnId,promptId,original,promptCompletion,sessionId:session,requestId:m.id,inputSha256:hash(input),wireSha256:hash(wire),inputSubmitted:true,automaticResend:false}));"
+       +"emit({id:m.id,result:{stopReason:'end_turn'}});return;let output;");
+   const prompt=ExtraCliSession.prototype.prompt;
+   t.mock.method(ExtraCliSession.prototype,'prompt',async function(this:ExtraCliSession,...args:Parameters<typeof prompt>){
+     try{return await prompt.apply(this,args);}
+     catch(error){
+       if(error instanceof Error&&error.message==='external_cli_final_missing')
+         throw new Error('native_provider_subscription_quota_exhausted');
+       throw error;
+     }
+   });
+ }
  await writeFile(peer.binary,code);
  const register=FormalReviews.prototype.register;
  t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
@@ -330,7 +352,7 @@ for(const activeChild of [false,true])test('formal Kimi peer uses an independent
  await controls.begin(f.entry.id,prepared.operation);
  await waitFor(async()=>!(await controls.report(f.entry.id,prepared.operation)).controllerActive);
  const report=await controls.report(f.entry.id,prepared.operation);
- assert.equal(report.phase,activeChild?'waiting':'pass',JSON.stringify(report.detail));
+ assert.equal(report.phase,activeChild?'waiting':quota?'needs_evidence':'pass',JSON.stringify(report.detail));
  if(activeChild){
    assert.equal(report.detail.reason,'formal_native_peer_process_group_active_or_unknown');
    assert.equal(report.result,null);
@@ -339,6 +361,18 @@ for(const activeChild of [false,true])test('formal Kimi peer uses an independent
  assert.equal(await git(workspace,['rev-parse','HEAD']),report.candidate.H);
  assert.equal(JSON.parse(await readFile(join(capture,'launch.json'),'utf8')).cwd,workspace);
  assert.match(await readFile(join(capture,'stdout.ndjson'),'utf8'),/native-review-read/);
+ if(quota){
+   assert.equal(report.result.reason,'native_provider_subscription_quota_exhausted');
+   assert.equal(report.result.captureGap.lanes.find((lane:any)=>lane.role==='verifier_impact').inputs.length,1);
+   assert.equal(report.holdsTarget,false);
+   const calls=await f.calls();
+   await controls.begin(f.entry.id,prepared.operation);
+   assert.deepEqual(await f.calls(),calls);
+   const after=await controls.prepare(f.entry.id,'after-quota',undefined,true);
+   assert.notEqual(after.operation,prepared.operation);
+   assert.deepEqual(await f.calls(),calls);
+   return;
+ }
  assert.equal(new Set(report.fullStages.filter((stage:any)=>stage.role==='verifier_impact').map((stage:any)=>stage.proof.native.sessionId)).size,1);
 });
 

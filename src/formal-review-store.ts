@@ -66,9 +66,10 @@ export type FormalStage={key:string;role:'reviewer'|'verifier_fact'|'verifier_im
 export type FormalCaptureGap={
   round:number;
   peerMode?:FormalPeerMode;
-  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget';
+  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted';
   unsentStage?:string;
   unretainedStage?:string;
+  failedPeerPrompt?:number;
   lanes:Array<{role:'reviewer'|'verifier_impact';sessionId:string|null;inputs:string[];
     files:Record<string,{sha256:string;bytes:number}>}>;
 };
@@ -313,15 +314,25 @@ export class FormalReviews{
     const closedFix=explicit&&!old.stopped&&old.resourcesSettled&&result?.status==='fix_validation_failed'&&
       !!old.fixWorkspaceReleased&&sameFormalCandidate(old.request.candidate,request.candidate);
     const compatibility=explicit&&!hasTest&&this.compatibleEndedPass(old,request,previous,currentWorkChecked);
+    const settledPeerQuota=explicit&&!hasTest&&!old.stopped&&!old.holdsTarget&&old.resourcesSettled&&
+      !lstatSync(join(old.request.directory,'revoked.json'),{throwIfNoEntry:false})&&old.request.executionKind===request.executionKind&&
+      result?.status==='needs_evidence'&&old.captureGap?.reason==='native_provider_subscription_quota_exhausted'&&
+      !!request.workflowReview&&sameFormalCandidate(old.request.candidate,request.candidate)&&
+      old.request.material.sha256===request.material.sha256&&
+      canonical(oldBinding??null)===canonical(binding??null)&&
+      canonical(old.request.projectWork??null)===canonical(request.projectWork??null)&&
+      canonical(old.request.projectWorkTest??null)===canonical(request.projectWorkTest??null);
+    if(settledPeerQuota)verifyCaptureGap(old.request.directory,old.captureGap!);
     const changedIntegration=explicit&&binding?.integration&&canonical(oldBinding?.integration)!==canonical(binding.integration);
     if(request.historicalWorkTestSource&&!settledSeat||
-       !settledSeat&&!compatibility&&(old.stages.some((s:Row)=>s.dispatched&&!s.returned)||!(ended&&(changedCriteria||changedIntegration)||missingClosedPlan||historical||closedFix)))return;
+       !settledSeat&&!compatibility&&!settledPeerQuota&&(old.stages.some((s:Row)=>s.dispatched&&!s.returned)||!(ended&&(changedCriteria||changedIntegration)||missingClosedPlan||historical||closedFix)))return;
     const packet=this.db.prepare('SELECT * FROM packets WHERE id=? AND item=?').get(packetId,item) as Row;
     const summary=JSON.parse(packet.summary),criteriaSha256=criteria?hash(canonical(criteria)):null;
     // Preserve the source packet and its W1/W2 bytes. The new formal request
     // carries the changed requirement, so the original operation stays intact.
     const mode=settledSeat?{formalPeerSelection:formalPeerChoice(request)}:historical||missingClosedPlan?{formalProjectWorkTest:criteriaSha256}:
       closedFix?{closedFailedFix:old.operation}:compatibility?{reviewCompatibility:compatibility,originalReview:old.operation}:
+      settledPeerQuota?{closedPeerProviderFailure:old.operation}:
       changedIntegration?{formalIntegration:binding!.integration!.evidenceSha256}:{};
     const fingerprint=hash(canonical({previous:packet.fingerprint,formalProjectCriteria:criteriaSha256,...mode}));
     const next=Number(this.db.prepare(`INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at)
@@ -1059,9 +1070,16 @@ export class FormalReviews{
     const dispatched=stages.filter(s=>s.dispatched&&s.stage.role!=='test');
     const unmatched=dispatched.filter(s=>!s.returned).map(s=>s.stage.key);
     if(canonical(unmatched)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
-       gap.unretainedStage&&gap.reason!=='formal_review_capture_retention_limit'||
+       gap.unretainedStage&&!['formal_review_capture_retention_limit','native_provider_subscription_quota_exhausted'].includes(gap.reason)||
        gap.unsentStage&&(gap.reason!=='formal_review_capture_budget'||!stages.some(s=>s.stage.key===gap.unsentStage&&!s.dispatched)))
       throw new Error('formal_capture_gap_unbound');
+    if(gap.reason==='native_provider_subscription_quota_exhausted'){
+      if(f.request.nativePeerWorkspace!==true||!gap.unretainedStage||
+         !dispatched.some(s=>s.stage.key===gap.unretainedStage&&s.stage.role==='verifier_impact')||
+         !Number.isSafeInteger(gap.failedPeerPrompt)||gap.failedPeerPrompt!<1)
+        throw new Error('formal_capture_gap_unbound');
+      verifyCaptureGap(f.request.directory,gap);
+    }else if(gap.failedPeerPrompt!==undefined)throw new Error('formal_capture_gap_unbound');
     for(const role of ['reviewer','verifier_impact'] as const){
       const owned=gap.lanes.filter(lane=>lane.role===role),inputs=dispatched.filter(s=>
         (s.stage.role==='verifier_impact'?'verifier_impact':'reviewer')===role).map(s=>s.stage.inputSha256);

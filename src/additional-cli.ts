@@ -2,7 +2,7 @@
  * profiles for previously registered material-only sessions. */
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {readFile,mkdir,access,readdir,lstat,realpath,symlink,unlink} from 'node:fs/promises';
+import {readFile,writeFile,mkdir,access,readdir,lstat,realpath,symlink,unlink} from 'node:fs/promises';
 import {readFileSync,readdirSync,existsSync} from 'node:fs';
 import {join,dirname,isAbsolute} from 'node:path';
 import {homedir} from 'node:os';
@@ -219,6 +219,7 @@ export class ExtraCliSession{
       const observed=JSON.parse((await regular(join(this.directory,'profile-observed.json'))).toString());
       const raw=await regular(observed.source,16*1024*1024),failure=kimiOriginalProviderFailure(raw,input);
       if(failure){
+        await writeFile(join(this.directory,'provider-wire-'+requestId+'.ndjson'),raw,{flag:'wx',mode:0o600});
         save(join(this.directory,'provider-failure-'+requestId+'.json'),{
           ...failure,sessionId:this.session.sessionId,requestId,inputSha256:hash(input),wireSha256:hash(raw),inputSubmitted:true,automaticResend:false
         });

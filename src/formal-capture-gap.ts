@@ -2,7 +2,8 @@ import {createHash} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,readdirSync,readSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {safeRelativePath} from './authority-contract.js';
-import {processState} from './repair-workspace.js';
+import {ownedProcessGroupEnded,processState} from './repair-workspace.js';
+import {kimiOriginalProviderFailure} from './additional-cli.js';
 import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
@@ -73,10 +74,39 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const original=join(directory,`round-${gap.round}-${name}-initial`);
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       readCaptureGapOriginals(original,Object.keys(lane.files),lane.files);
+      if(gap.failedPeerPrompt!==undefined&&lane.role==='verifier_impact'){
+        const checked=readFormalPeerQuota(original,gap.failedPeerPrompt,lane.files);
+        if(checked.sessionId!==lane.sessionId||checked.inputSha256!==lane.inputs.at(-1))throw new Error('formal_capture_gap_unbound');
+      }
     }
   }catch(error){
     throw new Error('formal_capture_gap_originals_unavailable',{cause:error});
   }
+}
+
+export function readFormalPeerQuota(directory:string,requestId:number,files?:Lane['files']){
+  if(!Number.isSafeInteger(requestId)||requestId<1)throw new Error('formal_capture_gap_unbound');
+  const read=(name:string)=>{
+    const path=join(directory,name),stat=lstatSync(path),ref=files?.[name];
+    if(!stat.isFile()||stat.nlink!==1||realpathSync(path)!==path||stat.size>16*1024*1024||files&&!ref)
+      throw new Error('formal_capture_gap_unbound');
+    const bytes=readFileSync(path);
+    if(ref&&(bytes.length!==ref.bytes||hash(bytes)!==ref.sha256))throw new Error('formal_capture_gap_unbound');
+    return bytes;
+  };
+  const frames=(name:string)=>read(name).toString().trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  const requests=frames('stdin.ndjson').filter(row=>row.method==='session/prompt');
+  const request=requests.at(-1),sessionId=request?.params?.sessionId,input=request?.params?.prompt?.[0]?.text;
+  const replies=frames('stdout.ndjson').filter(row=>!row.method&&row.id===requestId);
+  const raw=read('provider-wire-'+requestId+'.ndjson'),record=JSON.parse(read('provider-failure-'+requestId+'.json').toString());
+  const process=JSON.parse(read('process.json').toString());
+  if(request?.id!==requestId||typeof sessionId!=='string'||typeof input!=='string'||replies.length!==1||
+     replies[0].result?.stopReason!=='end_turn'||!ownedProcessGroupEnded(process.pid))throw new Error('formal_capture_gap_unbound');
+  const failure=kimiOriginalProviderFailure(raw,input),inputSha256=hash(input);
+  if(failure?.reason!=='native_provider_subscription_quota_exhausted'||
+     canonical(record)!==canonical({...failure,sessionId,requestId,inputSha256,wireSha256:hash(raw),inputSubmitted:true,automaticResend:false}))
+    throw new Error('formal_capture_gap_unbound');
+  return {sessionId,inputSha256};
 }
 
 /** Only the original read-only reviewer handshake may precede this closeout. */
