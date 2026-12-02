@@ -204,6 +204,16 @@ export class ExtraCliSession{
     const terminal=this.rpc.events.findIndex((m,i)=>i>=index&&!m.method&&m.result===result);
     const requestId=this.rpc.events[terminal]?.id;
     if(!Number.isInteger(requestId))throw Error('external_cli_response_ambiguous');
+    if(this.nativeWorkspace&&this.tool==='kimi'&&!this.fixture){
+      const observed=JSON.parse((await regular(join(this.directory,'profile-observed.json'))).toString());
+      const raw=await regular(observed.source,16*1024*1024),failure=kimiOriginalProviderFailure(raw,input);
+      if(failure){
+        save(join(this.directory,'provider-failure-'+requestId+'.json'),{
+          ...failure,sessionId:this.session.sessionId,requestId,inputSha256:hash(input),wireSha256:hash(raw),inputSubmitted:true,automaticResend:false
+        });
+        throw Error(failure.reason);
+      }
+    }
     const final=parseAcpPrompt(this.rpc.events.slice(index,terminal+1),this.session.sessionId,result,this.choice??this.nativeDefault,!!this.nativeWorkspace);
     await this.verifyProfile();this.assertCanForward();
     return {final,requestId};
@@ -246,6 +256,22 @@ export class ExtraCliSession{
     if(this.profile?.env.KIMI_CODE_HOME===join(this.directory,kimiData))
       try{await unlink(join(this.directory,kimiData,'credentials'));}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
   }
+}
+export function kimiOriginalProviderFailure(raw:Buffer,input:string){
+  const events=raw.toString().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  const starts=events.filter(row=>row.type==='turn.prompt'&&row.agentId==='main'&&
+    row.origin?.kind==='user'&&canonical(row.input)===canonical([{type:'text',text:input}]));
+  const start=starts[0];
+  if(starts.length!==1||typeof start.promptId!=='string'||!Number.isSafeInteger(start.turnId))return null;
+  const ended=events.filter(row=>row.type==='turn.ended'&&row.agentId==='main'&&row.turnId===start.turnId);
+  const completions=events.filter(row=>row.type==='prompt.completed'&&row.agentId==='main'&&row.promptId===start.promptId);
+  if(ended.length!==1||completions.length!==1||ended[0].reason!=='failed'||completions[0].reason!=='failed'||
+     ended[0].time<start.time||completions[0].time<ended[0].time||
+     ended[0].error?.code!=='provider.api_error'||typeof ended[0].error.message!=='string')return null;
+  const error=ended[0].error;
+  const reason=error.name==='APIProviderQuotaExhaustedError'&&error.details?.statusCode===429&&error.retryable===false
+    ?'native_provider_subscription_quota_exhausted':'native_provider_failed';
+  return {reason,turnId:start.turnId,promptId:start.promptId,original:ended[0],promptCompletion:completions[0]};
 }
 /** Session-wide safety/state events are checked independently from per-input
  * text windows. Moving a text boundary must never hide a tool or foreign run. */

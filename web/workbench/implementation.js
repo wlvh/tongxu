@@ -4,6 +4,8 @@ const implementationProjects=new Map();
 const implementationReason=value=>({
   native_model_cyber_policy_refused:'模型因网络安全规则拒绝了原回合，可查看原始拒绝信息。',
   native_model_refused:'原生模型拒绝了这次执行。原回合已保留。',
+  native_provider_subscription_quota_exhausted:'所选 Kimi 订阅的本期额度已用尽。当前请求已送达，原失败已保留。',
+  native_provider_failed:'原生提供方报告执行失败。原回合已保留。',
   ai_provider_native_restriction_unsupported:'所选程序当前无法应用项目的显式沙箱设置。',
   native_platform_input_or_approval_required:'原生执行器在等待输入或批准。请查看原执行。',
   native_subscription_route_not_confirmed:'当前原生提供方的订阅路径尚未核实。',

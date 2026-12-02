@@ -34,7 +34,7 @@ import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal} from '../../src/repair-native.js';
-import {parseAcpPrompt} from '../../src/additional-cli.js';
+import {kimiOriginalProviderFailure,parseAcpPrompt} from '../../src/additional-cli.js';
 
 const scope=(id=1)=>({account:{id:7},repository:{id,nodeId:'R_'+id,fullName:'fixture/project-'+id}});
 test('a cyber policy result requires the failed terminal of its original turn',()=>{
@@ -878,6 +878,17 @@ test('ACP native results retain same-session tool activity and distinguish expli
  assert.throws(()=>parseAcpPrompt(events,sessionId,{stopReason:'end_turn'}),/external_cli_tool_boundary_failed/);
  assert.throws(()=>parseAcpPrompt(events,'other',{stopReason:'end_turn'},undefined,true),/external_cli_wrong_session/);
  assert.throws(()=>parseAcpPrompt(events,sessionId,{stopReason:'refusal'},undefined,true),/native_model_refused/);
+});
+test('Kimi ACP empty terminal can be tied to the original native provider failure',()=>{
+ const input='Preserve the actual input',promptId='original-prompt',agentId='main',turnId=0;
+ const rows=[{type:'turn.prompt',agentId,turnId,promptId,time:1,origin:{kind:'user'},input:[{type:'text',text:input}]},
+   {type:'turn.ended',agentId,turnId,time:2,reason:'failed',error:{name:'APIProviderQuotaExhaustedError',code:'provider.api_error',message:'Monthly quota used',retryable:false,details:{statusCode:429}}},
+   {type:'prompt.completed',agentId,promptId,time:3,reason:'failed'}];
+ const wire=(events:unknown[])=>Buffer.from(events.map(row=>JSON.stringify(row)).join('\n')+'\n');
+ assert.equal(kimiOriginalProviderFailure(wire(rows),input)?.reason,'native_provider_subscription_quota_exhausted');
+ assert.equal(kimiOriginalProviderFailure(wire(rows),input+' changed'),null);
+ assert.equal(kimiOriginalProviderFailure(wire(rows.slice(0,2)),input),null);
+ assert.equal(kimiOriginalProviderFailure(wire([rows[0],{...rows[1],turnId:1},rows[2]]),input),null);
 });
 
 test('formal peer has a project-scoped override, explicit revert and an independent impact prompt',async t=>{
