@@ -4,7 +4,7 @@ import {promisify} from 'node:util';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,treeHash,safeEnv,projectPathWritable,orderedProjectTree,projectWorkspaceFileLimit,type Tree,type ProjectFiles} from './repair-workspace.js';
+import {gitReadOnly,regular,treeHash,safeEnv,projectPathWritable,orderedProjectTree,projectWorkspaceFileLimit,type Tree,type ProjectFiles} from './repair-workspace.js';
 import {replacementText,projectReplacement,rejectedProjectEditReply,implementationEditProfile,type EditProfile} from './repair-edits.js';
 import {implementationTools} from './implementation-ai.js';
 const exec=promisify(execFile);
@@ -55,6 +55,20 @@ export function replayToolReceipt(before:Tree,p:any,receipt:any,reply:unknown,al
  * bytes. Old profiles retain their existing consumers and wire contract. */
 export async function verifyImplementationEdits(state:any,plan:any,manifest:any,native:string){
  const request=state.plan.request,profile=implementationEditProfile(request,plan,manifest);
+ if(request.nativeExecution&&!state.result?.validationCorrection){
+  if(plan.project.nativeWorkingTree!==true||!request.workspaceRequest.nativeWorkingTree)throw new Error('implementation_native_execution_changed');
+  if(state.result?.status==='completed'){
+   const {H0,H1,testCandidateBinding,diff}=state.result;
+   const [parent,tree,observedDiff]=await Promise.all([
+    gitReadOnly(plan.workspace,['rev-parse',H1+'^']),
+    gitReadOnly(plan.workspace,['rev-parse',H1+'^{tree}']),
+    gitReadOnly(plan.workspace,['diff','--no-ext-diff','--no-textconv','--binary',H0,H1,'--']),
+   ]);
+   if(parent!==H0||tree!==testCandidateBinding?.testedTree||observedDiff!==diff)
+    throw new Error('implementation_native_git_capture_changed');
+  }
+  return;
+ }
  const projectFiles=request.workspaceRequest.projectFiles?{protectedPaths:request.workspaceRequest.protectedPaths}:undefined;
  if(!profile&&!projectFiles)return;
  const tools=projectFiles?implementationTools(request,plan,manifest):null;

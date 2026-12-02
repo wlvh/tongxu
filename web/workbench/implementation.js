@@ -1,7 +1,13 @@
 // The normal project page supplies an adopted option and request identity.
 // Paths, commands, permissions and native role remain with the trusted host.
 const implementationProjects=new Map();
-const implementationReason=value=>({task_observation_size_limit:'本次任务的完整来源记录超过当前保存范围，尚未发送；请核对所选文件和原准备现场。',reception_seats_full:'原队列席位正在占用；原请求已保留，席位释放后可继续原请求。',implementation_original_plan_changed:'原准备计划与固定输入不同，已保留原件并暂停。',implementation_original_input_changed:'原输入清单或初始文件树改变，不能继续发送。',implementation_initial_tree_changed:'原工作区或暂存内容已经改变，不能作为未发准备继续。',implementation_original_operation_must_be_read:'原操作含有准备之外的执行证据，请先核对原执行，不会重发。',writer_active_or_unknown:'工作区仍有写者占用或状态未知，不能开始新的写入。',fresh_original_held_resource_claim_required:'原资源领取未能确认为当前有效，等待原提供者核实。',implementation_issue_source_changed:'Issue 正文与审定版本不同，已暂停发送。请先核对采用的要求。',implementation_issue_not_adopted:'这张 Issue 还没有本入口可核对的审定依据。',implementation_original_responsibility_pending:'已有同一入口的任务尚未结束；请查看原请求。',implementation_original_resources_unresolved:'原执行的资源结果仍未核清，暂不启动下一项工作。',implementation_sent_or_unknown_never_resend:'原输入已发送或仍待核实；请查看原运行，不会另发一次。',implementation_stopped:'本次实施已请求停止，已有文件和原记录保留。',implementation_resource_binding_required:'当前资源账本还没有绑定这次实施，尚未启动。',implementation_original_catalog_changed:'本次请求采用的配置已经改变，原请求保留，不能静默换绑。',implementation_original_capture_changed:'原始捕获未能通过完整性核对，不能显示为完整成果。'}[value]||readableReason(value));
+const implementationReason=value=>({
+  native_model_cyber_policy_refused:'模型因网络安全规则拒绝了原回合，可查看原始拒绝信息。',
+  native_platform_input_or_approval_required:'原生执行器在等待输入或批准。请查看原执行。',
+  native_subscription_route_not_confirmed:'当前原生提供方的订阅路径尚未核实。',
+  ordinary_usage_unavailable:'当前订阅的普通用量不可用。',
+  executor_wait_timeout:'等待原生模型结果超时，原回合结果待核。',
+task_observation_size_limit:'本次任务的完整来源记录超过当前保存范围，尚未发送；请核对所选文件和原准备现场。',reception_seats_full:'原队列席位正在占用；原请求已保留，席位释放后可继续原请求。',implementation_original_plan_changed:'原准备计划与固定输入不同，已保留原件并暂停。',implementation_original_input_changed:'原输入清单或初始文件树改变，不能继续发送。',implementation_initial_tree_changed:'原工作区或暂存内容已经改变，不能作为未发准备继续。',implementation_original_operation_must_be_read:'原操作含有准备之外的执行证据，请先核对原执行，不会重发。',writer_active_or_unknown:'工作区仍有写者占用或状态未知，不能开始新的写入。',fresh_original_held_resource_claim_required:'原资源领取未能确认为当前有效，等待原提供者核实。',implementation_issue_source_changed:'Issue 正文与审定版本不同，已暂停发送。请先核对采用的要求。',implementation_issue_not_adopted:'这张 Issue 还没有本入口可核对的审定依据。',implementation_original_responsibility_pending:'已有同一入口的任务尚未结束；请查看原请求。',implementation_original_resources_unresolved:'原执行的资源结果仍未核清，暂不启动下一项工作。',implementation_sent_or_unknown_never_resend:'原输入已发送或仍待核实；请查看原运行，不会另发一次。',implementation_stopped:'本次实施已请求停止，已有文件和原记录保留。',implementation_resource_binding_required:'当前资源账本还没有绑定这次实施，尚未启动。',implementation_original_catalog_changed:'本次请求采用的配置已经改变，原请求保留，不能静默换绑。',implementation_original_capture_changed:'原始捕获未能通过完整性核对，不能显示为完整成果。'}[value]||readableReason(value));
 function implementationKey(){return gh.account&&gh.selected?gh.account.id+':'+gh.selected.id:null;}
 function implementationData(){const key=implementationKey();if(!key)return null;if(implementationProjects.get(key)?.epoch!==gh.epoch)implementationProjects.set(key,{epoch:gh.epoch,loaded:false,loading:false,pending:false,error:null,actionError:null,options:[],entries:[]});return implementationProjects.get(key);}
 function loadImplementations(){
@@ -70,6 +76,15 @@ async function openImplementationReport(entry,request,expectedProject=implementa
   try{const result=await api(reportPath);if(nonce!==reportNonce||project!==implementationKey())return;
     $('report-meta').textContent=(result.status==='completed'?'实现与注册测试完成；尚未正式审核、发布或本人验收。':'原执行结果：'+(result.status==='validation_failed'?'注册测试未通过':result.status==='no_change'?'核对完成，无需修改':result.status==='owner_decision_required'?'需要本人决定':result.status))+' 原提交 '+result.H0.slice(0,12)+(result.H1?' → 成果提交 '+result.H1.slice(0,12):'');
     $('report-body').textContent=result.report?.report||(result.observationOnly?'尚无可核对的完整报告；以下是保留工作区的只读差异观察，不表示原执行已结束。':'本请求在发送前撤回，未产生模型报告。');
+    if(result.nativeRuntime){
+      const runtime=result.nativeRuntime;
+      $('report-body').textContent+='\n\n实际执行配置 '+runtime.provider+' / '+runtime.model+' · '+runtime.sandbox+
+        ' · '+(runtime.source==='native_configuration'?'沿用原生配置':'项目手动限制');
+    }
+    if(result.refusal){
+      $('report-meta').textContent='模型因网络安全规则拒绝 · '+result.refusal.provider+' / '+result.refusal.model;
+      $('report-body').textContent=result.refusal.message+'\n\n原回合 '+result.refusal.turnId+' · 候选 '+result.refusal.candidateH;
+    }
     if(result.diff){const label=result.validationFailed?'受测失败树差异':result.observationOnly?'保留工作区差异（只读观察）':'本次代码差异';$('report-body').textContent+='\n\n'+label+'\n'+result.diff;}
     if(result.evidenceGap==='retained_additions_unverified')$('report-body').textContent+='\n\n新增文件证据待核。已显示可读取的 Git 差异。';
     const logs=[];

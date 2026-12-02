@@ -1,6 +1,6 @@
 import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {verifyImplementationEdits} from './implementation-edits.js';
-import {verifyImplementationModel} from './implementation-ai.js';
+import {readImplementationNativeRuntime,verifyImplementationModel} from './implementation-ai.js';
 import {readEndedHostReport,isEndedHostFailure} from './implementation-readonly-failure.js';
 import {assertFirstInputHistory} from './implementation-first-send.js';
 import {validationResultCapture,readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
@@ -67,6 +67,8 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   const root=state.plan.operationRoot,native=await validationResultCapture(state),capture=await readRepairSession(native);
   const manifest=JSON.parse((await regular(join(root,'input-manifest.json'))).toString()),{inputManifestSha256,...original}=manifest;
   const plan=JSON.parse((await regular(state.plan.path)).toString());await verifyImplementationModel(state.plan.request,plan,manifest,native);await verifyImplementationEdits(state,plan,manifest,native);
+  if(state.plan.request.nativeExecution&&canonical(state.result.nativeRuntime)!==canonical(await readImplementationNativeRuntime(native,state.plan.request.nativeExecution)))
+   throw new Error('implementation_native_execution_changed');
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');
   if((covered||state.result.status==='completed')&&manifest.request.workspaceRequest.projectFiles){
    try{

@@ -33,8 +33,76 @@ import {canonical} from '../../src/comparison.js';
 import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
+import {codexCyberPolicyRefusal} from '../../src/repair-native.js';
 
 const scope=(id=1)=>({account:{id:7},repository:{id,nodeId:'R_'+id,fullName:'fixture/project-'+id}});
+test('a cyber policy result requires the failed terminal of its original turn',()=>{
+  const threadId='local-thread',turnId='local-turn',error={codexErrorInfo:'cyberPolicy',message:'The original provider refusal.'};
+  const terminal={method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed'}}};
+  const notice={method:'error',params:{threadId,turnId,willRetry:false,error}};
+  assert.deepEqual(codexCyberPolicyRefusal(terminal,[notice]),{threadId,turnId,error});
+  assert.equal(codexCyberPolicyRefusal(terminal,[{...notice,params:{...notice.params,willRetry:true}}]),null);
+  assert.equal(codexCyberPolicyRefusal(terminal,[{...notice,params:{...notice.params,turnId:'different'}}]),null);
+  assert.equal(codexCyberPolicyRefusal(terminal,[{...notice,params:{...notice.params,error:{...error,codexErrorInfo:'rateLimitExceeded'}}}]),null);
+});
+test('project native execution preference survives reopening and restores inheritance', async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-native-settings-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const config={root,configured:[],disabledMcpServers:[]},selected=scope();
+  let settings=await AISettings.open(config);
+  try{
+    assert.equal(settings.state(selected).nativeExecution,'inherit');
+    const restricted=settings.changeNativeExecution(selected,{revision:0,mode:'read-only'});
+    assert.equal(restricted.nativeExecution,'read-only');
+    assert.equal(settings.snapshot(selected).nativeExecution,'read-only');
+    assert.equal(settings.state(scope(2)).nativeExecution,'inherit');
+    assert.throws(()=>settings.changeNativeExecution(selected,{revision:0,mode:'inherit'}),/ai_settings_revision_changed/);
+  }finally{await settings.close();}
+  settings=await AISettings.open(config);
+  try{
+    assert.equal(settings.state(selected).nativeExecution,'read-only');
+    assert.equal(settings.changeNativeExecution(selected,{revision:1,mode:'inherit'}).nativeExecution,'inherit');
+    assert.equal(settings.snapshot(selected).nativeExecution,undefined);
+  }finally{await settings.close();}
+});
+
+test('the project settings HTTP entry saves a restriction and restores native defaults after reopening',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-native-settings-http-')));
+  const plan=join(root,'workbench.json'),account={id:7,login:'fixture'},repository={
+    id:1,nodeId:'R_1',full_name:'fixture/project-1',description:'Native preference fixture',private:false,archived:false,
+    defaultBranchRef:{name:'main',target:{oid:'a'.repeat(40)}},updated_at:new Date().toISOString()
+  };
+  await writeFile(plan,canonical({schemaVersion:1,kind:'tongxu-local-workbench',title:'Native preference fixture',
+    goal:'Save and reopen the project execution setting',sources:[],githubProjects:true,
+    aiSettings:{root:join(root,'settings'),configured:[],disabledMcpServers:[]}}));
+  const dependencies:NonNullable<Parameters<typeof startWorkbench>[2]>={githubReader:async()=>({
+    query:async op=>({status:200,headers:{},provenance:'gh-http-body',body:canonical({data:op==='projects'?
+      {account:{...account,projects:{nodes:[repository],pageInfo:{hasNextPage:false,endCursor:null}}}}:{account,repository}})})
+  })};
+  let app=await startWorkbench(plan,undefined,dependencies);
+  t.after(async()=>{await app.close();await rm(root,{recursive:true,force:true});});
+  const request=async(path:string,body?:object)=>{
+    const url=new URL(app.url);
+    const response=await fetch(url.origin+path,{
+      headers:{Authorization:'Bearer '+url.hash.slice(1),'X-Tongxu-Account':'7','X-Tongxu-Project':'1',
+        ...(body?{Origin:url.origin,'Content-Type':'application/json'}:{})},
+      ...(body?{method:'POST',body:canonical(body)}:{})
+    });
+    assert.equal(response.status,200);
+    return response.json() as Promise<{revision:number;nativeExecution:string;modelInputsFromDiscovery:number}>;
+  };
+  await request('/api/github/projects');
+  assert.equal((await request('/api/ai-settings')).nativeExecution,'inherit');
+  assert.equal((await request('/api/ai-settings/native-execution',{revision:0,mode:'read-only'})).nativeExecution,'read-only');
+  await app.close();
+  app=await startWorkbench(plan,undefined,dependencies);
+  await request('/api/github/projects');
+  const cold=await request('/api/ai-settings');
+  assert.equal(cold.nativeExecution,'read-only');
+  const restored=await request('/api/ai-settings/native-execution',{revision:cold.revision,mode:'inherit'});
+  assert.equal(restored.nativeExecution,'inherit');
+  assert.equal(restored.modelInputsFromDiscovery,0);
+});
 for(const mode of ['controller','listed','unlisted'] as const)test('installed Tongxu proof is looked up across repositories '+mode,async t=>{
  const business=await formalFixture(t),release=await receiverFixture(t,'complete',1,true,'wlvh/tongxu');
  const item=release.q.status().items.find((row:any)=>row.id===release.item)!,c=item.candidate;

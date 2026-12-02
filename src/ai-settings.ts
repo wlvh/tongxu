@@ -44,7 +44,11 @@ export type AISettingChoice=AIModelChoice&{providerId:string};
 export type AIRuntimeChoice=AIModelChoice&{tool:AIProgram;executable:string;resolvedModel:string|null;settingsRevision:number;role:AIRole;project:{account:number;repository:number;nodeId:string};catalogObservedAt:string};
 export type AISettingsConfig=AICatalogConfig&{disabledMcpServers:string[]};
 export type AISettingsScope={account:{id:number};repository:{id:number;nodeId:string;fullName:string}};
-export type AIPreferenceSnapshot={revision:number;scope:AISettingsScope;roles:Partial<Record<AIRole,AIRuntimeChoice>>;errors?:Partial<Record<AIRole,string>>};
+export type ProjectExecutionPreference='inherit'|'read-only'|'workspace-write';
+export type AIPreferenceSnapshot={revision:number;scope:AISettingsScope;roles:Partial<Record<AIRole,AIRuntimeChoice>>;errors?:Partial<Record<AIRole,string>>;nativeExecution?:ProjectExecutionPreference};
+export function projectExecutionPreference(value:unknown):value is ProjectExecutionPreference {
+  return value==='inherit'||value==='read-only'||value==='workspace-write';
+}
 export type WorkflowActivationEvidence={runtimeHead:string;runtimeFilesSha256:string;operation:string;materialSha256:string;testReport:string;
   release?:{repository:string;pr:number;H:string;B:string;target:string;tree:string;merge?:{operation:string;commit:string;targetTip:string};
     actual?:{base:string;tree:string;validationSha256:string;review:'equivalent'|'actual-merge-review'}}};
@@ -58,7 +62,7 @@ export const currentAIPreferences=(roles?:AIRole[])=>{const snapshot=context.get
  * validates repository, role profile, billing and its frozen operation. */
 export function parseAIPreferences(value:unknown):AIPreferenceSnapshot{
   const v=value as AIPreferenceSnapshot;
-  if(!v||!exactKeys(v,['revision','scope','roles',...(Object.hasOwn(v,'errors')?['errors']:[])])||!Number.isSafeInteger(v.revision)||v.revision<0||!v.scope||!exactKeys(v.scope,['account','repository'])||!exactKeys(v.scope.account,['id'])||!exactKeys(v.scope.repository,['id','nodeId','fullName'])||typeof v.scope.repository.fullName!=='string'||!/^[-\w.]+\/[-\w.]+$/.test(v.scope.repository.fullName))throw new Error('ai_worker_preferences_invalid');
+  if(!v||!exactKeys(v,['revision','scope','roles',...(Object.hasOwn(v,'errors')?['errors']:[]),...(Object.hasOwn(v,'nativeExecution')?['nativeExecution']:[])])||v.nativeExecution!==undefined&&!projectExecutionPreference(v.nativeExecution)||!Number.isSafeInteger(v.revision)||v.revision<0||!v.scope||!exactKeys(v.scope,['account','repository'])||!exactKeys(v.scope.account,['id'])||!exactKeys(v.scope.repository,['id','nodeId','fullName'])||typeof v.scope.repository.fullName!=='string'||!/^[-\w.]+\/[-\w.]+$/.test(v.scope.repository.fullName))throw new Error('ai_worker_preferences_invalid');
   scopeKey(v.scope);if(typeof v.scope.repository.nodeId!=='string'||v.scope.repository.nodeId.length>256)throw new Error('ai_worker_preferences_invalid');
   if(!v.roles||typeof v.roles!=='object'||Array.isArray(v.roles)||Object.keys(v.roles).some(id=>!aiRoles.some(r=>r.id===id)))throw new Error('ai_worker_preferences_invalid');
   for(const [role,c] of Object.entries(v.roles)){
@@ -108,7 +112,12 @@ export class AISettings{
   private constructor(private config:AISettingsConfig,private db:DatabaseSync,private probe:typeof inspectAIProvider,private secretaryExecutable?:string,private workflowPackage=readCodingWorkflowRevision){}
   static async open(config:AISettingsConfig,probe=inspectAIProvider,secretaryExecutable?:string,workflowPackage=readCodingWorkflowRevision){validateAISettingsConfig(config);await mkdir(config.root,{recursive:true,mode:0o700});await privateDirectory(config.root,false);const file=join(config.root,'settings.sqlite');try{await writeFile(file,'',{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST')throw e;}const db=new DatabaseSync(file);db.exec('PRAGMA busy_timeout=1000; CREATE TABLE IF NOT EXISTS catalogs(id INTEGER PRIMARY KEY AUTOINCREMENT,observed TEXT NOT NULL,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS preferences(scope TEXT PRIMARY KEY,revision INTEGER NOT NULL,body TEXT NOT NULL); CREATE TABLE IF NOT EXISTS changes(id INTEGER PRIMARY KEY AUTOINCREMENT,scope TEXT NOT NULL,revision INTEGER NOT NULL,body TEXT NOT NULL,at TEXT NOT NULL); CREATE TABLE IF NOT EXISTS workflow_checks(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request)); CREATE TABLE IF NOT EXISTS workflow_observations(scope TEXT NOT NULL,request TEXT NOT NULL,body TEXT NOT NULL,PRIMARY KEY(scope,request)); CREATE TABLE IF NOT EXISTS workflow_adoption(scope TEXT PRIMARY KEY,body TEXT NOT NULL)');return new AISettings(config,db,probe,secretaryExecutable,workflowPackage);}
   private catalog(){const row=this.db.prepare('SELECT body FROM catalogs ORDER BY id DESC LIMIT 1').get() as {body:string}|undefined;return row?JSON.parse(row.body) as AIProvider[]:[];}
-  private prefs(scope:AISettingsScope){const row=this.db.prepare('SELECT revision,body FROM preferences WHERE scope=?').get(scopeKey(scope)) as {revision:number;body:string}|undefined;return row?{revision:row.revision,choices:JSON.parse(row.body) as Partial<Record<AIRole,AISettingChoice>>}:{revision:0,choices:{}};}
+  private prefs(scope:AISettingsScope){
+    const row=this.db.prepare('SELECT revision,body FROM preferences WHERE scope=?').get(scopeKey(scope)) as {revision:number;body:string}|undefined;
+    const {nativeExecution='inherit',...choices}=JSON.parse(row?.body??'{}') as Partial<Record<AIRole,AISettingChoice>>&{nativeExecution?:ProjectExecutionPreference};
+    if(!projectExecutionPreference(nativeExecution))throw new Error('ai_settings_request_invalid');
+    return {revision:row?.revision??0,choices,nativeExecution};
+  }
   defaultSecretary(){
     if(!this.secretaryExecutable)return null;
     const provider=this.catalog().find(p=>p.tool==='codex'&&externalExecutableFamily(p.path)===externalExecutableFamily(this.secretaryExecutable!));
@@ -305,12 +314,33 @@ export class AISettings{
     const b=body as any;if(!exactKeys(b,['revision','role','choice'])||!Number.isSafeInteger(b.revision)||b.revision<0||!aiRoles.some(r=>r.id===b.role)||!(b.choice===null||exactKeys(b.choice,['providerId','model','effort'])&&typeof b.choice.providerId==='string'))throw new Error('ai_settings_request_invalid');
     if(b.choice!==null)this.resolveChoice(scope,b.role,b.choice,b.revision+1);
     this.db.exec('BEGIN IMMEDIATE');try{const old=this.prefs(scope);if(old.revision!==b.revision)throw new Error('ai_settings_revision_changed');const choices={...old.choices};if(b.choice===null)delete choices[b.role as AIRole];else choices[b.role as AIRole]=b.choice;const revision=old.revision+1;
-      this.db.prepare('INSERT INTO preferences VALUES (?,?,?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,body=excluded.body').run(scopeKey(scope),revision,canonical(choices));this.db.prepare('INSERT INTO changes(scope,revision,body,at) VALUES (?,?,?,?)').run(scopeKey(scope),revision,canonical({role:b.role,choice:b.choice}),new Date().toISOString());this.db.exec('COMMIT');
+      this.writePreferences(scope,revision,choices,old.nativeExecution,{role:b.role,choice:b.choice});this.db.exec('COMMIT');
     }catch(e){this.db.exec('ROLLBACK');throw e;}return this.state(scope);
+  }
+  changeNativeExecution(scope:AISettingsScope, body:unknown) {
+    const change=body as {revision:number;mode:ProjectExecutionPreference};
+    if(!exactKeys(change,['revision','mode'])||!Number.isSafeInteger(change.revision)||change.revision<0||!projectExecutionPreference(change.mode))
+      throw new Error('ai_settings_request_invalid');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const old=this.prefs(scope);
+      if(old.revision!==change.revision)throw new Error('ai_settings_revision_changed');
+      if(old.nativeExecution!==change.mode)this.writePreferences(scope,old.revision+1,old.choices,change.mode,{nativeExecution:change.mode});
+      this.db.exec('COMMIT');
+    } catch(error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+    return this.state(scope);
+  }
+  private writePreferences(scope:AISettingsScope,revision:number,choices:Partial<Record<AIRole,AISettingChoice>>,nativeExecution:ProjectExecutionPreference,change:unknown){
+    const body=nativeExecution==='inherit'?choices:{...choices,nativeExecution};
+    this.db.prepare('INSERT INTO preferences VALUES (?,?,?) ON CONFLICT(scope) DO UPDATE SET revision=excluded.revision,body=excluded.body').run(scopeKey(scope),revision,canonical(body));
+    this.db.prepare('INSERT INTO changes(scope,revision,body,at) VALUES (?,?,?,?)').run(scopeKey(scope),revision,canonical(change),new Date().toISOString());
   }
   private resolveChoice(scope:AISettingsScope,role:AIRole,choice:AISettingChoice,revision:number):AIRuntimeChoice{
     const provider=this.catalog().find(p=>p.id===choice.providerId);if(!provider?.available)throw new Error('ai_selected_provider_unavailable');if(role==='implementer'&&provider.tool!=='codex')throw new Error('ai_implementer_codex_required');const need=aiRoles.find(r=>r.id===role)!.need;if(!(need==='formalPeerReports'?supportsFormalPeer(provider):provider.capabilities[need]))throw new Error('ai_role_tools_not_supported');const model=requireModelChoice(provider.models,{model:choice.model,effort:choice.effort});return {tool:provider.tool,executable:provider.path,model:choice.model,effort:choice.effort,resolvedModel:model.resolvedId,settingsRevision:revision,role,project:{account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId},catalogObservedAt:provider.observedAt};
   }
-  snapshot(scope:AISettingsScope):AIPreferenceSnapshot{const p=this.prefs(scope),roles:AIPreferenceSnapshot['roles']={},errors:AIPreferenceSnapshot['errors']={};for(const [role,choice] of Object.entries(p.choices))try{roles[role as AIRole]=this.resolveChoice(scope,role as AIRole,choice,p.revision);}catch(e){errors[role as AIRole]=e instanceof Error?e.message:'ai_selected_provider_unavailable';}return {revision:p.revision,scope:structuredClone(scope),roles,errors};}
+  snapshot(scope:AISettingsScope):AIPreferenceSnapshot{const p=this.prefs(scope),roles:AIPreferenceSnapshot['roles']={},errors:AIPreferenceSnapshot['errors']={};for(const [role,choice] of Object.entries(p.choices))try{roles[role as AIRole]=this.resolveChoice(scope,role as AIRole,choice,p.revision);}catch(e){errors[role as AIRole]=e instanceof Error?e.message:'ai_selected_provider_unavailable';}return {revision:p.revision,scope:structuredClone(scope),roles,errors,...(p.nativeExecution!=='inherit'?{nativeExecution:p.nativeExecution}:{})};}
   async close(){await this.scanning?.catch(()=>{});await Promise.allSettled([...this.workflowRequests.values()].map(r=>r.result));this.db.close();}
 }

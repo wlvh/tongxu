@@ -23,6 +23,7 @@ export type ProjectContract = {
   queueOperation?: { store: string; operation: string;sourceReviewOperation?:string;memberReturnSha256?:string };
   materialView?: 'selected_files';
   projectFiles?:true;
+  nativeWorkingTree?:true;
 };
 export type ProjectRequest = {
   schemaVersion: 1; kind: 'tongxu-project-repair-request'; executionRoot: string; objects: string; candidate: Candidate;
@@ -36,12 +37,14 @@ export type ProjectRequest = {
   materialView?: 'selected_files';
   projectFiles?:true;
   formalProjectFileTools?:typeof projectFileMovesVersion;
+  nativeWorkingTree?:true;
 };
 export function validProjectOutputDirectories(value:unknown):value is string[] {
   return Array.isArray(value) && value.length <= 16 && value.every(relative) && new Set(value).size === value.length &&
     !value.some(x => value.some(y => y !== x && x.startsWith(y + '/')));
 }
 export function validateProjectContract(p: ProjectContract, grant: Grant) {
+  if (p.nativeWorkingTree !== undefined && (p.nativeWorkingTree !== true || !p.projectFiles)) throw new Error('invalid_native_project_working_tree');
   if(p.expectedImage!==undefined&&(typeof p.expectedImage!=='string'||!/^sha256:[a-f0-9]{64}$/.test(p.expectedImage)))throw new Error('invalid_project_test_image');
   if(p.materialView!==undefined&&p.materialView!=='selected_files')throw new Error('invalid_project_material_view');
   const c = p?.sourceCandidate;
@@ -124,7 +127,7 @@ export function projectModelTestResult(result: any) {
 export async function bindProjectTestToCandidate(workspace: string, candidate: Candidate, tests: any) {
   if (!commit.test(candidate.H) || tests.kind !== 'registered-project-tests-v1' || tests.executionHealthy !== true || !commit.test(tests.H) || !commit.test(tests.T)) throw new Error('project_candidate_test_binding_unavailable');
   const head = await git(workspace, ['rev-parse', 'HEAD']), candidateTree = await git(workspace, ['rev-parse', candidate.H + '^{tree}']);
-  const workingTreeSha256 = treeHash(await tree(workspace, true));
+  const workingTreeSha256 = treeHash(await tree(workspace, true, tests.sourceInput?.nativeWorkingTree === true));
   if (head !== candidate.H || candidateTree !== tests.T || workingTreeSha256 !== tests.candidateTreeSha256 || !tests.tools.every((t: any) => t.inputUnchanged === true && t.dependenciesUnchanged === true)) throw new Error('project_candidate_test_tree_mismatch');
   return { kind: 'host-observed-candidate-test-binding', schemaVersion: 1, candidate, candidateTree,
     testedCommit: tests.H, testedTree: tests.T, workingTreeSha256, testPlanSha256: tests.testPlanSha256,
@@ -164,7 +167,7 @@ export async function prepareProjectRepair(configPath: string, requestPath: stri
   if(r.dependencyHash!==undefined&&r.dependencyHash!==dependencyHash)throw new Error('project_dependencies_changed');
   const workspace = join(root, 'workspace');
   const grant: Grant = { id: randomUUID(), source: a.source, workspace, H: r.candidate.H, treeSha256: '', allowedPaths: r.allowedPaths, allowRepair: a.allowRepair, allowReconcileEnded: a.allowReconcileEnded, maxRepairRounds: a.maxRepairRounds, profile: 'project-v1', materialPaths: r.materialPaths, ...(r.projectFiles?{projectFiles:{protectedPaths:r.protectedPaths}}:{}) };
-  const project: ProjectContract = { sourceCandidate: r.candidate, materialPaths: r.materialPaths, protectedPaths: r.protectedPaths, contract: r.contract, testPlan: join(root, 'test-plan.json'), testPlanSha256: hash(testBytes), dependencyHash, generatedDirectories: r.generatedDirectories, ...(r.expectedImage!==undefined?{expectedImage:r.expectedImage}:{}),...(r.priorReview ? { priorReview: r.priorReview } : {}), ...(r.queueOperation ? { queueOperation: r.queueOperation } : {}),...(r.materialView?{materialView:r.materialView}:{}),...(r.projectFiles?{projectFiles:true as const}:{}) };
+  const project: ProjectContract = { sourceCandidate: r.candidate, materialPaths: r.materialPaths, protectedPaths: r.protectedPaths, contract: r.contract, testPlan: join(root, 'test-plan.json'), testPlanSha256: hash(testBytes), dependencyHash, generatedDirectories: r.generatedDirectories, ...(r.expectedImage!==undefined?{expectedImage:r.expectedImage}:{}),...(r.priorReview ? { priorReview: r.priorReview } : {}), ...(r.queueOperation ? { queueOperation: r.queueOperation } : {}),...(r.materialView?{materialView:r.materialView}:{}),...(r.projectFiles?{projectFiles:true as const}:{}),...(r.nativeWorkingTree?{nativeWorkingTree:true as const}:{}) };
   validateProjectContract(project, grant);
   for (const h of [r.candidate.H, r.candidate.B]) if (await git(r.objects, ['rev-parse', h + '^{commit}']) !== h) throw new Error('project_source_object_changed');
   const sourceMergeBase = await git(r.objects, ['merge-base', r.candidate.B, r.candidate.H]);
@@ -208,7 +211,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
     if(startGate?.expectedImage!==undefined&&startGate.expectedImage!==p.expectedImage)throw new Error('project_work_environment_changed_prepare_again');
     startGate={...startGate,expectedImage:p.expectedImage};
   }
-  const fixed = await projectTestPlan(p), current = await tree(workspace, true), inputHash = treeHash(current);
+  const fixed = await projectTestPlan(p), current = await tree(workspace, true, p.nativeWorkingTree), inputHash = treeHash(current);
   const sourceHead = await git(workspace, ['rev-parse', 'HEAD']), sourceHeadTree = await git(workspace, ['rev-parse', sourceHead + '^{tree}']);
   if (fixed.dependencies && Object.keys(current).some(path => path === 'node_modules' || path.startsWith('node_modules/'))) throw new Error('project_dependency_overlaps_source');
   await privateDirectory(directory, true); const work = join(directory, 'work'), output = join(directory, 'output');
@@ -339,10 +342,10 @@ export async function testProject(workspace: string, directory: string, p: Proje
     tools.push({ id: tool.id, argv: tool.argv, status: r.status, exitCode: r.exitCode, inputUnchanged, dependenciesUnchanged, generatedArtifacts, registeredSampleIds: tool.expectedSampleIds ?? [], ...(sampleSet ? { sampleSet } : {}), stdout: r.stdout.toString().slice(0, 16000), stderr: r.stderr.toString().slice(0, 16000), stdoutSha256: hash(r.stdout), stderrSha256: hash(r.stderr), dockerRecordSha256: hash(r.record) });
     if (!executionHealthy || r.exitCode !== 0) break;
   }
-  if (treeHash(await tree(workspace, true)) !== inputHash) throw new Error('repair_workspace_changed_during_tests');
+  if (treeHash(await tree(workspace, true, p.nativeWorkingTree)) !== inputHash) throw new Error('repair_workspace_changed_during_tests');
   const passed = executionHealthy && tools.length === fixed.plan.tools.length && tools.every(t => t.status === 'completed' && t.exitCode === 0 && (!t.sampleSet || t.sampleSet.complete && t.sampleSet.samples.every(s => s.status === 'ok')));
   const result = { kind: 'registered-project-tests-v1', passed, executionHealthy, candidateTreeSha256: inputHash, H, T,
-    sourceInput: { sourceHead, sourceHeadTree, frozenWorkingTreeSha256: inputHash, testedCommit: H, testedTree: T, matchesSourceHeadTree: sourceHeadTree === T, scope: 'frozen_working_files; uncommitted changes need a later committed-candidate binding',...(p.projectFiles?{executionView:'project_candidate_checkout',gitMetadataMounted:false}:p.materialView?{executionView:'selected_material_files',gitMetadataMounted:false,unselectedRuntimeBehavior:'not_executed'}:{}) },
+    sourceInput: { sourceHead, sourceHeadTree, frozenWorkingTreeSha256: inputHash, testedCommit: H, testedTree: T, matchesSourceHeadTree: sourceHeadTree === T, scope: 'frozen_working_files; uncommitted changes need a later committed-candidate binding',...(p.projectFiles?{executionView:'project_candidate_checkout',gitMetadataMounted:false,...(p.nativeWorkingTree?{nativeWorkingTree:true as const}:{})}:p.materialView?{executionView:'selected_material_files',gitMetadataMounted:false,unselectedRuntimeBehavior:'not_executed'}:{}) },
     tools, failure: executionHealthy ? null : 'test_execution_or_input_unverified', exit: { code: passed ? 0 : 1, signal: null }, businessCorrectness: 'requires_independent_review', testPlanSha256: p.testPlanSha256 };
   save(join(directory, 'result.json'), result); save(join(directory, 'test-progress.json'), { phase: 'completed', toolsRequested: tools.length }); return result;
 }

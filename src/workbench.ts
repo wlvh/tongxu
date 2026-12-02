@@ -988,10 +988,11 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           url.searchParams.get('checkRequestId')??undefined));return;}
         const prompt=/^\/api\/ai-settings\/prompts\/([a-z_]+)$/.exec(url.pathname);if(req.method==='GET'&&prompt){json(res,200,await ai.prompt(prompt[1]!,selection));return;}
         if(req.method==='GET'&&url.pathname==='/api/ai-settings'){json(res,200,ai.state(selection));return;}
-        if(req.method!=='POST'||!['/api/ai-settings/scan','/api/ai-settings/role','/api/ai-settings/workflow/check','/api/ai-settings/workflow/activate'].includes(url.pathname)){json(res,405,{error:'ai_settings_route_not_allowed'});return;}
+        if(req.method!=='POST'||!['/api/ai-settings/scan','/api/ai-settings/role','/api/ai-settings/native-execution','/api/ai-settings/workflow/check','/api/ai-settings/workflow/activate'].includes(url.pathname)){json(res,405,{error:'ai_settings_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let bytes=0;for await(const chunk of req){bytes+=chunk.length;if(bytes>8192){json(res,413,{error:'ai_settings_request_invalid'});return;}chunks.push(Buffer.from(chunk));}
         const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));await verifyProject(selection);
+        if(url.pathname.endsWith('/native-execution')){json(res,200,ai.changeNativeExecution(selection,body));return;}
         if(url.pathname.endsWith('/workflow/check')){json(res,200,await ai.checkWorkflow(selection,body,()=>verifyProject(selection),dependencies?.workflowUpstream));return;}
         if(url.pathname.endsWith('/workflow/activate')){
           const activation=await ai.activateWorkflow(selection,body,()=>verifyProject(selection),

@@ -41,22 +41,41 @@ export async function regular(path: string, limit = 1024 * 1024) {
 export const projectWorkspaceFileLimit = 512 * 1024;
 export const projectWorkspaceTreeLimit = 16 * 1024 * 1024;
 export type Tree = Record<string, { sha256: string; bytes: number; text: string; executable?: number }>;
-export async function tree(workspace: string, project = false): Promise<Tree> {
+export async function tree(workspace: string, project = false, gitFiles = false): Promise<Tree> {
   if (await realpath(workspace) !== workspace) throw new Error('noncanonical_workspace');
   const result: Tree = Object.create(null);
   let bytes = 0;
   const limit = project ? projectWorkspaceTreeLimit : 1024 * 1024;
+  const record = async (path: string, full: string, st: Awaited<ReturnType<typeof lstat>>) => {
+    const b = await regular(full, project ? projectWorkspaceFileLimit : 256 * 1024);
+    if ((bytes += b.length) > limit) throw new Error('repair_workspace_limit');
+    result[path] = { sha256: hash(b), bytes: b.length, text: new TextDecoder('utf8', { fatal: true }).decode(b), ...(project ? { executable: Number(st.mode) & 0o111 } : {}) };
+  };
+  if (gitFiles) {
+    const paths = new Set((await gitReadOnly(workspace, ['ls-files', '-z', '--cached', '--others', '--exclude-standard'])).split('\0'));
+    paths.delete('');
+    if (paths.size > 2048) throw new Error('repair_workspace_limit');
+    for (const path of paths) {
+      if (!projectFilePath(path)) throw new Error('unsafe_workspace_entry');
+      const full = join(workspace, path);
+      const st = await lstat(full).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      if (!st) continue;
+      if (!st.isFile() || await realpath(full) !== full) throw new Error('unsafe_workspace_entry');
+      await record(path, full, st);
+    }
+    if (Buffer.byteLength(JSON.stringify(result)) > limit) throw new Error('repair_workspace_limit');
+    return orderedProjectTree(result);
+  }
   const walk = async (sub: string) => {
     for (const name of (await readdir(join(workspace, sub))).sort()) {
       if (!sub && name === '.git') continue;
       const path = sub ? sub + '/' + name : name, full = join(workspace, path), st = await lstat(full);
       if (st.isSymbolicLink() || !/^[A-Za-z0-9_.\/-]+$/.test(path)) throw new Error('unsafe_workspace_entry');
       if (st.isDirectory()) await walk(path);
-      else {
-        const b = await regular(full, project ? projectWorkspaceFileLimit : 256 * 1024);
-        if ((bytes += b.length) > limit) throw new Error('repair_workspace_limit');
-        result[path] = { sha256: hash(b), bytes: b.length, text: new TextDecoder('utf8', { fatal: true }).decode(b), ...(project ? { executable: st.mode & 0o111 } : {}) };
-      }
+      else await record(path, full, st);
       if (Object.keys(result).length > (project ? 2048 : 30)) throw new Error('repair_workspace_limit');
     }
   };
@@ -273,7 +292,7 @@ export class RepairTools {
   private handoffSerial = 0;
   private expectedHead: string;
   private initial:Tree;
-  constructor(readonly workspace: string, readonly operation: string, readonly grant: Grant, readonly lease: Lease, readonly node: string, private expected: Tree, initialHead = grant.H, private projectTest?: (directory: string,beforeRegistration?:()=>void) => Promise<unknown>, private externalGate?: (effect?: () => void) => void,private refreshExternal?:()=>Promise<void>,private indexView?:SelectedGitView,readonly editProfile?:EditProfile,commitBase:Tree=expected) {
+  constructor(readonly workspace: string, readonly operation: string, readonly grant: Grant, readonly lease: Lease, readonly node: string, private expected: Tree, initialHead = grant.H, private projectTest?: (directory: string,beforeRegistration?:()=>void) => Promise<unknown>, private externalGate?: (effect?: () => void) => void,private refreshExternal?:()=>Promise<void>,private indexView?:SelectedGitView,readonly editProfile?:EditProfile,commitBase:Tree=expected,private readonly nativeGitFiles=false) {
     parseEditProfile(editProfile);this.expectedHead=initialHead;this.initial={...commitBase};
     if(grant.projectFiles&&(grant.profile!=='project-v1'||indexView||grant.allowedPaths.length))throw new Error('project_file_scope_conflicts_with_selected_paths');
   }
@@ -287,9 +306,16 @@ export class RepairTools {
     if (await git(this.workspace, ['rev-parse', 'HEAD']) !== this.expectedHead) throw new Error('candidate_changed_during_operation');
     const project = this.grant.profile === 'project-v1';
     if (await git(this.workspace, ['rev-parse', project ? 'refs/heads/project-base' : 'refs/heads/fixture-base']) !== this.grant.H || await git(this.workspace, ['branch', '--show-current']) !== (project ? 'repair-project' : 'repair-fixture')) throw new Error('candidate_base_or_branch_changed');
-    const current = await tree(this.workspace, project);
+    const current = await tree(this.workspace, project, this.nativeGitFiles);
     if (treeHash(current) !== treeHash(this.expected)) throw new Error('workspace_changed_outside_registered_tool');
     await checkRepairIndex(this.workspace,this.operation,this.grant.projectFiles?this.writableChanges(current):this.grant.allowedPaths,current,this.indexView,false,!!this.grant.projectFiles);return current;
+  }
+  async observeEndedNativeChanges() {
+    if (!this.nativeGitFiles || !this.grant.projectFiles || this.phase !== 'write') throw new Error('native_project_write_not_owned');
+    const current = await tree(this.workspace, true, true);
+    this.writableChanges(current);
+    this.expected = current;
+    return this.check();
   }
   private handoffContents(to:string,sessionContinuity:'same_fact_verifier_session'|'new_implementer_context',verifiedTreeSha256:string){
     return JSON.stringify({from:'trusted-preparer',to,sessionContinuity,grant:this.grant,lease:this.lease,verifiedTreeSha256,backgroundCommands:'none-active-in-managed-workspace'});

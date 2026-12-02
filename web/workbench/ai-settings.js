@@ -175,12 +175,42 @@ async function openCodingWorkflowSource(requestId,error){
     $('report-body').textContent=workflowCheckReasons[e.message]||aiError(e);
   }
 }
+async function saveProjectExecution(mode){
+  const page=aiPage(),epoch=gh.epoch;
+  if(!page?.value||page.saving)return;
+  const revision=page.value.revision;
+  page.saving='nativeExecution';page.error=null;render();
+  try{
+    const response=await workspaceFetch('/api/ai-settings/native-execution',{
+      method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},
+      body:JSON.stringify({revision,mode}),cache:'no-store'
+    });
+    const value=await response.json();
+    if(!response.ok)throw new Error(value.error);
+    if(epoch===gh.epoch){syncAISettings(page,value);page.notice='执行设置已保存。';}
+  }catch(error){if(epoch===gh.epoch)page.error=aiError(error);}
+  finally{page.saving=null;if(epoch===gh.epoch&&view==='ai-settings')render();}
+}
+
 function renderAISettings(){
   renderGithub();const page=aiPage(),root=el('div',null,'ai-settings');root.append(intro('AI 与角色设置','为 '+gh.selected.fullName+' 的不同角色选择调用程序、模型与推理强度。调用程序是本机的 Codex CLI、Claude Code CLI、Kimi Code CLI、Gemini CLI、OpenCode 等入口，负责发送问题和收取回答。'));
   const scan=el('button',page.loading?'正在读取本机工具…':'检测本机 AI','refresh');scan.type='button';scan.disabled=page.loading||!!page.saving;scan.onclick=()=>loadAISettings(true);root.append(scan);
   if(page.error)root.append(el('p',page.error,'notice'));else if(page.notice)root.append(el('p',page.notice,'notice'));
   root.append(el('p','模型和强度来自当前 CLI 返回的目录。检测与保存不发送模型问题；服务端认证和额度以实际请求结果为准，执行仍检查任务范围和权限。','small'));
   if(!page.value){root.append(el('p',page.loading?'正在读取设置…':'尚未读取设置。','empty'));$('content').replaceChildren(root);$('refresh').disabled=page.loading;return;}
+  const execution=el('section',null,'panel ai-role-card');
+  const label=el('label','Codex 普通实施的权限设置');
+  const mode=el('select');
+  for(const [value,name] of [['inherit','沿用原生配置'],['read-only','只读'],['workspace-write','使用原生工作区写入沙箱']]){
+    const option=el('option',name);option.value=value;mode.append(option);
+  }
+  mode.value=page.value.nativeExecution??'inherit';
+  mode.disabled=page.loading||!!page.saving;
+  label.append(mode);
+  const save=el('button','保存执行设置','outline');save.type='button';save.disabled=mode.disabled;
+  save.onclick=()=>saveProjectExecution(mode.value);
+  execution.append(label,save,el('p','此设置用于之后登记的普通实施。沿用原生配置时，实际权限由 Codex 和运行环境决定。','small'));
+  root.append(execution);
   const workflow=el('button','查看编程工作流来源','outline');workflow.type='button';workflow.onclick=()=>openCodingWorkflowSource();root.append(workflow);
   const providers=page.value.catalog||[],list=el('details',null,'ai-provider-list');list.append(el('summary','本机调用程序 · '+providers.filter(p=>p.available).length+' 个可用入口 · '+providers.filter(p=>!p.available).length+' 个待处理（展开查看路径与版本）'));list.append(el('p','同一个程序的不同安装路径会分别列出；入口数量不代表模型数量。','small'));
   if(!providers.length)list.append(el('p','点击“检测本机 AI”，查找已有的 Codex、Claude、Kimi、Gemini、OpenCode 及其当前模型。','empty'));

@@ -24,6 +24,19 @@ const developerInstructions = 'This is an independent read-only source review. A
 export function checkConfig(config: any, controlledToolHost = false) {
   checkFeatureBoundary(config, disabledFeatures, controlledToolHost);
 }
+/** The existing subscription authorization applies to a native provider using
+ * Codex's OpenAI account authentication and service endpoint. Provider aliases
+ * keep their configured identity. An independently configured route needs its
+ * own evidence before it can consume this authorization. */
+export function codexSubscriptionProvider(config: any, provider: unknown): provider is string {
+  if (typeof provider !== 'string' || provider !== config?.model_provider) return false;
+  const route=config.model_providers?.[provider];
+  if (provider==='openai'&&!route) return !config.openai_base_url;
+  const alternateAuth=['authorization','x-api-key','openai-api-key'];
+  const headers=Object.keys({...route?.http_headers,...route?.env_http_headers}).map(name=>name.toLowerCase());
+  return route?.requires_openai_auth===true&&!route.base_url&&!route.env_key&&
+    !route.experimental_bearer_token&&!config.openai_base_url&&!headers.some(name=>alternateAuth.includes(name));
+}
 function checkFeatureBoundary(config: any, features: string[], controlledToolHost: boolean) {
   if (config?.web_search !== 'disabled' || config.model_provider !== 'openai' || config.service_tier !== 'default' || features.some(name => config.features?.[name] !== (controlledToolHost && name === 'code_mode_host'))) throw new Error('native_feature_boundary_not_applied');
   for (const value of Object.values(config.mcp_servers ?? {})) if ((value as any).enabled !== false) throw new Error('mcp_server_not_disabled');

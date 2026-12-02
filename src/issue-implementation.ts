@@ -1,5 +1,5 @@
 import {implementationEditProfile,type EditProfile} from './repair-edits.js';
-import {implementationChoice,implementationProjectFileToolsVersion,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
+import {implementationChoice,implementationProjectFileToolsVersion,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {selectedProviderOptions} from './ai-settings.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import {assertFirstSendFilesSync,checkFirstSendFiles,forgetEndedFirstSendReplacements,recordEndedFirstSendReplacement,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
@@ -23,7 +23,7 @@ import type {RepairPlan} from './repair.js';
 
 type Row=Record<string,any>;
 type PredecessorCandidate={H1:string;coveringCandidate?:never}|{H1:null;coveringCandidate:string};
-export type ImplementationRequest={schemaVersion:1;kind:'tongxu-issue-implementation';id:string;task:string;adoptedScope:{adoption:string;body:ScopeBody;bodySha256:string;source:string};issue:{number:number;body:string;bodySha256:string;adjudication:string};workspaceRequest:ProjectRequest;workflowPrompt?:CodingWorkflowPrompt;issueReviewSha256?:string;editProfile?:EditProfile;implementationAI?:ImplementationAI;origin?:ProjectWorkOrigin;continuation?:{logicalOwner:string;originalTarget:{source:string;requestId:string;task:string;operation:string};predecessor:{requestId:string;operation:string;resultSha256:string}&PredecessorCandidate;supplement:{id:string;text:string};amendment?:ReviewedSupplement;endedRepair?:EndedRepairSupplement;history:Array<{requestId:string;operation:string;H0:string;H1:string|null;coveringCandidate?:string;sessionId:string;report:Row;supplement?:{id:string;text:string}}>}};
+export type ImplementationRequest={schemaVersion:1;kind:'tongxu-issue-implementation';id:string;task:string;adoptedScope:{adoption:string;body:ScopeBody;bodySha256:string;source:string};issue:{number:number;body:string;bodySha256:string;adjudication:string};workspaceRequest:ProjectRequest;workflowPrompt?:CodingWorkflowPrompt;issueReviewSha256?:string;editProfile?:EditProfile;implementationAI?:ImplementationAI;nativeExecution?:'inherit'|'read-only'|'workspace-write';origin?:ProjectWorkOrigin;continuation?:{logicalOwner:string;originalTarget:{source:string;requestId:string;task:string;operation:string};predecessor:{requestId:string;operation:string;resultSha256:string}&PredecessorCandidate;supplement:{id:string;text:string};amendment?:ReviewedSupplement;endedRepair?:EndedRepairSupplement;history:Array<{requestId:string;operation:string;H0:string;H1:string|null;coveringCandidate?:string;sessionId:string;report:Row;supplement?:{id:string;text:string}}>}};
 export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<void>;unsent():void;check(effect?:()=>void,sharedWriteTransaction?:boolean):void;dispatch():void;beforeFirstInput?():void;turnStarted?():void;dispatchGate?<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T;validationDefinition?:unknown;testImage?:string};
 type ValidationCorrectionGate=ImplementationGate&{beforeFirstInput():void;correctionBootstrapEnded(evidence:CorrectionBootstrapEvidence):void};
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
@@ -44,6 +44,11 @@ function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTran
  * Execution below is a new implementer consumer, never the repair/fact loop. */
 export async function prepareIssueImplementation(config:string,request:ImplementationRequest,root:string){
   if(request.schemaVersion!==1||request.kind!=='tongxu-issue-implementation'||!request.id||!/^[a-f0-9]{64}$/.test(request.task)||!Number.isSafeInteger(request.issue?.number)||request.issue.number<1||typeof request.issue.body!=='string'||hash(request.issue.body)!==request.issue.bodySha256||!request.issue.adjudication?.trim()||!request.adoptedScope||hash(canonical(request.adoptedScope.body))!==request.adoptedScope.bodySha256||!request.adoptedScope.source||request.workspaceRequest.findings.length||request.workspaceRequest.executionRoot!==root||request.origin!==undefined&&!projectWorkOrigin(request.origin,request.id))throw new Error('issue_implementation_request_invalid');
+  if (request.nativeExecution !== undefined &&
+    (!['inherit','read-only','workspace-write'].includes(request.nativeExecution) ||
+     !request.workspaceRequest.projectFiles || request.workspaceRequest.nativeWorkingTree !== true || request.editProfile)) {
+    throw new Error('implementation_native_execution_invalid');
+  }
   if(request.workspaceRequest.projectFiles&&!request.workflowPrompt)throw new Error('implementation_workflow_prompt_missing');
   const requestPath=join(root+'-request.json');
   const bytes=Buffer.from(canonical(request.workspaceRequest));
@@ -59,7 +64,7 @@ export async function prepareIssueImplementation(config:string,request:Implement
   // Re-read its original files; never bind a modified plan merely because the
   // preparer found an existing directory. Config and request are fixed inputs.
   const r=request.workspaceRequest,plan=JSON.parse((await regular(prepared.plan)).toString()) as RepairPlan;
-  const expected={...JSON.parse((await regular(effectiveConfig)).toString()),schemaVersion:1,kind:'tongxu-controlled-repair',workspace:join(root,'workspace'),candidate:{kind:'local-git',repository:'local/project-repair',pr:null,H:r.candidate.H,B:r.candidate.H,target:'project-base'},grant:join(root,'grant.json'),findings:[],test:'registered-project-tests-v1',demonstrationFixture:r.demonstrationFixture,project:{sourceCandidate:r.candidate,materialPaths:r.materialPaths,protectedPaths:r.protectedPaths,contract:r.contract,testPlan:join(root,'test-plan.json'),testPlanSha256:r.testPlanSha256,dependencyHash:plan.project?.dependencyHash,generatedDirectories:r.generatedDirectories,...(r.expectedImage?{expectedImage:r.expectedImage}:{}),...(r.materialView?{materialView:r.materialView}:{}),...(r.projectFiles?{projectFiles:true}:{})}};
+  const expected={...JSON.parse((await regular(effectiveConfig)).toString()),schemaVersion:1,kind:'tongxu-controlled-repair',workspace:join(root,'workspace'),candidate:{kind:'local-git',repository:'local/project-repair',pr:null,H:r.candidate.H,B:r.candidate.H,target:'project-base'},grant:join(root,'grant.json'),findings:[],test:'registered-project-tests-v1',demonstrationFixture:r.demonstrationFixture,project:{sourceCandidate:r.candidate,materialPaths:r.materialPaths,protectedPaths:r.protectedPaths,contract:r.contract,testPlan:join(root,'test-plan.json'),testPlanSha256:r.testPlanSha256,dependencyHash:plan.project?.dependencyHash,generatedDirectories:r.generatedDirectories,...(r.expectedImage?{expectedImage:r.expectedImage}:{}),...(r.materialView?{materialView:r.materialView}:{}),...(r.projectFiles?{projectFiles:true}:{}),...(r.nativeWorkingTree?{nativeWorkingTree:true}:{})}};
   if(canonical(plan)!==canonical(expected))throw new Error('implementation_original_plan_changed');
   await projectTestPlan(plan.project!);
   return {...prepared,request,kind:'tongxu-issue-implementation' as const};
@@ -73,6 +78,9 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   const planBytes=await regular(planPath),plan=JSON.parse(planBytes.toString()) as RepairPlan;
   if(!Number.isSafeInteger(plan.timeoutMs)||plan.timeoutMs<1000||plan.timeoutMs>900000||!['fixture','native_capture',undefined].includes(plan.executionKind)||!plan.scopeSource||hash(planBytes)!==expectedPlanSha256||plan.findings.length||!plan.project||plan.test!=='registered-project-tests-v1'||plan.project.priorReview||plan.project.queueOperation)throw new Error('issue_implementation_plan_changed');
   const selectedAI=implementationChoice(request,plan),editProfile=implementationEditProfile(request,plan);
+  const native = request.nativeExecution;
+  if (!!native !== (plan.project.nativeWorkingTree === true) || !!native !== (request.workspaceRequest.nativeWorkingTree === true))
+    throw new Error('implementation_native_execution_changed');
   const grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
   validateProjectContract(plan.project,grant);await projectTestPlan(plan.project);
   if(plan.project.projectFiles!==request.workspaceRequest.projectFiles||plan.project.expectedImage!==request.workspaceRequest.expectedImage)
@@ -86,7 +94,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   const initial=await tree(plan.workspace,true);if(treeHash(initial)!==grant.treeSha256||await git(plan.workspace,['rev-parse','HEAD'])!==grant.H||await (recoveryIndex?gitReadOnly:git)(plan.workspace,['status','--porcelain','--untracked-files=all','--ignored']))throw new Error('implementation_initial_tree_changed');
   const alreadyPrepared=await exists(operation),manifestPath=join(operation,'input-manifest.json');
   let projectFileToolsVersion:typeof projectFileMovesVersion|undefined,writeHandoffVersion:1|undefined;
-  if(plan.project.projectFiles){
+  if(plan.project.projectFiles&&!native){
     const saved=alreadyPrepared?JSON.parse((await regular(manifestPath)).toString()):undefined;
     projectFileToolsVersion=saved?implementationProjectFileToolsVersion(request,saved):projectFileMovesVersion;
     writeHandoffVersion=saved?saved.writeHandoffVersion:1;
@@ -122,10 +130,10 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   const testGate={refresh:()=>external.refresh(),start:(effect:()=>void)=>external.check(effect),expectedImage:external.testImage};
   const gate=new RepairTools(plan.workspace,operation,grant,lease,plan.nodeExecutable,structuredClone(initial),plan.candidate.H,
     async directory=>{const result=await testProject(plan.workspace,directory,plan.project!,testGate);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(result);},
-    effect=>external.check(effect),()=>external.refresh(),plan.project.materialView?{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]}:undefined,editProfile);
+    effect=>external.check(effect),()=>external.refresh(),plan.project.materialView?{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]}:undefined,editProfile,initial,Boolean(native));
   try{
     const nativeDirectory=firstSend?.reference.nativeDirectory??join(operation,'implementer');
-    const checkWriteHandoff=()=>{if(writeHandoffVersion)gate.assertInitialImplementationHandoff(session?.sessionId);};
+    const checkWriteHandoff=()=>{if(writeHandoffVersion||native)gate.assertInitialImplementationHandoff(session?.sessionId);};
     const verifyFirstSend=()=>{
       if(!firstSend)return;
       if(recoveryIndex)assertFixedWorkspaceSnapshot(plan.workspace,plan.candidate.H,initial,recoveryIndex,lease);
@@ -133,17 +141,26 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     };
     const beforeSend=()=>{verifyFirstSend();external.check();checkWriteHandoff();};
     // Ordinary first sends also need the final transaction, even with no recovery proof.
-    session=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate,afterTurnStarted:external.turnStarted,beforeTurn:async()=>{await external.refresh();await external.refreshIssue?.();},beforeSendSync:beforeSend,dispatchGate:send=>dispatchImplementation(external,send,()=>{verifyFirstSend();external.beforeFirstInput?.();checkWriteHandoff();})});
+    session=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),...(native==='inherit'?{}:{restriction:native})}} :
+      {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn:async()=>{await external.refresh();await external.refreshIssue?.();},beforeSendSync:beforeSend,dispatchGate:send=>dispatchImplementation(external,send,()=>{verifyFirstSend();external.beforeFirstInput?.();checkWriteHandoff();})});
     await gate.handoff(session.sessionId,'new_implementer_context');
     // This report belongs to its original H0. A test tool may also identify a
     // temporary tested commit; only the host can form the final H1 afterwards.
     const outputSchema=implementationOutputSchema(plan.candidate.H);
-    const input=firstSend?firstSend.proof.input:implementationFirstInput(request,plan,initial,baseline,external.validationDefinition,writeHandoffVersion);
+    const input=native ? canonical({
+      task: {goal:plan.project.contract, issue:{...request.issue, source:request.adoptedScope.source}},
+      authorization: {source:request.adoptedScope.source, adoptedScope:request.adoptedScope.body},
+      project: {workspace:plan.workspace, sourceCandidate:plan.project.sourceCandidate, candidateH:plan.candidate.H, protectedPaths:plan.project.protectedPaths},
+      validation: {definition:external.validationDefinition??null, purpose:'The host independently checks the registered definition against the resulting Git tree.'},
+      ...(request.continuation?{continuationEvidence:request.continuation}:{}),
+      result: {candidateH:plan.candidate.H, purpose:'Report the actual work and commands run for this Issue. Commit and publication are separate host actions.'}
+    }) : firstSend?firstSend.proof.input:implementationFirstInput(request,plan,initial,baseline,external.validationDefinition,writeHandoffVersion);
     const report=await session.turn(input,plan.candidate,outputSchema);
     const sessionId=session.sessionId,exercised=session.exercisedTools;await session.close();session=undefined;
     const capture=await readRepairSession(nativeDirectory);await verifyImplementationModel(request,plan,manifest,nativeDirectory);
     if(capture.binding.role!=='implementer'||capture.binding.inputManifestSha256!==inputManifestSha256||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(report))throw new Error('implementation_complete_capture_required');
-    const current=await gate.check(),changed=gate.writableChanges(current);
+    const runtime=native?{nativeRuntime:await readImplementationNativeRuntime(nativeDirectory,native)}:{};
+    const current=native?await gate.observeEndedNativeChanges():await gate.check(),changed=gate.writableChanges(current);
     const validation=grant.projectFiles&&exercised.includes('tongxu_run_tests')?await readLatestProjectToolValidation(operation,nativeDirectory,plan):null;
     if(validation){
       if(external.testImage&&validation.imageId!==external.testImage)throw new Error('project_supplement_test_environment_changed');
@@ -159,13 +176,13 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
         validation.result.tools.some((tool:Row)=>tool.id==='supplement-'+amendment.inputSha256.slice(0,20)&&tool.exitCode===0);
       const evidence=covered?{coveringCandidate:plan.candidate.H,projectValidationCallId:validation!.callId,
         tests:validation!.result,treeSha256:treeHash(current),testCandidateBinding:await bindProjectTestToCandidate(plan.workspace,plan.candidate,validation!.result)}:{};
-      const result={status,requestId:request.id,task:request.task,H0:plan.project.sourceCandidate.H,H1:null,report,sessionId,completeCapture:true,newNativeContext:true,...evidence,...(firstSend?{firstInputContinuation:firstSend.reference}:{})};
+      const result={status,requestId:request.id,task:request.task,H0:plan.project.sourceCandidate.H,H1:null,report,sessionId,completeCapture:true,newNativeContext:true,...runtime,...evidence,...(firstSend?{firstInputContinuation:firstSend.reference}:{})};
       save(join(operation,'result.json'),result);gate.phase='closed';await releaseWorkspace(plan.workspace,lease,result.status);return result;
     }
     const writes=grant.projectFiles?['tongxu_replace_file','tongxu_create_file','tongxu_delete_file','tongxu_rename_file']:['tongxu_replace_file'];
-    if(!changed.length||!['tongxu_read_file','tongxu_run_tests'].every(name=>exercised.includes(name))||!writes.some(name=>exercised.includes(name)))throw new Error('implementation_actual_change_and_tests_required');
+    if(!changed.length||!native&&(!['tongxu_read_file','tongxu_run_tests'].every(name=>exercised.includes(name))||!writes.some(name=>exercised.includes(name))))throw new Error('implementation_actual_change_and_tests_required');
     let tests;
-    if(grant.projectFiles){
+    if(grant.projectFiles&&!native){
       if(!validation)throw new Error('implementation_actual_change_and_tests_required');
       tests=validation.result;
     }else tests=await testProject(plan.workspace,join(operation,'attempt-1','post-repair-1'),plan.project,testGate);
@@ -177,8 +194,9 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     const committed=await commitScopedCandidate(plan.workspace,operation,'attempt-1',1,plan.candidate,current,grant,gate,'implement: adopted Issue #'+request.issue.number,'tongxu controlled implementation runner');
     if(plan.project.materialView)await assertUnselectedGitUnchanged(plan.workspace,plan.project.sourceCandidate.H,committed.candidate.H,[...plan.project.materialPaths,...plan.project.protectedPaths]);
     const testCandidateBinding=await bindProjectTestToCandidate(plan.workspace,committed.candidate,tests);
-    const result={status:'completed' as const,requestId:request.id,task:request.task,H0:plan.project.sourceCandidate.H,H1:committed.candidate.H,candidate:committed.candidate,changed,diff:committed.diff,treeSha256:treeHash(current),testCandidateBinding,tests,modelTests:projectModelTestResult(tests),report,sessionId,completeCapture:true,newNativeContext:true,nativeSessionResumed:false,formalReview:false,published:false,userAccepted:false,...(firstSend?{firstInputContinuation:firstSend.reference}:{})};
-    const recorded={...result,...(projectValidationCallId?{projectValidationCallId}:{})};
+    const diff=native?await gitReadOnly(plan.workspace,['diff','--no-ext-diff','--no-textconv','--binary',plan.project.sourceCandidate.H,committed.candidate.H,'--']):committed.diff;
+    const result={status:'completed' as const,requestId:request.id,task:request.task,H0:plan.project.sourceCandidate.H,H1:committed.candidate.H,candidate:committed.candidate,changed,diff,treeSha256:treeHash(current),testCandidateBinding,tests,modelTests:projectModelTestResult(tests),report,sessionId,completeCapture:true,newNativeContext:true,nativeSessionResumed:false,formalReview:false,published:false,userAccepted:false,...(firstSend?{firstInputContinuation:firstSend.reference}:{})};
+    const recorded={...result,...runtime,...(projectValidationCallId?{projectValidationCallId}:{})};
     save(join(operation,'result.json'),recorded);gate.phase='closed';await releaseWorkspace(plan.workspace,lease,'completed');return recorded;
   }catch(error){
     const failure=canonical({

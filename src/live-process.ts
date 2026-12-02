@@ -46,7 +46,7 @@ export class LiveProcess {
   private acpResponses = new Set<number>();
   private acpPrompt: number | undefined;
   private pending = new Map<number, { resolve: (x: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
-  constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex',private readonly beforeToolReplay?:(result:unknown)=>void,private readonly toolResponse?:(request:any,response:any,replay:boolean,send:()=>void)=>void) {
+  constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex',private readonly beforeToolReplay?:(result:unknown)=>void,private readonly toolResponse?:(request:any,response:any,replay:boolean,send:()=>void)=>void,private readonly requestMode?:'native-project') {
     const selected=expected??selectExternalExecutable(command);
     if(selected.configuredPath!==command)throw new Error('external_executable_selection_mismatch');
     assertExternalExecutable(selected);
@@ -87,6 +87,11 @@ export class LiveProcess {
       this.fail('external_cli_text_outside_prompt');return;
     }
     if (typeof m?.method === 'string' && 'id' in m) {
+      if (this.requestMode === 'native-project' && nativeInteractionRequest(m)) {
+        save(join(this.directory, 'native-interaction-request.json'), m);
+        this.fail('native_platform_input_or_approval_required');
+        return;
+      }
       if(this.protocol==='acp'&&m.method==='session/request_permission'){
         this.send({id:m.id,result:{outcome:{outcome:'cancelled'}}});this.fail('external_cli_tool_request_denied');return;
       }
@@ -155,9 +160,10 @@ export class LiveProcess {
     });
   }
   writeText(text: string) { appendFileSync(join(this.directory, 'stdin.ndjson'), text); this.process.stdin.end(text); }
-  async waitFor(predicate: (m: any) => boolean, timeoutMs: number) {
+  async waitFor(predicate: (m: any) => boolean, timeoutMs: number, check?:()=>void) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      check?.();
       const found = this.events.find(predicate); if (found) return found;
       if (this.failure || this.exit) throw new Error(this.failure ?? 'executor_closed_before_result');
       await new Promise(resolve => setTimeout(resolve, 25));
@@ -178,6 +184,11 @@ export class LiveProcess {
 }
 
 export async function newStage(path: string) { await privateDirectory(path, true); return path; }
+
+function nativeInteractionRequest(message: {method: string}) {
+  return message.method.endsWith('/requestApproval') ||
+    ['item/tool/requestUserInput', 'mcpServer/elicitation/request'].includes(message.method);
+}
 
 /** A recorded transport rejection is not erased by an otherwise valid final.
  * Old completed executions remain readable, but missing legacy completion
