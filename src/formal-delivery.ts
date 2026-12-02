@@ -34,7 +34,8 @@ export async function checkFormalReception(q:QueueStore,item:string,packet:numbe
   if(!('composition' in review))return checkFormalReport(q,review,executionKind,checkWork);
   if('own' in review){
     const {record,result}=review.own,assertCurrent=await checkOwnCompositionReview(q,record,result);
-    return {composition:review.composition,reports:[result],issueVersions:[],originStores:compositionReviewStores(review),assertCurrent};
+    const checkoutObjects=q.compositionReviewBasis(item,packet,executionKind).git.objects;
+    return {composition:review.composition,reports:[result],issueVersions:[],originStores:compositionReviewStores(review),checkoutObjects,assertCurrent};
   }
   const git=review.git;
   if(git)assertCompositionGit(git.original,git.subject);
@@ -45,7 +46,7 @@ export async function checkFormalReception(q:QueueStore,item:string,packet:numbe
   for(const member of review.members)checkpoints.push(await checkFormalReport(q,member.proof,executionKind));
   return {composition:review.composition,reports:checkpoints.map(checkpoint=>checkpoint.reports),
     issueVersions:checkpoints.map(checkpoint=>checkpoint.issueVersion??null),
-    originStores:compositionReviewStores(review),assertCurrent:()=>{
+    originStores:compositionReviewStores(review),checkoutObjects:git?.original.objects??objects,assertCurrent:()=>{
       if(git)assertCompositionGit(git.original,git.subject);
       for(const checkpoint of checkpoints)checkpoint.assertCurrent();
     }};

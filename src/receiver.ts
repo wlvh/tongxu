@@ -60,7 +60,7 @@ export function parseReceiverPlan(bytes: Buffer): ReceiverPlan {
   if(p.workflowRevision!==undefined&&!(/^[a-f0-9]{40}$/).test(p.workflowRevision))throw new Error('receiver_workflow_revision_unsupported');
   if(p.workflowPrompt!==undefined){inspectIntegrationAcceptance(p.workflowPrompt);if(p.workflowRevision!==p.workflowPrompt.revision)throw new Error('receiver_workflow_prompt_changed');}
   if(p.ai!==undefined){p.ai=parseAIPreferences(p.ai);if(Object.keys(p.ai.roles).join()!=='receiver'||Object.keys(p.ai.errors??{}).length||!['claude','kimi'].includes(p.ai.roles.receiver!.tool))throw new Error('receiver_ai_selection_invalid');}
-  if(p.nativeProject!==undefined&&(p.nativeProject!==true||p.schemaVersion!==1||!p.workflowPrompt))
+  if(p.nativeProject!==undefined&&(p.nativeProject!==true||!p.workflowPrompt))
     throw new Error('receiver_native_project_binding_invalid');
   if(p.governance!==undefined){const g=p.governance;if(!g||Object.keys(g).sort().join()!=='authorityIntent,resourceRequests'||typeof g.authorityIntent!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(g.authorityIntent)||!Array.isArray(g.resourceRequests)||g.resourceRequests.length>32||new Set(g.resourceRequests).size!==g.resourceRequests.length||g.resourceRequests.some(r=>typeof r!=='string'||!digest.test(r)))throw new Error('receiver_governance_invalid');}
   return p;
@@ -69,7 +69,9 @@ export function parseReceiverPlan(bytes: Buffer): ReceiverPlan {
 export async function freezeReceiverWorkflow(p:ReceiverPlan,q:QueueStore,packet:number):Promise<ReceiverPlan>{
   if(p.schemaVersion===2){
     const review=q.formalReceptionReview(p.item,packet,p.executionKind);
-    return frozenReceiverWorkflow(p,review&&'composition' in review?review.composition:undefined);
+    const reviewed=review&&'composition' in review?review.composition:undefined;
+    const frozen=await frozenReceiverWorkflow(p,reviewed);
+    return reviewed&&frozen.executionKind==='native_capture'?{...frozen,nativeProject:true}:frozen;
   }
   const frozen=await frozenReceiverWorkflow(p,q.formalReviews().receiverWorkflow(p.item,packet));
   return frozen.executionKind==='native_capture'&&frozen.workflowPrompt
@@ -169,20 +171,26 @@ function nativeReceiverSchema(input:Record<string,any>){
   return {type:'object',properties,required:Object.keys(properties),additionalProperties:false};
 }
 function nativeReceiverWorkspace(stage:string){return resolve(stage,'..','native-worktree');}
-async function checkNativeReceiverWorkspace(stage:string,H:string){
+function nativeReceiverHead(input:any){
+  const composition=input.data.formalCompositionReview?.reference;
+  return composition?{H:composition.testedHead as string,tree:composition.testedTree as string}:{H:input.binding.candidate.H as string};
+}
+async function checkNativeReceiverWorkspace(stage:string,{H,tree}:ReturnType<typeof nativeReceiverHead>){
   const workspace=nativeReceiverWorkspace(stage);
   if(await gitReadOnly(workspace,['rev-parse','HEAD'])!==H||
+     tree!==undefined&&await gitReadOnly(workspace,['rev-parse','HEAD^{tree}'])!==tree||
      await gitReadOnly(workspace,['status','--porcelain','--untracked-files=all']))
     throw new Error('receiver_native_project_source_changed');
 }
-async function runNativeReceiver(o:{plan:ReceiverPlan;stage:string;system:string;input:string;beforeTurn():Promise<void>;
+async function runNativeReceiver(o:{plan:ReceiverPlan;stage:string;system:string;input:string;objects:string;beforeTurn():Promise<void>;
   checkRunning():void;dispatch<T>(effect:()=>T):T}){
   const {plan,stage,system,input}=o,selected=selection(plan),logical=JSON.parse(input);
-  const workspace=nativeReceiverWorkspace(stage),H=logical.binding.candidate.H;
+  const workspace=nativeReceiverWorkspace(stage),target=nativeReceiverHead(logical);
+  if(plan.schemaVersion===2&&target.tree===undefined)throw new Error('receiver_native_project_binding_invalid');
   await o.beforeTurn();
-  await prepareNativeProjectCheckout(workspace,plan.objects,H);
+  await prepareNativeProjectCheckout(workspace,o.objects,target.H);
   const text=nativeProjectInput(system,input);
-  const check=async()=>{await checkNativeReceiverWorkspace(stage,H);await o.beforeTurn();};
+  const check=async()=>{await checkNativeReceiverWorkspace(stage,target);await o.beforeTurn();};
   if(selected.tool==='claude'){
     const native=await openNativeClaudeProject({directory:stage,workspace,executable:selected.executable,
       choice:selected.aiModel,resolvedModel:selected.resolvedModel??null,schema:nativeReceiverSchema(logical),timeoutMs:plan.timeoutMs,
@@ -215,7 +223,7 @@ async function consume(q: QueueStore, operation: string) {
     if(r.phase==='dispatch_registered'){
       const originalProcess=JSON.parse((await file(join(stage,'process.json'))).toString());
       if(!ownedProcessGroupEnded(originalProcess.pid))throw new Error('receiver_native_project_process_group_active_or_unknown');
-      await checkNativeReceiverWorkspace(stage,input.binding.candidate.H);
+      await checkNativeReceiverWorkspace(stage,nativeReceiverHead(input));
     }
     const checked=chosen.tool==='claude'?await readNativeClaudeProject({directory:stage,workspace,executable:chosen.executable,
       choice:chosen.aiModel,resolvedModel:chosen.resolvedModel??null,schema:nativeReceiverSchema(input)}):
@@ -355,6 +363,7 @@ async function runFixedReception(bytes: Buffer,checkWork?:FormalDeliveryWorkChec
         await writeFile(join(r.directory, 'binding-input.json'), prepared.input, { flag: 'wx', mode: 0o600 });
         await writeFile(join(r.directory,'role-prompt.json'),prepared.promptAssembly,{flag:'wx',mode:0o600});
         if(checkedPlan.nativeProject)await runNativeReceiver({plan:checkedPlan,stage,system:prepared.system.toString(),input:prepared.input.toString(),beforeTurn:refreshBeforeDispatch,dispatch,
+          objects:delivery&&'composition' in delivery?delivery.checkoutObjects:checkedPlan.objects,
           checkRunning:()=>{const state=q.receiverState(operation);if(state.currentPacket!==entry.packet||state.receiver?.phase!=='dispatch_registered')
             throw new Error('receiver_current_material_unverified');}});
         else if(chosen.tool==='kimi')await runKimiReceiver({executionKind:p.executionKind,executable:chosen.executable,aiModel:chosen.aiModel!,directory:stage,system:prepared.system.toString(),input:prepared.input.toString(),timeoutMs:p.timeoutMs},refreshBeforeDispatch,()=>freshBilling(p),dispatch);

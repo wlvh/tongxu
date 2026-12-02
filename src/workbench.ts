@@ -945,7 +945,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }
           json(res,202,await withAI(()=>work.reviewIntegration(selection,action[1]!,body)));
         }
-        else if(action?.[2]==='explain')json(res,202,await work.explain(selection,action[1]!,body));
+        else if(action?.[2]==='explain')json(res,202,await withAI(()=>work.explain(selection,action[1]!,body)));
         else if(action?.[2]==='receive'){
           const exact=exactKeys(body,['H','requestId'])&&typeof body.H==='string'&&/^[a-f0-9]{40}$/.test(body.H)&&typeof body.requestId==='string';
           if(!exact&&!exactKeys(body,[]))throw new Error('project_work_request_invalid');

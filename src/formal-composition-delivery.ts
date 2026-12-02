@@ -27,7 +27,7 @@ export type FormalCompositionReview=MemberReview|OwnReview;
 export type ReceiverFormalReview=FormalDeliveryReview|FormalCompositionReview;
 export type ReceiverFormalCheckpoint=FormalDeliveryCheckpoint|{
   composition:FormalCompositionReference;reports:Array<FormalDeliveryReports|CompositionReviewResult>;
-  issueVersions:Array<FormalDeliveryCheckpoint['issueVersion']|null>;originStores:string[];assertCurrent:()=>void;
+  issueVersions:Array<FormalDeliveryCheckpoint['issueVersion']|null>;originStores:string[];checkoutObjects:string;assertCurrent:()=>void;
 };
 
 export function compositionReviewStores(review:FormalCompositionReview){

@@ -1076,6 +1076,35 @@ import('./sample.js').then(({catalog})=>{
 
 const realCompositionDocker={skip:!process.env.TONGXU_TEST_DOCKER_CONFIG,timeout:240000};
 
+test('a native receiver inspects the verified composition tree instead of the final member checkout',realCompositionDocker,async t=>{
+  const f=await orderedFormalReception(t,false),group=await f.makeComposition('native-ordered-reception',f.snapshots);
+  const original=f.delivery.q.formalReceptionReview(group.item,group.packetId,'fixture');
+  assert.ok(original&&'composition' in original);
+  const {testedHead,testedTree,workflowRevision}=original.composition;
+  assert.notEqual(testedHead,f.H2);
+  const native=await additionalFixture(t,'kimi','complete','receiver'),code=await readFile(native.binary,'utf8');
+  await writeFile(native.binary,code
+    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
+      'context=JSON.parse(input),envelope=context.taskAndEvidence')
+    .replace('let output;',`if(!fs.existsSync('sample.js')||context.rolePolicy.source!=='adopted_workflow'||envelope.data.formalCompositionReview.reports.length!==2)throw Error('native_composition_reception_material_missing');let output;`));
+  const workflowPrompt=(await readCodingWorkflowRevision(workflowRevision)).prompt('integration_acceptance');
+  const project={account:7,repository:1,nodeId:'R_1'},now=new Date().toISOString();
+  const plan:ReceiverPlan={...group.receiver,nativeProject:true,workflowRevision,workflowPrompt,
+    billing:{...group.receiver.billing,providers:['kimi']},ai:{revision:0,
+      scope:{account:{id:project.account},repository:{id:project.repository,nodeId:project.nodeId,fullName:group.composition.subject.repository}},
+      roles:{receiver:{role:'receiver',tool:'kimi',executable:native.binary,model:'fixture/model-next',effort:'future-depth',
+        resolvedModel:null,settingsRevision:0,project,catalogObservedAt:now}}}};
+  const path=join(f.delivery.root,'native-ordered-reception-explicit.json');await writeFile(path,canonical(plan));
+  const result=await runReception(path);
+  assert.equal(result.receiver?.judgment.verdict,'ACCEPT_WITHIN_SCOPE',JSON.stringify(result.reason));
+  const state=f.delivery.q.receiverState(result.operation),workspace=join(state.receiver.directory,'native-worktree');
+  assert.equal(await gitReadOnly(workspace,['rev-parse','HEAD']),testedHead);
+  assert.equal(await gitReadOnly(workspace,['rev-parse','HEAD^{tree}']),testedTree);
+  assert.equal(result.receiver.judgment.consumedFormalComposition,hash(canonical(original.composition)));
+  assert.equal((await runReception(path)).receiver.bindingHash,result.receiver.bindingHash);
+  assert.equal((await native.calls()).length,1);
+});
+
 test('an actual integration PR uses its own formal reports for reception and managed merge preparation',realCompositionDocker,async t=>{
   let drain=async()=>{};
   t.after(()=>drain());
