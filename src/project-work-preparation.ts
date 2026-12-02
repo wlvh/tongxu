@@ -1,16 +1,16 @@
 import {preparationValidationFacts,workValidationProblem} from './work-validation-invocation.js';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {readFile,writeFile} from 'node:fs/promises';
+import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {readFileSync,lstatSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {BoundedCodexSession,findingSchema,readRepairSession} from './repair-native.js';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
-import {regular,safeEnv,exists,projectFilePath,projectWorkspaceFileLimit} from './repair-workspace.js';
+import {regular,safeEnv,exists,projectFilePath,projectWorkspaceFileLimit,ownedProcessGroupEnded} from './repair-workspace.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
-import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,type WorkProposal,type PreviousValidations} from './project-work-contract.js';
+import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,nativePreparationInstructions,type WorkProposal,type PreviousValidations} from './project-work-contract.js';
 import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import type {RepairConfig} from './repair.js';
 import {checkConfig,type Candidate} from './live-codex.js';
@@ -18,7 +18,7 @@ import {prepareWorkEnvironment,readWorkEnvironment} from './project-work-environ
 import {parseDockerConfig,type DockerConfig} from './docker-sandbox.js';
 import {checkCapture} from './live-process.js';
 import {parseCodexResult} from './codex-results.js';
-import {currentAIChoice} from './ai-settings.js';
+import {currentAIChoice,currentAIPreferences} from './ai-settings.js';
 import {modelChoice} from './ai-execution.js';
 import {projectNodeTestScript} from './project-node-tests.js';
 import {projectTestPlan} from './project-repair.js';
@@ -240,8 +240,10 @@ export async function checkWorkMaterial(source:FixedRepository,proposal:WorkProp
 export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknown;goal:string;directory:string;config:RepairConfig;verification:DockerConfig;expectedImage?:string;check:(boundary?:'source')=>Promise<void>;stopped:()=>boolean;onSession:(s:BoundedCodexSession)=>void;previous?:PreviousPreparation;workflowPrompt?:CodingWorkflowPrompt;previousValidations?:PreviousValidations}){
   const workflowPrompt=o.workflowPrompt;
   if(workflowPrompt)await checkPreparationWorkflow(workflowPrompt);
-  const system=workflowPrompt?sourcedPreparationInstructions(workflowPrompt):workPreparationInstructions;
-  await privateDirectory(o.directory,true);const files=await repositoryFiles(o.source);
+  const native=!!workflowPrompt&&o.config.executionKind!=='fixture';
+  const restriction=native?currentAIPreferences()?.nativeExecution:undefined;
+  const system=workflowPrompt?(native?nativePreparationInstructions(workflowPrompt):sourcedPreparationInstructions(workflowPrompt)):workPreparationInstructions;
+  await privateDirectory(o.directory,true);const files=native?[]:await repositoryFiles(o.source);
   if(files.length>8192)throw new Error('project_work_repository_listing_limit');
   const assertRunning=()=>{if(o.stopped())throw new Error('project_work_preparation_stopped');};
   const checkCurrent=async(boundary?:'source')=>{assertRunning();await o.check(boundary);assertRunning();};
@@ -251,7 +253,12 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   if(o.expectedImage&&validationEnvironment.imageId!==o.expectedImage)throw new Error('project_supplement_test_environment_changed');
   await check();
   const previous=await previousPreparationContext(o.previous,o.source,o.issue,o.goal);
-  const input={preparationVersion:workflowPrompt?5:4,repositoryFileSlices:'search',...(workflowPrompt?{workflowPrompt}:{}),...(previous.context?{previousPreparation:previous.context}:{}),...(o.previousValidations?{previousValidations:o.previousValidations,revisionInstructions:'An additive change has validation.replaces=[]. Only an explicitly superseded requirement can retire an exact prior definition. Identify its ref, the retired assertion and all retained assertions. In that case return the complete revised goal, acceptance and a script covering every still-applicable assertion from the retired definition. The two independent reviewers must be able to verify this against the prior requirements. If evidence is insufficient, keep the old definition or report a question.'}:{}),...preparationValidationFacts(o.verification.node,!!workflowPrompt),validationEnvironment,kind:'project_work_engineering_preparation',source:o.source,issue:o.issue,userGoal:o.goal,files:files.map(({path,mode,bytes})=>({path,mode,bytes})),supportedValidation:'Registered Docker Node validation with the observed optional in-container capabilities below; no installation,network or host shell',toolLimit:32,timeLimitMs:o.config.timeoutMs};
+  const input={preparationVersion:workflowPrompt?5:4,
+    ...(native?{preparationExecution:'native_project',...(restriction&&restriction!=='inherit'?{nativeRestriction:restriction}:{})}:{repositoryFileSlices:'search'}),
+    ...(workflowPrompt?{workflowPrompt}:{}),...(previous.context?{previousPreparation:previous.context}:{}),...(o.previousValidations?{previousValidations:o.previousValidations,revisionInstructions:'An additive change has validation.replaces=[]. Only an explicitly superseded requirement can retire an exact prior definition. Identify its ref, the retired assertion and all retained assertions. In that case return the complete revised goal, acceptance and a script covering every still-applicable assertion from the retired definition. The two independent reviewers must be able to verify this against the prior requirements. If evidence is insufficient, keep the old definition or report a question.'}:{}),...preparationValidationFacts(o.verification.node,!!workflowPrompt),validationEnvironment,kind:'project_work_engineering_preparation',source:o.source,issue:o.issue,userGoal:o.goal,
+    ...(native?{supportedValidation:'The host separately runs the registered Docker Node invocation below against the exact candidate.'}:
+      {files:files.map(({path,mode,bytes})=>({path,mode,bytes})),supportedValidation:'Registered Docker Node validation with the observed optional in-container capabilities below; no installation,network or host shell',toolLimit:32}),
+    timeLimitMs:o.config.timeoutMs};
   const bytes=preparationInputBytes(input);
   await writeFile(join(o.directory,'input.json'),bytes,{flag:'wx',mode:0o600});
   const candidate:Candidate={kind:'local-git',repository:'local/project-work-preparation',pr:null,H:o.source.H,B:o.source.H,target:'preparation'},observations:unknown[]=[];let calls=0,total=0,turnStarted:number|null=null;
@@ -301,8 +308,25 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   const choice=currentAIChoice('secretary');if(choice&&choice.tool!=='codex')throw new Error('project_work_preparation_codex_required');
   let session:BoundedCodexSession|undefined;
   try{
-    session=await BoundedCodexSession.start({executable:choice?.executable??o.config.codexExecutable,...(choice?{aiModel:modelChoice(choice)}:{}),directory:join(o.directory,'native'),operation:o.directory,candidate,role:'verifier_fact',projectPreparation:'file-search',system,inputManifestSha256:hash(bytes),scopeSource:'User requested engineering preparation for '+o.source.repository,arrangementSource:'Read-only work preparation; no implementation, approval or dispatch',disabledMcpServers:o.config.disabledMcpServers,allowedInstructionSources:o.config.allowedInstructionSources,timeoutMs:o.config.timeoutMs,executionKind:o.config.executionKind??'native_capture',beforeTurn:checkSource,beforePreparationComplete:checkSource,afterTurnStarted:()=>{turnStarted=performance.now();},beforeSendSync:()=>{assertRunning();previous.assertCurrent();},gate});o.onSession(session);
+    const workspace=join(o.directory,'project-worktree');
+    if(native){
+      await mkdir(workspace,{mode:0o700});
+      const local={...o.source,path:workspace};
+      await fixedGit(local,['init','--quiet']);
+      await fixedGit(local,['fetch','--quiet','--depth=1','--no-tags','--',o.source.path,o.source.H]);
+      await fixedGit(local,['checkout','--quiet','--detach',o.source.H]);
+      if((await fixedGit(local,['rev-parse','HEAD'])).toString().trim()!==o.source.H)
+        throw new Error('project_work_preparation_source_changed');
+      await checkSource();
+    }
+    const beforeSend=()=>{assertRunning();previous.assertCurrent();};
+    session=await BoundedCodexSession.start({executable:choice?.executable??o.config.codexExecutable,...(choice?{aiModel:modelChoice(choice)}:{}),directory:join(o.directory,'native'),operation:o.directory,candidate,role:'verifier_fact',
+      ...(native?{projectPreparation:'native-project' as const,nativeProject:{workspace,checkRunning:assertRunning,...(restriction&&restriction!=='inherit'?{restriction}:{})},
+        dispatchGate:<T>(effect:()=>T)=>{beforeSend();return effect();}}:{projectPreparation:'file-search' as const,gate}),
+      system,inputManifestSha256:hash(bytes),scopeSource:'User requested engineering preparation for '+o.source.repository,arrangementSource:'Engineering investigation and proposal for the exact project and Issue',disabledMcpServers:o.config.disabledMcpServers,allowedInstructionSources:o.config.allowedInstructionSources,timeoutMs:o.config.timeoutMs,executionKind:o.config.executionKind??'native_capture',beforeTurn:checkSource,beforePreparationComplete:checkSource,afterTurnStarted:()=>{turnStarted=performance.now();},beforeSendSync:beforeSend});o.onSession(session);
     await session.turn(bytes,candidate,workPreparationSchema(candidate.H,!!o.previousValidations));await session.close();session=undefined;
+    if(native&&!ownedProcessGroupEnded(JSON.parse((await regular(join(o.directory,'native','process.json'))).toString()).pid))
+      throw new Error('project_work_preparation_native_process_group_active_or_unknown');
     return await readWorkProposal(o.directory,o.source);
   }finally{await session?.close();}
 }
@@ -360,7 +384,7 @@ export async function readWorkProposal(directory:string,source:FixedRepository,s
   }
   const {bytes,input,version,capture,result}=await readPreparationFinal(directory,source,inputBytes);
   let value;if(version>=4)value=result.proposal;else try{value=JSON.parse(result.report);}catch{throw new Error('project_work_proposal_json_invalid');}
-  const proposal=version>=4?parseWorkPreparationOutput(result,source.H,version===5,version===5&&!!input.previousValidations):parseWorkProposal(value);if(result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths.length?proposal.allowedPaths:proposal.materialPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}
+  const proposal=version>=4?parseWorkPreparationOutput(result,source.H,version===5,version===5&&!!input.previousValidations):parseWorkProposal(value);if(input.preparationExecution!=='native_project'&&result.decision==='confirmed'&&!proposal.questions.length){const names=new Set((await repositoryFiles(source)).map(f=>f.path));for(const path of proposal.allowedPaths.length?proposal.allowedPaths:proposal.materialPaths){const parts=path.split('/');for(let n=0;n<parts.length;n++){const instruction=[...parts.slice(0,n),'AGENTS.md'].join('/');if(names.has(instruction)&&(!proposal.materialPaths.includes(instruction)||!proposal.protectedPaths.includes(instruction)))throw new Error('project_work_instructions_material_required');}}}
   await checkWorkMaterial(source,proposal,version===5&&scope==='project');
   const fileList=await repositoryFiles(source);
   const observationFits=(paths:string[])=>paths.some(path=>fileList.some(f=>f.path===path&&f.bytes<=64*1024));
@@ -387,7 +411,8 @@ async function readPreparationInput(directory:string,source:FixedRepository,inpu
   if(canonical(input.source)!==canonical(source))throw new Error('project_work_preparation_capture_changed');
   const sent=(await regular(join(directory,'native','stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(l=>JSON.parse(l)),starts=sent.filter((m:any)=>m.method==='thread/start'),turns=sent.filter((m:any)=>m.method==='turn/start');
   if(starts.length!==1||turns.length!==1)throw new Error('project_work_preparation_capture_changed');
-  const instructions=starts[0].params.baseInstructions;
+  const native=input.preparationExecution==='native_project';
+  const instructions=native?nativePreparationInstructions(input.workflowPrompt):starts[0].params.baseInstructions;
   const version=workPreparationVersion(instructions,input,source.H),schema=version>=4?workPreparationSchema(source.H,version===5&&!!input.previousValidations):findingSchema;
   if(version===5)await checkPreparationWorkflow(input.workflowPrompt);
   if(version>=2){
@@ -402,12 +427,27 @@ async function readPreparationInput(directory:string,source:FixedRepository,inpu
         throw new Error('project_work_validation_invocation_changed');
     }
   }
-  if(!isDeepStrictEqual(starts[0].params.dynamicTools,preparationToolsFor(input.repositoryFileSlices??false))||turns[0].params.input?.[0]?.text!==bytes.toString()||!isDeepStrictEqual(turns[0].params.outputSchema,schema))throw new Error('project_work_preparation_capture_changed');
+  const text=native?JSON.stringify({rolePolicy:{source:'adopted_workflow',text:instructions},taskAndEvidence:input}):bytes.toString();
+  const expectedTools=native?undefined:preparationToolsFor(input.repositoryFileSlices??false);
+  if(!isDeepStrictEqual(starts[0].params.dynamicTools,expectedTools)||turns[0].params.input?.[0]?.text!==text||!isDeepStrictEqual(turns[0].params.outputSchema,schema))throw new Error('project_work_preparation_capture_changed');
+  if(native){
+    const dir=join(directory,'native'),json=async(name:string)=>JSON.parse((await regular(join(dir,name))).toString());
+    const [launch,observed,thread]=await Promise.all([json('launch.json'),json('native-project.json'),json('thread.json')]);
+    const workspace=join(directory,'project-worktree');
+    if(launch.cwd!==workspace||canonical(launch.args)!==canonical(['app-server','--listen','stdio://'])||
+       starts[0].params.cwd!==workspace||starts[0].params.sandbox!==input.nativeRestriction||
+       ['baseInstructions','developerInstructions','approvalPolicy'].some(key=>Object.hasOwn(starts[0].params,key))||
+       observed.workspace!==workspace||observed.requested!==input.nativeRestriction||observed.billingRoute!=='chatgpt_subscription'||
+       observed.modelProvider!==thread.modelProvider||observed.model!==thread.model||!isDeepStrictEqual(observed.sandbox,thread.sandbox))
+      throw new Error('project_work_preparation_capture_changed');
+  }
   return {bytes,input,instructions,version,schema,sent,start:starts[0],turn:turns[0]};
 }
 async function checkPreparationBinding(directory:string,source:FixedRepository,bytes:Buffer,instructions:string,schema:unknown,binding:any){
   const candidate={kind:'local-git',repository:'local/project-work-preparation',pr:null,H:source.H,B:source.H,target:'preparation'},native=join(directory,'native'),inputs=JSON.parse((await regular(join(native,'inputs.json'))).toString());
-  if(binding.role!=='verifier_fact'||binding.run!==directory||binding.workspace!==join(native,'workspace')||binding.inputManifestSha256!==hash(bytes)||canonical(binding.candidate)!==canonical(candidate)||binding.turnIds.length!==1||canonical(inputs)!==canonical([{input:bytes.toString(),subjectCandidate:candidate,schema}])||binding.promptSha256!==hash(JSON.stringify({system:instructions,inputs})))throw new Error('project_work_preparation_capture_changed');
+  const logical=JSON.parse(bytes.toString()),nativeProject=logical.preparationExecution==='native_project';
+  const input=nativeProject?JSON.stringify({rolePolicy:{source:'adopted_workflow',text:instructions},taskAndEvidence:logical}):bytes.toString();
+  if(binding.role!=='verifier_fact'||binding.run!==directory||binding.workspace!==(nativeProject?join(directory,'project-worktree'):join(native,'workspace'))||binding.inputManifestSha256!==hash(bytes)||canonical(binding.candidate)!==canonical(candidate)||binding.turnIds.length!==1||canonical(inputs)!==canonical([{input,subjectCandidate:candidate,schema}])||binding.promptSha256!==hash(JSON.stringify({system:instructions,inputs})))throw new Error('project_work_preparation_capture_changed');
 }
 /** Reuse only a completed, unaccepted predecessor from the same scoped work.
  * Its body is evidence, not a decoded proposal, instructions or authority. */

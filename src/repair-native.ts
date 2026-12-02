@@ -51,7 +51,7 @@ export type NativeOptions = {
   readonlyMessage?:true;
   projectSecretary?:true;
   projectSecretaryWork?:true;
-  projectPreparation?:true|'file-slices'|'file-search';
+  projectPreparation?:true|'file-slices'|'file-search'|'native-project';
   dispatchGate?:<T>(effect:()=>T)=>T;
   toolResponseGate?:(effect:()=>void)=>void;
   expectedExecutable?:{sha256:string;realpath?:string;version?:string};
@@ -195,8 +195,9 @@ export class BoundedCodexSession {
   private turnModelChoice:AIModelChoice|undefined;
   private constructor(readonly o: NativeOptions) {}
   static async start(o: NativeOptions) {
-    if (o.nativeProject && (o.role !== 'implementer' || o.gate || o.projectRepair ||
-      o.projectPreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
+    const nativePreparation=o.projectPreparation==='native-project'&&o.role==='verifier_fact';
+    if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation || o.gate || o.projectRepair ||
+      o.projectPreparation&&!nativePreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
       !o.arrangementSource || !o.dispatchGate || !o.beforeTurn ||
       resolve(o.nativeProject.workspace) !== o.nativeProject.workspace ||
       (o.nativeProject.restriction !== undefined &&
@@ -210,7 +211,7 @@ export class BoundedCodexSession {
     if (o.role === 'secretary' && (!o.gate || !o.arrangementSource || !o.beforeTurn)) throw new Error('secretary_query_boundary_missing');
     if((o.secretaryContacts||o.secretaryDeliveries||o.secretaryDeliveryReports||o.secretaryWorkbench||o.secretaryScopeFollowupReports||o.secretaryQueueActions||o.secretaryReceptionReports||o.secretaryTaskSources)&&o.role!=='secretary')throw new Error('secretary_contact_role_required');
     if(o.projectSecretaryWork&&!o.projectSecretary)throw new Error('native_project_secretary_boundary_required');
-    if(o.projectPreparation&&(o.role!=='verifier_fact'||!o.gate||o.projectRepair||o.projectSecretary||o.persistent||!o.beforeTurn||!o.arrangementSource))throw new Error('native_project_preparation_boundary_required');
+    if(o.projectPreparation&&(o.role!=='verifier_fact'||(nativePreparation?!o.nativeProject:!o.gate)||o.projectRepair||o.projectSecretary||o.persistent||!o.beforeTurn||!o.arrangementSource))throw new Error('native_project_preparation_boundary_required');
     if(o.projectSecretary&&(o.role!=='secretary'||o.candidate.kind!=='project-conversation'||!o.gate)||o.candidate.kind==='project-conversation'&&!o.projectSecretary)throw new Error('native_project_secretary_boundary_required');
     if(o.editProfile!==undefined){parseEditProfile(o.editProfile);if(o.role!=='implementer'||!o.projectRepair||o.gate?.editProfile!==o.editProfile)throw new Error('native_edit_profile_invalid');}
     if(o.formalProjectFileTools!==undefined&&(o.formalProjectFileTools!==projectFileMovesVersion||o.role!=='reviewer'||o.candidate.kind!=='github-pr'||!o.projectRepair||!o.gate||!o.dispatchGate||o.projectFiles))throw new Error('native_formal_file_scope_invalid');
@@ -235,7 +236,7 @@ export class BoundedCodexSession {
     const parsed=parseCodexResult(raw,binding,pairs),turn=parsed.turns.at(-1),input=inputs.at(-1);
     if(parsed.status!=='final_observed'||!turn?.final||!input||turn.id!==binding.turnIds.at(-1))throw new Error('native_original_turn_not_complete');
     const report=JSON.parse(turn.final.text);validateNativeReport(report,input.subjectCandidate,input.schema,
-      !!this.o.projectPreparation&&workPreparationVersion(this.o.system,JSON.parse(input.input),input.subjectCandidate.H)===5);
+      !!this.o.projectPreparation&&workPreparationVersion(this.o.system,this.preparationInput(input.input),input.subjectCandidate.H)===5);
     return {binding:structuredClone(binding),turnId:turn.id,report,input:structuredClone(input),originals,wholeProcessCompleted:false,ownedContextCanContinue:this.controlState().ownedRuntime};
   }
   controlState(){const ended=this.activeTurn&&this.rpc.events.some(m=>m.method==='turn/completed'&&m.params?.threadId===this.binding.threadId&&m.params?.turn?.id===this.activeTurn);return {operation:this.o.operation,directory:this.o.directory,role:this.o.role,threadId:this.binding?.threadId??null,sessionId:this.binding?.sessionId??null,turnId:ended?null:this.activeTurn,ownedRuntime:!this.closed&&!this.rpc?.exit,currentTurnActive:Boolean(this.activeTurn&&!ended&&!this.closed&&!this.rpc.failure),controlGateInstalled:Boolean(this.o.control),resumeVerified:false,pauseSupported:false,permissionGranted:false};}
@@ -268,6 +269,10 @@ export class BoundedCodexSession {
     }catch(e){pending?.catch(()=>{});const reason=e instanceof Error?e.message:'native_control_unknown';entry.problem=reason;if(entry.phase!=='sent')entry.phase='held';save(join(this.o.directory,prefix+'-problem.json'),{requestSha256,reason,phase:entry.phase,automaticResend:false});throw e;}
   }
   private get preparationLookup() {return this.o.projectPreparation==='file-search'?'search':this.o.projectPreparation==='file-slices';}
+  private preparationInput(input:string){
+    const value=JSON.parse(input);
+    return this.o.projectPreparation==='native-project'?value.taskAndEvidence:value;
+  }
   private get toolSpecs() { return this.o.projectPreparation?preparationToolsFor(this.preparationLookup):this.o.projectSecretary?projectChatToolsFor(!!this.o.projectSecretaryWork):this.o.role === 'secretary' ? selectedSecretaryTools(!!this.o.secretaryContacts,!!this.o.secretaryDeliveries,!!this.o.secretaryDeliveryReports,!!this.o.secretaryWorkbench,!!this.o.secretaryScopeFollowupReports,!!this.o.secretaryQueueActions,!!this.o.secretaryReceptionReports,!!this.o.secretaryTaskSources) : this.o.projectRepair ? projectRepairToolsFor(this.o.editProfile,this.o.formalProjectFileTools?true:this.o.projectFiles,this.o.formalProjectFileTools??this.o.projectFileToolsVersion) : repairToolSpecs; }
   private request(method: string, params: any, beforeSendSync?:()=>void) {
     this.contract.push({ id: ++this.requestId, method, params }); save(join(this.o.directory, 'expected-requests.json'), this.contract);
@@ -455,7 +460,7 @@ export class BoundedCodexSession {
     let sourcedPreparation=false;
     if(typed&&!this.o.projectPreparation)throw new Error('native_project_preparation_output_profile_mismatch');
     if(this.o.projectPreparation){
-      const original=JSON.parse(input),version=workPreparationVersion(this.o.system,original,candidate.H),expected=version>=4?workPreparationSchema(candidate.H,version===5&&!!original.previousValidations):findingSchema;
+      const original=this.preparationInput(input),version=workPreparationVersion(this.o.system,original,candidate.H),expected=version>=4?workPreparationSchema(candidate.H,version===5&&!!original.previousValidations):findingSchema;
       sourcedPreparation=version===5;
       if((original.repositoryFileSlices??false)!==this.preparationLookup)throw new Error('native_project_preparation_output_profile_mismatch');
       if(!isDeepStrictEqual(schema,expected)||version<4&&this.o.executionKind!=='fixture')throw new Error('native_project_preparation_output_required');
@@ -557,7 +562,7 @@ export class BoundedCodexSession {
           const expected = this.inputs[index];
           if (!expected || !turn.final) throw new Error('controlled_late_final_input_mismatch');
           validateNativeReport(JSON.parse(turn.final.text), expected.subjectCandidate, expected.schema,
-            !!this.o.projectPreparation&&workPreparationVersion(this.o.system,JSON.parse(expected.input),expected.subjectCandidate.H)===5);
+            !!this.o.projectPreparation&&workPreparationVersion(this.o.system,this.preparationInput(expected.input),expected.subjectCandidate.H)===5);
         }
       } catch (error) {
         this.boundaryFailure = error instanceof Error ? error.message : String(error);
@@ -665,9 +670,16 @@ export async function readRepairSession(directory: string, stoppedComposition=fa
   const starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
   if(binding.candidate?.repository==='local/project-work-preparation'||starts.some(m=>m.params?.baseInstructions===workPreparationInstructions)||turns.some(m=>preparationSchemaFamily(m.params?.outputSchema))){
     const inputs=await read('inputs.json'),c=binding.candidate,start=starts[0],turn=turns[0];
-    if(binding.role!=='verifier_fact'||c.kind!=='local-git'||c.repository!=='local/project-work-preparation'||c.pr!==null||c.B!==c.H||c.target!=='preparation'||starts.length!==1||turns.length!==1||parsed.turns.length!==1||inputs.length!==1||binding.run!==dirname(directory)||binding.workspace!==join(directory,'workspace')||turn.params.input?.length!==1||turn.params.input[0].type!=='text')throw new Error('native_project_preparation_capture_changed');
-    const text=turn.params.input[0].text,original=JSON.parse(text),version=workPreparationVersion(start.params.baseInstructions,original,c.H),schema=version>=4?workPreparationSchema(c.H,version===5&&!!original.previousValidations):findingSchema;
-    if(!isDeepStrictEqual(start.params.dynamicTools,preparationToolsFor(original.repositoryFileSlices??false))||!isDeepStrictEqual(turn.params.outputSchema,schema)||!isDeepStrictEqual(inputs,[{input:text,subjectCandidate:c,schema}])||binding.inputManifestSha256!==hash(text)||binding.promptSha256!==hash(JSON.stringify({system:start.params.baseInstructions,inputs})))throw new Error('native_project_preparation_capture_changed');
+    if(binding.role!=='verifier_fact'||c.kind!=='local-git'||c.repository!=='local/project-work-preparation'||c.pr!==null||c.B!==c.H||c.target!=='preparation'||starts.length!==1||turns.length!==1||parsed.turns.length!==1||inputs.length!==1||binding.run!==dirname(directory)||turn.params.input?.length!==1||turn.params.input[0].type!=='text')throw new Error('native_project_preparation_capture_changed');
+    const text=turn.params.input[0].text,value=JSON.parse(text),native=value.taskAndEvidence?.preparationExecution==='native_project';
+    const original=native?value.taskAndEvidence:value,system=native?value.rolePolicy?.text:start.params.baseInstructions;
+    const workspace=native?join(dirname(directory),'project-worktree'):join(directory,'workspace');
+    const expectedTools=native?undefined:preparationToolsFor(original.repositoryFileSlices??false);
+    const version=workPreparationVersion(system,original,c.H),schema=version>=4?workPreparationSchema(c.H,version===5&&!!original.previousValidations):findingSchema;
+    if(binding.workspace!==workspace||start.params.cwd!==workspace||native&&value.rolePolicy?.source!=='adopted_workflow'||
+       !isDeepStrictEqual(start.params.dynamicTools,expectedTools)||!isDeepStrictEqual(turn.params.outputSchema,schema)||
+       !isDeepStrictEqual(inputs,[{input:text,subjectCandidate:c,schema}])||binding.inputManifestSha256!==hash(native?canonical(original):text)||
+       binding.promptSha256!==hash(JSON.stringify({system,inputs})))throw new Error('native_project_preparation_capture_changed');
     validateNativeReport(JSON.parse(parsed.turns[0]!.final!.text),c,schema,version===5);
   }
   return parsed;
