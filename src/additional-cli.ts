@@ -192,14 +192,24 @@ export class ExtraCliSession{
     const choice=this.choice??this.nativeDefault;
     if(choice)this.checkChoice(choice);
   }
-  async prompt(input:string,timeoutMs:number,beforeSendSync?:(growth:Record<string,number>)=>void,beforeDispatch?:()=>Promise<void>,dispatchGate?:<T>(effect:()=>T)=>T){
+  async prompt(input:string,timeoutMs:number,beforeSendSync?:(growth:Record<string,number>)=>void,beforeDispatch?:()=>Promise<void>,dispatchGate?:<T>(effect:()=>T)=>T,checkRunning?:()=>void){
     for(const [p,sha]of Object.entries(this.profile.files))if(hash(await read(join(this.directory,p)))!==sha)throw Error('external_cli_profile_changed');
     await this.verifyProfile();await beforeDispatch?.();
     // The host refresh can yield. Recheck the actual local profile and session
     // synchronously before the original dispatch registration and input write.
     for(const [p,sha]of Object.entries(this.profile.files)){const b=readFileSync(join(this.directory,p));if(b.length>1024*1024||hash(b)!==sha)throw Error('external_cli_profile_changed');}
     this.verifyProfileSync();this.assertCanForward();if(this.rpc.exit)throw Error('executor_closed_before_input');const index=this.rpc.events.length;
-    const result=await this.rpc.request('session/prompt',{sessionId:this.session.sessionId,prompt:[{type:'text',text:input}]},timeoutMs,growth=>{this.assertCanForward();if(this.rpc.exit)throw Error('executor_closed_before_input');beforeSendSync?.(growth);},dispatchGate);
+    const send=(gate?:<T>(effect:()=>T)=>T)=>this.rpc.request('session/prompt',{sessionId:this.session.sessionId,prompt:[{type:'text',text:input}]},timeoutMs,growth=>{this.assertCanForward();if(this.rpc.exit)throw Error('executor_closed_before_input');beforeSendSync?.(growth);},gate);
+    let result;
+    if(checkRunning){
+      let timer:NodeJS.Timeout|undefined,started=false;
+      const stopped=new Promise<never>((_resolve,reject)=>{timer=setInterval(()=>{
+        if(!started)return;
+        try{checkRunning();}catch(error){reject(error);}
+      },250);});
+      const gate=<T>(effect:()=>T)=>{const start=()=>{const value=effect();started=true;return value;};return dispatchGate?dispatchGate(start):start();};
+      try{result=await Promise.race([stopped,send(gate)]);}finally{clearInterval(timer);}
+    }else result=await send(dispatchGate);
     this.assertCanForward();
     const terminal=this.rpc.events.findIndex((m,i)=>i>=index&&!m.method&&m.result===result);
     const requestId=this.rpc.events[terminal]?.id;

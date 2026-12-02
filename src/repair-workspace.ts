@@ -14,6 +14,16 @@ const exec = promisify(execFile);
 export const safeEnv = { PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1' };
 export const git = async (cwd: string, args: string[]) => (await exec('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], { env: safeEnv, maxBuffer: 2 * 1024 * 1024 })).stdout.trim();
 export const gitReadOnly = async (cwd:string,args:string[]) => (await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',cwd,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},maxBuffer:8*1024*1024,timeout:15000})).stdout.trim();
+export async function prepareNativeProjectCheckout(workspace:string,source:string,H:string){
+  if(!/^[a-f0-9]{40}$/.test(H)||await gitReadOnly(source,['rev-parse',H+'^{commit}'])!==H)
+    throw new Error('native_project_source_changed');
+  await mkdir(workspace,{mode:0o700});
+  await git(workspace,['init','--quiet']);
+  await git(workspace,['fetch','--quiet','--depth=1','--no-tags','--',source,H]);
+  await git(workspace,['checkout','--quiet','--detach',H]);
+  if(await gitReadOnly(workspace,['rev-parse','HEAD'])!==H)
+    throw new Error('native_project_source_changed');
+}
 export async function mutateGit(cwd: string, args: string[], directory: string, startGate?:(effect:()=>void)=>void) {
   await privateDirectory(directory, true);
   const argv = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', cwd, ...args];

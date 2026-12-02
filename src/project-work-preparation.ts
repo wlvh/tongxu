@@ -1,14 +1,14 @@
 import {preparationValidationFacts,workValidationProblem} from './work-validation-invocation.js';
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {mkdir,readFile,writeFile} from 'node:fs/promises';
+import {readFile,writeFile} from 'node:fs/promises';
 import {readFileSync,lstatSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
 import {BoundedCodexSession,findingSchema,readRepairSession} from './repair-native.js';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
-import {regular,safeEnv,exists,projectFilePath,projectWorkspaceFileLimit,ownedProcessGroupEnded} from './repair-workspace.js';
+import {regular,safeEnv,exists,projectFilePath,projectWorkspaceFileLimit,ownedProcessGroupEnded,prepareNativeProjectCheckout} from './repair-workspace.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import {parseWorkProposal,preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,parseWorkPreparationOutput,sourcedPreparationInstructions,nativePreparationInstructions,type WorkProposal,type PreviousValidations} from './project-work-contract.js';
 import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
@@ -310,13 +310,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
   try{
     const workspace=join(o.directory,'project-worktree');
     if(native){
-      await mkdir(workspace,{mode:0o700});
-      const local={...o.source,path:workspace};
-      await fixedGit(local,['init','--quiet']);
-      await fixedGit(local,['fetch','--quiet','--depth=1','--no-tags','--',o.source.path,o.source.H]);
-      await fixedGit(local,['checkout','--quiet','--detach',o.source.H]);
-      if((await fixedGit(local,['rev-parse','HEAD'])).toString().trim()!==o.source.H)
-        throw new Error('project_work_preparation_source_changed');
+      await prepareNativeProjectCheckout(workspace,o.source.path,o.source.H);
       await checkSource();
     }
     const beforeSend=()=>{assertRunning();previous.assertCurrent();};

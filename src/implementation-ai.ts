@@ -89,14 +89,8 @@ export async function openImplementationAcp(o:{choice:AIRuntimeChoice;workspace:
        responseInstruction:'Return one JSON object matching responseSchema, with the exact candidateH, one decision, and the complete report.',
        responseSchema:implementationAcpSchema(candidate.H)
      });
-     let timer:NodeJS.Timeout|undefined;
-     try{
-       const stopped=new Promise<never>((_resolve,reject)=>{timer=setInterval(()=>{
-         try{o.checkRunning();}catch(error){reject(error);}
-       },250);});
-       const result=await Promise.race([stopped,session.prompt(envelope,o.timeoutMs,o.beforeSendSync,o.beforeTurn,o.dispatchGate)]);
-       return implementationAcpReport(result.final,candidate.H);
-     }finally{clearInterval(timer);}
+     const result=await session.prompt(envelope,o.timeoutMs,o.beforeSendSync,o.beforeTurn,o.dispatchGate,o.checkRunning);
+     return implementationAcpReport(result.final,candidate.H);
    }
  };
 }

@@ -328,6 +328,8 @@ export class FormalReviews{
   }
   register(id:string,item:string,request:Row,expectedPacket?:number,explicit=false,checkHistoricalTest?: (old:Row)=>boolean,assertWork?:()=>void){return this.transaction(()=>{
     this.mode();if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)||request.kind!=='tongxu-formal-pr-review'||request.item!==item||!isAuthorityDigest(request.workSha256))throw new Error('formal_request_invalid');
+    if(request.nativePeerWorkspace!==undefined&&(request.nativePeerWorkspace!==true||request.peerMode||!request.workflowReview||request.aiSelections?.verifier_impact?.tool!=='kimi'))
+      throw new Error('formal_peer_selection_invalid');
     if(request.peerMode){
       formalPeerSummary(request);
       const systems=request.effectiveSystems;

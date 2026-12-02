@@ -296,6 +296,38 @@ async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfi
  return {f,peer};
 }
 
+test('formal Kimi peer opens an independent native checkout and retains actual same-session tool events',async t=>{
+ const {f,peer}=await dualPrograms(t,'pass');
+ const original=await readFile(peer.binary,'utf8');
+ const marker="envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))";
+ assert.ok(original.includes(marker));
+ await writeFile(peer.binary,original.replace(marker,"context=JSON.parse(input),envelope=context.taskAndEvidence")
+   .replace("let output;","if(context.workspace!==process.cwd()||context.rolePolicy.source!=='adopted_workflow'||!fs.existsSync('.git'))throw Error('native_peer_workspace_missing');emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call',toolCallId:'native-review-read',status:'completed'}}});let output;"));
+ const register=FormalReviews.prototype.register;
+ t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
+   args[2]={...args[2],nativePeerWorkspace:true};
+   return register.apply(this,args);
+ });
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+  verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+   role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ const controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ t.after(()=>controls.drain());
+ const prepared=await controls.prepare(f.entry.id,'native-peer');
+ await controls.begin(f.entry.id,prepared.operation);
+ await waitFor(async()=>!(await controls.report(f.entry.id,prepared.operation)).controllerActive);
+ const report=await controls.report(f.entry.id,prepared.operation);
+ assert.equal(report.phase,'pass',JSON.stringify(report.detail));
+ const state=f.q.formalReviews().state(prepared.operation);
+ const workspace=join(state.request.directory,'round-1-impact-project-worktree');
+ const capture=join(state.request.directory,'round-1-impact-initial');
+ assert.equal(await git(workspace,['rev-parse','HEAD']),report.candidate.H);
+ assert.equal(JSON.parse(await readFile(join(capture,'launch.json'),'utf8')).cwd,workspace);
+ assert.match(await readFile(join(capture,'stdout.ndjson'),'utf8'),/native-review-read/);
+ assert.equal(new Set(report.fullStages.filter((stage:any)=>stage.role==='verifier_impact').map((stage:any)=>stage.proof.native.sessionId)).size,1);
+});
+
 function rewriteFormalTerminal(db:DatabaseSync,operation:string,edit:(result:Record<string,any>)=>void){
  const row=db.prepare("SELECT data FROM events WHERE kind='formal_review_terminal' AND object=?").get(operation) as {data:string};
  const terminal=JSON.parse(row.data).value;

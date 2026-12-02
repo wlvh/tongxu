@@ -7,7 +7,7 @@ import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBud
 import {checkCapture} from './live-process.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {exists,processState,regular} from './repair-workspace.js';
+import {exists,gitReadOnly,prepareNativeProjectCheckout,processState,regular} from './repair-workspace.js';
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
 import type {OwnedFormalFact} from './formal-review.js';
 import type {QueueFormalRoundHost} from './formal-review-host.js';
@@ -38,7 +38,7 @@ function frames(bytes:Buffer){
   if(text&&!text.endsWith('\n'))throw new Error('external_cli_incomplete_frame');
   return text.split('\n').filter(Boolean).map(line=>JSON.parse(line));
 }
-function verifyImpactBoundary(originals:Record<string,Buffer>,input:string,sessionId:string,requestId:number,final:string){
+function verifyImpactBoundary(originals:Record<string,Buffer>,input:string,sessionId:string,requestId:number,final:string,native=false){
   const stdin=originals['stdin.ndjson']!,stdout=originals['stdout.ndjson']!;
   const boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===requestId);
   const boundary=boundaries[0],sent=frames(stdin),received=frames(stdout);
@@ -55,7 +55,7 @@ function verifyImpactBoundary(originals:Record<string,Buffer>,input:string,sessi
      stdin.subarray(boundary.stdinBytes).toString().split('\n')[0]!==JSON.stringify(request)||
      frames(stdout.subarray(0,boundary.stdoutBytes)).length!==boundary.stdoutEvents||
      received.slice(terminal+1).some(row=>row.params?.update?.sessionUpdate==='agent_message_chunk')||
-     parseAcpPrompt(received.slice(boundary.stdoutEvents,terminal+1),sessionId,reply.result)!==final)
+     parseAcpPrompt(received.slice(boundary.stdoutEvents,terminal+1),sessionId,reply.result,undefined,native)!==final)
     throw new Error('formal_original_impact_capture_unbound');
 }
 
@@ -65,6 +65,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const key=(name:string)=>'round-'+host.round+'/'+name,kind=config.executionKind??'native_capture';
   const selected=host.aiSelections?.verifier_impact;
   const peerMode=host.request.peerMode;
+  const nativePeer=host.request.nativePeerWorkspace===true;
+  const peerWorkspace=join(host.directory,key('impact-project-worktree').replace('/','-'));
   if(!selected){
     const reason='formal_second_company_not_configured';
     host.progress('waiting',{reason,waitingFor:'Moonshot'});
@@ -81,7 +83,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   let lastCodexPeer:unknown;
   const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-'));
   const impactFiles=()=>['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson','profile.json','executable.json','launch.json','process.json','initialize.json','session.json','selection.json',
-    ...Object.keys(kimi?.profile.files??extraProfileFiles('kimi',laneDirectory('impact'),prompts.impact.system)),...(kind==='native_capture'?['profile-observed.json']:[])];
+    ...(nativePeer?['native-project.json']:Object.keys(kimi?.profile.files??extraProfileFiles('kimi',laneDirectory('impact'),prompts.impact.system))),
+    ...(kind==='native_capture'?['profile-observed.json']:[])];
   const size=(lane:string,file:string)=>{
     try{return lstatSync(join(laneDirectory(lane),file)).size;}
     catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 0;throw error;}
@@ -154,7 +157,15 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     return {report,sessionId:native.sessionId};
   };
   const captureImpact=async(name:string,input:string,parse:(value:unknown)=>unknown,reserveInput?:string)=>{
-    const system=impactSystem,old=await host.original(key(name),input,system);
+    const system=impactSystem;
+    const envelope=(text:string)=>nativePeer?canonical({
+      rolePolicy:{source:'adopted_workflow',text:system},
+      taskAndEvidence:JSON.parse(text),
+      authorization:{source:config.scopeSource,action:'Formal review of the exact candidate in the assigned independent checkout'},
+      workspace:peerWorkspace
+    }):text;
+    input=envelope(input);
+    const old=await host.original(key(name),input,system);
     if(old){
       if(contingency){lastCodexPeer=old.report;return {report:parse(old.report),sessionId:old.sessionId as string};}
       peerFinal={input,sessionId:old.sessionId,requestId:old.requestId,final:old.finalText};
@@ -193,7 +204,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(!kimi){
       if(name!=='impact-initial'||await exists(stage.directory))throw new Error('formal_original_impact_context_not_owned');
       await host.refresh(stage);
-      kimi=await ExtraCliSession.open('kimi',selected.executable,stage.directory,system,kind==='fixture');
+      if(nativePeer){
+        if(!await exists(peerWorkspace))await prepareNativeProjectCheckout(peerWorkspace,host.request.project.objects,candidate.H);
+        if(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
+           await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all']))
+          throw new Error('formal_original_impact_workspace_changed');
+        await host.refresh(stage);
+      }
+      kimi=await ExtraCliSession.open('kimi',selected.executable,stage.directory,system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined);
       try{await kimi.select({model:selected.model,effort:selected.effort});}
       catch(error){await kimi.close();throw error;}
       host.dual.kimi=kimi;
@@ -203,12 +221,15 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const {final,requestId}=await peer.prompt(input,config.timeoutMs,growth=>{
       if(reserveInput!==undefined){
         const exchange={jsonrpc:'2.0',id:Number.MAX_SAFE_INTEGER,method:'session/prompt',
-          params:{sessionId:peer.session.sessionId,prompt:[{type:'text',text:reserveInput}]}};
+          params:{sessionId:peer.session.sessionId,prompt:[{type:'text',text:envelope(reserveInput)}]}};
         growth['stdin.ndjson']=growth['stdin.ndjson']!+Buffer.byteLength(JSON.stringify(exchange))+1;
         growth['prompt-boundaries.ndjson']=growth['prompt-boundaries.ndjson']!+512;
       }
       if(!captureFits('impact',growth,replyHeadroom*(reserveInput===undefined?1:2)))throw new FormalCaptureBudgetExceeded();
-    },()=>host.refresh(stage),effect=>host.submit(stage,effect));
+    },()=>host.refresh(stage),effect=>host.submit(stage,effect),nativePeer?()=>host.effect(stage,()=>{}):undefined);
+    if(nativePeer&&(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
+       await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all'])))
+      throw new Error('formal_original_impact_workspace_changed');
     const report=parse(jsonReport(final)),sessionId=kimi.session.sessionId,originals:Record<string,Buffer>={};
     peerFinal={input,sessionId,requestId,final};
     completedStage=key(name);
@@ -224,7 +245,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     }
     kimi.assertCanForward();
     await retainKimiDataConfig(kimi.directory,kimi.profile,originals);
-    verifyImpactBoundary(originals,input,sessionId,requestId,final);
+    verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer);
     const native={company:'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true};
     host.record(stage,{finalText:final,report},stageProof('verifier_impact',stage.inputSha256,stage.systemSha256,native),originals);
     return {report,sessionId};
@@ -256,7 +277,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(exit.code!==0||exit.signal!==null||status.status!=='complete'||status.failure!==null||process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||
        captureFiles.slice(0,3).some(name=>hash(parts[name]!)!==status.files?.[name]))
       throw new Error('formal_original_impact_capture_unbound');
-    checkAcpSessionEvents(frames(parts['stdout.ndjson']!),peerFinal.sessionId);
+    checkAcpSessionEvents(frames(parts['stdout.ndjson']!),peerFinal.sessionId,nativePeer);
     for(const stage of stages.filter(s=>s.stage.key.startsWith(key('impact-'))&&s.returned)){
       for(const name of ['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson',...Object.keys(data)]){
         const saved=stage.returned!.proof.originals[name],bytes=parts[name]??data[name]!;
@@ -264,7 +285,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           throw new Error('formal_original_impact_capture_unbound');
       }
     }
-    verifyImpactBoundary(parts,peerFinal.input,peerFinal.sessionId,peerFinal.requestId,peerFinal.final);
+    verifyImpactBoundary(parts,peerFinal.input,peerFinal.sessionId,peerFinal.requestId,peerFinal.final,nativePeer);
     return {directory,parts,data,sessionId:peerFinal.sessionId};
   };
   const closedLanes=async(expected:unknown)=>{
