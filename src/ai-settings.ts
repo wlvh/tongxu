@@ -37,7 +37,7 @@ const aiRoleUsage:Record<AIRole,{view:string;entry:string;interaction:string}>={
   formal_peer:{view:'project-work',entry:'项目工作 → 关联 PR → 正式审核',interaction:'选择 Kimi 使用跨公司审核。选择 Codex 表示临时应急，两席同属 OpenAI，各自开启独立会话。保存后用于本项目新准备的正式 PR 审核。'},
   verifier_fact:{view:'tasks',entry:'任务与报告：在对应 RETURN 的核实与修复入口启动',interaction:'原执行器先开放限定文件读取和测试；写入责任及授权成立后才开放替换文件工具。新候选交独立审核，不自批。'},
   verifier_impact:{view:'tasks',entry:'任务与报告：正式 PR 批次验证或已接入的原局部核实链',interaction:'正式 PR 用固定候选和整批材料独立核影响，可选已检测 Kimi；初次不输入事实结论。完整原文交原事实会话综合；无写入或任意网络工具，局部链沿各自支持范围。'},
-  receiver:{view:'tasks',entry:'任务与报告：所选候选的来源补查与独立技术接收',interaction:'新接收可选择已检测的Claude或严格只读Kimi，程序固定准确材料和本次选择。实际启动仍需原接收权限、资源及适用费用证据；原请求保留原程序，查回不重发。未设置沿用原Claude。'},
+  receiver:{view:'tasks',entry:'任务与报告：所选候选的来源补查与独立技术接收',interaction:'新接收可选已检测的 Claude 或 Kimi，固定实际选择和准确材料。已接入原生的接收在独立检出使用所选程序的新会话。实际启动仍需原接收权限、资源及适用费用证据；查回沿原记录。未设置沿用原 Claude。'},
   acceptance:{view:'deliveries',entry:'成果与验收：选择原成果和已登记的验证方案',interaction:'程序装配成果证据，由验收角色解释并返回完整报告；不代替本人接受。这里的选择不修改旧 PR 技术接收器的固定计划。'}
 };
 export type AISettingChoice=AIModelChoice&{providerId:string};
