@@ -396,6 +396,69 @@ function rewriteFormalTerminal(db:DatabaseSync,operation:string,edit:(result:Rec
  db.prepare('UPDATE operations SET result=? WHERE id=?').run(canonical(stored),operation);
 }
 
+if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false])test('the original native formal reviewer edits its own checkout after handoff and the host tests its Git tree, passing='+passing,async t=>{
+ const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
+ const {f,peer}=await dualPrograms(t,'fix-native',executor);
+ const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],
+   targets:[],actions:['implement','test'],paths:[],projectFiles:true,resourceRefs:[],
+   expiresAt:new Date(Date.now()+3600000).toISOString()});
+ const catalog=JSON.parse(await readFile(f.catalog,'utf8'));
+ catalog.entries[0].repair.allowedPaths=[];
+ catalog.entries[0].authorization.implement=grant.sha;catalog.entries[0].authorization.test=grant.sha;
+ const catalogBytes=canonical(catalog);
+ await writeFile(f.catalog,catalogBytes);
+ const nativePath=f.n.config.codexExecutable,code=await readFile(nativePath,'utf8');
+ await writeFile(nativePath,code
+   .replace("context.candidate??=context.material.candidate;","context= context.taskAndEvidence??context;context.candidate??=context.material.candidate;")
+   .replace("if(m.params.outputSchema.properties.verdict){",
+    "if(context.stage==='authorized-repair'){if(process.cwd()!==thread.cwd||!fs.existsSync('AGENTS.md'))throw Error('fixture_native_checkout_missing');fs.writeFileSync('sample.js','export const value="+(passing?4:3)+";\\n');finish({candidateH:context.candidate.H,decision:'repaired',report:'Native fixture change in the original reviewer session'});return;}if(m.params.outputSchema.properties.verdict){"));
+ const register=FormalReviews.prototype.register;
+ t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
+   assert.equal(args[2].project.projectFiles,true);
+   args[2]={...args[2],nativePrimaryWorkspace:{},project:{...args[2].project,nativeWorkingTree:true}};
+   return register.apply(this,args);
+ });
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
+  verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
+   role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ const controls=await FormalReviewControls.load(f.catalog,hash(catalogBytes),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+ t.after(()=>controls.drain());
+ const prepared=await controls.prepare(f.entry.id,'original-native-formal-fix');
+ await controls.begin(f.entry.id,prepared.operation);
+ await waitFor(async()=>!(await controls.report(f.entry.id,prepared.operation)).controllerActive);
+ let report=await controls.report(f.entry.id,prepared.operation);
+ const operation=f.q.formalReviews().state(prepared.operation).request.directory;
+ if(!passing){
+   const calls=await f.calls();
+   assert.equal(report.canCloseEndedFix,true,JSON.stringify(report.detail));
+   await controls.begin(f.entry.id,prepared.operation);
+   await waitFor(async()=>!(await controls.report(f.entry.id,prepared.operation)).controllerActive);
+   report=await controls.report(f.entry.id,prepared.operation);
+   assert.equal(report.phase,'fix_validation_failed',JSON.stringify(report.detail));
+   assert.equal(report.result.fix,undefined);
+   const workspace=join(operation,'project','workspace');
+   assert.equal(await git(workspace,['rev-parse','HEAD']),report.candidate.H);
+   assert.match(await readFile(join(workspace,'sample.js'),'utf8'),/value=3/);
+   assert.equal(await exists(join(workspace,'.git','tongxu-writer.json')),false);
+   assert.deepEqual(await f.calls(),calls);
+   return;
+ }
+ assert.equal(report.phase,'awaiting_publication',JSON.stringify(report.detail));
+ assert.equal(report.result.fix.tested.passed,true);
+ assert.notEqual(report.result.fix.H1,report.candidate.H);
+ const initial=report.fullStages.find((stage:any)=>stage.key==='round-1/correctness-initial');
+ const fix=report.fullStages.find((stage:any)=>stage.key==='round-1/fix');
+ assert.equal(fix.proof.native.sessionId,initial.proof.native.sessionId);
+ assert.equal(fix.proof.native.threadId,initial.proof.native.threadId);
+ const workspace=report.result.fix.workspace;
+ const launch=JSON.parse(await readFile(join(operation,'round-1-correctness-initial','launch.json'),'utf8'));
+ assert.equal(launch.cwd,workspace);
+ assert.deepEqual(launch.args,['app-server','--listen','stdio://']);
+ assert.equal(await git(workspace,['rev-parse','HEAD']),report.result.fix.H1);
+ assert.equal(await exists(join(workspace,'.git','tongxu-writer.json')),false);
+});
+
 async function coldFormalFix(f:Awaited<ReturnType<typeof formalFixture>>,operation:string){
  const path=join(f.root,'failure-review-workbench.json'),route='/api/formal-review/'+f.entry.id;
  await writeFile(path,canonical({schemaVersion:1,kind:'tongxu-controlled-workbench',title:'Explicit formal failure fixture',

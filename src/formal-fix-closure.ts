@@ -9,7 +9,7 @@ import {readRepairSession} from './repair-native.js';
 import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
 import {projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {formalRepairEnvironment,formalRepairRevisions,type AdoptedRepairRevision} from './formal-repair-inbox.js';
-import {checkRepairIndex,processState,regular,tree,treeHash,type Lease} from './repair-workspace.js';
+import {changedWorkspacePaths,checkRepairIndex,ownedProcessGroupEnded,processState,regular,tree,treeHash,type Lease} from './repair-workspace.js';
 
 type Row=Record<string,any>;
 type State=ReturnType<FormalReviews['state']>;
@@ -124,7 +124,9 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
       .map(frame=>(codex?frame.params.input[0].text:frame.params.prompt[0].text) as string);
     if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.stage.inputSha256)))unknown();
     if(lane==='correctness')for(const [index,s] of laneStages.entries())if(s.stage.role==='fix'){
-      revisions=formalRepairRevisions(revisions,JSON.parse(inputs[index]!).projectSupplements?.items??[]);
+      const input=JSON.parse(inputs[index]!),logical=request.nativePrimaryWorkspace?input.taskAndEvidence:input;
+      if(request.nativePrimaryWorkspace&&!ownedProcessGroupEnded(JSON.parse(wire['process.json']!.toString()).pid))unknown();
+      revisions=formalRepairRevisions(revisions,logical.projectSupplements?.items??[]);
       const image=formalRepairEnvironment(revisions)?.imageId;
       if(image)turnImages.set(s.returned!.proof.native.turnId,image);
     }
@@ -198,16 +200,19 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
   if(failed&&directories[final]!.length)unknown();
   remember(project.testPlan);
   for(const test of tests)remember(test.project.testPlan);
-  const current=await tree(workspace,true),indexSha256=hash(fixedBytes(join(workspace,'.git/index')));
+  const native=project.nativeWorkingTree===true;
+  const current=await tree(workspace,true,native),indexSha256=hash(fixedBytes(join(workspace,'.git/index')));
   if(treeHash(current)!==validation.treeSha256)unknown();
-  await checkRepairIndex(workspace,operation,[],current,undefined,true);
+  const initial=native?json(join(root,'initial-tree.json')):null;
+  if(initial&&treeHash(initial)!==grant.treeSha256)unknown();
+  await checkRepairIndex(workspace,operation,initial?changedWorkspacePaths(initial,current,grant):[],current,undefined,true,native);
   const lockSha256=hash(fixedBytes(present(lock)?lock:leaseArchive(lease)+'-lock.json'));
   const record={validation,H,indexSha256,lockSha256,files,directories,...(recoveryOriginals?{recoveryOriginals}:{})};
   if(retained&&canonical(record)!==canonical(retained))unknown();
   const check=(released?:string)=>{
     for(const [path,sha256] of Object.entries(files))if(hash(fixedBytes(path))!==sha256)unknown();
     for(const [path,names] of Object.entries(directories))if(canonical(directoryNames(path))!==canonical(names))unknown();
-    assertFixedWorkspaceSnapshot(workspace,H,current,indexSha256,released?null:lease);
+    assertFixedWorkspaceSnapshot(workspace,H,current,indexSha256,released?null:lease,native);
     if(released)archiveMatches(lease,released,lockSha256);
     else if(hash(fixedBytes(lock))!==lockSha256)unknown();
   };

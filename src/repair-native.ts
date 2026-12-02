@@ -26,6 +26,7 @@ const exec = promisify(execFile);
 export const nativeCaptureFileLimit=16*1024*1024;
 export const nativeTurnCaptureLimit=24*1024*1024;
 export const codexTurnCaptureFiles=['stdout.ndjson','stdin.ndjson','inputs.json','binding.json','reconciled-tools.json','expected-requests.json','thread.json','executable.json','effective-config.json','launch.json','process.json'];
+export const nativeProjectTurnCaptureFiles=codexTurnCaptureFiles.map(name=>name==='effective-config.json'?'native-project.json':name);
 export class FormalCaptureBudgetExceeded extends Error {
   constructor(){super('formal_review_capture_budget');}
 }
@@ -37,7 +38,11 @@ export type NativeProjectExecution = {
   workspace: string;
   restriction?: 'read-only' | 'workspace-write';
   checkRunning?: () => void;
+  formalReview?:true;
 };
+export const nativeProjectInput=(system:string,input:string)=>JSON.stringify({
+  rolePolicy:{source:'adopted_workflow',text:system},taskAndEvidence:JSON.parse(input)
+});
 
 export type NativeOptions = {
   nativeProject?: NativeProjectExecution;
@@ -201,7 +206,9 @@ export class BoundedCodexSession {
   private constructor(readonly o: NativeOptions) {}
   static async start(o: NativeOptions) {
     const nativePreparation=o.projectPreparation==='native-project'&&o.role==='verifier_fact';
-    if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation || o.gate || o.projectRepair ||
+    const nativeReviewer=o.nativeProject?.formalReview===true&&o.role==='reviewer'&&o.candidate.kind==='github-pr';
+    if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer ||
+      o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||
       o.projectPreparation&&!nativePreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
       !o.arrangementSource || !o.dispatchGate || !o.beforeTurn ||
       resolve(o.nativeProject.workspace) !== o.nativeProject.workspace ||
@@ -234,7 +241,7 @@ export class BoundedCodexSession {
    * turns may append to the native capture; this immutable snapshot does not. */
   async snapshotCompletedTurn(){
     if(this.previous||this.o.persistent||this.activeTurn||this.turnRunning||this.pendingTurn||this.boundaryFailure||this.rpc.failure||!this.binding?.turnIds.length)throw new Error('native_original_turn_not_complete');
-    const originals:Record<string,Buffer>={};let size=0;for(const name of codexTurnCaptureFiles){const bytes=await regular(join(this.o.directory,name),nativeCaptureFileLimit);size+=bytes.length;if(size>nativeTurnCaptureLimit)throw new Error('native_original_turn_capture_limit');originals[name]=bytes;}
+    const originals:Record<string,Buffer>={};let size=0;for(const name of this.o.nativeProject?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles){const bytes=await regular(join(this.o.directory,name),nativeCaptureFileLimit);size+=bytes.length;if(size>nativeTurnCaptureLimit)throw new Error('native_original_turn_capture_limit');originals[name]=bytes;}
     const binding=JSON.parse(originals['binding.json']!.toString()) as ResultBinding,pairs=JSON.parse(originals['reconciled-tools.json']!.toString()),inputs=JSON.parse(originals['inputs.json']!.toString()),contract=JSON.parse(originals['expected-requests.json']!.toString()),raw=originals['stdout.ndjson']!,wire=originals['stdin.ndjson']!;
     const sent=wire.toString().trim().split('\n').map(x=>JSON.parse(x));
     if(!isDeepStrictEqual(binding,this.binding)||!isDeepStrictEqual(inputs,this.inputs)||!isDeepStrictEqual(pairs,this.pairs)||binding.promptSha256!==hash(JSON.stringify({system:this.o.system,inputs}))||!isDeepStrictEqual(canonicalReplies(sent,raw,pairs,true),canonicalReplies(contract,raw,pairs,false))||pairs.some((x:any)=>!sent.some(m=>isDeepStrictEqual(m,x.response))))throw new Error('native_original_turn_contract_changed');
@@ -457,10 +464,7 @@ export class BoundedCodexSession {
     return {threadId:this.binding.threadId,input:[{type:'text',text:input}],approvalPolicy:'never',sandboxPolicy:{type:'readOnly',networkAccess:false},...codexTurnChoice(this.turnModelChoice),outputSchema:schema};
   }
   private async runTurn(input: string, candidate: Candidate, schema: unknown, captureBudget?:CaptureBudget) {
-    if (this.o.nativeProject) input = JSON.stringify({
-      rolePolicy: {source:'adopted_workflow',text:this.o.system},
-      taskAndEvidence: JSON.parse(input)
-    });
+    if (this.o.nativeProject) input = nativeProjectInput(this.o.system,input);
     const typed=preparationSchemaFamily(schema);
     let sourcedPreparation=false;
     if(typed&&!this.o.projectPreparation)throw new Error('native_project_preparation_output_profile_mismatch');

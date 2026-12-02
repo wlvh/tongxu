@@ -57,6 +57,7 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
      canonical(project.materialPaths)!==canonical(requested.materialPaths)||canonical(project.protectedPaths)!==canonical(requested.protectedPaths)||
      canonical(project.generatedDirectories)!==canonical(requested.generatedDirectories)||project.contract!==requested.contract||
      project.projectFiles!==requested.projectFiles||project.materialView!==requested.materialView||
+     project.nativeWorkingTree!==requested.nativeWorkingTree||
      canonical(await json(join(root,'request.json')))!==canonical({...requested,executionRoot:root})||
      hash(await read(join(root,'config.json')))!==request.configRef.sha256)unknown();
   let independentPlan:TestPlan={workspace,candidate:plan.candidate,project:plan.project!};

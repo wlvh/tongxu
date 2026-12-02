@@ -3,7 +3,7 @@ import {continueReviewPages,FormalMaterialPageBudgetExceeded,isReviewPageRequest
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
-import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBudgetExceeded,nativeCaptureFileLimit,nativeTurnCaptureLimit,readRepairSession} from './repair-native.js';
+import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBudgetExceeded,nativeCaptureFileLimit,nativeTurnCaptureLimit,nativeProjectInput,nativeProjectTurnCaptureFiles,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
@@ -75,6 +75,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   if(selectFormalPeerMode(selected)!==peerMode)throw new Error('formal_peer_selection_invalid');
   const contingency=formalPeerSummary(host.request);
   const correctnessSystem=host.request.effectiveSystems?.correctness??prompts.correctness.system;
+  const nativePrimary=host.request.nativePrimaryWorkspace;
+  const primaryWire=(input:string)=>nativePrimary?nativeProjectInput(correctnessSystem,input):input;
+  const codexFiles=(lane:string)=>lane==='correctness'&&nativePrimary?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles;
   const impactSystem=host.request.effectiveSystems?.peer??prompts.impact.system;
   if(contingency&&(!host.request.effectiveSystems||correctnessSystem===impactSystem))throw new Error('formal_peer_prompt_not_distinct');
   let {gpt,kimi,codexPeer}=host.dual,retain=false,closingPeerForFix=false;
@@ -91,7 +94,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   };
   const captureFits=(lane:'correctness'|'impact',growth:Record<string,number>,replies:number)=>{
     const projected=(file:string)=>size(lane,file)+(growth[file]??0);
-    const files=lane==='correctness'||contingency?codexTurnCaptureFiles:impactFiles();
+    const files=lane==='correctness'||contingency?codexFiles(lane):impactFiles();
     const sizes=files.map(projected);
     const localStreams=lane==='correctness'||contingency?streams:peerStreams,otherStreams=lane==='correctness'&&!contingency?peerStreams:streams;
     const other=lane==='correctness'?'impact':'correctness';
@@ -112,25 +115,29 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     role,inputSha256,systemSha256,candidate:source,completeCapture:true,executionKind:kind,native
   });
   const capturePrompt=async(name:string,input:string,schema:unknown,fix?:OwnedFormalFact,reserveInput?:string)=>{
-    const system=correctnessSystem,old=await host.original(key(name),input,system);
+    const system=correctnessSystem,wireInput=primaryWire(input),old=await host.original(key(name),wireInput,system);
     if(old){lastCorrectness=old.report;return {report:old.report,sessionId:old.sessionId as string};}
     const initial=name==='correctness-initial';
-    const stage=await host.prepare(key(name),fix?'fix':'reviewer',input,system,fix?'fix':'analysis');
+    const stage=await host.prepare(key(name),fix?'fix':'reviewer',wireInput,system,fix?'fix':'analysis');
     host.activate(stage);
     if(!gpt){
       if(!initial||await exists(stage.directory))throw new Error('formal_original_reviewer_context_not_owned');
-      const readonly=await host.reviewGate();
+      const readonly=nativePrimary?null:await host.reviewGate();
+      const workspace=nativePrimary?await host.nativeReviewWorkspace():null;
       gpt=host.dual.gpt=await BoundedCodexSession.start({
         ...selectedProviderOptions(host.aiSelections?.reviewer,'codex',config.codexExecutable),
         directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
         scopeSource:config.scopeSource,arrangementSource:'Formal review with the original reviewer retained through verification and authorized repair',
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
-        timeoutMs:config.timeoutMs,executionKind:kind,projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
-        gate:{
+        timeoutMs:config.timeoutMs,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
+        ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,...nativePrimary,checkRunning:()=>host.effect(host.activeStage(),()=>{})}}:
+          {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
           check:async()=>{await host.refresh(host.activeStage());},
-          call:async(p,before)=>host.activeStage().role==='fix'?(await host.factGate()).call(p,before):readonly.call(p,before)
-        },
-        beforeTurn:()=>host.refresh(host.activeStage()),beforeSendSync:()=>host.assertCombinationCurrent(),toolResponseGate:effect=>host.effect(host.activeStage(),effect),dispatchGate:effect=>host.submit(host.activeStage(),effect)
+          call:async(p,before)=>host.activeStage().role==='fix'?(await host.factGate()).call(p,before):readonly!.call(p,before)
+        }}),
+        beforeTurn:async()=>{const active=host.activeStage();await host.refresh(active);
+          if(nativePrimary&&active.role!=='fix')await host.nativeReviewWorkspace();},
+        beforeSendSync:()=>host.assertCombinationCurrent(),toolResponseGate:effect=>host.effect(host.activeStage(),effect),dispatchGate:effect=>host.submit(host.activeStage(),effect)
       });
     }
     attemptedStage=key(name);
@@ -150,8 +157,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       requireRetentionRoom();
       throw error;
     });
-    if(capture.input.input!==input||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==material.sha256||
+    if(capture.input.input!==wireInput||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==material.sha256||
       canonical(capture.report)!==canonical(report))throw new Error('formal_original_native_input_or_result_changed');
+    if(nativePrimary&&!fix&&capture.binding.workspace!==await host.nativeReviewWorkspace())
+      throw new Error('formal_primary_native_workspace_required');
     const native={company:'OpenAI',sessionId:capture.binding.sessionId,threadId:capture.binding.threadId,turnId:capture.turnId};
     host.record(stage,report,stageProof('reviewer',stage.inputSha256,stage.systemSha256,native),capture.originals);
     return {report,sessionId:native.sessionId};
@@ -294,6 +303,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(!peerFinal&&lastCodexPeer===undefined)throw new Error('formal_dual_terminal_capture_missing');
     await host.closeDual();
     const openai=laneDirectory('correctness');
+    if(nativePrimary&&!ownedProcessGroupEnded(JSON.parse((await regular(join(openai,'process.json'))).toString()).pid))
+      throw new Error('formal_native_primary_process_group_active_or_unknown');
     const completed=await readRepairSession(openai),conclusion=completed.turns.at(-1)?.final;
     if(!!completed.binding.formalMaterialPaging!==!!material.reviewPages||!conclusion||canonical(JSON.parse(conclusion.text))!==canonical(expected))throw new Error('formal_dual_terminal_capture_changed');
     const [a,{parts:b,sessionId}]=await Promise.all([capture(openai,captureFiles),closedPeer()]);
@@ -327,6 +338,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       await checkCapture(directory);
       if(lane==='impact'&&nativePeer&&!ownedProcessGroupEnded(JSON.parse((await regular(join(directory,'process.json'))).toString()).pid))
         throw new Error('formal_native_peer_process_group_active_or_unknown');
+      if(lane==='correctness'&&nativePrimary&&!ownedProcessGroupEnded(JSON.parse((await regular(join(directory,'process.json'))).toString()).pid))
+        throw new Error('formal_native_primary_process_group_active_or_unknown');
       const role=lane==='correctness'?'reviewer':'verifier_impact';
       const codex=lane==='correctness'||!!contingency;
       const inputMethod=codex?'turn/start':'session/prompt';
@@ -355,7 +368,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         }
       }else requireUnsentCapture(directory,role,codex);
       const toolTransports=lane==='correctness'&&await exists(join(directory,'native-tool-transports.json'));
-      const names=codex?[...codexTurnCaptureFiles.filter(file=>file!=='inputs.json'||inputs.length),
+      const names=codex?[...codexFiles(lane).filter(file=>file!=='inputs.json'||inputs.length),
           ...captureFiles,...(inputs.length?['completed.json']:[]),...(toolTransports?['native-tool-transports.json']:[])]:
         [...impactFiles().filter(file=>file!=='prompt-boundaries.ndjson'||inputs.length),...captureFiles];
       if(quota&&!codex)names.push('provider-failure-'+failedPeerPrompt+'.json','provider-wire-'+failedPeerPrompt+'.ndjson');
@@ -474,12 +487,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const project=host.request.project;
     const fileScope=project.formalProjectFileTools?{authorizedFiles:{
       repository:source.repository,candidate,range:'private_project_checkout',protectedPaths:project.protectedPaths,
-      toolVersion:project.formalProjectFileTools,registeredTestPlanSha256:project.testPlanSha256,publishing:false
+      ...(nativePrimary?{execution:'Use the selected program’s native tools in this assigned Git checkout. The host checks the resulting scope and runs the registered validation.'}:
+        {toolVersion:project.formalProjectFileTools}),
+      registeredTestPlanSha256:project.testPlanSha256,publishing:false
     }}:{};
     const input=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode),stage:'authorized-repair',material,batch,fact,assessed,...fileScope,
       ...(inbox.length?{projectSupplements:supplements(inbox)}:{}),
       responseShape:findingSchema});
-    const stage=await host.prepare(key('fix'),'fix',input,correctnessSystem,'fix');
+    const stage=await host.prepare(key('fix'),'fix',primaryWire(input),correctnessSystem,'fix');
     host.activate(stage);await host.refresh(stage);
     host.bindDualFixPeer(checkFixPeer);
     await original.gate.handoff(original.firstSessionId,'same_fact_verifier_session',checkFixPeer);
@@ -495,6 +510,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       }
     }
     if(result.report.decision!=='repaired'){
+      if(nativePrimary){
+        const directory=gpt.controlState().directory;
+        await gpt.close();
+        if(!ownedProcessGroupEnded(JSON.parse((await regular(join(directory,'process.json'))).toString()).pid))
+          throw new Error('formal_native_primary_process_group_active_or_unknown');
+        const current=await original.gate.observeEndedNativeChanges();
+        if(original.gate.writableChanges(current).length)throw new Error('formal_native_fix_report_change_mismatch');
+      }
       if(result.report.decision==='needs_owner'){
         await host.closeDual();checkFixPeer();
         const original=await readRepairSession(laneDirectory('correctness')),final=original.turns.at(-1)?.final;

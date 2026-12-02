@@ -199,6 +199,7 @@ export class FormalReviews{
         };
         const stdin=read('stdin.ndjson'),stdout=read('stdout.ndjson'),process=read('process.json');
         if(lane==='impact'&&old.request.nativePeerWorkspace&&!ownedProcessGroupEnded(JSON.parse(process.toString()).pid))return false;
+        if(lane==='correctness'&&old.request.nativePrimaryWorkspace&&!ownedProcessGroupEnded(JSON.parse(process.toString()).pid))return false;
         const sent=stdin.toString().trim().split('\n').map(line=>JSON.parse(line))
           .filter(row=>row.method===(codex?'turn/start':'session/prompt'))
           .map(row=>hash(codex?row.params.input[0].text:row.params.prompt[0].text));
@@ -346,6 +347,10 @@ export class FormalReviews{
     this.mode();if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)||request.kind!=='tongxu-formal-pr-review'||request.item!==item||!isAuthorityDigest(request.workSha256))throw new Error('formal_request_invalid');
     if(request.nativePeerWorkspace!==undefined&&(request.nativePeerWorkspace!==true||request.peerMode||!request.workflowReview||request.aiSelections?.verifier_impact?.tool!=='kimi'))
       throw new Error('formal_peer_selection_invalid');
+    if(request.nativePrimaryWorkspace!==undefined&&(!request.nativePrimaryWorkspace||!request.workflowReview||request.project?.projectFiles!==true||
+       request.project?.nativeWorkingTree!==true||!exactKeys(request.nativePrimaryWorkspace,request.nativePrimaryWorkspace.restriction===undefined?[]:['restriction'])||
+       request.nativePrimaryWorkspace.restriction!==undefined&&!['read-only','workspace-write'].includes(request.nativePrimaryWorkspace.restriction)))
+      throw new Error('formal_primary_native_workspace_required');
     if(request.peerMode){
       formalPeerSummary(request);
       const systems=request.effectiveSystems;
@@ -997,7 +1002,11 @@ export class FormalReviews{
     const stdin=this.bytes(returned.proof.originals['stdin.ndjson'].sha256);
     const turns=stdin.toString().split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start');
     const matches=turns.filter(frame=>typeof frame.params?.input?.[0]?.text==='string'&&hash(frame.params.input[0].text)===stage.inputSha256);
-    return matches.length===1&&match(JSON.parse(matches[0].params.input[0].text));
+    if(matches.length!==1)return false;
+    const input=JSON.parse(matches[0].params.input[0].text);
+    if(!this.fixed(id).request.nativePrimaryWorkspace)return match(input);
+    return input.rolePolicy?.source==='adopted_workflow'&&typeof input.rolePolicy.text==='string'&&
+      hash(input.rolePolicy.text)===stage.systemSha256&&!!input.taskAndEvidence&&match(input.taskAndEvidence);
   }
   prepareStage(id:string,stage:FormalStage){return this.transaction(()=>{
     this.mode();validateFormalCandidate(stage.candidate);if(!exactKeys(stage,['key','role','candidate','inputSha256','systemSha256','materialSha256','actorRole','directory','authorityIntent','budgetIntent','action','authorization','resources'])||!/^round-[1-9]\d*\/(?:review|refutation-review|fact|(?:synthesis|fact|impact)-[0-3]|(?:correctness|impact)-(?:initial|exchange|final|material-[1-9]\d*)|test-[1-9]\d*|fix(?:-supplement)?)$/.test(stage.key)||!isAuthorityDigest(stage.inputSha256)||!isAuthorityDigest(stage.systemSha256)||!isAuthorityDigest(stage.materialSha256)||!['background','receiver','implementer'].includes(stage.actorRole)||!isAuthorityDigest(stage.action.formalWorkSha256)||!['reviewer','verifier_fact','verifier_impact','test','fix'].includes(stage.role)||!Array.isArray(stage.resources)||stage.resources.length>16||stage.resources.some(r=>r.operation!==id||r.authorityIntent!==stage.budgetIntent||r.actionSha256!==hash(canonical(stage.action))))throw new Error('formal_stage_binding_invalid');

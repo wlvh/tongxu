@@ -24,7 +24,7 @@ import {shaPattern} from './contract.js';
 import {resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {assemblePromptSet} from './role-prompts.js';
-import {captureFormalReviewAI,captureRoleAI,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationProof} from './ai-settings.js';
+import {captureFormalReviewAI,captureRoleAI,currentAIPreferences,withAIPreferences,type AIPreferenceSnapshot,type WorkflowActivationProof} from './ai-settings.js';
 import {currentReviewPageQueue,formalReviewMaterial} from './formal-review-material.js';
 import {readFormalIntegrationReview} from './formal-integration-review.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
@@ -1075,7 +1075,10 @@ export class FormalReviewControls{
      const p=q.authority().inspectRecordedDecision(entry.authorization[action]).proposal;
      return p.kind==='delegate'&&p.projectFiles===true&&p.adoption===adoption&&p.actions.includes(action)&&Date.parse(p.expiresAt)>Date.now();
    });
-   const project:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:join(directory,'project'),objects,candidate:{kind:'github-pr',repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target},...entry.repair,...(projectFiles?{projectFiles:true as const,formalProjectFileTools:projectFileMovesVersion}:{}),findings:[],authorization:{source:entry.issue.adjudication,allowRepair:true,allowReconcileEnded:false,maxRepairRounds:1}};
+   const restriction=currentAIPreferences()?.nativeExecution;
+   const nativePrimary=projectFiles&&config.executionKind!=='fixture'?
+     {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{}}:{};
+   const project:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:join(directory,'project'),objects,candidate:{kind:'github-pr',repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target},...entry.repair,...(projectFiles?{projectFiles:true as const,formalProjectFileTools:projectFileMovesVersion}:{}),...(nativePrimary.nativePrimaryWorkspace?{nativeWorkingTree:true as const}:{}),findings:[],authorization:{source:entry.issue.adjudication,allowRepair:true,allowReconcileEnded:false,maxRepairRounds:1}};
    const projectWorkTests=projectWorkTest?{projectWorkTest,...(projectWorkVerification?{projectWorkVerification}:{})}:{};
    let historicalInput:Pick<FormalFrozenRequest,'historicalWorkRevalidation'|'historicalWorkTestSource'|'projectWorkVerification'>={};
    let checkHistoricalTest:((old:Row)=>boolean)|undefined;
@@ -1101,8 +1104,8 @@ export class FormalReviewControls{
     }
    }
    const nativePeer=workflowReview&&config.executionKind!=='fixture'&&aiSelections?.verifier_impact?.tool==='kimi'?{nativePeerWorkspace:true as const}:{};
-   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{}),...nativePeer}));
-   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{}),...nativePeer};
+   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{}),...nativePeer,...nativePrimary}));
+   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{}),...nativePeer,...nativePrimary};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);
    const workCheck=projectCombination?(await this.checkWorkTest(projectCombination,project,projectWorkTest,undefined,dual)).check:undefined;
    const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest,workCheck);return this.public(registered);
