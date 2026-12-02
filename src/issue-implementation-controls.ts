@@ -562,7 +562,9 @@ export class IssueImplementationControls{
         if(s.result){await this.retainedHostFailureWorkspace(s);if(s.operation!==expected.operation||s.requestSha256!==expected.requestSha256||
           s.plan.sha256!==expected.planSha256||s.result.failureKind!==expected.failureKind||
           hash(canonical(recordedHostFailure(s).record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');
-          beforeClose();await this.releaseClosedFailure(s);return;}
+          const lock=join(s.plan.workspace,'.git','tongxu-writer.json'),receipt=join(s.plan.operationRoot,'failure-close','result.json');
+          if(await exists(lock)||!await exists(receipt))beforeClose();
+          await this.releaseClosedFailure(s);return;}
         const proof=await this.hostFailureProof(q,id,requestId,expected.failureKind===rejectedEditKind);requireEndedHostProof(proof);if(proof.record.failureKind!==expected.failureKind||s.operation!==expected.operation||s.requestSha256!==expected.requestSha256||s.plan.sha256!==expected.planSha256||hash(canonical(proof.record))!==expected.failureSha256)throw new Error('implementation_readonly_binding_changed');if(this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');beforeClose();s=q.issueImplementations().closeEndedHostFailure(id,requestId,proof);await this.releaseClosedFailure(s);return;
       }
       const p=await observeValidationFailure(s);
