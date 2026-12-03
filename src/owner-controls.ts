@@ -19,10 +19,21 @@ export class OwnerControls{
   private source(id:string){const s=this.sources.find(x=>x.id===id);if(!s||!this.selected.includes(id))throw new Error('owner_control_task_not_selected');return s;}
   async state(){return Promise.all(this.selected.map(async id=>{const source=this.source(id),recordSourceId=hash(canonical(['owner-record-source',source.store]));try{return {source:id,recordSourceId,available:true,...await QueueStore.observeOwnerTask(source.store,source.item)};}catch(e){return {source:id,recordSourceId,available:false,reason:reason(e),permissionsGranted:false};}}));}
   async baseline(id:string,sha:string){const s=this.source(id);if(!isAuthorityDigest(sha))throw new Error('baseline_not_selected');return QueueStore.observeOwnerBaseline(s.store,s.item,sha);}
-  async localScope(id:string,sha:string,scope:ProjectChatScope,readIssue:(issue:number)=>Promise<string>,assertSelection:()=>void){
+  async localDecision(id:string,sha:string,kind:'scope'|'receive'|'implement-test',scope:ProjectChatScope,readIssue:(issue:number)=>Promise<string>,assertSelection:()=>void){
     const s=this.source(id),state=await QueueStore.observeOwnerTask(s.store,s.item);
     const request=state.requests.find(r=>r.proposalSha256===sha),proposal=request?.proposal;
-    if(!request||proposal?.kind!=='adopt_scope'||request.applied||state.repository!==scope.repository.fullName||proposal.previousAdoption!==state.latestAdoption)
+    const applies=(state:{latestAdoption:string|null;currentAdoption:string|null})=>{
+      if(kind==='scope')return proposal?.kind==='adopt_scope'&&proposal.previousAdoption===state.latestAdoption;
+      if(!proposal||!(proposal.kind==='delegate'||proposal.kind==='confirm_action')||proposal.adoption!==state.currentAdoption||
+         Date.parse(proposal.expiresAt)<=Date.now())return false;
+      if(kind==='implement-test')return proposal.kind==='delegate'&&proposal.projectFiles===true&&
+        proposal.roles.length===1&&proposal.roles[0]==='implementer'&&proposal.actions.length===2&&
+        proposal.actions.includes('implement')&&proposal.actions.includes('test');
+      const receptionRole=(role:string)=>role==='receiver'||role==='background';
+      return proposal.kind==='delegate'?proposal.roles.every(receptionRole)&&proposal.actions.length===1&&proposal.actions[0]==='receive':
+        receptionRole(proposal.performerRole)&&proposal.request.action==='receive';
+    };
+    if(!request||!proposal||request.applied||state.repository!==scope.repository.fullName||!applies(state))
       throw new Error('owner_control_proposal_outside_task');
     const issueBodySha256=hash(await readIssue(state.issue));
     const q=await QueueStore.open(s.store);
@@ -35,8 +46,9 @@ export class OwnerControls{
       ({requestId}=q.authority().proposal(sha));
     }finally{q.close();}
     return {
-      preview:{formalScope:true,project:state.repository,issue:state.issue,target:state.target,scopeVersion:proposal.scopeVersion,
-        proposalSha256:sha,issueBodySha256,...proposal.body},
+      preview:{project:state.repository,issue:state.issue,target:state.target,proposalSha256:sha,issueBodySha256,
+        ...(proposal.kind==='adopt_scope'?{formalScope:true,scopeVersion:proposal.scopeVersion,...proposal.body}:
+          {formalReception:kind==='receive',formalRepair:kind==='implement-test',proposal})},
       perform:async()=>{
         if(hash(await readIssue(state.issue))!==issueBodySha256)throw new Error('owner_scope_issue_body_changed');
         const current=await QueueStore.open(s.store);
@@ -45,14 +57,14 @@ export class OwnerControls{
             assertSelection();
             current.withOwnerTask(s.item,state.scopeId,state.target,records=>{
               const latest=records.forScope(state.scopeId,{item:s.item,target:state.target});
-              if(canonical(records.configuration().profile)!==canonical(profile)||latest.latestAdoption!==proposal.previousAdoption||
+              if(canonical(records.configuration().profile)!==canonical(profile)||!applies(latest)||
                  !latest.requests.some(row=>row.proposalSha256===sha&&!row.applied))
                 throw new Error('owner_scope_previous_version_changed');
             });
           };
           check();
-          const adoption=await applyWorkOwnerProposal(s.store,profile,proposal,requestId,join(s.store,'workbench-owner-decisions'),check);
-          return {adoption,sourceUrl:current.authority().inspectRecordedDecision(adoption).source.sourceUrl};
+          const decision=await applyWorkOwnerProposal(s.store,profile,proposal,requestId,join(s.store,'workbench-owner-decisions'),check);
+          return {decision,...(proposal.kind==='adopt_scope'?{adoption:decision}:{}),sourceUrl:current.authority().inspectRecordedDecision(decision).source.sourceUrl};
         }finally{current.close();}
       }
     };

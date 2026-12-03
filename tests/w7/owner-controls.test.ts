@@ -72,6 +72,24 @@ else{
  assert.equal((await readFile(trace,'utf8')).split('\n').filter(line=>line.includes('"POST"')).length,1);
  assert.equal(records.forScope(item.context.scope.id,{item:f.item,target:item.candidate.targetRef}).currentAdoption,proposalSha256);
  assert.equal(records.status().intents.length,0);
+ const grant={kind:'delegate',adoption:proposalSha256,roles:['receiver'],actions:['receive'],paths:[],resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()};
+ const preparedGrant=await request('/api/owner-control/formal/prepare',bearer,grant);
+ assert.equal(preparedGrant.status,200);
+ const {proposalSha256:grantSha}=await preparedGrant.json() as any;
+ assert.equal((await request('/api/owner-control/formal/confirm-scope',bearer,{proposalSha256:grantSha})).status,503);
+ assert.equal((await request('/api/owner-control/formal/confirm-receive',bearer,{proposalSha256:grantSha})).status,202);
+ const grantToken='Owner '+new URL(opens.at(-1)!).hash.slice(1),{preview:grantPreview}=await (await request('/api/project-owner',grantToken)).json() as any;
+ assert.equal(grantPreview.formalReception,true);
+ assert.deepEqual(grantPreview.proposal,{...grant,targets:[item.candidate.targetRef]});
+ assert.equal((await request('/api/project-owner/decline',grantToken,{})).status,200);
+ const repair={...grant,roles:['implementer'],targets:[],actions:['implement','test'],projectFiles:true};
+ const {proposalSha256:repairSha}=records.prepare('formal-project-repair',Buffer.from(JSON.stringify(repair)));
+ assert.equal((await request('/api/owner-control/formal/confirm-receive',bearer,{proposalSha256:repairSha})).status,503);
+ assert.equal((await request('/api/owner-control/formal/confirm-repair',bearer,{proposalSha256:repairSha})).status,202);
+ const repairToken='Owner '+new URL(opens.at(-1)!).hash.slice(1),{preview:repairPreview}=await (await request('/api/project-owner',repairToken)).json() as any;
+ assert.equal(repairPreview.formalRepair,true);assert.deepEqual(repairPreview.proposal,repair);
+ assert.equal((await request('/api/project-owner/decline',repairToken,{})).status,200);
+ assert.equal((await readFile(trace,'utf8')).split('\n').filter(line=>line.includes('"POST"')).length,1);
 });
 
 for(const shared of [false,true])test('workbench goal and delegation forms reuse exact Owner records; drafts, observed decisions and real permission stay distinct'+(shared?' with explicit shared account':''),async t=>{

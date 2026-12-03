@@ -6,7 +6,7 @@ import type {ProjectChatScope} from './project-chat.js';
 const exec=promisify(execFile);
 type WorkPayload={version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;purpose?:'validation'|'issue-revision';issueBodySha256?:string};
 type Confirmation={scope:ProjectChatScope;work:string;preview:unknown;expiresAt:number;decision:null|'approved'|'declined'}&
-  ({payload:WorkPayload;perform?:undefined}|{payload:{purpose:'formal-scope';proposalSha256:string};perform:()=>Promise<unknown>});
+  ({payload:WorkPayload;perform?:undefined}|{payload:{purpose:'formal-decision';proposalSha256:string};perform:()=>Promise<unknown>});
 /** Read access can request a local prompt, never receive its approval secret.
  * The short-lived, single-use capability goes only to the host's browser. */
 export class ProjectWorkOwner{
@@ -15,8 +15,8 @@ export class ProjectWorkOwner{
   request(scope:ProjectChatScope,work:string,payload:WorkPayload,preview:unknown){
     return this.openRequest(scope,work,preview,{payload});
   }
-  requestFormalScope(scope:ProjectChatScope,source:string,proposalSha256:string,preview:unknown,perform:()=>Promise<unknown>){
-    return this.openRequest(scope,source,preview,{payload:{purpose:'formal-scope',proposalSha256},perform});
+  requestFormalDecision(scope:ProjectChatScope,source:string,proposalSha256:string,preview:unknown,perform:()=>Promise<unknown>){
+    return this.openRequest(scope,source,preview,{payload:{purpose:'formal-decision',proposalSha256},perform});
   }
   private async openRequest(scope:ProjectChatScope,work:string,preview:unknown,binding:Pick<Extract<Confirmation,{perform:()=>Promise<unknown>}>, 'payload'|'perform'>|{payload:WorkPayload;perform?:undefined}){
     for(const [token,value] of this.pending)if(value.expiresAt<Date.now())this.pending.delete(token);

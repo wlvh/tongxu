@@ -1,11 +1,17 @@
 const token=location.hash.slice(1);history.replaceState(null,'',location.pathname);const view=document.getElementById('preview'),status=document.getElementById('status'),approve=document.getElementById('approve'),decline=document.getElementById('decline');let pending=false;
 async function call(action){const r=await fetch('/api/project-owner'+action,{method:action?'POST':'GET',headers:{Authorization:'Owner '+token,...(action?{'Content-Type':'application/json'}:{})},...(action?{body:'{}'}:{})});const j=await r.json();if(!r.ok)throw new Error(j.error);return j;}
-call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.formalScope){
-  document.querySelector('h1').textContent='核对并采用正式范围';
-  document.getElementById('scope-description').textContent='确认后，同序会用已登记的 GitHub 账号记录这份范围决定并读回原评论。正式审查、技术接收、发布、合入及本人验收各自沿原流程核对。';
-  approve.textContent='采用这份准确范围';
-  for(const [label,value] of [['项目',p.project],['Issue',p.issue],['目标分支',p.target],['范围版本',p.scopeVersion],
-    ['目标',p.goals],['不在范围内',p.nonGoals],['需要保留',p.preserve],['验收',p.acceptance],['限制',p.constraints],
+call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.formalScope||p.formalReception||p.formalRepair){
+  document.querySelector('h1').textContent=p.formalScope?'核对并采用正式范围':p.formalRepair?'核对正式修复与测试权限':'核对正式接收权限';
+  document.getElementById('scope-description').textContent=p.formalScope?'确认后，同序会用已登记的 GitHub 账号记录这份范围决定并读回原评论。正式审查、技术接收、发布、合入及本人验收各自沿原流程核对。':
+    p.formalRepair?'确认后，同序会记录本范围内的实施与登记测试委托。原核实修复会话取得独立工作树写入责任后才可行动。':
+    '确认后，同序会记录这项接收权限并读回原评论。派发前仍会核对候选、角色、费用和原材料。';
+  approve.textContent=p.formalScope?'采用这份准确范围':p.formalRepair?'确认正式修复与测试':'确认这项接收权限';
+  const rows=p.formalScope?[['范围版本',p.scopeVersion],['目标',p.goals],['不在范围内',p.nonGoals],['需要保留',p.preserve],['验收',p.acceptance],['限制',p.constraints]]:
+    [['授权方式',p.proposal.kind==='delegate'?'所选分支的有限委托':'一次准确动作'],
+     ['适用角色',(p.proposal.roles??[p.proposal.performerRole]).map(role=>({background:'正式审查的后台执行者',receiver:'独立技术接收者',implementer:'正式核实后的实施者'}[role]??role))],
+     ['动作',p.formalRepair?'实施与登记测试':'接收'],['有效截止',new Date(p.proposal.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})],
+     ['完整固定提议',JSON.stringify(p.proposal,null,2)]];
+  for(const [label,value] of [['项目',p.project],['Issue',p.issue],['目标分支',p.target],...rows,
     ['打开时读到的 Issue 正文摘要',p.issueBodySha256],['提议摘要',p.proposalSha256]]){
     const title=document.createElement('h3'),text=document.createElement('pre');title.textContent=label;
     text.textContent=Array.isArray(value)?value.join('\n'):value;view.append(title,text);

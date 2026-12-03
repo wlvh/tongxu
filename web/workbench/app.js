@@ -192,7 +192,7 @@ async function openOverallReport(entry){
 async function ownerAction(entry,action,body){
   const notify=projectNotifier();
   if(pendingOwner.has(entry.source))return;pendingOwner.add(entry.source);
-  try{const response=await workspaceFetch('/api/owner-control/'+entry.source+'/'+action,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'}),r=await response.json();if(!response.ok)throw new Error(r.error||'本人决定未完成');await refresh();notify(action==='confirm-scope'?'已打开本机确认窗口，请核对完整范围。':action==='prepare'?'请求已保存。核对完整内容后，仍需从原本人来源确认；没有自动授予权限。':r.duplicate?'已查回原决定，没有重复执行。':r.executionKind==='fixture'?'明确测试来源已记录，不能作为本人采用。':'原本人来源与准确请求已核对，决定已保存。');}
+  try{const response=await workspaceFetch('/api/owner-control/'+entry.source+'/'+action,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'}),r=await response.json();if(!response.ok)throw new Error(r.error||'本人决定未完成');await refresh();notify(r.ownerWindowOpened?'已打开本机确认窗口，请核对完整决定。':action==='prepare'?'请求已保存。核对完整内容后，仍需从原本人来源确认；没有自动授予权限。':r.duplicate?'已查回原决定，没有重复执行。':r.executionKind==='fixture'?'明确测试来源已记录，不能作为本人采用。':'原本人来源与准确请求已核对，决定已保存。');}
   catch(e){notify('操作未完成：'+readableReason(e.message));}finally{pendingOwner.delete(entry.source);render();}
 }
 const baselineLabels={goals:'目标与边界',rules:'规则与限制',capabilities:'已经具备的能力及其证据'};
@@ -236,6 +236,15 @@ function ownerRequests(entry,kind,send=ownerAction){
       const button=el('button','打开本机窗口核对并采用范围','outline');
       button.type='button';button.disabled=pendingOwner.has(entry.source);
       button.onclick=()=>send(entry,'confirm-scope',{proposalSha256:r.proposalSha256});detail.append(button);
+    }
+    const receptionRole=role=>role==='receiver'||role==='background';
+    const reception=p.kind==='delegate'&&p.actions.length===1&&p.actions[0]==='receive'&&p.roles.every(receptionRole)||
+      p.kind==='confirm_action'&&p.request.action==='receive'&&receptionRole(p.performerRole);
+    const repair=p.kind==='delegate'&&projectFiles&&p.actions.length===2&&p.actions.includes('implement')&&p.actions.includes('test');
+    if(!r.applied&&(reception||repair)&&p.adoption===entry.currentAdoption&&entry.executionKind==='github'&&entry.ownerApprovalMode==='shared_account'&&gh.selected){
+      const button=el('button',repair?'打开本机窗口核对修复与测试权限':'打开本机窗口核对接收权限','outline');
+      button.type='button';button.disabled=pendingOwner.has(entry.source);
+      button.onclick=()=>send(entry,repair?'confirm-repair':'confirm-receive',{proposalSha256:r.proposalSha256});detail.append(button);
     }
     if(!r.applied){append(detail,el('p','以下确认内容由程序生成，绑定上面的完整请求。页面访问钥匙不能代替本人签署。','small'),el('pre',r.ownerComment,'outcome-original'));const link=el('a','打开本人确认来源 ↗');link.href='https://github.com/'+entry.repository+'/issues/'+entry.issue;link.target='_blank';link.rel='noreferrer noopener';detail.append(link);const form=el('form',null,'outcome-source'),label=el('label','本人确认评论的完整链接'),input=el('input');input.type='url';input.required=true;input.value=ownerSources.get(r.proposalSha256)||'';input.oninput=()=>ownerSources.set(r.proposalSha256,input.value);label.append(input);const button=el('button','核对原来源并记录','outline');button.type='submit';button.disabled=pendingOwner.has(entry.source)||!ownerSourceIdentityAllowed(entry);form.onsubmit=e=>{e.preventDefault();void send(entry,'apply',{proposalSha256:r.proposalSha256,sourceUrl:input.value.trim()});};append(form,label,button);detail.append(form);}
     box.append(detail);
