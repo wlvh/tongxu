@@ -18,7 +18,7 @@ export function agyCommandPermission(frame:any,sessionId:string){
   return {id:frame.id,toolCallId:tool.toolCallId,sha256:hash(canonical(frame)),command,allow,deny};
 }
 
-export function verifyAgyPermissionReplies(sent:any[],received:any[],sessionId:string){
+export function agyPermissionTranscript(sent:any[],received:any[],sessionId:string){
   const requests=new Map<string,NonNullable<ReturnType<typeof agyCommandPermission>>>();
   for(const frame of received){
     if(!frame.method||!Object.hasOwn(frame,'id'))continue;
@@ -26,13 +26,19 @@ export function verifyAgyPermissionReplies(sent:any[],received:any[],sessionId:s
     if(!request||requests.has(id))throw new Error('agy_native_permission_binding_changed');
     requests.set(id,request);
   }
+  const answered:Array<{request:NonNullable<ReturnType<typeof agyCommandPermission>>;accepted:boolean}>=[];
   for(const frame of sent){
     if(frame.method)continue;
     const id=JSON.stringify(frame.id),request=requests.get(id),option=frame.result?.outcome?.optionId;
     if(!request||![request.allow,request.deny].includes(option)||
        canonical(frame)!==canonical({jsonrpc:'2.0',id:request.id,result:{outcome:{outcome:'selected',optionId:option}}}))
       throw new Error('agy_native_permission_binding_changed');
+    answered.push({request,accepted:option===request.allow});
     requests.delete(id);
   }
-  if(requests.size)throw new Error('agy_native_permission_binding_changed');
+  return {answered,unanswered:[...requests.values()]};
+}
+
+export function verifyAgyPermissionReplies(sent:any[],received:any[],sessionId:string){
+  if(agyPermissionTranscript(sent,received,sessionId).unanswered.length)throw new Error('agy_native_permission_binding_changed');
 }

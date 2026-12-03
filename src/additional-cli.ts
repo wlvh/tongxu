@@ -174,6 +174,7 @@ export class ExtraCliSession{
     const optionId=decision==='accept'?pending.allow:pending.deny;
     this.agyPermissions.delete(sha256);
     this.rpc.send({id:pending.id,result:{outcome:{outcome:'selected',optionId}}});
+    if(!this.agyPermissions.size)this.rpc.resumeAcpPromptTimeout();
   }
 
   static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false,beforeNativeLaunch?:()=>void,nativeWorkspace?:string,allowAgyCommandApproval=false){
@@ -201,6 +202,7 @@ export class ExtraCliSession{
           if(self.agyPermissionIds.has(id))return false;
           self.agyPermissionIds.add(id);
           self.agyPermissions.set(request.sha256,request);
+          self.rpc.pauseAcpPromptTimeout();
           return true;
         }:undefined);
       self.initial=await self.rpc.request('initialize',extraInitializeParams());

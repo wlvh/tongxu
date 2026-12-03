@@ -29,6 +29,9 @@ export async function executable(path: string, requirement: CliRequirement, exec
   return {path,realpath:actual,version,sha256,externalSelection:selected,selection:'configured-current-v1' as const,capabilities};
 }
 
+type PendingRequest={resolve:(result:any)=>void;reject:(error:Error)=>void;timer?:NodeJS.Timeout;
+  remainingMs:number;armedAt:number};
+
 /** A new owned process only. Raw bytes are durable before interpretation. Never retries. */
 export class LiveProcess {
   readonly events: any[] = [];
@@ -45,7 +48,7 @@ export class LiveProcess {
   private acpRequests = new Set<number>();
   private acpResponses = new Set<number>();
   private acpPrompt: number | undefined;
-  private pending = new Map<number, { resolve: (x: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
+  private pending = new Map<number,PendingRequest>();
   constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex',private readonly beforeToolReplay?:(result:unknown)=>void,private readonly toolResponse?:(request:any,response:any,replay:boolean,send:()=>void)=>void,private readonly requestMode?:'native-project',private readonly onNativeInteraction?:(request:any)=>boolean) {
     const selected=expected??selectExternalExecutable(command);
     if(selected.configuredPath!==command)throw new Error('external_executable_selection_mismatch');
@@ -136,6 +139,23 @@ export class LiveProcess {
   send(message: unknown) {
     const line = JSON.stringify(this.protocol==='acp'?{jsonrpc:'2.0',...(message as object)}:message) + '\n'; appendFileSync(join(this.directory, 'stdin.ndjson'), line); this.process.stdin.write(line);
   }
+  private armRequestTimeout(id:number,request:PendingRequest) {
+    request.armedAt=performance.now();
+    request.timer=setTimeout(()=>{this.pending.delete(id);request.reject(new Error('executor_rpc_timeout'));},request.remainingMs);
+  }
+  // An ACP prompt awaiting the person at the workbench is not consuming its
+  // active response budget. The controller continues to check stop and scope.
+  pauseAcpPromptTimeout(){
+    const request=this.acpPrompt===undefined?undefined:this.pending.get(this.acpPrompt);
+    if(!request?.timer)return;
+    clearTimeout(request.timer);
+    request.timer=undefined;
+    request.remainingMs=Math.max(1,request.remainingMs-(performance.now()-request.armedAt));
+  }
+  resumeAcpPromptTimeout(){
+    const id=this.acpPrompt,request=id===undefined?undefined:this.pending.get(id);
+    if(id!==undefined&&request&&!request.timer)this.armRequestTimeout(id,request);
+  }
   request(method: string, params: unknown, timeoutMs = 30_000, beforeSendSync?:(growth:Record<string,number>)=>void,dispatchGate?:<T>(effect:()=>T)=>T): Promise<any> {
     if (this.failure || this.exit) throw new Error(this.failure ?? 'executor_closed');
     const id = ++this.sequence;
@@ -153,8 +173,9 @@ export class LiveProcess {
     }
     beforeSendSync?.(growth);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('executor_rpc_timeout')); }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });if(this.protocol==='acp')this.acpRequests.add(id);
+      const request={resolve,reject,remainingMs:timeoutMs,armedAt:0} as PendingRequest;
+      this.pending.set(id,request);this.armRequestTimeout(id,request);
+      if(this.protocol==='acp')this.acpRequests.add(id);
       const send=()=>{
         // Record the prompt boundary only once the synchronous dispatch gate admits the write.
         if(boundary!==undefined){
@@ -164,7 +185,7 @@ export class LiveProcess {
         this.send({id,method,params});
       };
       try{if(dispatchGate)dispatchGate(send);else send();}
-      catch(error){clearTimeout(timer);this.pending.delete(id);reject(error);}
+      catch(error){clearTimeout(request.timer);this.pending.delete(id);reject(error);}
     });
   }
   writeText(text: string) { appendFileSync(join(this.directory, 'stdin.ndjson'), text); this.process.stdin.end(text); }

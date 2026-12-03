@@ -996,7 +996,7 @@ export class FormalReviews{
       peer?.stage.key===roundPrefix+'impact-initial'&&peer.dispatched&&!peer.returned;
     const interruptedAgyPermission=nativePeer&&formalPeerIsAgy(f.request)&&
       (!!lstatSync(join(peer.stage.directory,'native-interaction-request.json'),{throwIfNoEntry:false})||
-        ['executor_rpc_timeout','formal_original_interrupted_review_unverified'].includes(last?.detail?.reason));
+        stopped||waitingForInterruptedReview||last?.detail?.reason==='executor_rpc_timeout');
     const unresolved=primaryOnly?initial:nativePeer&&(!!f.request.peerMode||interruptedAgyPermission)?peer:null;
     const canCheckOriginalReview=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!unresolved&&

@@ -3145,9 +3145,19 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
-for(const permission of [null,'string','same-numeric-id'])test('Antigravity completes a Google formal second seat and exchanges in its original checkout'+(permission?' after one explicit command decision ('+permission+')':''),async t=>{
+for(const permission of [null,'string','same-numeric-id','owner-waits'])test('Antigravity completes a Google formal second seat and exchanges in its original checkout'+(permission?' after one explicit command decision ('+permission+')':''),async t=>{
  const {f,peer}=await dualPrograms(t,'pass');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
+ const promptBudget=2000;
+ if(permission==='owner-waits'){
+   const catalog=JSON.parse(await readFile(f.catalog,'utf8')),ref=catalog.entries[0].config;
+   const config=JSON.parse(await readFile(ref.path,'utf8'));
+   config.timeoutMs=promptBudget;
+   const bytes=canonical(config);
+   await writeFile(ref.path,bytes);
+   ref.sha256=hash(bytes);
+   await writeFile(f.catalog,canonical(catalog));
+ }
  const original=await readFile(peer.binary,'utf8');
  const marker="envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))";
  assert.ok(original.includes(marker));
@@ -3187,6 +3197,11 @@ for(const permission of [null,'string','same-numeric-id'])test('Antigravity comp
   const command=(await get())!;
   assert.equal(command.command,'git status --short');
   assert.equal((await peer.calls()).length,1);
+  if(permission==='owner-waits'){
+   await new Promise(resolve=>setTimeout(resolve,promptBudget+100));
+   assert.deepEqual(await get(),command);
+   assert.equal((await peer.calls()).length,1);
+  }
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,'0'.repeat(64),'accept'),/native_command_approval_changed/);
   await f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept');
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
