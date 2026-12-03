@@ -188,6 +188,14 @@ test('bounded provider reader captures exact commands; failed, partial, changed 
   await writeFile(script,content,{mode:0o700});const p={...profile,ghExecutable:script,ghSha256:hash(content)};
   const good=await readOwnerSource(p,sha,raw.id,join(f.root,'bounded-good'));assert.equal(good.executionKind,'fixture');assert.equal(good.commentId,raw.id);
   const command=JSON.parse(await readFile(join(f.root,'bounded-good/comment-editor-request.json'),'utf8'));assert.ok(command.args.every((a:string)=>!a.includes('mutation')));assert.equal(command.readOnly,true);
+  const first=join(f.root,'bounded-tls-first'),retry=join(f.root,'bounded-tls-retry');
+  const flaky=content.replace('const args=',`if(process.cwd()===${JSON.stringify(first)}&&process.argv.includes('graphql')){process.stderr.write('net/http: TLS handshake timeout');process.exit(1);}const args=`);
+  await writeFile(script,flaky);
+  const retried=await readOwnerSource({...p,ghSha256:hash(flaky)},sha,raw.id,first,async()=>retry);
+  assert.equal(retried.semanticSha256,good.semanticSha256);
+  assert.equal(JSON.parse(await readFile(join(first,'comment-editor-exit.json'),'utf8')).exit,1);
+  await assert.rejects(readFile(join(first,'observation.json')),{code:'ENOENT'});
+  assert.equal(JSON.parse(await readFile(join(retry,'comment-editor-exit.json'),'utf8')).exit,0);
   await writeFile(script,content+'\n// changed');await assert.rejects(readOwnerSource(p,sha,raw.id,join(f.root,'bounded-changed')),/gh_current_capabilities_unavailable/);
   const metadata="if(process.argv.includes('--version')){console.log('gh version 99.0.0 (explicit fixture)');process.exit(0)}if(process.argv.includes('--help')){console.log('--hostname --method --include --input --header --raw-field');process.exit(0)};";
   await writeFile(script,content.replace('const args=',metadata+'const args='));const upgraded=await readOwnerSource(p,sha,raw.id,join(f.root,'bounded-upgraded'));assert.equal(upgraded.authorId,101);assert.equal(upgraded.executorId,202);assert.equal(upgraded.executionKind,'fixture');

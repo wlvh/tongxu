@@ -145,10 +145,14 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const authority=this.q.authority(),{profile}=authority.configuration(),refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
   for(const grant of Object.values(this.request.authorization))for(const ref of authority.sourceRequests(grant))refs.set(ref.proposalSha256,ref);
   const root=join(this.directory,'authority-'+randomUUID());
+  const retryRoot=join(this.directory,'authority-'+randomUUID());
   try{
    await mkdir(root,{recursive:true,mode:0o700});
    const readings=await Promise.allSettled([...refs.values()].map(ref=>
-     readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,ref.proposalSha256))));
+     readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,ref.proposalSha256),this.request.nativePrimaryWorkspace?async()=>{
+       await mkdir(retryRoot,{recursive:true,mode:0o700});
+       return join(retryRoot,ref.proposalSha256);
+     }:undefined)));
    // The watchdog sees one complete snapshot even while reads are in flight.
    this.observations=readings.map(reading=>{
     if(reading.status==='rejected')throw reading.reason;

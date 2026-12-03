@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { hash, privateDirectory } from './snapshot.js';
 import { canonical } from './comparison.js';
 import { authorityTime, exactKeys, isAuthorityDigest, parseAuthorityProfile, type AuthorityProfile } from './authority-contract.js';
@@ -65,9 +66,21 @@ export const ownerCommentQuery=`query($id: ID!) {
   }
 }`;
 const exec=promisify(execFile);
+class OwnerSourceTransportFailure extends Error{
+  constructor(){super('owner_original_source_unavailable');}
+}
 /** This adapter has only two fixed reads. It accepts neither arbitrary queries
  * nor user supplied stdout, cookies, URLs or mutation flags. */
-export async function readOwnerSource(profile:AuthorityProfile,proposalSha256:string,commentId:number,evidenceDirectory:string):Promise<OwnerObservation> {
+export async function readOwnerSource(profile:AuthorityProfile,proposalSha256:string,commentId:number,evidenceDirectory:string,
+  retryDirectory?:()=>Promise<string>):Promise<OwnerObservation> {
+  try{return await readOwnerSourceOnce(profile,proposalSha256,commentId,evidenceDirectory);}
+  catch(error){
+    if(!(error instanceof OwnerSourceTransportFailure)||!retryDirectory)throw error;
+    await delay(1000);
+    return readOwnerSourceOnce(profile,proposalSha256,commentId,await retryDirectory());
+  }
+}
+async function readOwnerSourceOnce(profile:AuthorityProfile,proposalSha256:string,commentId:number,evidenceDirectory:string):Promise<OwnerObservation> {
   profile=parseAuthorityProfile(Buffer.from(canonical(profile)));
   if(!isAuthorityDigest(proposalSha256)||!Number.isSafeInteger(commentId)||commentId<=0)throw new Error('github_owner_read_identity_invalid');
   if(!isAbsolute(evidenceDirectory))throw new Error('owner_evidence_directory_must_be_absolute');
@@ -87,7 +100,11 @@ export async function readOwnerSource(profile:AuthorityProfile,proposalSha256:st
     await writeFile(join(evidenceDirectory,name+'-stdout.json'),stdout,{flag:'wx',mode:0o600});
     await writeFile(join(evidenceDirectory,name+'-stderr.txt'),stderr,{flag:'wx',mode:0o600});
     await writeFile(join(evidenceDirectory,name+'-exit.json'),JSON.stringify({exit,signal,finishedAt:new Date().toISOString()}),{flag:'wx',mode:0o600});
-    if(exit!==0||signal)throw new Error('owner_original_source_unavailable');
+    if(exit!==0||signal){
+      if(exit===1&&!signal&&!stdout.length&&/(?:TLS handshake timeout|^unexpected end of JSON input\s*$)/m.test(stderr.toString()))
+        throw new OwnerSourceTransportFailure();
+      throw new Error('owner_original_source_unavailable');
+    }
     try{assertGhExecutableUnchanged(selected);}catch(e){await writeFile(join(evidenceDirectory,name+'-executable-changed.json'),canonical({reason:'gh_executable_changed_during_operation',phase:'after_process_exit',observationIssued:false}),{flag:'wx',mode:0o600});throw e;}return stdout;
   };
   const commentRaw=await run('comment',['api','--hostname','github.com','--method','GET','-H','Accept: application/vnd.github+json',`repos/${profile.repository}/issues/comments/${commentId}`]);
