@@ -90,7 +90,14 @@ export async function readEventSource(profile:EventProfile,pr:number,directory:s
     const exit=JSON.parse((await ordinaryFile(join(reply.directory,'exit.json'),64*1024)).toString());if(exit.code!==0||exit.signal!==null||exit.failure!==null)throw new Error('event_source_process_failed');return record;
   };
   try{
-    const initial=http('0'.repeat(40),'source-read-placeholder'),first=decode(await get(initial,'pr',`${root}/pulls/${pr}`));
+    const initial=http('0'.repeat(40),'source-read-placeholder'),endpoint=`${root}/pulls/${pr}`;
+    const readInitial=()=>get(initial,'pr',endpoint);
+    // An empty or malformed transport reply supplies no candidate. Retry only
+    // the opening GET, before accepting any page of the compound observation.
+    const first=decode(await readInitial().catch(error=>{
+      if(!(error instanceof Error)||error.message!=='publication_http_response_unknown')throw error;
+      return readInitial();
+    }));
     if(first.number!==pr||first.base?.repo?.id!==p.repositoryId||first.base.repo.full_name?.toLowerCase()!==p.repository.toLowerCase()||!shaPattern.test(first.head?.sha??'')||!validBranchRef(first.base?.ref))throw new Error('event_initial_candidate_invalid');
     const fixed=http(first.head.sha,first.base.ref),ref=`${root}/git/ref/heads/${encodeURIComponent(first.base.ref)}`;await get(fixed,'target',ref);
     for(const [kind,path] of [['comments',`issues/${pr}/comments`],['inline',`pulls/${pr}/comments`],['reviews',`pulls/${pr}/reviews`],['checks',`commits/${first.head.sha}/check-runs?filter=latest&`],['statuses',`commits/${first.head.sha}/statuses`]] as const){

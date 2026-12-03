@@ -985,7 +985,7 @@ export class FormalReviews{
     const stopped=f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request);
     const waitingForInterruptedReview=last?.phase==='waiting'&&
       ['formal_candidate_no_longer_current','fresh_provider_owner_observation_required','fresh_exact_owner_source_required',
-        'formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
+        'formal_controller_closing','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
     const initial=roundStages[0],canCheckInterruptedReview=holdsTarget&&!stored&&!captureGap&&
       !!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&(stopped||waitingForInterruptedReview)&&
       roundStages.length===1&&initial?.stage.key===roundPrefix+'correctness-initial'&&initial.dispatched&&!initial.returned&&

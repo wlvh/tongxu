@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { readdir,readFile } from 'node:fs/promises';
 import { sourceFixture } from './source-fixture.js';
 import { readEventSource,requireEventSource } from '../../src/event-source.js';
 import { hash } from '../../src/snapshot.js';
@@ -31,4 +32,20 @@ test('all pages are read once and stored bytes are retained separately from the 
 
 test('a successful-looking HTTP body from a failed actual source process remains incomplete',async t=>{
  const f=await sourceFixture(t);await f.change({exitCode:3});const observation=await readEventSource(f.profile,1,join(f.root,'failed-process'));assert.equal(observation.result.complete,false);assert.equal(observation.transportGap,'event_source_process_failed');assert.equal(observation.records.length,1);assert.equal(observation.records[0]!.status,200);assert.match(observation.records[0]!.body.toString(),/head/);assert.equal(observation.result.modelTasksStarted,0);
+});
+
+test('one absent opening GET is retried with both originals retained, while a second failure blocks',async t=>{
+ const f=await sourceFixture(t);
+ await f.change({mode:'opening-eof'});
+ const recovered=join(f.root,'opening-eof'),first=await readEventSource(f.profile,1,recovered);
+ assert.equal(first.result.complete,true,JSON.stringify(first.result.gaps));
+ assert.equal((await f.get()).prReads,3);
+ const originals=await Promise.all((await readdir(recovered)).map(path=>readFile(join(recovered,path,'stderr.txt'),'utf8')));
+ assert.deepEqual(originals.filter(Boolean),['Explicit fixture transport EOF']);
+ await f.change({mode:'missing-response',prReads:0});
+ const failed=await readEventSource(f.profile,1,join(f.root,'repeated-eof'));
+ assert.equal(failed.result.complete,false);
+ assert.equal(failed.transportGap,'publication_http_response_unknown');
+ assert.equal((await f.get()).prReads,2);
+ assert.equal(failed.records.length,0);
 });
