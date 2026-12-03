@@ -19,12 +19,12 @@ import {FormalWorkCriteriaChanged,ProjectWork,sharedCombinationEvidence} from '.
 import type {PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
 import {LiveProcess} from '../../src/live-process.js';
-import {BoundedCodexSession,implementationOutputSchema,readRepairSession} from '../../src/repair-native.js';
+import {BoundedCodexSession,implementationOutputSchema,nativeProjectInput,readRepairSession} from '../../src/repair-native.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
 import {ProjectWorkOwner} from '../../src/project-work-owner.js';
 import {parseWorkProposal} from '../../src/project-work-contract.js';
-import {workPreparationSchema,workPreparationInstructions,workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3,workPreparationVersion,parseWorkPreparationOutput} from '../../src/project-work-contract.js';
+import {nativePreparationInstructions,workPreparationSchema,workPreparationInstructions,workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3,workPreparationVersion,parseWorkPreparationOutput} from '../../src/project-work-contract.js';
 import {preparationInputBytes,previousPreparationContext} from '../../src/project-work-preparation.js';
 import {verifyRepositoryPath,receiveWorkResult,publishWorkIssueRevision} from '../../src/project-work-runtime.js';
 import {repositoryFiles,repositoryFile,checkWorkMaterial} from '../../src/project-work-preparation.js';
@@ -1166,6 +1166,18 @@ test('prior reader never accepts missing, partial or async question captures',as
 test('V1 to V4 prompt and input versions are exact, never inferred from a JSON-looking report',()=>{
  const H='a'.repeat(40),base={kind:'project_work_engineering_preparation',source:{H}};
  for(const [version,system] of [[1,workPreparationInstructionsV1],[2,workPreparationInstructionsV2],[3,workPreparationInstructionsV3],[4,workPreparationInstructions]] as const){const input={...base,...(version>1?{preparationVersion:version,validationEnvironment:{}}:{}),...(version>=3?{validationInvocation:{},materialBudgets:{}}:{})};assert.equal(workPreparationVersion(system,input,H),version);assert.throws(()=>workPreparationVersion(system,{...input,preparationVersion:version===4?3:4},H),/version_changed/);}
+});
+
+test('native ordinary preparation keeps the same output version without inventing a workflow adoption',()=>{
+ const H='a'.repeat(40),base={kind:'project_work_engineering_preparation',source:{H},preparationVersion:4,
+  validationEnvironment:{},validationInvocation:{},materialBudgets:{}};
+ const native={...base,preparationExecution:'native_project'},instructions=nativePreparationInstructions();
+ assert.equal(workPreparationVersion(workPreparationInstructions,base,H),4);
+ assert.equal(workPreparationVersion(instructions,native,H),4);
+ assert.throws(()=>workPreparationVersion(workPreparationInstructions,native,H),/version_unknown/);
+ assert.throws(()=>workPreparationVersion(instructions,base,H),/version_unknown/);
+ assert.deepEqual(JSON.parse(nativeProjectInput(instructions,canonical(native),'tongxu_project_preparation')),
+  {rolePolicy:{source:'tongxu_project_preparation',text:instructions},taskAndEvidence:native});
 });
 
 test('ordinary confirmation requires a plan and exchanged approval for frozen V5 work',async t=>{

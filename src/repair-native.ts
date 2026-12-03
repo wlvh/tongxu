@@ -41,10 +41,11 @@ export type NativeProjectExecution = {
   formalReview?:true;
   deliveryExplanation?:true;
   commandApproval?:true;
+  rolePolicySource?:'tongxu_project_preparation';
 };
 export type NativeCommandDecision='accept'|'decline';
-export const nativeProjectInput=(system:string,input:string)=>JSON.stringify({
-  rolePolicy:{source:'adopted_workflow',text:system},taskAndEvidence:JSON.parse(input)
+export const nativeProjectInput=(system:string,input:string,source:'adopted_workflow'|'tongxu_project_preparation'='adopted_workflow')=>JSON.stringify({
+  rolePolicy:{source,text:system},taskAndEvidence:JSON.parse(input)
 });
 
 export type NativeOptions = {
@@ -519,7 +520,7 @@ export class BoundedCodexSession {
   private async runTurn(input: string, candidate: Candidate, schema: unknown, captureBudget?:CaptureBudget) {
     if(this.o.nativeProject?.deliveryExplanation&&!isDeepStrictEqual(schema,deliveryExplanationOutputSchema(candidate.H)))
       throw new Error('native_delivery_explanation_output_required');
-    if (this.o.nativeProject) input = nativeProjectInput(this.o.system,input);
+    if (this.o.nativeProject) input = nativeProjectInput(this.o.system,input,this.o.nativeProject.rolePolicySource);
     const typed=preparationSchemaFamily(schema);
     let sourcedPreparation=false;
     if(typed&&!this.o.projectPreparation)throw new Error('native_project_preparation_output_profile_mismatch');
@@ -739,8 +740,9 @@ export async function readRepairSession(directory: string, stoppedComposition=fa
     const original=native?value.taskAndEvidence:value,system=native?value.rolePolicy?.text:start.params.baseInstructions;
     const workspace=native?join(dirname(directory),'project-worktree'):join(directory,'workspace');
     const expectedTools=native?undefined:preparationToolsFor(original.repositoryFileSlices??false);
+    const policySource=original.workflowPrompt?'adopted_workflow':'tongxu_project_preparation';
     const version=workPreparationVersion(system,original,c.H),schema=version>=4?workPreparationSchema(c.H,version===5&&!!original.previousValidations):findingSchema;
-    if(binding.workspace!==workspace||start.params.cwd!==workspace||native&&value.rolePolicy?.source!=='adopted_workflow'||
+    if(binding.workspace!==workspace||start.params.cwd!==workspace||native&&value.rolePolicy?.source!==policySource||
        !isDeepStrictEqual(start.params.dynamicTools,expectedTools)||!isDeepStrictEqual(turn.params.outputSchema,schema)||
        !isDeepStrictEqual(inputs,[{input:text,subjectCandidate:c,schema}])||binding.inputManifestSha256!==hash(native?canonical(original):text)||
        binding.promptSha256!==hash(JSON.stringify({system,inputs})))throw new Error('native_project_preparation_capture_changed');

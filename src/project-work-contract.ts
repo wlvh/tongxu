@@ -68,13 +68,14 @@ export const workPreparationInstructions=workPreparationInstructionsV3.replace('
 export function sourcedPreparationInstructions(prompt:CodingWorkflowPrompt){
  return prompt.system+'\n\n'+`Host execution contract for this turn. This is read-only preparation with the two registered Git tools at source.H. There is no write, execution, network, native question, approval or publication tool. Return one complete result in the supplied schema with candidateH set to source.H. Use needs_owner and proposal.questions for unresolved inputs, including missing technical facts. A previousPreparation is unaccepted recorded data. The allowedPaths and materialPaths fields describe tracked text material for the optional file-scoped mode. These fields do not grant or narrow a project-wide authorization. Retain repository instruction paths in protectedPaths and materialPaths when the host requires them. validationInvocation and validationEnvironment describe the exact registered test interface. The script runs as an ES module in the stated working directory without appended arguments, installation, network or host shell. No credentials or unselected source may be copied into the script.`;
 }
-export function nativePreparationInstructions(prompt:CodingWorkflowPrompt){
- return prompt.system+'\n\n'+
-  'This stage prepares a proposal for the adopted Issue. Investigate the exact source in the assigned project checkout. '+
+export function nativePreparationInstructions(prompt?:CodingWorkflowPrompt){
+ return (prompt?prompt.system+'\n\n':'')+
+  `This stage prepares a proposal for the ${prompt?'adopted':'supplied'} Issue. Investigate the exact source in the assigned project checkout. `+
   'Use the program’s native tools and project instructions. The current action covers investigation and proposing validation. '+
   'The host checks and separately authorizes implementation or publication. Return the complete proposal in the supplied schema, bound to source.H. '+
   'Treat earlier work reports as observations. Record unresolved questions in proposal.questions. '+
-  'The registered validation invocation describes how the host will evaluate the proposed test.';
+  'The registered validation invocation describes how the host will evaluate the proposed test.'+
+  (prompt?'':' Report the existing tracked material and applicable protected paths for the file-scoped proposal. Use proposal.questions if the proposed change needs a different execution scope.');
 }
 
 /** Schema selection also binds the exact historical prompt/input tuple. */
@@ -87,6 +88,9 @@ export function workPreparationVersion(system:string,input:any,H:string):1|2|3|4
  const sourced=input.preparationVersion===5&&workflow?.use==='engineering_owner'&&typeof workflow.system==='string'&&
   workflow.sha256===hash(workflow.system)&&system===(input.preparationExecution==='native_project'
     ?nativePreparationInstructions(workflow):sourcedPreparationInstructions(workflow));
- const version=system===workPreparationInstructionsV2?2:system===workPreparationInstructionsV3?3:system===workPreparationInstructions?4:sourced?5:null;
+ const native=input.preparationVersion===4&&input.preparationExecution==='native_project'&&system===nativePreparationInstructions();
+ if(input.preparationExecution==='native_project'&&!native&&!sourced)throw new Error('project_work_preparation_version_unknown');
+ const version=system===workPreparationInstructionsV2?2:system===workPreparationInstructionsV3?3:
+  system===workPreparationInstructions||native?4:sourced?5:null;
  if(version===null)throw new Error('project_work_preparation_version_unknown');if(input.preparationVersion!==version||!input.validationEnvironment||typeof input.validationEnvironment!=='object'||version>=3&&(!input.validationInvocation||!input.materialBudgets)||version<3&&(input.validationInvocation!==undefined||input.materialBudgets!==undefined)||version<4&&input.previousPreparation!==undefined)throw new Error('project_work_preparation_version_changed');return version;
 }

@@ -5,7 +5,7 @@ import {readFile,writeFile} from 'node:fs/promises';
 import {readFileSync,lstatSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {isDeepStrictEqual} from 'node:util';
-import {BoundedCodexSession,findingSchema,readRepairSession} from './repair-native.js';
+import {BoundedCodexSession,findingSchema,nativeProjectInput,readRepairSession} from './repair-native.js';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular,safeEnv,exists,projectFilePath,projectWorkspaceFileLimit,ownedProcessGroupEnded,prepareNativeProjectCheckout} from './repair-workspace.js';
@@ -240,9 +240,10 @@ export async function checkWorkMaterial(source:FixedRepository,proposal:WorkProp
 export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknown;goal:string;directory:string;config:RepairConfig;verification:DockerConfig;expectedImage?:string;check:(boundary?:'source')=>Promise<void>;stopped:()=>boolean;onSession:(s:BoundedCodexSession)=>void;previous?:PreviousPreparation;workflowPrompt?:CodingWorkflowPrompt;previousValidations?:PreviousValidations}){
   const workflowPrompt=o.workflowPrompt;
   if(workflowPrompt)await checkPreparationWorkflow(workflowPrompt);
-  const native=!!workflowPrompt&&o.config.executionKind!=='fixture';
+  const native=o.config.executionKind!=='fixture';
   const restriction=native?currentAIPreferences()?.nativeExecution:undefined;
-  const system=workflowPrompt?(native?nativePreparationInstructions(workflowPrompt):sourcedPreparationInstructions(workflowPrompt)):workPreparationInstructions;
+  const system=native?nativePreparationInstructions(workflowPrompt):
+    workflowPrompt?sourcedPreparationInstructions(workflowPrompt):workPreparationInstructions;
   await privateDirectory(o.directory,true);const files=native?[]:await repositoryFiles(o.source);
   if(files.length>8192)throw new Error('project_work_repository_listing_limit');
   const assertRunning=()=>{if(o.stopped())throw new Error('project_work_preparation_stopped');};
@@ -315,7 +316,8 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
     }
     const beforeSend=()=>{assertRunning();previous.assertCurrent();};
     session=await BoundedCodexSession.start({executable:choice?.executable??o.config.codexExecutable,...(choice?{aiModel:modelChoice(choice)}:{}),directory:join(o.directory,'native'),operation:o.directory,candidate,role:'verifier_fact',
-      ...(native?{projectPreparation:'native-project' as const,nativeProject:{workspace,checkRunning:assertRunning,...(restriction&&restriction!=='inherit'?{restriction}:{})},
+      ...(native?{projectPreparation:'native-project' as const,nativeProject:{workspace,checkRunning:assertRunning,
+        ...(!workflowPrompt?{rolePolicySource:'tongxu_project_preparation' as const}:{}),...(restriction&&restriction!=='inherit'?{restriction}:{})},
         dispatchGate:<T>(effect:()=>T)=>{beforeSend();return effect();}}:{projectPreparation:'file-search' as const,gate}),
       system,inputManifestSha256:hash(bytes),scopeSource:'User requested engineering preparation for '+o.source.repository,arrangementSource:'Engineering investigation and proposal for the exact project and Issue',disabledMcpServers:o.config.disabledMcpServers,allowedInstructionSources:o.config.allowedInstructionSources,timeoutMs:o.config.timeoutMs,executionKind:o.config.executionKind??'native_capture',beforeTurn:checkSource,beforePreparationComplete:checkSource,afterTurnStarted:()=>{turnStarted=performance.now();},beforeSendSync:beforeSend});o.onSession(session);
     await session.turn(bytes,candidate,workPreparationSchema(candidate.H,!!o.previousValidations));await session.close();session=undefined;
@@ -421,7 +423,7 @@ async function readPreparationInput(directory:string,source:FixedRepository,inpu
         throw new Error('project_work_validation_invocation_changed');
     }
   }
-  const text=native?JSON.stringify({rolePolicy:{source:'adopted_workflow',text:instructions},taskAndEvidence:input}):bytes.toString();
+  const text=native?nativeProjectInput(instructions,bytes.toString(),input.workflowPrompt?'adopted_workflow':'tongxu_project_preparation'):bytes.toString();
   const expectedTools=native?undefined:preparationToolsFor(input.repositoryFileSlices??false);
   if(!isDeepStrictEqual(starts[0].params.dynamicTools,expectedTools)||turns[0].params.input?.[0]?.text!==text||!isDeepStrictEqual(turns[0].params.outputSchema,schema))throw new Error('project_work_preparation_capture_changed');
   if(native){
@@ -440,7 +442,7 @@ async function readPreparationInput(directory:string,source:FixedRepository,inpu
 async function checkPreparationBinding(directory:string,source:FixedRepository,bytes:Buffer,instructions:string,schema:unknown,binding:any){
   const candidate={kind:'local-git',repository:'local/project-work-preparation',pr:null,H:source.H,B:source.H,target:'preparation'},native=join(directory,'native'),inputs=JSON.parse((await regular(join(native,'inputs.json'))).toString());
   const logical=JSON.parse(bytes.toString()),nativeProject=logical.preparationExecution==='native_project';
-  const input=nativeProject?JSON.stringify({rolePolicy:{source:'adopted_workflow',text:instructions},taskAndEvidence:logical}):bytes.toString();
+  const input=nativeProject?nativeProjectInput(instructions,bytes.toString(),logical.workflowPrompt?'adopted_workflow':'tongxu_project_preparation'):bytes.toString();
   if(binding.role!=='verifier_fact'||binding.run!==directory||binding.workspace!==(nativeProject?join(directory,'project-worktree'):join(native,'workspace'))||binding.inputManifestSha256!==hash(bytes)||canonical(binding.candidate)!==canonical(candidate)||binding.turnIds.length!==1||canonical(inputs)!==canonical([{input,subjectCandidate:candidate,schema}])||binding.promptSha256!==hash(JSON.stringify({system:instructions,inputs})))throw new Error('project_work_preparation_capture_changed');
 }
 /** Reuse only a completed, unaccepted predecessor from the same scoped work.
