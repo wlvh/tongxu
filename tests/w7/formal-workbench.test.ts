@@ -3194,9 +3194,11 @@ for(const sourceChange of ['none','unchanged','moved'] as const)test('a native e
  await f.controls.begin(f.entry.id,prepared.operation);
  if(remote){
   await waitFor(async()=>(await f.calls()).length===1);
-  const before=f.q.events().status().subjects[0]!.lastGoodAt;
+  // A change between the two PR GETs can end the source check as incomplete.
+  const boundary=sourceChange==='moved'?'lastFinishedAt':'lastGoodAt';
+  const before=f.q.events().status().subjects[0]![boundary];
   if(sourceChange==='moved')await remote.change({H:'d'.repeat(40)});
-  await waitFor(async()=>f.q.events().status().subjects[0]!.lastGoodAt!==before);
+  await waitFor(async()=>f.q.events().status().subjects[0]![boundary]!==before);
   if(sourceChange==='unchanged')await writeFile(release,'allow original result');
  }
  const report=await ended(f,prepared.operation);
