@@ -3131,7 +3131,7 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
-test('a native emergency Codex peer exchanges reports from its own checkout and remains same-company',{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+for(const sourceChange of ['none','unchanged','moved'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
  const {f,peer}=await dualPrograms(t,'pass',executor);
  const {snapshot,executable}=await emergencyReviewSettings(f);
@@ -3141,20 +3141,60 @@ test('a native emergency Codex peer exchanges reports from its own checkout and 
  catalog.entries[0].repair.allowedPaths=[];
  catalog.entries[0].authorization.implement=grant.sha;catalog.entries[0].authorization.test=grant.sha;
  const bytes=canonical(catalog);await writeFile(f.catalog,bytes);
- const source=await readFile(executable,'utf8');
- await writeFile(executable,source.replace('context.candidate??=context.material.candidate;',
-   'context=context.taskAndEvidence??context;context.candidate??=context.material.candidate;'));
+ let executableSource=(await readFile(executable,'utf8')).replace('context.candidate??=context.material.candidate;',
+   'context=context.taskAndEvidence??context;context.candidate??=context.material.candidate;');
+ const release=join(f.root,'release-native-review');
+ if(sourceChange!=='none')executableSource=executableSource.replace(/finishReview=r=>[^;]+;/,
+   'finishReview=r=>{const check=()=>{if(fs.existsSync('+JSON.stringify(release)+'))finish(r);else setTimeout(check,10);};check();};');
+ await writeFile(executable,executableSource);
  const register=FormalReviews.prototype.register;
  t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
   assert.equal(args[2].project.projectFiles,true);
   args[2]={...args[2],nativePrimaryWorkspace:{},nativePeerWorkspace:true,project:{...args[2].project,nativeWorkingTree:true}};
   return register.apply(this,args);
  });
- f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot);
+ const {sourceFixture}=await import('../events/source-fixture.js');
+ const {sourceTick}=await import('../../src/event-tick.js');
+ const remote=sourceChange==='none'?null:await sourceFixture(t,f.live.candidate.repository,true);
+ if(remote){
+  const {H,B,target,repository}=f.live.candidate,{issue}=f.live;
+  await remote.change({H,B,target,related:{['repos/'+repository+'/issues/'+issue.number]:{
+   number:issue.number,body:issue.body,html_url:issue.url
+  }}});
+  f.q.events().configure(Buffer.from(canonical({...remote.profile,pollIntervalMs:1000})));
+  await sourceTick(f.store);
+ }
+ f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,remote?undefined:async()=>f.live,
+   undefined,undefined,()=>snapshot);
  t.after(()=>f.controls.drain());
- const prepared=await f.controls.prepare(f.entry.id,'native-emergency-codex-peer');
+ const prepare=()=>f.controls.prepare(f.entry.id,'native-emergency-codex-peer');
+ let prepared;
+ if(sourceChange==='unchanged'){
+  const lock=new DatabaseSync(join(f.store,'event-controller.sqlite'));
+  lock.exec('BEGIN IMMEDIATE');
+  let released=false;
+  const release=()=>{if(!released){released=true;lock.exec('ROLLBACK');lock.close();}};
+  const timer=setTimeout(release,250);
+  try{prepared=await prepare();}
+  finally{clearTimeout(timer);release();}
+ }else prepared=await prepare();
  await f.controls.begin(f.entry.id,prepared.operation);
+ if(remote){
+  await waitFor(async()=>(await f.calls()).length===1);
+  const before=f.q.events().status().subjects[0]!.lastGoodAt;
+  if(sourceChange==='moved')await remote.change({H:'d'.repeat(40)});
+  await waitFor(async()=>f.q.events().status().subjects[0]!.lastGoodAt!==before);
+  if(sourceChange==='unchanged')await writeFile(release,'allow original result');
+ }
  const report=await ended(f,prepared.operation);
+ if(sourceChange==='moved'){
+  assert.equal(report.phase,'waiting');
+  assert.equal(report.detail?.reason,'formal_candidate_no_longer_current');
+  assert.deepEqual(report.stages.map((stage:{dispatched:boolean;returned:boolean})=>[stage.dispatched,stage.returned]),[[true,false]]);
+  assert.equal((await f.calls()).length,1);
+  assert.equal((await peer.calls()).length,0);
+  return;
+ }
  if(report.phase!=='pass'){
   const state=f.q.formalReviews().state(prepared.operation);
   const capture=join(state.request.directory,'round-1-impact-initial');

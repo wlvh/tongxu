@@ -2,6 +2,7 @@ import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { setTimeout as delay } from 'node:timers/promises';
 import { QueueStore } from './queue-store.js';
 import { privateDirectory } from './snapshot.js';
 import { regular } from './repair-workspace.js';
@@ -9,9 +10,22 @@ import { readEventSource } from './event-source.js';
 
 /** One bounded foreground check. A caller can schedule ticks, but this module
  * installs no daemon and contains no merge/model dispatch loop. */
-export async function sourceTick(store:string,advanceLocalEvaluation=false,selected?:{items:string[];prs:number[]}){
+export async function sourceTick(store:string,advanceLocalEvaluation=false,selected?:{items:string[];prs:number[];waitForController?:boolean}){
   await privateDirectory(store,false);const path=join(store,'event-controller.sqlite');try{await writeFile(path,'',{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST')throw e;}await regular(path,4*1024*1024);
-  const lock=new DatabaseSync(path);try{lock.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');}catch{lock.close();throw new Error('source_tick_controller_active');}
+  const lock=new DatabaseSync(path);
+  // Foreground consumers can wait for the read already in progress. Wait
+  // asynchronously because that reader can belong to this same process.
+  const deadline=performance.now()+(selected?.waitForController?15000:0);
+  try{
+    for(;;){
+      try{lock.exec('PRAGMA busy_timeout=0; BEGIN IMMEDIATE');break;}
+      catch(error){
+        if((error as {errcode?:number}).errcode!==5)throw error;
+        if(performance.now()>=deadline)throw new Error('source_tick_controller_active');
+        await delay(100);
+      }
+    }
+  }catch(error){lock.close();throw error;}
   let q:QueueStore|null=null;
   try{
     q=await QueueStore.open(store);

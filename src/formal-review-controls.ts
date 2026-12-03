@@ -61,7 +61,7 @@ async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>
   try{
     const anchor=q.formalDeliveryAnchor(source.item);
     if(source.formalPR&&!sameFormalPR(anchor,source.formalPR))throw new Error('formal_delivery_source_changed');
-    await sourceTick(source.store,false,{items:[source.item],prs:[anchor.pr]});
+    await sourceTick(source.store,false,{items:[source.item],prs:[anchor.pr],waitForController:true});
     const candidate=q.formalReviews().currentSource(source.item).candidate,p=q.events().configuration();
     if(candidate.repository.toLowerCase()!==p.repository.toLowerCase()||!p.prs.includes(candidate.pr))
       throw new Error('formal_source_profile_not_selected');
@@ -1125,6 +1125,29 @@ export class FormalReviewControls{
   const run=this.execute(id,operation);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
   return {...this.public(state),controllerActive:true};
  }
+ private async whileCheckingSource<T>(q:QueueStore,source:Source,run:()=>Promise<T>):Promise<T>{
+  if(this.readOriginal!==readSource)return run();
+  const {pr}=q.formalDeliveryAnchor(source.item);
+  const interval=Math.floor(q.events().configurationFor(pr).pollIntervalMs/2);
+  let timer:ReturnType<typeof setTimeout>|undefined,active:Promise<void>|undefined,finished=false;
+  const schedule=()=>{
+   if(finished)return;
+   timer=setTimeout(()=>{
+    // The existing watchdog consumes the recorded source state. A failed
+    // check never extends freshness, and a changed PR stops the original turn.
+    active=sourceTick(source.store,false,{items:[source.item],prs:[pr]})
+      .then(()=>{},()=>{}).finally(schedule);
+   },interval);
+   timer.unref();
+  };
+  schedule();
+  try{return await run();}
+  finally{
+   finished=true;
+   clearTimeout(timer);
+   await active;
+  }
+ }
  private makeHost(q:QueueStore,operation:string,state:Row,entry:FormalEntry,source:Source){
    const request=state.request as FormalFrozenRequest;
    return new QueueFormalRoundHost(q,operation,request,async()=>{
@@ -1303,9 +1326,12 @@ export class FormalReviewControls{
     const closed=state.request.workflowReview?null:await host.settleRejectedReview();
     if(closed)return closed;
     try{
-     if(state.request.historicalWorkRevalidation&&!state.request.historicalWorkTestSource&&!await host.revalidateHistoricalWork())
-       return await host.finish({status:'needs_evidence',candidate:state.request.candidate,reason:'formal_fixed_project_work_tests_failed'});
-     return await (state.request.workflowReview?runDualFormalReviewRound(host,state.request.workflowReview,this.readWorkInbox):runFormalReviewRound(host));
+     const currentHost=host;
+     return await this.whileCheckingSource(q,source,async()=>{
+      if(state.request.historicalWorkRevalidation&&!state.request.historicalWorkTestSource&&!await currentHost.revalidateHistoricalWork())
+        return currentHost.finish({status:'needs_evidence',candidate:state.request.candidate,reason:'formal_fixed_project_work_tests_failed'});
+      return state.request.workflowReview?runDualFormalReviewRound(currentHost,state.request.workflowReview,this.readWorkInbox):runFormalReviewRound(currentHost);
+     });
     }catch(error){
      const rejected=state.request.workflowReview?null:await host.settleRejectedReview();
      if(rejected)return rejected;
