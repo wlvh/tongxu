@@ -1896,20 +1896,25 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const scenario of ['approval','blockers','second-work'] as const)test({
+for(const scenario of ['approval','native-approval','blockers','second-work','native-second-work'] as const)test({
  approval:'Issue approval seals both original exchanges until the first-input check',
+ 'native-approval':'Issue approval reads both native reviews from separate exact checkouts',
  blockers:'Issue approval cannot drop an initial blocker in the exchange',
- 'second-work':'Issue revision reads back the original review and findings of the second work'
+ 'second-work':'Issue revision reads back the original review and findings of the second work',
+ 'native-second-work':'Issue revision uses native source and preserves the original review of the second work'
 }[scenario],async t=>{
- const originalBlocker=scenario!=='approval';
+ const secondWork=scenario==='second-work'||scenario==='native-second-work';
+ const useNative=scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
-   'context.candidate??={H:context.material.head};')
+   'context=context.taskAndEvidence??context;context.candidate??={H:context.material.head};')
    .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:')
    .replace(/problem=!refutation[^;]+;/,originalBlocker?'problem=context.peer===null;':'$&'));
  const impact=await readFile(peer.binary,'utf8');
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
+   .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
+     "received=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1)),envelope=received.taskAndEvidence??received")
    .replace('reviewedInputSha256:envelope.material.sha256,','reviewedInputSha256:envelope.reviewedInputSha256,'));
  const issue=f.live.issue,body=issue.body+'\n\n## 用户视角验收计划\n- Verify the original behavior.';
  const material={work:randomUUID(),repository:f.live.candidate.repository,head:f.live.candidate.H,goal:'Verify the fixed Issue',
@@ -1926,10 +1931,23 @@ for(const scenario of ['approval','blockers','second-work'] as const)test({
  t.after(()=>work.drain());
  const initial:ProjectWorkDraft={id:material.work,requestId:randomUUID(),conversationId:randomUUID(),issue:currentIssue,goal:material.goal,
    issueReviewRequired:true,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:0,stage:'draft',problem:null,events:[]};
- const first=scenario==='second-work'?work['store'].create(scope,{...initial,id:randomUUID(),goal:'Verify the first work’s different goal'}):undefined;
+ const first=secondWork?work['store'].create(scope,{...initial,id:randomUUID(),goal:'Verify the first work’s different goal'}):undefined;
  const draft=work['store'].create(scope,{...initial,...(first?{issueReviewSourceWork:first.id}:{})},!first);
  const directory=work['issueReviewPath'](material);await mkdir(dirname(directory),{recursive:true});
- await runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{});
+ await runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},undefined,undefined,
+   useNative?{objects:f.entry.objects}:undefined);
+ if(useNative){
+  const original=async(seat:string)=> (await readFile(join(directory,seat,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  const first=await original('correctness'),second=await original('minimality');
+  const primary=first.find(row=>row.method==='thread/start')!.params,impact=second.find(row=>row.method==='session/new')!.params;
+  assert.notEqual(primary.cwd,impact.cwd);
+  assert.equal(primary.baseInstructions,undefined);assert.equal(primary.dynamicTools,undefined);
+  for(const cwd of [primary.cwd,impact.cwd])assert.equal(await git(cwd,['rev-parse','HEAD']),material.head);
+  const firstWire=JSON.parse(first.find(row=>row.method==='turn/start')!.params.input[0].text);
+  const secondWire=JSON.parse(second.find(row=>row.method==='session/prompt')!.params.prompt[0].text);
+  assert.notEqual(firstWire.rolePolicy.text,secondWire.rolePolicy.text);
+  assert.deepEqual(firstWire.taskAndEvidence,secondWire.taskAndEvidence);
+ }
  let approval:import('../../src/project-issue-review.js').IssueReviewApproval|undefined;
  const read=async()=>{
    approval=undefined;
@@ -1952,8 +1970,14 @@ for(const scenario of ['approval','blockers','second-work'] as const)test({
      assert.ok(program.includes(marker));
      await writeFile(executable,program.replace(marker,`if(context.unresolvedFindings&&m.params.outputSchema.properties.report){
        finish({candidateH:context.material.head,title:'Revised second work',report:${JSON.stringify(proposal)}});return;}`+marker));
-     await runProjectIssueRevision(revision.directory,revision.input,f.n.config,async()=>{},()=>{},()=>{});
+     await runProjectIssueRevision(revision.directory,revision.input,f.n.config,async()=>{},()=>{},()=>{},
+       useNative?{objects:f.entry.objects}:undefined);
      assert.equal((await readProjectIssueRevision(revision.directory,revision.input))?.state,'ready');
+     if(useNative){
+       const launch=JSON.parse(await readFile(join(revision.directory,'author','launch.json'),'utf8'));
+       assert.equal(launch.cwd,join(revision.directory,'author-checkout'));
+       assert.equal(await git(launch.cwd,['rev-parse','HEAD']),material.head);
+     }
      const pending={directory:revision.directory,previousBodySha256:hash(body),proposalSha256:hash(proposal)};
      work['store'].reserveIssueRevision(scope,draft,pending);
      observedIssue={...currentIssue,body:proposal,bodySha256:hash(proposal)};

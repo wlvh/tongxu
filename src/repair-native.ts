@@ -215,7 +215,9 @@ export class BoundedCodexSession {
   private constructor(readonly o: NativeOptions) {}
   static async start(o: NativeOptions) {
     const nativePreparation=o.projectPreparation==='native-project'&&o.role==='verifier_fact';
-    const nativeReviewer=o.nativeProject?.formalReview===true&&o.role==='reviewer'&&o.candidate.kind==='github-pr';
+    const localReview=o.candidate.kind==='local-git'&&['local/project-issue-review','local/project-integration-review',
+      'local/ordered-composition-review'].includes(o.candidate.repository);
+    const nativeReviewer=o.nativeProject?.formalReview===true&&o.role==='reviewer'&&(o.candidate.kind==='github-pr'||localReview);
     const nativeExplanation=o.nativeProject?.deliveryExplanation===true&&o.role==='reviewer'&&o.candidate.kind==='local-git';
     if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer&&!nativeExplanation ||
       o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||

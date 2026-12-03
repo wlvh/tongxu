@@ -346,7 +346,8 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     if(q.compositionReviewState(plan.item,plan.packet)?.stopped)throw new Error('formal_composition_review_stopped_or_unresolved');
   };
   await runProjectIssueReview(record.directory,material,plan.peer,config,verify,admit,()=>{},()=>{},basis.git.objects,
-    (seat,effect)=>q.compositionReviewEffect(record,stores,observations,seat,checkOriginal,effect));
+    (seat,effect)=>q.compositionReviewEffect(record,stores,observations,seat,checkOriginal,effect),
+    config.executionKind==='fixture'?undefined:{objects:basis.git.objects});
   const original=await readCompositionReviewOriginal(record);
   if(!original)throw new Error('formal_composition_review_originals_unavailable');
   const returned=q.finishCompositionReview(record,original.result,original.assertOriginals);

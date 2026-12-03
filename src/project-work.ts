@@ -686,6 +686,15 @@ export class ProjectWork{
     if(proof)bindApproval?.(proof);
     return {...fresh,slotKind:kind,historical:original};
   }
+  private async nativeIssueReviewSource(scope:ProjectChatScope,material:ReviewMaterial,config:RepairConfig){
+    if(config.executionKind==='fixture')return undefined;
+    const path=this.store.settings(scope)?.repositoryPath;
+    if(!path)throw new Error('project_work_repository_required');
+    const objects=await verifyRepositoryPath(scope,path);
+    await ensureWorkCommit({path:objects,H:material.head,repository:material.repository},
+      workAuthorityProfile(this.config.owner,scope,material.issue.number));
+    return {objects};
+  }
   async reviewIssue(scope:ProjectChatScope,id:string,body:unknown){
     let d=this.store.get(scope,id);const b=body as Row;
     if(!exactKeys(b,['issueBodySha256'])||b.issueBodySha256!==d.issue.bodySha256||d.stopRequested)throw new Error('project_issue_review_binding_changed');
@@ -733,7 +742,10 @@ export class ProjectWork{
     this.issueReviews.set(path,job);
     job.promise=(async()=>{
       await mkdir(join(this.config.root,'works',material.work),{recursive:true,mode:0o700});
-      await runProjectIssueReview(directory,material,peer,await this.executor(true),verify,admit,session=>{job.session=session;},stop=>{job.stopPeer=stop;});
+      const executor=await this.executor(true);
+      const nativeReview=await this.nativeIssueReviewSource(scope,material,executor);
+      await runProjectIssueReview(directory,material,peer,executor,verify,admit,session=>{job.session=session;},
+        stop=>{job.stopPeer=stop;},undefined,undefined,nativeReview);
     })().catch(()=>{/* No automatic input replay after an original capture is created. */}).finally(()=>this.issueReviews.delete(path));
     return {state:'running',issueBodySha256:d.issue.bodySha256};
   }
@@ -840,8 +852,10 @@ export class ProjectWork{
     if(this.issueReviews.has(source.directory))return {state:'running'};
     admit();
     this.issueReviews.set(source.directory,job);
-    job.promise=runProjectIssueRevision(source.directory,source.input,config,verify,admit,session=>{job.session=session;})
-      .catch(()=>{/* The original author request remains available for inspection. */}).finally(()=>this.issueReviews.delete(source.directory));
+    job.promise=(async()=>{
+      const nativeReview=await this.nativeIssueReviewSource(scope,source.input.material,config);
+      await runProjectIssueRevision(source.directory,source.input,config,verify,admit,session=>{job.session=session;},nativeReview);
+    })().catch(()=>{/* The original author request remains available for inspection. */}).finally(()=>this.issueReviews.delete(source.directory));
     return {state:'running'};
   }
   private checkIssueRevisionWork(scope:ProjectChatScope,d:ProjectWorkDraft,job?:Job){
@@ -1416,8 +1430,11 @@ export class ProjectWork{
     await check();
     if(this.issueReviews.has(directory))return {state:'running',H:tested.H};
     this.issueReviews.set(directory,job);
-    job.promise=(async()=>runProjectIssueReview(directory,material,peer,await this.executor(),check,admit,
-      session=>{job.session=session;},stop=>{job.stopPeer=stop;},join(parent,'validation','worktree')))().catch(()=>{/* Preserve the original request and native reports. */})
+    job.promise=(async()=>{
+      const executor=await this.executor(),objects=join(parent,'validation','worktree');
+      await runProjectIssueReview(directory,material,peer,executor,check,admit,
+        session=>{job.session=session;},stop=>{job.stopPeer=stop;},objects,undefined,executor.executionKind==='fixture'?undefined:{objects});
+    })().catch(()=>{/* Preserve the original request and native reports. */})
       .finally(()=>this.issueReviews.delete(directory));
     return {state:'running',H:tested.H};
   }
