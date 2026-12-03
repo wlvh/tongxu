@@ -66,7 +66,7 @@ export type FormalStage={key:string;role:'reviewer'|'verifier_fact'|'verifier_im
 export type FormalCaptureGap={
   round:number;
   peerMode?:FormalPeerMode;
-  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_agy_permission_interrupted'|'native_model_cyber_policy_refused';
+  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_original_native_input_unsent'|'formal_agy_permission_interrupted'|'native_model_cyber_policy_refused';
   unsentStage?:string;
   unretainedStage?:string;
   failedPeerPrompt?:number;
@@ -1004,7 +1004,9 @@ export class FormalReviews{
     const canCheckRefusedReview=canCheckOriginalReview&&
       (last?.detail?.reason==='native_model_cyber_policy_refused'||
        !!lstatSync(join(unresolved!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
-    const canCheckInterruptedReview=canCheckOriginalReview&&!canCheckRefusedReview&&
+    const canCheckUnsentNativeReview=canCheckUnstarted&&!!f.request.nativePrimaryWorkspace&&!!initial&&
+      last?.phase==='waiting'&&['owner_original_source_unavailable','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
+    const canCheckInterruptedReview=canCheckUnsentNativeReview||canCheckOriginalReview&&!canCheckRefusedReview&&
       (stopped||waitingForInterruptedReview||interruptedAgyPermission);
     return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckRefusedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
@@ -1112,11 +1114,23 @@ export class FormalReviews{
     const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));
     const dispatched=stages.filter(s=>s.dispatched&&s.stage.role!=='test');
     const unmatched=dispatched.filter(s=>!s.returned).map(s=>s.stage.key);
+    const nativeUnsent=gap.reason==='formal_original_native_input_unsent';
     if(canonical(unmatched)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
        gap.unretainedStage&&!['formal_review_capture_retention_limit','native_provider_subscription_quota_exhausted',
          'formal_original_native_turn_interrupted','formal_agy_permission_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)||
-       gap.unsentStage&&(gap.reason!=='formal_review_capture_budget'||!stages.some(s=>s.stage.key===gap.unsentStage&&!s.dispatched)))
+       gap.unsentStage&&((gap.reason!=='formal_review_capture_budget'&&!nativeUnsent)||!stages.some(s=>s.stage.key===gap.unsentStage&&!s.dispatched)))
       throw new Error('formal_capture_gap_unbound');
+    if(nativeUnsent){
+      const stage=this.unstartedReviewer(f.request,stages),lane=gap.lanes[0];
+      if(!state.canCheckUnstarted||!state.canCheckInterruptedReview||!f.request.nativePrimaryWorkspace||!stage||
+         stage.key!==gap.unsentStage||gap.lanes.length!==1||lane?.role!=='reviewer'||
+         stage.resources.some(resource=>!this.resources().unclaimedForCancellation(resourceRequestHash(resource),id,stage.authorityIntent)))
+        throw new Error('formal_capture_gap_unbound');
+      const executable=f.request.aiSelections?.reviewer?.executable??f.request.config.codexExecutable;
+      const workspace=join(f.request.directory,gap.round===f.request.round?'project':'project-round-'+gap.round,'workspace');
+      const proof=proveUnsentFormalReviewer(stage,f.request.directory,f.request.executionKind,executable,workspace);
+      if(lane.sessionId!==proof.sessionId||canonical(lane.files)!==canonical(proof.files))throw new Error('formal_capture_gap_unbound');
+    }
     if(gap.reason==='native_provider_subscription_quota_exhausted'){
       if(f.request.nativePeerWorkspace!==true||!gap.unretainedStage||
          !dispatched.some(s=>s.stage.key===gap.unretainedStage&&s.stage.role==='verifier_impact')||

@@ -409,14 +409,14 @@ export function readFormalPeerQuota(directory:string,requestId:number,files?:Lan
 }
 
 /** Only the original read-only reviewer handshake may precede this closeout. */
-export function proveUnsentFormalReviewer(stage:FormalStage,operation:string,kind:string,executable:string){
-  const directory=stage.directory,workspace=join(directory,'workspace'),names=readdirSync(directory);
-  const required=[...streams,'binding.json','capture-status.json','effective-config.json','executable.json','exit.json',
+export function proveUnsentFormalReviewer(stage:FormalStage,operation:string,kind:string,executable:string,nativeWorkspace?:string){
+  const directory=stage.directory,workspace=nativeWorkspace??join(directory,'workspace'),names=readdirSync(directory);
+  const required=[...streams,'binding.json','capture-status.json',nativeWorkspace?'native-project.json':'effective-config.json','executable.json','exit.json',
     'expected-requests.json','launch.json','process.json','reconciled-tools.json','thread.json'];
-  const allowed=new Set([...required,'model-choice.json','native-boundary-failure.json','tool-host.json','workspace']);
+  const allowed=new Set([...required,'model-choice.json','native-boundary-failure.json',...(!nativeWorkspace?['tool-host.json','workspace']:[])]);
   const workspaceStat=lstatSync(workspace);
   if(names.some(name=>!allowed.has(name))||required.some(name=>!names.includes(name))||
-     !workspaceStat.isDirectory()||realpathSync(workspace)!==workspace||readdirSync(workspace).length)
+     !workspaceStat.isDirectory()||realpathSync(workspace)!==workspace||!nativeWorkspace&&readdirSync(workspace).length)
     throw new Error('formal_closeout_original_effect_unverified');
   requireUnsentCapture(directory,'reviewer');
   const originals=names.filter(name=>name!=='workspace');
@@ -440,15 +440,28 @@ export function proveUnsentFormalReviewer(stage:FormalStage,operation:string,kin
   const requestIds=new Set(sent.filter(row=>Number.isSafeInteger(row.id)).map(row=>row.id));
   const allowedRequests=new Set(['initialize','initialized','account/read','config/read','account/rateLimits/read','model/list','thread/start']);
   const allowedNotifications=new Set(['thread/started','thread/status/changed','account/updated','account/rateLimits/updated','remoteControl/status/changed']);
+  if(nativeWorkspace)for(const method of ['configWarning','warning','mcpServer/startupStatus/updated'])allowedNotifications.add(method);
+  const workspaceBinding=nativeWorkspace?(()=>{
+    const native=json('native-project.json'),boundary=json('native-boundary-failure.json');
+    return native.workspace===workspace&&native.billingRoute==='chatgpt_subscription'&&
+      native.modelProvider===thread.modelProvider&&native.model===thread.model&&
+      canonical(native.sandbox)===canonical(thread.sandbox)&&native.approvalPolicy===thread.approvalPolicy&&
+      start?.params?.baseInstructions===undefined&&start?.params?.ephemeral!==true&&thread.thread?.ephemeral===false&&
+      capturedExternalExecutable(launch.executableSelection,executable)&&
+      canonical(identity.externalSelection)===canonical(launch.executableSelection)&&
+      ownedProcessGroupEnded(json('process.json').pid)&&
+      canonical(boundary)===canonical({reason:'owner_original_source_unavailable',stage:'turn_rejected',turnIds:[]});
+  })():start?.params?.ephemeral===true&&start.params.approvalPolicy==='never'&&start.params.sandbox==='read-only'&&
+    typeof start.params.baseInstructions==='string'&&hash(start.params.baseInstructions)===stage.systemSha256&&
+    thread.approvalPolicy==='never'&&thread.sandbox?.type==='readOnly'&&thread.sandbox.networkAccess===false;
   if(binding.run!==operation||binding.role!=='reviewer'||binding.sourceKind!==kind||binding.workspace!==workspace||
      binding.inputManifestSha256!==stage.materialSha256||canonical(binding.candidate)!==canonical({kind:'github-pr',...candidate})||
      canonical(binding.turnIds)!=='[]'||canonical(json('reconciled-tools.json'))!=='[]'||
      identity.path!==executable||launch.command!==executable||launch.cwd!==workspace||!Number.isFinite(Date.parse(json('exit.json').at))||
-     starts.length!==1||start.params.cwd!==workspace||start.params.ephemeral!==true||start.params.approvalPolicy!=='never'||
-     start.params.sandbox!=='read-only'||typeof start.params.baseInstructions!=='string'||hash(start.params.baseInstructions)!==stage.systemSha256||
+     starts.length!==1||start.params.cwd!==workspace||!workspaceBinding||
      binding.promptSha256!==stage.systemSha256||typeof binding.threadId!=='string'||!binding.threadId||
      typeof binding.sessionId!=='string'||!binding.sessionId||thread.thread?.id!==binding.threadId||thread.thread?.sessionId!==binding.sessionId||
-     thread.cwd!==workspace||thread.approvalPolicy!=='never'||thread.sandbox?.type!=='readOnly'||thread.sandbox.networkAccess!==false||
+     thread.cwd!==workspace||
      sent.some(row=>!allowedRequests.has(row.method))||canonical(sent)!==canonical(json('expected-requests.json'))||
      received.some(row=>row.method?!allowedNotifications.has(row.method)||Object.hasOwn(row,'id'):
        !Object.hasOwn(row,'result')||!requestIds.has(row.id))||
