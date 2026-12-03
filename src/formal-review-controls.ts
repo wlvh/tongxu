@@ -151,7 +151,7 @@ export class FormalReviewControls{
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
-   canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
+   canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||s.captureGap?.reason==='formal_original_native_turn_interrupted'),controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
  private async verifyHistoricalWork(q:QueueStore,s:Row){
   const records=q.formalReviews(),request=s.request as FormalFrozenRequest,source=request.historicalWorkTestSource?records.state(request.historicalWorkTestSource):s;
   const original=source.stages.find((stage:Row)=>stage.stage.role==='test'&&stage.stage.key==='round-'+request.round+'/test-1');
@@ -1117,8 +1117,10 @@ export class FormalReviewControls{
   try{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
-   if((state.terminal||state.stopped)&&!state.canCheckEndedFix)return this.public(state,q);
-   if(!state.canCheckEndedFix)admit?.(state.request);
+   const settling=state.canCheckEndedFix||state.canCheckInterruptedReview||
+     !state.terminal&&state.captureGap?.reason==='formal_original_native_turn_interrupted';
+   if((state.terminal||state.stopped)&&!settling)return this.public(state,q);
+   if(!settling)admit?.(state.request);
   }finally{q.close();}
   if(this.active.has(operation))return {...this.public(state),duplicate:true};
   if(!this.accepting)throw new Error('formal_controller_closing');
@@ -1313,7 +1315,11 @@ export class FormalReviewControls{
     const state=q.formalReviews().state(operation);
     if(state.canCheckEndedFix)
      return await this.makeHost(q,operation,state,entry,source).settleEndedFix();
-    if(state.terminal||state.stopped)return state;
+    if(state.canCheckInterruptedReview&&!this.hosts.get(operation)?.ownsDual()){
+     try{return await this.makeHost(q,operation,state,entry,source).settleInterruptedReview();}
+     catch(error){throw new Error('formal_original_interrupted_review_unverified',{cause:error});}
+    }
+    if(state.terminal||state.stopped&&!state.captureGap)return state;
     let host=this.hosts.get(operation);
     if(state.request.workflowReview&&!state.captureGap&&!host?.ownsDual()&&
        state.stages.some((stage:Row)=>stage.stage.role==='fix'&&stage.dispatched))

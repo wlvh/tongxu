@@ -1,4 +1,4 @@
-import {createHash} from 'node:crypto';
+import {createHash,randomUUID} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,readdirSync,readSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {safeRelativePath} from './authority-contract.js';
@@ -6,6 +6,8 @@ import {ownedProcessGroupEnded,processState} from './repair-workspace.js';
 import {kimiOriginalProviderFailure} from './additional-cli.js';
 import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
+import {LiveProcess,newStage} from './live-process.js';
+import {capturedExternalExecutable} from './external-executable.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 
 type Lane=FormalCaptureGap['lanes'][number];
@@ -67,6 +69,85 @@ export function readCaptureGapOriginals(directory:string,names:string[],expected
   return files;
 }
 
+const closedCaptureFiles=[...streams,'launch.json','process.json','exit.json','capture-status.json'];
+const interruptedOriginalFiles=[...closedCaptureFiles,'binding.json','thread.json','expected-requests.json'];
+const lookupInitialize={clientInfo:{name:'tongxu-formal-interrupted-readback',version:'0.1.0'},capabilities:{experimentalApi:true}};
+const lookupArgs=['app-server','--listen','stdio://'];
+const interruptedUnverified=()=>new Error('formal_original_interrupted_review_unverified');
+
+function capturedRead(directory:string,files:Lane['files']){
+  return (name:string)=>{
+    const bytes=readFileSync(join(directory,name)),ref=files[name];
+    if(!ref||ref.bytes!==bytes.length||ref.sha256!==hash(bytes))throw interruptedUnverified();
+    return bytes.toString();
+  };
+}
+
+function interruptedOriginal(directory:string,files:Lane['files']){
+  const read=capturedRead(directory,files);
+  const binding=JSON.parse(read('binding.json')),launch=JSON.parse(read('launch.json')),thread=JSON.parse(read('thread.json')).thread;
+  const sent=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
+  const received=read('stdout.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
+  const turns=sent.filter(row=>row.method==='turn/start'),start=turns[0],input=start?.params?.input?.[0]?.text;
+  const started=received.filter(row=>row.id===start?.id&&row.result?.turn?.id===binding.turnIds?.[0]);
+  if(binding.role!=='reviewer'||binding.turnIds?.length!==1||thread?.id!==binding.threadId||thread.sessionId!==binding.sessionId||
+     thread.cwd!==binding.workspace||thread.ephemeral!==false||launch.cwd!==binding.workspace||
+     !capturedExternalExecutable(launch.executableSelection,launch.command)||canonical(launch.args)!==canonical(lookupArgs)||
+     canonical(sent)!==canonical(JSON.parse(read('expected-requests.json')))||turns.length!==1||started.length!==1||
+     start.params.threadId!==binding.threadId||typeof input!=='string'||start.params.input.length!==1||
+     !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||received.some(row=>row.method==='turn/completed'))
+    throw interruptedUnverified();
+  return {binding,launch,inputSha256:hash(input)};
+}
+
+export async function observeInterruptedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string){
+  const files=readCaptureGapOriginals(stage.directory,interruptedOriginalFiles);
+  const {binding,launch,inputSha256}=interruptedOriginal(stage.directory,files);
+  if(binding.run!==directory||binding.workspace!==workspace||launch.command!==executable||inputSha256!==stage.inputSha256||
+     binding.inputManifestSha256!==stage.materialSha256||binding.candidate?.H!==stage.candidate.H||
+     binding.candidate?.B!==stage.candidate.B||binding.candidate?.target!==stage.candidate.target||
+     binding.candidate?.repository!==stage.candidate.repository||binding.candidate?.pr!==stage.candidate.pr)
+    throw interruptedUnverified();
+  const name='interrupted-review-read-'+randomUUID(),location=join(directory,name);
+  await newStage(location);
+  const reader=new LiveProcess(location,launch.command,lookupArgs,workspace,process.env,undefined,launch.executableSelection);
+  try{
+    await reader.request('initialize',lookupInitialize,12000);
+    reader.send({method:'initialized',params:{}});
+    await reader.request('thread/read',{threadId:binding.threadId,includeTurns:true},12000);
+  }finally{await reader.close();}
+  const proof={name,files:readCaptureGapOriginals(location,closedCaptureFiles)};
+  const lane={role:'reviewer' as const,sessionId:binding.sessionId,inputs:[inputSha256],files};
+  verifyInterruptedReview(directory,stage.directory,lane,proof);
+  return {proof,lane};
+}
+
+function verifyInterruptedReview(directory:string,original:string,lane:Lane,proof:NonNullable<FormalCaptureGap['interruptedReadback']>){
+  if(!/^interrupted-review-read-[a-f0-9-]{36}$/.test(proof.name)||
+     canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
+     canonical(Object.keys(lane.files).sort())!==canonical([...interruptedOriginalFiles].sort()))
+    throw interruptedUnverified();
+  const {binding,launch,inputSha256}=interruptedOriginal(original,lane.files);
+  const lookup=join(directory,proof.name),files=readCaptureGapOriginals(lookup,closedCaptureFiles,proof.files);
+  const read=capturedRead(lookup,files),readLaunch=JSON.parse(read('launch.json'));
+  const sent=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
+  const received=read('stdout.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
+  const expected=[{id:1,method:'initialize',params:lookupInitialize},{method:'initialized',params:{}},
+    {id:2,method:'thread/read',params:{threadId:binding.threadId,includeTurns:true}}];
+  const response=received.filter(row=>row.id===2),thread=response[0]?.result?.thread,turn=thread?.turns?.[0];
+  const allowed=new Set(['userMessage','reasoning','agentMessage','commandExecution']);
+  if(binding.run!==directory||lane.sessionId!==binding.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||
+     canonical(sent)!==canonical(expected)||response.length!==1||readLaunch.command!==launch.command||
+     readLaunch.cwd!==launch.cwd||canonical(readLaunch.args)!==canonical(launch.args)||
+     canonical(readLaunch.executableSelection)!==canonical(launch.executableSelection)||thread?.id!==binding.threadId||
+     thread.sessionId!==binding.sessionId||thread.cwd!==binding.workspace||thread.ephemeral!==false||
+     !['notLoaded','idle'].includes(thread.status?.type)||thread.turns.length!==1||turn?.id!==binding.turnIds[0]||
+     turn.status!=='interrupted'||!Array.isArray(turn.items)||turn.items.some((item:any)=>
+       !allowed.has(item.type)||item.type==='agentMessage'&&item.phase==='final_answer'||
+       item.type==='commandExecution'&&(!['completed','failed'].includes(item.status)||!Number.isSafeInteger(item.exitCode))))
+    throw interruptedUnverified();
+}
+
 export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
   try{
     for(const lane of gap.lanes){
@@ -74,6 +155,7 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const original=join(directory,`round-${gap.round}-${name}-initial`);
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       readCaptureGapOriginals(original,Object.keys(lane.files),lane.files);
+      if(gap.interruptedReadback)verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
       if(gap.failedPeerPrompt!==undefined&&lane.role==='verifier_impact'){
         const checked=readFormalPeerQuota(original,gap.failedPeerPrompt,lane.files);
         if(checked.sessionId!==lane.sessionId||checked.inputSha256!==lane.inputs.at(-1))throw new Error('formal_capture_gap_unbound');

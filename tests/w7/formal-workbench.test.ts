@@ -3146,6 +3146,19 @@ for(const sourceChange of ['none','unchanged','moved'] as const)test('a native e
  const release=join(f.root,'release-native-review');
  if(sourceChange!=='none')executableSource=executableSource.replace(/finishReview=r=>[^;]+;/,
    'finishReview=r=>{const check=()=>{if(fs.existsSync('+JSON.stringify(release)+'))finish(r);else setTimeout(check,10);};check();};');
+ const storedThread=join(f.root,'stored-native-thread.json'),interrupted=join(f.root,'native-thread-interrupted');
+ if(sourceChange==='moved'){
+  const history=JSON.stringify(storedThread),verified=JSON.stringify(interrupted);
+  executableSource=executableSource.replace("rl.on('line',", "rl.on('close',()=>process.exit(0));rl.on('line',")
+    .replace("source:'appServer',cliVersion:","source:'appServer',ephemeral:false,cliVersion:")
+    .replace("if(m.method==='thread/start')",`if(m.method==='thread/read'){
+     const thread=JSON.parse(fs.readFileSync(${history},'utf8'));
+     if(fs.existsSync(${verified}))thread.turns[0].status='interrupted';
+     emit({id:m.id,result:{thread}});return;
+    }if(m.method==='thread/start')`)
+    .replace("current='fixture-turn-'+(++turn);",`current='fixture-turn-'+(++turn);
+     fs.writeFileSync(${history},JSON.stringify({...thread,status:{type:'notLoaded'},turns:[{id:current,status:'inProgress',items:[]}]}));`);
+ }
  await writeFile(executable,executableSource);
  const register=FormalReviews.prototype.register;
  t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
@@ -3191,6 +3204,27 @@ for(const sourceChange of ['none','unchanged','moved'] as const)test('a native e
   assert.equal(report.phase,'waiting');
   assert.equal(report.detail?.reason,'formal_candidate_no_longer_current');
   assert.deepEqual(report.stages.map((stage:{dispatched:boolean;returned:boolean})=>[stage.dispatched,stage.returned]),[[true,false]]);
+  assert.equal(report.holdsTarget,true);
+  assert.equal(report.canCheckInterruptedReview,true);
+  await f.controls.begin(f.entry.id,prepared.operation);
+  const unknown=await ended(f,prepared.operation);
+  assert.equal(unknown.phase,'waiting');
+  assert.equal(unknown.detail?.reason,'formal_original_interrupted_review_unverified');
+  assert.equal(unknown.holdsTarget,true);
+  assert.equal((await f.calls()).length,1);
+  await writeFile(interrupted,'authoritative fixture terminal');
+  await f.controls.begin(f.entry.id,prepared.operation);
+  const settled=await ended(f,prepared.operation);
+  assert.equal(settled.phase,'needs_evidence',JSON.stringify(settled.detail));
+  assert.equal(settled.result.reason,'formal_original_native_turn_interrupted');
+  assert.equal(settled.holdsTarget,false);
+  assert.equal(settled.resourcesSettled,true);
+  const directory=f.q.formalReviews().state(prepared.operation).request.directory;
+  const reads=async()=>(await readdir(directory)).filter(name=>name.startsWith('interrupted-review-read-')).sort();
+  const originals=await reads();
+  assert.equal(originals.length,2);
+  await f.controls.begin(f.entry.id,prepared.operation);
+  assert.deepEqual(await reads(),originals);
   assert.equal((await f.calls()).length,1);
   assert.equal((await peer.calls()).length,0);
   return;

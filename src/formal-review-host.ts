@@ -18,7 +18,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
 import type {FormalReviews,FormalStage} from './formal-review-store.js';
-import {verifyCaptureGap} from './formal-capture-gap.js';
+import {observeInterruptedFormalReview,verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
@@ -255,6 +255,19 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    // provider outcome still needs to be read back before advancing the round.
    if(!resources.settledOutcome(id))throw new Error('formal_original_resource_outcome_unknown');
   }
+ }
+ async settleInterruptedReview(){
+  const records=this.records(),state=records.state(this.operation),original=state.stages[0];
+  if(!state.canCheckInterruptedReview||!original||this.ownsDual())
+   throw new Error('formal_original_interrupted_review_unverified');
+  const work=await this.verifyEndedReviewWorkspace();
+  if(!work||work.lease)throw new Error('formal_original_interrupted_review_unverified');
+  const {proof,lane}=await observeInterruptedFormalReview(this.directory,original.stage,work.workspace,this.aiSelections.reviewer?.executable??this.config.codexExecutable);
+  const current=await this.verifyEndedReviewWorkspace();
+  if(canonical(current)!==canonical(work))throw new Error('formal_original_interrupted_review_unverified');
+  records.recordCaptureGap(this.operation,{round:this.round,reason:'formal_original_native_turn_interrupted',
+   lanes:[lane],unretainedStage:original.stage.key,interruptedReadback:proof,...(this.request.peerMode?{peerMode:this.request.peerMode}:{})});
+  return this.finishCaptureGap();
  }
  async finishCaptureGap(){
   const state=this.records().state(this.operation),gap=state.captureGap;
