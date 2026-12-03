@@ -7,7 +7,7 @@ import {kimiOriginalProviderFailure} from './additional-cli.js';
 import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
-import {capturedExternalExecutable} from './external-executable.js';
+import {capturedExternalExecutable,selectExternalExecutable,type ExternalExecutable} from './external-executable.js';
 import {codexCyberPolicyRefusal} from './repair-native.js';
 import {agyCommandPermission} from './agy-permissions.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
@@ -165,11 +165,20 @@ export function proveRefusedFormalReview(directory:string,stage:FormalStage,work
   return checkEndedFormalReview(directory,stage,workspace,executable,true).lane;
 }
 
+function sameReadbackExecutablePath(original:ExternalExecutable,reader:ExternalExecutable){
+  return capturedExternalExecutable(reader,original.configuredPath)&&
+    reader.entrypoint===original.entrypoint&&reader.realpath===original.realpath;
+}
+
 export async function observeInterruptedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string){
   const {binding,launch,lane}=checkEndedFormalReview(directory,stage,workspace,executable);
+  // The installation may have updated in place after the original process
+  // ended. The new process can look up the original thread, never prompt it.
+  const selected=selectExternalExecutable(launch.command);
+  if(!sameReadbackExecutablePath(launch.executableSelection,selected))throw interruptedUnverified();
   const name='interrupted-review-read-'+randomUUID(),location=join(directory,name);
   await newStage(location);
-  const reader=new LiveProcess(location,launch.command,lookupArgs,workspace,process.env,undefined,launch.executableSelection);
+  const reader=new LiveProcess(location,launch.command,lookupArgs,workspace,process.env,undefined,selected);
   try{
     await reader.request('initialize',lookupInitialize,12000);
     reader.send({method:'initialized',params:{}});
@@ -291,7 +300,7 @@ function verifyInterruptedReview(directory:string,original:string,lane:Lane,proo
      lane.sessionId!==binding.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||
      canonical(sent)!==canonical(expected)||response.length!==1||readLaunch.command!==launch.command||
      readLaunch.cwd!==launch.cwd||canonical(readLaunch.args)!==canonical(launch.args)||
-     canonical(readLaunch.executableSelection)!==canonical(launch.executableSelection)||thread?.id!==binding.threadId||
+     !sameReadbackExecutablePath(launch.executableSelection,readLaunch.executableSelection)||thread?.id!==binding.threadId||
      thread.sessionId!==binding.sessionId||thread.cwd!==binding.workspace||thread.ephemeral!==false||
      !['notLoaded','idle'].includes(thread.status?.type)||thread.turns.length!==1||turn?.id!==binding.turnIds[0]||
      turn.status!=='interrupted'||!Array.isArray(turn.items)||turn.items.some((item:any)=>

@@ -3222,7 +3222,7 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
-for(const sourceChange of ['none','unchanged','moved','stopped','stopped-terminal','reader-active','owner-renewed','owner-removed','refused','peer-timeout'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+for(const sourceChange of ['none','unchanged','moved','stopped','stopped-terminal','stopped-cli-updated','reader-active','owner-renewed','owner-removed','refused','peer-timeout'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
  const ownerScenario=sourceChange==='owner-renewed'||sourceChange==='owner-removed',ownerObservationAgeMs=ownerScenario?4500:undefined;
  const {f,peer}=await dualPrograms(t,'pass',executor,undefined,false,'normal',ownerObservationAgeMs);
@@ -3247,7 +3247,7 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
  else if(sourceChange!=='none')executableSource=executableSource.replace(/finishReview=r=>[^;]+;/,
    'finishReview=r=>{const check=()=>{if(fs.existsSync('+JSON.stringify(release)+'))finish(r);else setTimeout(check,10);};check();};');
  const storedThread=join(f.root,'stored-native-thread.json'),interrupted=join(f.root,'native-thread-interrupted');
- const stoppedScenario=sourceChange==='stopped'||sourceChange==='stopped-terminal'||sourceChange==='reader-active';
+ const stoppedScenario=sourceChange==='stopped'||sourceChange==='stopped-terminal'||sourceChange==='stopped-cli-updated'||sourceChange==='reader-active';
  const interruptedScenario=sourceChange==='moved'||stoppedScenario||sourceChange==='peer-timeout';
  const readerRelease=join(f.root,'release-reader-child'),readerChild=join(f.root,'reader-child.pid');
  if(sourceChange==='reader-active')t.after(()=>writeFile(readerRelease,'release').catch(()=>{}));
@@ -3429,6 +3429,8 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
    await writeFile(readerRelease,'release');
    await waitFor(async()=>ownedProcessGroupEnded(pid));
   }else await writeFile(interrupted,'authoritative fixture terminal');
+  if(sourceChange==='stopped-cli-updated')
+   await writeFile(executable,(await readFile(executable,'utf8'))+'\n// Updated installation at the same path.\n');
   await f.controls.begin(f.entry.id,prepared.operation);
   const settled=await ended(f,prepared.operation);
   assert.equal(settled.phase,'needs_evidence',JSON.stringify(settled.detail));
@@ -3440,6 +3442,14 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
   const reads=async()=>(await readdir(directory)).filter(name=>name.startsWith('interrupted-review-read-')).sort();
   const originals=await reads();
   assert.equal(originals.length,2);
+  if(sourceChange==='stopped-cli-updated'){
+   const capture=join(directory,'round-1-correctness-initial');
+   const original=JSON.parse(await readFile(join(capture,'launch.json'),'utf8'));
+   const reader=JSON.parse(await readFile(join(directory,settled.result.captureGap.interruptedReadback.name,'launch.json'),'utf8'));
+   assert.equal(reader.command,original.command);
+   assert.equal(reader.executableSelection.realpath,original.executableSelection.realpath);
+   assert.notEqual(reader.executableSelection.sha256,original.executableSelection.sha256);
+  }
   await f.controls.begin(f.entry.id,prepared.operation);
   assert.deepEqual(await reads(),originals);
   assert.equal((await f.calls()).length,originalInputs);
