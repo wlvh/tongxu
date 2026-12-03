@@ -78,29 +78,36 @@ export async function inspectAIProvider(tool:AIProgram,path:string,directory:str
       const identity=native.status==='fulfilled'?native.value:legacy.status==='fulfilled'?legacy.value:undefined;
       if(!identity)throw new Error('ai_probe_unavailable');
       result.version=identity.version;save(join(directory,'executable.json'),identity);
-      const metadata=(identity.capabilities as any).initialization;
+      const catalog=(probe:typeof native)=>{
+        try{
+          if(probe.status==='rejected')throw probe.reason;
+          const metadata='initialization' in probe.value.capabilities?probe.value.capabilities.initialization:undefined;
+          const models=parseAIModels('claude',metadata?.models);
+          return {metadata,models,problem:null};
+        }catch(error){return {problem:error instanceof Error?error.message:'ai_model_catalog_invalid'};}
+      };
+      const nativeCatalog=catalog(native),legacyCatalog=catalog(legacy);
+      const primary=nativeCatalog.models?nativeCatalog:legacyCatalog;
+      if(!primary.models)throw new Error(primary.problem??'ai_model_catalog_invalid');
       const account=await observeClaudeAccount(identity.realpath,directory).catch(()=>null);
       if(account)save(join(directory,'auth-route.json'),account);
       result.authentication=confirmedNativeClaudeSubscription(account)&&!hasClaudeBillingOverride()?'subscription':
         account?.loggedIn?'existing_account':account?.loggedIn===false?'not_logged_in':'unknown';
-      result.models=parseAIModels('claude',metadata.models);
-      if(native.status==='fulfilled'&&legacy.status==='fulfilled'&&'initialization' in legacy.value.capabilities){
-        const legacyMetadata=legacy.value.capabilities.initialization;
-        if(legacyMetadata)result.legacyModels=parseAIModels('claude',legacyMetadata.models);
-      }
-      save(join(directory,'catalog-metadata.json'),{reportedVersion:metadata.reportedVersion,rawResponseSha256:metadata.rawResponseSha256,models:metadata.models,userMessagesSent:0});
-      if(native.status==='rejected'||legacy.status==='rejected'){
-        const reason=(probe:typeof native)=>probe.status==='rejected'&&probe.reason instanceof Error?probe.reason.message:null;
-        save(join(directory,'profile-problems.json'),{native:reason(native),legacy:reason(legacy)});
-      }
+      result.models=primary.models;
+      if(nativeCatalog.models&&legacyCatalog.models)result.legacyModels=legacyCatalog.models;
+      save(join(directory,'catalog-metadata.json'),{reportedVersion:primary.metadata?.reportedVersion,
+        rawResponseSha256:primary.metadata?.rawResponseSha256,models:primary.metadata?.models,userMessagesSent:0});
+      if(nativeCatalog.problem||legacyCatalog.problem)
+        save(join(directory,'profile-problems.json'),{native:nativeCatalog.problem,legacy:legacyCatalog.problem});
       const subscription=result.authentication==='subscription';
-      const bounded=legacy.status==='fulfilled'&&subscription&&(result.legacyModels??result.models).length>0;
-      const nativeProject=native.status==='fulfilled';
+      const bounded=subscription&&!!legacyCatalog.models?.length;
+      const nativeProject=!!nativeCatalog.models?.length;
       result.capabilities={readonlyMessages:bounded,scopedTools:false,nativeProject,ownedControl:false,controlledReports:false,
         impactReports:bounded,receptionReports:subscription&&(bounded||nativeProject)};
     }
-    result.available=result.models.length>0&&['subscription','existing_account'].includes(result.authentication);
-    result.reason=result.available?null:result.models.length?'ai_account_not_confirmed':'ai_model_catalog_empty';
+    const modelsAvailable=!!(result.models.length||result.legacyModels?.length);
+    result.available=modelsAvailable&&['subscription','existing_account'].includes(result.authentication);
+    result.reason=result.available?null:modelsAvailable?'ai_account_not_confirmed':'ai_model_catalog_empty';
   }catch(e){result.reason=e instanceof Error&&/^[a-z0-9_]+$/.test(e.message)?e.message:'ai_probe_unavailable';}
   finally{await rpc?.close();}
   save(join(directory,'catalog.json'),result);return result;

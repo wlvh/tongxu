@@ -72,6 +72,35 @@ else{
   assert.equal(inputs[0].input.type,'control_request');
   assert.ok(!inputs[0].args.includes('--tools'));
 });
+for(const scenario of ['empty-native','invalid-legacy'] as const)test('Claude catalogue preserves the healthy execution profile: '+scenario,async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-claude-profile-catalog-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const exe=join(root,'claude'),nativeHealthy=scenario==='invalid-legacy';
+  const help='--safe-mode --setting-sources --tools --permission-mode --strict-mcp-config --mcp-config --no-chrome --no-session-persistence --disable-slash-commands --output-format --verbose --system-prompt --input-format --replay-user-messages --session-id --json-schema';
+  await writeFile(exe,`#!${process.execPath}
+import fs from 'node:fs';
+const args=process.argv.slice(2), legacy=args.includes('--safe-mode');
+if(args[0]==='--version')console.log('2.1.331 (Claude Code)');
+else if(args[0]==='--help')console.log(${JSON.stringify(help)});
+else if(args[0]==='auth')console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));
+else{
+  const input=JSON.parse(fs.readFileSync(0,'utf8'));
+  if(input.type!=='control_request'||input.request.subtype!=='initialize')process.exit(1);
+  const model=legacy?${JSON.stringify(nativeHealthy?[{value:'invalid model'}]:[{value:'legacy-model'}])}:
+    ${JSON.stringify(nativeHealthy?[{value:'native-model'}]:[])};
+  console.log(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:input.request_id,
+    pending_permission_requests:[],pending_user_dialog_requests:[],response:{session_state:'idle',claude_code_version:'2.1.331',
+    current_permission_mode:legacy?'dontAsk':'default',commands:[],fast_mode_state:'off',models:model}}}));
+}
+`,{mode:0o700});
+  const result=await inspectAIProvider('claude',exe,join(root,'observation'));
+  assert.equal(result.available,true,JSON.stringify(result));
+  assert.equal(result.capabilities.nativeProject,nativeHealthy);
+  assert.equal(result.capabilities.readonlyMessages,!nativeHealthy);
+  assert.equal(result.capabilities.receptionReports,true);
+  const role=nativeHealthy?'implementer':'issue_owner';
+  assert.deepEqual(modelsForAIRole(result,role).map(model=>model.id),[nativeHealthy?'native-model':'legacy-model']);
+});
 test('Claude model choices stay with the runtime that observed them',()=>{
   const row=(id:string,supportedEffortLevels:string[])=>({value:id,supportedEffortLevels});
   const provider={
