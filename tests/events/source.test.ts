@@ -42,6 +42,13 @@ test('one absent opening GET is retried with both originals retained, while a se
  assert.equal((await f.get()).prReads,3);
  const originals=await Promise.all((await readdir(recovered)).map(path=>readFile(join(recovered,path,'stderr.txt'),'utf8')));
  assert.deepEqual(originals.filter(Boolean),['Explicit fixture transport EOF']);
+ const openingAttempts=(await Promise.all((await readdir(recovered)).map(async path=>{
+   const dir=join(recovered,path),request=JSON.parse(await readFile(join(dir,'request.json'),'utf8'));
+   const exit=JSON.parse(await readFile(join(dir,'exit.json'),'utf8'));
+   return {endpoint:request.endpoint,startedAt:Date.parse(request.preparedAt),finishedAt:Date.parse(exit.finishedAt)};
+ }))).filter(request=>request.endpoint==='repos/fixture/events/pulls/1').sort((a,b)=>a.startedAt-b.startedAt);
+ assert.equal(openingAttempts.length,3);
+ assert.ok(openingAttempts[1]!.startedAt-openingAttempts[0]!.finishedAt>=950);
  await f.change({mode:'missing-response',prReads:0});
  const failed=await readEventSource(f.profile,1,join(f.root,'repeated-eof'));
  assert.equal(failed.result.complete,false);

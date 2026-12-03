@@ -1,5 +1,6 @@
 import { PublicationHttp,ordinaryFile } from './publication-http.js';
 import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import { canonical } from './comparison.js';
 import { privateDirectory,hash } from './snapshot.js';
 import { shaPattern,validBranchRef } from './contract.js';
@@ -94,8 +95,9 @@ export async function readEventSource(profile:EventProfile,pr:number,directory:s
     const readInitial=()=>get(initial,'pr',endpoint);
     // An empty or malformed transport reply supplies no candidate. Retry only
     // the opening GET, before accepting any page of the compound observation.
-    const first=decode(await readInitial().catch(error=>{
+    const first=decode(await readInitial().catch(async error=>{
       if(!(error instanceof Error)||error.message!=='publication_http_response_unknown')throw error;
+      await delay(1000);
       return readInitial();
     }));
     if(first.number!==pr||first.base?.repo?.id!==p.repositoryId||first.base.repo.full_name?.toLowerCase()!==p.repository.toLowerCase()||!shaPattern.test(first.head?.sha??'')||!validBranchRef(first.base?.ref))throw new Error('event_initial_candidate_invalid');
