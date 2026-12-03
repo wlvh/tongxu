@@ -3206,6 +3206,11 @@ for(const permission of [null,'string','same-numeric-id'])test('Antigravity comp
  const stage=stateForAgy.stages.find((row:{stage:{role:string}})=>row.stage.role==='verifier_impact')!.stage;
  const prompts=(await readFile(join(stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
    .filter(frame=>frame.method==='session/prompt');
+ const checkout=JSON.parse(prompts[0].params.prompt[0].text).workspace;
+ const {B,H}=stateForAgy.request.candidate;
+ assert.equal(await git(checkout,['cat-file','-t',B]),'commit');
+ assert.equal(await git(checkout,['merge-base',B,H]),await git(f.entry.objects,['merge-base',B,H]));
+ assert.equal(await git(checkout,['rev-list','--count',B+'..'+H]),await git(f.entry.objects,['rev-list','--count',B+'..'+H]));
  assert.ok(prompts[1].params.prompt[0].text.includes(originalReport.report));
  assert.notEqual(impact[0].sessionId,report.stages[0].sessionId);
  const state=f.q.formalReviews().state(prepared.operation);

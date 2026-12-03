@@ -193,7 +193,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         if(name!=='impact-initial'||await exists(stage.directory))throw new Error('formal_original_impact_context_not_owned');
         await host.refresh(stage);
         if(nativePeer){
-          if(!await exists(peerWorkspace))await prepareNativeProjectCheckout(peerWorkspace,host.request.project.objects,candidate.H);
+          if(!await exists(peerWorkspace))await prepareNativeProjectCheckout(peerWorkspace,host.request.project.objects,candidate.H,candidate.B);
           await workspaceCurrent();
         }
         codexPeer=host.dual.codexPeer=await BoundedCodexSession.start({
@@ -228,7 +228,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       if(name!=='impact-initial'||await exists(stage.directory))throw new Error('formal_original_impact_context_not_owned');
       await host.refresh(stage);
       if(nativePeer){
-        if(!await exists(peerWorkspace))await prepareNativeProjectCheckout(peerWorkspace,host.request.project.objects,candidate.H);
+        if(!await exists(peerWorkspace))await prepareNativeProjectCheckout(peerWorkspace,host.request.project.objects,candidate.H,candidate.B);
         await workspaceCurrent();
         await host.refresh(stage);
       }
