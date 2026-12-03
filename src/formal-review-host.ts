@@ -131,7 +131,35 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(workspace?.lease)await releaseWorkspace(workspace.workspace,workspace.lease,'ended_formal_review_replaced',true);
   return this.records().replaceEndedDual(this.operation,this.round,stages.map(s=>s.stage.key),ended,workspace,this.observations);
  }
- private async sources(){const authority=this.q.authority(),{profile}=authority.configuration(),refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();for(const grant of Object.values(this.request.authorization))for(const ref of authority.sourceRequests(grant))refs.set(ref.proposalSha256,ref);const root=join(this.directory,'authority-'+randomUUID());await mkdir(root,{recursive:true,mode:0o700});this.observations=[];for(const ref of refs.values())this.observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,ref.proposalSha256)));}
+ private observingOwner?:Promise<void>;
+ ownerObservationInterval(){
+  return Math.floor(this.q.authority().configuration().profile.maxObservationAgeMs/2);
+ }
+ async renewOwnerSources(interval:number){
+  if(!this.observations.length||this.observations.every(o=>Date.now()-Date.parse(o.readAt)<interval))return;
+  await this.sources();
+ }
+ private sources(){
+  return this.observingOwner??=this.readOwnerSources().finally(()=>{this.observingOwner=undefined;});
+ }
+ private async readOwnerSources(){
+  const authority=this.q.authority(),{profile}=authority.configuration(),refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
+  for(const grant of Object.values(this.request.authorization))for(const ref of authority.sourceRequests(grant))refs.set(ref.proposalSha256,ref);
+  const root=join(this.directory,'authority-'+randomUUID());
+  try{
+   await mkdir(root,{recursive:true,mode:0o700});
+   const readings=await Promise.allSettled([...refs.values()].map(ref=>
+     readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,ref.proposalSha256))));
+   // The watchdog sees one complete snapshot even while reads are in flight.
+   this.observations=readings.map(reading=>{
+    if(reading.status==='rejected')throw reading.reason;
+    return reading.value;
+   });
+  }catch(error){
+   this.observations=[];
+   throw error;
+  }
+ }
  async refresh(stage?:FormalStage){
   this.accepting();if(this.records().state(this.operation).stopped)throw new Error('formal_stopped');await this.live();this.records().check(this.operation);if(hash(await regular(this.request.configRef.path))!==this.request.configRef.sha256||canonical(JSON.parse((await regular(this.request.configRef.path)).toString()))!==canonical(this.config))throw new Error('formal_original_executor_config_changed');
   const billing=this.config.billing,age=Date.now()-Date.parse(billing?.observedAt);if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(age)||age < -60000||age>86400000||hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('formal_billing_boundary_unavailable');

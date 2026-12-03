@@ -20,7 +20,7 @@ import type {ScopeBody} from '../../src/authority-contract.js';
 
 export async function formalFixture(t:test.TestContext,mode='pass',withLedger=false,divergentBase=false,
   project?:{workspace:string;H:string;B:string;issue:{number:number;body:string;url:string};target?:string;pr?:number;repository?:string;
-    scope?:{id:string;version:string;source:string};scopeBody?:ScopeBody;mirror?:QueueStore},ledgerMode='normal'){
+    scope?:{id:string;version:string;source:string};scopeBody?:ScopeBody;mirror?:QueueStore},ledgerMode='normal',ownerObservationAgeMs?:number){
  // Join both controller instances before fixture storage and executables are removed.
  let drain=async()=>{};
  t.after(()=>drain());
@@ -47,7 +47,7 @@ export async function formalFixture(t:test.TestContext,mode='pass',withLedger=fa
    ...(scope?{scopeId:scope.id,scopeVersion:scope.version,scopeSource:scope.source}:{}),mirror:project?.mirror}),item=imported.item;
  // The original fixture's logical item changes with candidate H. Bind the
  // authority helper to this current actual fixture packet.
- const ledger=withLedger?await ledgerFixture(t,ledgerMode,true):null;ledgerRoot=ledger?.root;if(ledger){const db=new DatabaseSync(join(ledger.root,'original-fixture.sqlite'));db.prepare('UPDATE capacity SET n=2').run();db.close();}const owner=await messageAuthority({...f,item},false,false,project?.scopeBody);if(ledger)f.q.resources().configure(Buffer.from(canonical(ledger.profile)));owner.a.enableGovernedReceiver();owner.a.enableFormalReviewResources();
+ const ledger=withLedger?await ledgerFixture(t,ledgerMode,true):null;ledgerRoot=ledger?.root;if(ledger){const db=new DatabaseSync(join(ledger.root,'original-fixture.sqlite'));db.prepare('UPDATE capacity SET n=2').run();db.close();}const owner=await messageAuthority({...f,item},false,false,project?.scopeBody,ownerObservationAgeMs);if(ledger)f.q.resources().configure(Buffer.from(canonical(ledger.profile)));owner.a.enableGovernedReceiver();owner.a.enableFormalReviewResources();
  const grant=await owner.adopt({kind:'delegate',adoption:owner.scope.sha,roles:['background'],targets:[project?.target??'fixture'],actions:['receive','implement','test'],paths:['sample.js','test.mjs','AGENTS.md','SOP.md'],resourceRefs:ledger?[ledger.profile.resources[0]!.ref]:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
  let code=await readFile(n.config.codexExecutable,'utf8');
  code=code.replace("repairing=text.startsWith('The host has now explicitly');","repairing=text.startsWith('The host has now explicitly')||text.startsWith('The HOST now explicitly');");

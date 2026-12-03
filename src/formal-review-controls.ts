@@ -1127,18 +1127,25 @@ export class FormalReviewControls{
   const run=this.execute(id,operation);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
   return {...this.public(state),controllerActive:true};
  }
- private async whileCheckingSource<T>(q:QueueStore,source:Source,run:()=>Promise<T>):Promise<T>{
+ private async whileCheckingSource<T>(host:QueueFormalRoundHost,source:Source,run:()=>Promise<T>):Promise<T>{
   if(this.readOriginal!==readSource)return run();
-  const {pr}=q.formalDeliveryAnchor(source.item);
-  const interval=Math.floor(q.events().configurationFor(pr).pollIntervalMs/2);
+  const {pr}=host.q.formalDeliveryAnchor(source.item);
+  const sourceInterval=Math.floor(host.q.events().configurationFor(pr).pollIntervalMs/2);
+  const ownerInterval=host.ownerObservationInterval();
+  const interval=Math.min(sourceInterval,ownerInterval);
+  let nextSourceCheck=performance.now()+sourceInterval;
   let timer:ReturnType<typeof setTimeout>|undefined,active:Promise<void>|undefined,finished=false;
   const schedule=()=>{
    if(finished)return;
    timer=setTimeout(()=>{
     // The existing watchdog consumes the recorded source state. A failed
     // check never extends freshness, and a changed PR stops the original turn.
-    active=sourceTick(source.store,false,{items:[source.item],prs:[pr]})
-      .then(()=>{},()=>{}).finally(schedule);
+    const reads=[host.renewOwnerSources(ownerInterval)];
+    if(sourceInterval<=ownerInterval||performance.now()>=nextSourceCheck){
+     nextSourceCheck=performance.now()+sourceInterval;
+     reads.push(sourceTick(source.store,false,{items:[source.item],prs:[pr]}).then(()=>{}));
+    }
+    active=Promise.allSettled(reads).then(()=>{}).finally(schedule);
    },interval);
    timer.unref();
   };
@@ -1333,7 +1340,7 @@ export class FormalReviewControls{
     if(closed)return closed;
     try{
      const currentHost=host;
-     return await this.whileCheckingSource(q,source,async()=>{
+     return await this.whileCheckingSource(currentHost,source,async()=>{
       if(state.request.historicalWorkRevalidation&&!state.request.historicalWorkTestSource&&!await currentHost.revalidateHistoricalWork())
         return currentHost.finish({status:'needs_evidence',candidate:state.request.candidate,reason:'formal_fixed_project_work_tests_failed'});
       return state.request.workflowReview?runDualFormalReviewRound(currentHost,state.request.workflowReview,this.readWorkInbox):runFormalReviewRound(currentHost);

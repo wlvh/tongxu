@@ -272,8 +272,8 @@ test('dual verification can answer every finding from two valid reports',()=>{
  assert.throws(()=>validateFormalVerification({...result,assessments:assessments.slice(0,20)},batch),/formal_complete_batch_verification_required/);
 });
 
-async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4],withLedger=false,ledgerMode='normal'){
- const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':mode==='refuted'?'refuted':'pass',mode==='replace-ended'||withLedger,false,project,mode==='replace-ended'?'timeout-first-capabilities':ledgerMode);
+async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4],withLedger=false,ledgerMode='normal',ownerObservationAgeMs?:number){
+ const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':mode==='refuted'?'refuted':'pass',mode==='replace-ended'||withLedger,false,project,mode==='replace-ended'?'timeout-first-capabilities':ledgerMode,ownerObservationAgeMs);
  const peer=await additionalFixture(t,'kimi',mode==='late-peer'?'after-terminal-text':
   ['late-close','fix-late-close','fix-archived-failure'].includes(mode)?'text-during-close':'complete');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -3131,9 +3131,10 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
-for(const sourceChange of ['none','unchanged','moved','stopped','reader-active'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+for(const sourceChange of ['none','unchanged','moved','stopped','reader-active','owner-renewed','owner-removed'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
- const {f,peer}=await dualPrograms(t,'pass',executor);
+ const ownerScenario=sourceChange==='owner-renewed'||sourceChange==='owner-removed',ownerObservationAgeMs=ownerScenario?4500:undefined;
+ const {f,peer}=await dualPrograms(t,'pass',executor,undefined,false,'normal',ownerObservationAgeMs);
  const {snapshot,executable}=await emergencyReviewSettings(f);
  const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],
    targets:[],actions:['implement','test'],paths:[],projectFiles:true,resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
@@ -3208,6 +3209,17 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active']
  }
  if(stoppedScenario){
   assert.equal((await f.controls.stop(f.entry.id,prepared.operation)).stopped,true);
+ }else if(sourceChange==='owner-renewed'){
+  await new Promise(resolve=>setTimeout(resolve,ownerObservationAgeMs!+600));
+  const interim=await f.controls.report(f.entry.id,prepared.operation);
+  assert.equal(interim.controllerActive,true,JSON.stringify(interim.detail));
+  assert.equal((await f.calls()).length,1);
+  await writeFile(release,'allow original result after authority renewal');
+ }else if(sourceChange==='owner-removed'){
+  const records=structuredClone(f.owner.records),[source]=f.owner.a.sourceRequests(f.entry.authorization.receive);
+  delete records[source!.commentId];
+  await writeFile(f.owner.sourcePath+'.next',JSON.stringify(records));
+  await rename(f.owner.sourcePath+'.next',f.owner.sourcePath);
  }else if(remote){
   // A change between the two PR GETs can end the source check as incomplete.
   const boundary=sourceChange==='moved'?'lastFinishedAt':'lastGoodAt';
@@ -3217,6 +3229,15 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active']
   if(sourceChange==='unchanged')await writeFile(release,'allow original result');
  }
  const report=await ended(f,prepared.operation);
+ if(sourceChange==='owner-removed'){
+  assert.equal(report.phase,'waiting');
+  assert.equal(report.detail?.reason,'fresh_exact_owner_source_required');
+  assert.equal(report.canCheckInterruptedReview,true);
+  assert.equal(report.holdsTarget,true);
+  assert.equal((await f.calls()).length,1);
+  assert.equal((await peer.calls()).length,0);
+  return;
+ }
  if(interruptedScenario){
   assert.equal(report.phase,'waiting');
   assert.equal(report.detail?.reason,stoppedScenario?'formal_original_execution_stopped_or_unknown':'formal_candidate_no_longer_current');
