@@ -3145,6 +3145,51 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
+test('Antigravity completes a Google formal second seat and exchanges in its original checkout',async t=>{
+ const {f,peer}=await dualPrograms(t,'pass');
+ const model='gemini-4-neon',repository=f.live.candidate.repository;
+ const original=await readFile(peer.binary,'utf8');
+ const marker="envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))";
+ assert.ok(original.includes(marker));
+ await writeFile(peer.binary,original.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
+   .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
+   .replace('result={sessionId:session,configOptions:options()', 'result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()')
+   .replace(marker,"context=JSON.parse(input),envelope=context.taskAndEvidence")
+   .replace("if(m.method==='session/prompt'){","if(m.method==='session/prompt'){if(!fs.existsSync('.git')||!fs.existsSync('AGENTS.md'))throw Error('fixture_checkout_missing');"));
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:repository}},roles:{
+   formal_peer:{tool:'agy',executable:peer.binary,model,effort:'max',resolvedModel:null,settingsRevision:0,
+     role:'formal_peer',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+   undefined,undefined,()=>snapshot);
+ const [preview]=await f.controls.state();
+ assert.ok(preview&&'nextFormalPeer' in preview&&preview.nextFormalPeer?.company==='Google');
+ snapshot.roles.formal_peer!.model='claude-opus-5-5';
+ await assert.rejects(f.controls.prepare(f.entry.id,'wrong-model-company'),/formal_peer_selection_invalid/);
+ snapshot.roles.formal_peer!.model=model;
+ const prepared=await f.controls.prepare(f.entry.id,'formal-google-original');
+ await f.controls.begin(f.entry.id,prepared.operation);
+ const report=await ended(f,prepared.operation);
+ assert.equal(report.phase,'pass',JSON.stringify(report.detail));
+ assert.equal(report.formalPeerCompany,'Google');
+ assert.equal(report.formalPeer,undefined);
+ assert.deepEqual(Object.keys(report.result.originalClosure).sort(),['google','openai']);
+ const impact=report.stages.filter((stage:{role:string})=>stage.role==='verifier_impact');
+ assert.deepEqual(impact.map((stage:{company:string})=>stage.company),['Google','Google']);
+ assert.equal(impact[0].sessionId,impact[1].sessionId);
+ const calls=await peer.calls();
+ assert.equal(calls.length,2);
+ const stateForAgy=f.q.formalReviews().state(prepared.operation);
+ const originalReport=report.fullStages.find(stage=>stage.key.endsWith('/correctness-initial'))!.result;
+ const stage=stateForAgy.stages.find((row:{stage:{role:string}})=>row.stage.role==='verifier_impact')!.stage;
+ const prompts=(await readFile(join(stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
+   .filter(frame=>frame.method==='session/prompt');
+ assert.ok(prompts[1].params.prompt[0].text.includes(originalReport.report));
+ assert.notEqual(impact[0].sessionId,report.stages[0].sessionId);
+ const state=f.q.formalReviews().state(prepared.operation);
+ assert.deepEqual(f.q.formalDeliveryReview(f.item,state.packet,'fixture')!.reports.reviews.map(review=>review.company),['OpenAI','Google']);
+});
+
 async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture>>){
  const executable=f.n.config.codexExecutable,model='gpt-6.2-sol';
  await writeFile(executable,(await readFile(executable,'utf8')).replaceAll('fixture-astra',model));

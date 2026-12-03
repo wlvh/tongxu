@@ -26,6 +26,27 @@ export function readConfigJson(b:Buffer):any{
 }
 const read=async(p:string)=>{const b=await readFile(p);if(b.length>1024*1024)throw Error('external_cli_configuration_limit');return b;};
 const overrides=['OPENAI_API_KEY','CODEX_API_KEY','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_APPLICATION_CREDENTIALS','GOOGLE_CLOUD_PROJECT','GOOGLE_CLOUD_LOCATION','GOOGLE_GENAI_USE_VERTEXAI','GOOGLE_GEMINI_BASE_URL','KIMI_MODEL_NAME','KIMI_CODE_BASE_URL','KIMI_CODE_OAUTH_HOST','KIMI_OAUTH_HOST','KIMI_CODE_CUSTOM_HEADERS','OPENCODE_API_KEY'];
+export const googleAntigravityModel=(id:unknown):id is string=>typeof id==='string'&&/^gemini-[0-9]+(?:\.[0-9]+)?-[a-z0-9-]+$/.test(id);
+export const personalAntigravityTier=(session:any)=>{
+  const id=session?._meta?.antigravity?.tier?.id;
+  return typeof id==='string'&&/^g1-(?:pro|ultra)(?:-[a-z0-9]+)*-tier$/.test(id)?id:null;
+};
+function agyConfiguration(workspace:string){
+  const base=join(homedir(),'.gemini'),settings=[join(base,'antigravity-cli','settings.json'),join(workspace,'.gemini','settings.json')];
+  if([...overrides,'CLOUDSDK_CORE_PROJECT','GOOGLE_CLOUD_PROJECT_ID','GOOGLE_GEMINI_BASE_URL','GEMINI_AUTH_TOKEN']
+     .some(key=>Boolean(process.env[key])))throw Error('agy_billing_route_unverified');
+  const observed=settings.map(path=>{
+    if(!existsSync(path))return null;
+    const bytes=readFileSync(path);
+    if(bytes.length>1024*1024)throw Error('external_cli_configuration_limit');
+    const parsed=readConfigJson(bytes);
+    if(parsed?.useG1Credits!==undefined&&parsed.useG1Credits!==false||parsed?.gcp!=null||
+       parsed?.security?.auth?.selectedType!==undefined&&parsed.security.auth.selectedType!=='oauth-personal')
+       throw Error('agy_billing_route_unverified');
+    return hash(bytes);
+  });
+  return hash(canonical(observed));
+}
 export type ExtraProfile={tool:AdditionalProgram;args:string[];env:Record<string,string>;files:Record<string,string>;configurationSha256:string;auth:'subscription'|'existing_account';allowedModelPrefixes:string[]};
 const kimiData='kimi-home',kimiDataConfig=kimiData+'/config.toml';
 const kimiModelFields=['provider','model','max_context_size','capabilities','display_name','support_efforts','default_effort'];
@@ -67,6 +88,7 @@ export async function retainKimiDataConfig(directory:string,profile:ExtraProfile
 export const extraProfileArgs=(tool:AdditionalProgram,directory:string)=>tool==='gemini'?['--acp','--admin-policy',join(directory,'deny-tools.toml'),'--extensions']:tool==='opencode'?['--pure','acp']:['acp'];
 export const extraInitializeParams=()=>({protocolVersion:1,clientInfo:{name:'tongxu-readonly',version:'0.1.0'},clientCapabilities:{fs:{readTextFile:true,writeTextFile:true},terminal:true}});
 export function extraProfileFiles(tool:AdditionalProgram,directory:string,system:string):Record<string,string>{
+  if(tool==='agy')throw Error('agy_native_project_required');
   if(tool==='kimi')return {'workspace/.kimi-code/agents/agent.md':'---\nname: agent\noverride: true\ndescription: Tongxu supplied-material reader\ntools: []\nsubagents: []\n---\n'+system+'\n'};
   if(tool==='gemini')return {'system.md':system,'deny-tools.toml':'[[rule]]\ntoolName = "*"\ndecision = "deny"\npriority = 999\n','gemini-system.json':JSON.stringify({security:{auth:{selectedType:'oauth-personal'}},admin:{mcp:{enabled:false},extensions:{enabled:false},skills:{enabled:false}},hooksConfig:{enabled:false},skills:{enabled:false},tools:{core:[],discoveryCommand:'',callCommand:''},context:{fileName:'TONGXU_NO_IMPORTED_CONTEXT.md'},telemetry:{enabled:false},general:{enableAutoUpdate:false},policyPaths:[join(directory,'deny-tools.toml')]})};
   return {'opencode.json':JSON.stringify({$schema:'https://opencode.ai/config.json',plugin:[],mcp:{},instructions:[],permission:{'*':'deny'},default_agent:'tongxu',agent:{tongxu:{description:'Tongxu supplied-material reader',mode:'primary',prompt:system,tools:{'*':false},permission:{'*':'deny'}}}})};
@@ -103,6 +125,9 @@ export async function prepareExtraProfile(tool:AdditionalProgram,directory:strin
       }
     }
     if(!nativeWorkspace)Object.assign(env,{KIMI_CODE_NO_AUTO_UPDATE:'1',KIMI_DISABLE_TELEMETRY:'1',KIMI_DISABLE_CRON:'1',KIMI_CODE_BACKGROUND_KEEP_ALIVE_ON_EXIT:'0',KIMI_CODE_BACKGROUND_PRINT_BACKGROUND_MODE:'exit'});
+  }else if(tool==='agy'){
+    if(!nativeWorkspace)throw Error('agy_native_project_required');
+    if(!fixture)configurationSha256=agyConfiguration(nativeWorkspace);
   }else if(tool==='gemini'){
     auth='existing_account';
     if(!fixture){const raw=await read(join(homedir(),'.gemini/settings.json'));const config=readConfigJson(raw);if(config.security?.auth?.selectedType!=='oauth-personal'||!await present(join(homedir(),'.gemini/oauth_creds.json')))throw Error('ai_subscription_not_confirmed');configurationSha256=hash(raw);}
@@ -136,9 +161,10 @@ export class ExtraCliSession{
     const cwd=nativeWorkspace??join(directory,'workspace');
     try{
       self.system=system;self.profile=await prepareExtraProfile(tool,directory,system,fixture,nativeWorkspace);save(join(directory,'profile.json'),self.profile);
-      const selected=selectExternalExecutable(executable),version=await exec(selected.realpath,['--version'],{timeout:10000,maxBuffer:16384,cwd,env:{...process.env,...self.profile.env}}),help=await exec(selected.realpath,['--help'],{timeout:10000,maxBuffer:65536,cwd,env:{...process.env,...self.profile.env}});
-      if(!version.stdout.trim()||tool==='kimi'&&!fixture&&!/^\s+provider\s+/m.test(help.stdout)||!help.stdout.includes('acp')||!nativeWorkspace&&(tool==='gemini'&&!help.stdout.includes('--admin-policy')||tool==='opencode'&&!help.stdout.includes('--pure')))throw Error('external_cli_acp_capability_missing');
-      self.identity={path:executable,realpath:selected.realpath,sha256:selected.sha256,version:version.stdout.trim(),selection:'configured-current-v1',externalSelection:selected,capabilities:{kind:nativeWorkspace?'acp-native-project-v1':'acp-readonly-v1',source:fixture?'explicit_fixture':'actual_cli_help',helpSha256:hash(help.stdout)}};save(join(directory,'executable.json'),self.identity);
+      const selected=selectExternalExecutable(executable),version=await exec(selected.realpath,['--version'],{timeout:10000,maxBuffer:16384,cwd,env:{...process.env,...self.profile.env}}),help=await exec(selected.realpath,tool==='agy'?['acp','--help']:['--help'],{timeout:10000,maxBuffer:65536,cwd,env:{...process.env,...self.profile.env}});
+      const helpText=tool==='agy'?help.stdout+help.stderr:help.stdout;
+      if(!version.stdout.trim()||tool==='kimi'&&!fixture&&!/^\s+provider\s+/m.test(help.stdout)||!/acp/i.test(helpText)||!nativeWorkspace&&(tool==='gemini'&&!help.stdout.includes('--admin-policy')||tool==='opencode'&&!help.stdout.includes('--pure')))throw Error('external_cli_acp_capability_missing');
+      self.identity={path:executable,realpath:selected.realpath,sha256:selected.sha256,version:version.stdout.trim(),selection:'configured-current-v1',externalSelection:selected,capabilities:{kind:nativeWorkspace?'acp-native-project-v1':'acp-readonly-v1',source:fixture?'explicit_fixture':'actual_cli_help',helpSha256:hash(helpText)}};save(join(directory,'executable.json'),self.identity);
       if(tool==='opencode'&&!fixture){
         const result=await exec(selected.realpath,[...(nativeWorkspace?[]:['--pure']),'auth','list','--format','json'],{timeout:20000,maxBuffer:256*1024,cwd,env:{...process.env,...self.profile.env}}),connections=JSON.parse(result.stdout);
         if(!Array.isArray(connections))throw Error('opencode_billing_route_unknown');
@@ -149,17 +175,24 @@ export class ExtraCliSession{
       beforeNativeLaunch?.();
       self.rpc=new LiveProcess(directory,executable,self.profile.args,cwd,{...process.env,...self.profile.env},undefined,selected,'acp',undefined,undefined,nativeWorkspace?'native-project':undefined);
       self.initial=await self.rpc.request('initialize',extraInitializeParams());
-      if(self.initial?.protocolVersion!==1||typeof self.initial.agentInfo?.name!=='string')throw Error('external_cli_acp_capability_missing');save(join(directory,'initialize.json'),self.initial);
+      if(self.initial?.protocolVersion!==1||typeof self.initial.agentInfo?.name!=='string'||
+         tool==='agy'&&self.initial.agentInfo.name!=='Antigravity ACP Server')throw Error('external_cli_acp_capability_missing');
+      save(join(directory,'initialize.json'),self.initial);
       self.session=await self.rpc.request('session/new',{cwd,mcpServers:[]});
       if(!word(self.session?.sessionId))throw Error('acp_session_identity_missing');self.options=self.session.configOptions??[];save(join(directory,'session.json'),self.session);self.catalog=acpModels(self.session);
-      if(!fixture)self.catalog=self.catalog.filter(m=>tool==='gemini'||(tool==='kimi'?self.profile.allowedModelPrefixes.includes(m.id):self.profile.allowedModelPrefixes.some(p=>m.id.startsWith(p))));
+      if(tool==='agy'){
+        if(!personalAntigravityTier(self.session))throw Error('agy_billing_route_unverified');
+        self.catalog=self.catalog.filter(model=>googleAntigravityModel(model.id));
+      }else if(!fixture)self.catalog=self.catalog.filter(m=>tool==='gemini'||(tool==='kimi'?self.profile.allowedModelPrefixes.includes(m.id):self.profile.allowedModelPrefixes.some(p=>m.id.startsWith(p))));
       if(!self.catalog.length)throw Error('ai_subscription_not_confirmed');
       await self.verifyProfile(true);
       if(nativeWorkspace){
         const model=acpOptions(self.options,'model')?.currentValue??self.session.models?.currentModelId;
-        if(!self.catalog.some(value=>value.id===model))throw Error('external_cli_native_billing_route_unknown');
-        self.nativeDefault={model,effort:null};
-        self.legacySelectedModel=model;
+        if(tool!=='agy'&&!self.catalog.some(value=>value.id===model))throw Error('external_cli_native_billing_route_unknown');
+        if(self.catalog.some(value=>value.id===model)){
+          self.nativeDefault={model,effort:null};
+          self.legacySelectedModel=model;
+        }
         save(join(directory,'native-project.json'),{workspace:cwd,tool,model,accountRoute:self.profile.auth,source:'native_configuration'});
       }
       if(tool==='opencode'&&!nativeWorkspace){
@@ -200,6 +233,7 @@ export class ExtraCliSession{
     // synchronously before the original dispatch registration and input write.
     for(const [p,sha]of Object.entries(this.profile.files)){const b=readFileSync(join(this.directory,p));if(b.length>1024*1024||hash(b)!==sha)throw Error('external_cli_profile_changed');}
     this.verifyProfileSync();this.assertCanForward();if(this.rpc.exit)throw Error('executor_closed_before_input');const index=this.rpc.events.length;
+    if(this.tool==='agy'&&!this.choice)throw Error('agy_google_model_choice_required');
     const send=(gate?:<T>(effect:()=>T)=>T)=>this.rpc.request('session/prompt',{sessionId:this.session.sessionId,prompt:[{type:'text',text:input}]},timeoutMs,growth=>{this.assertCanForward();if(this.rpc.exit)throw Error('executor_closed_before_input');beforeSendSync?.(growth);},gate);
     let result;
     if(checkRunning){
@@ -240,6 +274,8 @@ export class ExtraCliSession{
   /** Only an absent bootstrap record may wait. Wrong or multiple profiles,
    * configuration changes and any tool/agent admission still fail immediately. */
   private verifyProfileSync(allowPending=false){
+    if(this.tool==='agy'&&!this.fixture&&agyConfiguration(this.nativeWorkspace!)!==this.profile.configurationSha256)
+      throw Error('external_cli_configuration_changed');
     if(this.fixture||this.tool!=='kimi')return true;
     const home=this.profile.env.KIMI_CODE_HOME||process.env.KIMI_CODE_HOME||join(homedir(),'.kimi-code');
     const configuration=readFileSync(join(home,'config.toml'));if(configuration.length>1024*1024)throw Error('external_cli_configuration_limit');
@@ -371,12 +407,13 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
 }
 export async function probeAdditionalProgram(tool:AdditionalProgram,path:string,directory:string):Promise<AIProvider>{
   const result:AIProvider={id:hash(JSON.stringify([tool,path])).slice(0,24),tool,path,version:null,available:false,reason:null,authentication:'unknown',models:[],observedAt:new Date().toISOString(),capabilities:{readonlyMessages:false,scopedTools:false,ownedControl:false,controlledReports:false,impactReports:false},evidence:directory};let session:ExtraCliSession|undefined;
-  try{session=await ExtraCliSession.open(tool,path,directory,'Metadata inspection only. No model input is authorized.');result.version=session.identity.version;result.defaults={model:acpOptions(session.session.configOptions,'model')?.currentValue??session.session.models?.currentModelId??null,effort:acpOptions(session.session.configOptions,'thought_level')?.currentValue??null,source:'acp_session'};result.models=await session.models();result.authentication=session.profile.auth;result.available=true;result.capabilities.readonlyMessages=true;result.capabilities.impactReports=tool==='kimi';result.capabilities.receptionReports=tool==='kimi';}
+  try{if(tool!=='agy'){session=await ExtraCliSession.open(tool,path,directory,'Metadata inspection only. No model input is authorized.');result.version=session.identity.version;result.defaults={model:acpOptions(session.session.configOptions,'model')?.currentValue??session.session.models?.currentModelId??null,effort:acpOptions(session.session.configOptions,'thought_level')?.currentValue??null,source:'acp_session'};result.models=await session.models();result.authentication=session.profile.auth;result.available=true;result.capabilities.readonlyMessages=true;result.capabilities.impactReports=tool==='kimi';result.capabilities.receptionReports=tool==='kimi';}}
   catch(e){result.reason=e instanceof Error&&/^[a-z0-9_]+$/.test(e.message)?e.message:'external_cli_probe_unavailable';}
   finally{await session?.close();}
   session=undefined;
   try{
     const workspace=join(directory,'native-probe-worktree');
+    if(tool==='agy')await newStage(directory);
     await mkdir(workspace,{mode:0o700});
     await exec('/usr/bin/git',['init','--quiet',workspace],{timeout:5000,maxBuffer:65536});
     session=await ExtraCliSession.open(tool,path,join(directory,'native-probe'),'',false,false,undefined,workspace);
@@ -389,7 +426,9 @@ export async function probeAdditionalProgram(tool:AdditionalProgram,path:string,
     result.capabilities.nativeProject=true;
     result.available=true;result.reason=null;
   }catch(e){
-    save(join(directory,'native-probe-problem.json'),{reason:e instanceof Error?e.message:'external_cli_probe_unavailable',modelInputs:0});
+    const reason=e instanceof Error?e.message:'external_cli_probe_unavailable';
+    if(tool==='agy')result.reason=reason;
+    save(join(directory,'native-probe-problem.json'),{reason,modelInputs:0});
   }finally{await session?.close();}
   save(join(directory,'catalog.json'),result);return result;
 }

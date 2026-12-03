@@ -21,7 +21,7 @@ import {dualFormalBatch,sameFormalCandidate,validateFormalCandidate,validateForm
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {proveUnsentFormalReviewer,readCaptureGapOriginals,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
-import {formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
+import {formalPeerClosureKey,formalPeerCompany,formalPeerIsAgy,formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,verifyFormalAgyPeer,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalIntegrationStores} from './formal-integration-review.js';
 import {ownedProcessGroupEnded} from './repair-workspace.js';
@@ -81,7 +81,7 @@ export type FormalDeliveryReference={operation:string;requestSha256:string;termi
 export type FormalDeliveryReports={
   candidate:FormalCandidate;tree:string;issue:{number:number;body:string;url:string};
   scope:{id:string;version:string;body:ScopeBody};
-  reviews:Array<{company:'OpenAI'|'Moonshot';stage:string;report:FormalReview;reportSha256:string}>;
+  reviews:Array<{company:'OpenAI'|'Moonshot'|'Google';stage:string;report:FormalReview;reportSha256:string}>;
 };
 export type FormalDeliveryReview={reference:FormalDeliveryReference;request:Row;reports:FormalDeliveryReports;
   integration?:NonNullable<ReturnType<QueueStore['formalIntegrationBasis']>>;
@@ -346,20 +346,23 @@ export class FormalReviews{
   }
   register(id:string,item:string,request:Row,expectedPacket?:number,explicit=false,checkHistoricalTest?: (old:Row)=>boolean,assertWork?:()=>void){return this.transaction(()=>{
     this.mode();if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)||request.kind!=='tongxu-formal-pr-review'||request.item!==item||!isAuthorityDigest(request.workSha256))throw new Error('formal_request_invalid');
+    const agy=formalPeerIsAgy(request);
+    if(agy&&(!request.nativePeerWorkspace||!request.workflowReview||selectFormalPeerMode(request.aiSelections.verifier_impact)!==undefined))
+      throw new Error('formal_peer_selection_invalid');
     if(request.nativePeerWorkspace!==undefined&&(request.nativePeerWorkspace!==true||!request.workflowReview||
-       (request.peerMode?!request.nativePrimaryWorkspace||request.aiSelections?.verifier_impact?.tool!=='codex':request.aiSelections?.verifier_impact?.tool!=='kimi')))
+       (request.peerMode?!request.nativePrimaryWorkspace||request.aiSelections?.verifier_impact?.tool!=='codex':!agy&&request.aiSelections?.verifier_impact?.tool!=='kimi')))
       throw new Error('formal_peer_selection_invalid');
     if(request.nativePrimaryWorkspace!==undefined&&(!request.nativePrimaryWorkspace||!request.workflowReview||request.project?.projectFiles!==true||
        request.project?.nativeWorkingTree!==true||!exactKeys(request.nativePrimaryWorkspace,request.nativePrimaryWorkspace.restriction===undefined?[]:['restriction'])||
        request.nativePrimaryWorkspace.restriction!==undefined&&!['read-only','workspace-write'].includes(request.nativePrimaryWorkspace.restriction)))
       throw new Error('formal_primary_native_workspace_required');
-    if(request.peerMode){
-      formalPeerSummary(request);
+    if(request.peerMode||agy){
+      if(request.peerMode)formalPeerSummary(request);
       const systems=request.effectiveSystems;
       if(!exactKeys(systems,['correctness','peer'])||typeof systems.correctness!=='string'||!systems.correctness||
          typeof systems.peer!=='string'||!systems.peer||systems.correctness===systems.peer||
-         systems.correctness!==formalSeatPrompt(request.workflowReview.correctness.system,request.peerMode)||
-         systems.peer!==formalSeatPrompt(request.workflowReview.impact.system,request.peerMode))throw new Error('formal_peer_prompt_not_distinct');
+         systems.correctness!==formalSeatPrompt(request.workflowReview.correctness.system,request.peerMode,agy)||
+         systems.peer!==formalSeatPrompt(request.workflowReview.impact.system,request.peerMode,agy))throw new Error('formal_peer_prompt_not_distinct');
     }else if(request.effectiveSystems!==undefined)throw new Error('formal_peer_selection_invalid');
     const old=this.db.prepare("SELECT object FROM events WHERE kind='formal_review_registered' AND json_extract(data,'$.value.id')=?").get(id) as Row|undefined;
     if(old){const f=this.fixed(old.object);if(f.registration.requestSha256!==hash(canonical(request))||f.registration.item!==item)throw new Error('formal_request_id_is_fixed');return this.state(old.object);}
@@ -516,7 +519,7 @@ export class FormalReviews{
     const stages=review.stages as Array<ReturnType<FormalReviews['stage']>>;
     const primary=stages.find(stage=>stage.stage.key===result.reviewKey);
     const peer=stages.find(stage=>stage.stage.key===result.peerReviewKey);
-    if(primary?.returned?.proof.native.company!=='OpenAI'||peer?.returned?.proof.native.company!=='Moonshot' ||
+    if(primary?.returned?.proof.native.company!=='OpenAI'||!peer?.returned||!formalPeerNative(request,peer?.returned?.proof.native) ||
        primary.stage.materialSha256!==request.material.sha256||peer.stage.materialSha256!==request.material.sha256)throw blocked();
     const adoption=this.recordedRequirements(request,scope);
     if(this.authority.forScope(scope.id,{item,target:candidate.targetRef}).currentAdoption!==adoption)throw blocked();
@@ -525,7 +528,7 @@ export class FormalReviews{
     let reports:FormalDeliveryReports;
     try{
       const {H}=request.candidate,materialSha256=request.material.sha256;
-      const reviews=(['OpenAI','Moonshot'] as const).map(company=>{
+      const reviews=(['OpenAI',formalPeerCompany(request)] as const).map(company=>{
         const stage=company==='OpenAI'?primary:peer;
         const own=company==='OpenAI'?stage.returned.result:stage.returned.result.report;
         const terminal=company==='OpenAI'?result.review:result.peerReview;
@@ -785,13 +788,13 @@ export class FormalReviews{
   private closedReviewEvidence(result:Row,stages:Row[],request:Row){
     try{
       const closure=result.originalClosure;
-      const peerKey=request.peerMode?'codexPeer':'moonshot';
+      const peerKey=formalPeerClosureKey(request);
       if(!exactKeys(closure,['openai',peerKey]))return false;
       for(const [seat,key] of [['openai',result.reviewKey],[peerKey,result.peerReviewKey]] as const){
         const lane=closure[seat],stage=stages.find(item=>item.stage.key===key)?.returned;
         const streams=['stdin.ndjson','stdout.ndjson','stderr.txt'];
         if(!stage||!exactKeys(lane,['sessionId','files'])||lane.sessionId!==stage.proof.native.sessionId||
-           !exactKeys(lane.files,[...streams,'exit.json','capture-status.json',...(seat==='moonshot'?['prompt-boundaries.ndjson']:[])]))return false;
+           !exactKeys(lane.files,[...streams,'exit.json','capture-status.json',...(seat==='moonshot'||seat==='google'?['prompt-boundaries.ndjson']:[])]))return false;
         for(const digest of Object.values(lane.files)){if(!isAuthorityDigest(digest))return false;this.bytes(digest);}
         const exit=JSON.parse(this.bytes(lane.files['exit.json']).toString()),capture=JSON.parse(this.bytes(lane.files['capture-status.json']).toString());
         if(exit.code!==0||exit.signal!==null||capture.status!=='complete'||capture.failure!==null||streams.some(name=>capture.files?.[name]!==lane.files[name]))return false;
@@ -1073,6 +1076,13 @@ export class FormalReviews{
     if(request.workflowReview&&s.stage.role==='verifier_impact'){
       if(!formalPeerNative(request,proof.native)||!request.peerMode&&!refs['prompt-boundaries.ndjson'])
         throw new Error('formal_original_impact_capture_unbound');
+      if(formalPeerIsAgy(request)){
+        verifyFormalAgyPeer(request,s.stage,proof.native,originals,result.finalText);
+        const prefix='round-'+this.executionRound(this.fixed(id))+'/',primary=this.stage(id,prefix+'correctness-initial').returned?.proof.native;
+        const first=key===prefix+'impact-initial'?proof.native:this.stage(id,prefix+'impact-initial').returned?.proof.native;
+        if(!primary||!first||proof.native.sessionId===primary.sessionId||proof.native.sessionId!==first.sessionId)
+          throw new Error('formal_peer_session_not_distinct');
+      }
       if(request.peerMode){
         verifyFormalCodexPeer(request,s.stage,proof.native,originals);
         const prefix='round-'+this.executionRound(this.fixed(id))+'/',primary=this.stage(id,prefix+'correctness-initial').returned?.proof.native;

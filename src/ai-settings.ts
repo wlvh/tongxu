@@ -30,6 +30,7 @@ export const aiRoles=[
 ] as const;
 export type AIRole=typeof aiRoles[number]['id'];
 export function modelsForAIRole(provider:AIProvider,role:AIRole){
+  if(provider.tool==='agy'&&role!=='formal_peer')return [];
   if(!provider.legacyModels||role==='implementer')return provider.models;
   if(role!=='receiver')return provider.legacyModels;
   // The selected receiver may be called through a stored legacy plan or a
@@ -45,7 +46,7 @@ const aiRoleUsage:Record<AIRole,{view:string;entry:string;interaction:string}>={
   issue_owner:{view:'tasks',entry:'任务与报告：选择原任务，再使用已登记的联系或补查入口',interaction:'程序发送该任务的完整材料和前序报告，角色返回完整消息；当前联系角色没有任意文件或命令工具。没有已登记任务时不能仅靠保存设置启动。'},
   implementer:{view:'project-work',entry:'项目工作：准备准确范围并经本人确认后开始',interaction:'新实施请求固定本项目的程序、模型和推理强度。原请求、修正与补充保持原选择。写入、费用和发布按各自的实际授权处理。'},
   reviewer:{view:'retrospective',entry:'判断与复盘：准备并运行已登记的整体复盘；独立再审也由原修复链触发',interaction:'新的独立上下文阅读固定源码和证据并返回判断。该只读审核不持有写入权限，也不把未执行的测试写成本轮实测。'},
-  formal_peer:{view:'project-work',entry:'项目工作 → 关联 PR → 正式审核',interaction:'选择 Kimi 使用跨公司审核。选择 Codex 表示临时应急，两席同属 OpenAI，各自开启独立会话。保存后用于本项目新准备的正式 PR 审核。'},
+  formal_peer:{view:'project-work',entry:'项目工作 → 关联 PR → 正式审核',interaction:'选择 Antigravity CLI 的 Gemini 模型或 Kimi 使用跨公司审核。选择 Codex 表示临时应急，两席同属 OpenAI，各自开启独立会话。保存后用于本项目新准备的正式 PR 审核。'},
   verifier_fact:{view:'tasks',entry:'任务与报告：在对应 RETURN 的核实与修复入口启动',interaction:'原执行器先开放限定文件读取和测试；写入责任及授权成立后才开放替换文件工具。新候选交独立审核，不自批。'},
   verifier_impact:{view:'tasks',entry:'任务与报告：正式 PR 批次验证或已接入的原局部核实链',interaction:'正式 PR 用固定候选和整批材料独立核影响，可选已检测 Kimi；初次不输入事实结论。完整原文交原事实会话综合；无写入或任意网络工具，局部链沿各自支持范围。'},
   receiver:{view:'tasks',entry:'任务与报告：所选候选的来源补查与独立技术接收',interaction:'新接收可选已检测的 Claude 或 Kimi，固定实际选择和准确材料。已接入原生的接收在独立检出使用所选程序的新会话。实际启动仍需原接收权限、资源及适用费用证据；查回沿原记录。未设置沿用原 Claude。'},
@@ -79,7 +80,7 @@ export function parseAIPreferences(value:unknown):AIPreferenceSnapshot{
   for(const [role,c] of Object.entries(v.roles)){
     if(!c||!exactKeys(c,['tool','executable','model','effort','resolvedModel','settingsRevision','role','project','catalogObservedAt'])||c.role!==role||c.settingsRevision!==v.revision||!aiPrograms.includes(c.tool)||!path(c.executable)||!(c.resolvedModel===null||typeof c.resolvedModel==='string')||!Number.isFinite(Date.parse(c.catalogObservedAt))||!exactKeys(c.project,['account','repository','nodeId'])||c.project.account!==v.scope.account.id||c.project.repository!==v.scope.repository.id||c.project.nodeId!==v.scope.repository.nodeId)throw new Error('ai_worker_preferences_invalid');
     validateModelChoice({model:c.model,effort:c.effort});
-    if(role==='formal_peer'&&c.tool!=='codex'&&c.tool!=='kimi')throw new Error('ai_role_tools_not_supported');
+    if(role==='formal_peer'&&!['codex','kimi','agy'].includes(c.tool)||c.tool==='agy'&&role!=='formal_peer')throw new Error('ai_role_tools_not_supported');
   }
   if(Object.hasOwn(v,'errors')&&(!v.errors||typeof v.errors!=='object'||Array.isArray(v.errors)||Object.keys(v.errors).some(id=>!aiRoles.some(r=>r.id===id))||Object.values(v.errors).some(e=>typeof e!=='string'||!e||e.length>2048||e.includes('\0'))))throw new Error('ai_worker_preferences_invalid');
   return structuredClone(v);
@@ -95,7 +96,8 @@ export function captureFormalReviewAI(repository:string){
 }
 function supportsFormalPeer(provider:Pick<AIProvider,'tool'|'capabilities'>){
   return provider.tool==='codex'&&provider.capabilities.controlledReports===true||
-    provider.tool==='kimi'&&provider.capabilities.impactReports===true;
+    provider.tool==='kimi'&&provider.capabilities.impactReports===true||
+    provider.tool==='agy'&&provider.capabilities.nativeProject===true;
 }
 export function selectedProviderOptions(choice:AIRuntimeChoice|undefined,tool:'codex'|'claude',fallback:string){if(!choice)return {executable:fallback};if(choice.tool!==tool)throw new Error('ai_selected_provider_not_supported_by_operation');return {executable:choice.executable,aiModel:{model:choice.model,effort:choice.effort}};}
 export function participantWithAI(original:MessageParticipant,repository:string){
@@ -136,14 +138,14 @@ export class AISettings{
   state(scope:AISettingsScope){return {defaults:{secretary:this.defaultSecretary()},roles:aiRoles.map(r=>({...r,...aiRoleUsage[r.id]})),catalog:this.catalog().map(provider=>{
     const {evidence,legacyModels,...p}=provider;
     return {...p,capabilities:{...p.capabilities,formalPeerReports:supportsFormalPeer(p)},
-      ...(legacyModels?{modelsByRole:Object.fromEntries(aiRoles.map(role=>[role.id,modelsForAIRole(provider,role.id)]))}:{})};
+      ...(legacyModels||p.tool==='agy'?{modelsByRole:Object.fromEntries(aiRoles.map(role=>[role.id,modelsForAIRole(provider,role.id)]))}:{})};
   }),...this.prefs(scope),project:scope.repository,scanning:!!this.scanning,modelInputsFromDiscovery:0,appliesTo:'new_unstarted_runs',historicalRunsUnchanged:true};}
   async prompt(role:string,scope?:AISettingsScope){
     if(role==='formal_peer'){
       const revision=scope?this.adoptedWorkflow(scope)?.revision:undefined;
       const assembly=(await this.workflowPackage(revision??firstCodingWorkflowRevision)).prompt('pr_review_impact');
       const selected=scope?this.snapshot(scope).roles.formal_peer:undefined;
-      const effectiveSystem=formalSeatPrompt(assembly.system,selected?.tool==='codex'?sameCompanyCodex:undefined);
+      const effectiveSystem=formalSeatPrompt(assembly.system,selected?.tool==='codex'?sameCompanyCodex:undefined,selected?.tool==='agy');
       return {role,assembly:{...assembly,role},effectiveSystem,meaning:'按已保存的第二席设置预览项目工作流的影响审查提示。每次正式审核把实际工作流版本、提示和模型选择保存在该轮原件中。',modelInputs:0};
     }
     if(!aiRoles.some(r=>r.id===role))throw new Error('ai_role_not_found');return {role,assembly:await assembleRolePrompt(role as Exclude<AIRole,'formal_peer'>),meaning:'当前公共边界、角色与固定上游提示全文。每次实际执行还会加入该任务的材料、工具和输出要求，并随原运行保存；此处不是某次历史运行的完整输入。',modelInputs:0};}
@@ -353,7 +355,7 @@ export class AISettings{
     this.db.prepare('INSERT INTO changes(scope,revision,body,at) VALUES (?,?,?,?)').run(scopeKey(scope),revision,canonical(change),new Date().toISOString());
   }
   private resolveChoice(scope:AISettingsScope,role:AIRole,choice:AISettingChoice,revision:number):AIRuntimeChoice{
-    const provider=this.catalog().find(p=>p.id===choice.providerId);if(!provider?.available)throw new Error('ai_selected_provider_unavailable');const need=aiRoles.find(r=>r.id===role)!.need;if(!(need==='formalPeerReports'?supportsFormalPeer(provider):provider.capabilities[need]||need==='nativeProject'&&provider.tool==='codex'&&provider.capabilities.scopedTools))throw new Error('ai_role_tools_not_supported');const model=requireModelChoice(modelsForAIRole(provider,role),{model:choice.model,effort:choice.effort});return {tool:provider.tool,executable:provider.path,model:choice.model,effort:choice.effort,resolvedModel:model.resolvedId,settingsRevision:revision,role,project:{account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId},catalogObservedAt:provider.observedAt};
+    const provider=this.catalog().find(p=>p.id===choice.providerId);if(!provider?.available)throw new Error('ai_selected_provider_unavailable');if(provider.tool==='agy'&&role!=='formal_peer')throw new Error('ai_role_tools_not_supported');const need=aiRoles.find(r=>r.id===role)!.need;if(!(need==='formalPeerReports'?supportsFormalPeer(provider):provider.capabilities[need]||need==='nativeProject'&&provider.tool==='codex'&&provider.capabilities.scopedTools))throw new Error('ai_role_tools_not_supported');const model=requireModelChoice(modelsForAIRole(provider,role),{model:choice.model,effort:choice.effort});return {tool:provider.tool,executable:provider.path,model:choice.model,effort:choice.effort,resolvedModel:model.resolvedId,settingsRevision:revision,role,project:{account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId},catalogObservedAt:provider.observedAt};
   }
   snapshot(scope:AISettingsScope):AIPreferenceSnapshot{const p=this.prefs(scope),roles:AIPreferenceSnapshot['roles']={},errors:AIPreferenceSnapshot['errors']={};for(const [role,choice] of Object.entries(p.choices))try{roles[role as AIRole]=this.resolveChoice(scope,role as AIRole,choice,p.revision);}catch(e){errors[role as AIRole]=e instanceof Error?e.message:'ai_selected_provider_unavailable';}return {revision:p.revision,scope:structuredClone(scope),roles,errors,...(p.nativeExecution!=='inherit'?{nativeExecution:p.nativeExecution}:{})};}
   async close(){await this.scanning?.catch(()=>{});await Promise.allSettled([...this.workflowRequests.values()].map(r=>r.result));this.db.close();}

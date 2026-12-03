@@ -2,7 +2,7 @@ import {join} from 'node:path';
 import {continueReviewPages,FormalMaterialPageBudgetExceeded,isReviewPageRequest,reviewPageProtocol} from './formal-review-material.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
-import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,retainKimiDataConfig} from './additional-cli.js';
+import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,personalAntigravityTier,retainKimiDataConfig} from './additional-cli.js';
 import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBudgetExceeded,nativeCaptureFileLimit,nativeTurnCaptureLimit,nativeProjectInput,nativeProjectTurnCaptureFiles,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {canonical} from './comparison.js';
@@ -14,7 +14,7 @@ import type {QueueFormalRoundHost} from './formal-review-host.js';
 import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.js';
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
-import {closedFormalCodexPeer,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
+import {closedFormalCodexPeer,formalPeerClosureKey,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
 import {dualFormalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
@@ -69,11 +69,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const peerWorkspace=join(host.directory,key('impact-project-worktree').replace('/','-'));
   if(!selected){
     const reason='formal_second_company_not_configured';
-    host.progress('waiting',{reason,waitingFor:'Moonshot'});
+    host.progress('waiting',{reason,waitingFor:'formal_peer'});
     return {status:'waiting',reason};
   }
   if(selectFormalPeerMode(selected)!==peerMode)throw new Error('formal_peer_selection_invalid');
-  const contingency=formalPeerSummary(host.request);
+  const contingency=formalPeerSummary(host.request),agy=selected.tool==='agy';
   const correctnessSystem=host.request.effectiveSystems?.correctness??prompts.correctness.system;
   const nativePrimary=host.request.nativePrimaryWorkspace;
   const primaryWire=(input:string)=>nativePrimary?nativeProjectInput(correctnessSystem,input):input;
@@ -87,7 +87,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-'));
   const impactFiles=()=>['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson','profile.json','executable.json','launch.json','process.json','initialize.json','session.json','selection.json',
     ...(nativePeer?['native-project.json']:Object.keys(kimi?.profile.files??extraProfileFiles('kimi',laneDirectory('impact'),prompts.impact.system))),
-    ...(kind==='native_capture'?['profile-observed.json']:[])];
+    ...(kind==='native_capture'&&!agy?['profile-observed.json']:[])];
   const size=(lane:string,file:string)=>{
     try{return lstatSync(join(laneDirectory(lane),file)).size;}
     catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 0;throw error;}
@@ -230,7 +230,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         await workspaceCurrent();
         await host.refresh(stage);
       }
-      kimi=await ExtraCliSession.open('kimi',selected.executable,stage.directory,system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined);
+      kimi=await ExtraCliSession.open(agy?'agy':'kimi',selected.executable,stage.directory,system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined);
       try{await kimi.select({model:selected.model,effort:selected.effort});}
       catch(error){await kimi.close();throw error;}
       host.dual.kimi=kimi;
@@ -266,7 +266,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     kimi.assertCanForward();
     await retainKimiDataConfig(kimi.directory,kimi.profile,originals);
     verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer);
-    const native={company:'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true};
+    const native={company:agy?'Google':'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true,
+      ...(agy?{tool:'agy',effort:selected.effort,billingRoute:'google_ai_subscription',subscriptionTier:personalAntigravityTier(peer.session)}:{})};
     host.record(stage,{finalText:final,report},stageProof('verifier_impact',stage.inputSha256,stage.systemSha256,native),originals);
     return {report,sessionId};
   };
@@ -325,7 +326,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(originals.reduce((bytes,value)=>bytes+value.length,0)>dualClosureLimit)throw new FormalCaptureRetentionExceeded();
     host.q.formalReviews().retainEvidence(host.operation,new Map(originals.map(bytes=>[hash(bytes),bytes])));
     const primary={sessionId:completed.binding.sessionId,files:refs(a)};
-    return {openai:primary,[contingency?'codexPeer':'moonshot']:{sessionId,files:refs(b)}};
+    return {openai:primary,[formalPeerClosureKey(host.request)]:{sessionId,files:refs(b)}};
   };
   // An over-limit snapshot can still have a complete original wire capture.
   // Keep the bytes in the owned directory and record only their exact digests.
@@ -437,7 +438,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(!batch)return await finish(reviews.every(r=>r.verdict==='PASS')?'pass':'needs_evidence',verdicts);
     if(batch.findings.length>formalVerificationFindingLimit)return await finish('needs_evidence',{...verdicts,reason:'formal_dual_blocking_findings_limit'});
     const evidence=(prompt:CodingWorkflowPrompt,other:unknown)=>jsonInput({
-      instructions:formalSeatPrompt(prompt.system,peerMode),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},
+      instructions:formalSeatPrompt(prompt.system,peerMode,agy),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},
       material,batch,other,responseShape:formalVerificationSchema
     });
     const verification=(value:unknown)=>validateFormalVerification(value,batch);
@@ -502,7 +503,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         {toolVersion:project.formalProjectFileTools}),
       registeredTestPlanSha256:project.testPlanSha256,publishing:false
     }}:{};
-    const input=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode),stage:'authorized-repair',material,batch,fact,assessed,...fileScope,
+    const input=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode,agy),stage:'authorized-repair',material,batch,fact,assessed,...fileScope,
       ...(inbox.length?{projectSupplements:supplements(inbox)}:{}),
       responseShape:findingSchema});
     const stage=await host.prepare(key('fix'),'fix',primaryWire(input),correctnessSystem,'fix');
@@ -514,7 +515,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const latest=await host.repairInbox(readInbox,'after-repair',inbox);
       if(latest.length){
         revisions=await host.admitRepairRevisions([...inbox,...latest]);
-        const followup=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode),stage:'authorized-repair',checkpoint:'after-original-repair',...fileScope,
+        const followup=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode,agy),stage:'authorized-repair',checkpoint:'after-original-repair',...fileScope,
           material,batch,previousRepair:result.report,projectSupplements:supplements(latest),responseShape:findingSchema});
         const next=await capturePrompt('fix-supplement',followup,findingSchema,original);
         if(next.report.decision!=='no_change')result=next;

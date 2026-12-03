@@ -7,6 +7,8 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,processState,regular} from './repair-workspace.js';
 import {codexTurnCaptureFiles,nativeCaptureFileLimit,nativeProjectTurnCaptureFiles,nativeTurnCaptureLimit,readRepairSession} from './repair-native.js';
+import {acpOptions,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier} from './additional-cli.js';
+import {capturedExternalExecutable} from './external-executable.js';
 import {codexSubscriptionProvider} from './live-codex.js';
 import type {FormalStage,FormalReviews} from './formal-review-store.js';
 
@@ -15,6 +17,10 @@ type PeerRequest={peerMode?:FormalPeerMode;aiSelections?:Row;workflowReview?:{im
   effectiveSystems?:FormalPeerSystems;nativePeerWorkspace?:true;nativePrimaryWorkspace?:{restriction?:'read-only'|'workspace-write'}};
 export function selectFormalPeerMode(choice:Row|undefined):FormalPeerMode|undefined{
   if(choice?.tool==='kimi')return undefined;
+  if(choice?.tool==='agy'&&choice.role==='formal_peer'&&googleAntigravityModel(choice.model)){
+    validateModelChoice({model:choice.model,effort:choice.effort});
+    return undefined;
+  }
   if(choice?.tool==='codex'&&choice.role==='formal_peer'){
     validateModelChoice({model:choice.model,effort:choice.effort});
     return sameCompanyCodex;
@@ -31,12 +37,64 @@ export function formalPeerSummary(request:PeerRequest){
     throw new Error('formal_peer_selection_invalid');
   return formalPeerSelection({model:choice.model,effort:choice.effort});
 }
+export const formalPeerIsAgy=(request:PeerRequest)=>request.aiSelections?.verifier_impact?.tool==='agy';
+export const formalPeerCompany=(request:PeerRequest)=>request.peerMode?'OpenAI' as const:formalPeerIsAgy(request)?'Google' as const:'Moonshot' as const;
+export const formalPeerClosureKey=(request:PeerRequest)=>request.peerMode?'codexPeer' as const:formalPeerIsAgy(request)?'google' as const:'moonshot' as const;
 export function formalPeerNative(request:PeerRequest,native:Row|undefined){
   const choice=formalPeerSummary(request);
   return native?.promptBoundaryVerified===true&&!!native.sessionId&&(choice?
     native.company===choice.company&&native.role===choice.role&&native.model===choice.model&&native.effort===choice.effort&&
       typeof native.threadId==='string'&&!!native.threadId&&typeof native.turnId==='string'&&!!native.turnId
-    :native.company==='Moonshot');
+    :native.company===formalPeerCompany(request)&&(!formalPeerIsAgy(request)||
+      native.tool==='agy'&&native.model===request.aiSelections?.verifier_impact.model&&
+      native.effort===request.aiSelections?.verifier_impact?.effort&&native.billingRoute==='google_ai_subscription'));
+}
+export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>,finalText:string){
+  const selected=request.aiSelections?.verifier_impact;
+  const fail=()=>{throw new Error('formal_original_impact_capture_unbound');};
+  const read=(name:string)=>JSON.parse(originals[name]!.toString());
+  const frames=(bytes:Buffer)=>bytes.toString().trim().split('\n').map(line=>JSON.parse(line));
+  const input=originals['stdin.ndjson']!,output=originals['stdout.ndjson']!;
+  const sent=frames(input),received=frames(output),launch=read('launch.json'),profile=read('profile.json');
+  const identity=read('executable.json'),session=read('session.json'),initialize=read('initialize.json');
+  const response=(id:number)=>{const replies=received.filter(row=>!row.method&&row.id===id);
+    if(replies.length!==1||!replies[0].result||replies[0].error)fail();return replies[0];};
+  const one=(method:string)=>{const matches=sent.filter(row=>row.method===method);if(matches.length!==1)fail();return matches[0];};
+  const opened=one('session/new'),started=one('initialize');
+  const cwd=join(dirname(stage.directory),stage.key.split('/')[0]+'-impact-project-worktree');
+  const optionChanges=sent.filter(row=>row.method==='session/set_config_option');
+  const modelRequest=optionChanges.find(row=>row.params?.configId===acpOptions(session.configOptions,'model')?.id&&row.params?.value===selected.model);
+  const effortRequest=optionChanges.find(row=>row.params?.configId===acpOptions(session.configOptions,'thought_level')?.id&&row.params?.value===selected.effort);
+  const turn=sent.at(-1),boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===turn?.id);
+  const boundary=boundaries[0],text=turn?.params?.prompt?.[0]?.text;
+  if(!formalPeerNative(request,native)||!request.nativePeerWorkspace||launch.cwd!==cwd||launch.command!==selected.executable||
+     canonical(launch.args)!==canonical(['acp'])||profile.tool!=='agy'||profile.auth!=='subscription'||canonical(profile.files)!=='{}'||
+     !capturedExternalExecutable(identity.externalSelection,selected.executable)||
+     canonical(identity.externalSelection)!==canonical(launch.executableSelection)||
+     initialize.agentInfo?.name!=='Antigravity ACP Server'||canonical(response(started.id).result)!==canonical(initialize)||
+     canonical(opened.params)!==canonical({cwd,mcpServers:[]})||canonical(response(opened.id).result)!==canonical(session)||
+     session.sessionId!==native.sessionId||personalAntigravityTier(session)!==native.subscriptionTier||!native.subscriptionTier||
+     !googleAntigravityModel(selected.model)||!modelRequest||modelRequest.params.sessionId!==native.sessionId||
+     acpOptions(response(modelRequest.id).result.configOptions,'model')?.currentValue!==selected.model||
+     selected.effort!==null&&(!effortRequest||effortRequest.params.sessionId!==native.sessionId||
+       acpOptions(response(effortRequest.id).result.configOptions,'thought_level')?.currentValue!==selected.effort)||
+     turn?.method!=='session/prompt'||turn.id!==native.requestId||typeof text!=='string'||hash(text)!==stage.inputSha256||
+     canonical(turn.params)!==canonical({sessionId:native.sessionId,prompt:[{type:'text',text}]})||
+     boundaries.length!==1||boundary.schemaVersion!==1||
+     !Number.isSafeInteger(boundary.stdinBytes)||boundary.stdinBytes<0||boundary.stdinBytes>=input.length||
+     !Number.isSafeInteger(boundary.stdoutBytes)||boundary.stdoutBytes<0||boundary.stdoutBytes>=output.length||
+     hash(input.subarray(0,boundary.stdinBytes))!==boundary.stdinSha256||hash(output.subarray(0,boundary.stdoutBytes))!==boundary.stdoutSha256||
+     input.subarray(boundary.stdinBytes).toString().split('\n')[0]!==JSON.stringify(turn)||
+     hash(JSON.stringify(turn)+'\n')!==boundary.requestSha256)
+    fail();
+  const terminal=response(turn.id),start=frames(output.subarray(0,boundary.stdoutBytes)).length;
+  const end=received.indexOf(terminal);
+  const effective=received.slice(received.indexOf(response(modelRequest.id))+1,end)
+    .filter(row=>row.method==='session/update'&&row.params?.update?.sessionUpdate==='config_option_update');
+  if(start!==boundary.stdoutEvents||start>end||effective.some(row=>{
+    const model=acpOptions(row.params.update.configOptions,'model');
+    return row.params.sessionId!==native.sessionId||model&&model.currentValue!==selected.model;
+  })||parseAcpPrompt(received.slice(start,end+1),native.sessionId,terminal.result,selected,true)!==finalText)fail();
 }
 export function verifyFormalCodexPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>){
   const system=request.effectiveSystems?.peer;

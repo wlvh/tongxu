@@ -39,7 +39,7 @@ import {changedFormalPeer,conflictingFormalRepair,type FormalReviews} from './fo
 import {readFailedValidationTests} from './implementation-validation.js';
 import {bindProjectTestToCandidate,projectModelTestResult} from './project-repair.js';
 import {assertFormalTestPlan,checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,formalWorkReplacements,historicalWorkOriginals,mayRevalidatePublishedWorkTest,missingHistoricalWorkTest,needsFormalWorkTest,verifiedFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
-import {closedFormalCodexPeer,formalPeerNative,formalPeerSelection,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
+import {closedFormalCodexPeer,formalPeerIsAgy,formalPeerNative,formalPeerSelection,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 type Row=Record<string,any>;
 type Source={id:string;store:string;item:string;formalPR?:FormalPRIdentity};
 export type PublishedHandoffLocation={store:string;entry:string};
@@ -150,7 +150,7 @@ export class FormalReviewControls{
   const materialStatus=r?.status==='pass'||r?.recordedStatus==='pass'?q?.formalReviews().reviewMaterialStatus(s.operation):undefined;
   const nativeReviewClosed=r?.status==='needs_evidence'&&
     ['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(s.captureGap?.reason);
-  return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
+  return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(formalPeerIsAgy(s.request)?{formalPeerCompany:'Google',formalPeerModel:s.request.aiSelections.verifier_impact.model}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||s.captureGap?.reason==='formal_original_native_turn_interrupted'),
@@ -259,7 +259,10 @@ export class FormalReviewControls{
      const snapshot=this.readPreferences();
      const aiSelections=withAIPreferences(snapshot,()=>captureFormalReviewAI(snapshot.scope.repository.fullName));
      const peer=aiSelections.verifier_impact;
-     if(peer&&selectFormalPeerMode(peer))nextFormalPeer=formalPeerSelection(peer);
+     if(peer){
+       if(selectFormalPeerMode(peer))nextFormalPeer=formalPeerSelection(peer);
+       else if(peer.tool==='agy')nextFormalPeer={company:'Google',label:'跨公司正式审核',model:peer.model,effort:peer.effort,crossCompany:true};
+     }
     }catch{/* The authoritative prepare reports any unavailable selection. */}
    const verifiers=all.filter(s=>s.request.candidateMaterialOnly&&
      parents.some(parent=>parent.operation===s.request.previousOperation)&&(s.holdsTarget||s.terminal?.result.status==='closed_unstarted'));
@@ -608,7 +611,7 @@ export class FormalReviewControls{
    for(const role of ['correctness','impact']){
      const previous=initial(s,role!),fresh=initial(successor,role!);
      const matches=(request:Row,native:Row|undefined)=>role==='impact'&&request.peerMode?formalPeerNative(request,native):
-       native?.company===(role==='correctness'?'OpenAI':'Moonshot');
+       role==='impact'?formalPeerNative(request,native):native?.company==='OpenAI';
      if(!matches(s.request,previous)||!matches(successor.request,fresh)||!fresh.sessionId||previous.sessionId===fresh.sessionId||
         previous.threadId&&fresh.threadId&&previous.threadId===fresh.threadId)
        throw new Error('formal_repair_supplement_review_current_required');
@@ -1068,8 +1071,9 @@ export class FormalReviewControls{
     workflowReview={correctness:workflow.prompt('pr_review_correctness'),impact:workflow.prompt('pr_review_impact'),
       fact:workflow.prompt('finding_verification_fact'),verificationImpact:workflow.prompt('finding_verification_impact')};
    }
-   const effectiveSystems=peerMode&&workflowReview?{correctness:formalSeatPrompt(workflowReview.correctness.system,peerMode),
-     peer:formalSeatPrompt(workflowReview.impact.system,peerMode)}:undefined;
+   const agy=aiSelections?.verifier_impact?.tool==='agy';
+   const effectiveSystems=(peerMode||agy)&&workflowReview?{correctness:formalSeatPrompt(workflowReview.correctness.system,peerMode,agy),
+     peer:formalSeatPrompt(workflowReview.impact.system,peerMode,agy)}:undefined;
    // Only the trusted catalog and the recorded project delegates can select this tool profile.
    // Every subsequent effect still checks the live grants, adoption, stops, and exact candidate.
    const projectFiles=!!workflowReview&&entry.repair.allowedPaths.length===0&&!scopeAuthority.controls.some(s=>['investment','implementation'].includes(s.control)&&s.state==='stopped')&&(['implement','test'] as const).every(action=>{
@@ -1106,10 +1110,10 @@ export class FormalReviewControls{
      };
     }
    }
-   const nativePeer=workflowReview&&config.executionKind!=='fixture'&&
-     (aiSelections?.verifier_impact?.tool==='kimi'||peerMode&&projectFiles)?{nativePeerWorkspace:true as const}:{};
-   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{}),...nativePeer,...nativePrimary}));
-   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{}),...nativePeer,...nativePrimary};
+   const nativePeer=workflowReview&&(agy||config.executionKind!=='fixture'&&
+     (aiSelections?.verifier_impact?.tool==='kimi'||peerMode&&projectFiles))?{nativePeerWorkspace:true as const}:{};
+   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary}));
+   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);
    const workCheck=projectCombination?(await this.checkWorkTest(projectCombination,project,projectWorkTest,undefined,dual)).check:undefined;
    const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest,workCheck);return this.public(registered);
