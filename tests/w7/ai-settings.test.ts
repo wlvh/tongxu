@@ -6,7 +6,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hash} from '../../src/snapshot.js';
 import {parseAIModels,requireModelChoice,codexModelList,inspectAIProvider,type AIProvider} from '../../src/ai-catalog.js';
-import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,currentAIPreferences,participantWithAI} from '../../src/ai-settings.js';
+import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,currentAIPreferences,modelsForAIRole,participantWithAI} from '../../src/ai-settings.js';
 import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice,recordedCodexTurnChoice,claudeChoiceArgs} from '../../src/ai-execution.js';
 import {captureImplementationAI,parseImplementationAI,implementationChoice} from '../../src/implementation-ai.js';
 import {setup as receiverFixture} from '../w3/receiver-fixture.js';
@@ -71,6 +71,17 @@ else{
   assert.equal(inputs.length,1);
   assert.equal(inputs[0].input.type,'control_request');
   assert.ok(!inputs[0].args.includes('--tools'));
+});
+test('Claude model choices stay with the runtime that observed them',()=>{
+  const row=(id:string,supportedEffortLevels:string[])=>({value:id,supportedEffortLevels});
+  const provider={
+    tool:'claude',models:parseAIModels('claude',[row('native-only',[]),row('shared',['low','max'])]),
+    legacyModels:parseAIModels('claude',[row('legacy-only',[]),row('shared',['low'])])
+  } as AIProvider;
+  assert.deepEqual(modelsForAIRole(provider,'issue_owner').map(model=>model.id),['legacy-only','shared']);
+  assert.throws(()=>requireModelChoice(modelsForAIRole(provider,'acceptance'),{model:'native-only',effort:null}),/ai_model_no_longer_available/);
+  assert.deepEqual(modelsForAIRole(provider,'implementer').map(model=>model.id),['native-only','shared']);
+  assert.deepEqual(modelsForAIRole(provider,'receiver').map(model=>[model.id,model.efforts]),[['shared',['low']]]);
 });
 test('a cyber policy result requires the failed terminal of its original turn',()=>{
   const threadId='local-thread',turnId='local-turn',error={codexErrorInfo:'cyberPolicy',message:'The original provider refusal.'};

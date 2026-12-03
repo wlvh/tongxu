@@ -13,7 +13,7 @@ import {hash,privateDirectory} from './snapshot.js';
 import {externalExecutableFamily,externalEntrypoint} from './external-executable.js';
 
 export type AIModel={id:string;resolvedId:string|null;name:string;description:string;efforts:string[];defaultEffort:string|null;isDefault:boolean};
-export type AIProvider={id:string;tool:AIProgram;path:string;installed?:boolean;version:string|null;available:boolean;reason:string|null;authentication:'subscription'|'not_logged_in'|'other'|'unknown'|'existing_account';models:AIModel[];defaults?:{model:string|null;effort:string|null;source:'codex_config_read'|'acp_session'};observedAt:string;capabilities:{readonlyMessages:boolean;scopedTools:boolean;ownedControl:boolean;nativeProject?:boolean;controlledReports?:boolean;impactReports?:boolean;receptionReports?:boolean};evidence:string};
+export type AIProvider={id:string;tool:AIProgram;path:string;installed?:boolean;version:string|null;available:boolean;reason:string|null;authentication:'subscription'|'not_logged_in'|'other'|'unknown'|'existing_account';models:AIModel[];legacyModels?:AIModel[];defaults?:{model:string|null;effort:string|null;source:'codex_config_read'|'acp_session'};observedAt:string;capabilities:{readonlyMessages:boolean;scopedTools:boolean;ownedControl:boolean;nativeProject?:boolean;controlledReports?:boolean;impactReports?:boolean;receptionReports?:boolean};evidence:string};
 export type AIModelChoice={model:string;effort:string|null};
 export type AICatalogConfig={root:string;configured:Array<{tool:AIProgram;path:string}>};
 const word=(v:unknown):v is string=>typeof v==='string'&&v.length>0&&v.length<=256&&!v.startsWith('-')&&!/[\x00-\x20]/.test(v);
@@ -84,13 +84,17 @@ export async function inspectAIProvider(tool:AIProgram,path:string,directory:str
       result.authentication=confirmedNativeClaudeSubscription(account)&&!hasClaudeBillingOverride()?'subscription':
         account?.loggedIn?'existing_account':account?.loggedIn===false?'not_logged_in':'unknown';
       result.models=parseAIModels('claude',metadata.models);
+      if(native.status==='fulfilled'&&legacy.status==='fulfilled'&&'initialization' in legacy.value.capabilities){
+        const legacyMetadata=legacy.value.capabilities.initialization;
+        if(legacyMetadata)result.legacyModels=parseAIModels('claude',legacyMetadata.models);
+      }
       save(join(directory,'catalog-metadata.json'),{reportedVersion:metadata.reportedVersion,rawResponseSha256:metadata.rawResponseSha256,models:metadata.models,userMessagesSent:0});
       if(native.status==='rejected'||legacy.status==='rejected'){
         const reason=(probe:typeof native)=>probe.status==='rejected'&&probe.reason instanceof Error?probe.reason.message:null;
         save(join(directory,'profile-problems.json'),{native:reason(native),legacy:reason(legacy)});
       }
       const subscription=result.authentication==='subscription';
-      const bounded=legacy.status==='fulfilled'&&subscription;
+      const bounded=legacy.status==='fulfilled'&&subscription&&(result.legacyModels??result.models).length>0;
       const nativeProject=native.status==='fulfilled';
       result.capabilities={readonlyMessages:bounded,scopedTools:false,nativeProject,ownedControl:false,controlledReports:false,
         impactReports:bounded,receptionReports:subscription&&(bounded||nativeProject)};
