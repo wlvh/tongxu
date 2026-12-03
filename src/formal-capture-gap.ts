@@ -73,6 +73,7 @@ const closedCaptureFiles=[...streams,'launch.json','process.json','exit.json','c
 const interruptedOriginalFiles=[...closedCaptureFiles,'binding.json','thread.json','expected-requests.json'];
 const lookupInitialize={clientInfo:{name:'tongxu-formal-interrupted-readback',version:'0.1.0'},capabilities:{experimentalApi:true}};
 const lookupArgs=['app-server','--listen','stdio://'];
+const interruptedReadName=/^interrupted-review-read-[a-f0-9-]{36}$/;
 const interruptedUnverified=()=>new Error('formal_original_interrupted_review_unverified');
 
 function capturedRead(directory:string,files:Lane['files']){
@@ -108,6 +109,13 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
      binding.candidate?.B!==stage.candidate.B||binding.candidate?.target!==stage.candidate.target||
      binding.candidate?.repository!==stage.candidate.repository||binding.candidate?.pr!==stage.candidate.pr)
     throw interruptedUnverified();
+  for(const previous of readdirSync(directory).filter(name=>interruptedReadName.test(name))){
+    const path=join(directory,previous);
+    if(!lstatSync(join(path,'launch.json'),{throwIfNoEntry:false}))continue;
+    const receipt=join(path,'process.json');
+    if(!lstatSync(receipt,{throwIfNoEntry:false})||!ownedProcessGroupEnded(JSON.parse(readFileSync(receipt,'utf8')).pid))
+      throw interruptedUnverified();
+  }
   const name='interrupted-review-read-'+randomUUID(),location=join(directory,name);
   await newStage(location);
   const reader=new LiveProcess(location,launch.command,lookupArgs,workspace,process.env,undefined,launch.executableSelection);
@@ -123,7 +131,7 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
 }
 
 function verifyInterruptedReview(directory:string,original:string,lane:Lane,proof:NonNullable<FormalCaptureGap['interruptedReadback']>){
-  if(!/^interrupted-review-read-[a-f0-9-]{36}$/.test(proof.name)||
+  if(!interruptedReadName.test(proof.name)||
      canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
      canonical(Object.keys(lane.files).sort())!==canonical([...interruptedOriginalFiles].sort()))
     throw interruptedUnverified();
@@ -136,7 +144,8 @@ function verifyInterruptedReview(directory:string,original:string,lane:Lane,proo
     {id:2,method:'thread/read',params:{threadId:binding.threadId,includeTurns:true}}];
   const response=received.filter(row=>row.id===2),thread=response[0]?.result?.thread,turn=thread?.turns?.[0];
   const allowed=new Set(['userMessage','reasoning','agentMessage','commandExecution']);
-  if(binding.run!==directory||lane.sessionId!==binding.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||
+  if(!ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||binding.run!==directory||
+     lane.sessionId!==binding.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||
      canonical(sent)!==canonical(expected)||response.length!==1||readLaunch.command!==launch.command||
      readLaunch.cwd!==launch.cwd||canonical(readLaunch.args)!==canonical(launch.args)||
      canonical(readLaunch.executableSelection)!==canonical(launch.executableSelection)||thread?.id!==binding.threadId||

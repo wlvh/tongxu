@@ -17,7 +17,7 @@ import {hash} from '../../src/snapshot.js';
 import {testProject,bindProjectTestToCandidate,projectModelTestResult} from '../../src/project-repair.js';
 import type {AIProvider} from '../../src/ai-catalog.js';
 import {canonical} from '../../src/comparison.js';
-import {exists,git,processState,RepairTools} from '../../src/repair-workspace.js';
+import {exists,git,ownedProcessGroupEnded,processState,RepairTools} from '../../src/repair-workspace.js';
 import {LiveProcess} from '../../src/live-process.js';
 import {DockerRuntime} from '../../src/docker-sandbox.js';
 import {additionalFixture} from './additional-cli-fixture.js';
@@ -3131,7 +3131,7 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
-for(const sourceChange of ['none','unchanged','moved'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+for(const sourceChange of ['none','unchanged','moved','stopped','reader-active'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
  const {f,peer}=await dualPrograms(t,'pass',executor);
  const {snapshot,executable}=await emergencyReviewSettings(f);
@@ -3147,13 +3147,24 @@ for(const sourceChange of ['none','unchanged','moved'] as const)test('a native e
  if(sourceChange!=='none')executableSource=executableSource.replace(/finishReview=r=>[^;]+;/,
    'finishReview=r=>{const check=()=>{if(fs.existsSync('+JSON.stringify(release)+'))finish(r);else setTimeout(check,10);};check();};');
  const storedThread=join(f.root,'stored-native-thread.json'),interrupted=join(f.root,'native-thread-interrupted');
- if(sourceChange==='moved'){
+ const stoppedScenario=sourceChange==='stopped'||sourceChange==='reader-active';
+ const interruptedScenario=sourceChange==='moved'||stoppedScenario;
+ const readerRelease=join(f.root,'release-reader-child'),readerChild=join(f.root,'reader-child.pid');
+ if(sourceChange==='reader-active')t.after(()=>writeFile(readerRelease,'release').catch(()=>{}));
+ if(interruptedScenario){
   const history=JSON.stringify(storedThread),verified=JSON.stringify(interrupted);
-  executableSource=executableSource.replace("rl.on('line',", "rl.on('close',()=>process.exit(0));rl.on('line',")
+  const launchChild=sourceChange==='reader-active'?`
+   if(!fs.existsSync(${JSON.stringify(readerChild)})){
+    const child=spawn(process.execPath,['-e','const fs=require("node:fs");const timer=setInterval(()=>{if(fs.existsSync(process.argv[1]))clearInterval(timer);},25);setTimeout(()=>clearInterval(timer),15000).unref();',${JSON.stringify(readerRelease)}],{stdio:'ignore'});
+    fs.writeFileSync(${JSON.stringify(readerChild)},String(child.pid));child.unref();
+   }`:'';
+  executableSource=executableSource.replace("import fs from 'node:fs';","import fs from 'node:fs';import {spawn} from 'node:child_process';")
+    .replace("rl.on('line',", "rl.on('close',()=>process.exit(0));rl.on('line',")
     .replace("source:'appServer',cliVersion:","source:'appServer',ephemeral:false,cliVersion:")
     .replace("if(m.method==='thread/start')",`if(m.method==='thread/read'){
      const thread=JSON.parse(fs.readFileSync(${history},'utf8'));
      if(fs.existsSync(${verified}))thread.turns[0].status='interrupted';
+     ${launchChild}
      emit({id:m.id,result:{thread}});return;
     }if(m.method==='thread/start')`)
     .replace("current='fixture-turn-'+(++turn);",`current='fixture-turn-'+(++turn);
@@ -3194,6 +3205,10 @@ for(const sourceChange of ['none','unchanged','moved'] as const)test('a native e
  await f.controls.begin(f.entry.id,prepared.operation);
  if(remote){
   await waitFor(async()=>(await f.calls()).length===1);
+ }
+ if(stoppedScenario){
+  assert.equal((await f.controls.stop(f.entry.id,prepared.operation)).stopped,true);
+ }else if(remote){
   // A change between the two PR GETs can end the source check as incomplete.
   const boundary=sourceChange==='moved'?'lastFinishedAt':'lastGoodAt';
   const before=f.q.events().status().subjects[0]![boundary];
@@ -3202,19 +3217,32 @@ for(const sourceChange of ['none','unchanged','moved'] as const)test('a native e
   if(sourceChange==='unchanged')await writeFile(release,'allow original result');
  }
  const report=await ended(f,prepared.operation);
- if(sourceChange==='moved'){
+ if(interruptedScenario){
   assert.equal(report.phase,'waiting');
-  assert.equal(report.detail?.reason,'formal_candidate_no_longer_current');
+  assert.equal(report.detail?.reason,stoppedScenario?'formal_original_execution_stopped_or_unknown':'formal_candidate_no_longer_current');
+  if(stoppedScenario){
+   await f.controls.drain();
+   f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,undefined,undefined,undefined,()=>snapshot);
+   assert.equal((await f.controls.report(f.entry.id,prepared.operation)).stopped,true);
+  }
   assert.deepEqual(report.stages.map((stage:{dispatched:boolean;returned:boolean})=>[stage.dispatched,stage.returned]),[[true,false]]);
   assert.equal(report.holdsTarget,true);
   assert.equal(report.canCheckInterruptedReview,true);
+  if(sourceChange==='reader-active')await writeFile(interrupted,'authoritative fixture terminal');
   await f.controls.begin(f.entry.id,prepared.operation);
   const unknown=await ended(f,prepared.operation);
   assert.equal(unknown.phase,'waiting');
   assert.equal(unknown.detail?.reason,'formal_original_interrupted_review_unverified');
   assert.equal(unknown.holdsTarget,true);
   assert.equal((await f.calls()).length,1);
-  await writeFile(interrupted,'authoritative fixture terminal');
+  if(sourceChange==='reader-active'){
+   const directory=f.q.formalReviews().state(prepared.operation).request.directory;
+   const first=(await readdir(directory)).find(name=>name.startsWith('interrupted-review-read-'))!;
+   const {pid}=JSON.parse(await readFile(join(directory,first,'process.json'),'utf8'));
+   assert.ok(!ownedProcessGroupEnded(pid),'the reader process group still owns its helper');
+   await writeFile(readerRelease,'release');
+   await waitFor(async()=>ownedProcessGroupEnded(pid));
+  }else await writeFile(interrupted,'authoritative fixture terminal');
   await f.controls.begin(f.entry.id,prepared.operation);
   const settled=await ended(f,prepared.operation);
   assert.equal(settled.phase,'needs_evidence',JSON.stringify(settled.detail));

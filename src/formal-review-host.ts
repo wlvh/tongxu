@@ -257,7 +257,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   }
  }
  async settleInterruptedReview(){
-  const records=this.records(),state=records.state(this.operation),original=state.stages[0];
+  const records=this.records(),state=records.state(this.operation),original=this.roundStages(state)[0];
   if(!state.canCheckInterruptedReview||!original||this.ownsDual())
    throw new Error('formal_original_interrupted_review_unverified');
   const work=await this.verifyEndedReviewWorkspace();

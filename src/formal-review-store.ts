@@ -972,7 +972,8 @@ export class FormalReviews{
     const fixWorkspaceRelease=f.events.find(e=>e.kind==='formal_review_fix_workspace_release')?.data as {generation:number;record:FormalFixClosure}|undefined;
     const fixWorkspaceReleased=f.events.some(e=>e.kind==='formal_review_fix_workspace_released');
     const executionRound=this.executionRound(f);
-    const roundInputs=stages.filter(s=>s.dispatched&&s.stage.key.startsWith('round-'+executionRound+'/'));
+    const roundPrefix='round-'+executionRound+'/',roundStages=stages.filter(s=>s.stage.key.startsWith(roundPrefix));
+    const roundInputs=roundStages.filter(s=>s.dispatched);
     // Eligibility is a chance to examine originals, not proof that a writer
     // ended or that any registered test ran.
     const canReadFixOriginals=!!f.request.workflowReview&&!stored&&!captureGap&&
@@ -981,12 +982,15 @@ export class FormalReviews{
     const canCheckUnstarted=holdsTarget&&!stored&&!captureGap&&!replacement&&
       (f.request.candidateMaterialOnly?stages.length<=1&&stages.every(s=>!s.dispatched&&!s.returned):
         !stages.length||!!this.unstartedReviewer(f.request,stages));
-    const initial=stages[0],canCheckInterruptedReview=holdsTarget&&!stored&&!captureGap&&!replacement&&
-      !!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&last?.phase==='waiting'&&
-      ['formal_candidate_no_longer_current','formal_original_interrupted_review_unverified'].includes(last.detail?.reason)&&
-      stages.length===1&&initial?.stage.key==='round-'+executionRound+'/correctness-initial'&&initial.dispatched&&!initial.returned;
+    const stopped=f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request);
+    const waitingForInterruptedReview=last?.phase==='waiting'&&
+      ['formal_candidate_no_longer_current','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
+    const initial=roundStages[0],canCheckInterruptedReview=holdsTarget&&!stored&&!captureGap&&
+      !!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&(stopped||waitingForInterruptedReview)&&
+      roundStages.length===1&&initial?.stage.key===roundPrefix+'correctness-initial'&&initial.dispatched&&!initial.returned&&
+      !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
     return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
-      stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped:f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request),stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
+      stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   replaceEndedDual(id:string,round:number,keys:string[],ended:Row[],workspace:Row|null,observations:OwnerObservation[]){return this.transaction(()=>{
@@ -1096,7 +1100,7 @@ export class FormalReviews{
       verifyCaptureGap(f.request.directory,gap);
     }else if(gap.failedPeerPrompt!==undefined)throw new Error('formal_capture_gap_unbound');
     if(gap.reason==='formal_original_native_turn_interrupted'){
-      if(!state.canCheckInterruptedReview||!gap.interruptedReadback||gap.unretainedStage!==state.stages[0].stage.key||
+      if(!state.canCheckInterruptedReview||!gap.interruptedReadback||gap.unretainedStage!==prefix+'correctness-initial'||
          gap.lanes.length!==1||gap.lanes[0]?.role!=='reviewer')
         throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
