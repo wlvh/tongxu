@@ -6,6 +6,8 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {exactKeys,isAuthorityDigest,type OwnerProposal} from './authority-contract.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
+import {applyWorkOwnerProposal} from './project-work-runtime.js';
+import type {ProjectChatScope} from './project-chat.js';
 
 type Source={id:string;store:string;item:string};
 const reason=(e:unknown)=>e instanceof Error&&/^[a-z0-9_]+$/.test(e.message)?e.message:'owner_control_source_unavailable';
@@ -17,6 +19,44 @@ export class OwnerControls{
   private source(id:string){const s=this.sources.find(x=>x.id===id);if(!s||!this.selected.includes(id))throw new Error('owner_control_task_not_selected');return s;}
   async state(){return Promise.all(this.selected.map(async id=>{const source=this.source(id),recordSourceId=hash(canonical(['owner-record-source',source.store]));try{return {source:id,recordSourceId,available:true,...await QueueStore.observeOwnerTask(source.store,source.item)};}catch(e){return {source:id,recordSourceId,available:false,reason:reason(e),permissionsGranted:false};}}));}
   async baseline(id:string,sha:string){const s=this.source(id);if(!isAuthorityDigest(sha))throw new Error('baseline_not_selected');return QueueStore.observeOwnerBaseline(s.store,s.item,sha);}
+  async localScope(id:string,sha:string,scope:ProjectChatScope,readIssue:(issue:number)=>Promise<string>,assertSelection:()=>void){
+    const s=this.source(id),state=await QueueStore.observeOwnerTask(s.store,s.item);
+    const request=state.requests.find(r=>r.proposalSha256===sha),proposal=request?.proposal;
+    if(!request||proposal?.kind!=='adopt_scope'||request.applied||state.repository!==scope.repository.fullName||proposal.previousAdoption!==state.latestAdoption)
+      throw new Error('owner_control_proposal_outside_task');
+    const issueBodySha256=hash(await readIssue(state.issue));
+    const q=await QueueStore.open(s.store);
+    let requestId:string,profile;
+    try{
+      ({profile}=q.authority().configuration());
+      if(profile.executionKind!=='github'||!profile.sharedAccountApproval||profile.ownerId!==scope.account.id||
+         profile.executorId!==scope.account.id||profile.repository!==state.repository||profile.issue!==state.issue)
+        throw new Error('project_work_owner_identity_not_configured');
+      ({requestId}=q.authority().proposal(sha));
+    }finally{q.close();}
+    return {
+      preview:{formalScope:true,project:state.repository,issue:state.issue,target:state.target,scopeVersion:proposal.scopeVersion,
+        proposalSha256:sha,issueBodySha256,...proposal.body},
+      perform:async()=>{
+        if(hash(await readIssue(state.issue))!==issueBodySha256)throw new Error('owner_scope_issue_body_changed');
+        const current=await QueueStore.open(s.store);
+        try{
+          const check=()=>{
+            assertSelection();
+            current.withOwnerTask(s.item,state.scopeId,state.target,records=>{
+              const latest=records.forScope(state.scopeId,{item:s.item,target:state.target});
+              if(canonical(records.configuration().profile)!==canonical(profile)||latest.latestAdoption!==proposal.previousAdoption||
+                 !latest.requests.some(row=>row.proposalSha256===sha&&!row.applied))
+                throw new Error('owner_scope_previous_version_changed');
+            });
+          };
+          check();
+          const adoption=await applyWorkOwnerProposal(s.store,profile,proposal,requestId,join(s.store,'workbench-owner-decisions'),check);
+          return {adoption,sourceUrl:current.authority().inspectRecordedDecision(adoption).source.sourceUrl};
+        }finally{current.close();}
+      }
+    };
+  }
   async prepare(id:string,body:any){
     const s=this.source(id),current=await QueueStore.observeOwnerTask(s.store,s.item);let proposal:OwnerProposal;
     if(body?.kind==='baseline'&&exactKeys(body,['kind','adoption','contents'])){

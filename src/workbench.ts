@@ -1132,7 +1132,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const delivery=/^\/api\/delivery\/([a-z0-9-]{1,64})\/(prepare|apply)$/.exec(url.pathname);
         const deliveryWork=/^\/api\/delivery-work\/([a-z0-9-]{1,64})\/(prepare|owner-apply|run|reconcile|close-unstarted)$/.exec(url.pathname);
         const batchPreparation=/^\/api\/delivery-preparation\/([a-z0-9-]{1,64})\/register$/.exec(url.pathname);
-        const owner=/^\/api\/owner-control\/([a-z0-9-]{1,64})\/(prepare|apply)$/.exec(url.pathname);
+        const owner=/^\/api\/owner-control\/([a-z0-9-]{1,64})\/(prepare|apply|confirm-scope)$/.exec(url.pathname);
         const followup=/^\/api\/scope-followup\/([a-z0-9-]{1,64})\/(prepare|observe|owner-prepare|owner-apply|start|cancel|native|close-interrupted)$/.exec(url.pathname);
         const arrangement=/^\/api\/organization\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/apply$/.exec(url.pathname);
         const overallBaseline=/^\/api\/overall-baseline\/([a-z0-9-]{1,64})\/prepare$/.exec(url.pathname);
@@ -1161,7 +1161,21 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(delivery){json(res,200,delivery[2]==='prepare'?await deliveryControls!.prepare(delivery[1]!,body):await deliveryControls!.apply(delivery[1]!,body));return;}
         if(deliveryWork){const id=deliveryWork[1]!,action=deliveryWork[2]!;if(action==='prepare')json(res,200,await deliveryExecution!.prepare(id,body));else if(action==='owner-apply')json(res,200,await deliveryExecution!.applyOwner(id,body));else json(res,202,await withAI(()=>deliveryExecution!.begin(id,action as 'run'|'reconcile'|'close-unstarted',body)));return;}
         if(batchPreparation){json(res,200,await deliveryControls!.register(batchPreparation[1]!,body));return;}
-        if(owner){json(res,200,owner[2]==='prepare'?await ownerControls!.prepare(owner[1]!,body):await ownerControls!.apply(owner[1]!,body));return;}
+        if(owner){
+          if(owner[2]==='confirm-scope'){
+            if(!selection||!exactKeys(body,['proposalSha256'])||!isAuthorityDigest(body.proposalSha256))throw new Error('owner_control_form_invalid');
+            const readIssue=async(number:number)=>{
+              await verifyProject(selection);
+              return (await github!.readRegisteredIssue(selection,number)).item.body;
+            };
+            const prepared=await ownerControls!.localScope(owner[1]!,body.proposalSha256,selection,readIssue,()=>{
+              if(closing)throw new Error('workbench_closing');
+              github!.assertSelection(selection);
+            });
+            json(res,202,await workOwner.requestFormalScope(selection,owner[1]!,body.proposalSha256,prepared.preview,prepared.perform));
+          }else json(res,200,owner[2]==='prepare'?await ownerControls!.prepare(owner[1]!,body):await ownerControls!.apply(owner[1]!,body));
+          return;
+        }
         if(followup){const action=followup[2]!,source=followup[1]!;if(action==='prepare')json(res,200,await withAI(()=>scopeFollowups!.prepare(source,body)));else if(action==='observe')json(res,200,await scopeFollowups!.observe(source,body));else if(action==='owner-prepare'||action==='owner-apply')json(res,200,await scopeFollowups!.owner(source,action==='owner-prepare'?'prepare':'apply',body));else if(action==='native')json(res,200,await scopeFollowups!.native(source,body));else json(res,202,withAI(()=>scopeFollowups!.begin(source,action as 'start'|'cancel'|'close-interrupted',body)));return;}
         if(overallBaseline){json(res,200,await overall!.prepareFromBaseline(overallBaseline[1]!,body));return;}
         if(retrospective){json(res,202,await withAI(()=>overall!.begin(retrospective[1]!,retrospective[2]! as any,body)));return;}

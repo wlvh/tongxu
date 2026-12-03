@@ -14,6 +14,12 @@ export type OwnerObservation = {
   graphRaw:Buffer; commentRaw:Buffer;
 };
 const verifiedObservations=new WeakSet<object>();
+export function parseOwnerDecision(text:string,proposalSha256:string){
+  const body=text.trim(),fence=/^```(?:json)?\r?\n([\s\S]*)\r?\n```$/.exec(body);let decision:any;
+  try{decision=JSON.parse(fence?fence[1]!:body);}catch{throw new Error('owner_source_not_an_exact_decision');}
+  if(!exactKeys(decision,['schemaVersion','kind','proposalSha256','decision'])||decision.schemaVersion!==1||decision.kind!=='tongxu-owner-decision'||decision.proposalSha256!==proposalSha256||decision.decision!=='approve')throw new Error('owner_source_not_an_exact_decision');
+  return decision;
+}
 /** Only the bounded provider reader constructs observations. A serialized
  * verified flag is not authority. Author AND last-editor attribution matter. */
 function verifyOwnerObservation(profile:AuthorityProfile,profileSha256:string,proposalSha256:string,commentId:number,graphRaw:Buffer,commentRaw:Buffer,readAt:string):OwnerObservation {
@@ -28,9 +34,7 @@ function verifyOwnerObservation(profile:AuthorityProfile,profileSha256:string,pr
   if(node.lastEditedAt!==null&&!authorityTime(node.lastEditedAt))throw new Error('owner_editor_attribution_unavailable');
   if(node.editor!==null&&(node.editor?.__typename!=='User'||node.editor.databaseId!==profile.ownerId))throw new Error('owner_source_edited_by_another_identity');
   if(node.lastEditedAt!==null&&(node.editor===null||Date.parse(node.lastEditedAt)>Date.parse(node.updatedAt)||Date.parse(node.lastEditedAt)<Date.parse(node.createdAt)))throw new Error('owner_editor_attribution_unavailable');
-  const body=comment.body.trim(),fence=/^```(?:json)?\r?\n([\s\S]*)\r?\n```$/.exec(body);let decision:any;
-  try{decision=JSON.parse(fence?fence[1]!:body);}catch{throw new Error('owner_source_not_an_exact_decision');}
-  if(!exactKeys(decision,['schemaVersion','kind','proposalSha256','decision'])||decision.schemaVersion!==1||decision.kind!=='tongxu-owner-decision'||decision.proposalSha256!==proposalSha256||decision.decision!=='approve')throw new Error('owner_source_not_an_exact_decision');
+  const decision=parseOwnerDecision(comment.body,proposalSha256);
   const value=Object.freeze({profileSha256,proposalSha256,commentId,sourceNodeId:node.id as string,issue:profile.issue,repository:profile.repository,authorId:node.author.databaseId as number,editorId:node.editor?.databaseId??null,executorId:actor.databaseId as number,createdAt:comment.created_at as string,updatedAt:comment.updated_at as string,lastEditedAt:node.lastEditedAt as string|null,readAt,semanticSha256:hash(canonical(decision)),sourceBodySha256:hash(comment.body),sourceUrl:url,executionKind:profile.executionKind,graphRaw:Buffer.from(graphRaw),commentRaw:Buffer.from(commentRaw)});
   verifiedObservations.add(value);return value;
 }

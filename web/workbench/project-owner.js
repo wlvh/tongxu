@@ -1,6 +1,19 @@
 const token=location.hash.slice(1);history.replaceState(null,'',location.pathname);const view=document.getElementById('preview'),status=document.getElementById('status'),approve=document.getElementById('approve'),decline=document.getElementById('decline');let pending=false;
 async function call(action){const r=await fetch('/api/project-owner'+action,{method:action?'POST':'GET',headers:{Authorization:'Owner '+token,...(action?{'Content-Type':'application/json'}:{})},...(action?{body:'{}'}:{})});const j=await r.json();if(!r.ok)throw new Error(j.error);return j;}
-call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.issueRevision){
+call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.formalScope){
+  document.querySelector('h1').textContent='核对并采用正式范围';
+  document.getElementById('scope-description').textContent='确认后，同序会用已登记的 GitHub 账号记录这份范围决定并读回原评论。正式审查、技术接收、发布、合入及本人验收各自沿原流程核对。';
+  approve.textContent='采用这份准确范围';
+  for(const [label,value] of [['项目',p.project],['Issue',p.issue],['目标分支',p.target],['范围版本',p.scopeVersion],
+    ['目标',p.goals],['不在范围内',p.nonGoals],['需要保留',p.preserve],['验收',p.acceptance],['限制',p.constraints],
+    ['打开时读到的 Issue 正文摘要',p.issueBodySha256],['提议摘要',p.proposalSha256]]){
+    const title=document.createElement('h3'),text=document.createElement('pre');title.textContent=label;
+    text.textContent=Array.isArray(value)?value.join('\n'):value;view.append(title,text);
+  }
+  approve.disabled=decline.disabled=j.used;
+  status.textContent=j.used?'本窗口已处理，请返回原工作台查看。':'请核对这次采用的完整范围。';
+  return;
+}if(p.issueRevision){
   document.querySelector('h1').textContent='核对并发布 Issue 修订';
   document.getElementById('scope-description').textContent='确认后将更新这条 GitHub Issue 并读回正文，随后仍需两家公司复核。';
   approve.textContent='发布这份准确正文';

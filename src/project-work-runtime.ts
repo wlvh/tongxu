@@ -8,7 +8,7 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {regular,exists,git,mutateGit,safeEnv,processState} from './repair-workspace.js';
 import {parseAuthorityProfile,ownerDecisionText,type AuthorityProfile,type OwnerProposal} from './authority-contract.js';
-import {readOwnerSource} from './authority-source.js';
+import {parseOwnerDecision,readOwnerSource} from './authority-source.js';
 import {QueueStore} from './queue-store.js';
 import {selectGhExecutable,assertGhExecutableUnchanged} from './gh-executable.js';
 import {fixedGit,type FixedRepository} from './project-work-preparation.js';
@@ -49,7 +49,12 @@ export async function applyWorkOwnerProposal(store:string,profile:AuthorityProfi
     for(let page=1;page<=10;page++){
       const rows=await gh(['api','--hostname','github.com','--method','GET',`repos/${profile.repository}/issues/${profile.issue}/comments?per_page=100&page=${page}`]);
       if(!Array.isArray(rows))throw new Error('project_work_owner_comments_invalid');
-      for(const row of rows)if(row.body?.trim()===body.trim()&&row.user?.id===profile.ownerId){if(comment!==null&&comment!==row.id)throw new Error('project_work_owner_source_ambiguous');comment=row.id;}
+      for(const row of rows){
+        if(row.user?.id!==profile.ownerId||typeof row.body!=='string'||!Number.isSafeInteger(row.id))continue;
+        try{parseOwnerDecision(row.body,sha);}catch{continue;}
+        if(comment!==null&&comment!==row.id)throw new Error('project_work_owner_source_ambiguous');
+        comment=row.id;
+      }
       if(rows.length<100)break;if(page===10)throw new Error('project_work_owner_comments_incomplete');
     }
     if(comment===null){
@@ -57,7 +62,9 @@ export async function applyWorkOwnerProposal(store:string,profile:AuthorityProfi
       const viewer=await gh(['api','--hostname','github.com','user']);
       if(viewer.id!==profile.ownerId||viewer.id!==profile.executorId||!profile.sharedAccountApproval)throw new Error('project_work_owner_identity_not_configured');
       await writeFixed(join(directory,sha+'-body.json'),canonical({body}));
-      await writeFixed(intent,canonical({at:new Date().toISOString(),proposalSha256:sha,repository:profile.repository,issue:profile.issue,bodySha256:hash(body),automaticResend:false}));
+      beforePost();
+      try{await writeFile(intent,canonical({at:new Date().toISOString(),proposalSha256:sha,repository:profile.repository,issue:profile.issue,bodySha256:hash(body),automaticResend:false}),{flag:'wx',mode:0o600});}
+      catch(error){if((error as NodeJS.ErrnoException).code==='EEXIST')throw new Error('project_work_owner_source_unknown');throw error;}
       const row=await gh(['api','--hostname','github.com','--method','POST',`repos/${profile.repository}/issues/${profile.issue}/comments`,'--input',join(directory,sha+'-body.json')]);
       if(!Number.isSafeInteger(row.id)||row.body?.trim()!==body.trim())throw new Error('project_work_owner_source_unknown');comment=row.id;
     }
