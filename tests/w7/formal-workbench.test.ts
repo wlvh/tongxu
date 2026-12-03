@@ -3212,10 +3212,19 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
  if(stoppedScenario){
   assert.equal((await f.controls.stop(f.entry.id,prepared.operation)).stopped,true);
  }else if(sourceChange==='owner-renewed'){
-  await new Promise(resolve=>setTimeout(resolve,ownerObservationAgeMs!+600));
-  const interim=await f.controls.report(f.entry.id,prepared.operation);
-  assert.equal(interim.controllerActive,true,JSON.stringify(interim.detail));
-  assert.equal((await f.calls()).length,1);
+  const hold=remote!.statePath+'.hold-pull';
+  const directory=f.q.formalReviews().state(prepared.operation).request.directory;
+  const observations=async()=>(await readdir(directory)).filter(name=>name.startsWith('authority-')).sort();
+  const before=await observations();
+  await writeFile(hold,'hold the current PR GET');
+  try{
+   await waitFor(()=>exists(hold+'.waiting'));
+   await new Promise(resolve=>setTimeout(resolve,ownerObservationAgeMs!+600));
+   assert.ok((await observations()).length>before.length,'Owner sources must be checked while the PR GET is still pending');
+   const interim=await f.controls.report(f.entry.id,prepared.operation);
+   assert.equal(interim.controllerActive,true,JSON.stringify(interim.detail));
+   assert.equal((await f.calls()).length,1);
+  }finally{await rm(hold,{force:true});}
   await writeFile(release,'allow original result after authority renewal');
  }else if(sourceChange==='owner-removed'){
   const records=structuredClone(f.owner.records),[source]=f.owner.a.sourceRequests(f.entry.authorization.receive);

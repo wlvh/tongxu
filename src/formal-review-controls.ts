@@ -1131,31 +1131,30 @@ export class FormalReviewControls{
   if(this.readOriginal!==readSource)return run();
   const {pr}=host.q.formalDeliveryAnchor(source.item);
   const sourceInterval=Math.floor(host.q.events().configurationFor(pr).pollIntervalMs/2);
-  const ownerInterval=host.ownerObservationInterval();
-  const interval=Math.min(sourceInterval,ownerInterval);
-  let nextSourceCheck=performance.now()+sourceInterval;
-  let timer:ReturnType<typeof setTimeout>|undefined,active:Promise<void>|undefined,finished=false;
-  const schedule=()=>{
-   if(finished)return;
-   timer=setTimeout(()=>{
-    // The existing watchdog consumes the recorded source state. A failed
-    // check never extends freshness, and a changed PR stops the original turn.
-    const reads=[host.renewOwnerSources(ownerInterval)];
-    if(sourceInterval<=ownerInterval||performance.now()>=nextSourceCheck){
-     nextSourceCheck=performance.now()+sourceInterval;
-     reads.push(sourceTick(source.store,false,{items:[source.item],prs:[pr]}).then(()=>{}));
-    }
-    active=Promise.allSettled(reads).then(()=>{}).finally(schedule);
-   },interval);
-   timer.unref();
+  const watch=(interval:number,read:()=>Promise<unknown>)=>{
+   let timer:ReturnType<typeof setTimeout>|undefined,active:Promise<void>|undefined,finished=false;
+   const schedule=()=>{
+    if(finished)return;
+    timer=setTimeout(()=>{
+     active=Promise.resolve().then(()=>{
+      if(!host.q.formalReviews().state(host.operation).stopped)return read();
+     }).then(()=>{},()=>{}).finally(schedule);
+    },interval);
+    timer.unref();
+   };
+   schedule();
+   return ()=>{
+    finished=true;
+    clearTimeout(timer);
+    return active;
+   };
   };
-  schedule();
+  // The two reads age independently. A slow PR scan must not delay the next
+  // Owner read, and neither reader overlaps its own preceding check.
+  const stopOwner=watch(host.ownerObservationInterval(),()=>host.renewOwnerSources());
+  const stopSource=watch(sourceInterval,()=>sourceTick(source.store,false,{items:[source.item],prs:[pr]}));
   try{return await run();}
-  finally{
-   finished=true;
-   clearTimeout(timer);
-   await active;
-  }
+  finally{await Promise.all([stopOwner(),stopSource()]);}
  }
  private makeHost(q:QueueStore,operation:string,state:Row,entry:FormalEntry,source:Source){
    const request=state.request as FormalFrozenRequest;

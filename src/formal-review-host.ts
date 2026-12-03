@@ -135,9 +135,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  ownerObservationInterval(){
   return Math.floor(this.q.authority().configuration().profile.maxObservationAgeMs/2);
  }
- async renewOwnerSources(interval:number){
-  if(!this.observations.length||this.observations.every(o=>Date.now()-Date.parse(o.readAt)<interval))return;
-  await this.sources();
+ async renewOwnerSources(){
+  if(this.observations.length)await this.sources();
  }
  private sources(){
   return this.observingOwner??=this.readOwnerSources().finally(()=>{this.observingOwner=undefined;});

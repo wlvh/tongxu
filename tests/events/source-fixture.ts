@@ -32,7 +32,14 @@ export async function sourceFixture(t:test.TestContext,repository='fixture/event
   });
   const statePath=join(root,'source.json'),exe=join(root,'gh-source.mjs');
   const state={H:'a'.repeat(40),B:'b'.repeat(40),target:'main',body:null,updatedAt:'2026-10-20T00:00:00Z',comments:[],inline:[],reviews:[],checks:[],statuses:[],mode:'normal',prReads:0,requests:[]};await writeFile(statePath,JSON.stringify(state),{mode:0o600});
-  const source=`#!${process.execPath}\nimport fs from 'node:fs';const withSourceState=${withSourceState.toString()};withSourceState(${JSON.stringify(statePath)},s=>{
+  const source=`#!${process.execPath}\nimport fs from 'node:fs';
+const hold=${JSON.stringify(statePath+'.hold-pull')};
+if(process.argv.at(-1)===${JSON.stringify('repos/'+repository+'/pulls/'+pr)}&&fs.existsSync(hold)){
+ fs.writeFileSync(hold+'.waiting','reading PR');
+ const deadline=Date.now()+15000;
+ while(fs.existsSync(hold)&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,25));
+}
+const withSourceState=${withSourceState.toString()};withSourceState(${JSON.stringify(statePath)},s=>{
 const args=process.argv.slice(2),path=args.at(-1),method=args[args.indexOf('--method')+1];s.requests.push({path,method,env:Object.keys(process.env)});const prefix=${JSON.stringify('repos/'+repository)},pr=${JSON.stringify(pr)},repoId=${JSON.stringify(repositoryId)};let status=200,value,link='';
 if(method==='POST'&&path==='graphql'){
 const {query,variables:v}=JSON.parse(fs.readFileSync(0,'utf8'));
