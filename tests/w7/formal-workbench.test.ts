@@ -3145,17 +3145,29 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
-test('Antigravity completes a Google formal second seat and exchanges in its original checkout',async t=>{
+for(const permission of [false,true])test('Antigravity completes a Google formal second seat and exchanges in its original checkout'+(permission?' after one explicit command decision':''),async t=>{
  const {f,peer}=await dualPrograms(t,'pass');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const original=await readFile(peer.binary,'utf8');
  const marker="envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))";
  assert.ok(original.includes(marker));
- await writeFile(peer.binary,original.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
+ let peerCode=original.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
    .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
    .replace('result={sessionId:session,configOptions:options()', 'result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()')
    .replace(marker,"context=JSON.parse(input),envelope=context.taskAndEvidence")
-   .replace("if(m.method==='session/prompt'){","if(m.method==='session/prompt'){if(!fs.existsSync('.git')||!fs.existsSync('AGENTS.md'))throw Error('fixture_checkout_missing');"));
+   .replace("if(m.method==='session/prompt'){","if(m.method==='session/prompt'){if(!fs.existsSync('.git')||!fs.existsSync('AGENTS.md'))throw Error('fixture_checkout_missing');");
+ if(permission)peerCode=peerCode
+   .replace("let session=","let waiting;let session=")
+   .replace("if(!m.method)return;","if(!m.method){if(waiting&&m.id==='fixture-permission'&&m.result?.outcome?.optionId==='allow'){emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;}return;}")
+   .replace(" if(!(mode==='unsolicited-between-inputs'&&turn===2))emit(chunk(outputText));",`
+ if(turn===1){
+  waiting={id:m.id,chunk:chunk(outputText)};
+  emit({method:'session/request_permission',id:'fixture-permission',params:{sessionId:session,toolCall:{toolCallId:'fixture-git-status',
+   kind:'execute',rawInput:{CommandLine:'git status --short'}},options:[{optionId:'allow',kind:'allow_once'},{optionId:'deny',kind:'reject_once'}]}});
+  return;
+ }
+ if(!(mode==='unsolicited-between-inputs'&&turn===2))emit(chunk(outputText));`);
+ await writeFile(peer.binary,peerCode);
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:repository}},roles:{
    formal_peer:{tool:'agy',executable:peer.binary,model,effort:'max',resolvedModel:null,settingsRevision:0,
      role:'formal_peer',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
@@ -3169,6 +3181,16 @@ test('Antigravity completes a Google formal second seat and exchanges in its ori
  snapshot.roles.formal_peer!.model=model;
  const prepared=await f.controls.prepare(f.entry.id,'formal-google-original');
  await f.controls.begin(f.entry.id,prepared.operation);
+ if(permission){
+  const get=async()=>(await f.controls.report(f.entry.id,prepared.operation)).nativeCommand;
+  await waitFor(async()=>!!await get());
+  const command=(await get())!;
+  assert.equal(command.command,'git status --short');
+  assert.equal((await peer.calls()).length,1);
+  await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,'0'.repeat(64),'accept'),/native_command_approval_changed/);
+  await f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept');
+  await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
+ }
  const report=await ended(f,prepared.operation);
  assert.equal(report.phase,'pass',JSON.stringify(report.detail));
  assert.equal(report.formalPeerCompany,'Google');

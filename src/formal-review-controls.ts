@@ -17,6 +17,7 @@ import {replayToolReceipt} from './implementation-edits.js';
 import {regular,exists,processState,tree,treeHash,git,gitReadOnly,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
 import {assertRepairNotRevoked,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
+import type {AgyPermissionDecision} from './agy-permissions.js';
 import {exactKeys,isAuthorityDigest,safeRelativePath} from './authority-contract.js';
 import {messageId} from './message-contract.js';
 import {readEventSource,eventMaterialHash,type EventSourceObservation} from './event-source.js';
@@ -147,13 +148,14 @@ export class FormalReviewControls{
  }
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
  private public(s:Row,q?:QueueStore){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0,criteria=formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination),formalPeer=formalPeerSummary(s.request),controllerActive=this.active.has(s.operation);
+  const nativeCommand=controllerActive&&!s.stopped?this.hosts.get(s.operation)?.dual.kimi?.currentCommandApproval():null;
   const materialStatus=r?.status==='pass'||r?.recordedStatus==='pass'?q?.formalReviews().reviewMaterialStatus(s.operation):undefined;
   const nativeReviewClosed=r?.status==='needs_evidence'&&
-    ['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(s.captureGap?.reason);
+    ['formal_original_native_turn_interrupted','formal_agy_permission_interrupted','native_model_cyber_policy_refused'].includes(s.captureGap?.reason);
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(formalPeerIsAgy(s.request)?{formalPeerCompany:'Google',formalPeerModel:s.request.aiSelections.verifier_impact.model}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
-   canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||s.captureGap?.reason==='formal_original_native_turn_interrupted'),
+   ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_agy_permission_interrupted'].includes(s.captureGap?.reason)),
    canCheckRefusedReview:!controllerActive&&!s.terminal&&(s.canCheckRefusedReview||s.captureGap?.reason==='native_model_cyber_policy_refused'),controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
  private async verifyHistoricalWork(q:QueueStore,s:Row){
   const records=q.formalReviews(),request=s.request as FormalFrozenRequest,source=request.historicalWorkTestSource?records.state(request.historicalWorkTestSource):s;
@@ -1119,13 +1121,27 @@ export class FormalReviewControls{
    const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest,workCheck);return this.public(registered);
   }finally{q.close();}
  }
+ async answerNativeCommand(id:string,operation:string,sha256:string,decision:AgyPermissionDecision){
+  const {source}=this.entry(id),host=this.hosts.get(operation),peer=host?.dual.kimi;
+  if(!this.accepting||!this.active.has(operation)||!host||host.q.directory!==source.store||host.request.entry!==id||
+     peer?.tool!=='agy'||peer.currentCommandApproval()?.sha256!==sha256)
+    throw new Error('native_command_approval_changed');
+  const stage=host.activeStage();
+  if(stage.role!=='verifier_impact')throw new Error('native_command_approval_changed');
+  await host.refresh(stage);
+  return host.effect(stage,()=>{
+   if(!this.active.has(operation)||host.dual.kimi!==peer)throw new Error('native_command_approval_changed');
+   peer.respondToAgyCommand(sha256,decision);
+   return {operation,sha256,decision};
+  });
+ }
  async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void){
   const {source}=this.entry(id),q=await QueueStore.open(source.store);let state:Row;
   try{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
    const settling=state.canCheckEndedFix||state.canCheckInterruptedReview||state.canCheckRefusedReview||
-     !state.terminal&&['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(state.captureGap?.reason);
+     !state.terminal&&['formal_original_native_turn_interrupted','formal_agy_permission_interrupted','native_model_cyber_policy_refused'].includes(state.captureGap?.reason);
    if((state.terminal||state.stopped||state.detail?.reason==='native_model_cyber_policy_refused')&&!settling)return this.public(state,q);
    if(!settling)admit?.(state.request);
   }finally{q.close();}

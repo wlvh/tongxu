@@ -1,0 +1,38 @@
+import {canonical} from './comparison.js';
+import {hash} from './snapshot.js';
+
+export type AgyPermissionDecision='accept'|'decline';
+
+const identifier=(value:unknown): value is string=>typeof value==='string'&&!!value&&value.length<=512&&!value.includes('\0');
+
+export function agyCommandPermission(frame:any,sessionId:string){
+  const params=frame?.params,tool=params?.toolCall,command=tool?.rawInput?.CommandLine;
+  if(frame?.jsonrpc!=='2.0'||frame.method!=='session/request_permission'||
+     !(identifier(frame.id)||Number.isSafeInteger(frame.id))||params?.sessionId!==sessionId||
+     tool?.kind!=='execute'||!identifier(tool.toolCallId)||
+     typeof command!=='string'||!command.trim()||command.length>32768||command.includes('\0')||
+     !Array.isArray(params.options)||params.options.length!==2)return null;
+  const allow=params.options.find((option:any)=>option.kind==='allow_once')?.optionId;
+  const deny=params.options.find((option:any)=>option.kind==='reject_once')?.optionId;
+  if(!identifier(allow)||!identifier(deny)||allow===deny)return null;
+  return {id:frame.id,toolCallId:tool.toolCallId,sha256:hash(canonical(frame)),command,allow,deny};
+}
+
+export function verifyAgyPermissionReplies(sent:any[],received:any[],sessionId:string){
+  const requests=new Map<string,NonNullable<ReturnType<typeof agyCommandPermission>>>();
+  for(const frame of received){
+    if(!frame.method||!Object.hasOwn(frame,'id'))continue;
+    const request=agyCommandPermission(frame,sessionId),id=JSON.stringify(frame.id);
+    if(!request||requests.has(id))throw new Error('agy_native_permission_binding_changed');
+    requests.set(id,request);
+  }
+  for(const frame of sent){
+    if(frame.method)continue;
+    const id=JSON.stringify(frame.id),request=requests.get(id),option=frame.result?.outcome?.optionId;
+    if(!request||![request.allow,request.deny].includes(option)||
+       canonical(frame)!==canonical({jsonrpc:'2.0',id:request.id,result:{outcome:{outcome:'selected',optionId:option}}}))
+      throw new Error('agy_native_permission_binding_changed');
+    requests.delete(id);
+  }
+  if(requests.size)throw new Error('agy_native_permission_binding_changed');
+}

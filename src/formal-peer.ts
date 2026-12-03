@@ -8,6 +8,7 @@ import {hash} from './snapshot.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,processState,regular} from './repair-workspace.js';
 import {codexTurnCaptureFiles,nativeCaptureFileLimit,nativeProjectTurnCaptureFiles,nativeTurnCaptureLimit,readRepairSession} from './repair-native.js';
 import {acpOptions,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier} from './additional-cli.js';
+import {verifyAgyPermissionReplies} from './agy-permissions.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {codexSubscriptionProvider} from './live-codex.js';
 import type {FormalStage,FormalReviews} from './formal-review-store.js';
@@ -65,7 +66,8 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const optionChanges=sent.filter(row=>row.method==='session/set_config_option');
   const modelRequest=optionChanges.find(row=>row.params?.configId===acpOptions(session.configOptions,'model')?.id&&row.params?.value===selected.model);
   const effortRequest=optionChanges.find(row=>row.params?.configId===acpOptions(session.configOptions,'thought_level')?.id&&row.params?.value===selected.effort);
-  const turn=sent.at(-1),boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===turn?.id);
+  const turn=sent.findLast(row=>row.method==='session/prompt');
+  const boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===turn?.id);
   const boundary=boundaries[0],text=turn?.params?.prompt?.[0]?.text;
   if(!formalPeerNative(request,native)||!request.nativePeerWorkspace||launch.cwd!==cwd||launch.command!==selected.executable||
      canonical(launch.args)!==canonical(['acp'])||profile.tool!=='agy'||profile.auth!=='subscription'||canonical(profile.files)!=='{}'||
@@ -78,7 +80,8 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
      acpOptions(response(modelRequest.id).result.configOptions,'model')?.currentValue!==selected.model||
      selected.effort!==null&&(!effortRequest||effortRequest.params.sessionId!==native.sessionId||
        acpOptions(response(effortRequest.id).result.configOptions,'thought_level')?.currentValue!==selected.effort)||
-     turn?.method!=='session/prompt'||turn.id!==native.requestId||typeof text!=='string'||hash(text)!==stage.inputSha256||
+     !turn||sent.slice(sent.indexOf(turn)+1).some(row=>row.method)||
+     turn.id!==native.requestId||typeof text!=='string'||hash(text)!==stage.inputSha256||
      canonical(turn.params)!==canonical({sessionId:native.sessionId,prompt:[{type:'text',text}]})||
      boundaries.length!==1||boundary.schemaVersion!==1||
      !Number.isSafeInteger(boundary.stdinBytes)||boundary.stdinBytes<0||boundary.stdinBytes>=input.length||
@@ -87,6 +90,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
      input.subarray(boundary.stdinBytes).toString().split('\n')[0]!==JSON.stringify(turn)||
      hash(JSON.stringify(turn)+'\n')!==boundary.requestSha256)
     fail();
+  verifyAgyPermissionReplies(sent,received,native.sessionId);
   const terminal=response(turn.id),start=frames(output.subarray(0,boundary.stdoutBytes)).length;
   const end=received.indexOf(terminal);
   const effective=received.slice(received.indexOf(response(modelRequest.id))+1,end)
@@ -94,7 +98,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   if(start!==boundary.stdoutEvents||start>end||effective.some(row=>{
     const model=acpOptions(row.params.update.configOptions,'model');
     return row.params.sessionId!==native.sessionId||model&&model.currentValue!==selected.model;
-  })||parseAcpPrompt(received.slice(start,end+1),native.sessionId,terminal.result,selected,true)!==finalText)fail();
+  })||parseAcpPrompt(received.slice(start,end+1),native.sessionId,terminal.result,selected,true,true)!==finalText)fail();
 }
 export function verifyFormalCodexPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>){
   const system=request.effectiveSystems?.peer;

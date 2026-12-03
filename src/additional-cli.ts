@@ -3,7 +3,7 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
 import {readFile,writeFile,mkdir,access,readdir,lstat,realpath,symlink,unlink} from 'node:fs/promises';
-import {readFileSync,readdirSync,existsSync} from 'node:fs';
+import {readFileSync,readdirSync,existsSync,realpathSync} from 'node:fs';
 import {join,dirname,isAbsolute} from 'node:path';
 import {homedir} from 'node:os';
 import {parse as parseToml,stringify as stringifyToml} from 'smol-toml';
@@ -13,6 +13,7 @@ import {selectExternalExecutable,assertExternalExecutable,capturedExternalExecut
 import {regular} from './repair-workspace.js';
 import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
+import {agyCommandPermission,type AgyPermissionDecision} from './agy-permissions.js';
 import type {AdditionalProgram} from './ai-programs.js';
 import type {AIModel,AIModelChoice,AIProvider} from './ai-catalog.js';
 
@@ -156,7 +157,26 @@ export class ExtraCliSession{
   private legacySelectedModel:string|null=null;
   private configurationEventIndex=-1;
   private system='';
-  static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false,beforeNativeLaunch?:()=>void,nativeWorkspace?:string){
+  private agyPermissions=new Map<string,NonNullable<ReturnType<typeof agyCommandPermission>>>();
+  private agyPermissionIds=new Set<string>();
+  private agyPromptActive=false;
+  currentCommandApproval(){
+    const pending=this.agyPermissions.values().next().value;
+    if(!pending||!this.agyPromptActive||this.rpc.exit||this.rpc.failure||!this.nativeWorkspace)return null;
+    return {sha256:pending.sha256,command:pending.command,cwd:this.nativeWorkspace,allowOnce:true};
+  }
+  respondToAgyCommand(sha256:string,decision:AgyPermissionDecision){
+    const current=this.currentCommandApproval(),pending=this.agyPermissions.get(sha256);
+    if(!current||!pending||current.sha256!==sha256||!['accept','decline'].includes(decision)||
+       current.cwd!==realpathSync(current.cwd))throw Error('native_command_approval_changed');
+    this.verifyProfileSync();
+    this.assertCanForward();
+    const optionId=decision==='accept'?pending.allow:pending.deny;
+    this.agyPermissions.delete(sha256);
+    this.rpc.send({id:pending.id,result:{outcome:{outcome:'selected',optionId}}});
+  }
+
+  static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false,beforeNativeLaunch?:()=>void,nativeWorkspace?:string,allowAgyCommandApproval=false){
     if(!prepared)await newStage(directory);const self=new ExtraCliSession(tool,executable,directory,fixture,nativeWorkspace);
     const cwd=nativeWorkspace??join(directory,'workspace');
     try{
@@ -173,7 +193,16 @@ export class ExtraCliSession{
       }
       assertExternalExecutable(selected);
       beforeNativeLaunch?.();
-      self.rpc=new LiveProcess(directory,executable,self.profile.args,cwd,{...process.env,...self.profile.env},undefined,selected,'acp',undefined,undefined,nativeWorkspace?'native-project':undefined);
+      self.rpc=new LiveProcess(directory,executable,self.profile.args,cwd,{...process.env,...self.profile.env},undefined,selected,'acp',
+        undefined,undefined,nativeWorkspace?'native-project':undefined,tool==='agy'&&nativeWorkspace&&allowAgyCommandApproval?frame=>{
+          const request=agyCommandPermission(frame,self.session?.sessionId);
+          if(!request||!self.agyPromptActive)return false;
+          const id=JSON.stringify(request.id);
+          if(self.agyPermissionIds.has(id))return false;
+          self.agyPermissionIds.add(id);
+          self.agyPermissions.set(request.sha256,request);
+          return true;
+        }:undefined);
       self.initial=await self.rpc.request('initialize',extraInitializeParams());
       if(self.initial?.protocolVersion!==1||typeof self.initial.agentInfo?.name!=='string'||
          tool==='agy'&&self.initial.agentInfo.name!=='Antigravity ACP Server')throw Error('external_cli_acp_capability_missing');
@@ -222,7 +251,7 @@ export class ExtraCliSession{
   }
   assertCanForward(){
     if(this.rpc.failure)throw Error(this.rpc.failure);
-    checkAcpSessionEvents(this.rpc.events,this.session.sessionId,!!this.nativeWorkspace);
+    checkAcpSessionEvents(this.rpc.events,this.session.sessionId,!!this.nativeWorkspace,this.tool==='agy');
     const choice=this.choice??this.nativeDefault;
     if(choice)this.checkChoice(choice);
   }
@@ -236,15 +265,19 @@ export class ExtraCliSession{
     if(this.tool==='agy'&&!this.choice)throw Error('agy_google_model_choice_required');
     const send=(gate?:<T>(effect:()=>T)=>T)=>this.rpc.request('session/prompt',{sessionId:this.session.sessionId,prompt:[{type:'text',text:input}]},timeoutMs,growth=>{this.assertCanForward();if(this.rpc.exit)throw Error('executor_closed_before_input');beforeSendSync?.(growth);},gate);
     let result;
-    if(checkRunning){
-      let timer:NodeJS.Timeout|undefined,started=false;
-      const stopped=new Promise<never>((_resolve,reject)=>{timer=setInterval(()=>{
-        if(!started)return;
-        try{checkRunning();}catch(error){reject(error);}
-      },250);});
-      const gate=<T>(effect:()=>T)=>{const start=()=>{const value=effect();started=true;return value;};return dispatchGate?dispatchGate(start):start();};
-      try{result=await Promise.race([stopped,send(gate)]);}finally{clearInterval(timer);}
-    }else result=await send(dispatchGate);
+    this.agyPromptActive=this.tool==='agy';
+    try{
+      if(checkRunning){
+        let timer:NodeJS.Timeout|undefined,started=false;
+        const stopped=new Promise<never>((_resolve,reject)=>{timer=setInterval(()=>{
+          if(!started)return;
+          try{checkRunning();}catch(error){reject(error);}
+        },250);});
+        const gate=<T>(effect:()=>T)=>{const start=()=>{const value=effect();started=true;return value;};return dispatchGate?dispatchGate(start):start();};
+        try{result=await Promise.race([stopped,send(gate)]);}finally{clearInterval(timer);}
+      }else result=await send(dispatchGate);
+    }finally{this.agyPromptActive=false;}
+    if(this.agyPermissions.size)throw Error('agy_native_permission_binding_changed');
     this.assertCanForward();
     const terminal=this.rpc.events.findIndex((m,i)=>i>=index&&!m.method&&m.result===result);
     const requestId=this.rpc.events[terminal]?.id;
@@ -260,7 +293,7 @@ export class ExtraCliSession{
         throw Error(failure.reason);
       }
     }
-    const final=parseAcpPrompt(this.rpc.events.slice(index,terminal+1),this.session.sessionId,result,this.choice??this.nativeDefault,!!this.nativeWorkspace);
+    const final=parseAcpPrompt(this.rpc.events.slice(index,terminal+1),this.session.sessionId,result,this.choice??this.nativeDefault,!!this.nativeWorkspace,this.tool==='agy');
     await this.verifyProfile();this.assertCanForward();
     return {final,requestId};
   }
@@ -323,13 +356,13 @@ export function kimiOriginalProviderFailure(raw:Buffer,input:string){
 }
 /** Session-wide safety/state events are checked independently from per-input
  * text windows. Moving a text boundary must never hide a tool or foreign run. */
-export function checkAcpSessionEvents(events:any[],sessionId:string,nativeProject=false){
-  for(const event of events){if(!event.method)continue;if(event.method!=='session/update')throw Error('external_cli_unexpected_event');if(event.params?.sessionId!==sessionId)throw Error('external_cli_wrong_session');if(!nativeProject&&['tool_call','tool_call_update','plan'].includes(event.params?.update?.sessionUpdate))throw Error('external_cli_tool_boundary_failed');}
+export function checkAcpSessionEvents(events:any[],sessionId:string,nativeProject=false,agy=false){
+  for(const event of events){if(!event.method||agy&&agyCommandPermission(event,sessionId))continue;if(event.method!=='session/update')throw Error('external_cli_unexpected_event');if(event.params?.sessionId!==sessionId)throw Error('external_cli_wrong_session');if(!nativeProject&&['tool_call','tool_call_update','plan'].includes(event.params?.update?.sessionUpdate))throw Error('external_cli_tool_boundary_failed');}
 }
-export function parseAcpPrompt(events:any[],sessionId:string,result:any,choice?:AIModelChoice,nativeProject=false){
+export function parseAcpPrompt(events:any[],sessionId:string,result:any,choice?:AIModelChoice,nativeProject=false,agy=false){
   if(nativeProject&&result?.stopReason==='refusal')throw Error('native_model_refused');
   if(result?.stopReason!=='end_turn')throw Error('external_cli_incomplete_result');let text='';
-  checkAcpSessionEvents(events,sessionId,nativeProject);
+  checkAcpSessionEvents(events,sessionId,nativeProject,agy);
   for(const event of events){if(!event.method)continue;const u=event.params?.update;if(u?.sessionUpdate==='config_option_update'&&choice){const model=acpOptions(u.configOptions,'model'),effort=acpOptions(u.configOptions,'thought_level');if(model&&model.currentValue!==choice.model||effort&&choice.effort!==null&&effort.currentValue!==choice.effort)throw Error('ai_selected_model_not_applied');}if(u?.sessionUpdate==='agent_message_chunk'){if(u.content?.type!=='text'||typeof u.content.text!=='string')throw Error('external_cli_nontext_result');text+=u.content.text;}}
   if(!text.trim()||Buffer.byteLength(text)>1024*1024)throw Error('external_cli_final_missing');return text;
 }

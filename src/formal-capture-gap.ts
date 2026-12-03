@@ -9,10 +9,12 @@ import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {codexCyberPolicyRefusal} from './repair-native.js';
+import {agyCommandPermission} from './agy-permissions.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 
 type Lane=FormalCaptureGap['lanes'][number];
 const streams=['stdin.ndjson','stdout.ndjson','stderr.txt'];
+const missingAgyPermission='native_platform_input_or_approval_required';
 
 export function requireUnsentCapture(directory:string,role:Lane['role'],codex=role==='reviewer'){
   const names=readdirSync(directory);
@@ -25,6 +27,10 @@ export function requireUnsentCapture(directory:string,role:Lane['role'],codex=ro
 /** Read large originals with bounded memory, including at the resource
  * provider's synchronous dispatch check. */
 export function readCaptureGapOriginals(directory:string,names:string[],expected?:Lane['files']):Lane['files']{
+  return readClosedCapture(directory,names,expected);
+}
+
+function readClosedCapture(directory:string,names:string[],expected?:Lane['files'],oldAgyPermission=false):Lane['files']{
   const buffer=Buffer.allocUnsafe(128*1024),files:Lane['files']={};
   for(const name of new Set(names)){
     if(!safeRelativePath(name))throw new Error('formal_capture_gap_unbound');
@@ -56,10 +62,13 @@ export function readCaptureGapOriginals(directory:string,names:string[],expected
     return JSON.parse(bytes.toString());
   };
   const exit=receipt('exit.json'),process=receipt('process.json'),status=receipt('capture-status.json');
-  if(exit.code!==0||exit.signal!==null||process.status!=='spawn_attempted'||processState(process.pid)!=='ended')
+  const validExit=oldAgyPermission?exit.code===null&&exit.signal==='SIGKILL':exit.code===0&&exit.signal===null;
+  if(!validExit||process.status!=='spawn_attempted'||processState(process.pid)!=='ended')
     throw new Error('formal_capture_gap_process_unresolved');
-  if(readdirSync(directory).includes('capture-failure.json')||status.status!=='complete'||status.failure!==null||
-     streams.some(name=>!files[name]||files[name].sha256!==status.files?.[name]))
+  const validStatus=oldAgyPermission?status.status==='failed'&&status.failure===missingAgyPermission&&
+    receipt('capture-failure.json').reason===missingAgyPermission:
+    !readdirSync(directory).includes('capture-failure.json')&&status.status==='complete'&&status.failure===null;
+  if(!validStatus||streams.some(name=>!files[name]||files[name].sha256!==status.files?.[name]))
     throw new Error('formal_capture_gap_unbound');
   if(files['native-tool-transports.json']){
     const transports=receipt('native-tool-transports.json');
@@ -76,6 +85,9 @@ const lookupInitialize={clientInfo:{name:'tongxu-formal-interrupted-readback',ve
 const lookupArgs=['app-server','--listen','stdio://'];
 const interruptedReadName=/^interrupted-review-read-[a-f0-9-]{36}$/;
 const interruptedUnverified=()=>new Error('formal_original_interrupted_review_unverified');
+const agyReadName=/^agy-permission-read-[a-f0-9-]{36}$/;
+const agyOriginalFiles=[...closedCaptureFiles,'capture-failure.json','native-interaction-request.json',
+  'initialize.json','session.json','executable.json','native-project.json','profile.json','prompt-boundaries.ndjson'];
 
 function capturedRead(directory:string,files:Lane['files']){
   return (name:string)=>{
@@ -168,6 +180,99 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
   return {proof,lane};
 }
 
+const rpcFrames=(wire:string)=>wire.trimEnd().split('\n').map(line=>JSON.parse(line));
+
+function readEndedAgyPermission(directory:string,files:Lane['files']){
+  const read=capturedRead(directory,files),launch=JSON.parse(read('launch.json'));
+  const session=JSON.parse(read('session.json')),initialize=JSON.parse(read('initialize.json'));
+  const profile=JSON.parse(read('profile.json')),identity=JSON.parse(read('executable.json'));
+  const nativeProject=JSON.parse(read('native-project.json')),sessionId=session.sessionId;
+  const input=read('stdin.ndjson'),output=read('stdout.ndjson');
+  const sent=rpcFrames(input),received=rpcFrames(output);
+  const request=JSON.parse(read('native-interaction-request.json')),permission=agyCommandPermission(request,sessionId);
+  const prompt=sent.at(-1),text=prompt?.params?.prompt?.[0]?.text;
+  const boundaries=rpcFrames(read('prompt-boundaries.ndjson')),boundary=boundaries[0];
+  const receivedRequests=received.filter(frame=>frame.method&&Object.hasOwn(frame,'id'));
+  const reply=(id:unknown)=>received.find(frame=>!frame.method&&frame.id===id)?.result;
+  const updates=received.filter(frame=>frame.method==='session/update').map(frame=>frame.params?.update);
+  if(!permission||request.params.toolCall.status!=='pending'||receivedRequests.length!==1||
+     canonical(receivedRequests[0])!==canonical(request)||canonical(received.at(-1))!==canonical(request)||
+     !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||initialize.agentInfo?.name!=='Antigravity ACP Server'||
+     !initialize.agentCapabilities?.loadSession||canonical(launch.args)!==canonical(['acp'])||
+     !capturedExternalExecutable(launch.executableSelection,launch.command)||
+     canonical(identity.externalSelection)!==canonical(launch.executableSelection)||
+     profile.tool!=='agy'||profile.auth!=='subscription'||canonical(profile.env)!=='{}'||canonical(profile.files)!=='{}'||
+     nativeProject.tool!=='agy'||nativeProject.workspace!==launch.cwd||
+     sent[0]?.method!=='initialize'||canonical(reply(sent[0].id))!==canonical(initialize)||
+     sent[1]?.method!=='session/new'||canonical(sent[1].params)!==canonical({cwd:launch.cwd,mcpServers:[]})||
+     canonical(reply(sent[1].id))!==canonical(session)||
+     sent.slice(2,-1).some(frame=>frame.method!=='session/set_config_option'||frame.params?.sessionId!==sessionId)||
+     prompt?.method!=='session/prompt'||typeof text!=='string'||canonical(prompt.params)!==canonical({sessionId,prompt:[{type:'text',text}]})||
+     received.some(frame=>!frame.method&&frame.id===prompt.id)||updates.some(update=>
+       update?.sessionUpdate==='agent_message_chunk'||['tool_call','tool_call_update'].includes(update?.sessionUpdate)&&
+       (update.toolCallId!==permission.toolCallId||!['pending','in_progress'].includes(update.status)))||
+     boundaries.length!==1||boundary.schemaVersion!==1||boundary.requestId!==prompt.id||
+     !Number.isSafeInteger(boundary.stdinBytes)||boundary.stdinBytes<0||
+     !Number.isSafeInteger(boundary.stdoutBytes)||boundary.stdoutBytes<0||boundary.stdoutBytes>=Buffer.byteLength(output)||
+     hash(Buffer.from(output).subarray(0,boundary.stdoutBytes))!==boundary.stdoutSha256||
+     hash(Buffer.from(input).subarray(0,boundary.stdinBytes))!==boundary.stdinSha256||
+     hash(Buffer.from(input).subarray(boundary.stdinBytes))!==boundary.requestSha256)
+    throw interruptedUnverified();
+  return {launch,sessionId,permission,initialize:sent[0].params,inputSha256:hash(text)};
+}
+
+export async function observeInterruptedAgyPermission(directory:string,stage:FormalStage,workspace:string,executable:string){
+  const files=readClosedCapture(stage.directory,agyOriginalFiles,undefined,true);
+  const original=readEndedAgyPermission(stage.directory,files),{launch,sessionId}=original;
+  if(stage.role!=='verifier_impact'||launch.cwd!==workspace||launch.command!==executable||original.inputSha256!==stage.inputSha256)
+    throw interruptedUnverified();
+  for(const previous of readdirSync(directory).filter(name=>agyReadName.test(name))){
+    const path=join(directory,previous);
+    if(lstatSync(join(path,'launch.json'),{throwIfNoEntry:false})&&
+       !ownedProcessGroupEnded(JSON.parse(readFileSync(join(path,'process.json'),'utf8')).pid))throw interruptedUnverified();
+  }
+  const name='agy-permission-read-'+randomUUID(),location=join(directory,name);
+  await newStage(location);
+  const reader=new LiveProcess(location,launch.command,launch.args,workspace,process.env,undefined,launch.executableSelection,'acp');
+  try{
+    await reader.request('initialize',original.initialize,12000);
+    await reader.request('session/load',{sessionId,cwd:workspace,mcpServers:[]},12000);
+  }finally{await reader.close();}
+  const proof={name,files:readCaptureGapOriginals(location,closedCaptureFiles)};
+  const lane:Lane={role:'verifier_impact',sessionId,inputs:[stage.inputSha256],files};
+  verifyInterruptedAgyPermission(directory,stage.directory,lane,proof);
+  return {proof,lane};
+}
+
+function verifyInterruptedAgyPermission(directory:string,original:string,lane:Lane,proof:NonNullable<FormalCaptureGap['interruptedReadback']>){
+  if(!agyReadName.test(proof.name)||lane.role!=='verifier_impact'||
+     canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
+     canonical(Object.keys(lane.files).sort())!==canonical([...agyOriginalFiles].sort()))throw interruptedUnverified();
+  const {launch,sessionId,permission,initialize,inputSha256}=readEndedAgyPermission(original,lane.files);
+  const lookup=join(directory,proof.name),files=readCaptureGapOriginals(lookup,closedCaptureFiles,proof.files);
+  const read=capturedRead(lookup,files),readLaunch=JSON.parse(read('launch.json'));
+  const sent=rpcFrames(read('stdin.ndjson')),received=rpcFrames(read('stdout.ndjson'));
+  const expected=[{jsonrpc:'2.0',id:1,method:'initialize',params:initialize},
+    {jsonrpc:'2.0',id:2,method:'session/load',params:{sessionId,cwd:launch.cwd,mcpServers:[]}}];
+  const loadResponse=received.findIndex(frame=>!frame.method&&frame.id===2);
+  const updates=received.filter(frame=>frame.method==='session/update').map(frame=>frame.params);
+  const text=updates.filter(p=>p?.update?.sessionUpdate==='user_message_chunk').map(p=>p.update.content?.text).join('');
+  const tools=updates.filter(p=>p?.update?.sessionUpdate==='tool_call'),tool=tools[0]?.update;
+  const replies=received.filter(frame=>!frame.method);
+  if(!ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||lane.sessionId!==sessionId||
+     canonical(lane.inputs)!==canonical([inputSha256])||canonical(sent)!==canonical(expected)||
+     readLaunch.cwd!==launch.cwd||readLaunch.command!==launch.command||canonical(readLaunch.args)!==canonical(launch.args)||
+     canonical(readLaunch.executableSelection)!==canonical(launch.executableSelection)||
+     replies.length!==2||replies[0].id!==1||replies[0].result?.agentInfo?.name!=='Antigravity ACP Server'||
+     replies[1].id!==2||replies[1].result?.sessionId!==sessionId||hash(text)!==inputSha256||
+     received.some(frame=>frame.method&&(frame.method!=='session/update'||Object.hasOwn(frame,'id')))||
+     updates.some(p=>p?.sessionId!==sessionId||!['user_message_chunk','agent_thought_chunk','tool_call',
+       'usage_update','session_info_update'].includes(p.update?.sessionUpdate))||
+     received.slice(loadResponse+1).some(frame=>!['usage_update','session_info_update'].includes(frame.params?.update?.sessionUpdate))||
+     tools.length!==1||tool.toolCallId!==permission.toolCallId||tool.kind!=='execute'||tool.status!=='failed'||
+     tool.rawInput?.CommandLine!==permission.command||tool.rawOutput?.output!=='')throw interruptedUnverified();
+}
+
 function verifyInterruptedReview(directory:string,original:string,lane:Lane,proof:NonNullable<FormalCaptureGap['interruptedReadback']>){
   if(!interruptedReadName.test(proof.name)||
      canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
@@ -201,9 +306,13 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const name=lane.role==='reviewer'?'correctness':'impact';
       const original=join(directory,`round-${gap.round}-${name}-initial`);
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
-      readCaptureGapOriginals(original,Object.keys(lane.files),lane.files);
       const unresolvedLane=gap.unretainedStage===`round-${gap.round}/${name}-initial`;
-      if(gap.interruptedReadback&&unresolvedLane)verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
+      const agyInterrupted=unresolvedLane&&gap.reason==='formal_agy_permission_interrupted';
+      readClosedCapture(original,Object.keys(lane.files),lane.files,agyInterrupted);
+      if(gap.interruptedReadback&&unresolvedLane){
+        if(agyInterrupted)verifyInterruptedAgyPermission(directory,original,lane,gap.interruptedReadback);
+        else verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
+      }
       if(gap.reason==='native_model_cyber_policy_refused'&&unresolvedLane){
         const {binding,inputSha256}=readEndedReviewOriginal(original,lane.files,true);
         if(binding.run!==directory||binding.sessionId!==lane.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||

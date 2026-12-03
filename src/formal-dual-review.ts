@@ -38,7 +38,7 @@ function frames(bytes:Buffer){
   if(text&&!text.endsWith('\n'))throw new Error('external_cli_incomplete_frame');
   return text.split('\n').filter(Boolean).map(line=>JSON.parse(line));
 }
-function verifyImpactBoundary(originals:Record<string,Buffer>,input:string,sessionId:string,requestId:number,final:string,native=false){
+function verifyImpactBoundary(originals:Record<string,Buffer>,input:string,sessionId:string,requestId:number,final:string,native=false,agy=false){
   const stdin=originals['stdin.ndjson']!,stdout=originals['stdout.ndjson']!;
   const boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===requestId);
   const boundary=boundaries[0],sent=frames(stdin),received=frames(stdout);
@@ -55,7 +55,7 @@ function verifyImpactBoundary(originals:Record<string,Buffer>,input:string,sessi
      stdin.subarray(boundary.stdinBytes).toString().split('\n')[0]!==JSON.stringify(request)||
      frames(stdout.subarray(0,boundary.stdoutBytes)).length!==boundary.stdoutEvents||
      received.slice(terminal+1).some(row=>row.params?.update?.sessionUpdate==='agent_message_chunk')||
-     parseAcpPrompt(received.slice(boundary.stdoutEvents,terminal+1),sessionId,reply.result,undefined,native)!==final)
+     parseAcpPrompt(received.slice(boundary.stdoutEvents,terminal+1),sessionId,reply.result,undefined,native,agy)!==final)
     throw new Error('formal_original_impact_capture_unbound');
 }
 
@@ -230,7 +230,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         await workspaceCurrent();
         await host.refresh(stage);
       }
-      kimi=await ExtraCliSession.open(agy?'agy':'kimi',selected.executable,stage.directory,system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined);
+      kimi=await ExtraCliSession.open(agy?'agy':'kimi',selected.executable,stage.directory,system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined,agy);
       try{await kimi.select({model:selected.model,effort:selected.effort});}
       catch(error){await kimi.close();throw error;}
       host.dual.kimi=kimi;
@@ -265,7 +265,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     }
     kimi.assertCanForward();
     await retainKimiDataConfig(kimi.directory,kimi.profile,originals);
-    verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer);
+    verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer,agy);
     const native={company:agy?'Google':'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true,
       ...(agy?{tool:'agy',effort:selected.effort,billingRoute:'google_ai_subscription',subscriptionTier:personalAntigravityTier(peer.session)}:{})};
     host.record(stage,{finalText:final,report},stageProof('verifier_impact',stage.inputSha256,stage.systemSha256,native),originals);
@@ -300,7 +300,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(exit.code!==0||exit.signal!==null||status.status!=='complete'||status.failure!==null||process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||
        captureFiles.slice(0,3).some(name=>hash(parts[name]!)!==status.files?.[name]))
       throw new Error('formal_original_impact_capture_unbound');
-    checkAcpSessionEvents(frames(parts['stdout.ndjson']!),peerFinal.sessionId,nativePeer);
+    checkAcpSessionEvents(frames(parts['stdout.ndjson']!),peerFinal.sessionId,nativePeer,agy);
     for(const stage of stages.filter(s=>s.stage.key.startsWith(key('impact-'))&&s.returned)){
       for(const name of ['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson',...Object.keys(data)]){
         const saved=stage.returned!.proof.originals[name],bytes=parts[name]??data[name]!;
@@ -308,7 +308,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           throw new Error('formal_original_impact_capture_unbound');
       }
     }
-    verifyImpactBoundary(parts,peerFinal.input,peerFinal.sessionId,peerFinal.requestId,peerFinal.final,nativePeer);
+    verifyImpactBoundary(parts,peerFinal.input,peerFinal.sessionId,peerFinal.requestId,peerFinal.final,nativePeer,agy);
     return {directory,parts,data,sessionId:peerFinal.sessionId};
   };
   const closedLanes=async(expected:unknown)=>{

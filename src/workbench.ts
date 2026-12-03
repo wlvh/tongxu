@@ -1060,7 +1060,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(!formal){if(req.method==='GET'&&url.pathname==='/api/formal-review'){json(res,200,{available:false,entries:[]});return;}throw new Error('formal_review_not_configured');}
         if(req.method==='GET'&&url.pathname==='/api/formal-review'){json(res,200,{available:true,entries:await formal.state()});return;}
         const report=/^\/api\/formal-review-report\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/([a-f0-9-]{36})$/.exec(url.pathname);if(req.method==='GET'&&report){json(res,200,await formal.report(report[1]!,report[2]!));return;}
-        const action=/^\/api\/formal-review\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(prepare|start|check|replace-ended|close-unstarted)$/.exec(url.pathname);if(req.method!=='POST'||!action){json(res,405,{error:'formal_route_not_allowed'});return;}
+        const action=/^\/api\/formal-review\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(prepare|start|check|replace-ended|close-unstarted|command-decision)$/.exec(url.pathname);if(req.method!=='POST'||!action){json(res,405,{error:'formal_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>4096){json(res,413,{error:'formal_request_limit'});return;}chunks.push(Buffer.from(chunk));}const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
         if(action[2]==='prepare'){
           const expected=body?.expectedCandidate;
@@ -1112,6 +1112,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               target:{source,requestId,task,operation}},projectCombination,workflowRevision};
           }:undefined;
           json(res,200,await withAI(()=>formal.prepare(action[1]!,body.requestId,undefined,true,expected,undefined,undefined,undefined,resolve)));return;
+        }
+        if(action[2]==='command-decision'){
+          if(!exactKeys(body,['operation','sha256','decision'])||typeof body.operation!=='string'||
+            !/^[a-f0-9-]{36}$/.test(body.operation)||typeof body.sha256!=='string'||!/^[a-f0-9]{64}$/.test(body.sha256)||
+            !['accept','decline'].includes(body.decision))throw new Error('formal_request_invalid');
+          json(res,200,await formal.answerNativeCommand(action[1]!,body.operation,body.sha256,body.decision));return;
         }
         if(action[2]==='check'){if(!exactKeys(body,[]))throw new Error('formal_request_invalid');await withAI(()=>formal.advance(true,action[1]!));json(res,200,{entries:await formal.state(action[1]!),remotePublicationNotInferred:true});return;}
         if(action[2]==='replace-ended'){if(!exactKeys(body,['operation','round']))throw new Error('formal_request_invalid');json(res,200,await formal.replaceEndedDual(action[1]!,body.operation,body.round));return;}

@@ -18,7 +18,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
 import type {FormalReviews,FormalStage} from './formal-review-store.js';
-import {observeInterruptedFormalReview,proveRefusedFormalReview,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
+import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveRefusedFormalReview,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
@@ -30,7 +30,7 @@ import type {FormalCombinationBinding} from './project-work.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
 import {formalFixFailureReason,observeFormalFixClosure,type FormalFixClosureProof,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalFixOriginalControllerActive,formalFixRecordStages,recoverEndedFormalFix} from './formal-fix-recovery.js';
-import {closedFormalCodexPeer,formalPeerNative,formalPeerSummary,type FormalPeerMode,type FormalPeerSystems} from './formal-peer.js';
+import {closedFormalCodexPeer,formalPeerIsAgy,formalPeerNative,formalPeerSummary,type FormalPeerMode,type FormalPeerSystems} from './formal-peer.js';
 type Row=Record<string,any>;
 // An explicit null combination marks a verified direct work delivery. Older
 // work-associated requests omit it and must recover their original binding.
@@ -303,6 +303,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   await checkPeer();
   const gap=state.canCheckRefusedReview?
    {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable)}:
+   peer&&formalPeerIsAgy(this.request)?
+   {reason:'formal_agy_permission_interrupted' as const,
+    ...await observeInterruptedAgyPermission(this.directory,original.stage,workspace,executable)}:
    {reason:'formal_original_native_turn_interrupted' as const,
     ...await observeInterruptedFormalReview(this.directory,original.stage,workspace,executable)};
   const current=await this.verifyEndedReviewWorkspace();
