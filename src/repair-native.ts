@@ -340,7 +340,7 @@ export class BoundedCodexSession {
       o.aiModel=source.aiModel?structuredClone(source.aiModel):undefined;
     }
     for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL']) if (process.env[key]) throw new Error('api_billing_override_present');
-    const identity = await executable(o.executable, {...codexConversation,methods:[...codexConversation.methods!,...(o.persistent?['thread/read','thread/resume','turn/steer','turn/interrupt']:o.control?['turn/interrupt']:[])]},o.executionKind);
+    const identity = await executable(o.executable, {...codexConversation,...(o.nativeProject?{profile:'native-project' as const}:{}),methods:[...codexConversation.methods!,...(o.persistent?['thread/read','thread/resume','turn/steer','turn/interrupt']:o.control?['turn/interrupt']:[])]},o.executionKind);
     const expected=o.expectedExecutable;
     if(expected&&(identity.sha256!==expected.sha256||expected.realpath!==undefined&&identity.realpath!==expected.realpath||expected.version!==undefined&&identity.version!==expected.version))throw new Error('native_registered_executable_changed');
     this.selectedExecutable=identity.externalSelection;

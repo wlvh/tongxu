@@ -1,20 +1,17 @@
 import {additionalPrograms,isAdditionalProgram,aiPrograms,type AIProgram} from './ai-programs.js';
 import {probeAdditionalProgram} from './additional-cli.js';
-import {nativeClaudeProjectIdentity} from './live-claude-project.js';
-import {execFile} from 'node:child_process';
-import {promisify} from 'node:util';
-import {access,mkdir,readdir,readFile} from 'node:fs/promises';
+import {confirmedNativeClaudeSubscription,hasClaudeBillingOverride,observeClaudeAccount} from './live-claude-project.js';
+import {access,mkdir,readdir} from 'node:fs/promises';
 import {constants} from 'node:fs';
 import {homedir} from 'node:os';
 import {delimiter,dirname,isAbsolute,join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {executable,LiveProcess,newStage,save} from './live-process.js';
-import {codexConversation,claudeConversation,claudeMetadata,type CliTool} from './cli-capabilities.js';
-import {disabledFeatures,checkConfig} from './live-codex.js';
+import {codexConversation,claudeConversation,type CliTool} from './cli-capabilities.js';
+import {codexSubscriptionProvider} from './live-codex.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {externalExecutableFamily,externalEntrypoint} from './external-executable.js';
 
-const exec=promisify(execFile);
 export type AIModel={id:string;resolvedId:string|null;name:string;description:string;efforts:string[];defaultEffort:string|null;isDefault:boolean};
 export type AIProvider={id:string;tool:AIProgram;path:string;installed?:boolean;version:string|null;available:boolean;reason:string|null;authentication:'subscription'|'not_logged_in'|'other'|'unknown'|'existing_account';models:AIModel[];defaults?:{model:string|null;effort:string|null;source:'codex_config_read'|'acp_session'};observedAt:string;capabilities:{readonlyMessages:boolean;scopedTools:boolean;ownedControl:boolean;nativeProject?:boolean;controlledReports?:boolean;impactReports?:boolean;receptionReports?:boolean};evidence:string};
 export type AIModelChoice={model:string;effort:string|null};
@@ -40,7 +37,7 @@ export function validateModelChoice(value:unknown):asserts value is AIModelChoic
   const v=value as AIModelChoice;if(!v||typeof v!=='object'||Array.isArray(v)||Object.keys(v).sort().join(',')!=='effort,model'||!word(v.model)||!(v.effort===null||word(v.effort)))throw new Error('ai_model_choice_invalid');
 }
 export function requireModelChoice(models:AIModel[],choice:AIModelChoice){validateModelChoice(choice);const model=models.find(m=>m.id===choice.model);if(!model)throw new Error('ai_model_no_longer_available');if(choice.effort!==null&&!model.efforts.includes(choice.effort))throw new Error('ai_effort_not_supported');return model;}
-export const codexDiscoveryArgs=(disabled:string[]=[])=>[...disabledFeatures.flatMap(name=>['-c',`features.${name}=false`]),...disabled.map(name=>{if(!/^[-\w]+$/.test(name))throw new Error('invalid_mcp_name');return ['-c',`mcp_servers.${name}.enabled=false`];}).flat(),'-c','web_search="disabled"','-c','project_doc_max_bytes=0','-c','model_provider="openai"','-c','service_tier="default"','app-server','--listen','stdio://'];
+export const codexDiscoveryArgs=()=>['app-server','--listen','stdio://'];
 export async function codexModelList(request:(method:string,params:any)=>Promise<any>){
   const rows:any[]=[],seen=new Set<string>();let cursor:string|null=null;
   for(let page=0;page<16;page++){const response=await request('model/list',{limit:50,includeHidden:false,...(cursor?{cursor}:{})});if(!Array.isArray(response?.data))throw new Error('ai_model_catalog_invalid');rows.push(...response.data);if(rows.length>512)throw new Error('ai_model_catalog_limit');if(response.nextCursor==null)return parseAIModels('codex',rows);if(typeof response.nextCursor!=='string'||!response.nextCursor||response.nextCursor.length>4096||response.nextCursor.includes('\0')||seen.has(response.nextCursor))throw new Error('ai_model_catalog_pagination_invalid');cursor=response.nextCursor;seen.add(cursor!);}
@@ -48,36 +45,55 @@ export async function codexModelList(request:(method:string,params:any)=>Promise
 }
 /** Metadata only: initialize/account/model catalog. Never thread/start,
  * turn/start, prompt, login, install, or credential copying. */
-export async function inspectAIProvider(tool:AIProgram,path:string,directory:string,disabledMcpServers:string[]=[]):Promise<AIProvider>{
+export async function inspectAIProvider(tool:AIProgram,path:string,directory:string,_legacyDisabledMcpServers:string[]=[]):Promise<AIProvider>{
   if(isAdditionalProgram(tool))return probeAdditionalProgram(tool,path,directory);
   const result:AIProvider={id:hash(JSON.stringify([tool,externalExecutableFamily(path)])).slice(0,24),tool,path,version:null,available:false,reason:null,authentication:'unknown',models:[],observedAt:new Date().toISOString(),capabilities:{readonlyMessages:false,scopedTools:false,ownedControl:false},evidence:directory};
   await newStage(directory);let rpc:LiveProcess|undefined;
   try{
-    const observedVersion=await exec(externalEntrypoint(path),['--version'],{timeout:10000,maxBuffer:16384,env:{...process.env,DISABLE_AUTOUPDATER:'1',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1'}});result.version=observedVersion.stdout.trim().slice(0,256);
-    const identity=await executable(path,tool==='codex'?{...codexConversation,methods:[...codexConversation.methods!,'model/list']}:claudeConversation,'native_capture');result.version=identity.version;save(join(directory,'executable.json'),identity);
     if(tool==='codex'){
-      const cwd=join(directory,'workspace');await mkdir(cwd,{mode:0o700});rpc=new LiveProcess(directory,path,codexDiscoveryArgs(disabledMcpServers),cwd,process.env,undefined,identity.externalSelection);
+      const identity=await executable(path,{...codexConversation,profile:'native-project',methods:[...codexConversation.methods!,'model/list']});
+      result.version=identity.version;save(join(directory,'executable.json'),identity);
+      const cwd=join(directory,'workspace');await mkdir(cwd,{mode:0o700});rpc=new LiveProcess(directory,path,codexDiscoveryArgs(),cwd,process.env,undefined,identity.externalSelection);
       await rpc.request('initialize',{clientInfo:{name:'tongxu-local-ai-catalog',version:'0.1.0'},capabilities:{experimentalApi:true}});rpc.send({method:'initialized',params:{}});
-      const account=await rpc.request('account/read',{refreshToken:false});result.authentication=account.account?.type==='chatgpt'?'subscription':account.account==null?'not_logged_in':'other';
+      const account=await rpc.request('account/read',{refreshToken:false});
       result.models=await codexModelList((m,p)=>rpc!.request(m,p));
-      const config=await rpc.request('config/read',{includeLayers:false,cwd});checkConfig(config.config);
+      const config=await rpc.request('config/read',{includeLayers:false,cwd});
+      const provider=config.config?.model_provider;
+      const subscription=account.account?.type==='chatgpt'&&codexSubscriptionProvider(config.config,provider)&&
+        !['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'].some(name=>Boolean(process.env[name]));
+      result.authentication=subscription?'subscription':account.account==null?'not_logged_in':'existing_account';
       result.defaults={model:word(config.config.model)?config.config.model:null,effort:word(config.config.model_reasoning_effort)?config.config.model_reasoning_effort:null,source:'codex_config_read'};
       const packageRoot=resolve(dirname(identity.realpath),'../../..'),host=join(packageRoot,'bin','codex-code-mode-host');let scopedTools=false;
       if(identity.realpath===join(packageRoot,'CodexCLI.app/Contents/MacOS/codex'))try{await access(host,constants.X_OK);scopedTools=true;}catch{}
-      result.capabilities={readonlyMessages:true,scopedTools,nativeProject:true,ownedControl:(identity.capabilities as any).optionalProfiles?.ownedControl===true,controlledReports:true,impactReports:false};
+      const profiles=(identity.capabilities as any).optionalProfiles;
+      const bounded=subscription&&profiles?.boundedConversation===true;
+      result.capabilities={readonlyMessages:bounded,scopedTools:bounded&&scopedTools,nativeProject:true,ownedControl:bounded&&profiles?.ownedControl===true,controlledReports:bounded,impactReports:false};
+      save(join(directory,'catalog-metadata.json'),{provider:typeof provider==='string'?provider:null,userMessagesSent:0});
     }else{
-      const auth=await exec(identity.realpath,['auth','status','--json'],{timeout:15000,maxBuffer:256*1024,env:{...process.env,DISABLE_AUTOUPDATER:'1',CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1'}}).then(r=>JSON.parse(r.stdout),()=>null);
-      result.authentication=auth?.loggedIn&&auth.authMethod==='claude.ai'&&auth.apiProvider==='firstParty'?'subscription':auth?.loggedIn?'other':auth?.loggedIn===false?'not_logged_in':'unknown';
-      const metadata=(identity.capabilities as any).initialization??await claudeMetadata(identity.realpath,process.env);result.models=parseAIModels('claude',metadata.models);
-      save(join(directory,'catalog-metadata.json'),{reportedVersion:metadata.reportedVersion,rawResponseSha256:metadata.rawResponseSha256,models:metadata.models,rawOutput:metadata.rawOutput,userMessagesSent:0});
-      const native=join(directory,'native-project-account');await mkdir(native,{mode:0o700});
-      const nativeProject=await nativeClaudeProjectIdentity(path,native,native).then(()=>true,error=>{
-        save(join(native,'observation-problem.json'),{reason:error instanceof Error?error.message:'claude_native_project_interface_unavailable',newModelInputs:0});
-        return false;
-      });
-      result.capabilities={readonlyMessages:true,scopedTools:false,nativeProject,ownedControl:false,controlledReports:false,impactReports:true,receptionReports:true};
+      const [native,legacy]=await Promise.allSettled([
+        executable(path,{...claudeConversation,profile:'native-project'}),
+        executable(path,claudeConversation)
+      ]);
+      if(native.status==='rejected'&&legacy.status==='rejected')throw native.reason;
+      const identity=native.status==='fulfilled'?native.value:legacy.status==='fulfilled'?legacy.value:undefined;
+      if(!identity)throw new Error('ai_probe_unavailable');
+      result.version=identity.version;save(join(directory,'executable.json'),identity);
+      const metadata=(identity.capabilities as any).initialization;
+      const account=await observeClaudeAccount(identity.realpath,directory).catch(()=>null);
+      if(account)save(join(directory,'auth-route.json'),account);
+      result.authentication=confirmedNativeClaudeSubscription(account)&&!hasClaudeBillingOverride()?'subscription':
+        account?.loggedIn?'existing_account':account?.loggedIn===false?'not_logged_in':'unknown';
+      result.models=parseAIModels('claude',metadata.models);
+      save(join(directory,'catalog-metadata.json'),{reportedVersion:metadata.reportedVersion,rawResponseSha256:metadata.rawResponseSha256,models:metadata.models,userMessagesSent:0});
+      if(native.status==='rejected'||legacy.status==='rejected'){
+        const reason=(probe:typeof native)=>probe.status==='rejected'&&probe.reason instanceof Error?probe.reason.message:null;
+        save(join(directory,'profile-problems.json'),{native:reason(native),legacy:reason(legacy)});
+      }
+      const bounded=legacy.status==='fulfilled'&&result.authentication==='subscription';
+      result.capabilities={readonlyMessages:bounded,scopedTools:false,nativeProject:native.status==='fulfilled',ownedControl:false,controlledReports:false,impactReports:bounded,receptionReports:bounded||native.status==='fulfilled'};
     }
-    result.available=result.models.length>0&&result.authentication==='subscription';result.reason=result.available?null:result.authentication!=='subscription'?'ai_subscription_not_confirmed':'ai_model_catalog_empty';
+    result.available=result.models.length>0&&['subscription','existing_account'].includes(result.authentication);
+    result.reason=result.available?null:result.models.length?'ai_account_not_confirmed':'ai_model_catalog_empty';
   }catch(e){result.reason=e instanceof Error&&/^[a-z0-9_]+$/.test(e.message)?e.message:'ai_probe_unavailable';}
   finally{await rpc?.close();}
   save(join(directory,'catalog.json'),result);return result;

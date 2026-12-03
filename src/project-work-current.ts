@@ -10,7 +10,7 @@ import {assertRejectedEditInventory,rejectedEditKind} from './implementation-rej
 import {assertRetainedReadonlyTests,isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {executable,LiveProcess,checkCapture} from './live-process.js';
 import {codexDiscoveryArgs} from './ai-catalog.js';
-import {checkConfig} from './live-codex.js';
+import {checkConfig,codexSubscriptionProvider} from './live-codex.js';
 import {assertExternalExecutable,capturedExternalExecutable} from './external-executable.js';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import type {DockerConfig} from './docker-sandbox.js';
@@ -97,8 +97,12 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
  const replies=sent.filter(x=>x.id!==undefined).map(s=>{const r=received.filter(x=>x.id===s.id&&!x.method);if(r.length!==1||r[0].error||!r[0].result)throw new Error('project_work_billing_metadata_invalid');return r[0].result;});
  if(received.some(x=>Object.hasOwn(x,'method')&&(x.method==='configWarning'?!boundedConfigWarning(x):
   !['account/updated','account/rateLimits/updated','remoteControl/status/changed'].includes(x.method))))throw new Error('project_work_billing_metadata_invalid');
- if(replies[1]?.account?.type!=='chatgpt'||replies[3]?.ordinaryUsageAllowed!==true)throw new Error('ordinary_usage_unavailable');checkConfig(replies[2]?.config);
+ if(replies[1]?.account?.type!=='chatgpt'||replies[3]?.ordinaryUsageAllowed!==true)throw new Error('ordinary_usage_unavailable');
  const status=JSON.parse(read(join(directory,'capture-status.json')).toString()),exit=JSON.parse(read(join(directory,'exit.json')).toString()),launch=JSON.parse(read(join(directory,'launch.json')).toString());
+ const config=replies[2]?.config;
+ if(canonical(launch.args)===canonical(codexDiscoveryArgs())){
+  if(!codexSubscriptionProvider(config,config?.model_provider))throw new Error('project_work_billing_route_unverified');
+ }else checkConfig(config);
  if(status.status!=='complete'||status.failure!==null||exit.code!==0||exit.signal!==null||!Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt))throw new Error('project_work_billing_metadata_invalid');
  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(read(join(directory,name)))!==status.files?.[name])throw new Error('project_work_current_check_changed');
  const identity=JSON.parse(read(join(directory,'executable.json')).toString());if(!capturedExternalExecutable(identity.externalSelection,identity.path))throw new Error('project_work_billing_metadata_invalid');if(live)assertExternalExecutable(identity.externalSelection);
@@ -142,7 +146,7 @@ export async function captureWorkBilling(config:RepairConfig,directory:string,ch
  if(await exists(directory)){const prior=metadata(directory);if(prior.identity.path!==config.codexExecutable)throw new Error('project_work_billing_metadata_invalid');check();return prior;}
  await privateDirectory(directory,true);const identity=await executable(config.codexExecutable,{tool:'codex',methods:['initialize','account/read','config/read','account/rateLimits/read']},config.executionKind??'native_capture');
  await writeFile(join(directory,'executable.json'),canonical(identity),{flag:'wx',mode:0o600});const cwd=join(directory,'workspace');await mkdir(cwd,{mode:0o700});check();
- const rpc=new LiveProcess(directory,config.codexExecutable,codexDiscoveryArgs(config.disabledMcpServers),cwd,process.env,undefined,identity.externalSelection);
+ const rpc=new LiveProcess(directory,config.codexExecutable,codexDiscoveryArgs(),cwd,process.env,undefined,identity.externalSelection);
  try{await rpc.request('initialize',{clientInfo:{name:'tongxu-project-work-current-billing',version:'0.1.0'},capabilities:{experimentalApi:true}});rpc.send({method:'initialized',params:{}});
   await rpc.request('account/read',{refreshToken:false});await rpc.request('config/read',{includeLayers:false,cwd});await rpc.request('account/rateLimits/read',{});
  }finally{await rpc.close();}

@@ -5,7 +5,7 @@ import {cp,mkdir,readFile,mkdtemp,realpath,writeFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hash} from '../../src/snapshot.js';
-import {parseAIModels,requireModelChoice,codexModelList,type AIProvider} from '../../src/ai-catalog.js';
+import {parseAIModels,requireModelChoice,codexModelList,inspectAIProvider,type AIProvider} from '../../src/ai-catalog.js';
 import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,currentAIPreferences,participantWithAI} from '../../src/ai-settings.js';
 import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice,recordedCodexTurnChoice,claudeChoiceArgs} from '../../src/ai-execution.js';
 import {captureImplementationAI,parseImplementationAI,implementationChoice} from '../../src/implementation-ai.js';
@@ -41,6 +41,36 @@ import {captureWorkBilling} from '../../src/project-work-current.js';
 import {openNativeClaudeProject,readNativeClaudeProject} from '../../src/live-claude-project.js';
 
 const scope=(id=1)=>({account:{id:7},repository:{id,nodeId:'R_'+id,fullName:'fixture/project-'+id}});
+test('Claude native discovery survives missing legacy flags and reports account separately from dispatch',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-claude-native-catalog-')));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const exe=join(root,'claude'),trace=join(root,'trace.ndjson');
+  await writeFile(exe,`#!${process.execPath}
+import fs from 'node:fs';
+const args=process.argv.slice(2);
+if(args[0]==='--version')console.log('2.1.331 (Claude Code)');
+else if(args[0]==='--help')console.log('--input-format --output-format --replay-user-messages --session-id --json-schema');
+else if(args[0]==='auth')console.log(JSON.stringify({loggedIn:true,authMethod:'api_key',apiProvider:'firstParty'}));
+else{
+  const input=JSON.parse(fs.readFileSync(0,'utf8'));
+  fs.appendFileSync(${JSON.stringify(trace)},JSON.stringify({args,input})+'\\n');
+  if(input.type!=='control_request'||input.request.subtype!=='initialize')process.exit(1);
+  console.log(JSON.stringify({type:'control_response',response:{subtype:'success',request_id:input.request_id,response:
+    {session_state:'idle',claude_code_version:'2.1.331',current_permission_mode:'default',commands:['native-command'],
+     models:[{value:'sonnet',displayName:'Sonnet'}]}}}));
+}
+`,{mode:0o700});
+  const observation=await inspectAIProvider('claude',exe,join(root,'catalog'));
+  assert.equal(observation.available,true,JSON.stringify(observation));
+  assert.equal(observation.capabilities.nativeProject,true);
+  assert.equal(observation.capabilities.readonlyMessages,false);
+  assert.equal(observation.authentication,'existing_account');
+  assert.deepEqual(observation.models.map(model=>model.id),['sonnet']);
+  const inputs=(await readFile(trace,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  assert.equal(inputs.length,1);
+  assert.equal(inputs[0].input.type,'control_request');
+  assert.ok(!inputs[0].args.includes('--tools'));
+});
 test('a cyber policy result requires the failed terminal of its original turn',()=>{
   const threadId='local-thread',turnId='local-turn',error={codexErrorInfo:'cyberPolicy',message:'The original provider refusal.'};
   const terminal={method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed'}}};

@@ -24,7 +24,7 @@ export async function executable(path: string, requirement: CliRequirement, exec
   const sha256=hash(await readFile(actual));
   cliVersion(version,requirement.tool);
   const capabilities=await probeCliCapabilities(actual,requirement,executionKind);
-  if('initialization'in capabilities&&capabilities.initialization.reportedVersion!==cliVersion(version,'claude'))throw new Error('executor_changed_during_capability_check');
+  if('initialization'in capabilities&&capabilities.initialization?.reportedVersion!==cliVersion(version,'claude'))throw new Error('executor_changed_during_capability_check');
   assertExternalExecutable(selected);
   return {path,realpath:actual,version,sha256,externalSelection:selected,selection:'configured-current-v1' as const,capabilities};
 }

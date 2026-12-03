@@ -15,6 +15,7 @@ import type {AIModelChoice} from './ai-catalog.js';
 const exec=promisify(execFile);
 const overrides=['ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','CLAUDE_CODE_OAUTH_TOKEN','ANTHROPIC_BASE_URL',
  'CLAUDE_CODE_USE_BEDROCK','CLAUDE_CODE_USE_VERTEX','CLAUDE_CODE_USE_FOUNDRY'];
+export const hasClaudeBillingOverride=()=>overrides.some(name=>Boolean(process.env[name]));
 const argsFor=(sessionId:string,choice:AIModelChoice|undefined,schema:unknown)=>[
  '-p','--input-format','stream-json','--output-format','stream-json','--replay-user-messages','--verbose',
  '--session-id',sessionId,'--json-schema',JSON.stringify(schema),...claudeChoiceArgs(choice)
@@ -35,19 +36,22 @@ function nativeInitialization(events:any[],version:string,modelId?:string){
 
 /** Confirm the account used by the existing executable without a model input.
  * An authenticated account alone supplies no evidence of the billing route. */
-export async function nativeClaudeProjectIdentity(executable:string,directory:string,workspace:string){
- const selected=selectExternalExecutable(executable);
- const observe=(args:string[])=>exec(selected.realpath,args,{cwd:workspace,timeout:15000,maxBuffer:2*1024*1024});
- if(overrides.some(name=>process.env[name]))throw new Error('project_work_billing_route_unverified');
- const accountStatus=observe(['auth','status','--json']).then(value=>({stdout:value.stdout,code:0}),error=>{
+export async function observeClaudeAccount(path:string,workspace:string){
+ const account=await exec(path,['auth','status','--json'],{cwd:workspace,timeout:15000,maxBuffer:2*1024*1024}).then(value=>({stdout:value.stdout,code:0}),error=>{
    // Claude can return a structured signed-out observation with exit 1.
    if(error.code===1&&typeof error.stdout==='string'&&error.stdout.trimStart().startsWith('{'))
       return {stdout:error.stdout as string,code:1};
    throw error;
  });
- const [version,help,account]=await Promise.all([observe(['--version']),observe(['--help']),accountStatus]);
- const raw=JSON.parse(account.stdout),auth={loggedIn:raw.loggedIn===true,authMethod:raw.authMethod??null,
+ const raw=JSON.parse(account.stdout);
+ return {loggedIn:raw.loggedIn===true,authMethod:raw.authMethod??null,
    apiProvider:raw.apiProvider??null,subscriptionType:raw.subscriptionType??null,authenticationExit:account.code,observedAt:new Date().toISOString()};
+}
+export async function nativeClaudeProjectIdentity(executable:string,directory:string,workspace:string){
+ const selected=selectExternalExecutable(executable);
+ const observe=(args:string[])=>exec(selected.realpath,args,{cwd:workspace,timeout:15000,maxBuffer:2*1024*1024});
+ if(hasClaudeBillingOverride())throw new Error('project_work_billing_route_unverified');
+ const [version,help,auth]=await Promise.all([observe(['--version']),observe(['--help']),observeClaudeAccount(selected.realpath,workspace)]);
  const identity={version:version.stdout.trim(),executable,externalSelection:selected,supportsNativeProject:
    ['--input-format','--output-format','--replay-user-messages','--session-id','--json-schema'].every(flag=>help.stdout.includes(flag))};
  cliVersion(identity.version,'claude');
