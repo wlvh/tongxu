@@ -77,7 +77,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const correctnessSystem=host.request.effectiveSystems?.correctness??prompts.correctness.system;
   const nativePrimary=host.request.nativePrimaryWorkspace;
   const primaryWire=(input:string)=>nativePrimary?nativeProjectInput(correctnessSystem,input):input;
-  const codexFiles=(lane:string)=>lane==='correctness'&&nativePrimary?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles;
+  const codexFiles=(lane:string)=>(lane==='correctness'?nativePrimary:nativePeer&&contingency)?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles;
   const impactSystem=host.request.effectiveSystems?.peer??prompts.impact.system;
   if(contingency&&(!host.request.effectiveSystems||correctnessSystem===impactSystem))throw new Error('formal_peer_prompt_not_distinct');
   let {gpt,kimi,codexPeer}=host.dual,retain=false,closingPeerForFix=false;
@@ -167,30 +167,41 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   };
   const captureImpact=async(name:string,input:string,parse:(value:unknown)=>unknown,reserveInput?:string)=>{
     const system=impactSystem;
-    const envelope=(text:string)=>nativePeer?canonical({
+    const envelope=(text:string)=>contingency&&nativePeer?nativeProjectInput(system,text):nativePeer?canonical({
       rolePolicy:{source:'adopted_workflow',text:system},
       taskAndEvidence:JSON.parse(text),
       authorization:{source:config.scopeSource,action:'Formal review of the exact candidate in the assigned independent checkout'},
       workspace:peerWorkspace
     }):text;
-    input=envelope(input);
-    const old=await host.original(key(name),input,system);
+    const wireInput=envelope(input);
+    const old=await host.original(key(name),wireInput,system);
     if(old){
       if(contingency){lastCodexPeer=old.report;return {report:parse(old.report),sessionId:old.sessionId as string};}
-      peerFinal={input,sessionId:old.sessionId,requestId:old.requestId,final:old.finalText};
+      peerFinal={input:wireInput,sessionId:old.sessionId,requestId:old.requestId,final:old.finalText};
       return {report:parse(jsonReport(old.finalText)),sessionId:old.sessionId as string};
     }
-    const stage=await host.prepare(key(name),'verifier_impact',input,system,'analysis');host.activate(stage);
+    const stage=await host.prepare(key(name),'verifier_impact',wireInput,system,'analysis');host.activate(stage);
+    const workspaceCurrent=async()=>{
+      if(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
+         await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all']))
+        throw new Error('formal_original_impact_workspace_changed');
+    };
     if(contingency){
       if(!codexPeer){
         if(name!=='impact-initial'||await exists(stage.directory))throw new Error('formal_original_impact_context_not_owned');
         await host.refresh(stage);
+        if(nativePeer){
+          if(!await exists(peerWorkspace))await prepareNativeProjectCheckout(peerWorkspace,host.request.project.objects,candidate.H);
+          await workspaceCurrent();
+        }
         codexPeer=host.dual.codexPeer=await BoundedCodexSession.start({
           ...selectedProviderOptions(selected,'codex',config.codexExecutable),
           directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
           scopeSource:config.scopeSource,disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
           timeoutMs:config.timeoutMs,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
-          beforeTurn:()=>host.refresh(stageForPeer()),beforeSendSync:()=>host.assertCombinationCurrent(),
+          ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,...nativePrimary,
+            checkRunning:()=>host.effect(host.activeStage(),()=>{})},arrangementSource:'Independent same-company emergency review in its own project checkout'}:{}),
+          beforeTurn:async()=>{await host.refresh(stageForPeer());if(nativePeer)await workspaceCurrent();},beforeSendSync:()=>host.assertCombinationCurrent(),
           dispatchGate:effect=>host.submit(stageForPeer(),effect)
         });
       }
@@ -198,13 +209,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       if(!first||first.sessionId===codexPeer.sessionId||first.threadId===codexPeer.executionBinding.threadId)
         throw new Error('formal_peer_session_not_distinct');
       attemptedStage=key(name);
-      const raw=await codexPeer.turn(input,candidate,JSON.parse(input).responseShape??formalReviewSchema,{reserveInput,
+      const raw=await codexPeer.turn(input,candidate,JSON.parse(input).responseShape??formalReviewSchema,{reserveInput:reserveInput===undefined?undefined:envelope(reserveInput),
         accept:growth=>captureFits('impact',growth,replyHeadroom*(reserveInput===undefined?1:2))});
       const report=parse(raw);
       lastCodexPeer=raw;completedStage=key(name);
       if(!captureFits('impact',{},0))throw new FormalCaptureRetentionExceeded();
       const saved=await codexPeer.snapshotCompletedTurn();
-      if(saved.input.input!==input||canonical(saved.report)!==canonical(raw))throw new Error('formal_original_impact_capture_unbound');
+      if(nativePeer)await workspaceCurrent();
+      if(saved.input.input!==wireInput||canonical(saved.report)!==canonical(raw))throw new Error('formal_original_impact_capture_unbound');
       const native={company:'OpenAI',role:'formal_peer',sessionId:saved.binding.sessionId,threadId:saved.binding.threadId,
         turnId:saved.turnId,model:contingency.model,effort:contingency.effort,promptBoundaryVerified:true};
       host.record(stage,{report:raw},stageProof('verifier_impact',stage.inputSha256,stage.systemSha256,native),saved.originals);
@@ -215,9 +227,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       await host.refresh(stage);
       if(nativePeer){
         if(!await exists(peerWorkspace))await prepareNativeProjectCheckout(peerWorkspace,host.request.project.objects,candidate.H);
-        if(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
-           await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all']))
-          throw new Error('formal_original_impact_workspace_changed');
+        await workspaceCurrent();
         await host.refresh(stage);
       }
       kimi=await ExtraCliSession.open('kimi',selected.executable,stage.directory,system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined);
@@ -227,6 +237,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     }
     const peer=kimi;
     attemptedStage=key(name);
+    input=wireInput;
     const {final,requestId}=await peer.prompt(input,config.timeoutMs,growth=>{
       if(reserveInput!==undefined){
         const exchange={jsonrpc:'2.0',id:Number.MAX_SAFE_INTEGER,method:'session/prompt',

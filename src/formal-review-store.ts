@@ -345,7 +345,8 @@ export class FormalReviews{
   }
   register(id:string,item:string,request:Row,expectedPacket?:number,explicit=false,checkHistoricalTest?: (old:Row)=>boolean,assertWork?:()=>void){return this.transaction(()=>{
     this.mode();if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)||request.kind!=='tongxu-formal-pr-review'||request.item!==item||!isAuthorityDigest(request.workSha256))throw new Error('formal_request_invalid');
-    if(request.nativePeerWorkspace!==undefined&&(request.nativePeerWorkspace!==true||request.peerMode||!request.workflowReview||request.aiSelections?.verifier_impact?.tool!=='kimi'))
+    if(request.nativePeerWorkspace!==undefined&&(request.nativePeerWorkspace!==true||!request.workflowReview||
+       (request.peerMode?!request.nativePrimaryWorkspace||request.aiSelections?.verifier_impact?.tool!=='codex':request.aiSelections?.verifier_impact?.tool!=='kimi')))
       throw new Error('formal_peer_selection_invalid');
     if(request.nativePrimaryWorkspace!==undefined&&(!request.nativePrimaryWorkspace||!request.workflowReview||request.project?.projectFiles!==true||
        request.project?.nativeWorkingTree!==true||!exactKeys(request.nativePrimaryWorkspace,request.nativePrimaryWorkspace.restriction===undefined?[]:['restriction'])||

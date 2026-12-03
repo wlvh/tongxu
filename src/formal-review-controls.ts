@@ -1103,7 +1103,8 @@ export class FormalReviewControls{
      };
     }
    }
-   const nativePeer=workflowReview&&config.executionKind!=='fixture'&&aiSelections?.verifier_impact?.tool==='kimi'?{nativePeerWorkspace:true as const}:{};
+   const nativePeer=workflowReview&&config.executionKind!=='fixture'&&
+     (aiSelections?.verifier_impact?.tool==='kimi'||peerMode&&projectFiles)?{nativePeerWorkspace:true as const}:{};
    const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{}),...nativePeer,...nativePrimary}));
    const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode,effectiveSystems}:{}),...nativePeer,...nativePrimary};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);

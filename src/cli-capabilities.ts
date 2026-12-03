@@ -94,7 +94,7 @@ export async function probeCliCapabilities(path:string,requirement:CliRequiremen
     const raw=await readFile(join(directory,'ClientRequest.json'));if(raw.length>16*1024*1024)missing('codex','bounded_request_schema');
     const schema=JSON.parse(raw.toString());let ownedControl=false;try{inspectCodexCapabilities(schema,['thread/read','thread/resume','turn/steer','turn/interrupt']);ownedControl=true;}catch{}
     let boundedConversation=false;try{inspectCodexCapabilities(schema,codexConversation.methods!);boundedConversation=true;}catch{}
-    const fields=requirement.profile==='native-project'?{...parameters,'thread/start':['cwd','ephemeral'],'turn/start':['threadId','input','effort','outputSchema']}:parameters;
+    const fields=requirement.profile==='native-project'?{...parameters,'thread/start':['cwd'],'turn/start':['threadId','input','effort','outputSchema']}:parameters;
     return {...inspectCodexCapabilities(schema,requirement.methods??codexConversation.methods!,fields),optionalProfiles:{ownedControl,boundedConversation},source:'actual_cli_schema',helpSha256:hash(help.stdout),requestSchemaSha256:hash(raw)};
   }finally{await rm(directory,{recursive:true,force:true});}
 }

@@ -3131,6 +3131,58 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
+test('a native emergency Codex peer exchanges reports from its own checkout and remains same-company',{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+ const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
+ const {f,peer}=await dualPrograms(t,'pass',executor);
+ const {snapshot,executable}=await emergencyReviewSettings(f);
+ const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],
+   targets:[],actions:['implement','test'],paths:[],projectFiles:true,resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
+ const catalog=JSON.parse(await readFile(f.catalog,'utf8'));
+ catalog.entries[0].repair.allowedPaths=[];
+ catalog.entries[0].authorization.implement=grant.sha;catalog.entries[0].authorization.test=grant.sha;
+ const bytes=canonical(catalog);await writeFile(f.catalog,bytes);
+ const source=await readFile(executable,'utf8');
+ await writeFile(executable,source.replace('context.candidate??=context.material.candidate;',
+   'context=context.taskAndEvidence??context;context.candidate??=context.material.candidate;'));
+ const register=FormalReviews.prototype.register;
+ t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
+  assert.equal(args[2].project.projectFiles,true);
+  args[2]={...args[2],nativePrimaryWorkspace:{},nativePeerWorkspace:true,project:{...args[2].project,nativeWorkingTree:true}};
+  return register.apply(this,args);
+ });
+ f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot);
+ t.after(()=>f.controls.drain());
+ const prepared=await f.controls.prepare(f.entry.id,'native-emergency-codex-peer');
+ await f.controls.begin(f.entry.id,prepared.operation);
+ const report=await ended(f,prepared.operation);
+ if(report.phase!=='pass'){
+  const state=f.q.formalReviews().state(prepared.operation);
+  const capture=join(state.request.directory,'round-1-impact-initial');
+  const metadata=JSON.parse(await readFile(join(capture,'native-project.json'),'utf8').catch(()=>'null'));
+  const wire=(await readFile(join(capture,'stdin.ndjson'),'utf8').catch(()=>'' )).trim().split('\n').filter(Boolean).map(line=>JSON.parse(line));
+  t.diagnostic(JSON.stringify({metadata,thread:wire.find(frame=>frame.method==='thread/start')?.params,
+    stage:state.stages.map((s:{stage:{key:string};returned?:unknown})=>({key:s.stage.key,returned:!!s.returned})),
+    turns:wire.filter(frame=>frame.method==='turn/start').map(frame=>({model:frame.params.model,effort:frame.params.effort}))}));
+ }
+ assert.equal(report.phase,'pass',JSON.stringify(report.detail));
+ assert.equal(report.result.formalPeer.crossCompany,false);
+ assert.equal((await peer.calls()).length,0);
+ const state=f.q.formalReviews().state(prepared.operation);
+ const read=async(lane:string)=>{
+  const directory=join(state.request.directory,'round-1-'+lane+'-initial');
+  const wire=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+  const start=wire.find(row=>row.method==='thread/start').params,turns=wire.filter(row=>row.method==='turn/start');
+  assert.equal(start.baseInstructions,undefined);assert.equal(start.dynamicTools,undefined);
+  assert.equal(await git(start.cwd,['rev-parse','HEAD']),state.request.candidate.H);
+  assert.equal(turns.length,2);
+  return {workspace:start.cwd,inputs:turns.map(turn=>JSON.parse(turn.params.input[0].text))};
+ };
+ const [primary,second]=await Promise.all([read('correctness'),read('impact')]);
+ assert.notEqual(primary.workspace,second.workspace);
+ assert.notEqual(primary.inputs[0].rolePolicy.text,second.inputs[0].rolePolicy.text);
+ assert.deepEqual((await f.controls.report(f.entry.id,prepared.operation)).result,report.result);
+});
+
 test('explicit Codex formal peer freezes a distinct read-only session and can later return to Moonshot',async t=>{
  const {f,peer}=await dualPrograms(t,'pass');
  const {snapshot,executable,model,project,catalogObservedAt}=await emergencyReviewSettings(f);
