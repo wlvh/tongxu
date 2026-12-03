@@ -3155,7 +3155,7 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
-for(const sourceChange of ['none','unchanged','moved','stopped','stopped-terminal','reader-active','owner-renewed','owner-removed','refused'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+for(const sourceChange of ['none','unchanged','moved','stopped','stopped-terminal','reader-active','owner-renewed','owner-removed','refused','peer-timeout'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
  const ownerScenario=sourceChange==='owner-renewed'||sourceChange==='owner-removed',ownerObservationAgeMs=ownerScenario?4500:undefined;
  const {f,peer}=await dualPrograms(t,'pass',executor,undefined,false,'normal',ownerObservationAgeMs);
@@ -3165,15 +3165,23 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
  const catalog=JSON.parse(await readFile(f.catalog,'utf8'));
  catalog.entries[0].repair.allowedPaths=[];
  catalog.entries[0].authorization.implement=grant.sha;catalog.entries[0].authorization.test=grant.sha;
+ if(sourceChange==='peer-timeout'){
+  const configPath=catalog.entries[0].config.path,config=JSON.parse(await readFile(configPath,'utf8'));
+  config.timeoutMs=2000;
+  const executorBytes=canonical(config);await writeFile(configPath,executorBytes);
+  catalog.entries[0].config.sha256=hash(executorBytes);
+ }
  const bytes=canonical(catalog);await writeFile(f.catalog,bytes);
  let executableSource=(await readFile(executable,'utf8')).replace('context.candidate??=context.material.candidate;',
    'context=context.taskAndEvidence??context;context.candidate??=context.material.candidate;');
  const release=join(f.root,'release-native-review');
- if(sourceChange!=='none')executableSource=executableSource.replace(/finishReview=r=>[^;]+;/,
+ if(sourceChange==='peer-timeout')executableSource=executableSource.replace(/finishReview=r=>[^;]+;/,
+   "finishReview=r=>{if(!process.cwd().endsWith('impact-project-worktree'))finish(r);};");
+ else if(sourceChange!=='none')executableSource=executableSource.replace(/finishReview=r=>[^;]+;/,
    'finishReview=r=>{const check=()=>{if(fs.existsSync('+JSON.stringify(release)+'))finish(r);else setTimeout(check,10);};check();};');
  const storedThread=join(f.root,'stored-native-thread.json'),interrupted=join(f.root,'native-thread-interrupted');
  const stoppedScenario=sourceChange==='stopped'||sourceChange==='stopped-terminal'||sourceChange==='reader-active';
- const interruptedScenario=sourceChange==='moved'||stoppedScenario;
+ const interruptedScenario=sourceChange==='moved'||stoppedScenario||sourceChange==='peer-timeout';
  const readerRelease=join(f.root,'release-reader-child'),readerChild=join(f.root,'reader-child.pid');
  if(sourceChange==='reader-active')t.after(()=>writeFile(readerRelease,'release').catch(()=>{}));
  if(interruptedScenario){
@@ -3210,7 +3218,7 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
  });
  const {sourceFixture}=await import('../events/source-fixture.js');
  const {sourceTick}=await import('../../src/event-tick.js');
- const remote=['none','refused'].includes(sourceChange)?null:await sourceFixture(t,f.live.candidate.repository,true);
+ const remote=['none','refused','peer-timeout'].includes(sourceChange)?null:await sourceFixture(t,f.live.candidate.repository,true);
  if(remote){
   const {H,B,target,repository}=f.live.candidate,{issue}=f.live;
   await remote.change({H,B,target,related:{['repos/'+repository+'/issues/'+issue.number]:{
@@ -3318,7 +3326,10 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
  }
  if(interruptedScenario){
   assert.equal(report.phase,'waiting');
-  assert.equal(report.detail?.reason,stoppedScenario?'formal_original_execution_stopped_or_unknown':'formal_candidate_no_longer_current');
+  const reason=sourceChange==='peer-timeout'?'executor_wait_timeout':
+    stoppedScenario?'formal_original_execution_stopped_or_unknown':'formal_candidate_no_longer_current';
+  const originalInputs=sourceChange==='peer-timeout'?2:1;
+  assert.equal(report.detail?.reason,reason);
   if(stoppedScenario){
    await f.controls.drain();
    f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,undefined,undefined,undefined,()=>snapshot);
@@ -3332,7 +3343,8 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
    assert.equal(terminals.length,1);
    assert.equal(terminals[0].params.turn.status,'interrupted');
   }
-  assert.deepEqual(report.stages.map((stage:{dispatched:boolean;returned:boolean})=>[stage.dispatched,stage.returned]),[[true,false]]);
+  assert.deepEqual(report.stages.map((stage:{dispatched:boolean;returned:boolean})=>[stage.dispatched,stage.returned]),
+    sourceChange==='peer-timeout'?[[true,true],[true,false]]:[[true,false]]);
   assert.equal(report.holdsTarget,true);
   assert.equal(report.canCheckInterruptedReview,true);
   if(sourceChange==='reader-active')await writeFile(interrupted,'authoritative fixture terminal');
@@ -3341,7 +3353,7 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
   assert.equal(unknown.phase,'waiting');
   assert.equal(unknown.detail?.reason,'formal_original_interrupted_review_unverified');
   assert.equal(unknown.holdsTarget,true);
-  assert.equal((await f.calls()).length,1);
+  assert.equal((await f.calls()).length,originalInputs);
   if(sourceChange==='reader-active'){
    const directory=f.q.formalReviews().state(prepared.operation).request.directory;
    const first=(await readdir(directory)).find(name=>name.startsWith('interrupted-review-read-'))!;
@@ -3355,6 +3367,7 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
   assert.equal(settled.phase,'needs_evidence',JSON.stringify(settled.detail));
   assert.equal(settled.result.reason,'formal_original_native_turn_interrupted');
   assert.equal(settled.holdsTarget,false);
+  if(sourceChange==='peer-timeout')assert.deepEqual(settled.fullStages[0],report.fullStages[0]);
   assert.equal(settled.resourcesSettled,true);
   const directory=f.q.formalReviews().state(prepared.operation).request.directory;
   const reads=async()=>(await readdir(directory)).filter(name=>name.startsWith('interrupted-review-read-')).sort();
@@ -3362,7 +3375,7 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
   assert.equal(originals.length,2);
   await f.controls.begin(f.entry.id,prepared.operation);
   assert.deepEqual(await reads(),originals);
-  assert.equal((await f.calls()).length,1);
+  assert.equal((await f.calls()).length,originalInputs);
   assert.equal((await peer.calls()).length,0);
   return;
  }

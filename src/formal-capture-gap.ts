@@ -128,9 +128,27 @@ function checkEndedFormalReview(directory:string,stage:FormalStage,workspace:str
     if(!lstatSync(receipt,{throwIfNoEntry:false})||!ownedProcessGroupEnded(JSON.parse(readFileSync(receipt,'utf8')).pid))
       throw interruptedUnverified();
   }
-  return {binding,launch,lane:{role:'reviewer' as const,sessionId:binding.sessionId,inputs:[inputSha256],files}};
+  if(stage.role!=='reviewer'&&stage.role!=='verifier_impact')throw interruptedUnverified();
+  const lane:Lane={role:stage.role,sessionId:binding.sessionId,inputs:[inputSha256],files};
+  return {binding,launch,lane};
 }
 
+export function retainReturnedReviewLane(stage:FormalStage,proof:{native:{sessionId:string};originals:Lane['files']}):Lane{
+  const files=readCaptureGapOriginals(stage.directory,reviewOriginalFiles);
+  const read=capturedRead(stage.directory,files),binding=JSON.parse(read('binding.json'));
+  const wire=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
+  const prompts=wire.filter(row=>row.method==='turn/start');
+  if(stage.role!=='reviewer'||binding.sessionId!==proof.native.sessionId||prompts.length!==1||
+     hash(prompts[0]?.params?.input?.[0]?.text??'')!==stage.inputSha256||
+     !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid))
+    throw interruptedUnverified();
+  for(const name of streams.slice(0,2)){
+    const original=proof.originals[name],bytes=Buffer.from(read(name));
+    if(!original||original.bytes>bytes.length||hash(bytes.subarray(0,original.bytes))!==original.sha256)
+      throw interruptedUnverified();
+  }
+  return {role:'reviewer',sessionId:binding.sessionId,inputs:[stage.inputSha256],files};
+}
 export function proveRefusedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string){
   return checkEndedFormalReview(directory,stage,workspace,executable,true).lane;
 }
@@ -184,8 +202,9 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const original=join(directory,`round-${gap.round}-${name}-initial`);
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       readCaptureGapOriginals(original,Object.keys(lane.files),lane.files);
-      if(gap.interruptedReadback)verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
-      if(gap.reason==='native_model_cyber_policy_refused'){
+      const unresolvedLane=gap.unretainedStage===`round-${gap.round}/${name}-initial`;
+      if(gap.interruptedReadback&&unresolvedLane)verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
+      if(gap.reason==='native_model_cyber_policy_refused'&&unresolvedLane){
         const {binding,inputSha256}=readEndedReviewOriginal(original,lane.files,true);
         if(binding.run!==directory||binding.sessionId!==lane.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||
            canonical(Object.keys(lane.files).sort())!==canonical([...reviewOriginalFiles].sort()))

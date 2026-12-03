@@ -985,14 +985,19 @@ export class FormalReviews{
     const stopped=f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request);
     const waitingForInterruptedReview=last?.phase==='waiting'&&
       ['formal_candidate_no_longer_current','fresh_provider_owner_observation_required','fresh_exact_owner_source_required',
-        'formal_controller_closing','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
-    const initial=roundStages[0],canCheckOriginalReview=holdsTarget&&!stored&&!captureGap&&
-      !!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&
-      roundStages.length===1&&initial?.stage.key===roundPrefix+'correctness-initial'&&initial.dispatched&&!initial.returned&&
+        'formal_controller_closing','executor_wait_timeout','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
+    const [initial,peer]=roundStages;
+    const primaryOnly=roundStages.length===1&&initial?.stage.key===roundPrefix+'correctness-initial'&&initial.dispatched&&!initial.returned;
+    const nativeCodexPeer=roundStages.length===2&&!!f.request.peerMode&&!!f.request.nativePeerWorkspace&&
+      initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
+      peer?.stage.key===roundPrefix+'impact-initial'&&peer.dispatched&&!peer.returned;
+    const unresolved=primaryOnly?initial:nativeCodexPeer?peer:null;
+    const canCheckOriginalReview=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
+      !!f.request.nativePrimaryWorkspace&&!!unresolved&&
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
     const canCheckRefusedReview=canCheckOriginalReview&&
       (last?.detail?.reason==='native_model_cyber_policy_refused'||
-       !!lstatSync(join(initial!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
+       !!lstatSync(join(unresolved!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
     const canCheckInterruptedReview=canCheckOriginalReview&&!canCheckRefusedReview&&(stopped||waitingForInterruptedReview);
     return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckRefusedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
@@ -1108,7 +1113,10 @@ export class FormalReviews{
     if(gap.reason==='formal_original_native_turn_interrupted'||gap.reason==='native_model_cyber_policy_refused'){
       const eligible=gap.reason==='native_model_cyber_policy_refused'?
         state.canCheckRefusedReview&&!gap.interruptedReadback:state.canCheckInterruptedReview&&!!gap.interruptedReadback;
-      if(!eligible||gap.unretainedStage!==prefix+'correctness-initial'||gap.lanes.length!==1||gap.lanes[0]?.role!=='reviewer')
+      const endedStage=stages.find(s=>s.stage.key===gap.unretainedStage);
+      const completeLanes=endedStage?.stage.role==='verifier_impact'?['reviewer','verifier_impact']:['reviewer'];
+      if(!eligible||!endedStage||!endedStage.dispatched||endedStage.returned||
+         canonical(gap.lanes.map(lane=>lane.role))!==canonical(completeLanes))
         throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
     }else if(gap.interruptedReadback)throw new Error('formal_capture_gap_unbound');
