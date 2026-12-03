@@ -5,7 +5,7 @@ import {canonical} from './comparison.js';
 import type {ProjectChatScope} from './project-chat.js';
 const exec=promisify(execFile);
 type WorkPayload={version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;purpose?:'validation'|'issue-revision';issueBodySha256?:string};
-type Confirmation={scope:ProjectChatScope;work:string;preview:unknown;expiresAt:number;decision:null|'approved'|'declined'}&
+type Confirmation={scope:ProjectChatScope;work:string;preview:unknown;expiresAt:number;decision:null|'processing'|'approved'|'declined'|'unresolved'}&
   ({payload:WorkPayload;perform?:undefined}|{payload:{purpose:'formal-decision';proposalSha256:string};perform:()=>Promise<unknown>});
 /** Read access can request a local prompt, never receive its approval secret.
  * The short-lived, single-use capability goes only to the host's browser. */
@@ -28,9 +28,25 @@ export class ProjectWorkOwner{
   }
   private record(token:string){const value=/^[a-f0-9]{64}$/.test(token)?this.pending.get(token):undefined;if(!value||value.expiresAt<Date.now())throw new Error('project_work_owner_confirmation_expired');return value;}
   view(token:string){const v=this.record(token);return {work:v.work,preview:v.preview,expiresAt:new Date(v.expiresAt).toISOString(),used:v.decision!==null,decision:v.decision};}
-  pendingFor(scope:ProjectChatScope){return [...this.pending.values()].filter(v=>v.decision===null&&v.expiresAt>=Date.now()&&v.scope.account.id===scope.account.id&&v.scope.repository.id===scope.repository.id&&v.scope.repository.nodeId===scope.repository.nodeId).map(v=>v.work);}
-  async approve(token:string,perform:(scope:ProjectChatScope,id:string,payload:WorkPayload)=>Promise<unknown>){const v=this.record(token);if(v.decision==='approved')return {accepted:true,duplicate:true};if(v.decision==='declined')throw new Error('project_work_owner_confirmation_declined');v.decision='approved';return {accepted:true,result:await (v.perform?v.perform():perform(v.scope,v.work,v.payload))};}
-  decline(token:string){const v=this.record(token);if(v.decision==='approved')return {declined:false,alreadyApproved:true};const duplicate=v.decision==='declined';v.decision='declined';return {declined:true,duplicate,implementationStarted:false};}
+  pendingFor(scope:ProjectChatScope){return [...this.pending.values()].filter(v=>(v.decision===null||v.decision==='processing')&&v.expiresAt>=Date.now()&&v.scope.account.id===scope.account.id&&v.scope.repository.id===scope.repository.id&&v.scope.repository.nodeId===scope.repository.nodeId).map(v=>v.work);}
+  async approve(token:string,perform:(scope:ProjectChatScope,id:string,payload:WorkPayload)=>Promise<unknown>){
+    const v=this.record(token);
+    if(v.decision==='approved')return {accepted:true,duplicate:true};
+    if(v.decision==='processing'||v.decision==='unresolved')return {accepted:false,state:v.decision,duplicate:true};
+    if(v.decision==='declined')throw new Error('project_work_owner_confirmation_declined');
+    v.decision='processing';
+    try{
+      const result=await (v.perform?v.perform():perform(v.scope,v.work,v.payload));
+      v.decision='approved';
+      return {accepted:true,result};
+    }catch(error){v.decision='unresolved';throw error;}
+  }
+  decline(token:string){
+    const v=this.record(token);
+    if(v.decision==='approved')return {declined:false,alreadyApproved:true};
+    if(v.decision==='processing'||v.decision==='unresolved')return {declined:false,state:v.decision};
+    const duplicate=v.decision==='declined';v.decision='declined';return {declined:true,duplicate,implementationStarted:false};
+  }
   close(){this.pending.clear();}
 }
 

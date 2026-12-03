@@ -46,7 +46,7 @@ export class OwnerControls{
       ({requestId}=q.authority().proposal(sha));
     }finally{q.close();}
     return {
-      preview:{project:state.repository,issue:state.issue,target:state.target,proposalSha256:sha,issueBodySha256,
+      preview:{project:state.repository,issue:state.issue,target:state.target,scopeId:state.scopeId,proposalSha256:sha,issueBodySha256,
         ...(proposal.kind==='adopt_scope'?{formalScope:true,scopeVersion:proposal.scopeVersion,...proposal.body}:
           {formalReception:kind==='receive',formalRepair:kind==='implement-test',proposal})},
       perform:async()=>{

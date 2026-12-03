@@ -64,6 +64,7 @@ else{
   assert.equal(observation.available,true,JSON.stringify(observation));
   assert.equal(observation.capabilities.nativeProject,true);
   assert.equal(observation.capabilities.readonlyMessages,false);
+  assert.equal(observation.capabilities.receptionReports,false);
   assert.equal(observation.authentication,'existing_account');
   assert.deepEqual(observation.models.map(model=>model.id),['sonnet']);
   const inputs=(await readFile(trace,'utf8')).trim().split('\n').map(line=>JSON.parse(line));

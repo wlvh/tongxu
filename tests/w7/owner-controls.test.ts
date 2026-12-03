@@ -64,6 +64,8 @@ else{
  assert.deepEqual(preview.goals,body.goals);assert.equal(preview.proposalSha256,proposalSha256);
  issueBody='Changed while the confirmation was open';
  assert.equal((await request('/api/project-owner/approve',first,{})).status,503);
+ assert.equal((await (await request('/api/project-owner',first)).json()).decision,'unresolved');
+ assert.deepEqual(await (await request('/api/project-owner/approve',first,{})).json(),{accepted:false,state:'unresolved',duplicate:true});
  assert.equal(await readFile(trace,'utf8'),'');
  issueBody='Exact observed Issue body';
  const current=await open(),response=await request('/api/project-owner/approve',current,{}),result=await response.json() as any;

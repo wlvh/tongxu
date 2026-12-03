@@ -157,7 +157,10 @@ test('read-only requests never receive Owner secrets; exact local confirmation i
   const response=await owner.request(scope,'work',payload,{goal:'exact'}),token=opened[0]!.split('#')[1]!;
   assert.ok(!JSON.stringify(response).includes(token));assert.equal(owner.view(token).used,false);await owner.request(scope,'work',payload,{goal:'exact'});assert.equal(opened[1],opened[0]);
   let calls=0;const perform=async(s:ProjectChatScope,id:string,p:typeof payload)=>{calls++;assert.deepEqual(s,scope);assert.equal(id,'work');assert.deepEqual(p,payload);};
-  await Promise.all([owner.approve(token,perform),owner.approve(token,perform)]);assert.equal(calls,1);assert.equal(owner.decline(token).declined,false);
+  const [first,repeated]=await Promise.all([owner.approve(token,perform),owner.approve(token,perform)]);
+  assert.equal(first.accepted,true);
+  assert.deepEqual(repeated,{accepted:false,state:'processing',duplicate:true});
+  assert.equal(calls,1);assert.equal(owner.decline(token).declined,false);
   await owner.request(scope,'other',payload,{});const other=opened.at(-1)!.split('#')[1]!;owner.decline(other);await assert.rejects(owner.approve(other,perform),/declined/);assert.equal(calls,1);
   owner.close();assert.throws(()=>owner.view(token),/expired/);await assert.rejects(owner.approve(other,perform),/expired/);
 });

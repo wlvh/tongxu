@@ -89,8 +89,11 @@ export async function inspectAIProvider(tool:AIProgram,path:string,directory:str
         const reason=(probe:typeof native)=>probe.status==='rejected'&&probe.reason instanceof Error?probe.reason.message:null;
         save(join(directory,'profile-problems.json'),{native:reason(native),legacy:reason(legacy)});
       }
-      const bounded=legacy.status==='fulfilled'&&result.authentication==='subscription';
-      result.capabilities={readonlyMessages:bounded,scopedTools:false,nativeProject:native.status==='fulfilled',ownedControl:false,controlledReports:false,impactReports:bounded,receptionReports:bounded||native.status==='fulfilled'};
+      const subscription=result.authentication==='subscription';
+      const bounded=legacy.status==='fulfilled'&&subscription;
+      const nativeProject=native.status==='fulfilled';
+      result.capabilities={readonlyMessages:bounded,scopedTools:false,nativeProject,ownedControl:false,controlledReports:false,
+        impactReports:bounded,receptionReports:subscription&&(bounded||nativeProject)};
     }
     result.available=result.models.length>0&&['subscription','existing_account'].includes(result.authentication);
     result.reason=result.available?null:result.models.length?'ai_account_not_confirmed':'ai_model_catalog_empty';
