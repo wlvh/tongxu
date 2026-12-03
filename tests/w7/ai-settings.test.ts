@@ -128,8 +128,9 @@ test('a cold cyber policy refusal is tied to the actual submitted input and its 
  const input='Inspect the fixed local project',error={codexErrorInfo:'cyberPolicy',message:'Original refusal text.'};
  const line=(value:unknown)=>JSON.stringify(value)+'\n';
  const put=(name:string,value:unknown)=>writeFile(join(directory,name),line(value));
- const original=line({id:7,method:'turn/start',params:{threadId,input:[{type:'text',text:input}]}});
- const stdout=line({id:7,result:{turn:{id:turnId}}})+
+ const provider={thread:{id:threadId},modelProvider:'openai',model:'fixture'};
+ const original=line({id:6,method:'thread/start'})+line({id:7,method:'turn/start',params:{threadId,input:[{type:'text',text:input}]}});
+ const stdout=line({id:6,result:provider})+line({id:7,result:{turn:{id:turnId}}})+
    line({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed',error}}});
  const streams=async (stdin:string)=>{
    const files={'stdin.ndjson':stdin,'stdout.ndjson':stdout,'stderr.txt':''};
@@ -140,9 +141,14 @@ test('a cold cyber policy refusal is tied to the actual submitted input and its 
  await put('inputs.json',[{input}]);
  await put('native-cyber-refusal.json',{threadId,turnId,inputSha256:hash(input),error,candidate:{H},modelProvider:'openai',model:'fixture',observedAt:new Date().toISOString()});
  await put('binding.json',{run:operation,candidate:{H},threadId,turnIds:[turnId]});
- await put('thread.json',{modelProvider:'openai',model:'fixture'});
+ await put('thread.json',provider);
  assert.equal((await readCodexCyberRefusal(directory,{operation,H})).message,error.message);
  await streams(original.replace(input,'A crossed request'));
+ await assert.rejects(readCodexCyberRefusal(directory,{operation,H}),/native_refusal_original_changed/);
+ await streams(original);
+ const changed={modelProvider:'other-provider',model:'other-model'};
+ await put('thread.json',{...provider,...changed});
+ await put('native-cyber-refusal.json',{threadId,turnId,inputSha256:hash(input),error,candidate:{H},...changed,observedAt:new Date().toISOString()});
  await assert.rejects(readCodexCyberRefusal(directory,{operation,H}),/native_refusal_original_changed/);
 });
 test('project native execution preference survives reopening and restores inheritance', async t=>{

@@ -3131,7 +3131,7 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
-for(const sourceChange of ['none','unchanged','moved','stopped','reader-active','owner-renewed','owner-removed','refused'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+for(const sourceChange of ['none','unchanged','moved','stopped','stopped-terminal','reader-active','owner-renewed','owner-removed','refused'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
  const ownerScenario=sourceChange==='owner-renewed'||sourceChange==='owner-removed',ownerObservationAgeMs=ownerScenario?4500:undefined;
  const {f,peer}=await dualPrograms(t,'pass',executor,undefined,false,'normal',ownerObservationAgeMs);
@@ -3148,7 +3148,7 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
  if(sourceChange!=='none')executableSource=executableSource.replace(/finishReview=r=>[^;]+;/,
    'finishReview=r=>{const check=()=>{if(fs.existsSync('+JSON.stringify(release)+'))finish(r);else setTimeout(check,10);};check();};');
  const storedThread=join(f.root,'stored-native-thread.json'),interrupted=join(f.root,'native-thread-interrupted');
- const stoppedScenario=sourceChange==='stopped'||sourceChange==='reader-active';
+ const stoppedScenario=sourceChange==='stopped'||sourceChange==='stopped-terminal'||sourceChange==='reader-active';
  const interruptedScenario=sourceChange==='moved'||stoppedScenario;
  const readerRelease=join(f.root,'release-reader-child'),readerChild=join(f.root,'reader-child.pid');
  if(sourceChange==='reader-active')t.after(()=>writeFile(readerRelease,'release').catch(()=>{}));
@@ -3159,8 +3159,11 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
     const child=spawn(process.execPath,['-e','const fs=require("node:fs");const timer=setInterval(()=>{if(fs.existsSync(process.argv[1]))clearInterval(timer);},25);setTimeout(()=>clearInterval(timer),15000).unref();',${JSON.stringify(readerRelease)}],{stdio:'ignore'});
     fs.writeFileSync(${JSON.stringify(readerChild)},String(child.pid));child.unref();
    }`:'';
+  const close=sourceChange==='stopped-terminal'?
+   "rl.on('close',()=>{if(thread&&current)emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'interrupted',items:[]}}});process.exit(0);});":
+   "rl.on('close',()=>process.exit(0));";
   executableSource=executableSource.replace("import fs from 'node:fs';","import fs from 'node:fs';import {spawn} from 'node:child_process';")
-    .replace("rl.on('line',", "rl.on('close',()=>process.exit(0));rl.on('line',")
+    .replace("rl.on('line',", close+"rl.on('line',")
     .replace("source:'appServer',cliVersion:","source:'appServer',ephemeral:false,cliVersion:")
     .replace("if(m.method==='thread/start')",`if(m.method==='thread/read'){
      const thread=JSON.parse(fs.readFileSync(${history},'utf8'));
@@ -3171,7 +3174,8 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
     .replace("current='fixture-turn-'+(++turn);",`current='fixture-turn-'+(++turn);
      fs.writeFileSync(${history},JSON.stringify({...thread,status:{type:'notLoaded'},turns:[{id:current,status:'inProgress',items:[]}]}));`);
  }
- if(sourceChange==='refused')executableSource=executableSource.replace('if(m.params.outputSchema.properties.reviewedInputSha256){',
+ if(sourceChange==='refused')executableSource=executableSource.replace("source:'appServer',cliVersion:","source:'appServer',ephemeral:false,cliVersion:")
+  .replace('if(m.params.outputSchema.properties.reviewedInputSha256){',
    "if(m.params.outputSchema.properties.reviewedInputSha256){emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',error:{codexErrorInfo:'cyberPolicy',message:'The original fixture policy refusal.'}}}});return;}if(m.params.outputSchema.properties.reviewedInputSha256){");
  await writeFile(executable,executableSource);
  const register=FormalReviews.prototype.register;
@@ -3252,8 +3256,31 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
   f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot);
   const reopened=await f.controls.report(f.entry.id,prepared.operation);
   assert.deepEqual(reopened.fullStages,report.fullStages);
+  assert.equal(reopened.canCheckRefusedReview,true);
+  const directory=f.q.formalReviews().state(prepared.operation).request.directory;
+  const changed=join(directory,'project','workspace','unverified-review-change');
+  await writeFile(changed,'Unaccounted checkout change');
+  await f.controls.begin(f.entry.id,prepared.operation);
+  const blocked=await ended(f,prepared.operation);
+  assert.equal(blocked.detail?.reason,'native_model_cyber_policy_refused');
+  assert.equal(blocked.detail?.closeoutReason,'formal_original_refused_review_unverified');
+  assert.equal(blocked.holdsTarget,true);
+  await rm(changed);
+  await f.controls.stop(f.entry.id,prepared.operation);
+  await f.controls.begin(f.entry.id,prepared.operation);
+  const settled=await ended(f,prepared.operation);
+  assert.equal(settled.phase,'needs_evidence',JSON.stringify(settled.detail));
+  assert.equal(settled.result.reason,'native_model_cyber_policy_refused');
+  assert.deepEqual(settled.detail,{reason:'native_model_cyber_policy_refused'});
+  assert.equal(settled.holdsTarget,false);
+  assert.equal(settled.resourcesSettled,true);
+  assert.equal(settled.stopped,true);
+  assert.deepEqual(settled.fullStages,reopened.fullStages);
+  await f.controls.begin(f.entry.id,prepared.operation);
+  assert.deepEqual((await f.controls.report(f.entry.id,prepared.operation)).result,settled.result);
   assert.equal((await f.calls()).length,1);
   assert.equal((await peer.calls()).length,0);
+  assert.ok(!(await readdir(directory)).some(name=>name.startsWith('interrupted-review-read-')));
   return;
  }
  if(sourceChange==='owner-removed'){
@@ -3272,6 +3299,14 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
    await f.controls.drain();
    f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,undefined,undefined,undefined,()=>snapshot);
    assert.equal((await f.controls.report(f.entry.id,prepared.operation)).stopped,true);
+  }
+  if(sourceChange==='stopped-terminal'){
+   const original=f.q.formalReviews().state(prepared.operation).stages[0]!;
+   const stdout=(await readFile(join(original.stage.directory,'stdout.ndjson'),'utf8')).trim().split('\n')
+     .map(line=>JSON.parse(line));
+   const terminals=stdout.filter(frame=>frame.method==='turn/completed');
+   assert.equal(terminals.length,1);
+   assert.equal(terminals[0].params.turn.status,'interrupted');
   }
   assert.deepEqual(report.stages.map((stage:{dispatched:boolean;returned:boolean})=>[stage.dispatched,stage.returned]),[[true,false]]);
   assert.equal(report.holdsTarget,true);

@@ -66,7 +66,7 @@ export type FormalStage={key:string;role:'reviewer'|'verifier_fact'|'verifier_im
 export type FormalCaptureGap={
   round:number;
   peerMode?:FormalPeerMode;
-  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted';
+  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'native_model_cyber_policy_refused';
   unsentStage?:string;
   unretainedStage?:string;
   failedPeerPrompt?:number;
@@ -986,11 +986,15 @@ export class FormalReviews{
     const waitingForInterruptedReview=last?.phase==='waiting'&&
       ['formal_candidate_no_longer_current','fresh_provider_owner_observation_required','fresh_exact_owner_source_required',
         'formal_controller_closing','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
-    const initial=roundStages[0],canCheckInterruptedReview=holdsTarget&&!stored&&!captureGap&&
-      !!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&(stopped||waitingForInterruptedReview)&&
+    const initial=roundStages[0],canCheckOriginalReview=holdsTarget&&!stored&&!captureGap&&
+      !!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&
       roundStages.length===1&&initial?.stage.key===roundPrefix+'correctness-initial'&&initial.dispatched&&!initial.returned&&
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
-    return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    const canCheckRefusedReview=canCheckOriginalReview&&
+      (last?.detail?.reason==='native_model_cyber_policy_refused'||
+       !!lstatSync(join(initial!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
+    const canCheckInterruptedReview=canCheckOriginalReview&&!canCheckRefusedReview&&(stopped||waitingForInterruptedReview);
+    return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckRefusedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
@@ -1090,7 +1094,8 @@ export class FormalReviews{
     const dispatched=stages.filter(s=>s.dispatched&&s.stage.role!=='test');
     const unmatched=dispatched.filter(s=>!s.returned).map(s=>s.stage.key);
     if(canonical(unmatched)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
-       gap.unretainedStage&&!['formal_review_capture_retention_limit','native_provider_subscription_quota_exhausted','formal_original_native_turn_interrupted'].includes(gap.reason)||
+       gap.unretainedStage&&!['formal_review_capture_retention_limit','native_provider_subscription_quota_exhausted',
+         'formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)||
        gap.unsentStage&&(gap.reason!=='formal_review_capture_budget'||!stages.some(s=>s.stage.key===gap.unsentStage&&!s.dispatched)))
       throw new Error('formal_capture_gap_unbound');
     if(gap.reason==='native_provider_subscription_quota_exhausted'){
@@ -1100,9 +1105,10 @@ export class FormalReviews{
         throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
     }else if(gap.failedPeerPrompt!==undefined)throw new Error('formal_capture_gap_unbound');
-    if(gap.reason==='formal_original_native_turn_interrupted'){
-      if(!state.canCheckInterruptedReview||!gap.interruptedReadback||gap.unretainedStage!==prefix+'correctness-initial'||
-         gap.lanes.length!==1||gap.lanes[0]?.role!=='reviewer')
+    if(gap.reason==='formal_original_native_turn_interrupted'||gap.reason==='native_model_cyber_policy_refused'){
+      const eligible=gap.reason==='native_model_cyber_policy_refused'?
+        state.canCheckRefusedReview&&!gap.interruptedReadback:state.canCheckInterruptedReview&&!!gap.interruptedReadback;
+      if(!eligible||gap.unretainedStage!==prefix+'correctness-initial'||gap.lanes.length!==1||gap.lanes[0]?.role!=='reviewer')
         throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
     }else if(gap.interruptedReadback)throw new Error('formal_capture_gap_unbound');

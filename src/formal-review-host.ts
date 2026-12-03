@@ -18,7 +18,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
 import type {FormalReviews,FormalStage} from './formal-review-store.js';
-import {observeInterruptedFormalReview,verifyCaptureGap} from './formal-capture-gap.js';
+import {observeInterruptedFormalReview,proveRefusedFormalReview,verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
@@ -283,17 +283,22 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    if(!resources.settledOutcome(id))throw new Error('formal_original_resource_outcome_unknown');
   }
  }
- async settleInterruptedReview(){
+ async settleEndedNativeReview(){
   const records=this.records(),state=records.state(this.operation),original=this.roundStages(state)[0];
-  if(!state.canCheckInterruptedReview||!original||this.ownsDual())
+  if(!original||!state.canCheckInterruptedReview&&!state.canCheckRefusedReview||this.ownsDual())
    throw new Error('formal_original_interrupted_review_unverified');
   const work=await this.verifyEndedReviewWorkspace();
   if(!work||work.lease)throw new Error('formal_original_interrupted_review_unverified');
-  const {proof,lane}=await observeInterruptedFormalReview(this.directory,original.stage,work.workspace,this.aiSelections.reviewer?.executable??this.config.codexExecutable);
+  const executable=this.aiSelections.reviewer?.executable??this.config.codexExecutable;
+  const gap=state.canCheckRefusedReview?
+   {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,work.workspace,executable)}:
+   {reason:'formal_original_native_turn_interrupted' as const,
+    ...await observeInterruptedFormalReview(this.directory,original.stage,work.workspace,executable)};
   const current=await this.verifyEndedReviewWorkspace();
   if(canonical(current)!==canonical(work))throw new Error('formal_original_interrupted_review_unverified');
-  records.recordCaptureGap(this.operation,{round:this.round,reason:'formal_original_native_turn_interrupted',
-   lanes:[lane],unretainedStage:original.stage.key,interruptedReadback:proof,...(this.request.peerMode?{peerMode:this.request.peerMode}:{})});
+  records.recordCaptureGap(this.operation,{round:this.round,reason:gap.reason,lanes:[gap.lane],
+   unretainedStage:original.stage.key,...('proof' in gap?{interruptedReadback:gap.proof}:{}),
+   ...(this.request.peerMode?{peerMode:this.request.peerMode}:{})});
   return this.finishCaptureGap();
  }
  async finishCaptureGap(){

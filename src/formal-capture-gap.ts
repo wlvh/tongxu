@@ -8,6 +8,7 @@ import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
 import {capturedExternalExecutable} from './external-executable.js';
+import {codexCyberPolicyRefusal} from './repair-native.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 
 type Lane=FormalCaptureGap['lanes'][number];
@@ -70,7 +71,7 @@ export function readCaptureGapOriginals(directory:string,names:string[],expected
 }
 
 const closedCaptureFiles=[...streams,'launch.json','process.json','exit.json','capture-status.json'];
-const interruptedOriginalFiles=[...closedCaptureFiles,'binding.json','thread.json','expected-requests.json'];
+const reviewOriginalFiles=[...closedCaptureFiles,'binding.json','thread.json','expected-requests.json'];
 const lookupInitialize={clientInfo:{name:'tongxu-formal-interrupted-readback',version:'0.1.0'},capabilities:{experimentalApi:true}};
 const lookupArgs=['app-server','--listen','stdio://'];
 const interruptedReadName=/^interrupted-review-read-[a-f0-9-]{36}$/;
@@ -84,26 +85,37 @@ function capturedRead(directory:string,files:Lane['files']){
   };
 }
 
-function interruptedOriginal(directory:string,files:Lane['files']){
+function readEndedReviewOriginal(directory:string,files:Lane['files'],refused=false){
   const read=capturedRead(directory,files);
   const binding=JSON.parse(read('binding.json')),launch=JSON.parse(read('launch.json')),thread=JSON.parse(read('thread.json')).thread;
   const sent=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
   const received=read('stdout.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
   const turns=sent.filter(row=>row.method==='turn/start'),start=turns[0],input=start?.params?.input?.[0]?.text;
   const started=received.filter(row=>row.id===start?.id&&row.result?.turn?.id===binding.turnIds?.[0]);
+  const terminals=received.filter(row=>row.method==='turn/completed');
+  const terminal=terminals[0],turn=terminal?.params?.turn;
+  const sameTerminal=terminals.length===1&&terminal.params?.threadId===binding.threadId&&turn?.id===binding.turnIds?.[0];
+  const items=[...(Array.isArray(turn?.items)?turn.items:[]),...received.flatMap(row=>
+    row.method==='item/started'||row.method==='item/completed'?[row.params?.item]:[])];
+  const final=items.some(item=>item?.type==='agentMessage'&&item.phase==='final_answer');
+  const knownTerminal=refused?
+    sameTerminal&&!!codexCyberPolicyRefusal(terminal,received)&&
+      items.every(item=>['userMessage','reasoning','agentMessage'].includes(item?.type))&&
+      !received.some(row=>row.method&&Object.hasOwn(row,'id')):
+    !terminals.length||sameTerminal&&turn.status==='interrupted';
   if(binding.role!=='reviewer'||binding.turnIds?.length!==1||thread?.id!==binding.threadId||thread.sessionId!==binding.sessionId||
      thread.cwd!==binding.workspace||thread.ephemeral!==false||launch.cwd!==binding.workspace||
      !capturedExternalExecutable(launch.executableSelection,launch.command)||canonical(launch.args)!==canonical(lookupArgs)||
      canonical(sent)!==canonical(JSON.parse(read('expected-requests.json')))||turns.length!==1||started.length!==1||
      start.params.threadId!==binding.threadId||typeof input!=='string'||start.params.input.length!==1||
-     !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||received.some(row=>row.method==='turn/completed'))
+     !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||!knownTerminal||terminal&&final)
     throw interruptedUnverified();
   return {binding,launch,inputSha256:hash(input)};
 }
 
-export async function observeInterruptedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string){
-  const files=readCaptureGapOriginals(stage.directory,interruptedOriginalFiles);
-  const {binding,launch,inputSha256}=interruptedOriginal(stage.directory,files);
+function checkEndedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string,refused=false){
+  const files=readCaptureGapOriginals(stage.directory,reviewOriginalFiles);
+  const {binding,launch,inputSha256}=readEndedReviewOriginal(stage.directory,files,refused);
   if(binding.run!==directory||binding.workspace!==workspace||launch.command!==executable||inputSha256!==stage.inputSha256||
      binding.inputManifestSha256!==stage.materialSha256||binding.candidate?.H!==stage.candidate.H||
      binding.candidate?.B!==stage.candidate.B||binding.candidate?.target!==stage.candidate.target||
@@ -116,6 +128,15 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
     if(!lstatSync(receipt,{throwIfNoEntry:false})||!ownedProcessGroupEnded(JSON.parse(readFileSync(receipt,'utf8')).pid))
       throw interruptedUnverified();
   }
+  return {binding,launch,lane:{role:'reviewer' as const,sessionId:binding.sessionId,inputs:[inputSha256],files}};
+}
+
+export function proveRefusedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string){
+  return checkEndedFormalReview(directory,stage,workspace,executable,true).lane;
+}
+
+export async function observeInterruptedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string){
+  const {binding,launch,lane}=checkEndedFormalReview(directory,stage,workspace,executable);
   const name='interrupted-review-read-'+randomUUID(),location=join(directory,name);
   await newStage(location);
   const reader=new LiveProcess(location,launch.command,lookupArgs,workspace,process.env,undefined,launch.executableSelection);
@@ -125,7 +146,6 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
     await reader.request('thread/read',{threadId:binding.threadId,includeTurns:true},12000);
   }finally{await reader.close();}
   const proof={name,files:readCaptureGapOriginals(location,closedCaptureFiles)};
-  const lane={role:'reviewer' as const,sessionId:binding.sessionId,inputs:[inputSha256],files};
   verifyInterruptedReview(directory,stage.directory,lane,proof);
   return {proof,lane};
 }
@@ -133,9 +153,9 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
 function verifyInterruptedReview(directory:string,original:string,lane:Lane,proof:NonNullable<FormalCaptureGap['interruptedReadback']>){
   if(!interruptedReadName.test(proof.name)||
      canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
-     canonical(Object.keys(lane.files).sort())!==canonical([...interruptedOriginalFiles].sort()))
+     canonical(Object.keys(lane.files).sort())!==canonical([...reviewOriginalFiles].sort()))
     throw interruptedUnverified();
-  const {binding,launch,inputSha256}=interruptedOriginal(original,lane.files);
+  const {binding,launch,inputSha256}=readEndedReviewOriginal(original,lane.files);
   const lookup=join(directory,proof.name),files=readCaptureGapOriginals(lookup,closedCaptureFiles,proof.files);
   const read=capturedRead(lookup,files),readLaunch=JSON.parse(read('launch.json'));
   const sent=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
@@ -165,6 +185,12 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       readCaptureGapOriginals(original,Object.keys(lane.files),lane.files);
       if(gap.interruptedReadback)verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
+      if(gap.reason==='native_model_cyber_policy_refused'){
+        const {binding,inputSha256}=readEndedReviewOriginal(original,lane.files,true);
+        if(binding.run!==directory||binding.sessionId!==lane.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||
+           canonical(Object.keys(lane.files).sort())!==canonical([...reviewOriginalFiles].sort()))
+          throw interruptedUnverified();
+      }
       if(gap.failedPeerPrompt!==undefined&&lane.role==='verifier_impact'){
         const checked=readFormalPeerQuota(original,gap.failedPeerPrompt,lane.files);
         if(checked.sessionId!==lane.sessionId||checked.inputSha256!==lane.inputs.at(-1))throw new Error('formal_capture_gap_unbound');
