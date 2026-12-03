@@ -148,7 +148,9 @@ test('current billing observations use only official metadata and immutable expi
 });
 for(const fault of ['account','usage','configuration'])test('current metadata refuses unavailable '+fault+' without a thread or model input',async t=>{
  const f=await repairFixture(t),original=await readFile(f.config.codexExecutable,'utf8'),bad=fault==='account'?original.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}"):fault==='usage'?original.replace('ordinaryUsageAllowed:true','ordinaryUsageAllowed:false'):original.replace("model_provider:'openai'","model_provider:'other'");assert.notEqual(bad,original);await writeFile(f.config.codexExecutable,bad);
- await assert.rejects(captureWorkBilling(f.config,join(f.root,'bad-metadata'),()=>{}),/ordinary_usage_unavailable|native_feature_boundary/);assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
+ await assert.rejects(captureWorkBilling(f.config,join(f.root,'bad-metadata'),()=>{}),
+  fault==='configuration'?/project_work_billing_route_unverified/:/ordinary_usage_unavailable/);
+ assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
 });
 test('read-only requests never receive Owner secrets; exact local confirmation is single use and declined/expired windows cannot act',async()=>{
   const opened:string[]=[],owner=new ProjectWorkOwner(()=> '127.0.0.1:1',async url=>{opened.push(url);}),payload={version:1,proposalSha256:'a'.repeat(64)};
