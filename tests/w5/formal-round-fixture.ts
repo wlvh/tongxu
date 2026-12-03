@@ -27,7 +27,7 @@ export async function formalFixture(t:test.TestContext,mode='pass',withLedger=fa
  const f=await messageFixture(t,'complete',false,true,project?.repository),n=await nativeFixture(t,'',false);
  let ledgerRoot:string|undefined;
  t.after(async()=>{
-   if(t.passed){await rm(n.root,{recursive:true,force:true});return;}
+   if(('passed' in t&&t.passed===true)){await rm(n.root,{recursive:true,force:true});return;}
    const originals={test:t.fullName,queue:f.store,formalRoot:f.root,nativeRoot:n.root,ledgerRoot};
    t.diagnostic('Formal fixture originals preserved in place: '+JSON.stringify(originals));
    const failureDirectory=process.env.TONGXU_TEST_FAILURE_DIRECTORY;

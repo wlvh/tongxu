@@ -12,7 +12,7 @@ import { callResourceProvider,requireLedgerObservation } from '../../src/resourc
 // Explicit original-ledger fixture only; no production balance.
 export async function fixture(t:test.TestContext,mode='normal',keepOriginalsOnFailure=false){
   const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-original-ledger-fixture-'));
-  t.after(async()=>{if(!keepOriginalsOnFailure||t.passed)await rm(root,{recursive:true,force:true});});
+  t.after(async()=>{if(!keepOriginalsOnFailure||('passed' in t&&t.passed===true))await rm(root,{recursive:true,force:true});});
   const dbPath=join(root,'original-fixture.sqlite'),db=new DatabaseSync(dbPath);db.exec('CREATE TABLE capacity(n INTEGER NOT NULL);INSERT INTO capacity VALUES(1);CREATE TABLE requests(id TEXT PRIMARY KEY,body TEXT NOT NULL,result TEXT NOT NULL);CREATE TABLE settlements(id TEXT PRIMARY KEY,body TEXT NOT NULL);');db.close();
   const resultRecorded=dbPath+'.result-recorded',releaseResultPath=dbPath+'.release-result',withheldLookupOutcome=dbPath+'.withheld-lookup-outcome';
   const executable=join(root,'provider.mjs'),code=`#!${process.execPath}

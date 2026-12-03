@@ -27,7 +27,7 @@ function withSourceState<T>(file:string,update:(state:any)=>T):T{
 export async function sourceFixture(t:test.TestContext,repository='fixture/events',keepOriginalsOnFailure=false,pr=1,repositoryId=12){
   const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-event-source-fixture-'));
   t.after(async()=>{
-    if(!keepOriginalsOnFailure||t.passed)await rm(root,{recursive:true,force:true});
+    if(!keepOriginalsOnFailure||('passed' in t&&t.passed===true))await rm(root,{recursive:true,force:true});
     else t.diagnostic('Source fixture originals: '+root);
   });
   const statePath=join(root,'source.json'),exe=join(root,'gh-source.mjs');

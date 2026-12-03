@@ -21,7 +21,7 @@ for(const phase of ['legacy native transport','Claude last refresh'] as const)te
   const f=await fixture(t,'',false),native=join(f.operation,'attempt-1','fact-and-repair'),
     impact=join(f.operation,'attempt-1','impact-1'),intentPath=join(native,'turn-1-intent.json');
   t.after(async()=>{
-    if(t.passed)await rm(f.root,{recursive:true,force:true});
+    if(('passed' in t&&t.passed===true))await rm(f.root,{recursive:true,force:true});
     else t.diagnostic('Local repair originals preserved: '+f.root);
   });
   const leasePath=join(f.workspace,'.git','tongxu-writer.json'),marker=join(f.operation,'revoked.json');

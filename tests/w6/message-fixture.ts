@@ -9,7 +9,7 @@ export async function messageFixture(t:test.TestContext,mode='complete',nativeMe
   const f=await setup({after:(fn:()=>unknown)=>cleanup.push(fn)} as unknown as test.TestContext,'complete',1,!preserve,repository);
   t.after(async()=>{
     await cleanup.pop()?.(); // Close SQLite before preserving its originals or removing the fixture.
-    const retained=preserve||(keepOriginalsOnFailure&&!t.passed);
+    const retained=preserve||(keepOriginalsOnFailure&&!('passed' in t&&t.passed===true));
     const evidenceDirectory=process.env.TONGXU_MESSAGE_TEST_EVIDENCE;
     if(evidenceDirectory){
       await mkdir(evidenceDirectory,{recursive:true});

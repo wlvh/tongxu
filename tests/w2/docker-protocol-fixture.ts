@@ -11,7 +11,7 @@ import {workEnvironmentProbe} from '../../src/project-work-environment.js';
 export async function dockerProtocolFixture(t:test.TestContext,existingEndpoint?:string,keepOriginalsOnFailure=false){
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-docker-compat-')));
   t.after(async()=>{
-    if(!keepOriginalsOnFailure||t.passed)await rm(root,{recursive:true,force:true});
+    if(!keepOriginalsOnFailure||('passed' in t&&t.passed===true))await rm(root,{recursive:true,force:true});
     else t.diagnostic('Docker protocol originals: '+root);
   });
   const socket=join(root,'engine.sock');

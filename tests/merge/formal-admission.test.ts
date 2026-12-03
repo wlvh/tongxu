@@ -2113,7 +2113,7 @@ test('an adopted ordinary work requirement makes the original group review histo
   let closeGroup=async()=>{};
   t.after(async()=>{
     await closeGroup();
-    if(t.passed&&process.env.TONGXU_MESSAGE_TEST_PRESERVE!=='1')for(const root of roots)await rm(root,{recursive:true,force:true});
+    if(('passed' in t&&t.passed===true)&&process.env.TONGXU_MESSAGE_TEST_PRESERVE!=='1')for(const root of roots)await rm(root,{recursive:true,force:true});
     else for(const root of roots)t.diagnostic('Ordinary work originals: '+root);
   });
   await firstUseProjectWork(t,'project-development',false,undefined,undefined,undefined,async member=>{
