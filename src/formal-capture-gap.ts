@@ -31,7 +31,7 @@ export function readCaptureGapOriginals(directory:string,names:string[],expected
 }
 
 function readClosedCapture(directory:string,names:string[],expected?:Lane['files'],
-  kind:'complete'|'old-agy-permission'|'agy-readback'='complete'):Lane['files']{
+  kind:'complete'|'old-agy-permission'|'agy-closed'='complete'):Lane['files']{
   const buffer=Buffer.allocUnsafe(128*1024),files:Lane['files']={};
   for(const name of new Set(names)){
     if(!safeRelativePath(name))throw new Error('formal_capture_gap_unbound');
@@ -64,8 +64,9 @@ function readClosedCapture(directory:string,names:string[],expected?:Lane['files
   };
   const exit=receipt('exit.json'),process=receipt('process.json'),status=receipt('capture-status.json');
   const oldAgyPermission=kind==='old-agy-permission';
+  const agyClosed=kind==='agy-closed';
   const validExit=oldAgyPermission?exit.code===null&&exit.signal==='SIGKILL':
-    exit.code===0&&exit.signal===null||kind==='agy-readback'&&exit.code===null&&['SIGTERM','SIGKILL'].includes(exit.signal);
+    exit.code===0&&exit.signal===null||agyClosed&&exit.code===null&&['SIGTERM','SIGKILL'].includes(exit.signal);
   if(!validExit||process.status!=='spawn_attempted'||processState(process.pid)!=='ended')
     throw new Error('formal_capture_gap_process_unresolved');
   const validStatus=oldAgyPermission?status.status==='failed'&&status.failure===missingAgyPermission&&
@@ -256,7 +257,7 @@ function readEndedAgyPermission(directory:string,files:Lane['files']){
 
 export async function observeInterruptedAgyPermission(directory:string,stage:FormalStage,workspace:string,executable:string){
   const failed=!!lstatSync(join(stage.directory,'capture-failure.json'),{throwIfNoEntry:false});
-  const files=readClosedCapture(stage.directory,agyCaptureNames(failed),undefined,failed?'old-agy-permission':'complete');
+  const files=readClosedCapture(stage.directory,agyCaptureNames(failed),undefined,failed?'old-agy-permission':'agy-closed');
   const original=readEndedAgyPermission(stage.directory,files),{launch,sessionId}=original;
   if(stage.role!=='verifier_impact'||launch.cwd!==workspace||launch.command!==executable||original.inputSha256!==stage.inputSha256)
     throw interruptedUnverified();
@@ -273,7 +274,7 @@ export async function observeInterruptedAgyPermission(directory:string,stage:For
     await reader.request('session/load',{sessionId,cwd:workspace,mcpServers:[]},12000);
     await reader.request('session/close',{sessionId},12000);
   }finally{await reader.close();}
-  const proof={name,files:readClosedCapture(location,closedCaptureFiles,undefined,'agy-readback')};
+  const proof={name,files:readClosedCapture(location,closedCaptureFiles,undefined,'agy-closed')};
   const lane:Lane={role:'verifier_impact',sessionId,inputs:[stage.inputSha256],files};
   verifyInterruptedAgyPermission(directory,stage.directory,lane,proof);
   return {proof,lane};
@@ -285,7 +286,7 @@ function verifyInterruptedAgyPermission(directory:string,original:string,lane:La
      canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
      canonical(Object.keys(lane.files).sort())!==canonical([...agyCaptureNames(failedCapture)].sort()))throw interruptedUnverified();
   const {launch,sessionId,permission,answered,observedTools,initialize,inputSha256}=readEndedAgyPermission(original,lane.files);
-  const lookup=join(directory,proof.name),files=readClosedCapture(lookup,closedCaptureFiles,proof.files,'agy-readback');
+  const lookup=join(directory,proof.name),files=readClosedCapture(lookup,closedCaptureFiles,proof.files,'agy-closed');
   const read=capturedRead(lookup,files),readLaunch=JSON.parse(read('launch.json'));
   const sent=rpcFrames(read('stdin.ndjson')),received=rpcFrames(read('stdout.ndjson'));
   const expected=[{jsonrpc:'2.0',id:1,method:'initialize',params:initialize},
@@ -361,7 +362,7 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const unresolvedLane=gap.unretainedStage===`round-${gap.round}/${name}-initial`;
       const agyInterrupted=unresolvedLane&&gap.reason==='formal_agy_permission_interrupted';
       readClosedCapture(original,Object.keys(lane.files),lane.files,
-        agyInterrupted&&lane.files['capture-failure.json']?'old-agy-permission':'complete');
+        agyInterrupted?lane.files['capture-failure.json']?'old-agy-permission':'agy-closed':'complete');
       if(gap.interruptedReadback&&unresolvedLane){
         if(agyInterrupted)verifyInterruptedAgyPermission(directory,original,lane,gap.interruptedReadback);
         else verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
