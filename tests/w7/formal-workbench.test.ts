@@ -3131,7 +3131,7 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
-for(const sourceChange of ['none','unchanged','moved','stopped','reader-active','owner-renewed','owner-removed'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+for(const sourceChange of ['none','unchanged','moved','stopped','reader-active','owner-renewed','owner-removed','refused'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
  const ownerScenario=sourceChange==='owner-renewed'||sourceChange==='owner-removed',ownerObservationAgeMs=ownerScenario?4500:undefined;
  const {f,peer}=await dualPrograms(t,'pass',executor,undefined,false,'normal',ownerObservationAgeMs);
@@ -3171,6 +3171,8 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
     .replace("current='fixture-turn-'+(++turn);",`current='fixture-turn-'+(++turn);
      fs.writeFileSync(${history},JSON.stringify({...thread,status:{type:'notLoaded'},turns:[{id:current,status:'inProgress',items:[]}]}));`);
  }
+ if(sourceChange==='refused')executableSource=executableSource.replace('if(m.params.outputSchema.properties.reviewedInputSha256){',
+   "if(m.params.outputSchema.properties.reviewedInputSha256){emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',error:{codexErrorInfo:'cyberPolicy',message:'The original fixture policy refusal.'}}}});return;}if(m.params.outputSchema.properties.reviewedInputSha256){");
  await writeFile(executable,executableSource);
  const register=FormalReviews.prototype.register;
  t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
@@ -3180,7 +3182,7 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
  });
  const {sourceFixture}=await import('../events/source-fixture.js');
  const {sourceTick}=await import('../../src/event-tick.js');
- const remote=sourceChange==='none'?null:await sourceFixture(t,f.live.candidate.repository,true);
+ const remote=['none','refused'].includes(sourceChange)?null:await sourceFixture(t,f.live.candidate.repository,true);
  if(remote){
   const {H,B,target,repository}=f.live.candidate,{issue}=f.live;
   await remote.change({H,B,target,related:{['repos/'+repository+'/issues/'+issue.number]:{
@@ -3229,6 +3231,22 @@ for(const sourceChange of ['none','unchanged','moved','stopped','reader-active',
   if(sourceChange==='unchanged')await writeFile(release,'allow original result');
  }
  const report=await ended(f,prepared.operation);
+ if(sourceChange==='refused'){
+  assert.equal(report.phase,'waiting');
+  assert.equal(report.detail?.reason,'native_model_cyber_policy_refused');
+  assert.equal(report.result,null);
+  const original=f.q.formalReviews().state(prepared.operation).stages[0];
+  assert.equal(report.fullStages[0].result,null);
+  assert.equal(report.fullStages[0].refusal.message,'The original fixture policy refusal.');
+  assert.equal(report.fullStages[0].refusal.inputSha256,original.stage.inputSha256);
+  await f.controls.drain();
+  f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot);
+  const reopened=await f.controls.report(f.entry.id,prepared.operation);
+  assert.deepEqual(reopened.fullStages,report.fullStages);
+  assert.equal((await f.calls()).length,1);
+  assert.equal((await peer.calls()).length,0);
+  return;
+ }
  if(sourceChange==='owner-removed'){
   assert.equal(report.phase,'waiting');
   assert.equal(report.detail?.reason,'fresh_exact_owner_source_required');

@@ -15,7 +15,7 @@ import {assertGitTreeParents} from './composition-git.js';
 import {inspectActualMergeRelease} from './merge-validation.js';
 import {replayToolReceipt} from './implementation-edits.js';
 import {regular,exists,processState,tree,treeHash,git,gitReadOnly,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
-import {assertRepairNotRevoked,readRepairSession} from './repair-native.js';
+import {assertRepairNotRevoked,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {exactKeys,isAuthorityDigest,safeRelativePath} from './authority-contract.js';
 import {messageId} from './message-contract.js';
@@ -35,7 +35,7 @@ import {withQueueRepairLock} from './queue-repair.js';
 import type {ProjectRequest} from './project-repair.js';
 import {adoptedRepairRevisions,readRepairInbox,repairSupplementTest,verifiedRepairSupplementTests,type AdoptedRepairRevision,type FormalProjectWork,type PublishedSupplementCheck,type ReadRepairInbox} from './formal-repair-inbox.js';
 import type {EndedRepairSupplement,PublishedRepairPredecessor,PublishedRepairStep,SupplementTarget} from './project-chat.js';
-import {changedFormalPeer,conflictingFormalRepair} from './formal-review-store.js';
+import {changedFormalPeer,conflictingFormalRepair,type FormalReviews} from './formal-review-store.js';
 import {readFailedValidationTests} from './implementation-validation.js';
 import {bindProjectTestToCandidate,projectModelTestResult} from './project-repair.js';
 import {assertFormalTestPlan,checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,formalWorkReplacements,historicalWorkOriginals,mayRevalidatePublishedWorkTest,missingHistoricalWorkTest,needsFormalWorkTest,verifiedFormalWorkTests,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
@@ -1361,7 +1361,30 @@ export class FormalReviewControls{
    }
   }
  }
- async report(id:string,operation:string){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=await this.criteriaView(q,await this.currentView(q,q.formalReviews().state(operation)));this.selectedReview(q.formalReviews(),id,s);return {...this.public(s,q),material:s.request.material,prompts:s.request.prompts,...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),...(s.request.effectiveSystems?{effectiveSystems:s.request.effectiveSystems}:{}),fullStages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,result:s.returned?.result??null,proof:s.returned?.proof??null})),result:s.terminal?.result??null,...(s.request.projectCombination?{projectWorkBinding:s.request.projectCombination}:{}),...(s.replacement?{replacement:s.replacement}:{}),originalsRetained:true};}finally{q.close();}}
+ private async stageReport(request:FormalFrozenRequest,record:ReturnType<FormalReviews['stage']>){
+  const {stage,dispatched,returned}=record;
+  const result={key:stage.key,role:stage.role,result:returned?.result??null,proof:returned?.proof??null};
+  if(!dispatched||returned)return result;
+  const codexPeer=stage.role==='verifier_impact'&&!!request.peerMode;
+  if(!codexPeer&&stage.role!=='reviewer'&&stage.role!=='fix')return result;
+  const round=stage.key.split('/')[0];
+  const directory=request.workflowReview?join(request.directory,round+(codexPeer?'-impact-initial':'-correctness-initial')):stage.directory;
+  if(!await exists(join(directory,'native-cyber-refusal.json')))return result;
+  const refusal=await readCodexCyberRefusal(directory,{operation:request.directory,H:stage.candidate.H}).catch(()=>null);
+  return refusal?.inputSha256===stage.inputSha256?{...result,refusal}:result;
+ }
+ async report(id:string,operation:string){
+  const {source}=this.entry(id),q=await QueueStore.open(source.store);
+  try{
+   const s=await this.criteriaView(q,await this.currentView(q,q.formalReviews().state(operation)));
+   this.selectedReview(q.formalReviews(),id,s);
+   const stages=await Promise.all(s.stages.map((stage:ReturnType<FormalReviews['stage']>)=>this.stageReport(s.request,stage)));
+   return {...this.public(s,q),material:s.request.material,prompts:s.request.prompts,
+    ...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),...(s.request.effectiveSystems?{effectiveSystems:s.request.effectiveSystems}:{}),
+    fullStages:stages,result:s.terminal?.result??null,...(s.request.projectCombination?{projectWorkBinding:s.request.projectCombination}:{}),
+    ...(s.replacement?{replacement:s.replacement}:{}),originalsRetained:true};
+  }finally{q.close();}
+ }
  async stop(id:string,operation:string,project:Pick<FormalWorkbenchProject,'account'|'repository'>|undefined=this.workbenchProject,legacyProject?:FormalWorkbenchProject){const {source}=this.entry(id),q=await QueueStore.open(source.store);try{const s=q.formalReviews().state(operation);if(s.request.entry!==id)throw new Error('formal_entry_not_selected');
   // New project requests retain their verified identity in the original blob,
   // so cleanup survives a cold/offline page. Old inputs stay immutable and need
