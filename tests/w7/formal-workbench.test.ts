@@ -3145,7 +3145,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
-for(const permission of [false,true])test('Antigravity completes a Google formal second seat and exchanges in its original checkout'+(permission?' after one explicit command decision':''),async t=>{
+for(const permission of [null,'string','same-numeric-id'])test('Antigravity completes a Google formal second seat and exchanges in its original checkout'+(permission?' after one explicit command decision ('+permission+')':''),async t=>{
  const {f,peer}=await dualPrograms(t,'pass');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const original=await readFile(peer.binary,'utf8');
@@ -3158,11 +3158,11 @@ for(const permission of [false,true])test('Antigravity completes a Google formal
    .replace("if(m.method==='session/prompt'){","if(m.method==='session/prompt'){if(!fs.existsSync('.git')||!fs.existsSync('AGENTS.md'))throw Error('fixture_checkout_missing');");
  if(permission)peerCode=peerCode
    .replace("let session=","let waiting;let session=")
-   .replace("if(!m.method)return;","if(!m.method){if(waiting&&m.id==='fixture-permission'&&m.result?.outcome?.optionId==='allow'){emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;}return;}")
+   .replace("if(!m.method)return;","if(!m.method){if(waiting&&m.id===waiting.permissionId&&m.result?.outcome?.optionId==='allow'){emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;}return;}")
    .replace(" if(!(mode==='unsolicited-between-inputs'&&turn===2))emit(chunk(outputText));",`
  if(turn===1){
-  waiting={id:m.id,chunk:chunk(outputText)};
-  emit({method:'session/request_permission',id:'fixture-permission',params:{sessionId:session,toolCall:{toolCallId:'fixture-git-status',
+  waiting={id:m.id,permissionId:${permission==='same-numeric-id'?'m.id':"'fixture-permission'"},chunk:chunk(outputText)};
+  emit({method:'session/request_permission',id:waiting.permissionId,params:{sessionId:session,toolCall:{toolCallId:'fixture-git-status',
    kind:'execute',rawInput:{CommandLine:'git status --short'}},options:[{optionId:'allow',kind:'allow_once'},{optionId:'deny',kind:'reject_once'}]}});
   return;
  }

@@ -42,7 +42,9 @@ function verifyImpactBoundary(originals:Record<string,Buffer>,input:string,sessi
   const stdin=originals['stdin.ndjson']!,stdout=originals['stdout.ndjson']!;
   const boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===requestId);
   const boundary=boundaries[0],sent=frames(stdin),received=frames(stdout);
-  const requests=sent.filter(row=>row.id===requestId),replies=received.filter(row=>!row.method&&row.id===requestId);
+  // On ACP, the agent's permission request can use the same ID as our prompt.
+  // Its outbound reply belongs to the other direction of the protocol.
+  const requests=sent.filter(row=>row.method&&row.id===requestId),replies=received.filter(row=>!row.method&&row.id===requestId);
   const request=requests[0],reply=replies[0],terminal=received.indexOf(reply);
   if(boundaries.length!==1||requests.length!==1||replies.length!==1||boundary.schemaVersion!==1||
      request.method!=='session/prompt'||canonical(request.params)!==canonical({sessionId,prompt:[{type:'text',text:input}]})||
