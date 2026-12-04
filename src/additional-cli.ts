@@ -32,7 +32,7 @@ const kimiRoute=['KIMI_MODEL_NAME','KIMI_CODE_BASE_URL','KIMI_CODE_OAUTH_HOST','
 const sharedRoutes=['OPENAI_API_KEY','CODEX_API_KEY','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','OPENCODE_API_KEY',...geminiRoute,...kimiRoute];
 const nativeRoute:Record<AdditionalProgram,string[]>={
   agy:[...geminiRoute,'CLOUDSDK_CORE_PROJECT','GOOGLE_CLOUD_PROJECT_ID','GEMINI_AUTH_TOKEN'],
-  gemini:geminiRoute,kimi:kimiRoute,opencode:sharedRoutes
+  gemini:geminiRoute,kimi:kimiRoute,opencode:[]
 };
 export function hasAdditionalRouteOverride(tool:AdditionalProgram,native:boolean,environment:NodeJS.ProcessEnv=process.env){
   return (native?nativeRoute[tool]:sharedRoutes).some(key=>Boolean(environment[key]));
@@ -205,9 +205,7 @@ export class ExtraCliSession{
       if(!version.stdout.trim()||tool==='kimi'&&!fixture&&!/^\s+provider\s+/m.test(help.stdout)||!/acp/i.test(helpText)||!nativeWorkspace&&(tool==='gemini'&&!help.stdout.includes('--admin-policy')||tool==='opencode'&&!help.stdout.includes('--pure')))throw Error('external_cli_acp_capability_missing');
       self.identity={path:executable,realpath:selected.realpath,sha256:selected.sha256,version:version.stdout.trim(),selection:'configured-current-v1',externalSelection:selected,capabilities:{kind:nativeWorkspace?'acp-native-project-v1':'acp-readonly-v1',source:fixture?'explicit_fixture':'actual_cli_help',helpSha256:hash(helpText)}};save(join(directory,'executable.json'),self.identity);
       if(tool==='opencode'&&!fixture){
-        const result=await exec(selected.realpath,[...(nativeWorkspace?[]:['--pure']),'auth','list','--format','json'],{timeout:20000,maxBuffer:256*1024,cwd,env:{...process.env,...self.profile.env}}),connections=JSON.parse(result.stdout);
-        if(!Array.isArray(connections))throw Error('opencode_billing_route_unknown');
-        self.profile.allowedModelPrefixes=connections.filter(p=>word(p.id)&&p.connections?.length&&p.connections.every((c:any)=>c.type==='credential'&&c.method==='oauth'&&!c.status)).map(p=>p.id+'/');
+        self.profile.allowedModelPrefixes=await self.openCodeOAuthProviders();
         if(!self.profile.allowedModelPrefixes.length)throw Error('opencode_billing_route_unknown');save(join(directory,'profile.json'),self.profile);
       }
       assertExternalExecutable(selected);
@@ -268,6 +266,19 @@ export class ExtraCliSession{
   async models(){
     const rows:AIModel[]=[];for(const model of this.catalog){await this.select({model:model.id,effort:null});const effort=acpOptions(this.options,'thought_level');rows.push({...model,efforts:effort?.options.map((e:any)=>e.value)??[],defaultEffort:effort?.currentValue??null});}return rows;
   }
+  private async openCodeOAuthProviders(){
+    const executable=this.identity.externalSelection;
+    assertExternalExecutable(executable);
+    const cwd=this.nativeWorkspace??join(this.directory,'workspace');
+    const result=await exec(executable.realpath,[...(this.nativeWorkspace?[]:['--pure']),'auth','list','--format','json'],{
+      timeout:20000,maxBuffer:256*1024,cwd,env:{...process.env,...this.profile.env}
+    });
+    const rows=JSON.parse(result.stdout);
+    if(!Array.isArray(rows)||rows.some(row=>!word(row?.id)||!Array.isArray(row.connections))||
+       new Set(rows.map(row=>row.id)).size!==rows.length)throw Error('opencode_billing_route_unknown');
+    return rows.filter(row=>row.connections.length&&row.connections.every((connection:any)=>
+      connection?.type==='credential'&&connection.method==='oauth'&&!connection.status)).map(row=>row.id+'/') as string[];
+  }
   private checkChoice(choice:AIModelChoice){
     let options=this.options;
     for(const event of this.rpc.events.slice(this.configurationEventIndex+1))if(event.method==='session/update'&&event.params?.update?.sessionUpdate==='config_option_update')options=event.params.update.configOptions;
@@ -282,6 +293,11 @@ export class ExtraCliSession{
   async prompt(input:string,timeoutMs:number,beforeSendSync?:(growth:Record<string,number>)=>void,beforeDispatch?:()=>Promise<void>,dispatchGate?:<T>(effect:()=>T)=>T,checkRunning?:()=>void){
     for(const [p,sha]of Object.entries(this.profile.files))if(hash(await read(join(this.directory,p)))!==sha)throw Error('external_cli_profile_changed');
     await this.verifyProfile();await beforeDispatch?.();
+    if(this.tool==='opencode'&&this.nativeWorkspace&&!this.fixture){
+      const model=(this.choice??this.nativeDefault)?.model;
+      const providers=await this.openCodeOAuthProviders();
+      if(!model||!providers.some(prefix=>model.startsWith(prefix)))throw Error('opencode_billing_route_changed');
+    }
     // The host refresh can yield. Recheck the actual local profile and session
     // synchronously before the original dispatch registration and input write.
     for(const [p,sha]of Object.entries(this.profile.files)){const b=readFileSync(join(this.directory,p));if(b.length>1024*1024||hash(b)!==sha)throw Error('external_cli_profile_changed');}

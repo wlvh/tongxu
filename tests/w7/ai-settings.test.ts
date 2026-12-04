@@ -35,7 +35,7 @@ import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
-import {hasAdditionalRouteOverride,kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
+import {ExtraCliSession,hasAdditionalRouteOverride,kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
 import {agyClosedPendingPrompt,agyCommandPermission,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
@@ -1053,8 +1053,38 @@ test('native ACP profiles check only the settings that can select their billing 
  assert.equal(hasAdditionalRouteOverride('agy',true,{GOOGLE_APPLICATION_CREDENTIALS:'explicit-test-config'}),true);
  assert.equal(hasAdditionalRouteOverride('gemini',true,{GOOGLE_GENAI_USE_VERTEXAI:'true'}),true);
  assert.equal(hasAdditionalRouteOverride('kimi',true,{KIMI_CODE_BASE_URL:'explicit-test-config'}),true);
- assert.equal(hasAdditionalRouteOverride('opencode',true,openai),true);
+ assert.equal(hasAdditionalRouteOverride('opencode',true,openai),false);
+ assert.equal(hasAdditionalRouteOverride('opencode',false,openai),true);
  assert.equal(hasAdditionalRouteOverride('gemini',false,openai),true);
+});
+test('OpenCode uses the selected OAuth integration when a different provider has an environment connection',async t=>{
+ const f=await additionalFixture(t,'opencode'),work=join(f.root,'project-worktree');
+ await mkdir(work,{mode:0o700});await git(work,['init','--quiet']);
+ const prior=process.env.GEMINI_API_KEY;
+ process.env.GEMINI_API_KEY='explicit-test-placeholder';
+ t.after(()=>{if(prior===undefined)delete process.env.GEMINI_API_KEY;else process.env.GEMINI_API_KEY=prior;});
+ const original=await readFile(f.binary,'utf8');
+ const marker="if(process.argv.includes('--version'))";
+ assert.ok(original.includes(marker));
+ const auth=join(f.root,'open-code-auth-fixture.json');
+ await writeFile(f.binary,original.replace(marker,`if(process.argv.includes('auth')){process.stdout.write(fs.readFileSync(${JSON.stringify(auth)}));process.exit(0)}
+ ${marker}`));
+ const oauth={type:'credential',method:'oauth'},environment={type:'environment'};
+ const observe=(selected:unknown[])=>writeFile(auth,JSON.stringify([
+   {id:'fixture',connections:selected},{id:'google',connections:[environment]}
+ ]));
+ await observe([oauth]);
+ const session=await ExtraCliSession.open('opencode',f.binary,join(f.root,'oauth-native'),'',false,false,undefined,work);
+ try{
+  await session.select({model:'fixture/model-next',effort:'future-depth'});
+  assert.equal(session.profile.auth,'existing_account');
+  assert.deepEqual(session.profile.allowedModelPrefixes,['fixture/']);
+  const input=JSON.stringify({messageId:'test-id',replyReferences:[]});
+  await session.prompt(input,3000);
+  await observe([oauth,environment]);
+  await assert.rejects(session.prompt(input,3000),/opencode_billing_route_changed/);
+  assert.equal((await f.calls()).length,1);
+ }finally{await session.close();}
 });
 for(const tool of ['gemini','opencode'] as const)test(tool+' uses the frozen native account for implementation without changing its route',async t=>{
  const f=await additionalFixture(t,tool),directory=join(f.root,'native-account-check');
