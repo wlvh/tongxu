@@ -36,7 +36,7 @@ import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
 import {kimiOriginalProviderFailure,parseAcpPrompt} from '../../src/additional-cli.js';
-import {agyClosedPendingPrompt} from '../../src/agy-permissions.js';
+import {agyClosedPendingPrompt,agyPermissionTimedOut} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
 import {openNativeClaudeProject,readNativeClaudeProject} from '../../src/live-claude-project.js';
@@ -1007,6 +1007,17 @@ test('Antigravity permission interruption recognizes one close reply and the exa
    [acknowledgement,{...cancelled,result:{stopReason:'end_turn'}}],
    [acknowledgement,cancelled,{method:'session/update'}]])
   assert.equal(agyClosedPendingPrompt(close,prompt,suffix,sessionId),false);
+});
+test('Antigravity permission timeouts are tied to the exact original command and provider text',()=>{
+ const command='git status --short';
+ const rawOutput=`permission check failed for command "${command}": Permission prompt for action 'command' on target '${command}' timed out waiting for user response after 60s; the user did not respond, which is not an explicit denial.`;
+ const content=[{type:'content',content:{type:'text',text:rawOutput}}];
+ const terminal={kind:'execute',status:'failed',rawOutput,content};
+ assert.equal(agyPermissionTimedOut(terminal,command),true);
+ assert.equal(agyPermissionTimedOut(terminal,'git log -n 1'),false);
+ assert.equal(agyPermissionTimedOut({...terminal,rawOutput:'Command exited with status 1'},command),false);
+ assert.equal(agyPermissionTimedOut({...terminal,content:[]},command),false);
+ assert.equal(agyPermissionTimedOut({...terminal,status:'completed'},command),false);
 });
 test('OpenCode native login is not a subscription authorization and submits zero model inputs',async t=>{
  const f=await additionalFixture(t,'opencode'),directory=join(f.root,'native-account-check');

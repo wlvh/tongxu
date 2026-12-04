@@ -43,6 +43,17 @@ export function verifyAgyPermissionReplies(sent:any[],received:any[],sessionId:s
   if(agyPermissionTranscript(sent,received,sessionId).unanswered.length)throw new Error('agy_native_permission_binding_changed');
 }
 
+/** Antigravity reports a permission timeout before invoking the command. The
+ * shell result and an explicit denial use different protocol evidence. */
+export function agyPermissionTimedOut(update:any,command:string){
+ const raw=update?.rawOutput;
+ const prefix='permission check failed for command '+JSON.stringify(command)+
+   ": Permission prompt for action 'command' on target '"+command+"' ";
+ return update?.kind==='execute'&&update.status==='failed'&&typeof raw==='string'&&raw.startsWith(prefix)&&
+  /^timed out waiting for user response after [1-9][0-9]*s; the user did not respond, which is not an explicit denial\./.test(raw.slice(prefix.length))&&
+  canonical(update.content)===canonical([{type:'content',content:{type:'text',text:raw}}]);
+}
+
 export function agyClosedSession(sent:any[],received:any[],sessionId:string){
  const close=sent.at(-1);
  return close?.method==='session/close'&&Number.isSafeInteger(close.id)&&
