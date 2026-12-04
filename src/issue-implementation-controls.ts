@@ -649,7 +649,9 @@ export class IssueImplementationControls{
   async failureRestartFiles(id:string,requestId:string,expected:Row){
     const info=await this.failureRestartInfo(id,requestId);if(canonical(info)!==canonical({operation:expected.operation,requestSha256:expected.requestSha256,planSha256:expected.planSha256,failureSha256:expected.failureSha256,...(expected.failureKind?{failureKind:expected.failureKind}:{}),...(expected.project?{project:expected.project}:{})}))throw new Error('implementation_validation_original_changed');
     const q=await QueueStore.open(this.entry(id).store);try{const s=q.issueImplementations().state(id,requestId),record=isRestartableHostFailure(s.result?.failureKind)?(await readEndedHostReport(s),recordedHostFailure(s).record):await readRecordedValidationFailure(s),lease=s.result?.failureClosure?.lease;if(!lease)throw new Error('implementation_failure_release_unknown');
-      const paths=info.project?Object.keys(JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString())):s.plan.request.workspaceRequest.materialPaths;
+      const paths=s.result?.failureKind===endedNativeTimeout?Object.keys(await tree(s.plan.workspace,true,true)):
+        info.project?Object.keys(JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString())):
+        s.plan.request.workspaceRequest.materialPaths;
       return [...Object.keys(record.files),...paths.map((p:string)=>join(s.plan.workspace,p)),join(s.plan.workspace,'.git/index'),join(s.plan.operationRoot,'failure-close/result.json'),join(lease.operation,'ownership-history',lease.generation+'-released.json'),join(lease.operation,'ownership-history',lease.generation+'-lock.json')];
     }finally{q.close();}
   }

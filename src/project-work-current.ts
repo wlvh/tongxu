@@ -4,10 +4,10 @@ import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {exactKeys} from './authority-contract.js';
 import {hash,privateDirectory} from './snapshot.js';
-import {regular,exists,processState,treeHash,git,ownedProcessGroupEnded} from './repair-workspace.js';
+import {regular,exists,processState,treeHash,git,ownedProcessGroupEnded,projectFilePath,orderedProjectTree,type Tree} from './repair-workspace.js';
 import {assertFixedWorkspaceSnapshot} from './implementation-validation.js';
 import {assertRejectedEditInventory,rejectedEditKind} from './implementation-rejected-edit.js';
-import {assertRetainedReadonlyTests,isRestartableHostFailure} from './implementation-readonly-failure.js';
+import {assertRetainedReadonlyTests,endedNativeTimeout,hostFailureCheckKind,isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {executable,LiveProcess,checkCapture} from './live-process.js';
 import {codexDiscoveryArgs} from './ai-catalog.js';
 import {checkConfig,codexSubscriptionProvider} from './live-codex.js';
@@ -35,11 +35,11 @@ function predecessor(value:Row){
   const request=blob(registered.requestSha256),result=blob(terminal.resultSha256),auth=[...Object.values(fixed.plan.authorization),request.adoptedScope.adoption];
   if(request.workspaceRequest.authorization.maxRepairRounds!==1||result.status!=='failed'||result.H1!==null||result.failureClosure?.failureSha256!==p.failureSha256||fixed.plan.resourceRequests.length||q.prepare('SELECT 1 FROM claims WHERE operation=?').get(p.operation)||q.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get()||q.prepare("SELECT 1 FROM controls WHERE scope=? AND kind IN ('implementation','investment') AND stopped=1").get(blob(request.adoptedScope.adoption).proposal.scopeId))throw new Error('project_work_restart_predecessor_changed');
   if(p.project){
-    const edit=result.failureKind===rejectedEditKind;
-    const proof=events.filter(x=>x.kind===(edit?'issue_implementation_rejected_edit_failure_recorded':'issue_implementation_readonly_failure_recorded')).at(-1)?.data;
+    const native=result.failureKind===endedNativeTimeout,edit=result.failureKind===rejectedEditKind;
+    const proof=events.findLast(x=>x.kind==='issue_implementation_'+hostFailureCheckKind(result.failureKind)+'_failure_recorded')?.data;
     if(p.store!==p.project.store||request.workspaceRequest.projectFiles!==true||p.project.adoption!==request.adoptedScope.adoption||
        p.project.delegation!==fixed.plan.authorization.implement||p.project.delegation!==fixed.plan.authorization.test||
-       !isRestartableHostFailure(result.failureKind)||p.failureKind!==result.failureKind||proof?.record.failureKind!==result.failureKind||result.H0!==value.binding.H||!proof?.record.projectFiles||
+       !isRestartableHostFailure(result.failureKind)||p.failureKind!==result.failureKind||proof?.record.failureKind!==result.failureKind||result.H0!==value.binding.H||(native?!request.nativeExecution:!proof?.record.projectFiles)||
        proof.proofSha256!==result.proofSha256||hash(canonical({record:proof.record,observation:proof.observation}))!==result.proofSha256||
        hash(canonical(proof.record))!==p.failureSha256||proof.record.operationRoot!==fixed.plan.operationRoot||
        Object.entries(proof.record.files).some(([path,sha])=>value.files[path]!==sha))throw new Error('project_work_restart_predecessor_changed');
@@ -48,10 +48,26 @@ function predecessor(value:Row){
       assertRejectedEditInventory(record.operationRoot,record.editInventory.helpers,record.editInventory.modelSelection,true);
       if(readdirSync(join(record.operationRoot,'calls')).some(name=>!Object.hasOwn(record.files,join(record.operationRoot,'calls',name))))throw new Error('project_work_restart_predecessor_changed');
     }
-    assertRetainedReadonlyTests(proof.record);
-    const initial=JSON.parse(read(join(fixed.plan.operationRoot,'initial-tree.json')).toString());
+    const initial=JSON.parse(read(join(fixed.plan.operationRoot,'initial-tree.json')).toString()) as Tree;
     if(treeHash(initial)!==proof.record.initialTreeSha256)throw new Error('project_work_restart_predecessor_changed');
-    assertFixedWorkspaceSnapshot(fixed.plan.workspace,result.H0,initial,proof.observation.indexSha256,null);
+    if(native){
+      const {nativeProcessPid,historyProcessPid,changed,treeSha256}=proof.record;
+      if(!ownedProcessGroupEnded(nativeProcessPid)||!ownedProcessGroupEnded(historyProcessPid)||
+         !Array.isArray(changed)||changed.some(p=>!projectFilePath(p)))throw new Error('project_work_restart_predecessor_changed');
+      const retained={...initial};
+      for(const path of changed){
+        const file=join(fixed.plan.workspace,path),stat=lstatSync(file,{throwIfNoEntry:false});
+        if(!stat){delete retained[path];continue;}
+        const bytes=read(file);
+        retained[path]={sha256:hash(bytes),bytes:bytes.length,text:new TextDecoder('utf8',{fatal:true}).decode(bytes),executable:stat.mode&0o111};
+      }
+      const current=orderedProjectTree(retained);
+      if(treeHash(current)!==treeSha256||result.retainedTreeSha256!==treeSha256)throw new Error('project_work_restart_predecessor_changed');
+      assertFixedWorkspaceSnapshot(fixed.plan.workspace,result.H0,current,proof.observation.indexSha256,null,true);
+    }else{
+      assertRetainedReadonlyTests(proof.record);
+      assertFixedWorkspaceSnapshot(fixed.plan.workspace,result.H0,initial,proof.observation.indexSha256,null);
+    }
   }
   for(const row of q.prepare("SELECT data FROM events WHERE kind='authority_revoked'").all() as Row[])if(auth.includes(JSON.parse(row.data).decision))throw new Error('owner_decision_revoked');
  }finally{q.close();}
