@@ -36,7 +36,7 @@ import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
 import {hasAdditionalRouteOverride,kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
-import {agyClosedPendingPrompt,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
+import {agyClosedPendingPrompt,agyCommandPermission,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
 import {openNativeClaudeProject,readNativeClaudeProject} from '../../src/live-claude-project.js';
@@ -1031,6 +1031,21 @@ test('an expired Antigravity permission has a retained outcome without an invent
  assert.throws(()=>verifyAgyPermissionReplies([],[event,request],sessionId),/agy_native_permission_binding_changed/);
  const contradictory={...event,params:{...event.params,update:{...event.params.update,status:'completed'}}};
  assert.throws(()=>verifyAgyPermissionReplies([],[request,event,contradictory],sessionId),/agy_native_permission_binding_changed/);
+});
+test('Antigravity preserves a native read permission for the exact supplied file and byte offset',()=>{
+ const sessionId='original-review',path='/private/fixture/review-input.json';
+ const request={jsonrpc:'2.0',id:'read-1',method:'session/request_permission',params:{sessionId,
+   toolCall:{toolCallId:'read-input',kind:'read',rawInput:{Path:path,ByteOffset:512}},
+   options:[{kind:'allow_once',optionId:'allow'},{kind:'reject_once',optionId:'deny'}]}};
+ const parsed=agyCommandPermission(request,sessionId);
+ assert.equal(parsed?.path,path);
+ assert.equal(parsed?.command,'读取 '+path);
+ const changed=structuredClone(request);
+ changed.params.toolCall.rawInput.ByteOffset=513;
+ assert.notEqual(agyCommandPermission(changed,sessionId)?.sha256,parsed?.sha256);
+ changed.params.toolCall.rawInput.Path='/private/fixture/../original.json';
+ assert.equal(agyCommandPermission(changed,sessionId),null);
+ verifyAgyPermissionReplies([{jsonrpc:'2.0',id:'read-1',result:{outcome:{outcome:'selected',optionId:'allow'}}}],[request],sessionId);
 });
 test('native ACP profiles check only the settings that can select their billing route',()=>{
  const openai={OPENAI_API_KEY:'explicit-test-placeholder'};

@@ -131,7 +131,9 @@ function appendSupplementReview(row,planning){
     ?'原第二席报告收到的材料被截断，原件已保存。可沿同一收件用完整材料继续审查。'
     :planning.reason==='project_issue_review_original_resume_available'
       ?'第二席在命令未获许可后结束，原回合没有报告。可连接两席原会话继续审查。'
-      :'原补充保存，可沿同一条收件继续准备或审查。','small'));
+      :planning.reason==='project_issue_review_read_resume_available'
+        ?'第二席的附件读取许可未得到答复。可连接两席原会话继续审查。'
+        :'原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
     if(planning.originalInputTruncation)row.append(el('p','原输入截断与原报告已保存。以下结论来自补齐材料后的审核。','small'));
     if(planning.environmentRecheck)row.append(el('p','旧报告已查回。请用原工作登记的环境补审这一版原要求。','small'));

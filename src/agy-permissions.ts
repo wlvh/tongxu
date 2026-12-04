@@ -1,21 +1,27 @@
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
+import {isAbsolute,resolve} from 'node:path';
 
 export type AgyPermissionDecision='accept'|'decline';
 
 const identifier=(value:unknown): value is string=>typeof value==='string'&&!!value&&value.length<=512&&!value.includes('\0');
 
 export function agyCommandPermission(frame:any,sessionId:string){
-  const params=frame?.params,tool=params?.toolCall,command=tool?.rawInput?.CommandLine;
+  const params=frame?.params,tool=params?.toolCall,input=tool?.rawInput;
+  const path=tool?.kind==='read'&&typeof input?.Path==='string'&&isAbsolute(input.Path)&&
+    resolve(input.Path)===input.Path&&!/[\0\r\n]/.test(input.Path)&&
+    (input.ByteOffset===undefined||Number.isSafeInteger(input.ByteOffset)&&input.ByteOffset>=0)?input.Path:undefined;
+  const command=tool?.kind==='execute'?input?.CommandLine:path===undefined?undefined:'读取 '+path;
   if(frame?.jsonrpc!=='2.0'||frame.method!=='session/request_permission'||
      !(identifier(frame.id)||Number.isSafeInteger(frame.id))||params?.sessionId!==sessionId||
-     tool?.kind!=='execute'||!identifier(tool.toolCallId)||
+     !identifier(tool?.toolCallId)||
      typeof command!=='string'||!command.trim()||command.length>32768||command.includes('\0')||
      !Array.isArray(params.options)||params.options.length!==2)return null;
   const allow=params.options.find((option:any)=>option.kind==='allow_once')?.optionId;
   const deny=params.options.find((option:any)=>option.kind==='reject_once')?.optionId;
   if(!identifier(allow)||!identifier(deny)||allow===deny)return null;
-  return {id:frame.id,toolCallId:tool.toolCallId,sha256:hash(canonical(frame)),command,allow,deny};
+  return {id:frame.id,toolCallId:tool.toolCallId,sha256:hash(canonical(frame)),command,allow,deny,
+    ...(path===undefined?{}:{path})};
 }
 
 export function agyPermissionTranscript(sent:any[],received:any[],sessionId:string){
