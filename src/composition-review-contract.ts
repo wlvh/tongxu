@@ -15,8 +15,9 @@ import {hash} from './snapshot.js';
 import type {OrdinaryCompositionWork} from './formal-delivery-work.js';
 import type {ReviewCaptureFiles} from './project-review-recovery.js';
 import type {ActualMergeReviewBasis} from './actual-merge-evidence.js';
+import {googleAntigravityModel} from './additional-cli.js';
 
-type Peer=Pick<AIRuntimeChoice,'tool'|'executable'|'model'|'effort'>;
+type Peer=Pick<AIRuntimeChoice,'executable'|'model'|'effort'>&{tool:'kimi'|'agy'};
 type Budget=Pick<ResourceRequest,'ledgerId'|'resourceRef'|'unit'|'quantity'>;
 export type CompositionReviewPlan={schemaVersion:1;kind:'tongxu-ordered-composition-review';store:string;item:string;
   packet:number;subjectSha256:string;config:FixedDeliveryFile;issue:{number:number;bodySha256:string};workflowRevision:string;
@@ -33,7 +34,7 @@ export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:strin
   operation:string;intent:string;directory:string;executionKind:'fixture'|'native_capture';workflowPackageSha256:string;resources:ResourceRequest[];
   captureStartRequired?:true;memberWorkSha256?:string;workbenchProject?:{account:number;repository:number;fullName:string}};
 export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;unresolvedFindings?:FormalFinding[];
-  reviews:Array<{company:'OpenAI'|'Moonshot';sessionId:string;report:FormalReview;reportSha256:string}>};
+  reviews:Array<{company:'OpenAI'|'Moonshot'|'Google';sessionId:string;report:FormalReview;reportSha256:string}>};
 export type CompositionReviewPartial={materialSha256:string;files:ReviewCaptureFiles;review:CompositionReviewResult['reviews'][number];
   turns?:Array<{seat:'correctness'|'impact';phase:'initial'|'page'|'exchange';materialSha256:string;review:CompositionReviewResult['reviews'][number]}>};
 export type CompositionReviewState={record:CompositionReviewRecord;result:CompositionReviewResult|null;stopped:boolean;holdsTarget:boolean;
@@ -49,7 +50,7 @@ export function parseCompositionReviewPlan(raw:Buffer):CompositionReviewPlan{
     !exactKeys(p.config,['path','sha256'])||!absolute(p.config.path)||!isAuthorityDigest(p.config.sha256)||
     !exactKeys(p.issue,['number','bodySha256'])||!Number.isSafeInteger(p.issue.number)||p.issue.number<1||!isAuthorityDigest(p.issue.bodySha256)||
     typeof p.workflowRevision!=='string'||!shaPattern.test(p.workflowRevision)||
-    !exactKeys(p.peer,['tool','executable','model','effort'])||p.peer.tool!=='kimi'||!absolute(p.peer.executable)||
+    !exactKeys(p.peer,['tool','executable','model','effort'])||!(p.peer.tool==='kimi'||p.peer.tool==='agy'&&googleAntigravityModel(p.peer.model))||!absolute(p.peer.executable)||
     !text(p.peer.model)||p.peer.effort!==null&&!text(p.peer.effort)||
     !Array.isArray(p.budgets)||p.budgets.length>16||p.budgets.some(b=>!exactKeys(b,['ledgerId','resourceRef','unit','quantity'])||
       ![b.ledgerId,b.resourceRef,b.unit].every(text)||!Number.isSafeInteger(b.quantity)||b.quantity<1)||

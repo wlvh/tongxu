@@ -1278,7 +1278,7 @@ test('a disjoint Git original unavailable at the final effect prevents all input
   assert.equal(await f.delivery.count(),0);
 });
 
-async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode='normal',ordinary?:Parameters<CompositionMemberProbe>[0],paged=false,dropped=false){
+async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode='normal',ordinary?:Parameters<CompositionMemberProbe>[0],paged=false,dropped=false,google=false){
   const f=await orderedFormalReception(t,true,ordinary?'stacked':'disjoint-behavior',true,ordinary,paged),group=await f.makeComposition('formal-group',f.snapshots);
   const scopeIssue={number:74,body:'Review the integration effects of the separately built scopes on the exact combined tree.',url:`https://github.com/${f.first.live.candidate.repository}/issues/74`};
   for(const remote of [f.remote!,f.remoteB!]){
@@ -1288,10 +1288,17 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode
   await sourceTick(f.first.store);await sourceTick(f.second.store);
   const code=await readFile(f.delivery.n.config.codexExecutable,'utf8'),correctness='Independent group correctness complete original';
   await writeFile(f.delivery.n.config.codexExecutable,code.replace('context.candidate??=context.material.candidate;',
-    'context.candidate??={H:context.material.head};').replace('reviewedInputSha256:context.material.sha256','reviewedInputSha256:context.reviewedInputSha256')
+    'context=context.taskAndEvidence??context;context.candidate??={H:context.material.head};').replace('reviewedInputSha256:context.material.sha256','reviewedInputSha256:context.reviewedInputSha256')
     .replace('Explicit synthetic complete formal review; no official model.',correctness));
   const impact='Independent group impact complete original',peer=await additionalFixture(t,'kimi','complete'),marker="if(responseKind==='message')output={messageId:envelope.messageId,consumed:envelope.replyReferences,report:'Explicit '+tool+' fixture complete material report '+turn};";
-  const peerCode=await readFile(peer.binary,'utf8');assert.ok(peerCode.includes(marker));
+  const originalPeerCode=await readFile(peer.binary,'utf8'),model=google?'gemini-4-neon':'fixture/model-next';
+  const peerCode=google?originalPeerCode.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
+    .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
+    .replace('result={sessionId:session,configOptions:options()','result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()')
+    .replace('envelope=JSON.parse(responseKind===\'message\'?input:input.slice(input.lastIndexOf(\'\\n\')+1))',
+      "envelope=JSON.parse(input).taskAndEvidence"):
+    originalPeerCode;
+  assert.ok(peerCode.includes(marker));
   await writeFile(peer.binary,peerCode.replace(marker,`if(responseKind==='message')output={candidateH:envelope.material.head,
     reviewedInputSha256:envelope.reviewedInputSha256,verdict:${dropped?"envelope.peer===null?'REWORK_REQUIRED':'PASS'":JSON.stringify(ledger?'REWORK_REQUIRED':'PASS')},
     report:${JSON.stringify(impact)},findings:${dropped?"envelope.peer===null?[{id:'missing-interface',priority:1,description:'The composed interface still needs coverage',evidence:['sample.js']}]:[]":'[]'},
@@ -1301,7 +1308,7 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode
   const plan:CompositionReviewPlan={schemaVersion:1,kind:'tongxu-ordered-composition-review',store:f.delivery.store,
     item:group.item,packet:group.packetId,subjectSha256:group.composition.sha256,config:f.delivery.entry.config,
     issue:{number:scopeIssue.number,bodySha256:hash(scopeIssue.body)},workflowRevision:firstCodingWorkflowRevision,
-    peer:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth'},
+    peer:{tool:google?'agy':'kimi',executable:peer.binary,model,effort:google?'max':'future-depth'},
     budgets:resource?[{ledgerId:resource.profile.ledgerId,resourceRef:resource.profile.resources[0]!.ref,unit:resource.profile.resources[0]!.unit,quantity:1}]:[]};
   const path=join(f.delivery.root,'fixed-group-review.json'),cli=fileURLToPath(new URL('../../src/composition-cli.js',import.meta.url));
   const run=async(action:string,input:unknown=plan)=>{
@@ -1852,6 +1859,31 @@ test('the reference behavior change waits for both exact group reports before in
   assert.equal((await x.run('review-status')).state,'stopped');
   assert.equal(f.delivery.q.receiverState(received.operation).result.receiver.currentMaterialMatches,false);
   assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:1});
+});
+
+test('a composition records the original Google exchange before independent reception',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t,false,'normal',undefined,false,false,true),{f,group,plan}=x;
+  await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  const profile={config:plan.config,scopeIssue:plan.issue.number,workflowRevision:plan.workflowRevision,peer:plan.peer,budgets:plan.budgets};
+  const page=await compositionWorkbench(f.delivery,group,profile);
+  t.after(page.close);
+  await x.authorize();const loop=await x.refresh();
+  const completed=await x.run('review');
+  assert.equal(completed.state,'pass',JSON.stringify(completed));
+  assert.deepEqual(completed.result.reviews.map((seat:any)=>seat.company),['OpenAI','Google']);
+  const operation=f.delivery.q.compositionReviewState(group.item,group.packetId)!.record.operation;
+  await page.reopen();
+  const cold=await page.report(operation);
+  assert.equal(cold.originalsVerified,true);
+  assert.deepEqual(cold.result,completed.result);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
+  const received=await group.run();
+  assert.equal(received.status,'receiver_evaluated');
+  assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
+  const sent=JSON.parse(f.delivery.q.receiverState(received.operation).input.toString());
+  assert.deepEqual(sent.data.formalCompositionReview.reports,[completed.result]);
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:1});
+  await loop.drain();
 });
 
 for(const lost of [false,true])test('a group review with '+(lost?'a dropped initial blocker':'a blocking seat conclusion')+' settles its own resource and leaves reception waiting',realCompositionDocker,async t=>{

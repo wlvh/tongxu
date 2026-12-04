@@ -24,6 +24,7 @@ import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular} from './repair-workspace.js';
 import {parsePlan} from './verification.js';
+import {independentPeerCompany} from './formal-peer-policy.js';
 
 function fixedConfig(plan:CompositionReviewPlan){
   const config=JSON.parse(assertFormalDeliveryFile(plan.config).toString()) as RepairConfig;
@@ -129,8 +130,11 @@ export async function readCompositionReviewOriginal(record:CompositionReviewReco
   let approval:IssueReviewApproval|undefined;
   const report=await readProjectIssueReview(record.directory,record.material,a=>{approval=a;},record.executionKind);
   if(report?.state!=='returned'||!approval||report.executionKind!==record.executionKind)return null;
+  const company=independentPeerCompany(record.plan.peer.tool);
+  if(company!==(report.minimality.company??'Moonshot')||
+     company==='Google'&&report.minimality.model!==record.plan.peer.model)return null;
   const reviews=[{company:'OpenAI' as const,sessionId:report.correctness.sessionId,report:report.correctness.exchanged},
-    {company:'Moonshot' as const,sessionId:report.minimality.sessionId,report:report.minimality.exchanged}]
+    {company,sessionId:report.minimality.sessionId,report:report.minimality.exchanged}]
     .map(review=>({...review,reportSha256:hash(canonical(review.report))}));
   const result:CompositionReviewResult={approved:report.approved,originalsSha256:approval.sha256,
     materialSha256:reviews[0]!.report.reviewedInputSha256,reviews,
@@ -347,7 +351,7 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
   };
   await runProjectIssueReview(record.directory,material,plan.peer,config,verify,admit,()=>{},()=>{},basis.git.objects,
     (seat,effect)=>q.compositionReviewEffect(record,stores,observations,seat,checkOriginal,effect),
-    config.executionKind==='fixture'?undefined:{objects:basis.git.objects});
+    config.executionKind==='fixture'&&plan.peer.tool!=='agy'?undefined:{objects:basis.git.objects});
   const original=await readCompositionReviewOriginal(record);
   if(!original)throw new Error('formal_composition_review_originals_unavailable');
   const returned=q.finishCompositionReview(record,original.result,original.assertOriginals);

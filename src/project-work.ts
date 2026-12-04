@@ -2,7 +2,7 @@ import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,sameSupplementEnvironment,supplementPlanningDirectory,supplementPlanningStatus,type SupplementEnvironmentReview,type SupplementPlanningContext,type SupplementPlanningSource,type SupplementVerification} from './project-supplement-planning.js';
-import {hasIssueAcceptancePlan,issueRevisionInput,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
+import {hasIssueAcceptancePlan,isProjectReviewPeer,issueRevisionInput,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {currentWorkIssue,issueFactAppendix,matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
@@ -695,6 +695,13 @@ export class ProjectWork{
       workAuthorityProfile(this.config.owner,scope,material.issue.number));
     return {objects};
   }
+  private projectReviewPeer(scope:ProjectChatScope){
+    const chosen=currentAIChoice('formal_peer');
+    const peer=chosen?.tool==='agy'?chosen:currentAIChoice('verifier_impact');
+    if(!isProjectReviewPeer(peer)||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||
+       peer.project.nodeId!==scope.repository.nodeId)throw new Error('project_issue_review_second_company_required');
+    return peer;
+  }
   async reviewIssue(scope:ProjectChatScope,id:string,body:unknown){
     let d=this.store.get(scope,id);const b=body as Row;
     if(!exactKeys(b,['issueBodySha256'])||b.issueBodySha256!==d.issue.bodySha256||d.stopRequested)throw new Error('project_issue_review_binding_changed');
@@ -719,8 +726,7 @@ export class ProjectWork{
     const nextKind=previous&&'requiredExecutionKind' in previous?previous.requiredExecutionKind:undefined;
     if(previous&&!nextKind&&previous.state!=='ready_to_retry')return previous;
     const directory=nextKind?this.issueReviewPath(material,nextKind):path;
-    const peer=currentAIChoice('verifier_impact');
-    if(peer?.tool!=='kimi'||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||peer.project.nodeId!==scope.repository.nodeId)throw new Error('project_issue_review_second_company_required');
+    const peer=this.projectReviewPeer(scope);
     const job:Job={stop:false,promise:Promise.resolve(),ownerWork:id};
     const admit=()=>{
       const current=this.store.get(scope,id);
@@ -1409,9 +1415,7 @@ export class ProjectWork{
       throw new Error('project_work_integration_fresh_review_unavailable');
     }
     if(review&&body.fresh!==true&&review.state!=='ready_to_retry')return review;
-    const peer=currentAIChoice('verifier_impact');
-    if(peer?.tool!=='kimi'||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||peer.project.nodeId!==scope.repository.nodeId)
-      throw new Error('project_issue_review_second_company_required');
+    const peer=this.projectReviewPeer(scope);
     const job:Job={stop:false,promise:Promise.resolve(),ownerWork:id};
     const admit=()=>{
       const active=this.store.get(scope,id);
@@ -1433,7 +1437,7 @@ export class ProjectWork{
     job.promise=(async()=>{
       const executor=await this.executor(),objects=join(parent,'validation','worktree');
       await runProjectIssueReview(directory,material,peer,executor,check,admit,
-        session=>{job.session=session;},stop=>{job.stopPeer=stop;},objects,undefined,executor.executionKind==='fixture'?undefined:{objects});
+        session=>{job.session=session;},stop=>{job.stopPeer=stop;},objects,undefined,executor.executionKind==='fixture'&&peer.tool!=='agy'?undefined:{objects});
     })().catch(()=>{/* Preserve the original request and native reports. */})
       .finally(()=>this.issueReviews.delete(directory));
     return {state:'running',H:tested.H};

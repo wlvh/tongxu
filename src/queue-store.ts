@@ -11,6 +11,7 @@ import {compositionObservations,compositionVerification,matchesReviewedPrefix,re
 import {readCompositionReviewOriginal} from './composition-review.js';
 import {assertReviewCaptureFiles} from './project-review-recovery.js';
 import {compositionMemberWorkSha256,compositionReviewSourcesSha,compositionSourceBindings,compositionSourceStores,type CompositionReviewBasis,type CompositionReviewPartial,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
+import {independentPeerCompany} from './formal-peer-policy.js';
 import {eventMaterialHash} from './event-source.js';
 import {validateFormalReview} from './formal-review-contract.js';
 import {IssueImplementations} from './issue-implementation-store.js';
@@ -868,7 +869,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
          canonical(turns[0].review)!==canonical(review)||partial.turns&&(turns[1]?.seat!=='impact'||turns[1].phase!=='initial'||
           turns[1].materialSha256!==materialSha256||turns[1].review.sessionId===review.sessionId)||
          turns.filter(({phase})=>phase==='exchange').length>1||turns.some(turn=>
-           turn.review.company!==(turn.seat==='correctness'?'OpenAI':'Moonshot')||!turn.review.sessionId||
+           turn.review.company!==(turn.seat==='correctness'?'OpenAI':independentPeerCompany(plan.peer.tool))||!turn.review.sessionId||
            turn.review.reportSha256!==hash(canonical(validateFormalReview(turn.review.report,record.material.head,turn.materialSha256)))))
         throw new Error('formal_composition_review_original_changed');
       assertOriginals();
@@ -893,7 +894,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       for(const seat of ['correctness','impact'])if((this.db.prepare("SELECT COUNT(*) AS n FROM events WHERE object=? AND kind='composition_review_dispatched' AND json_extract(data,'$.seat')=?").get(op.id,seat) as Row).n<2)
         throw new Error('formal_composition_review_original_exchange_required');
       const [correctness,impact]=result.reviews;
-      if(result.reviews.length!==2||correctness?.company!=='OpenAI'||impact?.company!=='Moonshot'||correctness.sessionId===impact.sessionId||
+      if(result.reviews.length!==2||correctness?.company!=='OpenAI'||impact?.company!==independentPeerCompany(plan.peer.tool)||correctness.sessionId===impact.sessionId||
          !correctness.sessionId||!impact.sessionId||result.approved!==(result.reviews.every(seat=>seat.report.verdict==='PASS')&&!result.unresolvedFindings?.length))
         throw new Error('formal_composition_review_original_exchange_required');
       for(const seat of result.reviews)if(hash(canonical(validateFormalReview(seat.report,record.material.head,result.materialSha256)))!==seat.reportSha256)

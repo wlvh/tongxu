@@ -6,6 +6,7 @@ import {hash,privateDirectory} from './snapshot.js';
 import {exists,processState,regular} from './repair-workspace.js';
 import {withQueueRepairLock} from './queue-repair.js';
 import {safeRelativePath} from './authority-contract.js';
+import {agyClosedSession} from './agy-permissions.js';
 
 const seats=['correctness','minimality'] as const;
 const setupMethods={
@@ -63,6 +64,7 @@ function reviewClosure(directory:string,expected:Buffer,mode:'unsent'|'prepared-
     return data;
   };
   if(!read('request.json')?.equals(expected))throw fail();
+  const nativeReview=!!JSON.parse(expected.toString()).nativeReview;
   const requestSha256=hash(expected),controller=json(read('review-controller.json')),closed=json(read('review-controller-ended.json'));
   if(closed&&!controller||controller&&(canonical(controller)!==canonical({requestSha256,pid:controller.pid})||
     !Number.isSafeInteger(controller.pid)||controller.pid<2||
@@ -108,7 +110,8 @@ function reviewClosure(directory:string,expected:Buffer,mode:'unsent'|'prepared-
       if(launch||child||exit||capture||sent||received||errors)throw fail();
       continue;
     }
-    if(launch?.status!=='launch_registered'||launch.cwd!==join(directory,seat,'workspace')||
+    const workspace=nativeReview?join(directory,seat+'-checkout'):join(directory,seat,'workspace');
+    if(launch?.status!=='launch_registered'||launch.cwd!==workspace||
        child?.status!=='spawn_attempted'||!childrenEnded(child.pid)||!exit||
        !(Number.isInteger(exit.code)&&exit.signal===null||exit.code===null&&typeof exit.signal==='string')||
        capture?.status!=='complete'||capture.failure!==null||!sent||!received||!errors||
@@ -176,12 +179,18 @@ export async function reviewAttempt(directory:string){
     if(!controller||canonical(controller)!==canonical({requestSha256:hash(request),pid:controller.pid})||
        !Number.isSafeInteger(controller.pid)||controller.pid<2||
        (closed?canonical(closed)!==canonical(controller):processState(controller.pid)!=='ended'))throw fail();
+    const agy=JSON.parse(request.toString()).peer?.tool==='agy';
     for(const seat of seats){
       const intent=json(optional(join(path,seat+'-launch-intent.json')));
       const child=json(optional(join(path,seat,'process.json')));
       const exit=json(optional(join(path,seat,'exit.json')));
       if(canonical(intent)!==canonical({requestSha256:hash(request),seat})||child?.status!=='spawn_attempted'||
-         !Number.isSafeInteger(child.pid)||child.pid<2||!childrenEnded(child.pid)||exit?.code!==0||exit.signal!==null)throw fail();
+         !Number.isSafeInteger(child.pid)||child.pid<2||!childrenEnded(child.pid)||!exit)throw fail();
+      if(exit.code===0&&exit.signal===null)continue;
+      if(!agy||seat!=='minimality'||exit.code!==null||!['SIGTERM','SIGKILL'].includes(exit.signal))throw fail();
+      const session=json(optional(join(path,seat,'session.json')));
+      const input=optional(join(path,seat,'stdin.ndjson')),output=optional(join(path,seat,'stdout.ndjson'));
+      if(!session?.sessionId||!input||!output||!agyClosedSession(frames(input),frames(output),session.sessionId))throw fail();
     }
   },proveFirstReturned:()=>{
     const proof=reviewClosure(path,request,'first-returned');

@@ -1896,22 +1896,28 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const scenario of ['approval','native-approval','blockers','second-work','native-second-work'] as const)test({
+for(const scenario of ['approval','native-approval','native-agy','blockers','second-work','native-second-work'] as const)test({
  approval:'Issue approval seals both original exchanges until the first-input check',
  'native-approval':'Issue approval reads both native reviews from separate exact checkouts',
+ 'native-agy':'Issue approval binds a selected Antigravity Gemini seat to its original exchange',
  blockers:'Issue approval cannot drop an initial blocker in the exchange',
  'second-work':'Issue revision reads back the original review and findings of the second work',
  'native-second-work':'Issue revision uses native source and preserves the original review of the second work'
 }[scenario],async t=>{
  const secondWork=scenario==='second-work'||scenario==='native-second-work';
- const useNative=scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
+ const google=scenario==='native-agy';
+ const useNative=google||scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
    'context=context.taskAndEvidence??context;context.candidate??={H:context.material.head};')
    .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:')
    .replace(/problem=!refutation[^;]+;/,originalBlocker?'problem=context.peer===null;':'$&'));
- const impact=await readFile(peer.binary,'utf8');
+ const originalImpact=await readFile(peer.binary,'utf8'),model=google?'gemini-4-neon':'fixture/model-next';
+ const impact=google?originalImpact.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
+   .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
+   .replace('result={sessionId:session,configOptions:options()','result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()'):
+   originalImpact;
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
      "received=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1)),envelope=received.taskAndEvidence??received")
@@ -1919,7 +1925,7 @@ for(const scenario of ['approval','native-approval','blockers','second-work','na
  const issue=f.live.issue,body=issue.body+'\n\n## 用户视角验收计划\n- Verify the original behavior.';
  const material={work:randomUUID(),repository:f.live.candidate.repository,head:f.live.candidate.H,goal:'Verify the fixed Issue',
    issue:{...issue,body,bodySha256:hash(body)}};
- const choice={tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,
+ const choice={tool:google?'agy':'kimi',executable:peer.binary,model,effort:google?'max':'future-depth',resolvedModel:null,
    settingsRevision:0,role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()} as const;
  const {repository:_,issue:_issue,kind:_kind,schemaVersion:_schema,...owner}=f.owner.a.configuration().profile;
  const configPath=join(f.root,'ordinary-work.json'),config=canonical({root:join(f.root,'ordinary'),executor:f.entry.config,verification:unusedDockerFixture,owner});
@@ -1954,6 +1960,13 @@ for(const scenario of ['approval','native-approval','blockers','second-work','na
    return readProjectIssueReview(directory,material,value=>{approval=value;});
  };
  const current=await read();assert.equal(current?.state,'returned');
+ if(google){
+   assert.equal(current.minimality.company,'Google');
+   assert.equal(current.minimality.model,model);
+   const initial=current.correctness.initial.report,peerWire=await readFile(join(directory,'minimality','stdin.ndjson'),'utf8');
+   assert.ok(peerWire.includes(initial));
+   assert.equal((await peer.calls()).length,2);
+ }
  if(originalBlocker){
    assert.equal(current.approved,false);assert.equal(approval,undefined);
    assert.equal(current.correctness.exchanged.verdict,'PASS');assert.equal(current.minimality.exchanged.verdict,'PASS');
