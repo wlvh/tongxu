@@ -85,6 +85,51 @@ emit({id:m.id,result});});
   return {...current,root,path,plan,logs,wait,waitForInput,launch,setOffline:(v:boolean)=>{offline=v;},offlineOnProjectRead:(number:number)=>{projectReadsUntilOffline=number;},offlineChecks:()=>offlineChecks,pauseNextProjectRead,setAccount:(v:number)=>{account=v;}};
 }
 const question=(text='当前项目有哪些待办？',parent:string|null=null,conversationId=randomUUID())=>({requestId:randomUUID(),conversationId,parent,question:text});
+test('an unsent shared receipt continues with the verified successor and keeps its original targets',async t=>{
+  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-shared-continuation-')));
+  const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];
+  const target=(source:string)=>({source,requestId:randomUUID(),task:'task-'+source,operation:randomUUID()});
+  const a=target('A'),oldB=target('B-prior'),currentB=target('B-current'),conversationId=randomUUID(),originalId=randomUUID();
+  let replacement=false,checks=0;
+  const chat=await ProjectChat.open({root,codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],
+    timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'},async()=>{},async()=>{},{
+    targets:async()=>({supplementTargets:[]}),
+    registered:async(_scope,target)=>[a,oldB,currentB].some(candidate=>canonical(candidate)===canonical(target)),
+    read:async()=>({ready:false,successful:false}),
+    work:async()=>assert.fail('continuation must not send a member input'),
+    cancel:async()=>assert.fail('original receipts must remain'),
+    group:{
+      state:async()=>({state:'awaiting_requirements'}),
+      review:async(_scope,_group,_member,claim)=>{claim();return {state:'awaiting_requirements'};},
+      verify:async()=>assert.fail('the original never had a common verdict'),
+      continuedMembers:async(_scope,group)=>{
+        const member=group.members.find(row=>row.target.source===oldB.source);
+        return replacement&&member?[{member:member.id,target:currentB,proofSha256:'a'.repeat(64),check:()=>{checks++;}}]:[];
+      }
+    }
+  });
+  t.after(async()=>{await chat.drain();await rm(root,{recursive:true,force:true});});
+  const text='Generate large reports in the background before download.';
+  await chat.receiveSupplement(scope,{conversationId,requestId:originalId,targets:[a,oldB],text});
+  const anchor=chat.supplementGroup(scope,originalId)!.members.find(member=>member.target.source===a.source)!;
+  await chat.reviewSupplementGroup(scope,originalId,anchor.id);
+  const original=chat.supplementGroup(scope,originalId)!;
+  replacement=true;
+  const [first,repeated]=await Promise.all([chat.reviewSupplementGroup(scope,originalId,anchor.id),
+    chat.reviewSupplementGroup(scope,originalId,anchor.id)]);
+  assert.deepEqual(first,repeated);
+  const successor=Reflect.get(first,'continuedBy');
+  assert.ok(successor&&successor!==originalId);
+  assert.equal(checks,1);
+  assert.deepEqual(chat.supplementGroup(scope,originalId),original);
+  const continued=chat.supplementGroup(scope,successor)!;
+  assert.equal(continued.text,text);
+  assert.deepEqual(continued.members.map(member=>canonical(member.target)).sort(),[a,currentB].map(canonical).sort());
+  const view=await chat.conversation(scope,conversationId);
+  assert.equal(view.sharedSupplements?.find(group=>group.id===originalId)?.state,'continued');
+  assert.equal(view.sharedSupplements?.find(group=>group.id===successor)?.continuedFrom,originalId);
+  await assert.rejects(chat.verifySupplementGroup(scope,originalId),/binding_changed/);
+});
 test('automatic supplement admission and duplicate Continue share the same saved request',async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-supplement-admission-')));
   const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];

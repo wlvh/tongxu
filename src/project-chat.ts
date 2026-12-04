@@ -10,7 +10,7 @@ import {save} from './live-process.js';
 import {BoundedCodexSession,readRepairSession,projectSecretarySchema,isSecretaryOutputSchema} from './repair-native.js';
 import {assembleRolePrompt} from './role-prompts.js';
 import {chatId,validateProjectChatConfig,projectChatInstructionsFor,projectChatToolsFor,projectChatToolLimit,projectWorkTarget,type ProjectWorkTarget,type ProjectWorkOrigin,type ProjectChatConfig} from './project-chat-contract.js';
-import {exactKeys} from './authority-contract.js';
+import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import type {GitHubProjects} from './github-projects.js';
 import type {Candidate} from './live-codex.js';
 import {currentAIChoice,currentAIPreferences,withAIPreferences,type AIPreferenceSnapshot,type AIRuntimeChoice} from './ai-settings.js';
@@ -43,11 +43,14 @@ export function repairPredecessorMatches(repair:EndedRepairSupplement,H:unknown)
 export type SupplementTargets={supplementTargets:Array<SupplementTarget&{title:string}>;
   supplementTargetProblems?:Array<{source:string;title:string;reason:string}>};
 type SupplementMemberBinding={id:string;compiled:string|null;repairInboxes:Array<{operation:string;round:number}>};
+type ContinuedSupplementMember={member:string;target:SupplementTarget;proofSha256:string;check:()=>void};
+type SupplementCoordination={anchor:string|null;continuedFrom?:string;continuedBy?:string;proofSha256?:string};
 export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<SupplementTargets>;
   registered(scope:ProjectChatScope,target:SupplementTarget):Promise<boolean>;
   read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
   group?:{
     state(scope:ProjectChatScope,group:SupplementGroup,results:Row[]):Promise<Row>;
+    continuedMembers?(scope:ProjectChatScope,group:SupplementGroup):Promise<ContinuedSupplementMember[]>;
     review(scope:ProjectChatScope,group:SupplementGroup,anchor:SupplementGroup['members'][number],claim:()=>SupplementGroup,check:()=>void,
       readBindings:()=>SupplementMemberBinding[],revise?:string):Promise<Row>;
     verify(scope:ProjectChatScope,group:SupplementGroup,results:Row[],check:()=>void):Promise<Row>;
@@ -67,14 +70,16 @@ function savedSupplementGroup(db:DatabaseSync,scope:ProjectChatIdentity,id:strin
   if(!row?.coordination)return null;
   if(!db.prepare('SELECT 1 FROM conversations WHERE id=? AND account=? AND repository=? AND node_id=?')
     .get(row.conversation,scope.account.id,scope.repository.id,scope.repository.nodeId))throw new Error('project_chat_outside_project');
-  const {anchor}=JSON.parse(row.coordination);
+  const coordination=JSON.parse(row.coordination) as SupplementCoordination,{anchor,continuedFrom,continuedBy,proofSha256}=coordination;
   const receipts=db.prepare(`SELECT s.id,s.target,s.compiled,s.cancelled FROM task_supplement_members m
     JOIN task_supplements s ON s.id=m.member WHERE m.group_id=? AND s.conversation=? ORDER BY s.rowid`).all(row.id,row.conversation) as Row[];
   const members=receipts.map(item=>({id:item.id as string,target:JSON.parse(item.target) as SupplementTarget}));
-  if(row.coordination!==canonical({anchor})||anchor!==null&&!members.some(item=>item.id===anchor)||
+  if(row.coordination!==canonical({anchor,...(continuedFrom?{continuedFrom,proofSha256}:{}),...(continuedBy?{continuedBy}:{})})||
+     continuedFrom&&(!chatId(continuedFrom)||continuedFrom===row.id||!isAuthorityDigest(proofSha256))||
+     continuedBy&&(!chatId(continuedBy)||continuedBy===row.id)||anchor!==null&&!members.some(item=>item.id===anchor)||
      members.length<2||canonical(members.map(item=>canonical(item.target)).sort())!==row.targets)
     throw new Error('project_shared_supplement_binding_changed');
-  return {group:{id:row.id,anchor,text:row.text,members} as SupplementGroup,receipts};
+  return {group:{id:row.id,anchor,text:row.text,members} as SupplementGroup,receipts,coordination};
 }
 
 /** One durable conversation history. Existing task queues and native capture
@@ -215,10 +220,12 @@ export class ProjectChat{
     const sharedSupplements:Row[]=this.supplements?.group?await Promise.all((this.db.prepare('SELECT id FROM task_supplement_groups WHERE conversation=? AND coordination IS NOT NULL').all(id) as Row[])
       .map(async row=>{
         try{
-          const group=this.supplementGroup(scope,row.id)!;
+          const saved=savedSupplementGroup(this.db,scope,row.id)!,{group,coordination}=saved;
           const members=supplements.filter(receipt=>receipt.originalRequestId===group.id);
           return {id:group.id,anchor:group.anchor,members:group.members,
-            ...(members.some(receipt=>receipt.cancelled)?{state:'cancelled'}:await this.supplements!.group!.state(scope,group,members))};
+            ...(coordination.continuedFrom?{continuedFrom:coordination.continuedFrom}:{}),
+            ...(coordination.continuedBy?{state:'continued',continuedBy:coordination.continuedBy}:
+              members.some(receipt=>receipt.cancelled)?{state:'cancelled'}:await this.supplements!.group!.state(scope,group,members))};
         }catch(error){return {id:row.id,state:'pending_or_unknown',reason:reason(error)};}
       })):[];
     const groups=new Map(sharedSupplements.map(group=>[group.id,group]));
@@ -365,14 +372,15 @@ export class ProjectChat{
   static observeSharedSupplementMember(root:string,scope:ProjectChatScope,id:string){
     return this.readSharedSupplement(root,db=>{
       const original=savedSupplementGroup(db,scope,id,true);
-      if(original?.receipts.some(row=>row.cancelled))throw new Error('project_shared_supplement_binding_changed');
+      if(original?.coordination.continuedBy||original?.receipts.some(row=>row.cancelled))
+        throw new Error('project_shared_supplement_binding_changed');
       return original?.group??null;
     });
   }
   static sharedCombinationCheckpoint(root:string,scope:ProjectChatScope,group:SupplementGroup){
     const read=()=>this.readSharedSupplement(root,db=>{
       const original=savedSupplementGroup(db,scope,group.id);
-      if(!original||canonical(original.group)!==canonical(group)||original.receipts.some(row=>row.cancelled))
+      if(!original||original.coordination.continuedBy||canonical(original.group)!==canonical(group)||original.receipts.some(row=>row.cancelled))
         throw new Error('project_shared_supplement_binding_changed');
       return canonical(original.receipts);
     });
@@ -384,25 +392,33 @@ export class ProjectChat{
       JOIN task_supplement_members m ON m.member=s.id JOIN task_supplement_groups g ON g.id=m.group_id
       JOIN conversations c ON c.id=g.conversation WHERE c.account=? AND c.repository=? AND c.node_id=?
       AND json_extract(s.target,'$.source')=? AND json_extract(s.target,'$.requestId')=? AND g.coordination IS NOT NULL
+      AND json_extract(g.coordination,'$.continuedBy') IS NULL
       ORDER BY s.rowid DESC LIMIT 32`).all(scope.account.id,scope.repository.id,scope.repository.nodeId,source,requestId) as Row[];
     return rows.filter(row=>this.supplementGroup(scope,row.id)?.members.some(member=>member.id===row.member))
       .map(row=>({requestId:row.id,conversationId:row.conversation,memberId:row.member,cancelled:!!row.cancelled}));
   }
   private checkGroup(scope:ProjectChatScope,group:SupplementGroup){
     const saved=savedSupplementGroup(this.db,scope,group.id);
-    if(!this.accepting||!saved||canonical(saved.group)!==canonical(group)||saved.receipts.some(row=>row.cancelled))
+    if(!this.accepting||!saved||saved.coordination.continuedBy||canonical(saved.group)!==canonical(group)||saved.receipts.some(row=>row.cancelled))
       throw new Error('project_shared_supplement_binding_changed');
   }
   async reviewSupplementGroup(scope:ProjectChatScope,id:string,member:string,revise?:string){
-    const saved=chatId(id)&&this.supplementGroup(scope,id),anchor=saved&&saved.members.find(item=>item.id===member);
+    const original=chatId(id)?savedSupplementGroup(this.db,scope,id):null;
+    const saved=original?.group,anchor=saved?.members.find(item=>item.id===member);
     if(!saved||!anchor||saved.anchor&&saved.anchor!==anchor.id||!this.supplements?.group)
       throw new Error('project_shared_supplement_binding_changed');
+    if(original.coordination.continuedBy)
+      return {state:'continued',continuedBy:original.coordination.continuedBy,originalRequestId:id,newModelInputs:0};
+    if(saved.anchor&&!revise&&!original.coordination.continuedFrom&&this.supplements.group.continuedMembers){
+      const replacements=await this.supplements.group.continuedMembers(scope,saved);
+      if(replacements.length)return this.continueSupplementGroup(scope,saved,replacements);
+    }
     let group=saved;
     const claim=()=>this.transaction(()=>{
       this.checkGroup(scope,group);
       if(!group.anchor){
         const {changes}=this.db.prepare('UPDATE task_supplement_groups SET coordination=? WHERE id=? AND coordination=?')
-          .run(canonical({anchor:anchor.id}),id,canonical({anchor:null}));
+          .run(canonical({...original.coordination,anchor:anchor.id}),id,canonical(original.coordination));
         if(changes!==1)throw new Error('project_shared_supplement_binding_changed');
         group={...group,anchor:anchor.id};
       }
@@ -416,6 +432,39 @@ export class ProjectChat{
         FROM task_supplement_repair_inboxes,json_each(requests) WHERE json_each.value=? ORDER BY operation,round`).all(id) as SupplementMemberBinding['repairInboxes']}));
     };
     return this.supplements.group.review(scope,group,anchor,claim,check,readBindings,revise);
+  }
+  private async continueSupplementGroup(scope:ProjectChatScope,group:SupplementGroup,replacements:ContinuedSupplementMember[]){
+    const mapping=new Map(replacements.map(row=>[row.member,row]));
+    if(mapping.size!==replacements.length||replacements.some(row=>!isAuthorityDigest(row.proofSha256)||!supplementTarget(row.target)||
+      !group.members.some(member=>member.id===row.member)))
+      throw new Error('project_shared_supplement_binding_changed');
+    const targets=group.members.map(member=>canonical(mapping.get(member.id)?.target??member.target)).sort();
+    if(new Set(targets).size!==targets.length)throw new Error('project_shared_supplement_binding_changed');
+    const proofSha256=hash(canonical(group.members.map(member=>{
+      const successor=mapping.get(member.id);
+      return {original:member.target,...(successor?{successor:successor.target,proofSha256:successor.proofSha256}:{})};
+    })));
+    const continuedBy=hash(canonical([group.id,proofSha256])).slice(0,32).replace(/^(........)(....)(....)(....)(............)$/,'$1-$2-$3-$4-$5');
+    await this.verify(scope);
+    for(const target of targets)if(!await this.supplements!.registered(scope,JSON.parse(target)))throw new Error('project_supplement_target_not_registered');
+    await this.verify(scope);
+    return this.transaction(()=>{
+      const original=savedSupplementGroup(this.db,scope,group.id);
+      if(original?.coordination.continuedBy===continuedBy)
+        return {state:'continued',originalRequestId:group.id,continuedBy,newModelInputs:0};
+      this.checkGroup(scope,group);
+      if(!original)throw new Error('project_shared_supplement_binding_changed');
+      if(original.receipts.some(row=>row.compiled||this.inRepairInbox(row.id))||original.coordination.continuedFrom||
+         this.supplementUsesId(continuedBy)||this.db.prepare('SELECT id FROM messages WHERE id=?').get(continuedBy))
+        throw new Error('project_shared_supplement_binding_changed');
+      for(const replacement of replacements)replacement.check();
+      const saved=this.db.prepare('SELECT conversation FROM task_supplement_groups WHERE id=?').get(group.id) as Row;
+      this.insertSharedSupplementGroup(scope,saved.conversation,continuedBy,group.text,targets,{anchor:null,continuedFrom:group.id,proofSha256});
+      const changed=this.db.prepare('UPDATE task_supplement_groups SET coordination=? WHERE id=? AND coordination=?')
+        .run(canonical({...original.coordination,continuedBy}),group.id,canonical(original.coordination));
+      if(changed.changes!==1)throw new Error('project_shared_supplement_binding_changed');
+      return {state:'continued',originalRequestId:group.id,continuedBy,newModelInputs:0};
+    });
   }
   async verifySupplementGroup(scope:ProjectChatScope,id:string){
     const group=chatId(id)?this.supplementGroup(scope,id):null;
@@ -456,6 +505,9 @@ export class ProjectChat{
   private async supplementState(scope:ProjectChatScope,conversation:string,includePlanningReports=true){
     return Promise.all(this.supplementRows(conversation).map(async r=>{
       const target=JSON.parse(r.target),text=this.supplementText(r);let original;
+      const continuedBy=r.original_id?savedSupplementGroup(this.db,scope,r.original_id)?.coordination.continuedBy:undefined;
+      if(continuedBy)return {id:r.id,originalRequestId:r.original_id,text,target,createdAt:r.created_at,cancelled:false,
+        compiledRequest:null,original:{ready:false,resumable:false,successful:false} as Row,received:true,receivedIsNotDelivered:true,continuedBy};
       try{original=this.supplements?await this.supplements.read(scope,target,r.compiled,text,r.id):{reason:'project_supplement_consumer_unavailable'};}
       catch(e){original={reason:reason(e)};}
       if(r.compiled&&!original.endedRepair&&this.inRepairInbox(r.id))
@@ -532,20 +584,23 @@ export class ProjectChat{
       const occupied=(id:string)=>this.supplementUsesId(id)||this.db.prepare('SELECT id FROM messages WHERE id=?').get(id);
       checkQuestion?.();
       if(this.supplementUsesId(b.requestId)||!checkQuestion&&occupied(b.requestId))throw new Error('project_chat_request_changed');
-      this.ensureConversation(scope,b.conversationId,b.text.slice(0,80));
-      const rows=this.supplementRows(b.conversationId),texts=[...new Map(rows.map(row=>[row.original_id??row.id,this.supplementText(row)])).values()];
-      if(rows.length+targets.length>32||Buffer.byteLength(canonical(texts))+Buffer.byteLength(b.text)>192*1024)throw new Error('project_supplement_history_limit');
-      const at=now();
-      this.db.prepare('INSERT INTO task_supplement_groups (id,conversation,text,created_at,targets,coordination) VALUES (?,?,?,?,?,?)')
-        .run(b.requestId,b.conversationId,b.text,at,binding,this.supplements?.group?canonical({anchor:null}):null);
-      for(const target of targets){
-        const digest=hash(canonical([b.requestId,target])).slice(0,32),id=digest.replace(/^(........)(....)(....)(....)(............)$/,'$1-$2-$3-$4-$5');
-        if(occupied(id))throw new Error('project_chat_request_changed');
-        this.db.prepare('INSERT INTO task_supplements(id,conversation,target,text,created_at) VALUES (?,?,?,?,?)').run(id,b.conversationId,target,'',at);
-        this.db.prepare('INSERT INTO task_supplement_members(member,group_id) VALUES (?,?)').run(id,b.requestId);
-      }
+      this.insertSharedSupplementGroup(scope,b.conversationId,b.requestId,b.text,targets,this.supplements?.group?{anchor:null}:null);
       return receipt(false);
     });
+  }
+  private insertSharedSupplementGroup(scope:ProjectChatScope,conversation:string,requestId:string,text:string,targets:string[],coordination:SupplementCoordination|null){
+    this.ensureConversation(scope,conversation,text.slice(0,80));
+    const rows=this.supplementRows(conversation),texts=[...new Map(rows.map(row=>[row.original_id??row.id,this.supplementText(row)])).values()];
+    if(rows.length+targets.length>32||Buffer.byteLength(canonical(texts))+Buffer.byteLength(text)>192*1024)throw new Error('project_supplement_history_limit');
+    const at=now();
+    this.db.prepare('INSERT INTO task_supplement_groups (id,conversation,text,created_at,targets,coordination) VALUES (?,?,?,?,?,?)')
+      .run(requestId,conversation,text,at,canonical(targets),coordination?canonical(coordination):null);
+    for(const target of targets){
+      const digest=hash(canonical([requestId,target])).slice(0,32),id=digest.replace(/^(........)(....)(....)(............)$/,'$1-$2-$3-$4-$5');
+      if(this.supplementUsesId(id)||this.db.prepare('SELECT id FROM messages WHERE id=?').get(id))throw new Error('project_chat_request_changed');
+      this.db.prepare('INSERT INTO task_supplements(id,conversation,target,text,created_at) VALUES (?,?,?,?,?)').run(id,conversation,target,'',at);
+      this.db.prepare('INSERT INTO task_supplement_members(member,group_id) VALUES (?,?)').run(id,requestId);
+    }
   }
   async reviewSupplement(scope:ProjectChatScope,id:string,revise?:string){
     if(!chatId(id)||!this.supplements?.review)throw new Error('project_supplement_consumer_unavailable');
@@ -556,7 +611,8 @@ export class ProjectChat{
     const target=JSON.parse(row.target) as SupplementTarget;
     const check=()=>{
       const current=this.db.prepare('SELECT cancelled, compiled FROM task_supplements WHERE id=?').get(id) as Row;
-      if(!this.accepting||current.cancelled||current.compiled)throw new Error('project_supplement_cancelled_or_changed');
+      if(!this.accepting||current.cancelled||current.compiled||savedSupplementGroup(this.db,scope,id,true)?.coordination.continuedBy)
+        throw new Error('project_supplement_cancelled_or_changed');
     };
     check();
     for(const earlier of this.targetSupplements(scope,target)){
@@ -572,6 +628,7 @@ export class ProjectChat{
     if(!chatId(id)||!this.supplements)throw new Error('project_supplement_invalid');const r=this.db.prepare(`SELECT s.*,g.text AS original_text FROM task_supplements s LEFT JOIN task_supplement_members m ON m.member=s.id
       LEFT JOIN task_supplement_groups g ON g.id=m.group_id WHERE s.id=?`).get(id) as Row|undefined;if(!r)throw new Error('project_supplement_not_found');this.conversationRow(scope,r.conversation);
     if(r.cancelled)return {requestId:id,cancelled:true,duplicate:true,newModelInputs:0};
+    if(savedSupplementGroup(this.db,scope,id,true)?.coordination.continuedBy)throw new Error('project_supplement_cancelled_or_changed');
     if(this.inRepairInbox(id))throw new Error('formal_repair_supplement_already_reserved');
     if(r.compiled)await this.supplements.cancel(scope,JSON.parse(r.target),r.compiled,this.supplementText(r));
     this.transaction(()=>{const current=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(id) as Row;if(current.compiled!==r.compiled)throw new Error('project_supplement_compilation_started');if(this.inRepairInbox(id))throw new Error('formal_repair_supplement_already_reserved');this.db.prepare('UPDATE task_supplements SET cancelled=1 WHERE id=?').run(id);});return {requestId:id,cancelled:true,newModelInputs:0};
@@ -579,7 +636,7 @@ export class ProjectChat{
   private targetSupplements(scope:ProjectChatScope,target:SupplementTarget){
     return this.db.prepare(`SELECT s.*,g.id AS original_id,g.text AS original_text FROM task_supplements s JOIN conversations c ON c.id=s.conversation
       LEFT JOIN task_supplement_members m ON m.member=s.id LEFT JOIN task_supplement_groups g ON g.id=m.group_id
-      WHERE c.account=? AND c.repository=? AND c.node_id=? AND s.target=? ORDER BY s.rowid`).all(scope.account.id,scope.repository.id,scope.repository.nodeId,canonical(target)) as Row[];
+      WHERE c.account=? AND c.repository=? AND c.node_id=? AND s.target=? AND json_extract(g.coordination,'$.continuedBy') IS NULL ORDER BY s.rowid`).all(scope.account.id,scope.repository.id,scope.repository.nodeId,canonical(target)) as Row[];
   }
   async processSupplements(scope:ProjectChatScope,target:SupplementTarget,explicit=false){
     if(!this.accepting||!this.supplements)throw new Error('project_supplement_consumer_unavailable');
@@ -607,6 +664,7 @@ export class ProjectChat{
       const compiled=row.compiled??'supplement-'+row.id;
       if(!row.compiled&&!this.transaction(()=>{
         const current=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(row.id) as Row;
+        if(savedSupplementGroup(this.db,scope,row.id,true)?.coordination.continuedBy)throw new Error('project_supplement_original_changed');
         // A second controller may have claimed this exact persisted receipt.
         if(!current.cancelled&&current.compiled===compiled)return false;
         if(current.cancelled||current.compiled)throw new Error('project_supplement_original_changed');

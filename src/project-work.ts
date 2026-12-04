@@ -39,7 +39,7 @@ import type {IssueImplementationControls,ImplementationEntry} from './issue-impl
 import type {ImplementationRequest} from './issue-implementation.js';
 import type {BoundedCodexSession} from './repair-native.js';
 import {upstreamRevision} from './role-prompts.js';
-import {implementationResultHead} from './implementation-owner-feedback.js';
+import {implementationResultHead,readImplementationResult} from './implementation-owner-feedback.js';
 import type {FormalProjectWork,PublishedSupplementCheck} from './formal-repair-inbox.js';
 import type {FormalCandidate} from './formal-review-contract.js';
 type Row=Record<string,any>;
@@ -117,6 +117,50 @@ export class ProjectWork{
     if(this.issueReviews.has(supplementPlanningDirectory(this.config.root,{requestId})))
       return {input:null,source:null,status:{state:'running' as const},decision:null,historicalDecision:null,environmentReview:undefined};
     return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture');
+  }
+  sharedPlanningActive(id:string){
+    return this.issueReviews.has(supplementPlanningDirectory(this.config.root,{requestId:'supplement-'+id}));
+  }
+  private continuedSupplementDraft(scope:ProjectChatScope,target:SupplementTarget){
+    return this.store.list(scope).find(work=>!work.stopRequested&&work.projectDevelopment&&work.delivery?.status==='received'&&
+      work.restart?.predecessor.resumeNative&&work.prior?.some(version=>version.source===target.source&&version.requestId===target.requestId));
+  }
+  hasContinuedSupplementTarget(scope:ProjectChatScope,target:SupplementTarget){
+    return !!this.continuedSupplementDraft(scope,target);
+  }
+  async continuedSupplementTarget(scope:ProjectChatScope,target:SupplementTarget){
+    const draft=this.continuedSupplementDraft(scope,target);
+    const original=draft?.prior?.find(version=>version.source===target.source&&version.requestId===target.requestId);
+    if(!draft||!original?.sourceStore||draft.stopRequested||!draft.projectDevelopment||!draft.source||!draft.sourceStore||
+       draft.sourceStore!==original.sourceStore||draft.delivery?.status!=='received'||!draft.restart?.predecessor.resumeNative||
+       original.source!=='work-'+draft.id+'-v'+original.version||draft.source!=='work-'+draft.id+'-v'+draft.version)
+      return null;
+    await this.verify(scope);
+    const queue=await QueueStore.open(draft.sourceStore);
+    try{
+      const records=queue.issueImplementations(),previous=records.state(target.source,target.requestId),
+        current=records.state(draft.source,draft.requestId),retained=current.plan?.request.retainedNative;
+      if(previous.operation!==target.operation||previous.task!==target.task||
+         previous.stopped||previous.result?.status!=='failed'||previous.result.H1!==null||!previous.result.failureClosure||
+         !retained||retained.source!==draft.restart.predecessor.source||retained.requestId!==draft.restart.predecessor.requestId||
+         current.stopped||current.result?.status!=='completed'||!current.result.nativeSessionResumed||
+         current.plan.request.issue.number!==previous.plan.request.issue.number||
+         current.plan.request.issue.bodySha256!==previous.plan.request.issue.bodySha256||
+         current.plan.request.adoptedScope.adoption!==previous.plan.request.adoptedScope.adoption)
+        return null;
+      const [oldResult,result]=await Promise.all([readImplementationResult(previous),readImplementationResult(current)]);
+      if(!result.H1||result.H1!==draft.delivery.H||!result.tests?.passed)return null;
+      const check=()=>{
+        const active=this.store.get(scope,draft.id);
+        if(!this.accepting||active.stopRequested||active.version!==draft.version||active.requestId!==draft.requestId||
+           canonical(active.delivery)!==canonical(draft.delivery)||canonical(active.restart)!==canonical(draft.restart))
+          throw new Error('project_shared_supplement_binding_changed');
+      };
+      check();
+      const successor={source:draft.source,requestId:draft.requestId,task:current.task,operation:current.operation};
+      return {target:successor,proofSha256:hash(canonical({work:draft.id,previous:target,current:successor,
+        originalResult:hash(canonical(oldResult)),currentResult:hash(canonical(result))})),check};
+    }finally{queue.close();}
   }
   async approvedSupplement(group:SupplementGroup|null,input:SupplementReviewInput,executionKind:string,
     verification:SupplementVerification|undefined,observeEnvironment:()=>Promise<SupplementVerification>,freezeEnvironment=false){

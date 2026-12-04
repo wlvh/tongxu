@@ -654,6 +654,24 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           }
         },revise,memberEnvironmentReview(planning));
       },group:{
+        async continuedMembers(scope,group){
+          const work=await openProjectWork(),prior=await work.sharedSupplementPlanning(group);
+          if(prior?.status?.state!=='awaiting_requirements'||!('missingCandidateMembers' in prior.status)||
+             !prior.status.missingCandidateMembers?.length||prior.decision||prior.historicalDecision)return [];
+          const missingIds=prior.status.missingCandidateMembers;
+          const missing=group.members.filter(member=>missingIds.includes(member.id));
+          if(!missing.length||!missing.every(member=>work.hasContinuedSupplementTarget(scope,member.target)))return [];
+          const replacements=await Promise.all(missing.map(async member=>{
+            const current=await work.continuedSupplementTarget(scope,member.target);
+            if(!current)return null;
+            return {member:member.id,target:current.target,proofSha256:current.proofSha256,check:()=>{
+              if(work.sharedPlanningActive(group.id))throw new Error('project_shared_supplement_binding_changed');
+              current.check();
+            }};
+          }));
+          if(replacements.some(row=>row===null))throw new Error('project_shared_supplement_continuation_unverified');
+          return replacements.filter(row=>row!==null);
+        },
         async review(scope,saved,anchor,claim,check,readBindings,revise){
           const work=await openProjectWork(),previous=await work.sharedSupplementPlanning(saved);
           if(previous?.status?.state==='running'||previous?.decision)return {state:previous.status?.state??'returned'};
@@ -734,7 +752,14 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           const historical=planning?.historicalDecision;
           const history=historical?{historicalDecision:{requirement:historical.requirement,acceptance:historical.acceptance,
             sha256:historical.inputSha256,reviewRun:historical.reviewRun}}:{};
-          if(!decision)return {state:planning?.status?.state??'awaiting_shared_review',planning:planning?.status??null,...history};
+          if(!decision){
+            const status=planning?.status,missing=status&&'missingCandidateMembers' in status?status.missingCandidateMembers:undefined;
+            const canContinue=!!group.anchor&&status?.state==='awaiting_requirements'&&!!missing?.length&&missing.every(id=>{
+              const member=group.members.find(row=>row.id===id);
+              return member&&work.hasContinuedSupplementTarget(scope,member.target);
+            });
+            return {state:status?.state??'awaiting_shared_review',planning:status??null,...history,...(canContinue?{canContinue}:{})};
+          }
           const value={state:'reviewed',decision:{requirement:decision.requirement,acceptance:decision.acceptance,sha256:decision.inputSha256,reviewRun:decision.reviewRun},
             ...(historical?{planning:planning.status}:{}),...history};
           if(receipts.length!==group.members.length||receipts.some(row=>!row.original.successful||row.original.sharedDecisionSha256!==
