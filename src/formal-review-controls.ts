@@ -1,5 +1,5 @@
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
-import {readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment} from './formal-capture-gap.js';
+import {readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,retainReturnedReviewLane} from './formal-capture-gap.js';
 import type {FormalCaptureGap} from './formal-review-store.js';
 import {assertFormalDeliveryFile,sameFormalPR,type FormalPRIdentity,type FixedDeliveryFile} from './formal-delivery-context.js';
 import {projectFormalIssue} from './formal-delivery-work.js';
@@ -1426,19 +1426,20 @@ export class FormalReviewControls{
    }
   }
  }
- private async stageReport(request:FormalFrozenRequest,record:ReturnType<FormalReviews['stage']>,gap?:FormalCaptureGap,agyRefused=false){
+ private async stageReport(request:FormalFrozenRequest,record:ReturnType<FormalReviews['stage']>,gap?:FormalCaptureGap,agyRefused=false,
+   earlier:Parameters<typeof readClosedAgyReplyWithoutJudgment>[3]=[]){
   const {stage,dispatched,returned}=record;
   const result={key:stage.key,role:stage.role,result:returned?.result??null,proof:returned?.proof??null};
   if(!dispatched||returned)return result;
   if(gap?.reason==='formal_agy_response_format_invalid'&&gap.unretainedStage===stage.key){
    const lane=gap.lanes.find(l=>l.role==='verifier_impact');
    if(!lane)throw new Error('formal_capture_gap_unbound');
-   return {...result,rejectedAgyReport:readClosedAgyReplyWithoutJudgment(request,stage,lane).final};
+   return {...result,rejectedAgyReport:readClosedAgyReplyWithoutJudgment(request,stage,lane,earlier).final};
   }
   if(formalPeerIsAgy(request)&&stage.role==='verifier_impact'&&
      (gap?.reason==='native_model_refused'&&gap.unretainedStage===stage.key||agyRefused)){
    const checked=()=>{
-    const original=readClosedAgyReplyWithoutJudgment(request,stage,gap?.lanes.find(l=>l.role==='verifier_impact'));
+    const original=readClosedAgyReplyWithoutJudgment(request,stage,gap?.lanes.find(l=>l.role==='verifier_impact'),earlier);
     if(original.reason!=='native_model_refused')throw new Error('formal_capture_gap_unbound');
     return {...result,refusal:{reason:original.reason,provider:'Google',model:request.aiSelections.verifier_impact.model,
      message:original.final,sessionId:original.lane.sessionId,inputSha256:stage.inputSha256}};
@@ -1459,7 +1460,14 @@ export class FormalReviewControls{
   try{
    const s=await this.criteriaView(q,await this.currentView(q,q.formalReviews().state(operation)));
    this.selectedReview(q.formalReviews(),id,s);
-   const stages=await Promise.all(s.stages.map((stage:ReturnType<FormalReviews['stage']>)=>this.stageReport(s.request,stage,s.captureGap,s.canCheckAgyRefusal)));
+   const recorded:ReturnType<FormalReviews['stage']>[]=s.stages;
+   const stages=await Promise.all(s.stages.map((record:ReturnType<FormalReviews['stage']>,index:number)=>{
+    const earlier=record.stage.role==='verifier_impact'&&!record.returned?
+      recorded.slice(0,index).filter(previous=>previous.stage.role==='verifier_impact'&&previous.returned&&
+        previous.stage.key.split('/')[0]===record.stage.key.split('/')[0])
+        .map(previous=>({stage:previous.stage,proof:previous.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]})):[];
+    return this.stageReport(s.request,record,s.captureGap,s.canCheckAgyRefusal,earlier);
+   }));
    return {...this.public(s,q),material:s.request.material,prompts:s.request.prompts,
     ...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),...(s.request.effectiveSystems?{effectiveSystems:s.request.effectiveSystems}:{}),
     fullStages:stages,result:s.terminal?.result??null,...(s.request.projectCombination?{projectWorkBinding:s.request.projectCombination}:{}),

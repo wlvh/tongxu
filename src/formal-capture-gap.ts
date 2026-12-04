@@ -4,7 +4,7 @@ import {dirname,join} from 'node:path';
 import {safeRelativePath} from './authority-contract.js';
 import {ownedProcessGroupEnded,processState} from './repair-workspace.js';
 import {kimiOriginalProviderFailure,parseAcpPrompt,personalAntigravityTier,readAgyRefusalText} from './additional-cli.js';
-import {parseFormalReportText} from './formal-review-contract.js';
+import {formalReviewSchema,formalVerificationSchema,parseFormalReportText,validateFormalReview,validateFormalVerification} from './formal-review-contract.js';
 import {verifyFormalAgyPeer,type PeerRequest} from './formal-peer.js';
 import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
@@ -283,10 +283,27 @@ export function readClosedAgyReplyWithoutJudgment(request:PeerRequest,stage:Form
   const lane:Lane={role:'verifier_impact',sessionId:session.sessionId,inputs,files};
   if(expected&&canonical(expected)!==canonical(lane))throw interruptedUnverified();
   if(refused)return {lane,final,attachment,reason:'native_model_refused' as const};
-  try{parseFormalReportText(final);}
+  const rejected={lane,final,attachment,reason:final.trim()?'formal_agy_response_format_invalid' as const:'formal_agy_response_missing' as const};
+  let report:unknown;
+  try{report=parseFormalReportText(final);}
   catch(error){
     if(!(error instanceof SyntaxError))throw error;
-    return {lane,final,attachment,reason:final.trim()?'formal_agy_response_format_invalid' as const:'formal_agy_response_missing' as const};
+    return rejected;
+  }
+  const input=JSON.parse(lastPrompt.params.prompt[0].text);
+  const material=request.agyLocalEvidence?read(agyInputAttachment):input.taskAndEvidence;
+  if(material?.material?.sha256!==stage.materialSha256)throw interruptedUnverified();
+  const schema=canonical(material.responseShape);
+  if(schema===canonical(formalReviewSchema)){
+    try{validateFormalReview(report,stage.candidate.H,stage.materialSha256);}
+    catch{return rejected;}
+  }else if(schema===canonical(formalVerificationSchema)){
+    const {batch}=material;
+    if(!batch||canonical(batch.candidate)!==canonical(stage.candidate)||!Array.isArray(batch.findings)||
+       hash(canonical({candidate:batch.candidate,reviewSha256:batch.reviewSha256,findings:batch.findings}))!==batch.sha256)
+      throw interruptedUnverified();
+    try{validateFormalVerification(report,batch);}
+    catch{return rejected;}
   }
   throw interruptedUnverified();
 }

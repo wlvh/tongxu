@@ -283,13 +283,13 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(nativePeer&&(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
        await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all'])))
       throw new Error('formal_original_impact_workspace_changed');
-    let decoded:unknown;
-    try{decoded=jsonReport(final);}
+    let report:unknown;
+    try{report=parse(jsonReport(final));}
     catch(error){
-      if(agy&&error instanceof SyntaxError)throw new Error('formal_agy_response_format_invalid',{cause:error});
+      if(agy)throw new Error('formal_agy_response_format_invalid',{cause:error});
       throw error;
     }
-    const report=parse(decoded),sessionId=kimi.session.sessionId,originals:Record<string,Buffer>={};
+    const sessionId=kimi.session.sessionId,originals:Record<string,Buffer>={};
     peerFinal={input,sessionId,requestId,final};
     completedStage=key(name);
     if(!captureFits('impact',{},0))throw new FormalCaptureRetentionExceeded();

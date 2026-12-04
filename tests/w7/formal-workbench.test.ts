@@ -3260,11 +3260,12 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','non-json','no-final','exchange-no-final','refusal','expired-after-initial','unsent-peer','unsent-primary-held'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','non-json','no-final','exchange-no-final','exchange-schema-invalid','refusal','expired-after-initial','unsent-peer','unsent-primary-held'])test(
  mode==='primary-permission'?'formal Codex primary accepts a bound native command decision in the original review session':
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
  mode==='no-final'?'Antigravity with no final report closes without another input':
  mode==='exchange-no-final'?'Antigravity with no exchange report closes without replaying either original seat':
+ mode==='exchange-schema-invalid'?'Antigravity with JSON that fails the exchange schema closes without replaying either original seat':
  mode==='refusal'?'Antigravity preserves an explicit refusal and releases the target without another input':
  mode==='expired-after-initial'?'Antigravity and OpenAI initial reports can be closed when authority expires before exchange':
  mode==='unsent-peer'?'Antigravity second seat interrupted before dispatch releases its target through the original entry':
@@ -3272,7 +3273,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
  const unsent=mode==='unsent-peer'||mode==='unsent-primary-held';
  const primaryPermission=mode==='primary-permission';
- const permission=unsent||primaryPermission||['non-json','no-final','exchange-no-final','refusal','expired-after-initial'].includes(mode??'')?null:mode;
+ const permission=unsent||primaryPermission||['non-json','no-final','exchange-no-final','exchange-schema-invalid','refusal','expired-after-initial'].includes(mode??'')?null:mode;
  const {f,peer}=await dualPrograms(t,'pass',unsent||primaryPermission?unusedDockerFixture:undefined,
    undefined,mode==='expired-after-initial'||unsent);
  const model='gemini-4-neon',repository=f.live.candidate.repository;
@@ -3299,6 +3300,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    '\nsetInterval(()=>{},1000);';
  if(mode==='no-final')peerCode=peerCode.replace('emit(chunk(outputText));','{}');
  if(mode==='exchange-no-final')peerCode=peerCode.replace('emit(chunk(outputText));','{if(turn===1)emit(chunk(outputText));}');
+ const rejectedJson=JSON.stringify({verdict:'PASS',report:'Missing the bound candidate and coverage.'});
+ if(mode==='exchange-schema-invalid')peerCode=peerCode.replace('emit(chunk(outputText));',
+   'emit(chunk(turn===1?outputText:'+JSON.stringify(rejectedJson)+'));');
  const refusalMessage='The original Antigravity refusal.';
  if(mode==='refusal')peerCode=peerCode.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(refusalMessage)+'));')
    .replace("result={stopReason:mode==='cancelled'?'cancelled':'end_turn'};","result={stopReason:'refusal'};");
@@ -3508,11 +3512,13 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   assert.throws(()=>f.q.formalDeliveryReview(f.item,stored.packet,'fixture'),/formal_delivery_review_required/);
   return;
  }
- if(mode==='non-json'||mode==='no-final'||mode==='exchange-no-final'){
-  const reason=mode==='non-json'?'formal_agy_response_format_invalid':'formal_agy_response_missing';
-  const count=mode==='exchange-no-final'?2:1;
+ if(mode==='non-json'||mode==='no-final'||mode==='exchange-no-final'||mode==='exchange-schema-invalid'){
+  const late=mode==='exchange-no-final'||mode==='exchange-schema-invalid';
+  const rejected=mode==='non-json'?rejectedReport:mode==='exchange-schema-invalid'?rejectedJson:undefined;
+  const reason=rejected?'formal_agy_response_format_invalid':'formal_agy_response_missing';
+  const count=late?2:1;
   assert.equal(report.phase,'waiting');
-  assert.equal(report.detail?.reason,mode==='non-json'?reason:'external_cli_final_missing');
+  assert.equal(report.detail?.reason,rejected?reason:'external_cli_final_missing');
   assert.equal(report.canCheckInterruptedReview,true);
   assert.equal(report.holdsTarget,true);
   assert.equal((await peer.calls()).length,count);
@@ -3522,13 +3528,13 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
   assert.equal(closed.result.reason,reason);
   assert.equal(closed.holdsTarget,false);
-  assert.equal(closed.fullStages.at(-1)?.rejectedAgyReport,mode==='non-json'?rejectedReport:undefined);
+  assert.equal(closed.fullStages.at(-1)?.rejectedAgyReport,rejected);
   assert.equal(closed.fullStages.at(-1)?.result,null);
   assert.equal((await peer.calls()).length,count);
   assert.equal((await f.calls()).length,firstSeatInputs);
-  assert.equal(closed.fullStages.at(-1)?.key,mode==='exchange-no-final'?'round-1/impact-exchange':'round-1/impact-initial');
+  assert.equal(closed.fullStages.at(-1)?.key,late?'round-1/impact-exchange':'round-1/impact-initial');
   const stored=f.q.formalReviews().state(prepared.operation);
-  if(mode==='exchange-no-final'){
+  if(late){
    const gap:FormalCaptureGap=stored.captureGap!;
    assert.equal(gap.unretainedStage,'round-1/impact-exchange');
    assert.deepEqual(gap.lanes.map(lane=>lane.inputs.length),[2,2]);
