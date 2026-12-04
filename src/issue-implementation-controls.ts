@@ -459,7 +459,7 @@ export class IssueImplementationControls{
           const authority=q.authority(),profile=authority.configuration().profile,refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
           for(const authorization of [...Object.values(fixed.authorization),...(this.definitionConsentBaseline(q,entry,original)?[this.definitionConsentBaseline(q,entry,original)!]:[])] as string[])for(const ref of authority.sourceRequests(authorization))refs.set(ref.proposalSha256,ref);
           const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];
-          for(const ref of refs.values())observations.push(await readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,ref.proposalSha256)));
+          for(const ref of refs.values())observations.push(await this.readImplementationOwner(profile,ref,root,!!fixed.request.nativeExecution));
           for(const resource of fixed.resourceRequests as string[]){let state:Row;try{state=q.resources().status(resource);}catch(error){if((error as Error).message==='original_resource_request_required')continue;throw error;}if(!['prepared_not_sent','refused'].includes(state.state))await resourceAction(entry.store,resource,'lookup','implementer');}
         };
         const failurePath=join(fixed.operationRoot,'failure.json');
@@ -546,6 +546,13 @@ export class IssueImplementationControls{
     const released=JSON.parse((await regular(join(history,lease.generation+'-released.json'))).toString()),original=JSON.parse((await regular(join(history,lease.generation+'-lock.json'))).toString());
     if(await exists(lock)||canonical(original)!==canonical(lease)||canonical(released.lease)!==canonical(lease)||released.outcome!==outcome)throw new Error('implementation_failure_release_unknown');
   }
+  private readImplementationOwner(profile:Parameters<typeof readOwnerSource>[0],ref:{proposalSha256:string;commentId:number},directory:string,native:boolean){
+    return readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(directory,ref.proposalSha256),native?async()=>{
+      const retry=join(directory,'retry');
+      await mkdir(retry,{recursive:true,mode:0o700});
+      return join(retry,ref.proposalSha256);
+    }:undefined);
+  }
   private async knownFailureSource(q:QueueStore,s:Row){
     q.issueImplementations().requireFailureClosureBudget(s.source,s.id);
     if(s.validationCorrection||s.plan.resourceRequests.length||await exists(join(s.plan.operationRoot,'revoked.json')))throw new Error('implementation_known_failure_close_refused');
@@ -555,7 +562,7 @@ export class IssueImplementationControls{
     if(status.controls.some((r:Row)=>r.state==='stopped'&&['implementation','investment'].includes(r.control)))throw new Error('implementation_stopped');
     const refs=new Map<string,ReturnType<typeof a.sourceRequests>[number]>();for(const sha of auth)for(const ref of a.sourceRequests(sha))refs.set(ref.proposalSha256,ref);
     const directory=join(this.entry(s.source).store,'implementation-authority',randomUUID());await mkdir(directory,{recursive:true,mode:0o700});const observations=[];
-    for(const ref of refs.values()){const o=await readOwnerSource(a.configuration().profile,ref.proposalSha256,ref.commentId,join(directory,ref.proposalSha256));a.apply(ref.proposalSha256,o);observations.push(o);}
+    for(const ref of refs.values()){const o=await this.readImplementationOwner(a.configuration().profile,ref,directory,!!s.plan.request.nativeExecution);a.apply(ref.proposalSha256,o);observations.push(o);}
     a.adoptionBaseline(s.plan.request.adoptedScope.adoption,observations);
   }
   private async hostFailureProof(q:QueueStore,id:string,requestId:string,edit=false){
@@ -832,7 +839,7 @@ export class IssueImplementationControls{
       const refresh=async()=>{if(!this.accepting)throw new Error('implementation_controller_closing');await this.catalog(id);if(current.plan.catalogSha256!==this.catalogHash(id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
         if(continuation)await this.checkSupplementPredecessor(entry,request,true,progress);
         const a=q.authority(),profile=a.configuration().profile,refs=new Map<string,ReturnType<typeof a.sourceRequests>[number]>(),s=q.issueImplementations().state(id,requestId);for(const auth of [...Object.values(current.plan.authorization),...(s.definitionConsent?[s.definitionConsent.baseline]:[])] as string[])for(const r of a.sourceRequests(auth))refs.set(r.proposalSha256,r);
-        const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];for(const r of refs.values())observations.push(await readOwnerSource(profile,r.proposalSha256,r.commentId,join(root,r.proposalSha256)));q.issueImplementations().check(id,requestId,observations);
+        const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];for(const ref of refs.values())observations.push(await this.readImplementationOwner(profile,ref,root,!!request.nativeExecution));q.issueImplementations().check(id,requestId,observations);
       };
       await refresh();const definition=await this.readableDefinition(entry,q.issueImplementations().state(id,requestId),observations,true),input=validationCorrectionInput(p,current.plan.request,definition);await checkValidationWorkspace(p,true);await refresh();
       const retry=checkCorrectionBootstraps(p.record.operationRoot,q.issueImplementations().correctionBootstraps(id,requestId)),directory=join(p.record.operationRoot,'validation-correction');

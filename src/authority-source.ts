@@ -101,7 +101,11 @@ async function readOwnerSourceOnce(profile:AuthorityProfile,proposalSha256:strin
     await writeFile(join(evidenceDirectory,name+'-stderr.txt'),stderr,{flag:'wx',mode:0o600});
     await writeFile(join(evidenceDirectory,name+'-exit.json'),JSON.stringify({exit,signal,finishedAt:new Date().toISOString()}),{flag:'wx',mode:0o600});
     if(exit!==0||signal){
-      if(exit===1&&!signal&&!stdout.length&&/(?:TLS handshake timeout|^unexpected end of JSON input\s*$)/m.test(stderr.toString()))
+      const diagnostic=stderr.toString();
+      const requestTarget=name==='comment-editor'?'Post "https://api.github.com/graphql"':
+        `Get "https://api.github.com/repos/${profile.repository}/issues/comments/${commentId}"`;
+      if(exit===1&&!signal&&!stdout.length&&(diagnostic.trim()===requestTarget+': EOF'||
+         /(?:TLS handshake timeout|^unexpected end of JSON input\s*$)/m.test(diagnostic)))
         throw new OwnerSourceTransportFailure();
       throw new Error('owner_original_source_unavailable');
     }
