@@ -1,11 +1,13 @@
 import {join} from 'node:path';
+import {execFileSync} from 'node:child_process';
 import {lstatSync,readFileSync,readdirSync,realpathSync,writeFileSync} from 'node:fs';
 import {readdir} from 'node:fs/promises';
 import {canonical} from './comparison.js';
 import {shaPattern,validBranchRef} from './contract.js';
 import {readCodingWorkflowRevision} from './coding-workflow-source.js';
 import {BoundedCodexSession,deliveryExplanationSchema,deliveryExplanationOutputSchema,nativeCaptureFileLimit,nativeProjectInput,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
-import {exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout,projectRepairRepository,regular} from './repair-workspace.js';
+import {exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout,projectRepairRepository,regular,safeEnv} from './repair-workspace.js';
+import {capturedExternalExecutable} from './external-executable.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {writeFixed} from './project-work-runtime.js';
 import {readCaptureGapOriginals} from './formal-capture-gap.js';
@@ -51,11 +53,26 @@ async function failedBeforeLaunch(directory:string,requestSha256:string,attempt:
 const handshake=['initialize','initialized','account/read','config/read','account/rateLimits/read','thread/start','account/rateLimits/read'];
 
 const notifications=new Set(['thread/started','thread/status/changed','account/updated','account/rateLimits/updated','remoteControl/status/changed']);
+const nativeNotifications=new Set(['configWarning','warning','mcpServer/startupStatus/updated']);
+
+function cleanNativeWorkspace(workspace:string,H:string){
+  const git=(...args:string[])=>execFileSync('/usr/bin/git',['--no-replace-objects','-c','core.hooksPath=/dev/null',
+    '-c','core.fsmonitor=false','-C',workspace,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},
+    encoding:'utf8',timeout:15000,maxBuffer:1024*1024}).trim();
+  return git('rev-parse','HEAD')===H&&!git('status','--porcelain','--untracked-files=all');
+}
+function nativeExplanationThread(workspace:string,profile:NativeCheckout,start:any,thread?:any){
+  return start?.params?.cwd===workspace&&start.params.sandbox===profile.restriction&&
+    start.params.baseInstructions===undefined&&start.params.dynamicTools===undefined&&
+    (!thread||thread.cwd===workspace&&(!profile.restriction||
+      thread.sandbox?.type===(profile.restriction==='read-only'?'readOnly':'workspaceWrite')));
+}
 
 // The first usage call can fail before a thread binding exists. Reuse only
 // fully closed metadata captures, with neither an input nor a send intent.
 function endedBeforeInput(root:string,directory:string,requestSha256:string,attempt:number,request:ExplanationRequest){
-  const native=join(directory,'native'),workspace=join(native,'workspace'),intent=join(directory,'native-launch-intent.json');
+  const native=join(directory,'native'),profile=request.nativeCheckout,
+    workspace=profile?join(directory,'project-worktree'):join(native,'workspace'),intent=join(directory,'native-launch-intent.json');
   const invalid=()=>new Error('project_delivery_explanation_capture_changed');
   const stat=lstatSync(intent);
   if(!stat.isFile()||stat.nlink!==1||stat.size>4096||realpathSync(intent)!==intent||
@@ -63,9 +80,11 @@ function endedBeforeInput(root:string,directory:string,requestSha256:string,atte
   const required=['stdin.ndjson','stdout.ndjson','stderr.txt','launch.json','process.json','exit.json',
     'capture-status.json','executable.json','expected-requests.json'];
   const names=readdirSync(native).filter(name=>name!=='workspace');
-  const allowed=new Set([...required,'effective-config.json','thread.json','binding.json','reconciled-tools.json','native-boundary-failure.json']);
+  const allowed=new Set([...required,'effective-config.json','thread.json','binding.json','reconciled-tools.json','native-boundary-failure.json',
+    ...(profile?['native-project.json']:[])]);
   if(names.some(name=>!allowed.has(name))||required.some(name=>!names.includes(name))||
-     !lstatSync(workspace).isDirectory()||realpathSync(workspace)!==workspace||readdirSync(workspace).length||
+     !lstatSync(workspace).isDirectory()||realpathSync(workspace)!==workspace||
+     (profile?!cleanNativeWorkspace(workspace,request.material.candidate.H):!!readdirSync(workspace).length)||
      names.reduce((size,name)=>size+lstatSync(join(native,name)).size,0)>24*1024*1024)throw invalid();
   const files=readCaptureGapOriginals(native,names);
   const read=(name:string)=>{
@@ -80,9 +99,12 @@ function endedBeforeInput(root:string,directory:string,requestSha256:string,atte
   };
   const launch=json('launch.json'),identity=json('executable.json'),exit=json('exit.json');
   const pid=json('process.json').pid;
-  try{process.kill(-pid,0);throw invalid();}catch(error){if((error as NodeJS.ErrnoException).code!=='ESRCH')throw error;}
+  if(!ownedProcessGroupEnded(pid))throw invalid();
   const expected=json('expected-requests.json'),sent=frames('stdin.ndjson'),received=frames('stdout.ndjson');
   if(launch.status!=='launch_registered'||launch.cwd!==workspace||launch.command!==identity.path||
+     profile&&(canonical(launch.args)!==canonical(['app-server','--listen','stdio://'])||
+       !capturedExternalExecutable(identity.externalSelection,identity.path)||
+       canonical(launch.executableSelection)!==canonical(identity.externalSelection))||
      !Number.isFinite(Date.parse(launch.startedAt))||!Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt)||
      !Array.isArray(expected)||!expected.length||expected.length>handshake.length||
      expected.some((row,i)=>row?.method!==handshake[i]||(i===1?'id' in row:row.id!==(i===0?1:i)))||
@@ -92,12 +114,21 @@ function endedBeforeInput(root:string,directory:string,requestSha256:string,atte
   const answered=new Set(replies.map(row=>row.id));
   if(answered.size!==replies.length||
      replies.some(row=>!ids.has(row.id)||'method' in row||Object.hasOwn(row,'result')===Object.hasOwn(row,'error'))||
-     received.some(row=>!row||!Object.hasOwn(row,'id')&&!notifications.has(row.method)))throw invalid();
+     received.some(row=>!row||!Object.hasOwn(row,'id')&&!notifications.has(row.method)&&
+       !(profile&&nativeNotifications.has(row.method))))throw invalid();
   const start=sent.find(row=>row.method==='thread/start'),thread=files['thread.json']?json('thread.json'):null;
-  if(start&&(start.params?.cwd!==workspace||start.params.ephemeral!==true||start.params.approvalPolicy!=='never'||
+  if(thread&&(!start||canonical(replies.find(row=>row.id===start.id)?.result)!==canonical(thread)))throw invalid();
+  if(profile){
+    if(start&&!nativeExplanationThread(workspace,profile,start,thread))throw invalid();
+    if(files['native-project.json']){
+      const effective=json('native-project.json');
+      if(!thread||effective.workspace!==workspace||effective.requested!==profile.restriction||
+         effective.modelProvider!==thread.modelProvider||effective.model!==thread.model||
+         canonical(effective.sandbox)!==canonical(thread.sandbox))throw invalid();
+    }
+  }else if(start&&(start.params?.cwd!==workspace||start.params.ephemeral!==true||start.params.approvalPolicy!=='never'||
      start.params.sandbox!=='read-only'||canonical(start.params.dynamicTools)!=='[]'||start.params.baseInstructions!==request.prompt.system)||
-     thread&&(!start||canonical(replies.find(row=>row.id===start.id)?.result)!==canonical(thread)||
-       thread.cwd!==workspace||thread.sandbox?.type!=='readOnly'||thread.sandbox.networkAccess!==false))throw invalid();
+     thread&&(thread.cwd!==workspace||thread.sandbox?.type!=='readOnly'||thread.sandbox.networkAccess!==false))throw invalid();
   if(files['binding.json']){
     const binding=json('binding.json');
     if(!thread||binding.run!==root||binding.role!=='reviewer'||binding.inputManifestSha256!==requestSha256||
@@ -235,7 +266,9 @@ export async function readProjectExplanation(directory:string,work:string,H:stri
       const verification=JSON.parse((await regular(join(attempt.directory,'native-checkout-verification.json'))).toString());
       const workspace=join(attempt.directory,'project-worktree');
       const launch=JSON.parse((await regular(join(native,'launch.json'))).toString());
+      const starts=wire.filter(row=>row.method==='thread/start'),thread=JSON.parse((await regular(join(native,'thread.json'))).toString());
       if(launch.cwd!==workspace||parsed.binding.workspace!==workspace||canonical(launch.args)!==canonical(['app-server','--listen','stdio://'])||
+         starts.length!==1||!nativeExplanationThread(workspace,request.nativeCheckout,starts[0],thread)||
          canonical(verification)!==canonical({H,workspace,stdoutSha256:hash(await regular(join(native,'stdout.ndjson'),nativeCaptureFileLimit)),workspaceUnchanged:true,processGroupEnded:true}))
         throw new Error('project_delivery_explanation_capture_changed');
     }

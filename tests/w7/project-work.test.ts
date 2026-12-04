@@ -411,22 +411,32 @@ test('ordinary explanations follow the latest tested clarification on the same c
   assert.equal(await readFile(oldPath,'utf8'),legacy);
 });
 
-test('an ended native explanation with exactly one unanswered last metadata request can continue',async t=>{
-  const f=await openingFixture(t),native=await repairFixture(t),config=native.config;
+for(const projectCheckout of [false,true])test('an ended native explanation with exactly one unanswered last metadata request can continue'+
+  (projectCheckout?' in the assigned checkout':''),async t=>{
+  const f=await openingFixture(t),native=await repairFixture(t);
+  const project=projectCheckout?await repository(t):null;
+  const config=project?{...native.config,executionKind:'native_capture' as const}:native.config;
+  if(project){
+    const initialize=BoundedCodexSession.start;
+    t.mock.method(BoundedCodexSession,'start',(options:Parameters<typeof initialize>[0])=>{
+      assert.ok(options.nativeProject?.deliveryExplanation);
+      return initialize({...options,executionKind:'fixture'});
+    });
+  }
   const binary=config.codexExecutable,missing=native.trace+'.metadata-to-omit';
   const original=await readFile(binary,'utf8'),usage="if(m.method==='account/rateLimits/read')";
   assert.ok(original.includes(usage));
   await writeFile(binary,original.replace(usage,`if(m.method==='account/rateLimits/read'){
     globalThis.usageCount=(globalThis.usageCount??0)+1;
     if(fs.existsSync(${JSON.stringify(missing)})&&Number(fs.readFileSync(${JSON.stringify(missing)},'utf8'))===globalThis.usageCount)return;
-  }`+usage).replace("if(mode==='host-unavailable'&&turn===1)","if(context.technicalEvidence){finish({candidateH:context.candidate.H,report:'Reopened exact original explanation'});return;}if(mode==='host-unavailable'&&turn===1)"));
+  }`+usage).replace("if(mode==='host-unavailable'&&turn===1)","const explanation=context.taskAndEvidence??context;if(explanation.technicalEvidence){finish({candidateH:explanation.candidate.H,report:'Reopened exact original explanation'});return;}if(mode==='host-unavailable'&&turn===1)"));
   const request=LiveProcess.prototype.request;
   t.mock.method(LiveProcess.prototype,'request',function(this:LiveProcess,method:string,params:unknown,ms?:number,before?:Parameters<LiveProcess['request']>[3],gate?:Parameters<LiveProcess['request']>[4]){
     const timeout=method==='account/rateLimits/read'&&this.directory.startsWith(f.root+'/')?120:ms;
     return request.call(this,method,params,timeout,before,gate);
   });
   const workflow={revision:(await readCodingWorkflowSource()).identity.revision};
-  const draft={...openingDraft('delivered'),version:1},H='e'.repeat(40),B='b'.repeat(40);
+  const draft={...openingDraft('delivered'),version:1},H=project?.H??'e'.repeat(40),B=project?.H??'b'.repeat(40);
   let work=draft;
   Object.assign(f.work,{explanations:new Map(),executor:async()=>config,implementationState:async()=>{
     const candidate={kind:'local-git',repository:'local/project-repair',pr:null,H,B,target:'project-base'};
@@ -439,7 +449,7 @@ test('an ended native explanation with exactly one unanswered last metadata requ
   const count=async()=>(await readFile(native.trace,'utf8')).split('\n').filter(line=>line&&JSON.parse(line).kind==='model-input').length;
   for(const position of [1,2]){
     work={...draft,id:randomUUID(),requestId:randomUUID()};
-    f.store.create(scope,{...work,delivery:{H,previous:null,branch:'fixture-result',workspace:f.root,status:'received',problem:null}});
+    f.store.create(scope,{...work,delivery:{H,previous:null,branch:'fixture-result',workspace:project?.source??f.root,status:'received',problem:null}});
     const path=f.work.explanationDirectory(work,H,null),capture=join(path,'native');
     await mkdir(join(path,'..'),{recursive:true,mode:0o700});
     await writeFile(missing,String(position));
@@ -462,6 +472,12 @@ test('an ended native explanation with exactly one unanswered last metadata requ
     await writeFile(intent,'{}');
     try{assert.equal((await f.work.explain(scope,work.id,{H})).state,'pending_or_unknown');}
     finally{await rm(intent);}
+    if(project){
+      const changed=join(path,'project-worktree','code.mjs'),original=await readFile(changed);
+      await writeFile(changed,'the retained checkout has another effect');
+      try{assert.equal((await read()).state,'pending_or_unknown');}
+      finally{await writeFile(changed,original);}
+    }
     assert.equal(await count(),starts);
     const d=f.store.get(scope,work.id);
     const stopped=f.store.save(scope,{...d,stopRequested:true},d.revision);
