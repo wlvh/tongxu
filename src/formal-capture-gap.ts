@@ -398,8 +398,9 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       const unresolvedLane=gap.unretainedStage===`round-${gap.round}/${name}-initial`;
       const agyInterrupted=unresolvedLane&&gap.reason==='formal_agy_permission_interrupted';
+      const agyInvalid=unresolvedLane&&gap.reason==='formal_agy_response_format_invalid';
       readClosedCapture(original,Object.keys(lane.files),lane.files,
-        agyInterrupted?lane.files['capture-failure.json']?'old-agy-permission':'agy-closed':'complete');
+        agyInterrupted&&lane.files['capture-failure.json']?'old-agy-permission':agyInterrupted||agyInvalid?'agy-closed':'complete');
       if(gap.interruptedReadback&&unresolvedLane){
         if(agyInterrupted)verifyInterruptedAgyPermission(directory,original,lane,gap.interruptedReadback);
         else verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);

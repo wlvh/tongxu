@@ -3170,7 +3170,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json'])tes
    .replace(marker,"context=JSON.parse(input),envelope=context.taskAndEvidence")
    .replace("if(m.method==='session/prompt'){","if(m.method==='session/prompt'){if(!fs.existsSync('.git')||!fs.existsSync('AGENTS.md'))throw Error('fixture_checkout_missing');");
  const rejectedReport='# 原始审查稿\n\n需要返工。';
- if(mode==='non-json')peerCode=peerCode.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(rejectedReport)+'));');
+ if(mode==='non-json')peerCode=peerCode.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(rejectedReport)+'));')+
+   '\nsetInterval(()=>{},1000);';
  if(permission)peerCode=peerCode
    .replace("let session=","let waiting;let session=")
    .replace("if(!m.method)return;","if(!m.method){if(waiting&&m.id===waiting.permissionId&&m.result?.outcome?.optionId==='allow'){emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;}return;}")
