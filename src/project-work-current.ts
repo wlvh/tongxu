@@ -88,7 +88,7 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
      !identity.supportsNativeProject||!confirmedNativeClaudeSubscription(auth)||!Number.isFinite(Date.parse(auth.observedAt)))
     throw new Error('project_work_billing_metadata_invalid');
   if(live)assertExternalExecutable(identity.externalSelection);
-  return {observedAt:auth.observedAt as string,identity};
+  return {observedAt:auth.observedAt as string,identity,accountRoute:'subscription' as const};
  }
  if(choice&&isAdditionalProgram(choice.tool)){
   const native=join(directory,'native'),json=(name:string)=>JSON.parse(read(join(native,name)).toString());
@@ -98,7 +98,8 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
   const selection=json('selection.json');
   if(identity.path!==choice.executable||!capturedExternalExecutable(identity.externalSelection,choice.executable)||
      canonical(launch.executableSelection)!==canonical(identity.externalSelection)||launch.cwd!==join(directory,'workspace')||
-     profile.tool!==choice.tool||profile.auth!=='subscription'||canonical(profile.files)!=='{}'||
+     profile.tool!==choice.tool||profile.auth!==((choice.tool==='gemini'||choice.tool==='opencode')?'existing_account':'subscription')||
+     canonical(profile.files)!=='{}'||
      canonical(selection.requested)!==canonical(modelChoice(choice))||!selection.modelSelectionAcknowledged||
      sent.some(s=>!methods.includes(s.method))||sent[0]?.method!=='initialize'||sent[1]?.method!=='session/new'||
      !sent.some(s=>['session/set_model','session/set_config_option'].includes(s.method))||
@@ -108,7 +109,7 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
     throw new Error('project_work_billing_metadata_invalid');
   for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(read(join(native,name)))!==status.files?.[name])throw new Error('project_work_current_check_changed');
   if(live)assertExternalExecutable(identity.externalSelection);
-  return {observedAt:exit.at as string,identity};
+  return {observedAt:exit.at as string,identity,accountRoute:profile.auth as 'subscription'|'existing_account'};
  }
  const sent=frames(join(directory,'stdin.ndjson')),received=frames(join(directory,'stdout.ndjson')),methods=['initialize','initialized','account/read','config/read','account/rateLimits/read'];
  if(canonical(sent.map(x=>x.method))!==canonical(methods))throw new Error('project_work_billing_metadata_invalid');
@@ -124,7 +125,7 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
  if(status.status!=='complete'||status.failure!==null||exit.code!==0||exit.signal!==null||!Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt))throw new Error('project_work_billing_metadata_invalid');
  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(read(join(directory,name)))!==status.files?.[name])throw new Error('project_work_current_check_changed');
  const identity=JSON.parse(read(join(directory,'executable.json')).toString());if(!capturedExternalExecutable(identity.externalSelection,identity.path))throw new Error('project_work_billing_metadata_invalid');if(live)assertExternalExecutable(identity.externalSelection);
- return {observedAt:exit.at as string,identity};
+ return {observedAt:exit.at as string,identity,accountRoute:'subscription' as const};
 }
 /** Explicit recheck may replace only a positively ended read-only attempt. */
 export async function assertCurrentAttemptEnded(directory:string,verification:DockerConfig){
@@ -154,10 +155,8 @@ export async function captureWorkBilling(config:RepairConfig,directory:string,ch
   const cwd=join(directory,'workspace');
   await mkdir(cwd,{mode:0o700});await git(cwd,['init','--quiet']);check();
   const session=await ExtraCliSession.open(choice.tool,choice.executable,join(directory,'native'),'',config.executionKind==='fixture',false,check,cwd);
-  try{
-    if(session.profile.auth!=='subscription')throw new Error('project_work_billing_route_unverified');
-    await session.select(modelChoice(choice));
-  }finally{await session.close();}
+  try{await session.select(modelChoice(choice));}
+  finally{await session.close();}
   check();return metadata(directory,true,choice);
  }
  for(const key of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])if(process.env[key])throw new Error('api_billing_override_present');
@@ -188,5 +187,5 @@ export function assertWorkCurrent(ref:CurrentCheckRef,binding?:Row,historical=fa
  if(value.binding.queueDirectory&&existsSync(join(value.binding.queueDirectory,'queue.sqlite'))){const q=new DatabaseSync(join(value.binding.queueDirectory,'queue.sqlite'),{readOnly:true});try{if(q.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');}finally{q.close();}}
  predecessor(value);
  const observed=metadata(value.binding.metadataDirectory,!historical,value.binding.implementationAI?.roles.implementer);if(observed.observedAt!==value.observedAt)throw new Error('project_work_billing_metadata_invalid');
- return value as Row;
+ return {...value,accountRoute:observed.accountRoute} as Row;
 }

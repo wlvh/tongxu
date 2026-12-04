@@ -1,6 +1,6 @@
 import {implementationEditProfile,type EditProfile} from './repair-edits.js';
 import {implementationChoice,implementationPolicySource,implementationProjectFileToolsVersion,openExternalImplementation,readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
-import {selectedProviderOptions} from './ai-settings.js';
+import {selectedProviderOptions,type AIRuntimeChoice} from './ai-settings.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import {assertFirstSendFilesSync,checkFirstSendFiles,forgetEndedFirstSendReplacements,recordEndedFirstSendReplacement,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
 import {requireValidationFailure,verifyValidationFiles,checkValidationWorkspace,validValidationCorrectionDirectory,captureCorrectionBootstrap,type CorrectionBootstrapEvidence,type ValidationFailureProof,readFailedValidationTests,readLatestProjectToolValidation,assertFixedWorkspaceSnapshot} from './implementation-validation.js';
@@ -20,6 +20,7 @@ import type {ReviewedSupplement} from './project-supplement-review.js';
 import type {EndedRepairSupplement} from './project-chat.js';
 import type {ScopeBody} from './authority-contract.js';
 import type {RepairPlan} from './repair.js';
+import {assertWorkCurrent} from './project-work-current.js';
 
 type Row=Record<string,any>;
 export type RetainedNativeImplementation={
@@ -32,6 +33,19 @@ export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<
   retainedBootstrap?:{unsent:()=>boolean;closeUnsent:()=>void};
   nativeCommandSession?:(session:BoundedCodexSession,respond:(sha256:string,decision:NativeCommandDecision)=>Promise<void>)=>void};
 type ValidationCorrectionGate=ImplementationGate&{beforeFirstInput():void;correctionBootstrapEnded(evidence:CorrectionBootstrapEvidence):void};
+async function implementationBillingRoute(plan:RepairPlan,request:ImplementationRequest,choice?:AIRuntimeChoice){
+ const billing=plan.billing,age=Date.now()-Date.parse(billing?.observedAt);
+ if(billing?.usageCreditsEnabled!==false||!Number.isFinite(age)||age< -60000||age>86400000||
+    hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('implementation_billing_unavailable');
+ if(billing.mode==='existing_subscription_only')return 'subscription' as const;
+ if(billing.mode!=='selected_native_account'||request.nativeExecution!=='inherit'||
+    (choice?.tool!=='gemini'&&choice?.tool!=='opencode'))throw new Error('implementation_billing_unavailable');
+ const current=assertWorkCurrent({path:billing.evidence,sha256:billing.evidenceSha256});
+ if(current.accountRoute!=='existing_account'||current.observedAt!==billing.observedAt||
+    canonical(current.binding.implementationAI?.roles.implementer)!==canonical(choice))
+   throw new Error('project_work_billing_route_unverified');
+ return 'existing_account' as const;
+}
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
   // Keep intent durable if transport or the following commit fails. A second
   // write transaction orders stops and revocations with the synchronous send.
@@ -98,8 +112,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   if(plan.project.projectFiles!==request.workspaceRequest.projectFiles||plan.project.expectedImage!==request.workspaceRequest.expectedImage)
     throw new Error('implementation_project_file_scope_changed');
   if(plan.workspace!==grant.workspace||grant.H!==plan.candidate.H||grant.H!==request.workspaceRequest.candidate.H||grant.maxRepairRounds!==request.workspaceRequest.authorization.maxRepairRounds||canonical(grant.allowedPaths)!==canonical(request.workspaceRequest.allowedPaths)||canonical(plan.project.materialPaths)!==canonical(request.workspaceRequest.materialPaths)||canonical(plan.project.protectedPaths)!==canonical(request.workspaceRequest.protectedPaths)||plan.project.contract!==request.workspaceRequest.contract||plan.project.testPlanSha256!==request.workspaceRequest.testPlanSha256)throw new Error('implementation_original_scope_changed');
-  const billing=plan.billing;
-  if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(Date.parse(billing.observedAt))||hash(await regular(billing.evidence))!==billing.evidenceSha256||Date.now()-Date.parse(billing.observedAt)>24*3600000||Date.parse(billing.observedAt)>Date.now()+60000)throw new Error('implementation_billing_unavailable');
+  const accountRoute=await implementationBillingRoute(plan,request,selectedAI);
   external.unsent();
   if(operation!==join(request.workspaceRequest.executionRoot,'operation'))throw new Error('implementation_original_operation_changed');
   const recoveryIndex=firstSend?.proof.record.indexSha256;
@@ -160,7 +173,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     if(selectedAI&&selectedAI.tool!=='codex'){
       if(native!=='inherit'||firstSend)throw new Error('ai_provider_native_restriction_unsupported');
       session=await openExternalImplementation({choice:selectedAI,workspace:plan.workspace,directory:nativeDirectory,
-        system:prompt.system,rolePolicySource:implementationPolicySource(request),operation,inputManifestSha256,candidateH:plan.candidate.H,executionKind:plan.executionKind??'native_capture',
+        system:prompt.system,rolePolicySource:implementationPolicySource(request),operation,inputManifestSha256,candidateH:plan.candidate.H,executionKind:plan.executionKind??'native_capture',accountRoute,
         timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),beforeTurn,beforeSendSync:beforeSend,
         dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
     }else{
@@ -311,7 +324,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const projectFiles=plan.project?.projectFiles===true,projectFileToolsVersion=projectFiles?implementationProjectFileToolsVersion(request,proof.manifest):undefined;
   await verifyValidationFiles(record);validateProjectContract(plan.project!,grant);
   if(reference.failureSha256!==hash(canonical(record))||reference.inputSha256!==hash(input)||grant.maxRepairRounds!==1||!projectFiles&&plan.project?.materialView!=='selected_files')throw new Error('implementation_validation_binding_changed');
-  const billing=plan.billing;if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||hash(await regular(billing.evidence))!==billing.evidenceSha256||!Number.isFinite(Date.parse(billing.observedAt))||Date.now()-Date.parse(billing.observedAt)>86400000||Date.parse(billing.observedAt)>Date.now()+60000)throw new Error('implementation_billing_unavailable');
+  const choice=implementationChoice(request,plan,proof.manifest),accountRoute=await implementationBillingRoute(plan,request,choice);
   const editProfile=implementationEditProfile(request,plan,proof.manifest);
   const refresh=async()=>{await external.refresh();await verifyValidationFiles(record);if(await exists(join(operation,'revoked.json')))throw new Error('repair_revoked');};
   const writerGate=(lease:Awaited<ReturnType<typeof acquireWorkspace>>)=>new RepairTools(plan.workspace,directory,grant,lease,plan.nodeExecutable,structuredClone(proof.current),plan.candidate.H,async d=>{const t=await testProject(plan.workspace,d,plan.project!,{refresh,start:effect=>external.check(effect),expectedImage:external.testImage});if(!t.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(t);},effect=>external.check(effect),refresh,projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]},editProfile,proof.initial,Boolean(native));
@@ -335,7 +348,6 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const beforeTurn=async()=>{if(admit||native)await checkValidationWorkspace(proof,true);await refresh();await external.refreshIssue?.();};
   const dispatchGate=<T>(send:()=>T)=>dispatchImplementation({...external,dispatch:()=>{external.dispatch();dispatchRegistered=true;}},
     ()=>{dispatched=true;return send();},beforeTransport);
-  const choice=implementationChoice(request,plan,proof.manifest);
   const resumeCompletedFrom=native&&(!choice||choice.tool==='codex')?record.nativeDirectory as string:undefined;
   if(choice&&choice.tool!=='codex'){
     if(native!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
@@ -343,7 +355,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
     session=await openExternalImplementation({choice,workspace:plan.workspace,directory:reference.nativeDirectory,
       system:proof.manifest.prompt.system,rolePolicySource:implementationPolicySource(request),operation,inputManifestSha256:proof.manifest.inputManifestSha256,
       candidateH:plan.candidate.H,
-      executionKind:plan.executionKind??'native_capture',timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),
+      executionKind:plan.executionKind??'native_capture',accountRoute,timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),
       beforeTurn,beforeSendSync:()=>external.check(),
       dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
   }else session=await BoundedCodexSession.start({...selectedProviderOptions(choice,'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit correction of the retained Issue implementation',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',

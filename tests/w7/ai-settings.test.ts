@@ -8,7 +8,7 @@ import {hash} from '../../src/snapshot.js';
 import {parseAIModels,requireModelChoice,codexModelList,inspectAIProvider,type AIProvider} from '../../src/ai-catalog.js';
 import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,currentAIPreferences,modelsForAIRole,participantWithAI} from '../../src/ai-settings.js';
 import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice,recordedCodexTurnChoice,claudeChoiceArgs} from '../../src/ai-execution.js';
-import {captureImplementationAI,parseImplementationAI,implementationChoice} from '../../src/implementation-ai.js';
+import {captureImplementationAI,parseImplementationAI,implementationChoice,openExternalImplementation} from '../../src/implementation-ai.js';
 import {setup as receiverFixture} from '../w3/receiver-fixture.js';
 import {formalFixture} from '../w5/formal-round-fixture.js';
 import {FormalReviewControls,type FormalSource} from '../../src/formal-review-controls.js';
@@ -35,7 +35,7 @@ import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
-import {kimiOriginalProviderFailure,parseAcpPrompt} from '../../src/additional-cli.js';
+import {kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
 import {agyClosedPendingPrompt,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
@@ -1032,18 +1032,40 @@ test('an expired Antigravity permission has a retained outcome without an invent
  const contradictory={...event,params:{...event.params,update:{...event.params.update,status:'completed'}}};
  assert.throws(()=>verifyAgyPermissionReplies([],[request,event,contradictory],sessionId),/agy_native_permission_binding_changed/);
 });
-test('OpenCode native login is not a subscription authorization and submits zero model inputs',async t=>{
- const f=await additionalFixture(t,'opencode'),directory=join(f.root,'native-account-check');
+for(const tool of ['gemini','opencode'] as const)test(tool+' uses the frozen native account for implementation without changing its route',async t=>{
+ const f=await additionalFixture(t,tool),directory=join(f.root,'native-account-check');
  const selected=scope(),choice={tool:'opencode' as const,executable:f.binary,model:'fixture/model-next',effort:'future-depth',
    resolvedModel:null,settingsRevision:0,role:'implementer' as const,project:{account:selected.account.id,repository:selected.repository.id,nodeId:selected.repository.nodeId},
    catalogObservedAt:new Date().toISOString()};
  const config={executionKind:'fixture'} as Parameters<typeof captureWorkBilling>[0];
- await assert.rejects(captureWorkBilling(config,directory,()=>{},choice),/project_work_billing_route_unverified/);
+ const chosen={...choice,tool},verified=await captureWorkBilling(config,directory,()=>{},chosen);
+ assert.equal(verified.accountRoute,'existing_account');
  const profile=JSON.parse(await readFile(join(directory,'native','profile.json'),'utf8'));
  assert.equal(profile.auth,'existing_account');
  const input=await readFile(join(directory,'native','stdin.ndjson'),'utf8');
  assert.doesNotMatch(input,/"method":"session\/prompt"/);
  assert.equal((await f.calls()).length,0);
+ const source=await readFile(f.binary,'utf8');
+ await writeFile(f.binary,source.replace("report:'Explicit '+tool+' fixture complete material report '+turn",
+   "candidateH:envelope.responseSchema.candidateH,decision:'implemented',report:'Original native fixture report'")
+   .replace('messageId:envelope.messageId,consumed:envelope.replyReferences,','')
+   .replace('turn++;','turn++;fs.writeFileSync("result.txt","Native project change");'));
+ const workspace=join(directory,'workspace'),H='a'.repeat(40);
+ const options={choice:chosen,workspace,system:'Preserve the assigned checkout.',rolePolicySource:'adopted_workflow' as const,
+   executionKind:'fixture',candidateH:H,operation:'fixture-operation',inputManifestSha256:'b'.repeat(64),timeoutMs:3000,
+   checkRunning:()=>{},beforeTurn:async()=>{},beforeSendSync:()=>{},dispatchGate:<T>(effect:()=>T)=>effect()};
+ await assert.rejects(openExternalImplementation({...options,directory:join(f.root,'wrong-route'),accountRoute:'subscription'}),/project_work_billing_route_unverified/);
+ assert.equal((await f.calls()).length,0);
+ const native=join(f.root,'selected-route'),session=await openExternalImplementation({...options,directory:native,accountRoute:'existing_account'});
+ const candidate={repository:selected.repository.fullName,pr:137,H,B:H,target:'main'};
+ try{
+   assert.equal((await session.turn(JSON.stringify({task:'Implement the fixture change'}),candidate)).decision,'implemented');
+ }finally{await session.close();}
+ assert.equal((await f.calls()).length,1);
+ assert.equal(await readFile(join(workspace,'result.txt'),'utf8'),'Native project change');
+ const original=await readNativeAcpTurn(native,workspace,tool,f.binary,{model:chosen.model,effort:chosen.effort});
+ assert.equal(original.billingRoute,'existing_account');
+ assert.equal(original.model,chosen.model);
 });
 test('Claude native project execution captures the selected account and original structured output',async t=>{
  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-native-claude-project-')));

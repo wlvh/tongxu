@@ -1957,7 +1957,12 @@ export class ProjectWork{
       if(job.stop||this.store.get(scope,id).stopRequested)throw new Error('project_work_stopped');
       const config=await this.executor(),billingEvidence=join(draft.preparation!.directory,'native','completed.json');
       config.scopeSource=draft.issue.url+' adopted scope '+adoption;
-      config.billing=draft.currentCheck?{mode:'existing_subscription_only',usageCreditsEnabled:false,evidence:draft.currentCheck.path,evidenceSha256:draft.currentCheck.sha256,observedAt:assertWorkCurrent(draft.currentCheck,this.currentBinding(draft)).observedAt}:{mode:'existing_subscription_only',usageCreditsEnabled:false,evidence:billingEvidence,evidenceSha256:hash(await regular(billingEvidence)),observedAt:(draft.preparation as Row).observedAt};
+      const currentBilling=draft.currentCheck&&assertWorkCurrent(draft.currentCheck,this.currentBinding(draft));
+      config.billing=draft.currentCheck&&currentBilling?{
+        mode:currentBilling.accountRoute==='existing_account'?'selected_native_account':'existing_subscription_only',
+        usageCreditsEnabled:false,evidence:draft.currentCheck.path,evidenceSha256:draft.currentCheck.sha256,observedAt:currentBilling.observedAt
+      }:{mode:'existing_subscription_only',usageCreditsEnabled:false,evidence:billingEvidence,
+        evidenceSha256:hash(await regular(billingEvidence)),observedAt:(draft.preparation as Row).observedAt};
       const configPath=join(this.directory(draft),'executor.json');await writeFixed(configPath,canonical(config));
       const issueApproval=await this.requireIssueReview(scope,draft,true);
       const registered=verified.registeredValidation;

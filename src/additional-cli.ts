@@ -407,7 +407,7 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
     exit.code!==0||exit.signal!==null||!Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt))
     throw Error('external_cli_native_capture_changed');
   if(tool==='kimi'&&(identity.capabilities.source!=='explicit_fixture'&&!profile.allowedModelPrefixes.includes(choice.model)||profile.auth!=='subscription')||
-     tool==='opencode'&&!profile.allowedModelPrefixes.some((prefix:string)=>choice.model.startsWith(prefix)))
+     tool==='opencode'&&identity.capabilities.source!=='explicit_fixture'&&!profile.allowedModelPrefixes.some((prefix:string)=>choice.model.startsWith(prefix)))
     throw Error('external_cli_native_billing_route_unknown');
   const sent=frames(wire),received=frames(raw),boundaries=frames(await read('prompt-boundaries.ndjson'));
   const allowed=['initialize','session/new','session/set_config_option','session/set_model','session/prompt','session/close'];

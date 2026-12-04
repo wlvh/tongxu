@@ -80,6 +80,7 @@ const implementationAcpSchema=(H:string)=>({
  candidateH:H,decision:['implemented','no_change','needs_owner'],report:'complete text'
 });
 export async function openExternalImplementation(o:{choice:AIRuntimeChoice;workspace:string;directory:string;system:string;rolePolicySource:ReturnType<typeof implementationPolicySource>;executionKind:string;candidateH:string;
+  accountRoute:'subscription'|'existing_account';
   operation:string;inputManifestSha256:string;checkRunning():void;timeoutMs:number;
   beforeTurn():Promise<void>;beforeSendSync():void;dispatchGate<T>(effect:()=>T):T}){
  const envelope=(input:string,H:string)=>JSON.stringify({
@@ -90,6 +91,7 @@ export async function openExternalImplementation(o:{choice:AIRuntimeChoice;works
    responseSchema:implementationAcpSchema(H)
  });
  if(o.choice.tool==='claude'){
+   if(o.accountRoute!=='subscription')throw new Error('project_work_billing_route_unverified');
    const session=await openNativeClaudeProject({...o,executable:o.choice.executable,choice:modelChoice(o.choice),
      resolvedModel:o.choice.resolvedModel,schema:implementationOutputSchema(o.candidateH)});
    return {...session,async turn(input:string,candidate:Candidate){
@@ -99,7 +101,7 @@ export async function openExternalImplementation(o:{choice:AIRuntimeChoice;works
  if(!isAdditionalProgram(o.choice.tool))throw new Error('ai_selected_provider_not_supported_by_operation');
  const session=await ExtraCliSession.open(o.choice.tool,o.choice.executable,o.directory,o.system,o.executionKind==='fixture',false,undefined,o.workspace);
  try{
-   if(session.profile.auth!=='subscription')throw new Error('project_work_billing_route_unverified');
+   if(session.profile.auth!==o.accountRoute)throw new Error('project_work_billing_route_unverified');
    await session.select(modelChoice(o.choice));
  }catch(error){await session.close();throw error;}
  return {
@@ -120,6 +122,8 @@ export async function readExternalImplementation(request:Row,plan:Row,manifest:R
    executable:choice.executable,choice:selected,resolvedModel:choice.resolvedModel,schema:implementationOutputSchema(plan.candidate.H)}):
    isAdditionalProgram(choice.tool)?await readNativeAcpTurn(directory,plan.workspace,choice.tool,choice.executable,selected):null;
  if(!capture)throw new Error('ai_selected_provider_not_supported_by_operation');
+ if(choice.tool!=='claude'&&capture.billingRoute!==(plan.billing?.mode==='selected_native_account'?'existing_account':'subscription'))
+   throw new Error('project_work_billing_route_unverified');
  const envelope=JSON.parse(capture.input),logicalInput=nativeImplementationInput(envelope,request,plan,manifest);
  const {inputManifestSha256,...original}=manifest;
  if(canonical(original.request)!==canonical(request)||hash(canonical(original))!==inputManifestSha256||

@@ -20,7 +20,7 @@ export type RepairConfig = {
   implementationAI?:import('./implementation-ai.js').ImplementationAI;
   disabledMcpServers: string[]; allowedInstructionSources: Array<{ path: string; sha256: string }>;
   prompts: { fact: string; impact: string; reviewer: string };
-  billing: { mode: 'existing_subscription_only'; evidence: string; evidenceSha256: string; observedAt: string; usageCreditsEnabled: false };
+  billing: { mode: 'existing_subscription_only' | 'selected_native_account'; evidence: string; evidenceSha256: string; observedAt: string; usageCreditsEnabled: false };
   scopeSource: string; timeoutMs: number; executionKind?: 'native_capture' | 'fixture';
 };
 export type RepairPlan = RepairConfig & {
