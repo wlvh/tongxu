@@ -621,6 +621,27 @@ async function endedInitialAndPrimaryExchange(request:ReviewRequest,resume:Ended
   }catch{return null;}
 }
 type PeerExchangeContinuation=NonNullable<Awaited<ReturnType<typeof endedInitialAndPrimaryExchange>>>;
+async function peerExchangeAttempt(original:PeerExchangeContinuation,request:ReviewRequest){
+  const base=originalReviewResume(original.root,original.reason);
+  let resume=original;
+  for(let number=1;;number++){
+    const directory=number===1?base:base+'-retry-'+number;
+    if(!await exists(directory))return {directory,resume,recorded:false};
+    try{
+      const attempt=await reviewAttempt(directory);
+      const originals=issueReviewOriginalFiles(directory,request,['previous.json','review-diagnostic.json']);
+      const ended=JSON.parse((await read(directory,'review-diagnostic.json')).toString());
+      if(!attempt||attempt.path!==directory||attempt.request.toString()!==canonical(request)||
+         (await read(directory,'previous.json')).toString()!==resumeLink(resume)||
+         canonical(ended)!==canonical({requestSha256:hash(attempt.request),reason:'github_connection_unavailable'}))
+        return {directory,resume,recorded:true};
+      const proof=attempt.proveUnstarted(),previous=resume;
+      const assertCurrent=()=>{previous.assertCurrent();proof.assertCurrent();assertReviewCaptureFiles(directory,originals);};
+      assertCurrent();
+      resume={...previous,sha256:hash(canonical([previous.sha256,proof.sha256,originals])),assertCurrent};
+    }catch{return {directory,resume,recorded:true};}
+  }
+}
 async function readContinuedPeerExchange(directory:string,request:ReviewRequest,resume:PeerExchangeContinuation,
   bindApproval?: (approval:IssueReviewApproval)=>void,includeReworkFindings=false){
   const original=await read(directory,'request.json'),controller=JSON.parse((await read(directory,'review-controller.json')).toString());
@@ -713,9 +734,9 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
             if(next?.state==='pending_or_unknown'&&next.reason==='invalid_result_binding'){
               const exchange=await endedInitialAndPrimaryExchange(request,readResume);
               if(exchange){
-                const directory=originalReviewResume(resume.root,exchange.reason);
-                if(!await exists(directory))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_exchange_available'};
-                return await readContinuedPeerExchange(directory,request,exchange,bindApproval,includeReworkFindings);
+                const attempt=await peerExchangeAttempt(exchange,request);
+                if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_exchange_available'};
+                return await readContinuedPeerExchange(attempt.directory,request,attempt.resume,bindApproval,includeReworkFindings);
               }
             }
             return next??resumed;
@@ -943,15 +964,15 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
             if(partial?.reason==='invalid_result_binding'){
               const exchange=await endedInitialAndPrimaryExchange(request,resume);
               if(exchange){
-                const remaining=originalReviewResume(resume.root,exchange.reason);
-                if(await exists(remaining)){
-                  await readContinuedPeerExchange(remaining,request,exchange);
+                const attempt=await peerExchangeAttempt(exchange,request);
+                if(attempt.recorded){
+                  await readContinuedPeerExchange(attempt.directory,request,attempt.resume);
                   return;
                 }
-                await privateDirectory(remaining,true);
-                await writeFixed(join(remaining,'previous.json'),resumeLink(exchange));
-                await writeFixed(join(remaining,'request.json'),canonical(request));
-                return runContinuedPeerExchange(remaining,request,exchange,config,verify,admit,onPeer,dispatch,onNativeCommand);
+                await privateDirectory(attempt.directory,true);
+                await writeFixed(join(attempt.directory,'previous.json'),resumeLink(attempt.resume));
+                await writeFixed(join(attempt.directory,'request.json'),canonical(request));
+                return runContinuedPeerExchange(attempt.directory,request,attempt.resume,config,verify,admit,onPeer,dispatch,onNativeCommand);
               }
             }
             throw new Error('project_issue_review_original_unknown');
