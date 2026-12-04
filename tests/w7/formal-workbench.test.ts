@@ -3145,11 +3145,12 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final','expired-after-initial'])test(
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
  mode==='no-final'?'Antigravity with no final report closes without another input':
+ mode==='expired-after-initial'?'Antigravity and OpenAI initial reports can be closed when authority expires before exchange':
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
- const permission=mode==='non-json'||mode==='no-final'?null:mode;
+ const permission=['non-json','no-final','expired-after-initial'].includes(mode??'')?null:mode;
  const {f,peer}=await dualPrograms(t,'pass');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
@@ -3174,7 +3175,14 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
  if(mode==='non-json')peerCode=peerCode.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(rejectedReport)+'));')+
    '\nsetInterval(()=>{},1000);';
  if(mode==='no-final')peerCode=peerCode.replace('emit(chunk(outputText));','{}');
- if(mode===null)peerCode+='\nsetInterval(()=>{},1000);';
+ if(mode===null||mode==='expired-after-initial')peerCode+='\nsetInterval(()=>{},1000);';
+ if(mode==='expired-after-initial'){
+   const refresh=QueueFormalRoundHost.prototype.refresh;
+   t.mock.method(QueueFormalRoundHost.prototype,'refresh',async function(this:QueueFormalRoundHost,...args:Parameters<typeof refresh>){
+     if(args[0]?.key.endsWith('/correctness-exchange'))throw Error('owner_authorization_expired');
+     return refresh.apply(this,args);
+   });
+ }
  if(permission)peerCode=peerCode
    .replace("let session=","let waiting;let session=")
    .replace("if(!m.method)return;","if(!m.method){if(waiting&&m.id===waiting.permissionId&&m.result?.outcome?.optionId==='allow'){emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;}return;}")
@@ -3216,6 +3224,30 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(mode==='expired-after-initial'){
+  assert.equal(report.phase,'waiting');
+  assert.equal(report.detail?.reason,'owner_authorization_expired');
+  assert.equal(report.holdsTarget,true);
+  assert.deepEqual(report.stages.slice(0,2).map((stage:{returned:boolean})=>stage.returned),[true,true]);
+  assert.ok(report.stages.slice(2).every((stage:{dispatched:boolean})=>!stage.dispatched));
+  const reports=report.fullStages.slice(0,2),firstInputs=(await f.calls()).length,peerInputs=(await peer.calls()).length;
+  assert.equal(firstInputs,1);assert.equal(peerInputs,1);
+  await f.controls.drain();
+  f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+    undefined,undefined,()=>snapshot);
+  assert.equal(Reflect.get(await f.controls.report(f.entry.id,prepared.operation),'canCloseExpiredDual'),true);
+  await f.controls.begin(f.entry.id,prepared.operation);
+  const closed=await ended(f,prepared.operation);
+  assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
+  assert.equal(closed.holdsTarget,false);
+  assert.equal(closed.result.reason,'owner_authorization_expired');
+  assert.deepEqual(closed.fullStages.slice(0,2),reports);
+  assert.equal((await f.calls()).length,firstInputs);
+  assert.equal((await peer.calls()).length,peerInputs);
+  const stored=f.q.formalReviews().state(prepared.operation);
+  assert.throws(()=>f.q.formalDeliveryReview(f.item,stored.packet,'fixture'),/formal_delivery_review_required/);
+  return;
+ }
  if(mode==='non-json'||mode==='no-final'){
   const reason=mode==='non-json'?'formal_agy_response_format_invalid':'formal_agy_response_missing';
   assert.equal(report.phase,'waiting');

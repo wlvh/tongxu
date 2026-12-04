@@ -1022,10 +1022,25 @@ export class FormalReviews{
       last?.phase==='waiting'&&['owner_original_source_unavailable','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
     const canCheckInterruptedReview=canCheckInvalidAgy||canCheckUnsentNativeReview||canCheckOriginalReview&&!canCheckRefusedReview&&
       (stopped||waitingForInterruptedReview||interruptedAgyPermission);
-    return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckInvalidAgy,canCheckRefusedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    const canCloseExpiredDual=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&!!f.request.nativePeerWorkspace&&
+      formalPeerIsAgy(f.request)&&last?.phase==='waiting'&&last.detail?.reason==='owner_authorization_expired'&&
+      initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
+      peer?.stage.key===roundPrefix+'impact-initial'&&!!peer.returned&&
+      stages.every(s=>!s.dispatched||!!s.returned)&&roundInputs.every(s=>['reviewer','verifier_impact'].includes(s.stage.role));
+    return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckInvalidAgy,canCheckRefusedReview,canCloseExpiredDual,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
+  closeExpiredDual(id:string,ended:Row[],workspace:Row|null){return this.transaction(()=>{
+    const state=this.state(id);
+    if(!state.canCloseExpiredDual||!state.resourcesSettled||ended.length!==2||workspace?.lease)
+      throw new Error('formal_expired_analysis_closeout_unverified');
+    const f=this.fixed(id),result={status:'needs_evidence',candidate:f.request.candidate,reason:'owner_authorization_expired',
+      expiredDualCloseoutSha256:this.blob({ended,workspace,round:state.executionRound}),originalExecutionRetained:true,newModelInputs:0};
+    this.event('terminal',id,{result});
+    this.update(id,{...this.operation(id).result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);
+    return this.state(id);
+  });}
   replaceEndedDual(id:string,round:number,keys:string[],ended:Row[],workspace:Row|null,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.check(id,observations),state=this.state(id),prefix='round-'+round+'/';
     const stages=(state.stages as ReturnType<FormalReviews['stage']>[]).filter(s=>s.stage.key.startsWith(prefix));

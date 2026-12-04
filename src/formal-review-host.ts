@@ -84,9 +84,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   await checkRepairIndex(workspace,operation,[],current,undefined,true);
   return {workspace,lease,H:grant.H,treeSha256:grant.treeSha256};
  }
- async replaceEndedDual(){
-  await this.refresh();
-  let state=this.records().state(this.operation);
+ private async observeEndedDual(){
+  const state=this.records().state(this.operation);
   const stages=this.roundStages(state);
   if(!state.request.workflowReview||this.ownsDual()||!stages.some(s=>s.returned)||
      stages.some(s=>s.dispatched&&(!s.returned||s.stage.role==='fix')))throw new Error('formal_dual_replacement_not_verified');
@@ -122,6 +121,20 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     ended.push({directory,processSha256:hash(bytes),exitSha256:hash(exit),captureSha256:hash(capture),stdinSha256:hash(stdin),stdoutSha256:hash(stdout)});
   }
   const workspace=await this.verifyEndedReviewWorkspace();
+  return {stages,ended,workspace};
+ }
+ async closeExpiredDual(){
+  if(!this.records().state(this.operation).canCloseExpiredDual||this.ownsDual())
+   throw new Error('formal_expired_analysis_closeout_unverified');
+  const {ended,workspace}=await this.observeEndedDual();
+  if(ended.length!==2||workspace?.lease)
+   throw new Error('formal_expired_analysis_closeout_unverified');
+  return this.records().closeExpiredDual(this.operation,ended,workspace);
+ }
+ async replaceEndedDual(){
+  await this.refresh();
+  const {stages,ended,workspace}=await this.observeEndedDual();
+  let state=this.records().state(this.operation);
   if(!state.resourcesSettled){
     await this.phaseEnded('analysis',this.round);
     state=this.records().state(this.operation);

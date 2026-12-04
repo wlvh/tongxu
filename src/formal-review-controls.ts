@@ -152,13 +152,13 @@ export class FormalReviewControls{
  private public(s:Row,q?:QueueStore){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0,criteria=formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination),formalPeer=formalPeerSummary(s.request),controllerActive=this.active.has(s.operation);
   const nativeCommand=controllerActive&&!s.stopped?this.hosts.get(s.operation)?.dual.kimi?.currentCommandApproval():null;
   const materialStatus=r?.status==='pass'||r?.recordedStatus==='pass'?q?.formalReviews().reviewMaterialStatus(s.operation):undefined;
-  const nativeReviewClosed=r?.status==='needs_evidence'&&
-    ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused'].includes(s.captureGap?.reason);
+  const nativeReviewClosed=r?.status==='needs_evidence'&&(!!r.expiredDualCloseoutSha256||
+    ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused'].includes(s.captureGap?.reason));
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(formalPeerIsAgy(s.request)?{formalPeerCompany:'Google',formalPeerModel:s.request.aiSelections.verifier_impact.model}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
-   canCheckRefusedReview:!controllerActive&&!s.terminal&&(s.canCheckRefusedReview||s.captureGap?.reason==='native_model_cyber_policy_refused'),controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
+   canCloseExpiredDual:!controllerActive&&s.canCloseExpiredDual&&!this.hosts.get(s.operation)?.ownsDual(),canCheckRefusedReview:!controllerActive&&!s.terminal&&(s.canCheckRefusedReview||s.captureGap?.reason==='native_model_cyber_policy_refused'),controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
  private async verifyHistoricalWork(q:QueueStore,s:Row){
   const records=q.formalReviews(),request=s.request as FormalFrozenRequest,source=request.historicalWorkTestSource?records.state(request.historicalWorkTestSource):s;
   const original=source.stages.find((stage:Row)=>stage.stage.role==='test'&&stage.stage.key==='round-'+request.round+'/test-1');
@@ -1142,7 +1142,7 @@ export class FormalReviewControls{
   try{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
-   const settling=state.canCheckEndedFix||state.canCheckInterruptedReview||state.canCheckRefusedReview||
+   const settling=state.canCheckEndedFix||state.canCloseExpiredDual||state.canCheckInterruptedReview||state.canCheckRefusedReview||
      !state.terminal&&['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused'].includes(state.captureGap?.reason);
    if((state.terminal||state.stopped||state.detail?.reason==='native_model_cyber_policy_refused')&&!settling)return this.public(state,q);
    if(!settling)admit?.(state.request);
@@ -1346,6 +1346,8 @@ export class FormalReviewControls{
     const state=q.formalReviews().state(operation);
     if(state.canCheckEndedFix)
      return await this.makeHost(q,operation,state,entry,source).settleEndedFix();
+    if(state.canCloseExpiredDual&&!this.hosts.get(operation)?.ownsDual())
+     return await this.makeHost(q,operation,state,entry,source).closeExpiredDual();
     if((state.canCheckInterruptedReview||state.canCheckRefusedReview)&&!this.hosts.get(operation)?.ownsDual()){
      try{return await this.makeHost(q,operation,state,entry,source).settleEndedNativeReview();}
      catch(error){throw new Error(state.canCheckRefusedReview?'formal_original_refused_review_unverified':
@@ -1382,7 +1384,7 @@ export class FormalReviewControls{
    const invalid=state.canCheckInvalidAgy||['formal_agy_response_format_invalid','formal_agy_response_missing'].includes(state.captureGap?.reason);
    const missing=['external_cli_final_missing','formal_agy_response_missing'].includes(state.detail?.reason)||
      state.captureGap?.reason==='formal_agy_response_missing';
-   const displayed=refused?'native_model_cyber_policy_refused':invalid?(missing?'formal_agy_response_missing':'formal_agy_response_format_invalid'):reason;
+   const displayed=state.canCloseExpiredDual?'owner_authorization_expired':refused?'native_model_cyber_policy_refused':invalid?(missing?'formal_agy_response_missing':'formal_agy_response_format_invalid'):reason;
    records.progress(operation,'waiting',{reason:displayed,
     ...(displayed!==reason?{closeoutReason:reason}:{}),
     originalExecutionRetained:true,...(state.request.peerMode?{formalPeer:formalPeerSummary(state.request)}:{})});
