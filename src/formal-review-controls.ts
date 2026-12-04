@@ -816,6 +816,7 @@ export class FormalReviewControls{
               testPlanSha256:fix.reviewFixRecord.supplementVerification.plan.project.testPlanSha256}};
       }catch{/* Local composition needs the current, proved formal handoff. */}
       return {owned,formalRepair:true,ready:false,successful:!!coveringCandidate,issue:entry.issue.number,H1:s.request.candidate.H,
+        ...(currentRepair?{repairedH:currentRepair.repairedH}:changedBase?{repairedH:fix.H1 as string}:{}),
         endedRepair,changedBase:changedBase||!!currentRepair,reason:endedProblem??(verificationMissing?'formal_repair_supplement_evidence_missing':coveringCandidate?null:revision?
           (s.detail?.reason==='formal_fixed_supplement_tests_failed'?s.detail.reason:'formal_repair_supplement_coverage_pending'):
           delivered?'formal_repair_supplement_requires_adoption':'formal_repair_supplement_delivery_pending'),

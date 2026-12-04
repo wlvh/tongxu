@@ -136,6 +136,8 @@ async function publishedH2Handoff(t:test.TestContext,revoke:boolean){
  const original=await read(),handoff=original?.endedRepair;
  assert.ok(checkedCriteria>0);
  assert.equal(handoff?.H,candidate.H);
+ assert.ok(original&&'repairedH' in original);
+ assert.equal(original.repairedH,candidate.H);
  const emergency={...reviewed,operation:'emergency-H2',request:{...reviewed.request,peerMode:'codex-impact'}};
  history[2]=emergency;
  try{
