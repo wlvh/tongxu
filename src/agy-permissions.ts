@@ -81,6 +81,22 @@ export function agyClosedSession(sent:any[],received:any[],sessionId:string){
   canonical(received.at(-1))===canonical({jsonrpc:'2.0',id:close.id,result:{}});
 }
 
+/** A complete prompt response can precede a timed-out close. Recovery
+ * callers separately verify the capture and that the process group ended. */
+export function agyClosedPromptTerminal(sent:any[],received:any[],sessionId:string,promptId:number,
+                                       exit:{code:number|null;signal:string|null}){
+ const close=sent.at(-1);
+ if(close?.jsonrpc!=='2.0'||close.method!=='session/close'||!Number.isSafeInteger(close.id)||
+    !Number.isSafeInteger(promptId)||close.id<=promptId||canonical(close.params)!==canonical({sessionId}))return null;
+ const acknowledged=agyClosedSession(sent,received,sessionId);
+ const terminated=exit.code===null&&['SIGTERM','SIGKILL'].includes(exit.signal??'');
+ if(!acknowledged&&(!terminated||received.some(row=>!row.method&&row.id===close.id)))return null;
+ const index=received.length-(acknowledged?2:1),frame=received[index];
+ if(frame?.jsonrpc!=='2.0'||frame.method||frame.id!==promptId||!frame.result||Object.hasOwn(frame,'error')||
+    received.some((row,at)=>at!==index&&!row.method&&row.id===promptId))return null;
+ return {index,frame};
+}
+
 export function agyClosedPendingPrompt(close:any,prompt:any,suffix:any[],sessionId:string){
  if(close?.method!=='session/close'||!Number.isSafeInteger(close.id)||close.id===prompt?.id||
     canonical(close.params)!==canonical({sessionId})||!Number.isSafeInteger(prompt?.id))return false;

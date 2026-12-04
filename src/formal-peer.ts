@@ -8,7 +8,7 @@ import {hash} from './snapshot.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,processState,regular} from './repair-workspace.js';
 import {codexTurnCaptureFiles,nativeCaptureFileLimit,nativeProjectTurnCaptureFiles,nativeTurnCaptureLimit,readRepairSession} from './repair-native.js';
 import {acpOptions,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier,readAgyRefusalText} from './additional-cli.js';
-import {agyClosedSession,verifyAgyPermissionReplies} from './agy-permissions.js';
+import {agyClosedPromptTerminal,verifyAgyPermissionReplies} from './agy-permissions.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {codexSubscriptionProvider} from './live-codex.js';
 import type {FormalStage,FormalReviews} from './formal-review-store.js';
@@ -69,7 +69,8 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const turn=sent.findLast(row=>row.method==='session/prompt');
   const boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===turn?.id);
   const boundary=boundaries[0],text=turn?.params?.prompt?.[0]?.text;
-  if(closed&&!agyClosedSession(sent,received,native.sessionId))fail();
+  const closedTerminal=closed?agyClosedPromptTerminal(sent,received,native.sessionId,turn?.id,read('exit.json')):null;
+  if(closed&&(!closedTerminal||!ownedProcessGroupEnded(read('process.json').pid)))fail();
   if(request.agyLocalEvidence){
     const ref=JSON.parse(text).taskAndEvidence?.originalInput,material=originals['agy-review-input.json'];
     if(!material||ref?.path!==join(stage.directory,'agy-review-input.json')||ref.bytes!==material.length||ref.sha256!==hash(material))
@@ -105,7 +106,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const framesForTurn=received.slice(start,end+1);
   const observed=closed&&refused?readAgyRefusalText(framesForTurn,native.sessionId,terminal.result,selected):
     parseAcpPrompt(framesForTurn,native.sessionId,terminal.result,selected,true,true,closed);
-  if(start!==boundary.stdoutEvents||start>end||closed&&end!==received.length-2||effective.some(row=>{
+  if(start!==boundary.stdoutEvents||start>end||closed&&end!==closedTerminal?.index||effective.some(row=>{
     const model=acpOptions(row.params.update.configOptions,'model');
     return row.params.sessionId!==native.sessionId||model&&model.currentValue!==selected.model;
   })||observed!==finalText)fail();

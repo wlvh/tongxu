@@ -36,7 +36,7 @@ import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
 import {ExtraCliSession,hasAdditionalRouteOverride,kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
-import {agyClosedPendingPrompt,agyCommandPermission,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
+import {agyClosedPendingPrompt,agyClosedPromptTerminal,agyCommandPermission,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
 import {openNativeClaudeProject,readNativeClaudeProject} from '../../src/live-claude-project.js';
@@ -1018,6 +1018,24 @@ test('Antigravity permission timeouts are tied to the exact original command and
  assert.equal(agyPermissionTimedOut({...terminal,rawOutput:'Command exited with status 1'},command),false);
  assert.equal(agyPermissionTimedOut({...terminal,content:[]},command),false);
  assert.equal(agyPermissionTimedOut({...terminal,status:'completed'},command),false);
+});
+test('Antigravity closeout needs the unique terminal prompt before a clean close or host termination',()=>{
+ const sessionId='reported-session',jsonrpc='2.0';
+ const prompt={jsonrpc,id:5,method:'session/prompt',params:{sessionId}};
+ const close={jsonrpc,id:6,method:'session/close',params:{sessionId}};
+ const final={jsonrpc,id:5,result:{stopReason:'end_turn'}};
+ const ack={jsonrpc,id:6,result:{}};
+ const clean={code:0,signal:null},terminated={code:null,signal:'SIGTERM'};
+ const sent=[prompt,close],terminal={index:0,frame:final};
+ assert.deepEqual(agyClosedPromptTerminal(sent,[final,ack],sessionId,5,clean),terminal);
+ assert.deepEqual(agyClosedPromptTerminal(sent,[final],sessionId,5,terminated),terminal);
+ assert.equal(agyClosedPromptTerminal(sent,[final],sessionId,5,clean),null);
+ assert.equal(agyClosedPromptTerminal(sent,[final],sessionId,4,terminated),null);
+ assert.equal(agyClosedPromptTerminal([prompt],[final],sessionId,5,terminated),null);
+ for(const responses of [[final,final],[final,{jsonrpc,method:'session/update'}],
+   [final,{jsonrpc,id:6,error:{code:-32603}}]]) {
+   assert.equal(agyClosedPromptTerminal(sent,responses,sessionId,5,terminated),null);
+ }
 });
 test('an expired Antigravity permission has a retained outcome without an invented approval reply',()=>{
  const sessionId='real-seat',toolCallId='read-status',command='git status --short';

@@ -11,7 +11,7 @@ import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
 import {capturedExternalExecutable,selectExternalExecutable,type ExternalExecutable} from './external-executable.js';
 import {codexCyberPolicyRefusal} from './repair-native.js';
-import {agyClosedPendingPrompt,agyClosedSession,agyCommandPermission,agyPermissionTimedOut,agyPermissionTranscript} from './agy-permissions.js';
+import {agyClosedPendingPrompt,agyClosedPromptTerminal,agyClosedSession,agyCommandPermission,agyPermissionTimedOut,agyPermissionTranscript} from './agy-permissions.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 
 type Lane=FormalCaptureGap['lanes'][number];
@@ -259,10 +259,10 @@ export function readClosedAgyReplyWithoutJudgment(request:PeerRequest,stage:Form
   const prompt=sent.filter(row=>row.method==='session/prompt');
   const session=read('session.json'),process=read('process.json'),selected=request.aiSelections?.verifier_impact;
   const boundaries=rpcFrames(originals['prompt-boundaries.ndjson']!.toString()),boundary=boundaries.at(-1),lastPrompt=prompt.at(-1);
-  const terminal=received.at(-2);
+  const terminal=agyClosedPromptTerminal(sent,received,session.sessionId,lastPrompt?.id,read('exit.json'));
   if(stage.role!=='verifier_impact'||selected?.tool!=='agy'||!ownedProcessGroupEnded(process.pid)||
      prompt.length<1||!late&&prompt.length!==1||boundaries.length!==prompt.length||!Number.isSafeInteger(boundary?.stdoutEvents)||
-     boundary.stdoutEvents<0||terminal?.id!==lastPrompt?.id||terminal?.method)
+     boundary.stdoutEvents<0||!terminal)
     throw interruptedUnverified();
   const inputs=prompt.map(row=>hash(row.params?.prompt?.[0]?.text??''));
   if(earlier.length&&canonical(inputs)!==canonical([...earlier.map(({stage})=>stage.inputSha256),stage.inputSha256]))
@@ -273,9 +273,9 @@ export function readClosedAgyReplyWithoutJudgment(request:PeerRequest,stage:Form
     const {content,...ref}=readReviewAttachment(stage.directory);
     originals[agyInputAttachment]=content;attachment=ref;
   }
-  const refused=terminal.result?.stopReason==='refusal',events=received.slice(boundary.stdoutEvents,-1);
-  const final=refused?readAgyRefusalText(events,session.sessionId,terminal.result,selected):
-    parseAcpPrompt(events,session.sessionId,terminal.result,selected,true,true,true);
+  const reply=terminal.frame.result,refused=reply.stopReason==='refusal',events=received.slice(boundary.stdoutEvents,terminal.index+1);
+  const final=refused?readAgyRefusalText(events,session.sessionId,reply,selected):
+    parseAcpPrompt(events,session.sessionId,reply,selected,true,true,true);
   const native={company:'Google',tool:'agy',sessionId:session.sessionId,requestId:lastPrompt.id,
     model:selected.model,effort:selected.effort,promptBoundaryVerified:true,
     billingRoute:'google_ai_subscription',subscriptionTier:personalAntigravityTier(session)};
