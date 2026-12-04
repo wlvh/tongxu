@@ -3180,14 +3180,15 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final','refusal','expired-after-initial'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final','refusal','expired-after-initial','unsent-peer'])test(
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
  mode==='no-final'?'Antigravity with no final report closes without another input':
  mode==='refusal'?'Antigravity preserves an explicit refusal and releases the target without another input':
  mode==='expired-after-initial'?'Antigravity and OpenAI initial reports can be closed when authority expires before exchange':
+ mode==='unsent-peer'?'Antigravity second seat interrupted before dispatch releases its target through the original entry':
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
- const permission=['non-json','no-final','refusal','expired-after-initial'].includes(mode??'')?null:mode;
- const {f,peer}=await dualPrograms(t,'pass');
+ const permission=['non-json','no-final','refusal','expired-after-initial','unsent-peer'].includes(mode??'')?null:mode;
+ const {f,peer}=await dualPrograms(t,'pass',mode==='unsent-peer'?unusedDockerFixture:undefined);
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
  if(permission==='owner-waits'){
@@ -3219,6 +3220,29 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
    const refresh=QueueFormalRoundHost.prototype.refresh;
    t.mock.method(QueueFormalRoundHost.prototype,'refresh',async function(this:QueueFormalRoundHost,...args:Parameters<typeof refresh>){
      if(args[0]?.key.endsWith('/correctness-exchange'))throw Error('owner_authorization_expired');
+     return refresh.apply(this,args);
+   });
+ }
+ if(mode==='unsent-peer'){
+   const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],
+     targets:[],actions:['implement','test'],paths:[],projectFiles:true,resourceRefs:[],
+     expiresAt:new Date(Date.now()+3600000).toISOString()});
+   const catalog=JSON.parse(await readFile(f.catalog,'utf8')),entry=catalog.entries[0];
+   entry.repair.allowedPaths=[];
+   entry.authorization.implement=grant.sha;
+   entry.authorization.test=grant.sha;
+   await writeFile(f.catalog,canonical(catalog));
+   const executable=f.n.config.codexExecutable;
+   const code=await readFile(executable,'utf8');
+   await writeFile(executable,code.replace('context.candidate??=context.material.candidate;',
+     'context=context.taskAndEvidence??context;context.candidate??=context.material.candidate;'));
+   const register=FormalReviews.prototype.register,refresh=QueueFormalRoundHost.prototype.refresh;
+   t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
+     args[2]={...args[2],nativePrimaryWorkspace:{},project:{...args[2].project,nativeWorkingTree:true}};
+     return register.apply(this,args);
+   });
+   t.mock.method(QueueFormalRoundHost.prototype,'refresh',async function(this:QueueFormalRoundHost,...args:Parameters<typeof refresh>){
+     if(args[0]?.key.endsWith('/impact-initial'))throw Error('source_tick_controller_active');
      return refresh.apply(this,args);
    });
  }
@@ -3263,6 +3287,32 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(mode==='unsent-peer'){
+   assert.equal(report.phase,'waiting');
+   assert.equal(report.detail?.reason,'source_tick_controller_active');
+   assert.equal(report.holdsTarget,true);
+   assert.deepEqual(report.stages.map((stage:{dispatched:boolean,returned:boolean})=>
+     [stage.dispatched,stage.returned]),[[true,true],[false,false]]);
+   assert.equal((await f.calls()).length,1);
+   assert.equal((await peer.calls()).length,0);
+   await f.controls.drain();
+   f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+     undefined,undefined,()=>snapshot);
+   assert.equal((await f.controls.report(f.entry.id,prepared.operation)).canCloseUnsentPeer,true);
+   await f.controls.begin(f.entry.id,prepared.operation);
+   const closed=await ended(f,prepared.operation);
+   assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
+   assert.equal(closed.result.reason,'formal_second_seat_input_unsent');
+   assert.equal(closed.holdsTarget,false);
+   assert.equal(closed.resourcesSettled,true);
+   assert.equal(closed.result.newModelInputs,0);
+   assert.deepEqual(closed.fullStages,report.fullStages);
+   assert.equal((await f.calls()).length,1);
+   assert.equal((await peer.calls()).length,0);
+   const stored=f.q.formalReviews().state(prepared.operation);
+   assert.throws(()=>f.q.formalDeliveryReview(f.item,stored.packet,'fixture'),/formal_delivery_review_required/);
+   return;
+ }
  if(mode==='refusal'){
   assert.equal(report.phase,'waiting');
   assert.equal(report.detail?.reason,'native_model_refused');

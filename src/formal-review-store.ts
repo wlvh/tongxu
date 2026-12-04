@@ -1029,16 +1029,26 @@ export class FormalReviews{
       initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
       peer?.stage.key===roundPrefix+'impact-initial'&&!!peer.returned&&
       stages.every(s=>!s.dispatched||!!s.returned)&&roundInputs.every(s=>['reviewer','verifier_impact'].includes(s.stage.role));
-    return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    const canCloseUnsentPeer=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&
+      formalPeerIsAgy(f.request)&&last?.phase==='waiting'&&last.detail?.reason==='source_tick_controller_active'&&
+      roundStages.length===2&&initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
+      peer?.stage.key===roundPrefix+'impact-initial'&&!peer.dispatched&&!peer.returned&&
+      !lstatSync(peer.stage.directory,{throwIfNoEntry:false})&&stages.every(s=>!s.dispatched||!!s.returned);
+    return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
-  closeExpiredDual(id:string,ended:Row[],workspace:Row|null){return this.transaction(()=>{
+  closeEndedInitialReview(id:string,ended:Row[],workspace:Row|null){return this.transaction(()=>{
     const state=this.state(id);
-    if(!state.canCloseExpiredDual||!state.resourcesSettled||ended.length!==2||workspace?.lease)
+    const unsent=state.canCloseUnsentPeer;
+    if((!unsent&&!state.canCloseExpiredDual)||!state.resourcesSettled||ended.length!==(unsent?1:2)||
+       workspace?.lease||unsent&&!workspace)
       throw new Error('formal_expired_analysis_closeout_unverified');
-    const f=this.fixed(id),result={status:'needs_evidence',candidate:f.request.candidate,reason:'owner_authorization_expired',
-      expiredDualCloseoutSha256:this.blob({ended,workspace,round:state.executionRound}),originalExecutionRetained:true,newModelInputs:0};
+    const f=this.fixed(id),proofSha256=this.blob({ended,workspace,round:state.executionRound});
+    const result={status:'needs_evidence',candidate:f.request.candidate,
+      ...(unsent?{reason:'formal_second_seat_input_unsent',unsentPeerCloseoutSha256:proofSha256}:
+        {reason:'owner_authorization_expired',expiredDualCloseoutSha256:proofSha256}),
+      originalExecutionRetained:true,newModelInputs:0};
     this.event('terminal',id,{result});
     this.update(id,{...this.operation(id).result.formalReview,phase:result.status,controllerReturned:true,resultSha256:this.blob(result)},true);
     return this.state(id);

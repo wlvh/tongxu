@@ -123,13 +123,14 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const workspace=await this.verifyEndedReviewWorkspace();
   return {stages,ended,workspace};
  }
- async closeExpiredDual(){
-  if(!this.records().state(this.operation).canCloseExpiredDual||this.ownsDual())
+ async closeEndedInitialReview(){
+  const state=this.records().state(this.operation);
+  if((!state.canCloseExpiredDual&&!state.canCloseUnsentPeer)||this.ownsDual())
    throw new Error('formal_expired_analysis_closeout_unverified');
   const {ended,workspace}=await this.observeEndedDual();
-  if(ended.length!==2||workspace?.lease)
+  if(ended.length!==(state.canCloseUnsentPeer?1:2)||workspace?.lease||state.canCloseUnsentPeer&&!workspace)
    throw new Error('formal_expired_analysis_closeout_unverified');
-  return this.records().closeExpiredDual(this.operation,ended,workspace);
+  return this.records().closeEndedInitialReview(this.operation,ended,workspace);
  }
  async replaceEndedDual(){
   await this.refresh();
