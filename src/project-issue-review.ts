@@ -67,12 +67,14 @@ const reviewSystem=(request:ReviewRequest,seat:'correctness'|'minimality')=>
 const reviewWireInput=(request:ReviewRequest,seat:'correctness'|'minimality',input:string)=>
   request.nativeReview?nativeProjectInput(reviewSystem(request,seat),input):input;
 const peerInputName=(turn:number)=>'review-input-'+turn+'.json';
-type ResumeIssueReviewReason='declined_command'|'read_permission';
+type ResumeIssueReviewReason='declined_command'|'read_permission'|'peer_exchange';
 function agyReviewWireInput(request:ReviewRequest,directory:string,turn:number,input:string,resumed?:ResumeIssueReviewReason){
   const data=JSON.parse(input);
   const continuation=resumed&&turn===1?(resumed==='declined_command'?
     'Continue the original independent review. The last turn ended without a report after a command permission was declined. Keep that decision in effect and do not retry the declined command. Read the supplied attachment directly in sections. No new file or scratch copy is needed. ':
-    'Continue the original independent review. The prior connection ended before it could answer the request to read the supplied attachment. No report or file read was recorded for that request. Use the current attachment and its native file-read approval. Keep the earlier declined command out of this review. '):'';
+    resumed==='read_permission'?
+    'Continue the original independent review. The prior connection ended before it could answer the request to read the supplied attachment. No report or file read was recorded for that request. Use the current attachment and its native file-read approval. Keep the earlier declined command out of this review. ':
+    'Complete the original exchange. Your initial report has been retained. Read the other seat’s complete original report from the attachment and return your exchanged decision for the same requirements. '):'';
   return canonical({
     expectedResponse:{instruction:'Return exactly one JSON object matching this schema. Put the complete report in its report field.',
       candidateH:request.material.head,reviewedInputSha256:data.reviewedInputSha256,schema:data.responseShape},
@@ -475,7 +477,8 @@ function attachmentCorrection(directory:string){
   return join(directory,'attachment-correction');
 }
 function originalReviewResume(directory:string,reason:ResumeIssueReviewReason='declined_command'){
-  return join(directory,reason==='read_permission'?'original-session-resume-read':'original-session-resume');
+  return join(directory,reason==='declined_command'?'original-session-resume':
+    reason==='read_permission'?'original-session-resume-read':'original-session-peer-exchange');
 }
 async function endedDeclinedPeerReview(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,request:ReviewRequest){
   if(request.peer.tool!=='agy'||!request.agyLocalEvidence||!request.nativeReview||request.material.integration||request.material.orderedComposition)
@@ -554,6 +557,63 @@ async function endedUnsupportedReviewRead(request:ReviewRequest,original:EndedDe
     return {...original,reason:'read_permission',sha256:hash(canonical([original.sha256,files])),assertCurrent};
   }catch{return null;}
 }
+async function endedInitialAndPrimaryExchange(request:ReviewRequest,resume:EndedDeclinedPeerReview){
+  const directory=originalReviewResume(resume.root,resume.reason),correctness=join(directory,'correctness');
+  try{
+    if(resume.reason!=='read_permission'||(await read(directory,'previous.json')).toString()!==resumeLink(resume))return null;
+    const files=issueReviewOriginalFiles(directory,request,[
+      'previous.json','correctness/implementation-resume.json','correctness/native-boundary-failure.json',
+      'review-controller.json','review-controller-ended.json','correctness-launch-intent.json','minimality-launch-intent.json'
+    ]);
+    const controller=JSON.parse((await read(directory,'review-controller.json')).toString());
+    if(!Number.isSafeInteger(controller.pid)||canonical(controller)!==canonical({requestSha256:hash(canonical(request)),pid:controller.pid})||
+       (await read(directory,'review-controller-ended.json')).toString()!==canonical(controller))return null;
+    const [gpt,agy]=await Promise.all([readRepairSession(correctness,false,true),
+      peerCapture(join(directory,'minimality'),request,1,false,false,resume)]);
+    const material=request.material,candidate=subject(material),inputs=JSON.parse((await read(correctness,'inputs.json')).toString());
+    const workspace=await requireNativeReviewCheckout(resume.root,request,'correctness');
+    if(gpt.binding.run!==resume.root||gpt.binding.workspace!==workspace||gpt.binding.role!=='reviewer'||
+       gpt.binding.sessionId!==resume.correctnessSession||gpt.binding.inputManifestSha256!==hash(canonical(request))||
+       canonical(gpt.binding.candidate)!==canonical(candidate)||gpt.turns.length!==1||!gpt.turns[0]?.final||
+       agy.sessionId!==resume.peerSession||agy.turns.length!==1||
+       agy.turns[0]?.input!==reviewWireInput(request,'minimality',envelope(request,null)))return null;
+    const peerInitial=parse(agy.turns[0].final,material);
+    if(canonical(inputs)!==canonical([{input:reviewWireInput(request,'correctness',envelope(request,peerInitial)),
+       subjectCandidate:candidate,schema:formalReviewSchema}]))return null;
+    const primaryExchange=parse(gpt.turns[0].final.text,material);
+    const assertCurrent=()=>{resume.assertCurrent();assertReviewCaptureFiles(directory,files);};
+    assertCurrent();
+    return {...resume,reason:'peer_exchange' as const,sha256:hash(canonical([resume.sha256,files])),assertCurrent,peerInitial,primaryExchange};
+  }catch{return null;}
+}
+type PeerExchangeContinuation=NonNullable<Awaited<ReturnType<typeof endedInitialAndPrimaryExchange>>>;
+async function readContinuedPeerExchange(directory:string,request:ReviewRequest,resume:PeerExchangeContinuation,
+  bindApproval?: (approval:IssueReviewApproval)=>void,includeReworkFindings=false){
+  const original=await read(directory,'request.json'),controller=JSON.parse((await read(directory,'review-controller.json')).toString());
+  if(original.toString()!==canonical(request)||(await read(directory,'previous.json')).toString()!==resumeLink(resume)||
+     !Number.isSafeInteger(controller.pid)||canonical(controller)!==canonical({requestSha256:hash(original),pid:controller.pid})||
+     (await read(directory,'review-controller-ended.json')).toString()!==canonical(controller))
+    throw new Error('project_issue_review_binding_changed');
+  const files=issueReviewOriginalFiles(directory,request,['previous.json','review-controller.json','review-controller-ended.json','minimality-launch-intent.json']);
+  const peer=await peerCapture(join(directory,'minimality'),request,1,false,false,resume);
+  const material=request.material;
+  if(peer.sessionId!==resume.peerSession||peer.turns.length!==1||
+     peer.turns[0]?.input!==reviewWireInput(request,'minimality',envelope(request,resume.correctness)))
+    throw new Error('project_issue_review_exchange_changed');
+  const second=parse(peer.turns[0].final,material),first=resume.primaryExchange;
+  const unresolvedFindings=[...reviewBlockers([resume.correctness]).map(f=>({...f,id:'correctness:'+f.id})),
+    ...reviewBlockers([resume.peerInitial]).map(f=>({...f,id:'minimality:'+f.id}))];
+  const passed=first.verdict==='PASS'&&second.verdict==='PASS',approved=passed&&!unresolvedFindings.length;
+  const assertCurrent=()=>{resume.assertCurrent();assertReviewCaptureFiles(directory,files);};
+  assertCurrent();
+  if(approved)bindApproval?.({sha256:hash(canonical([resume.sha256,files])),assertCurrent});
+  return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,
+    approved,executionKind:request.executionKind,
+    ...(unresolvedFindings.length&&(passed||includeReworkFindings)?{unresolvedFindings}:{}),
+    ...(unresolvedFindings.length&&passed?{recordedApproved:true as const,reason:'project_review_unresolved_original_findings' as const}:{}),
+    correctness:{sessionId:resume.correctnessSession,initial:resume.correctness,exchanged:first},
+    minimality:{sessionId:resume.peerSession,initial:resume.peerInitial,exchanged:second,company:'Google' as const,model:request.peer.model}};
+}
 function isAttachmentCorrection(request:ReviewRequest,corrected:ReviewRequest){
   const {nativeReview,...fixed}=corrected;
   const {nativeReview:original,...previous}=request;
@@ -607,7 +667,16 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
           if(readResume){
             const readDirectory=originalReviewResume(resume.root,readResume.reason);
             if(!await exists(readDirectory))return {...result,state:'ready_to_retry',reason:'project_issue_review_read_resume_available'};
-            return await readReviewAttempt(readDirectory,material,bindApproval,expectedKind,includeReworkFindings,readResume)??resumed;
+            const next=await readReviewAttempt(readDirectory,material,bindApproval,expectedKind,includeReworkFindings,readResume);
+            if(next?.state==='pending_or_unknown'&&next.reason==='invalid_result_binding'){
+              const exchange=await endedInitialAndPrimaryExchange(request,readResume);
+              if(exchange){
+                const directory=originalReviewResume(resume.root,exchange.reason);
+                if(!await exists(directory))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_exchange_available'};
+                return await readContinuedPeerExchange(directory,request,exchange,bindApproval,includeReworkFindings);
+              }
+            }
+            return next??resumed;
           }
         }
         return resumed??result;
@@ -813,7 +882,22 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
             directory=originalReviewResume(resume.root,resume.reason);
           }
           if(await exists(directory)){
-            if((await readReviewAttempt(directory,material,undefined,undefined,false,resume))?.state==='returned')return;
+            const partial=await readReviewAttempt(directory,material,undefined,undefined,false,resume);
+            if(partial?.state==='returned')return;
+            if(partial?.reason==='invalid_result_binding'){
+              const exchange=await endedInitialAndPrimaryExchange(request,resume);
+              if(exchange){
+                const remaining=originalReviewResume(resume.root,exchange.reason);
+                if(await exists(remaining)){
+                  await readContinuedPeerExchange(remaining,request,exchange);
+                  return;
+                }
+                await privateDirectory(remaining,true);
+                await writeFixed(join(remaining,'previous.json'),resumeLink(exchange));
+                await writeFixed(join(remaining,'request.json'),canonical(request));
+                return runContinuedPeerExchange(remaining,request,exchange,config,verify,admit,onPeer,dispatch,onNativeCommand);
+              }
+            }
             throw new Error('project_issue_review_original_unknown');
           }
           await privateDirectory(directory,true);
@@ -845,6 +929,39 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
     await writeFixed(join(attempt,'request.json'),canonical(request));
     await runReviewAttempt(attempt,request,config,verify,admit,onSession,onPeer,dispatch,onNativeCommand);
   });
+}
+
+async function runContinuedPeerExchange(directory:string,request:ReviewRequest,resume:PeerExchangeContinuation,config:RepairConfig,
+  verify:()=>Promise<void>,admit:()=>void,onPeer:(stop:()=>Promise<void>)=>void,dispatch?:ReviewDispatchGate,
+  onNativeCommand?:(control:IssueReviewCommandControl)=>void){
+  const controller=registerReviewController(directory,hash(canonical(request))),workspace=nativeCheckout(resume.root,'minimality');
+  const current=async()=>{resume.assertCurrent();await verify();await requireNativeReviewCheckout(resume.root,request,'minimality');};
+  let peer:ExtraCliSession|undefined;
+  try{
+    await current();
+    const capture=join(directory,'minimality');
+    peer=await ExtraCliSession.open('agy',request.peer.executable,capture,reviewSystem(request,'minimality'),
+      request.executionKind==='fixture',false,()=>{admit();controller.launch('minimality');},workspace,!!onNativeCommand,resume.peerSession);
+    const opened=peer;
+    onPeer(()=>opened.close());
+    await opened.select({model:request.peer.model,effort:request.peer.effort});
+    onNativeCommand?.({current:()=>opened.currentCommandApproval(),decide:async(sha256,decision)=>{
+      await current();admit();opened.respondToAgyCommand(sha256,decision);
+    }});
+    const input=envelope(request,resume.correctness);
+    await writeFixed(join(capture,peerInputName(1)),input);
+    const reply=await opened.prompt(agyReviewWireInput(request,capture,1,input,resume.reason),config.timeoutMs,admit,current,
+      dispatch?effect=>dispatch('impact',effect):undefined,admit);
+    parse(reply.final,request.material);
+  }catch(error){
+    const reason=error instanceof Error&&/^[a-z0-9_:,-]{1,160}$/.test(error.message)?error.message:'project_issue_review_capture_unknown';
+    await writeFixed(join(directory,'review-diagnostic.json'),canonical({requestSha256:hash(canonical(request)),reason}));
+    throw error;
+  }finally{
+    await peer?.close();
+    controller.close();
+  }
+  await readContinuedPeerExchange(directory,request,resume);
 }
 
 async function runReviewAttempt(directory:string,request:ReviewRequest,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,

@@ -239,7 +239,8 @@ export class BoundedCodexSession {
     if(o.readonlyMessage!==undefined&&(o.readonlyMessage!==true||o.gate||!o.control||!o.persistent||!o.arrangementSource||!['reviewer','verifier_fact','issue_owner','acceptance'].includes(o.role))||['issue_owner','acceptance'].includes(o.role)&&!o.readonlyMessage)throw new Error('native_message_profile_required');
     if(o.persistent!==undefined&&(typeof o.persistent!=='boolean'||o.persistent&&(!o.control||o.gate)))throw new Error('native_persistence_requires_owned_no_tool_profile');
     if(o.resumeFrom!==undefined&&(!o.persistent||resolve(o.resumeFrom)!==o.resumeFrom))throw new Error('native_resume_requires_exact_owned_source');
-    if(o.nativeProject?.resumeCompletedFrom!==undefined&&((o.role!=='implementer'&&!(o.role==='reviewer'&&o.nativeProject.formalReview))||
+    if(o.nativeProject?.resumeCompletedFrom!==undefined&&((o.role!=='implementer'&&!(o.role==='reviewer'&&o.nativeProject.formalReview&&
+      o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-review'))||
       resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
       !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
       throw new Error('native_resume_requires_exact_owned_source');
@@ -840,7 +841,7 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
      !sameOwnedThread(resumed[0]?.result?.thread,binding))
     throw new Error('native_resume_identity_changed');
 }
-export async function readRepairSession(directory: string, stoppedComposition=false) {
+export async function readRepairSession(directory: string, stoppedComposition=false, reparseReviewResume=false) {
   await checkCapture(directory);
   const read = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8'));
   const binding = await read('binding.json'), pairs = await read('reconciled-tools.json'), contract = await read('expected-requests.json'), exit = await read('exit.json');
@@ -848,7 +849,11 @@ export async function readRepairSession(directory: string, stoppedComposition=fa
   if(stopped&&(binding.role!=='reviewer'||await exists(join(directory,'completed.json'))||
     canonical(await read('native-boundary-failure.json'))!==canonical({reason:'formal_composition_review_stopped_or_unresolved',stage:'turn_rejected',turnIds:binding.turnIds})))
     throw new Error('controlled_capture_integrity_failed');
-  const receipt=stopped?null:await read('completed.json');
+  if(reparseReviewResume&&(binding.role!=='reviewer'||binding.candidate?.repository!=='local/project-issue-review'||
+    !Number.isSafeInteger(binding.nativeResumeReplyId)||await exists(join(directory,'completed.json'))||
+    canonical(await read('native-boundary-failure.json'))!==canonical({reason:'invalid_result_binding',stage:'turn_rejected',turnIds:binding.turnIds})||
+    !ownedProcessGroupEnded((await read('process.json')).pid)))throw new Error('controlled_capture_integrity_failed');
+  const receipt=stopped||reparseReviewResume?null:await read('completed.json');
   const raw = await readFile(join(directory, 'stdout.ndjson')), input = await readFile(join(directory, 'stdin.ndjson'));
   if (receipt?.toolTransportsSha256 && hash(await readFile(join(directory, 'native-tool-transports.json'))) !== receipt.toolTransportsSha256) throw new Error('controlled_tool_transport_changed');
   if (exit.code !== 0 || exit.signal != null || receipt&&(hash(raw) !== receipt.rawSha256 || hash(input) !== receipt.inputSha256 || hash(await readFile(join(directory, 'expected-requests.json'))) !== receipt.contractSha256 || hash(await readFile(join(directory, 'reconciled-tools.json'))) !== receipt.reconciledSha256 || !isDeepStrictEqual(binding, receipt.binding))) throw new Error('controlled_capture_integrity_failed');

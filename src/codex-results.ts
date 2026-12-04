@@ -41,7 +41,8 @@ export function validateBinding(x: any): ResultBinding {
   if(Object.hasOwn(x,'nativeCommandApproval')&&(x.nativeCommandApproval!==true||x.protocol!=='codex-app-server/thread-turn-v1'||
     x.role!=='implementer'||x.candidate?.repository!=='local/project-repair'))throw new Error('invalid_result_binding');
   if(Object.hasOwn(x,'nativeResumeReplyId')&&(!Number.isSafeInteger(x.nativeResumeReplyId)||x.nativeResumeReplyId<1||
-    x.role!=='implementer'||x.protocol!=='codex-app-server/thread-turn-v1'||x.candidate?.repository!=='local/project-repair'))
+    x.protocol!=='codex-app-server/thread-turn-v1'||!((x.role==='implementer'&&x.candidate?.repository==='local/project-repair')||
+      (x.role==='reviewer'&&x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-issue-review'))))
     throw new Error('invalid_result_binding');
   if (!Array.isArray(x.turnIds) || x.turnIds.length > 8+(x.formalMaterialPaging?formalMaterialPageTurns:0) || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
   const c = x.candidate;
