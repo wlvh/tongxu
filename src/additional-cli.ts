@@ -13,7 +13,7 @@ import {selectExternalExecutable,assertExternalExecutable,capturedExternalExecut
 import {regular} from './repair-workspace.js';
 import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
-import {agyCommandPermission,type AgyPermissionDecision} from './agy-permissions.js';
+import {agyCommandPermission,agyPermissionEnded,type AgyPermissionDecision} from './agy-permissions.js';
 import type {AdditionalProgram} from './ai-programs.js';
 import type {AIModel,AIModelChoice,AIProvider} from './ai-catalog.js';
 
@@ -157,10 +157,18 @@ export class ExtraCliSession{
   private legacySelectedModel:string|null=null;
   private configurationEventIndex=-1;
   private system='';
-  private agyPermissions=new Map<string,NonNullable<ReturnType<typeof agyCommandPermission>>>();
+  private agyPermissions=new Map<string,NonNullable<ReturnType<typeof agyCommandPermission>>&{offeredAt:number}>();
   private agyPermissionIds=new Set<string>();
   private agyPromptActive=false;
+  private removeEndedAgyPermissions(){
+    if(!this.agyPermissions.size)return;
+    for(const [key,request] of this.agyPermissions){
+      if(agyPermissionEnded(this.rpc.events,this.session.sessionId,request,request.offeredAt))this.agyPermissions.delete(key);
+    }
+    if(!this.agyPermissions.size)this.rpc.resumeAcpPromptTimeout();
+  }
   currentCommandApproval(){
+    this.removeEndedAgyPermissions();
     const pending=this.agyPermissions.values().next().value;
     if(!pending||!this.agyPromptActive||this.rpc.exit||this.rpc.failure||!this.nativeWorkspace)return null;
     return {sha256:pending.sha256,command:pending.command,cwd:this.nativeWorkspace,allowOnce:true};
@@ -201,7 +209,7 @@ export class ExtraCliSession{
           const id=JSON.stringify(request.id);
           if(self.agyPermissionIds.has(id))return false;
           self.agyPermissionIds.add(id);
-          self.agyPermissions.set(request.sha256,request);
+          self.agyPermissions.set(request.sha256,{...request,offeredAt:self.rpc.events.length-1});
           self.rpc.pauseAcpPromptTimeout();
           return true;
         }:undefined);
@@ -273,12 +281,13 @@ export class ExtraCliSession{
         let timer:NodeJS.Timeout|undefined,started=false;
         const stopped=new Promise<never>((_resolve,reject)=>{timer=setInterval(()=>{
           if(!started)return;
-          try{checkRunning();}catch(error){reject(error);}
+          try{this.removeEndedAgyPermissions();checkRunning();}catch(error){reject(error);}
         },250);});
         const gate=<T>(effect:()=>T)=>{const start=()=>{const value=effect();started=true;return value;};return dispatchGate?dispatchGate(start):start();};
         try{result=await Promise.race([stopped,send(gate)]);}finally{clearInterval(timer);}
       }else result=await send(dispatchGate);
     }finally{this.agyPromptActive=false;}
+    this.removeEndedAgyPermissions();
     if(this.agyPermissions.size)throw Error('agy_native_permission_binding_changed');
     this.assertCanForward();
     const terminal=this.rpc.events.findIndex((m,i)=>i>=index&&!m.method&&m.result===result);

@@ -36,7 +36,7 @@ import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
 import {kimiOriginalProviderFailure,parseAcpPrompt} from '../../src/additional-cli.js';
-import {agyClosedPendingPrompt,agyPermissionTimedOut} from '../../src/agy-permissions.js';
+import {agyClosedPendingPrompt,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
 import {openNativeClaudeProject,readNativeClaudeProject} from '../../src/live-claude-project.js';
@@ -1018,6 +1018,19 @@ test('Antigravity permission timeouts are tied to the exact original command and
  assert.equal(agyPermissionTimedOut({...terminal,rawOutput:'Command exited with status 1'},command),false);
  assert.equal(agyPermissionTimedOut({...terminal,content:[]},command),false);
  assert.equal(agyPermissionTimedOut({...terminal,status:'completed'},command),false);
+});
+test('an expired Antigravity permission has a retained outcome without an invented approval reply',()=>{
+ const sessionId='real-seat',toolCallId='read-status',command='git status --short';
+ const request={jsonrpc:'2.0',id:'ask-1',method:'session/request_permission',params:{sessionId,
+   toolCall:{toolCallId,kind:'execute',rawInput:{CommandLine:command}},
+   options:[{kind:'allow_once',optionId:'allow'},{kind:'reject_once',optionId:'reject'}]}};
+ const rawOutput=`permission check failed for command "${command}": Permission prompt for action 'command' on target '${command}' timed out waiting for user response after 60s; the user did not respond, which is not an explicit denial.`;
+ const event={method:'session/update',params:{sessionId,update:{sessionUpdate:'tool_call_update',toolCallId,status:'failed',
+   rawOutput,content:[{type:'content',content:{type:'text',text:rawOutput}}]}}};
+ verifyAgyPermissionReplies([],[request,event],sessionId);
+ assert.throws(()=>verifyAgyPermissionReplies([],[event,request],sessionId),/agy_native_permission_binding_changed/);
+ const contradictory={...event,params:{...event.params,update:{...event.params.update,status:'completed'}}};
+ assert.throws(()=>verifyAgyPermissionReplies([],[request,event,contradictory],sessionId),/agy_native_permission_binding_changed/);
 });
 test('OpenCode native login is not a subscription authorization and submits zero model inputs',async t=>{
  const f=await additionalFixture(t,'opencode'),directory=join(f.root,'native-account-check');

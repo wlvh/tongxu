@@ -40,7 +40,11 @@ export function agyPermissionTranscript(sent:any[],received:any[],sessionId:stri
 }
 
 export function verifyAgyPermissionReplies(sent:any[],received:any[],sessionId:string){
-  if(agyPermissionTranscript(sent,received,sessionId).unanswered.length)throw new Error('agy_native_permission_binding_changed');
+  const {unanswered}=agyPermissionTranscript(sent,received,sessionId);
+  if(unanswered.some(request=>{
+    const offeredAt=received.findIndex(frame=>frame.method==='session/request_permission'&&frame.id===request.id);
+    return !agyPermissionEnded(received,sessionId,request,offeredAt);
+  }))throw new Error('agy_native_permission_binding_changed');
 }
 
 /** Antigravity reports a permission timeout before invoking the command. The
@@ -52,6 +56,16 @@ export function agyPermissionTimedOut(update:any,command:string){
  return update?.kind==='execute'&&update.status==='failed'&&typeof raw==='string'&&raw.startsWith(prefix)&&
   /^timed out waiting for user response after [1-9][0-9]*s; the user did not respond, which is not an explicit denial\./.test(raw.slice(prefix.length))&&
   canonical(update.content)===canonical([{type:'content',content:{type:'text',text:raw}}]);
+}
+
+export function agyPermissionEnded(events:any[],sessionId:string,permission:{toolCallId:string;command:string},offeredAt:number){
+  if(offeredAt<0)return false;
+  const last=events.findLast((frame,index)=>{
+    const update=frame.params?.update;
+    return index>offeredAt&&frame.method==='session/update'&&frame.params?.sessionId===sessionId&&
+      ['tool_call','tool_call_update'].includes(update?.sessionUpdate)&&update.toolCallId===permission.toolCallId;
+  });
+  return last?.params.update.sessionUpdate==='tool_call_update'&&agyPermissionTimedOut({kind:'execute',...last.params.update},permission.command);
 }
 
 export function agyClosedSession(sent:any[],received:any[],sessionId:string){
