@@ -137,7 +137,9 @@ function appendSupplementReview(row,planning){
           ?'首席交换意见已从原会话读回。可连接第二席原会话完成其交换。'
           :planning.reason==='project_issue_review_peer_initial_unsent'
             ?'首席初审已保留。GitHub 连接曾中断，第二席的原请求经核实尚未发出，可从原会话继续。'
-            :'原补充保存，可沿同一条收件继续准备或审查。','small'));
+            :planning.reason==='project_issue_review_peer_format_recovery_available'
+              ?'第二席已返回原报告，格式无法解析。可从原会话补正格式并保留原件。'
+              :'原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
     if(planning.originalInputTruncation)row.append(el('p','原输入截断与原报告已保存。以下结论来自补齐材料后的审核。','small'));
     if(planning.environmentRecheck)row.append(el('p','旧报告已查回。请用原工作登记的环境补审这一版原要求。','small'));

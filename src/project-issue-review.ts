@@ -67,7 +67,7 @@ const reviewSystem=(request:ReviewRequest,seat:'correctness'|'minimality')=>
 const reviewWireInput=(request:ReviewRequest,seat:'correctness'|'minimality',input:string)=>
   request.nativeReview?nativeProjectInput(reviewSystem(request,seat),input):input;
 const peerInputName=(turn:number)=>'review-input-'+turn+'.json';
-type ResumeIssueReviewReason='declined_command'|'read_permission'|'peer_exchange'|'peer_unsent';
+type ResumeIssueReviewReason='declined_command'|'read_permission'|'peer_exchange'|'peer_unsent'|'peer_format';
 function agyReviewWireInput(request:ReviewRequest,directory:string,turn:number,input:string,resumed?:ResumeIssueReviewReason){
   const data=JSON.parse(input);
   const continuation=resumed&&turn===1?(resumed==='declined_command'?
@@ -76,6 +76,8 @@ function agyReviewWireInput(request:ReviewRequest,directory:string,turn:number,i
     'Continue the original independent review. The prior connection ended before it could answer the request to read the supplied attachment. No report or file read was recorded for that request. Use the current attachment and its native file-read approval. Keep the earlier declined command out of this review. ':
     resumed==='peer_exchange'?
     'Complete the original exchange. Your initial report has been retained. Read the other seat’s complete original report from the attachment and return your exchanged decision for the same requirements. ':
+    resumed==='peer_format'?
+    'Your original completed report has been retained. Its response could not be parsed as JSON. Return the same judgment, findings and evidence in valid JSON for this exact review. Preserve any previous uncertainty. ':
     'Run your independent initial review. The earlier connection closed before your initial review was submitted. '):'';
   return canonical({
     expectedResponse:{instruction:'Return exactly one JSON object matching this schema. Put the complete report in its report field.',
@@ -486,7 +488,8 @@ function attachmentCorrection(directory:string){
 function originalReviewResume(directory:string,reason:ResumeIssueReviewReason='declined_command'){
   return join(directory,reason==='declined_command'?'original-session-resume':
     reason==='read_permission'?'original-session-resume-read':
-    reason==='peer_unsent'?'original-session-peer-initial':'original-session-peer-exchange');
+    reason==='peer_unsent'?'original-session-peer-initial':
+    reason==='peer_format'?'original-session-peer-format':'original-session-peer-exchange');
 }
 async function endedDeclinedPeerReview(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,request:ReviewRequest){
   if(request.peer.tool!=='agy'||!request.agyLocalEvidence||!request.nativeReview||request.material.integration||request.material.orderedComposition)
@@ -547,6 +550,40 @@ async function endedUnsentPeerReview(original:NonNullable<Awaited<ReturnType<typ
     assertCurrent();
     return {root,correctness,correctnessSession:first.binding.sessionId,peerSession:second.sessionId,
       reason:'peer_unsent',sha256:hash(canonical([proof.files,sealed.files])),assertCurrent};
+  }catch{return null;}
+}
+async function endedMalformedPeerInitial(request:ReviewRequest,original:EndedDeclinedPeerReview):Promise<EndedDeclinedPeerReview|null>{
+  const directory=originalReviewResume(original.root,original.reason),peer=join(directory,'minimality'),primary=join(directory,'correctness');
+  try{
+    const bytes=await read(directory,'request.json');
+    const controller=JSON.parse((await read(directory,'review-controller.json')).toString());
+    if(original.reason!=='peer_unsent'||bytes.toString()!==canonical(request)||
+       (await read(directory,'previous.json')).toString()!==resumeLink(original)||
+       !Number.isSafeInteger(controller.pid)||canonical(controller)!==canonical({requestSha256:hash(bytes),pid:controller.pid})||
+       (await read(directory,'review-controller-ended.json')).toString()!==canonical(controller))return null;
+    const files=issueReviewOriginalFiles(directory,request,[
+      'previous.json','review-controller.json','review-controller-ended.json','review-diagnostic.json',
+      'correctness/implementation-resume.json','correctness-launch-intent.json','minimality-launch-intent.json'
+    ]);
+    await checkCapture(primary);
+    const process=JSON.parse((await read(primary,'process.json')).toString()),exit=JSON.parse((await read(primary,'exit.json')).toString());
+    const sent=rows(await read(primary,'stdin.ndjson')),preexisting=sent.find(row=>row.method==='thread/resume');
+    const binding=JSON.parse((await read(join(original.root,'correctness'),'binding.json')).toString());
+    const diagnostic=JSON.parse((await read(directory,'review-diagnostic.json')).toString());
+    if(canonical(diagnostic)!==canonical({requestSha256:hash(bytes),reason:'project_issue_review_capture_unknown'})||
+       process.status!=='spawn_attempted'||!ownedProcessGroupEnded(process.pid)||exit.code!==0||exit.signal!==null||
+       sent.some(row=>row.method==='turn/start'||row.method==='thread/start')||
+       sent.filter(row=>row.method==='thread/resume').length!==1||preexisting?.params?.threadId!==binding.threadId||
+       binding.sessionId!==original.correctnessSession)return null;
+    const recovered=await peerCapture(peer,request,1,false,false,original);
+    const first=recovered.turns[0];
+    if(recovered.sessionId!==original.peerSession||recovered.turns.length!==1||
+       first?.input!==reviewWireInput(request,'minimality',envelope(request,null))||!first.final.trim())return null;
+    try{parse(first.final,request.material);return null;}
+    catch(error){if(!(error instanceof SyntaxError))throw error;}
+    const assertCurrent=()=>{original.assertCurrent();assertReviewCaptureFiles(directory,files);};
+    assertCurrent();
+    return {...original,reason:'peer_format',sha256:hash(canonical([original.sha256,files])),assertCurrent};
   }catch{return null;}
 }
 async function endedUnsupportedReviewRead(request:ReviewRequest,original:EndedDeclinedPeerReview):Promise<EndedDeclinedPeerReview|null>{
@@ -716,7 +753,16 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
       if(resume){
         const directory=originalReviewResume(resume.root,resume.reason);
         if(!await exists(directory))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_initial_unsent'};
-        return await readReviewAttempt(directory,material,bindApproval,expectedKind,includeReworkFindings,resume)??result;
+        const first=await readReviewAttempt(directory,material,bindApproval,expectedKind,includeReworkFindings,resume);
+        if(first?.state==='pending_or_unknown'){
+          const format=await endedMalformedPeerInitial(request,resume);
+          if(format){
+            const corrected=originalReviewResume(format.root,format.reason);
+            if(!await exists(corrected))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_format_recovery_available'};
+            return await readReviewAttempt(corrected,material,bindApproval,expectedKind,includeReworkFindings,format)??first;
+          }
+        }
+        return first??result;
       }
     }
     if(result.reason==='external_cli_final_missing'){
@@ -933,12 +979,18 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
       const prior=await readReviewAttempt(original.path,material);
       if(prior?.state==='returned')return;
       if(prior?.reason==='github_connection_unavailable'){
-        const resume=await endedUnsentPeerReview(original,request);
+        let resume=await endedUnsentPeerReview(original,request);
         if(resume){
-          const directory=originalReviewResume(resume.root,resume.reason);
+          let directory=originalReviewResume(resume.root,resume.reason);
           if(await exists(directory)){
             if((await readReviewAttempt(directory,material,undefined,undefined,false,resume))?.state==='returned')return;
-            throw new Error('project_issue_review_original_unknown');
+            const format=await endedMalformedPeerInitial(request,resume);
+            if(!format)throw new Error('project_issue_review_original_unknown');
+            resume=format;directory=originalReviewResume(resume.root,resume.reason);
+            if(await exists(directory)){
+              if((await readReviewAttempt(directory,material,undefined,undefined,false,resume))?.state==='returned')return;
+              throw new Error('project_issue_review_original_unknown');
+            }
           }
           await privateDirectory(directory,true);
           await writeFixed(join(directory,'previous.json'),resumeLink(resume));
