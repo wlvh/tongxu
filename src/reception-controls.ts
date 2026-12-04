@@ -127,14 +127,16 @@ export class ReceptionControls{
     await this.fixed();
     const {source,entry:{compositionReview:profile}}=this.selected(id);
     if(!profile)throw new Error('formal_composition_review_not_configured');
-    if(action==='start'){
-      const restriction=(this.readPreferences?.()??currentAIPreferences())?.nativeExecution;
+    const restriction=(this.readPreferences?.()??currentAIPreferences())?.nativeExecution;
+    const checkDispatch=()=>{
       if(restriction&&restriction!=='inherit')throw new Error('project_review_native_restriction_unsupported');
-    }
+    };
+    if(action==='start')checkDispatch();
     const admit=()=>{if(!this.accepting)throw new Error('reception_controls_closing');this.assertSelection();};
     const q=await QueueStore.open(source.store);let handedOff=false;
     try{
       return await controlCompositionReview(q,{source,profile,catalog:this.sha256,project:this.project,admit,fixed:async()=>{await this.verify();await this.fixed();},
+        checkDispatch,
         onNativeCommand:(binding,control)=>{this.reviewCommands.set(id,{...binding,control});},
         refresh:(queue,packet)=>this.refreshSources(queue,source.item,packet).then(()=>{}),
         assertFixed:()=>{assertFormalDeliveryFile({path:this.path,sha256:this.sha256});}},action,body,run=>{

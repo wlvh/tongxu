@@ -2041,12 +2041,14 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
      await writeFile(executable,program.replace(marker,`if(context.unresolvedFindings&&m.params.outputSchema.properties.report){
        finish({candidateH:context.material.head,title:'Revised second work',report:${JSON.stringify(proposal)}});return;}`+marker));
      await runProjectIssueRevision(revision.directory,revision.input,f.n.config,async()=>{},()=>{},()=>{},
-       useNative?{objects:f.entry.objects}:undefined);
+       useNative?{objects:f.entry.objects,restriction:'read-only'}:undefined);
      assert.equal((await readProjectIssueRevision(revision.directory,revision.input))?.state,'ready');
      if(useNative){
        const launch=JSON.parse(await readFile(join(revision.directory,'author','launch.json'),'utf8'));
        assert.equal(launch.cwd,join(revision.directory,'author-checkout'));
        assert.equal(await git(launch.cwd,['rev-parse','HEAD']),material.head);
+       const wire=(await readFile(join(revision.directory,'author','stdin.ndjson'),'utf8')).trim().split('\n').map(row=>JSON.parse(row));
+       assert.equal(wire.find(row=>row.method==='thread/start')?.params.sandbox,'read-only');
      }
      const pending={directory:revision.directory,previousBodySha256:hash(body),proposalSha256:hash(proposal)};
      work['store'].reserveIssueRevision(scope,draft,pending);

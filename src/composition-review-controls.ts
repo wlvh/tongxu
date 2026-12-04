@@ -15,6 +15,7 @@ type Source={id:string;store:string;item:string};
 type Project=NonNullable<CompositionReviewRecord['workbenchProject']>;
 type Context={source:Source;profile:CompositionReviewProfile;fixed:()=>Promise<void>;assertFixed:()=>void;admit:()=>void;
   onNativeCommand?:(binding:{packet:number;operation:string},control:IssueReviewCommandControl)=>void;
+  checkDispatch?:()=>void;
   refresh:(q:QueueStore,packet:number)=>Promise<void>;catalog:string;project?:Project};
 type Body=Record<string,any>;
 
@@ -78,6 +79,7 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
   };
   const gateFor=(plan:CompositionReviewPlan)=>({refresh:fixed,checkBasis,project:c.project,onNativeCommand:c.onNativeCommand,admit:()=>{
     admit();assertFixed();
+    if(action==='start'||action==='resume')c.checkDispatch?.();
     if(q.formalReviews().currentSource(source.item).packet!==plan.packet)throw new Error('formal_composition_review_candidate_changed');
   }});
   if(action==='resume'){

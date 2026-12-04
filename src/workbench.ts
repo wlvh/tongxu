@@ -959,7 +959,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           json(res,202,await withAI(()=>work.continueFirstInput(selection,action[1]!,body.requestId)));
         }
         else if(action?.[2]==='review-issue')json(res,202,await withAI(()=>work.reviewIssue(selection,action[1]!,body)));
-        else if(action?.[2]==='revise-issue')json(res,202,await work.reviseIssue(selection,action[1]!,body));
+        else if(action?.[2]==='revise-issue')json(res,202,await withAI(()=>work.reviseIssue(selection,action[1]!,body)));
         else if(action?.[2]==='check-issue-facts'||action?.[2]==='accept-issue-facts')
           json(res,200,await work.checkIssueFacts(selection,action[1]!,body,action[2]==='accept-issue-facts'));
         else if(action?.[2]==='close-unsent-issue-revision')json(res,200,await work.closeUnsentIssueRevision(selection,action[1]!,body));
@@ -1012,7 +1012,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
         const observe=()=>github!.repositoryObservation(selection.account.id,selection.repository.id);
         if(action[2]==='prepare'){
-          const result=await controls.prepare(action[1]!,body);
+          const result=await withAI(()=>controls.prepare(action[1]!,body));
           json(res,200,{...result,repositoryObservation:observe()});return;
         }
         if(!exactKeys(body,['requestId']))throw new Error('implementation_request_invalid');

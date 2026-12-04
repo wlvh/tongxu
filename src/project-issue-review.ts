@@ -12,7 +12,7 @@ import {formalSeatPrompt,independentPeerCompany} from './formal-peer-policy.js';
 import {checkCapture} from './live-process.js';
 import {formalMaterialPageTurns,formalReviewSchema,reviewBlockers,validateFormalReview,type FormalFinding,type FormalReview} from './formal-review-contract.js';
 import {writeFixed} from './project-work-runtime.js';
-import {safeRelativePath} from './authority-contract.js';
+import {exactKeys,safeRelativePath} from './authority-contract.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {continueReviewPages,currentReviewPageQueue,readFormalSource,reviewPageProtocol,type ReviewPageQueue,type ReviewPages} from './formal-review-material.js';
 import {assertReviewCaptureFiles,registerReviewController,reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
@@ -129,6 +129,7 @@ export function hasIssueAcceptancePlan(body:string){
   return false;
 }
 type RevisionInput=RevisionFindings&{material:ReviewMaterial};
+type IssueRevisionNative={objects:string;restriction?:'read-only'|'workspace-write'};
 
 export function issueRevisionInput(material:ReviewMaterial,review:{
   correctness:{exchanged:FormalReview};minimality:{exchanged:FormalReview};unresolvedFindings?:FormalFinding[];
@@ -143,7 +144,10 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
     const request=JSON.parse((await read(directory,'request.json')).toString());
     const author=(await readCodingWorkflowRevision(input.material.workflowRevision)).prompt('issue_author');
     const {nativeReview,...original}=request;
-    if(nativeReview&&(!nativeReview.objects||Object.keys(nativeReview).length!==1))throw new Error('project_issue_revision_original_changed');
+    if(nativeReview&&(!exactKeys(nativeReview,['objects',...(nativeReview.restriction===undefined?[]:['restriction'])])||
+       typeof nativeReview.objects!=='string'||!nativeReview.objects||
+       nativeReview.restriction!==undefined&&!['read-only','workspace-write'].includes(nativeReview.restriction)))
+      throw new Error('project_issue_revision_original_changed');
     const {unresolvedFindings,...previousInput}=input;
     const previousRework=!!unresolvedFindings&&[input.correctness,input.minimality].some(report=>report.verdict==='REWORK_REQUIRED');
     // Before the original findings were carried on rework, the author only
@@ -156,6 +160,7 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
     const sent=rows(await read(native,'stdin.ndjson')),starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
     const workspace=nativeReview?await requireClosedNativeReview(directory,input,'author'):null;
     const correctStart=workspace?starts[0]?.params.cwd===workspace&&starts[0]?.params.baseInstructions===undefined&&
+      starts[0]?.params.sandbox===nativeReview.restriction&&
       capture.binding.workspace===workspace:starts[0]?.params.baseInstructions===author.system;
     if(capture.binding.run!==directory||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==hash(canonical(request))||
        canonical(capture.binding.candidate)!==canonical(subject(input.material))||capture.turns.length!==1||
@@ -172,7 +177,7 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
 }
 
 export async function runProjectIssueRevision(directory:string,input:RevisionInput,config:RepairConfig,
-  verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,nativeReview?:NativeReview){
+  verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,nativeReview?:IssueRevisionNative){
   const author=(await readCodingWorkflowRevision(input.material.workflowRevision)).prompt('issue_author'),
     request={input,author,...(nativeReview?{nativeReview}:{})},candidate=subject(input.material);
   await verify();await privateDirectory(directory,true);await writeFixed(join(directory,'request.json'),canonical(request));
@@ -186,7 +191,8 @@ export async function runProjectIssueRevision(directory:string,input:RevisionInp
     timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',beforeTurn:async()=>{
        await verify();if(workspace)await requireNativeReviewCheckout(directory,input,'author');
     },beforeSendSync:admit,
-    ...(workspace?{nativeProject:{workspace,formalReview:true as const,checkRunning:admit},
+    ...(workspace?{nativeProject:{workspace,formalReview:true as const,checkRunning:admit,
+       ...(nativeReview?.restriction?{restriction:nativeReview.restriction}:{})},
        dispatchGate:(effect)=>{admit();return effect();}}:{})
   });
   onSession(session);

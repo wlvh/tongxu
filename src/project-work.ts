@@ -902,13 +902,17 @@ export class ProjectWork{
       if(live.url!==d.issue.url||hash(live.body)!==d.issue.bodySha256)throw new Error('project_issue_revision_remote_changed');
     };
     const config=await this.executor(true);
+    const restriction=currentAIPreferences()?.nativeExecution;
     await verify();
+    const nativeReview=await this.nativeIssueReviewSource(scope,source.input.material,config);
+    if(!nativeReview&&restriction&&restriction!=='inherit'&&config.executionKind!=='fixture')
+      throw new Error('project_review_native_restriction_unsupported');
     if(this.issueReviews.has(source.directory))return {state:'running'};
     admit();
     this.issueReviews.set(source.directory,job);
     job.promise=(async()=>{
-      const nativeReview=await this.nativeIssueReviewSource(scope,source.input.material,config);
-      await runProjectIssueRevision(source.directory,source.input,config,verify,admit,session=>{job.session=session;},nativeReview);
+      await runProjectIssueRevision(source.directory,source.input,config,verify,admit,session=>{job.session=session;},
+        nativeReview&&{...nativeReview,...(restriction&&restriction!=='inherit'?{restriction}:{})});
     })().catch(()=>{/* The original author request remains available for inspection. */}).finally(()=>this.issueReviews.delete(source.directory));
     return {state:'running'};
   }
