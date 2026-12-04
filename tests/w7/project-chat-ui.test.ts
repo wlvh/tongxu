@@ -112,6 +112,20 @@ test('a shared supplement exposes its own reviewed contract, exact revision acti
   assert.deepEqual(JSON.parse(p.sends[3]!.options.body),{requestId:A,member:B,revise});
   await finish(3,recheck,historical);
 });
+test('shared preparation identifies the member lacking a tested candidate without adopting the request',async()=>{
+  const p=await page(),id=randomUUID(),first=randomUUID(),second=randomUUID();
+  const a={source:'A',requestId:A,task:'task-A',operation:A},b={source:'B',requestId:B,task:'task-B',operation:B};
+  const members=[{id:first,target:a},{id:second,target:b}];
+  const group={id,state:'awaiting_requirements',members,planning:{state:'awaiting_requirements',missingCandidateMembers:[second]}};
+  const receipts=members.map(member=>({...member,originalRequestId:id,text:'Generate the report in the background',original:{issue:123}}));
+  p.run(`entryInfo.projectWork=true;Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,
+    conversationId:A,supplements:receipts,sharedSupplements:[group]})});renderProjectChat()`);
+  const children=p.nodes.get('project-chat-supplements')!.children[0]!.children;
+  assert.ok(children.some(el=>el.textContent==='Issue #123 · 收件分项 '+second+' · 准备时缺少受测候选'));
+  assert.ok(!children.some(el=>el.textContent.includes(first)));
+  assert.ok(!children.some(el=>el.textContent.includes('已采用共同约定')||el.tag==='button'));
+  assert.equal(p.sends.length,0);
+});
 test('the real conversation selector queues a new read and never paints a delayed A reply under B',async()=>{
   const p=await page();p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:messages(A)})});renderProjectChat()`);
   const pending=p.run('loadProjectChat()');p.calls[0]!.resolve(list);await flush();assert.ok(p.calls[1]!.path.endsWith(A));

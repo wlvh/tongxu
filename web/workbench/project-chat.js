@@ -118,7 +118,8 @@ function appendSupplementReview(row,planning){
     row.append(history);
   }
   if(planning.state==='running')row.append(el('p','正在准备验收定义并进行双公司审查。','small'));
-  else if(planning.state==='awaiting_requirements')row.append(el('p','原准备需要补足要求或验收定义。','small'));
+  else if(planning.state==='awaiting_requirements')row.append(el('p',planning.missingCandidateMembers?.length
+    ?'共同准备时有成员缺少受测候选，原补充仍在等待采用。':'原准备需要补足要求或验收定义。','small'));
   else if(planning.state==='pending_or_unknown')row.append(el('p','原审查已登记，完整结论待核。','small'));
   else if(planning.state==='ready_to_retry')row.append(el('p','原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
@@ -138,6 +139,11 @@ function appendSupplementReview(row,planning){
 function appendSharedSupplement(host,group,receipts){
   const row=append(el('article',null,'chat-message'),el('strong','共同接口约定'),el('p','原收件编号：'+group.id,'small'));
   appendSupplementReview(row,group.planning);
+  for(const member of group.members??[]){
+    if(!group.planning?.missingCandidateMembers?.includes(member.id))continue;
+    const receipt=receipts.find(value=>value.id===member.id),issue=receipt?.original?.issue;
+    row.append(el('p',(issue?'Issue #'+issue+' · ':'')+'收件分项 '+member.id+' · 准备时缺少受测候选','small'));
+  }
   if(group.historicalDecision){
     const historical=group.historicalDecision;
     row.append(append(el('details'),el('summary','查看原共同决定'),el('p',historical.requirement,'chat-text'),

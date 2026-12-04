@@ -320,12 +320,15 @@ export async function readSharedSupplementPlanning(root:string,group:SupplementG
      canonical(group.members.find(member=>member.id===group.anchor)?.target)!==canonical(original.input.target))
     throw new Error('project_shared_supplement_binding_changed');
   const versions=await requirementVersions(dirname(path),original,verification),status=planningStatus(versions);
+  const context=versions.source.context;
+  const missingCandidateMembers=status.state==='awaiting_requirements'&&context?.kind==='shared'
+    ?group.members.filter((_,index)=>context.material[index]?.head===null).map(member=>member.id):[];
   const approved=approvedRequirement(versions.result,executionKind);
   if(approved?.validation.replaces?.length)throw new Error('project_shared_supplement_binding_changed');
   const currentVerification=versions.result.state==='returned'?versions.result.verification:undefined;
   const oldReview=versions.environmentReview?.kind==='shared'?versions.history.findLast(value=>value.review.approved&&!value.verification?.imageId):undefined;
   const historical=oldReview?approvedRequirement({state:'returned',...oldReview},executionKind):!currentVerification?.imageId?approved:null;
-  return {input:original.input,source:versions.source,status,verification:currentVerification,
+  return {input:original.input,source:versions.source,status:{...status,...(missingCandidateMembers.length?{missingCandidateMembers}:{})},verification:currentVerification,
     environmentReview:versions.environmentReview?.kind==='shared'?versions.environmentReview:undefined,
     historicalDecision:historical?{...historical,group}:null,
     decision:approved&&currentVerification?.imageId?{...approved,group} as SharedSupplementDecision:null};
