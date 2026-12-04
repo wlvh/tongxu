@@ -5,7 +5,8 @@ import {canonical} from './comparison.js';
 import {join} from 'node:path';
 import {modelChoice,codexThreadChoice,codexTurnChoice,capturedCodexModels,checkCodexSelected} from './ai-execution.js';
 import {capturedExternalExecutable} from './external-executable.js';
-import {codexSubscriptionProvider} from './live-codex.js';
+import {codexApiAccount,codexSubscriptionProvider} from './live-codex.js';
+import {assertWorkCurrent} from './project-work-current.js';
 import {ExtraCliSession,readNativeAcpTurn} from './additional-cli.js';
 import {openNativeClaudeProject,readNativeClaudeProject} from './live-claude-project.js';
 import {isAdditionalProgram} from './ai-programs.js';
@@ -26,6 +27,7 @@ export async function readImplementationNativeRuntime(directory:string,requested
  return {source:effective.source,requested,sandbox:effective.sandbox?.type,approvalPolicy:effective.approvalPolicy,
   ...(typeof effective.sandbox?.networkAccess==='boolean'?{networkAccess:effective.sandbox.networkAccess}:{}),
   ...(Array.isArray(effective.instructionSources)?{instructionSourceCount:effective.instructionSources.length}:{}),
+  ...(effective.apiAccount?{serviceOrigin:effective.apiAccount.serviceOrigin}:{}),
   provider:effective.modelProvider,model:effective.model,billingRoute:effective.billingRoute};
 }
 export function parseImplementationAI(value:unknown,repository?:string){
@@ -181,13 +183,20 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
   const configRequests=sent.filter(x=>x.method==='config/read'),accountRequests=sent.filter(x=>x.method==='account/read');
   const configReplies=received.filter(x=>!x.method&&x.id===configRequests[0]?.id);
   const accountReplies=received.filter(x=>!x.method&&x.id===accountRequests[0]?.id);
+  const apiAccount=plan.billing?.mode==='selected_native_account'&&choice?.tool==='codex'?
+   assertWorkCurrent({path:plan.billing.evidence,sha256:plan.billing.evidenceSha256},undefined,true).codexApiAccount:null;
+  const routeCurrent=apiAccount?
+   effective.billingRoute==='native_api_account'&&canonical(effective.apiAccount)===canonical(apiAccount)&&
+     canonical(codexApiAccount(accountReplies[0]?.result,configReplies[0]?.result?.config))===canonical(apiAccount)&&
+     reply[0]?.result?.modelProvider===apiAccount.provider:
+   accountReplies[0]?.result?.account?.type==='chatgpt'&&effective.billingRoute==='chatgpt_subscription'&&
+     codexSubscriptionProvider(configReplies[0]?.result?.config,reply[0]?.result?.modelProvider);
   if(starts.length!==1||canonical(launch.args)!==canonical(['app-server','--listen','stdio://'])||
      launch.cwd!==plan.workspace||start.params.cwd!==plan.workspace||start.params.sandbox!==expected||
      ['dynamicTools','environments','selectedCapabilityRoots','approvalPolicy','baseInstructions','developerInstructions'].some(key=>Object.hasOwn(start.params,key))||
      turns.length!==(unsent?0:1)||turns.some(turn=>Object.hasOwn(turn.params,'approvalPolicy')||Object.hasOwn(turn.params,'sandboxPolicy'))||
      reply.length!==1||configRequests.length!==1||configReplies.length!==1||accountRequests.length!==1||accountReplies.length!==1||
-     accountReplies[0].result?.account?.type!=='chatgpt'||effective.billingRoute!=='chatgpt_subscription'||
-     !codexSubscriptionProvider(configReplies[0].result?.config,reply[0].result?.modelProvider)||effective.workspace!==plan.workspace||
+     !routeCurrent||effective.workspace!==plan.workspace||
      effective.requested!==expected||effective.source!==(expected?'project_user_preference':'native_configuration')||
      effective.modelProvider!==reply[0].result.modelProvider||effective.model!==reply[0].result.model||
      canonical(effective.sandbox)!==canonical(reply[0].result.sandbox)||

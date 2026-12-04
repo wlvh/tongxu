@@ -9,6 +9,7 @@ import type {AIModelChoice} from './ai-catalog.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
 
 export type Candidate = ResultBinding['candidate'];
+export type CodexApiAccount={provider:string;serviceOrigin:string;endpointSha256:string};
 export type CodexTask = {
   aiModel?:AIModelChoice;
   executable: string; directory: string; system: string; inputs: string[];
@@ -36,6 +37,21 @@ export function codexSubscriptionProvider(config: any, provider: unknown): provi
   const headers=Object.keys({...route?.http_headers,...route?.env_http_headers}).map(name=>name.toLowerCase());
   return route?.requires_openai_auth===true&&!route.base_url&&!route.env_key&&
     !route.experimental_bearer_token&&!config.openai_base_url&&!headers.some(name=>alternateAuth.includes(name));
+}
+/** The CLI confirms the authentication class. Bind the selected endpoint to
+ * the operation without displaying URL paths, parameters, or credentials. */
+export function codexApiAccount(account:any,config:any,environmentBaseUrl?:string):CodexApiAccount|null{
+  const provider=config?.model_provider;
+  if(account?.account?.type!=='apiKey'||typeof provider!=='string'||!/^[\w.-]{1,128}$/.test(provider))return null;
+  const endpoint=config.model_providers?.[provider]?.base_url??
+    (provider==='openai'?config.openai_base_url??'https://api.openai.com/v1':null);
+  if(typeof endpoint!=='string')return null;
+  try{
+    const url=new URL(endpoint);
+    if(!['https:','http:'].includes(url.protocol)||
+       provider==='openai'&&environmentBaseUrl&&new URL(environmentBaseUrl).href!==url.href)return null;
+    return {provider,serviceOrigin:url.origin,endpointSha256:hash(url.href)};
+  }catch{return null;}
 }
 function checkFeatureBoundary(config: any, features: string[], controlledToolHost: boolean) {
   if (config?.web_search !== 'disabled' || config.model_provider !== 'openai' || config.service_tier !== 'default' || features.some(name => config.features?.[name] !== (controlledToolHost && name === 'code_mode_host'))) throw new Error('native_feature_boundary_not_applied');

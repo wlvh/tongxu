@@ -164,6 +164,45 @@ test('current billing follows the selected Codex executable and binds the origin
  await assert.rejects(sealWorkCurrent(join(f.root,'wrong-current.json'),mismatched,observed.observedAt,86400000,[directory]),/project_work_billing_metadata_invalid/);
  assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
 });
+test('an explicitly selected Codex API account keeps its observed endpoint through native implementation',async t=>{
+ const native=await repairFixture(t),project=await repository(t),executable=native.config.codexExecutable;
+ const endpoint=join(native.root,'endpoint'),originalEndpoint='https://api.example.test/v1';
+ await writeFile(endpoint,originalEndpoint);
+ const source=await readFile(executable,'utf8');
+ const configured="model_provider:'openai'";
+ assert.ok(source.includes(configured)&&source.includes("account:{type:'chatgpt'}"));
+ await writeFile(executable,source.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}")
+   .replace(configured,configured+',openai_base_url:fs.readFileSync('+JSON.stringify(endpoint)+',"utf8")')
+   .replace("if(mode==='host-unavailable'&&turn===1)",
+     "if(context.taskAndEvidence?.fixtureNativeAPI){finish({candidateH:context.taskAndEvidence.H,decision:'no_change',report:'Fixture original answer'});return;}if(mode==='host-unavailable'&&turn===1)"));
+ const choice:AIRuntimeChoice={tool:'codex',executable,model:'fixture-astra',effort:'max',resolvedModel:null,
+   role:'implementer',project:{account:1,repository:2,nodeId:'REPO2'},settingsRevision:1,catalogObservedAt:new Date().toISOString()};
+ const directory=join(native.root,'selected-api'),observed=await captureWorkBilling(native.config,directory,()=>{},choice);
+ assert.equal(observed.accountRoute,'existing_account');
+ const binding={metadataDirectory:directory,implementationAI:{roles:{implementer:choice}}};
+ const ref=await sealWorkCurrent(join(native.root,'api-current.json'),binding,observed.observedAt,86400000,[directory]);
+ const checked=assertWorkCurrent(ref,binding);
+ assert.deepEqual(checked.codexApiAccount,{provider:'openai',serviceOrigin:'https://api.example.test',endpointSha256:hash(originalEndpoint)});
+ const metadata=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ assert.deepEqual(metadata.map(frame=>frame.method),['initialize','initialized','account/read','config/read']);
+ const candidate={kind:'local-git' as const,repository:'local/project-repair',pr:null,H:project.H,B:project.H,target:'main'};
+ const config={executable,operation:join(native.root,'operation'),candidate,role:'implementer' as const,system:'Inspect the exact fixture.',
+   inputManifestSha256:'b'.repeat(64),scopeSource:'Fixture native API account evidence',arrangementSource:'Fixture project work',
+   disabledMcpServers:[],allowedInstructionSources:[],timeoutMs:3000,executionKind:'fixture' as const,
+   nativeProject:{workspace:project.source,apiAccount:checked.codexApiAccount},beforeTurn:async()=>{},
+   dispatchGate:<T>(effect:()=>T)=>effect()};
+ await writeFile(endpoint,'https://different.example.test/v1');
+ await assert.rejects(BoundedCodexSession.start({...config,directory:join(native.root,'changed-route')}),/project_work_billing_route_unverified/);
+ assert.equal((await readFile(native.trace,'utf8')).includes('model-input'),false);
+ await writeFile(endpoint,originalEndpoint);
+ const captured=join(native.root,'exact-route'),session=await BoundedCodexSession.start({...config,directory:captured});
+ try{assert.equal((await session.turn(canonical({fixtureNativeAPI:true,H:project.H}),candidate,implementationOutputSchema(project.H))).decision,'no_change');}
+ finally{await session.close();}
+ const effective=JSON.parse(await readFile(join(captured,'native-project.json'),'utf8'));
+ assert.equal(effective.billingRoute,'native_api_account');
+ assert.deepEqual(effective.apiAccount,checked.codexApiAccount);
+ assert.equal((await readFile(native.trace,'utf8')).split('\n').filter(line=>line.includes('model-input')).length,1);
+});
 for(const fault of ['account','usage','configuration'])test('current metadata refuses unavailable '+fault+' without a thread or model input',async t=>{
  const f=await repairFixture(t),original=await readFile(f.config.codexExecutable,'utf8'),bad=fault==='account'?original.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}"):fault==='usage'?original.replace('ordinaryUsageAllowed:true','ordinaryUsageAllowed:false'):original.replace("model_provider:'openai'","model_provider:'other'");assert.notEqual(bad,original);await writeFile(f.config.codexExecutable,bad);
  await assert.rejects(captureWorkBilling(f.config,join(f.root,'bad-metadata'),()=>{}),

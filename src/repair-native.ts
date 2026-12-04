@@ -16,7 +16,7 @@ import {canonical} from './comparison.js';
 import { hash } from './snapshot.js';
 import { parseCodexResult, currentCodexProtocol, resultCliVersion, codexCommandApprovalMethod, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
-import { disabledFeatures, checkConfig, codexSubscriptionProvider, type Candidate } from './live-codex.js';
+import { disabledFeatures, checkConfig, codexApiAccount, codexSubscriptionProvider, type Candidate, type CodexApiAccount } from './live-codex.js';
 import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,ownedProcessGroupEnded,projectFileMovesVersion } from './repair-workspace.js';
 import {selectedSecretaryTools} from './secretary-tools.js';
 import {isMessageReplySchema} from './message-contract.js';
@@ -46,6 +46,7 @@ export type NativeProjectExecution = {
   formalReview?:true;
   deliveryExplanation?:true;
   commandApproval?:true;
+  apiAccount?:CodexApiAccount;
   rolePolicySource?:'tongxu_project_preparation'|'tongxu_implementation';
 };
 export type NativeCommandDecision='accept'|'decline';
@@ -242,6 +243,7 @@ export class BoundedCodexSession {
       o.nativeProject.deliveryExplanation===true&&!nativeExplanation ||
       o.nativeProject.commandApproval===true&&!(o.role==='implementer'&&o.candidate.repository==='local/project-repair'||
         nativeReviewer&&o.candidate.kind==='github-pr') ||
+      o.nativeProject.apiAccount&&(o.role!=='implementer'||o.candidate.repository!=='local/project-repair') ||
       o.projectPreparation&&!nativePreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
       !o.arrangementSource || !o.dispatchGate || !o.beforeTurn ||
       resolve(o.nativeProject.workspace) !== o.nativeProject.workspace ||
@@ -379,7 +381,8 @@ export class BoundedCodexSession {
       if(o.aiModel&&!isDeepStrictEqual(o.aiModel,source.aiModel))throw new Error('ai_existing_native_session_choice_is_fixed');
       o.aiModel=source.aiModel?structuredClone(source.aiModel):undefined;
     }
-    for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL']) if (process.env[key]) throw new Error('api_billing_override_present');
+    if(!o.nativeProject?.apiAccount)
+      for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL']) if (process.env[key]) throw new Error('api_billing_override_present');
     const identity = await executable(o.executable, {...codexConversation,...(o.nativeProject?{profile:'native-project' as const}:{}),methods:[...codexConversation.methods!,...(o.persistent?['thread/read','thread/resume','turn/steer','turn/interrupt']:nativeResume?['thread/read','thread/resume']:o.control?['turn/interrupt']:[])]},o.executionKind);
     const expected=o.expectedExecutable;
     if(expected&&(identity.sha256!==expected.sha256||expected.realpath!==undefined&&identity.realpath!==expected.realpath||expected.version!==undefined&&identity.version!==expected.version))throw new Error('native_registered_executable_changed');
@@ -468,13 +471,21 @@ export class BoundedCodexSession {
     try {
       await this.request('initialize', { clientInfo: { name: o.readonlyMessage?'tongxu-owned-readonly-message':o.role === 'secretary' ? (o.secretaryContacts||o.secretaryQueueActions)?'tongxu-task-secretary':'tongxu-readonly-secretary' : 'tongxu-controlled-repair', version: '0.1.0' }, capabilities: { experimentalApi: true } });
       const notification = { method: 'initialized', params: {} }; this.contract.push(notification); save(join(o.directory, 'expected-requests.json'), this.contract); this.rpc.send(notification);
-      const account = await this.request('account/read', { refreshToken: false }); if (account.account?.type !== 'chatgpt') throw new Error('included_subscription_not_confirmed');
+      const account = await this.request('account/read', { refreshToken: false });
       const config = await this.request('config/read', { includeLayers: false, cwd });
+      const apiAccount=o.nativeProject?.apiAccount;
+      if(apiAccount){
+        if(canonical(codexApiAccount(account,config.config,process.env.OPENAI_BASE_URL))!==canonical(apiAccount))
+          throw new Error('project_work_billing_route_unverified');
+      }else if(account.account?.type!=='chatgpt')throw new Error('included_subscription_not_confirmed');
       if (!o.nativeProject) {
         checkConfig(config.config, !!o.gate);
         save(join(o.directory, 'effective-config.json'), config);
       }
-      const usage = await this.request('account/rateLimits/read', {}); if (usage.ordinaryUsageAllowed !== true) throw new Error('ordinary_usage_unavailable');
+      if(!apiAccount){
+        const usage = await this.request('account/rateLimits/read', {});
+        if(usage.ordinaryUsageAllowed!==true)throw new Error('ordinary_usage_unavailable');
+      }
       await checkCodexChoice((m,p)=>this.request(m,p),o.aiModel);
       let nativeResumeReplyId:number|undefined;
       const thread = nativeResume?await (async()=>{
@@ -514,7 +525,8 @@ export class BoundedCodexSession {
           if (!source || hash(await readFile(path)) !== source.sha256) throw new Error('unexpected_instruction_source');
         }
       } else {
-        if(!codexSubscriptionProvider(config.config,thread.modelProvider))throw new Error('native_subscription_route_not_confirmed');
+        if(apiAccount?thread.modelProvider!==apiAccount.provider:!codexSubscriptionProvider(config.config,thread.modelProvider))
+          throw new Error(apiAccount?'project_work_billing_route_unverified':'native_subscription_route_not_confirmed');
         const headers=config.config.model_providers?.[thread.modelProvider]?.env_http_headers??{};
         if(Object.entries(headers).some(([name,key])=>['openai-organization','openai-project'].includes(name.toLowerCase())&&typeof key==='string'&&process.env[key]))
           throw new Error('api_billing_override_present');
@@ -524,7 +536,8 @@ export class BoundedCodexSession {
         save(join(o.directory, 'native-project.json'), {
           workspace: cwd, source: requested ? 'project_user_preference' : 'native_configuration',
           ...(requested ? {requested} : {}), sandbox: thread.sandbox, approvalPolicy: thread.approvalPolicy,
-          modelProvider: thread.modelProvider, model: thread.model, billingRoute:'chatgpt_subscription',
+          modelProvider: thread.modelProvider, model: thread.model, billingRoute:apiAccount?'native_api_account':'chatgpt_subscription',
+          ...(apiAccount?{apiAccount}:{}),
           instructionSources: thread.instructionSources ?? []
         });
       }
@@ -596,7 +609,10 @@ export class BoundedCodexSession {
     if(this.activeTurn||this.pendingTurn)throw new Error('native_turn_already_active');
     if (await exists(join(this.o.operation, 'revoked.json'))) throw new Error('repair_revoked');
     await this.o.gate?.check();
-    const usage = await this.request('account/rateLimits/read', {}); if (usage.ordinaryUsageAllowed !== true) throw new Error('ordinary_usage_unavailable');
+    if(!this.o.nativeProject?.apiAccount){
+      const usage = await this.request('account/rateLimits/read', {});
+      if(usage.ordinaryUsageAllowed!==true)throw new Error('ordinary_usage_unavailable');
+    }
     await this.o.beforeTurn?.();
     assertRepairNotRevoked(this.o.operation);
     this.o.beforeSendSync?.();

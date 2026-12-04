@@ -86,13 +86,14 @@ async function openImplementationReport(entry,request,expectedProject=implementa
     $('report-body').textContent=result.report?.report||(result.observationOnly?'尚无可核对的完整报告；以下是保留工作区的只读差异观察，不表示原执行已结束。':'本请求在发送前撤回，未产生模型报告。');
     if(result.nativeRuntime){
       const runtime=result.nativeRuntime;
-      const routes={chatgpt_subscription:'ChatGPT 订阅',claude_subscription:'Claude 订阅',subscription:'现有订阅',existing_account:'现有账号'};
+      const routes={chatgpt_subscription:'ChatGPT 订阅',claude_subscription:'Claude 订阅',subscription:'现有订阅',existing_account:'现有账号',native_api_account:'已配置的 API 账号'};
       const approval={never:'原生命令审批 · 从不请求','on-request':'原生命令审批 · 按请求','on-failure':'原生命令审批 · 失败时请求',untrusted:'原生命令审批 · 核对非信任命令'};
       const details=[runtime.provider+' / '+runtime.model,runtime.effort,runtime.sandbox??runtime.permissionMode,
         typeof runtime.networkAccess==='boolean'?(runtime.networkAccess?'网络访问已启用':'网络访问受限'):null,
         runtime.approvalPolicy?(approval[runtime.approvalPolicy]??'原生命令审批 · '+runtime.approvalPolicy):null,
         Number.isSafeInteger(runtime.instructionSourceCount)?'已载入指令来源 '+runtime.instructionSourceCount+' 份':null,
-        routes[runtime.billingRoute]??runtime.billingRoute,runtime.source==='native_configuration'?'沿用原生配置':'项目手动限制'];
+        routes[runtime.billingRoute]??runtime.billingRoute,runtime.serviceOrigin,
+        runtime.source==='native_configuration'?'沿用原生配置':'项目手动限制'];
       $('report-body').textContent+='\n\n实际执行配置 '+details.filter(Boolean).join(' · ');
     }
     if(result.refusal){

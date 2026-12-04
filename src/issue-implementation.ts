@@ -21,6 +21,7 @@ import type {EndedRepairSupplement} from './project-chat.js';
 import type {ScopeBody} from './authority-contract.js';
 import type {RepairPlan} from './repair.js';
 import {assertWorkCurrent} from './project-work-current.js';
+import type {CodexApiAccount} from './live-codex.js';
 
 type Row=Record<string,any>;
 export type RetainedNativeImplementation={
@@ -37,14 +38,16 @@ async function implementationBillingRoute(plan:RepairPlan,request:Implementation
  const billing=plan.billing,age=Date.now()-Date.parse(billing?.observedAt);
  if(billing?.usageCreditsEnabled!==false||!Number.isFinite(age)||age< -60000||age>86400000||
     hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('implementation_billing_unavailable');
- if(billing.mode==='existing_subscription_only')return 'subscription' as const;
- if(billing.mode!=='selected_native_account'||request.nativeExecution!=='inherit'||
-    (choice?.tool!=='gemini'&&choice?.tool!=='opencode'))throw new Error('implementation_billing_unavailable');
+ if(billing.mode==='existing_subscription_only')return {accountRoute:'subscription' as const};
+ if(billing.mode!=='selected_native_account'||!request.nativeExecution||
+    (choice?.tool!=='codex'&&(request.nativeExecution!=='inherit'||choice?.tool!=='gemini'&&choice?.tool!=='opencode')))
+   throw new Error('implementation_billing_unavailable');
  const current=assertWorkCurrent({path:billing.evidence,sha256:billing.evidenceSha256});
  if(current.accountRoute!=='existing_account'||current.observedAt!==billing.observedAt||
     canonical(current.binding.implementationAI?.roles.implementer)!==canonical(choice))
    throw new Error('project_work_billing_route_unverified');
- return 'existing_account' as const;
+ if(choice?.tool==='codex'&&!current.codexApiAccount)throw new Error('project_work_billing_route_unverified');
+ return {accountRoute:'existing_account' as const,codexApiAccount:current.codexApiAccount as CodexApiAccount|undefined};
 }
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
   // Keep intent durable if transport or the following commit fails. A second
@@ -112,7 +115,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   if(plan.project.projectFiles!==request.workspaceRequest.projectFiles||plan.project.expectedImage!==request.workspaceRequest.expectedImage)
     throw new Error('implementation_project_file_scope_changed');
   if(plan.workspace!==grant.workspace||grant.H!==plan.candidate.H||grant.H!==request.workspaceRequest.candidate.H||grant.maxRepairRounds!==request.workspaceRequest.authorization.maxRepairRounds||canonical(grant.allowedPaths)!==canonical(request.workspaceRequest.allowedPaths)||canonical(plan.project.materialPaths)!==canonical(request.workspaceRequest.materialPaths)||canonical(plan.project.protectedPaths)!==canonical(request.workspaceRequest.protectedPaths)||plan.project.contract!==request.workspaceRequest.contract||plan.project.testPlanSha256!==request.workspaceRequest.testPlanSha256)throw new Error('implementation_original_scope_changed');
-  const accountRoute=await implementationBillingRoute(plan,request,selectedAI);
+  const {accountRoute,codexApiAccount}=await implementationBillingRoute(plan,request,selectedAI);
   external.unsent();
   if(operation!==join(request.workspaceRequest.executionRoot,'operation'))throw new Error('implementation_original_operation_changed');
   const recoveryIndex=firstSend?.proof.record.indexSha256;
@@ -177,7 +180,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
         timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),beforeTurn,beforeSendSync:beforeSend,
         dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
     }else{
-      const codex=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(retained?{resumeInterruptedFrom:retained.capture}:{}),...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(native==='inherit'?{}:{restriction:native})}} :
+      const codex=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(retained?{resumeInterruptedFrom:retained.capture}:{}),...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})}} :
         {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:beforeSend,dispatchGate});
       session=codex;
       if(native)external.nativeCommandSession?.(codex,async(sha256,decision)=>{
@@ -324,7 +327,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const projectFiles=plan.project?.projectFiles===true,projectFileToolsVersion=projectFiles?implementationProjectFileToolsVersion(request,proof.manifest):undefined;
   await verifyValidationFiles(record);validateProjectContract(plan.project!,grant);
   if(reference.failureSha256!==hash(canonical(record))||reference.inputSha256!==hash(input)||grant.maxRepairRounds!==1||!projectFiles&&plan.project?.materialView!=='selected_files')throw new Error('implementation_validation_binding_changed');
-  const choice=implementationChoice(request,plan,proof.manifest),accountRoute=await implementationBillingRoute(plan,request,choice);
+  const choice=implementationChoice(request,plan,proof.manifest),{accountRoute,codexApiAccount}=await implementationBillingRoute(plan,request,choice);
   const editProfile=implementationEditProfile(request,plan,proof.manifest);
   const refresh=async()=>{await external.refresh();await verifyValidationFiles(record);if(await exists(join(operation,'revoked.json')))throw new Error('repair_revoked');};
   const writerGate=(lease:Awaited<ReturnType<typeof acquireWorkspace>>)=>new RepairTools(plan.workspace,directory,grant,lease,plan.nodeExecutable,structuredClone(proof.current),plan.candidate.H,async d=>{const t=await testProject(plan.workspace,d,plan.project!,{refresh,start:effect=>external.check(effect),expectedImage:external.testImage});if(!t.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(t);},effect=>external.check(effect),refresh,projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]},editProfile,proof.initial,Boolean(native));
@@ -360,7 +363,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
       dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
   }else session=await BoundedCodexSession.start({...selectedProviderOptions(choice,'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit correction of the retained Issue implementation',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',
    ...(native?{nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,
-     ...(resumeCompletedFrom?{resumeCompletedFrom}:{}),...(native==='inherit'?{}:{restriction:native})}}:{
+     ...(resumeCompletedFrom?{resumeCompletedFrom}:{}),...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})}}:{
      projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,
      gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)}}),
    beforeNativeLaunch:()=>{launchAttempted=true;},afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:()=>external.check(),dispatchGate});
