@@ -127,7 +127,7 @@ function appendSupplementReview(row,planning){
     else if(planning.environmentChanged)row.append(el('p','原双审报告继续保留。请在原工作登记的验证环境中重新审查。','small'));
     else if(planning.recordedApproved)row.append(el('p','原意见通过，当前采用依据待核。','small'));
     if(planning.candidateH)row.append(el('p','报告对应提交 '+planning.candidateH,'small'));
-    for(const [company,report] of [['OpenAI',planning.openai],['Moonshot',planning.moonshot]]){
+    for(const [company,report] of [['OpenAI',planning.openai],[planning.impactCompany||'Moonshot',planning.moonshot]]){
       if(!report)continue;
       const detail=append(el('details'),el('summary',company+' · '+report.verdict),el('p',report.report,'chat-text'));
       const questions=report.ownerQuestions??[];

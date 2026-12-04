@@ -47,7 +47,7 @@ type ProjectTestRegistration={repository:string;path:string;sha256:string};
 export type ProjectWorkConfiguration={root:string;executor:{path:string;sha256:string};verification:DockerConfig;preparationTimeoutMs?:number;
   projectTests?:ProjectTestRegistration[];owner:Omit<AuthorityProfile,'repository'|'issue'|'kind'|'schemaVersion'>};
 type ReviewExecutionKind = 'fixture' | 'native_capture';
-type ReviewCommandKind='issue'|'integration';
+type ReviewCommandKind='issue'|'integration'|'supplement';
 type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string;
   nativeReview?:{kind:ReviewCommandKind;H:string;control:IssueReviewCommandControl}};
 type IntegrationTarget=Pick<WorkIntegrationPreviewInput,'B'|'target'>;
@@ -334,9 +334,7 @@ export class ProjectWork{
     }else if(revise){
       throw new Error('project_supplement_review_binding_changed');
     }
-    const peer=currentAIChoice('verifier_impact');
-    if(peer?.tool!=='kimi'||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||peer.project.nodeId!==scope.repository.nodeId)
-      throw new Error('project_issue_review_second_company_required');
+    const peer=this.projectReviewPeer(scope);
     const job:Job={stop:false,promise:Promise.resolve(),ownerWork:work.id};
     const admit=()=>{
       const current=this.store.get(scope,work.id);
@@ -351,7 +349,8 @@ export class ProjectWork{
     job.promise=(async()=>{
       await mkdir(join(this.config.root,'supplement-planning'),{recursive:true,mode:0o700});
       await planAndReviewSupplement(this.config.root,source,peer,config,source.verification?.executor??this.config.verification,check,admit,()=>job.stop,
-        session=>{job.session=session;},stop=>{job.stopPeer=stop;},revise,recheck);
+        session=>{job.session=session;},stop=>{job.stopPeer=stop;},revise,recheck,
+        (control,H)=>{job.nativeReview={kind:'supplement',H,control};});
     })().catch(()=>{/* The intent and any partial review stay available at the fixed original path. */}).finally(()=>this.issueReviews.delete(path));
     return {state:'running',requestId:input.requestId};
   }
@@ -699,7 +698,7 @@ export class ProjectWork{
   }
   private projectReviewPeer(scope:ProjectChatScope){
     const chosen=currentAIChoice('formal_peer');
-    const peer=chosen?.tool==='agy'?chosen:currentAIChoice('verifier_impact');
+    const peer=chosen&&chosen.tool!=='codex'?chosen:currentAIChoice('verifier_impact');
     if(!isProjectReviewPeer(peer)||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||
        peer.project.nodeId!==scope.repository.nodeId)throw new Error('project_issue_review_second_company_required');
     return peer;
@@ -1945,7 +1944,7 @@ export class ProjectWork{
   async answerNativeCommand(scope:ProjectChatScope,id:string,value:unknown){
     const body=value as Row,d=this.store.get(scope,id);
     if(body?.review!==undefined){
-      if(!exactKeys(body,['review','requestId','sha256','decision'])||!['issue','integration'].includes(body.review)||
+      if(!exactKeys(body,['review','requestId','sha256','decision'])||!['issue','integration','supplement'].includes(body.review)||
          body.requestId!==d.requestId||!isAuthorityDigest(body.sha256)||!['accept','decline'].includes(body.decision)||d.stopRequested)
         throw new Error('native_command_approval_changed');
       const job=[...this.issueReviews.values()].find(job=>job.ownerWork===id&&!job.stop&&

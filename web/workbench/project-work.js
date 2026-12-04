@@ -11,7 +11,7 @@ function projectWorkDetailRunning(d){
   return detail?.draft&&detail.draft.id===d.selected&&
     ([detail.explanation,detail.issueReview,detail.issueRevision,detail.integrationReview,
       ...(detail.sharedRequests||[]).map(receipt=>receipt.delivery?.explanation)].some(job=>job?.state==='running')||
-      detail.execution?.requests?.some(request=>request.controllerActive));
+      detail.execution?.requests?.some(request=>request.controllerActive)||!!detail.reviewCommands?.length);
 }
 function projectExplanationRetry(explanation){
   const reason=explanation.reason;
@@ -334,7 +334,7 @@ function renderProjectWork(){
     const implementationCommand=current?.execution?.nativeCommand;
     const nativeCommands=[
       ...(implementationCommand?[{title:'Codex 正等待这条命令的决定',command:implementationCommand,requestId:current.execution.id}]:[]),
-      ...(d.detail.reviewCommands||[]).map(command=>({title:'Antigravity 正等待'+(command.kind==='issue'?' Issue 审核':'组合审核')+'的命令决定',
+      ...(d.detail.reviewCommands||[]).map(command=>({title:'Antigravity 正等待'+({issue:' Issue 审核',integration:'组合审核',supplement:'补充要求审核'}[command.kind])+'的命令决定',
         command,requestId:item.requestId,review:command.kind}))
     ];
     for(const {title,command,requestId,review} of item.stopRequested?[]:nativeCommands){

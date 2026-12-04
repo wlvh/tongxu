@@ -5,7 +5,7 @@ import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {exists,regular,processState} from './repair-workspace.js';
 import {fixedGit,prepareWorkProposal,readWorkProposal,type FixedRepository} from './project-work-preparation.js';
-import {readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview} from './project-issue-review.js';
+import {readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview,type IssueReviewCommandControl,type ReviewMaterial} from './project-issue-review.js';
 import {reviewAttempt} from './project-review-recovery.js';
 import {writeFixed} from './project-work-runtime.js';
 import {assertWorkEnvironmentEnded,prepareWorkEnvironment,readWorkEnvironment,type WorkEnvironment} from './project-work-environment.js';
@@ -268,6 +268,7 @@ function canReviewEnvironment(original:SupplementPlanningSource,result:ReviewedV
 }
 const reviewStatus=(result:ReviewedVersion)=>({state:'returned' as const,approved:result.review.approved,
   openai:result.review.correctness.exchanged,moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind,
+  ...(result.review.minimality.company?{impactCompany:result.review.minimality.company}:{}),
   reviewSha256:reviewSha256(result),candidateH:result.material.head,canRevise:canRevise(result),
   ...(result.review.unresolvedFindings?{unresolvedFindings:result.review.unresolvedFindings,reason:result.review.reason}:{})});
 function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlanning>>>,selected?:SupplementVerification,
@@ -335,7 +336,7 @@ export async function readSharedSupplementPlanning(root:string,group:SupplementG
 }
 export async function planAndReviewSupplement(root:string,source:SupplementPlanningSource,peer:AIRuntimeChoice,config:RepairConfig,verification:DockerConfig,
   check:()=>Promise<void>,admit:()=>void,stopped:()=>boolean,onSession:(s:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,
-  revise?:string,recheck?:SupplementEnvironmentReview){
+  revise?:string,recheck?:SupplementEnvironmentReview,onNativeCommand?:(control:IssueReviewCommandControl,H:string)=>void){
   const directory=supplementPlanningDirectory(root,source.input);
   return withQueueRepairLock(join(root,'supplement-planning'),source.input.requestId.slice('supplement-'.length),async()=>{
     await check();await privateDirectory(directory,!await exists(directory));
@@ -357,6 +358,9 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     }
     source=original;
     let current=versions.path,prior=versions.previous,changedEnvironment=versions.changedEnvironment,environmentReview=versions.environmentReview;
+    const review=(material:ReviewMaterial)=>runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer,undefined,undefined,
+      config.executionKind==='fixture'&&peer.tool!=='agy'?undefined:{objects:source.source.path},
+      onNativeCommand?control=>onNativeCommand(control,material.head):undefined);
     if(revise){
       if(environmentReview?.kind==='shared'&&!reviewingAgain||versions.result.state!=='returned'||!addingProof&&!mismatch&&!canRevise(versions.result)||
          reviewSha256(versions.result)!==revise)return {state:versions.result.state};
@@ -384,7 +388,7 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
         {refresh:check,expectedImage:selected!.imageId,start:effect=>{admit();effect();}});
       const {material}=reviewedMaterial(revisionSource(source,prior,changedEnvironment),prior.revision,environment,false,
         environmentReview.kind==='shared'?environmentReview.members:undefined);
-      await runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer);
+      await review(material);
       return {state:'returned'};
     }
     source=revisionSource(source,prior,changedEnvironment);
@@ -402,7 +406,7 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     await assertReviewedPreparation(preparedDirectory,source,prior);
     const revision=requirement(prepared.proposal),{material}=reviewedMaterial(source,revision,prepared.validationEnvironment);
     if(prior&&!changedEnvironment&&canonical(prior.revision)===canonical(revision))return {state:'awaiting_requirements'};
-    await runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer);
+    await review(material);
     return {state:'returned'};
   });
 }
