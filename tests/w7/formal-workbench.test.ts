@@ -36,6 +36,7 @@ import {IssueImplementationControls,supplementTestPlan} from '../../src/issue-im
 import {BoundedCodexSession} from '../../src/repair-native.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {OwnerControls} from '../../src/owner-controls.js';
+import {AuthorityRecords} from '../../src/authority-store.js';
 import {freezeRepairInbox,type PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {resourceAction} from '../../src/resource-claims.js';
 import {resourceRequestHash} from '../../src/resource-contract.js';
@@ -1896,16 +1897,17 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const scenario of ['approval','native-approval','native-agy','blockers','second-work','native-second-work'] as const)test({
+for(const scenario of ['approval','native-approval','native-agy','native-agy-refused','blockers','second-work','native-second-work'] as const)test({
  approval:'Issue approval seals both original exchanges until the first-input check',
  'native-approval':'Issue approval reads both native reviews from separate exact checkouts',
  'native-agy':'Issue approval binds a selected Antigravity Gemini seat to its original exchange',
+ 'native-agy-refused':'Issue review reads the original Antigravity refusal and sends no second input',
  blockers:'Issue approval cannot drop an initial blocker in the exchange',
  'second-work':'Issue revision reads back the original review and findings of the second work',
  'native-second-work':'Issue revision uses native source and preserves the original review of the second work'
 }[scenario],async t=>{
  const secondWork=scenario==='second-work'||scenario==='native-second-work';
- const google=scenario==='native-agy';
+ const refused=scenario==='native-agy-refused',google=scenario==='native-agy'||refused;
  const useNative=google||scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -1914,7 +1916,7 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
    .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:')
    .replace(/problem=!refutation[^;]+;/,originalBlocker?'problem=context.peer===null;':'$&'));
  const originalImpact=await readFile(peer.binary,'utf8'),model=google?'gemini-4-neon':'fixture/model-next';
- const impact=google?originalImpact.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
+ let impact=google?originalImpact.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
    .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
    .replace('result={sessionId:session,configOptions:options()','result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()')
    .replace("let session=","let waiting;let session=")
@@ -1929,6 +1931,10 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
      emit(chunk(outputText));
    }`):
    originalImpact;
+ const refusalMessage='Original native review refusal, explicitly reported by the provider.';
+ if(refused)impact=impact.replace("waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}})",
+   "waiting.chunk);emit({id:waiting.id,result:{stopReason:'refusal'}})")
+   .replace('waiting={id:m.id,chunk:chunk(outputText)}','waiting={id:m.id,chunk:chunk('+JSON.stringify(refusalMessage)+')}');
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
      "received=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1)),envelope=received.taskAndEvidence?.originalInput?JSON.parse(fs.readFileSync(received.taskAndEvidence.originalInput.path,'utf8')):received.taskAndEvidence??received")
@@ -1963,6 +1969,19 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
   await assert.rejects(commandControl!.decide('0'.repeat(64),'accept'),/native_command_approval_changed/);
   await commandControl!.decide(command.sha256,'accept');
   await assert.rejects(commandControl!.decide(command.sha256,'accept'),/native_command_approval_changed/);
+ }
+ if(refused){
+   await assert.rejects(reviewing,/native_model_refused/);
+   const receipt=await readProjectIssueReview(directory,material,()=>assert.fail('a refusal cannot approve'));
+   assert.equal(receipt?.state,'refused');
+   assert.equal(receipt.refusal.company,'Google');
+   assert.equal(receipt.refusal.model,model);
+   assert.equal(receipt.refusal.message,refusalMessage);
+   assert.equal((await peer.calls()).length,1);
+   await assert.rejects(runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},
+     undefined,undefined,{objects:f.entry.objects,...(related?{related}:{})}),/project_issue_review_original_unknown/);
+   assert.equal((await peer.calls()).length,1);
+   return;
  }
  await reviewing;
  if(useNative){
@@ -3196,7 +3215,8 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
    expiresAt:new Date(Date.now()+3600000).toISOString()});
  const catalog=JSON.parse(await readFile(f.catalog,'utf8')),entry=catalog.entries[0];
  if(scope==='project')entry.repair.allowedPaths=[];
- entry.authorization={receive:receive.sha,implement:receive.sha,test:receive.sha};
+ const optional=entry.authorization.implement;
+ entry.authorization.receive=receive.sha;
  const config=JSON.parse(await readFile(entry.config.path,'utf8'));
  config.executionKind='native_capture';
  const executor=canonical(config);
@@ -3217,7 +3237,15 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  const path=await host.nativeReviewWorkspace();
  assert.notEqual(path,f.entry.objects);
  assert.equal(await git(path,['rev-parse','HEAD']),f.live.candidate.H);
- assert.equal((await host.fixAvailable()).available,false);
+ const sourceRequests=AuthorityRecords.prototype.sourceRequests;
+ const sources=t.mock.method(AuthorityRecords.prototype,'sourceRequests',function(this:AuthorityRecords,grant:string){
+   if(grant===optional)throw new Error('fixture_repair_authority_source_unavailable');
+   return sourceRequests.call(this,grant);
+ });
+ await host.refresh();
+ await host.renewOwnerSources();
+ assert.deepEqual(sources.mock.calls.map(call=>call.arguments[0]),[receive.sha,receive.sha]);
+ assert.deepEqual(await host.fixAvailable(),{available:false,reason:'fixture_repair_authority_source_unavailable'});
  assert.equal((await f.calls()).length,0);
 });
 

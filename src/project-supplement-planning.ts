@@ -132,7 +132,7 @@ function reviewedMaterial(source:SupplementPlanningSource,revision:Requirement,e
 async function readRequirementReview(directory:string,reviewed:Omit<ReviewedVersion,'review'>){
   const review=await readProjectIssueReview(directory,reviewed.material);
   if(review?.state!=='returned')return {state:review?.state??(await exists(directory)?'pending_or_unknown' as const:'ready_to_retry' as const),
-    ...(review?.reason?{reason:review.reason}:{})};
+    ...(review?.reason?{reason:review.reason}:{}),...(review?.state==='refused'?{refusal:review.refusal}:{})};
   return {state:'returned' as const,...reviewed,review};
 }
 const requirement=(proposal:{goal:string;acceptance:string[];validation:WorkValidation}):Requirement=>
@@ -281,7 +281,8 @@ function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlann
   const requiresSharedEnvironment=result.state==='returned'&&result.review.approved&&versions.source.context?.kind==='shared'&&!result.verification?.imageId;
   const requiresMemberReview=result.state==='returned'&&result.review.approved&&recheck?.kind==='member'&&
     versions.source.context?.kind==='member'&&canonical(versions.source.context.decision)===canonical(recheck.previousDecision);
-  return {...(result.state==='returned'?reviewStatus(result):{state:result.state,...('reason' in result?{reason:result.reason}:{})}),version,
+  return {...(result.state==='returned'?reviewStatus(result):{state:result.state,...('reason' in result?{reason:result.reason}:{}),
+    ...('refusal' in result&&result.refusal?{refusal:result.refusal}:{})}),version,
     ...(versions.source.context?.kind==='member'?{memberDecisionSha256:versions.source.context.decision.inputSha256}:{}),
     ...(environmentChanged?{approved:false,canRevise:true,environmentChanged:true}:{}),
     ...(requiresSharedEnvironment||requiresMemberReview?{approved:false,recordedApproved:true,canRevise:true,environmentRecheck:true}:{}),

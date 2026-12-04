@@ -145,43 +145,49 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(workspace?.lease)await releaseWorkspace(workspace.workspace,workspace.lease,'ended_formal_review_replaced',true);
   return this.records().replaceEndedDual(this.operation,this.round,stages.map(s=>s.stage.key),ended,workspace,this.observations);
  }
- private observingOwner?:Promise<void>;
+ private observingOwner=new Map<string,Promise<void>>();
  ownerObservationInterval(){
   return Math.floor(this.q.authority().configuration().profile.maxObservationAgeMs/2);
  }
  async renewOwnerSources(){
-  if(this.observations.length)await this.sources();
+  if(this.observations.length)await this.sources(this.active?[this.active.authorization]:[]);
  }
- private sources(){
-  return this.observingOwner??=this.readOwnerSources().finally(()=>{this.observingOwner=undefined;});
+ private sources(additional:string[]){
+  const grants=[...new Set([this.request.authorization.receive,...additional])].sort(),key=canonical(grants);
+  const pending=this.observingOwner.get(key);
+  if(pending)return pending;
+  const read=this.readOwnerSources(grants).finally(()=>this.observingOwner.delete(key));
+  this.observingOwner.set(key,read);
+  return read;
  }
- private async readOwnerSources(){
+ private async readOwnerSources(grants:string[]){
   const authority=this.q.authority(),{profile}=authority.configuration(),refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
-  for(const grant of Object.values(this.request.authorization))for(const ref of authority.sourceRequests(grant))refs.set(ref.proposalSha256,ref);
+  for(const grant of grants)for(const ref of authority.sourceRequests(grant))refs.set(ref.proposalSha256,ref);
   const root=join(this.directory,'authority-'+randomUUID());
   const retryRoot=join(this.directory,'authority-'+randomUUID());
-  try{
-   await mkdir(root,{recursive:true,mode:0o700});
-   const readings=await Promise.allSettled([...refs.values()].map(ref=>
+  const started=Date.now();
+  await mkdir(root,{recursive:true,mode:0o700});
+  const readings=await Promise.allSettled([...refs.values()].map(ref=>
      readOwnerSource(profile,ref.proposalSha256,ref.commentId,join(root,ref.proposalSha256),this.request.nativePrimaryWorkspace?async()=>{
        await mkdir(retryRoot,{recursive:true,mode:0o700});
        return join(retryRoot,ref.proposalSha256);
      }:undefined)));
-   // The watchdog sees one complete snapshot even while reads are in flight.
-   this.observations=readings.map(reading=>{
-    if(reading.status==='rejected')throw reading.reason;
-    return reading.value;
-   });
-  }catch(error){
-   this.observations=[];
-   throw error;
+  const current=new Map(this.observations.map(observation=>[observation.proposalSha256,observation]));
+  for(const [index,ref] of [...refs.values()].entries()){
+   const result=readings[index]!,prior=current.get(ref.proposalSha256);
+   if(result.status==='rejected'){
+    if(!prior||Date.parse(prior.readAt)<=started)current.delete(ref.proposalSha256);
+   }else if(!prior||Date.parse(prior.readAt)<=Date.parse(result.value.readAt))current.set(ref.proposalSha256,result.value);
   }
+  this.observations=[...current.values()];
+  const failure=readings.find(result=>result.status==='rejected');
+  if(failure?.status==='rejected')throw failure.reason;
  }
- async refresh(stage?:FormalStage){
+ async refresh(stage?:FormalStage,additional:string[]=[]){
   this.accepting();if(this.records().state(this.operation).stopped)throw new Error('formal_stopped');await this.live();this.records().check(this.operation);if(hash(await regular(this.request.configRef.path))!==this.request.configRef.sha256||canonical(JSON.parse((await regular(this.request.configRef.path)).toString()))!==canonical(this.config))throw new Error('formal_original_executor_config_changed');
   const billing=this.config.billing,age=Date.now()-Date.parse(billing?.observedAt);if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(age)||age < -60000||age>86400000||hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('formal_billing_boundary_unavailable');
   for(const ref of this.config.allowedInstructionSources)if(hash(await regular(ref.path))!==ref.sha256)throw new Error('instruction_source_changed');
-  await this.sources();this.accepting();this.records().check(this.operation,this.observations);
+  await this.sources(stage?[stage.authorization,...additional]:additional);this.accepting();this.records().check(this.operation,this.observations);
   if(stage){for(const r of stage.resources){const state=this.q.resources().status(resourceRequestHash(r));if(state.state!=='prepared_not_sent'&&state.state!=='refused')await resourceAction(this.q.directory,resourceRequestHash(r),'lookup',r.role);}this.records().checkStage(this.operation,stage.key,this.observations);}
   if(this.refreshCombination){
    this.checkCombination=undefined;
@@ -214,7 +220,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
      return !status||status.state==='prepared_not_sent'&&status.claimAttempts===0;
     });
     if(unsent.length){
-     await this.refresh();
+     await this.refresh(undefined,[stage.authorization]);
      // A read-only capabilities failure can leave the stage registered before
      // its first claim. Resume that exact request through the original gate.
      await this.claimStageResources(unsent);
@@ -223,7 +229,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    }
    return stage;
   }
-  await this.refresh();const action=this.action(phase,phase==='candidate',testPlanSha256),intent=this.intent(phase),authorization=this.request.authorization[phase==='candidate'?'test':phase==='analysis'?'receive':'implement'];const actorRole=action.projectFiles?'implementer':'background';this.q.authority().reserveAction(intent,action,actorRole,authorization,this.observations);
+  const authorization=this.request.authorization[phase==='candidate'?'test':phase==='analysis'?'receive':'implement'];
+  await this.refresh(undefined,[authorization]);const action=this.action(phase,phase==='candidate',testPlanSha256),intent=this.intent(phase);const actorRole=action.projectFiles?'implementer':'background';this.q.authority().reserveAction(intent,action,actorRole,authorization,this.observations);
   const resources:ResourceRequest[]=this.request.budgets.filter(b=>b.phase===phase).map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:action.repository,operation:this.operation,authorityIntent:intent,role:actorRole,actionSha256:hash(canonical(action))}));
   const stage:FormalStage={key,role,candidate:this.request.candidate,inputSha256:hash(input),systemSha256:hash(system),materialSha256:this.material.sha256,actorRole,directory:join(this.directory,key.replace('/','-')),authorityIntent:intent,budgetIntent:intent,action,authorization,resources};
   this.records().prepareStage(this.operation,stage);
@@ -250,7 +257,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   this.repairImage=supplement?.expectedImage;
   if(work.bytes&&work.test)await writeFixed(work.test.testPlan,work.bytes);
   if(supplement&&work.test)await checkFormalWorkTests(supplement,work.test);
-  await this.refresh();
+  await this.refresh(undefined,work.test||supplement?[this.request.authorization.test]:[]);
   for(const plan of [work.test,supplement]){
    if(plan)this.q.authority().reserveAction(this.intent('supplement-validation-'+plan.testPlanSha256),this.action('fix',true,plan.testPlanSha256),
      this.request.project.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
@@ -471,11 +478,11 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     undefined,undefined,current,plan.project?.nativeWorkingTree===true);
   return this.gate;
  }
- private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract,expectedImage=this.repairImage){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');await this.refresh(this.active);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
-  const start={expectedImage,refresh:async()=>{await this.refresh(this.active);this.q.authority().refreshReservedAction(intent,this.observations);beforeRegistration?.();},start:(effect:()=>void)=>{this.accepting();beforeRegistration?.();this.q.authority().refreshReservedAction(intent,this.observations);this.effect(this.activeStage(),effect);}};
+ private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract,expectedImage=this.repairImage){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');const authorization=this.request.authorization.test;await this.refresh(this.active,[authorization]);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,test.projectFiles?'implementer':'background',authorization,this.observations);
+  const start={expectedImage,refresh:async()=>{await this.refresh(this.active,[authorization]);this.q.authority().refreshReservedAction(intent,this.observations);beforeRegistration?.();},start:(effect:()=>void)=>{this.accepting();beforeRegistration?.();this.q.authority().refreshReservedAction(intent,this.observations);this.effect(this.activeStage(),effect);}};
   const result=await testProject(this.plan.workspace,directory,supplement??this.plan.project!,start);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');this.progress('registered_test',{stage:this.active.key,testPlanSha256:result.testPlanSha256,passed:result.passed,H:result.H,T:result.T});return result;
  }
- async fixAvailable(){try{await this.refresh();this.q.reviewRecords().formalFixAllowed(this.operation);const action=this.action('fix'),test=this.action('fix',true);this.q.authority().reserveAction(this.intent('fix'),action,action.projectFiles?'implementer':'background',this.request.authorization.implement,this.observations);this.q.authority().reserveAction(this.intent('fix-test'),test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
+ async fixAvailable(){try{await this.refresh(undefined,[this.request.authorization.implement,this.request.authorization.test]);this.q.reviewRecords().formalFixAllowed(this.operation);const action=this.action('fix'),test=this.action('fix',true);this.q.authority().reserveAction(this.intent('fix'),action,action.projectFiles?'implementer':'background',this.request.authorization.implement,this.observations);this.q.authority().reserveAction(this.intent('fix-test'),test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
   return {available:true,reason:null};}catch(error){return {available:false,reason:error instanceof Error?error.message:'formal_fix_authority_unavailable'};}}
  /** Revalidate a legacy published repair in a new read-only checkout. The
   * previous repair and its result stay fixed, including the missing test. */

@@ -121,6 +121,11 @@ function appendSupplementReview(row,planning){
   else if(planning.state==='awaiting_requirements')row.append(el('p',planning.missingCandidateMembers?.length
     ?'共同准备时有成员缺少受测候选，原补充仍在等待采用。':'原准备需要补足要求或验收定义。','small'));
   else if(planning.state==='pending_or_unknown')row.append(el('p','原审查已登记，完整结论待核。','small'));
+  else if(planning.state==='refused'&&planning.refusal){
+    const label=planning.reason==='native_model_cyber_policy_refused'?'原生模型报告网络安全拒绝':'原生模型拒绝本轮审核';
+    row.append(append(el('details'),el('summary',label+' · '+planning.refusal.company+' '+planning.refusal.model),
+      el('p',planning.refusal.message,'chat-text')));
+  }
   else if(planning.state==='ready_to_retry')row.append(el('p',planning.reason==='project_issue_review_attachment_required'
     ?'原第二席报告收到的材料被截断，原件已保存。可沿同一收件用完整材料继续审查。'
     :'原补充保存，可沿同一条收件继续准备或审查。','small'));

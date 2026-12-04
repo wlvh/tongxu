@@ -4,8 +4,8 @@ import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {regular,exists,git,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout} from './repair-workspace.js';
 import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {BoundedCodexSession,nativeProjectInput,projectIssueDraftSchema,readRepairSession} from './repair-native.js';
-import {acpOptions,checkAcpSessionEvents,ExtraCliSession,extraProfileFiles,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier,retainKimiDataConfig} from './additional-cli.js';
+import {BoundedCodexSession,nativeProjectInput,projectIssueDraftSchema,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
+import {acpOptions,checkAcpSessionEvents,ExtraCliSession,extraProfileFiles,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier,readAgyRefusalText,retainKimiDataConfig} from './additional-cli.js';
 import {agyClosedSession,verifyAgyPermissionReplies,type AgyPermissionDecision} from './agy-permissions.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {formalSeatPrompt,independentPeerCompany} from './formal-peer-policy.js';
@@ -198,7 +198,7 @@ async function exchangeSources(directory:string,request:ReviewRequest,paths:stri
   return material;
 }
 
-async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2){
+async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2,observeRefusal=false){
   await checkCapture(directory);
   const [rawIn,rawOut,rawBoundaries,rawSession,rawExit]=await Promise.all([
     read(directory,'stdin.ndjson'),read(directory,'stdout.ndjson'),read(directory,'prompt-boundaries.ndjson'),read(directory,'session.json'),read(directory,'exit.json')
@@ -291,13 +291,18 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
       boundary.stdoutEvents<=previous||boundary.stdoutEvents>end||
       received.slice(previous+1,boundary.stdoutEvents).some(item=>item.params?.update?.sessionUpdate==='agent_message_chunk'))throw new Error('project_issue_review_peer_boundary_changed');
     previous=end;
-    let input=prompt.params.prompt[0].text;
+    const wireInput=prompt.params.prompt[0].text;
+    let input=wireInput;
     if(request.agyLocalEvidence){
       const original=(await read(directory,peerInputName(index+1))).toString();
       if(input!==agyReviewWireInput(request,directory,index+1,original))throw new Error('project_issue_review_peer_binding_changed');
       input=reviewWireInput(request,'minimality',original);
     }
-    turns.push({input,final:parseAcpPrompt(received.slice(boundary.stdoutEvents,end+1),sessionId,matches[0].result,request.peer,!!request.nativeReview,agy)});
+    const events=received.slice(boundary.stdoutEvents,end+1),result=matches[0].result;
+    if(observeRefusal&&agy&&result?.stopReason==='refusal'){
+      const message=readAgyRefusalText(events,sessionId,result,request.peer);
+      turns.push({input,final:message,refusal:{message,requestId:prompt.id as number,inputSha256:hash(wireInput)}});
+    }else turns.push({input,final:parseAcpPrompt(events,sessionId,result,request.peer,!!request.nativeReview,agy)});
   }
   if(received.slice(previous+1).some(item=>item.params?.update?.sessionUpdate==='agent_message_chunk'))throw new Error('project_issue_review_peer_boundary_changed');
   return {sessionId,turns,company:independentPeerCompany(agy?'agy':'kimi')};
@@ -457,7 +462,23 @@ function isAttachmentCorrection(request:ReviewRequest,corrected:ReviewRequest){
 
 type ProjectIssueReviewRead=(Extract<Awaited<ReturnType<typeof readReviewAttempt>>,{state:'returned'}>&{originalInputTruncation?:true})|
   Exclude<Awaited<ReturnType<typeof readReviewAttempt>>,{state:'returned'}>|
-  {state:'ready_to_retry';issueBodySha256:string;reason?:string};
+  {state:'ready_to_retry';issueBodySha256:string;reason?:string}|
+  {state:'refused';issueBodySha256:string;reason:'native_model_refused'|'native_model_cyber_policy_refused';
+    refusal:{company:'Google'|'OpenAI';model:string;message:string;inputSha256:string}};
+async function readIssueReviewRefusal(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,request:ReviewRequest,reason:string){
+  try{
+    original.assertReturnedEnded();
+    if(reason==='native_model_cyber_policy_refused'){
+      const refusal=await readCodexCyberRefusal(join(original.path,'correctness'),{operation:original.path,H:request.material.head});
+      if(refusal.provider!=='openai')return null;
+      return {company:'OpenAI' as const,model:refusal.model,message:refusal.message,inputSha256:refusal.inputSha256};
+    }
+    if(request.peer.tool!=='agy')return null;
+    const peer=await peerCapture(join(original.path,'minimality'),request,1,true),refusal=peer.turns.at(-1)?.refusal;
+    if(!refusal||peer.turns.filter(turn=>turn.refusal).length!==1)return null;
+    return {company:'Google' as const,model:request.peer.model,message:refusal.message,inputSha256:refusal.inputSha256};
+  }catch{return null;}
+}
 export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind'],includeReworkFindings=false):Promise<ProjectIssueReviewRead>{
   try{
     const original=await reviewAttempt(directory);
@@ -470,6 +491,11 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
     const request=JSON.parse(original.request.toString()) as ReviewRequest;
     if(canonical(request.material)!==canonical(material)||!isProjectReviewPeer(request.peer)||
        !['fixture','native_capture'].includes(request.executionKind)||expectedKind&&request.executionKind!==expectedKind)return result;
+    if(result.reason==='native_model_refused'||result.reason==='native_model_cyber_policy_refused'){
+      const refusal=await readIssueReviewRefusal(original,request,result.reason);
+      if(refusal)return {state:'refused',issueBodySha256:material.issue.bodySha256,reason:result.reason,refusal};
+      return result;
+    }
     try{original.proveUnstarted();return {...result,state:'ready_to_retry' as const};}
     catch{/* A submitted turn needs separate proof of the known failure. */}
     const failed=await endedInlineAgyReview(original,request);

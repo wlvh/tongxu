@@ -269,8 +269,14 @@ function renderProjectWork(){
             issueBodySha256:item.issue.bodySha256,proposalSha256:revision.bodySha256}));section.append(publish);
         }else section.append(el('p',revision.state==='running'?'作者正在修订。':'原修订请求已保留，结果待核。','small'));
       }
+    }else if(issueReview?.state==='refused'&&issueReview.refusal){
+      const label=issueReview.reason==='native_model_cyber_policy_refused'?'原生模型报告网络安全拒绝':'原生模型拒绝本轮审核';
+      section.append(append(el('details',null,'panel'),el('summary',label+' · '+issueReview.refusal.company+' '+issueReview.refusal.model),
+        el('p',issueReview.refusal.message,'chat-text')));
     }else if(issueReview){
-      section.append(el('p',issueReview.state==='ready_to_retry'?'两席均已核实未发送审查输入，可继续本版审查。':issueReview.state==='running'?'正在进行本版 Issue 的独立审查和交流。':'本版 Issue 的原审查保留，完整结论待核。','small'));
+      section.append(el('p',issueReview.state==='ready_to_retry'?
+        issueReview.reason==='project_issue_review_attachment_required'?'原第二席报告收到的材料被截断，原件已保存。可用完整材料继续本版审查。':'两席均已核实未发送审查输入，可继续本版审查。':
+        issueReview.state==='running'?'正在进行本版 Issue 的独立审查和交流。':'本版 Issue 的原审查保留，完整结论待核。','small'));
       if(issueReview.reason==='formal_pass_has_unresolved_work')
         section.append(el('p','原审查的通过结论和它列出的未解决项冲突。需要核实该审查结论。','github-error'));
     }
