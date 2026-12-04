@@ -228,7 +228,8 @@ export class BoundedCodexSession {
     if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer&&!nativeExplanation ||
       o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||
       o.nativeProject.deliveryExplanation===true&&!nativeExplanation ||
-      o.nativeProject.commandApproval===true&&(o.role!=='implementer'||o.candidate.repository!=='local/project-repair') ||
+      o.nativeProject.commandApproval===true&&!(o.role==='implementer'&&o.candidate.repository==='local/project-repair'||
+        nativeReviewer&&o.candidate.kind==='github-pr') ||
       o.projectPreparation&&!nativePreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
       !o.arrangementSource || !o.dispatchGate || !o.beforeTurn ||
       resolve(o.nativeProject.workspace) !== o.nativeProject.workspace ||

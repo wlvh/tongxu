@@ -134,7 +134,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         scopeSource:config.scopeSource,arrangementSource:'Formal review with the original reviewer retained through verification and authorized repair',
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
         timeoutMs:config.timeoutMs,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
-        ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,...nativePrimary,checkRunning:()=>host.effect(host.activeStage(),()=>{})}}:
+        ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,
+          ...nativePrimary,checkRunning:()=>host.effect(host.activeStage(),()=>{})}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
           check:async()=>{await host.refresh(host.activeStage());},
           call:async(p,before)=>host.activeStage().role==='fix'?(await host.factGate()).call(p,before):readonly!.call(p,before)
@@ -226,7 +227,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
           scopeSource:config.scopeSource,disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
           timeoutMs:config.timeoutMs,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
-          ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,...nativePrimary,
+          ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,commandApproval:true as const,...nativePrimary,
             checkRunning:()=>host.effect(host.activeStage(),()=>{})},arrangementSource:'Independent same-company emergency review in its own project checkout'}:{}),
           beforeTurn:async()=>{await host.refresh(stageForPeer());if(nativePeer)await workspaceCurrent();},beforeSendSync:()=>host.assertCombinationCurrent(),
           dispatchGate:effect=>host.submit(stageForPeer(),effect)

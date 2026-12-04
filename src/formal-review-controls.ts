@@ -153,9 +153,20 @@ export class FormalReviewControls{
    return required||ordinaryWork?[{entry:entry.id,issue:entry.issue.number,required,...source}]:[];
   });
  }
+ private nativeCommand(host:QueueFormalRoundHost){
+  for(const [session,provider,seat] of [[host.dual.gpt,'Codex','correctness'],[host.dual.codexPeer,'Codex','impact']] as const){
+   const command=session?.currentCommandApproval();
+   if(command)return {session,command:{...command,provider,seat},respond:(sha256:string,decision:AgyPermissionDecision)=>
+     session!.respondToCommandApproval(sha256,decision)};
+  }
+  const session=host.dual.kimi,command=session?.tool==='agy'?session.currentCommandApproval():null;
+  return command&&{session,command:{...command,provider:'Antigravity',seat:'impact' as const},
+    respond:(sha256:string,decision:AgyPermissionDecision)=>session!.respondToAgyCommand(sha256,decision)};
+ }
  private async catalog(){if(hash(await regular(this.path,128*1024))!==this.sha256)throw new Error('formal_catalog_changed');await this.verify();}
  private public(s:Row,q?:QueueStore){const r=s.terminal?.result,used=this.automaticChecks.get(s.operation)??0,criteria=formalWorkCriteria(s.request.projectCombination??s.recoveredProjectCombination),formalPeer=formalPeerSummary(s.request),controllerActive=this.active.has(s.operation);
-  const nativeCommand=controllerActive&&!s.stopped?this.hosts.get(s.operation)?.dual.kimi?.currentCommandApproval():null;
+  const host=controllerActive&&!s.stopped?this.hosts.get(s.operation):undefined;
+  const nativeCommand=host?this.nativeCommand(host)?.command:null;
   const materialStatus=r?.status==='pass'||r?.recordedStatus==='pass'?q?.formalReviews().reviewMaterialStatus(s.operation):undefined;
   const nativeReviewClosed=r?.status==='needs_evidence'&&(!!r.expiredDualCloseoutSha256||!!r.unsentPeerCloseoutSha256||
     ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(s.captureGap?.reason));
@@ -1138,16 +1149,19 @@ export class FormalReviewControls{
   }finally{q.close();}
  }
  async answerNativeCommand(id:string,operation:string,sha256:string,decision:AgyPermissionDecision){
-  const {source}=this.entry(id),host=this.hosts.get(operation),peer=host?.dual.kimi;
+  const {source}=this.entry(id),host=this.hosts.get(operation),pending=host&&this.nativeCommand(host);
   if(!this.accepting||!this.active.has(operation)||!host||host.q.directory!==source.store||host.request.entry!==id||
-     peer?.tool!=='agy'||peer.currentCommandApproval()?.sha256!==sha256)
+     pending?.command.sha256!==sha256)
     throw new Error('native_command_approval_changed');
   const stage=host.activeStage();
-  if(stage.role!=='verifier_impact')throw new Error('native_command_approval_changed');
+  if(pending.command.seat==='impact'?stage.role!=='verifier_impact':!['reviewer','fix'].includes(stage.role))
+    throw new Error('native_command_approval_changed');
   await host.refresh(stage);
   return host.effect(stage,()=>{
-   if(!this.active.has(operation)||host.dual.kimi!==peer)throw new Error('native_command_approval_changed');
-   peer.respondToAgyCommand(sha256,decision);
+   const current=this.nativeCommand(host);
+   if(!this.active.has(operation)||this.hosts.get(operation)!==host||host.activeStage()!==stage||
+      current?.session!==pending.session||current?.command.sha256!==sha256)throw new Error('native_command_approval_changed');
+   pending.respond(sha256,decision);
    return {operation,sha256,decision};
   });
  }

@@ -98,7 +98,9 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
         (r.detail?.closeoutReason?' · '+formalReason(r.detail.closeoutReason):''),'small')));
     const command=r.nativeCommand;
     if(command&&r.controllerActive&&!r.stopped){
-      const prompt=append(el('div'),el('strong','Antigravity 正等待这条命令的许可'),el('pre',command.command),el('p',command.cwd,'small'));
+      const seat=command.seat==='correctness'?'首席':'第二席';
+      const prompt=append(el('div'),el('strong',(command.provider??'Antigravity')+' '+seat+'正等待这条命令的许可'),
+        el('pre',command.command),el('p',command.cwd,'small'));
       const decisions=command.allowOnce?[['允许此命令一次','accept'],['拒绝此命令','decline']]:[['拒绝此命令','decline']];
       for(const [label,decision] of decisions){
         const button=el('button',label,'outline');button.disabled=data.pending;
