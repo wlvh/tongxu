@@ -21,7 +21,7 @@ function aiChoiceSummary(role,draft,value){
   if(!draft){
     if(role==='formal_peer'){
       const inherited=value.choices?.verifier_impact;
-      if(inherited)return {...aiChoiceSummary('verifier_impact',inherited,value,false),source:'使用本项目影响核实者的选择。常规正式审核需要可用的 Kimi 第二席。'};
+      if(inherited)return {...aiChoiceSummary('verifier_impact',inherited,value,false),source:'使用本项目影响核实者的选择。可为正式第二席单独选用 Antigravity 或 Kimi。'};
       return {program:'沿用影响核实者',model:'随影响核实者',effort:'随影响核实者',source:'请为影响核实者选择 Kimi，或在此单独指定正式 PR 第二席。'};
     }
     const fallback=role==='secretary'?value.defaults?.secretary:null;

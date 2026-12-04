@@ -87,7 +87,11 @@ async function openImplementationReport(entry,request,expectedProject=implementa
     if(result.nativeRuntime){
       const runtime=result.nativeRuntime;
       const routes={chatgpt_subscription:'ChatGPT 订阅',claude_subscription:'Claude 订阅',subscription:'现有订阅',existing_account:'现有账号'};
+      const approval={never:'原生命令审批 · 从不请求','on-request':'原生命令审批 · 按请求','on-failure':'原生命令审批 · 失败时请求',untrusted:'原生命令审批 · 核对非信任命令'};
       const details=[runtime.provider+' / '+runtime.model,runtime.effort,runtime.sandbox??runtime.permissionMode,
+        typeof runtime.networkAccess==='boolean'?(runtime.networkAccess?'网络访问已启用':'网络访问受限'):null,
+        runtime.approvalPolicy?(approval[runtime.approvalPolicy]??'原生命令审批 · '+runtime.approvalPolicy):null,
+        Number.isSafeInteger(runtime.instructionSourceCount)?'已载入指令来源 '+runtime.instructionSourceCount+' 份':null,
         routes[runtime.billingRoute]??runtime.billingRoute,runtime.source==='native_configuration'?'沿用原生配置':'项目手动限制'];
       $('report-body').textContent+='\n\n实际执行配置 '+details.filter(Boolean).join(' · ');
     }

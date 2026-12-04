@@ -24,6 +24,8 @@ export async function readImplementationNativeRuntime(directory:string,requested
  }
  const effective=JSON.parse((await regular(join(directory,'native-project.json'))).toString());
  return {source:effective.source,requested,sandbox:effective.sandbox?.type,approvalPolicy:effective.approvalPolicy,
+  ...(typeof effective.sandbox?.networkAccess==='boolean'?{networkAccess:effective.sandbox.networkAccess}:{}),
+  ...(Array.isArray(effective.instructionSources)?{instructionSourceCount:effective.instructionSources.length}:{}),
   provider:effective.modelProvider,model:effective.model,billingRoute:effective.billingRoute};
 }
 export function parseImplementationAI(value:unknown,repository?:string){
