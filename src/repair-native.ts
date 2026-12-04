@@ -239,7 +239,7 @@ export class BoundedCodexSession {
     if(o.readonlyMessage!==undefined&&(o.readonlyMessage!==true||o.gate||!o.control||!o.persistent||!o.arrangementSource||!['reviewer','verifier_fact','issue_owner','acceptance'].includes(o.role))||['issue_owner','acceptance'].includes(o.role)&&!o.readonlyMessage)throw new Error('native_message_profile_required');
     if(o.persistent!==undefined&&(typeof o.persistent!=='boolean'||o.persistent&&(!o.control||o.gate)))throw new Error('native_persistence_requires_owned_no_tool_profile');
     if(o.resumeFrom!==undefined&&(!o.persistent||resolve(o.resumeFrom)!==o.resumeFrom))throw new Error('native_resume_requires_exact_owned_source');
-    if(o.nativeProject?.resumeCompletedFrom!==undefined&&(o.role!=='implementer'||
+    if(o.nativeProject?.resumeCompletedFrom!==undefined&&((o.role!=='implementer'&&!(o.role==='reviewer'&&o.nativeProject.formalReview))||
       resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
       !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
       throw new Error('native_resume_requires_exact_owned_source');
@@ -346,7 +346,7 @@ export class BoundedCodexSession {
     const o = this.o;
     const interruption=o.nativeProject?.resumeInterruptedFrom;
     const nativeResume=interruption?await interruptedImplementationThread(interruption):
-      o.nativeProject?.resumeCompletedFrom?await completedImplementationThread(o.nativeProject.resumeCompletedFrom):undefined;
+      o.nativeProject?.resumeCompletedFrom?await completedNativeThread(o.nativeProject.resumeCompletedFrom,o.role):undefined;
     if(nativeResume&&(canonical(nativeResume.binding.candidate)!==canonical(o.candidate)||nativeResume.executable!==o.executable||
       (interruption?nativeResume.binding.run===o.operation||nativeResume.binding.workspace===o.nativeProject!.workspace:
         nativeResume.binding.run!==o.operation||nativeResume.binding.workspace!==o.nativeProject!.workspace||
@@ -760,11 +760,11 @@ function canonicalReplies(messages: any[], raw: Buffer, pairs: ReconciledToolCal
   if (requireAll && [...counts].some(([key, count]) => used.get(key) !== count)) throw new Error('controlled_response_missing');
   return canonical;
 }
-async function completedImplementationThread(directory:string){
+async function completedNativeThread(directory:string,role:ResultBinding['role']){
   const bytes=await regular(join(directory,'binding.json'));
   const binding:ResultBinding=JSON.parse(bytes.toString());
   const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
-  if(binding.role!=='implementer'||binding.nativeResumeReplyId!==undefined||binding.turnIds.length!==1||!ownedProcessGroupEnded(process.pid))
+  if(binding.role!==role||binding.nativeResumeReplyId!==undefined||binding.turnIds.length!==1||!ownedProcessGroupEnded(process.pid))
     throw new Error('native_resume_original_not_complete');
   const parsed=await readRepairSession(directory),receipt=await regular(join(directory,'completed.json'));
   const settings=await regular(join(directory,'native-project.json'));
@@ -817,7 +817,7 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   const link=await read('implementation-resume.json');
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
-  const original=link.interruption?await interruptedImplementationThread(link.interruption):await completedImplementationThread(link.source);
+  const original=link.interruption?await interruptedImplementationThread(link.interruption):await completedNativeThread(link.source,binding.role);
   const launch=await read('launch.json'),resumes=sent.filter(m=>m.method==='thread/resume'),resume=resumes[0];
   const histories=sent.filter(m=>m.method==='thread/read'),replies=raw.toString().trim().split('\n').map(s=>JSON.parse(s));
   const reply=(id:number)=>replies.filter(m=>m.id===id&&!m.method);

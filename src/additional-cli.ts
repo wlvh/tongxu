@@ -194,7 +194,8 @@ export class ExtraCliSession{
     if(!this.agyPermissions.size)this.rpc.resumeAcpPromptTimeout();
   }
 
-  static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false,beforeNativeLaunch?:()=>void,nativeWorkspace?:string,allowAgyCommandApproval=false){
+  static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false,beforeNativeLaunch?:()=>void,nativeWorkspace?:string,allowAgyCommandApproval=false,resumeSession?:string){
+    if(resumeSession!==undefined&&(tool!=='agy'||!nativeWorkspace||!word(resumeSession)))throw Error('external_cli_resume_binding_changed');
     if(!prepared)await newStage(directory);const self=new ExtraCliSession(tool,executable,directory,fixture,nativeWorkspace);
     const cwd=nativeWorkspace??join(directory,'workspace');
     try{
@@ -226,7 +227,11 @@ export class ExtraCliSession{
       if(self.initial?.protocolVersion!==1||typeof self.initial.agentInfo?.name!=='string'||
          tool==='agy'&&self.initial.agentInfo.name!=='Antigravity ACP Server')throw Error('external_cli_acp_capability_missing');
       save(join(directory,'initialize.json'),self.initial);
-      self.session=await self.rpc.request('session/new',{cwd,mcpServers:[]});
+      if(resumeSession!==undefined&&!self.initial.agentCapabilities?.sessionCapabilities?.resume)
+        throw Error('external_cli_resume_unavailable');
+      self.session=resumeSession===undefined?await self.rpc.request('session/new',{cwd,mcpServers:[]}):
+        await self.rpc.request('session/resume',{sessionId:resumeSession,cwd,mcpServers:[]});
+      if(resumeSession!==undefined&&self.session?.sessionId!==resumeSession)throw Error('external_cli_resume_binding_changed');
       if(!word(self.session?.sessionId))throw Error('acp_session_identity_missing');self.options=self.session.configOptions??[];save(join(directory,'session.json'),self.session);self.catalog=acpModels(self.session);
       if(tool==='agy'){
         if(!personalAntigravityTier(self.session))throw Error('agy_billing_route_unverified');
