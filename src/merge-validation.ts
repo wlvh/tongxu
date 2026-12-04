@@ -4,6 +4,7 @@ import { hash } from './snapshot.js';
 import { reconcileReception } from './receiver.js';
 import {checkFormalReception} from './formal-delivery.js';
 import type {FormalCompositionReference} from './formal-composition-delivery.js';
+import {basename} from 'node:path';
 
 type Row=Record<string,any>;
 export type ActualMergeValidation={referenceSha256:string;executionKind:'fixture'|'external';proof:Buffer;observedAt:string;proofSha256:string;
@@ -11,6 +12,29 @@ export type ActualMergeValidation={referenceSha256:string;executionKind:'fixture
 const validations=new WeakSet<object>();
 export type ActualMergeRelease={store:string;operation:string;base:string;tree:string;report:string;validationSha256:string;
   executionKind:'fixture'|'external';reference:string;recordedProof:string;originalIdentity:string};
+
+/** Ignore clock measurements emitted by the two built-in Node test reporters.
+ * Keep result lines, diagnostics, summaries, and arbitrary command output. */
+function verificationStdout(tool:Row,read:(sha256:string)=>Buffer){
+  const sha256=tool.stdout?.sha256??null;
+  if(!sha256||tool.status!=='completed'||tool.exitCode!==0||!Array.isArray(tool.argv)||
+     typeof tool.argv[0]!=='string'||basename(tool.argv[0])!=='node'||!tool.argv.includes('--test'))
+    return sha256;
+  const raw=read(sha256);
+  if(hash(raw)!==sha256)throw new Error('actual_version_test_binding_mismatch');
+  const text=raw.toString('utf8');
+  if(!Buffer.from(text).equals(raw))return sha256;
+  if(/^TAP version 13\r?\n/.test(text)&&/^(?:1\.\.[0-9]+)\r?$/m.test(text)&&
+     /\n# duration_ms [0-9]+(?:\.[0-9]+)?\r?\n$/.test(text))
+    return hash(text
+      .replace(/(^([ \t]*)(?:ok|not ok) [0-9]+[^\r\n]*\r?\n\2  ---\r?\n\2  duration_ms: )[0-9]+(?:\.[0-9]+)?(?=\r?$)/gm,'$1<elapsed>')
+      .replace(/(\n# duration_ms )[0-9]+(?:\.[0-9]+)?(?=\r?\n$)/,'$1<elapsed>'));
+  if(/\nℹ tests [0-9]+\r?\nℹ suites [0-9]+\r?\nℹ pass [0-9]+\r?\nℹ fail 0\r?\nℹ cancelled [0-9]+\r?\nℹ skipped [0-9]+\r?\nℹ todo [0-9]+\r?\nℹ duration_ms [0-9]+(?:\.[0-9]+)?\r?\n$/.test(text))
+    return hash(text
+      .replace(/(^[ \t]*[✔﹣▶] [^\r\n]*) \([0-9]+(?:\.[0-9]+)?ms\)(?=\r?$)/gm,'$1 (<elapsed>)')
+      .replace(/(\nℹ duration_ms )[0-9]+(?:\.[0-9]+)?(?=\r?\n$)/,'$1<elapsed>'));
+  return sha256;
+}
 
 /** A matching tree can reuse the original comparison only while its actual
  * verification definition, runtime and declared results still match. The W2
@@ -22,7 +46,7 @@ export function mergeVerificationIdentity(report:Row,read:(sha256:string)=>Buffe
     tools:stage.tools.map((tool:Row)=>{
       const connection=tool.sandbox&&JSON.parse(read(tool.sandbox.sha256).toString()).connection;
       return {id:tool.id,argv:tool.argv,status:tool.status,exit:tool.exitCode,
-        stdoutSha256:tool.stdout?.sha256??null,stderrSha256:tool.stderr?.sha256??null,
+        stdoutSha256:verificationStdout(tool,read),stderrSha256:tool.stderr?.sha256??null,
         ...(tool.sampleSet?{samples:tool.sampleSet}:{}),
         environment:connection&&{image:connection.imageId??connection.config.image,engine:connection.engineId,
           server:connection.serverVersion,config:connection.config,client:connection.clientSha256,
@@ -49,12 +73,15 @@ function acceptedActualMerge(q:QueueStore,operation:string,reference:Buffer,kind
   const input=JSON.parse(state.input.toString()),checkedAt=Date.parse(expected.readback.checkedAt);
   if(!input.data.material.some((m:Row)=>m.sha256===referenceSha256&&m.text===text)||
      Date.parse(r.registeredAt)<checkedAt||Date.parse(e.report.startedAt)<checkedAt)throw new Error('actual_version_original_readback_not_consumed');
-  const sandboxes=new Map<string,Row>();
-  for(const {originals:{sandbox}} of e.outputs)if(sandbox)sandboxes.set(sandbox.sha256,sandbox);
+  const captures=new Map<string,Row>();
+  for(const {originals:{sandbox,stdout}} of e.outputs)
+    for(const source of [sandbox,stdout])if(source)captures.set(source.sha256,source);
   const verificationIdentity=mergeVerificationIdentity(e.report,sha=>{
-    const source=sandboxes.get(sha);
-    if(!source||source.encoding!=='utf8'||hash(source.text)!==sha)throw new Error('actual_version_test_binding_mismatch');
-    return Buffer.from(source.text);
+    const source=captures.get(sha);
+    if(!source||!['utf8','base64'].includes(source.encoding))throw new Error('actual_version_test_binding_mismatch');
+    const bytes=Buffer.from(source.text,source.encoding);
+    if(hash(bytes)!==sha)throw new Error('actual_version_test_binding_mismatch');
+    return bytes;
   });
   const plan=JSON.parse(state.plan.toString()),originals={kind:'independent_actual_merge_validation',store:q.directory,operation,
     referenceSha256,executionKind:kind,candidate:c,actualTree:actual.actualTree,judgment:j,receiverBindingHash:r.bindingHash,input,receiverBlobs:r.blobs,verification:e.report};

@@ -369,6 +369,49 @@ test('actual-version equivalence keeps declared comparisons, stage outcomes and 
   assert.notEqual(identity({...tool,stdout:{sha256:hash('checked different parent metadata')}}),expected);
   assert.notEqual(identity({...tool,stderr:{sha256:hash('different deployment environment')}}),expected);
 });
+test('actual-version equivalence ignores only native Node test reporter timing',()=>{
+  const captured=new Map<string,Buffer>();
+  const identity=(output:string,argv=['/opt/node/bin/node','--test','check.test.js'])=>{
+    const bytes=Buffer.from(output),sha256=hash(bytes);
+    captured.set(sha256,bytes);
+    const report={schemaVersion:2,stages:[{index:0,status:'complete',tools:[
+      {id:'fixture',argv,status:'completed',exitCode:0,stdout:{bytes:bytes.length,sha256}}]}]};
+    return mergeVerificationIdentity(report,key=>captured.get(key)!);
+  };
+  const spec=(duration:string,behavior='ready')=>`✔ shows ${behavior} (${duration}ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms ${duration}
+`;
+  const tap=(duration:string,behavior='ready')=>`TAP version 13
+# Subtest: shows ${behavior}
+ok 1 - shows ${behavior}
+  ---
+  duration_ms: ${duration}
+  ...
+1..1
+# tests 1
+# suites 0
+# pass 1
+# fail 0
+# cancelled 0
+# skipped 0
+# todo 0
+# duration_ms ${duration}
+`;
+  for(const output of [spec,tap]){
+    assert.equal(identity(output('3.25')),identity(output('7.5')));
+    assert.notEqual(identity(output('3.25')),identity(output('7.5','failed')));
+    assert.notEqual(identity(output('3.25'),['runner','--test']),identity(output('7.5'),['runner','--test']));
+  }
+  assert.notEqual(identity(tap('3.25').replace('# Subtest:', '# duration_ms: 22\n# Subtest:')),
+    identity(tap('7.5').replace('# Subtest:', '# duration_ms: 99\n# Subtest:')));
+});
 test('confirmed unsent cancellation releases the queue target and reports original resource facts without assuming a refund',async t=>{
   const f=await ready(t,'draft');await managedMergeAction(f.store,f.operation,'run');assert.equal(f.ledger.state().claims.length,1);
   f.adopt({kind:'revoke',decision:f.confirmation.sha});const cancelled=await managedMergeAction(f.store,f.operation,'cancel-unstarted');assert.equal(cancelled.merge.phase,'cancelled_before_send');assert.equal(f.q.status().claims.length,0);assert.equal(f.publisher.requests.filter(r=>r.method==='PUT').length,0);assert.equal(f.ledger.state().settlements.length,1);assert.equal(f.ledger.state().remaining,0);
