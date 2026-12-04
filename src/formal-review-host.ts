@@ -18,7 +18,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
 import type {FormalReviews,FormalStage} from './formal-review-store.js';
-import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,readClosedAgyFormatFailure,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
+import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,readClosedAgyReplyWithoutJudgment,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
@@ -305,8 +305,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const original=stages.find(stage=>stage.dispatched&&!stage.returned);
   if(!state.canCheckInterruptedReview&&!state.canCheckRefusedReview||this.ownsDual())
    throw new Error('formal_original_interrupted_review_unverified');
+  const endedAgyReply=state.canCheckInvalidAgy||state.canCheckAgyRefusal;
   const work=await this.verifyEndedReviewWorkspace();
-  if(work?.lease||!work&&(!state.canCheckInvalidAgy||this.request.nativePrimaryWorkspace))
+  if(work?.lease||!work&&(!endedAgyReply||this.request.nativePrimaryWorkspace))
    throw new Error('formal_original_interrupted_review_unverified');
   if(!original){
    const unsent=stages[0];
@@ -330,8 +331,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const prior=peer?stages[0]:undefined;
   if(peer&&!prior?.returned)throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
-  const gap=state.canCheckInvalidAgy?
-   readClosedAgyFormatFailure(this.request,original.stage):
+  const gap=endedAgyReply?
+   readClosedAgyReplyWithoutJudgment(this.request,original.stage):
    state.canCheckRefusedReview?
    {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable)}:
    peer&&formalPeerIsAgy(this.request)?

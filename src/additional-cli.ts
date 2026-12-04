@@ -363,7 +363,15 @@ export function checkAcpSessionEvents(events:any[],sessionId:string,nativeProjec
 }
 export function parseAcpPrompt(events:any[],sessionId:string,result:any,choice?:AIModelChoice,nativeProject=false,agy=false,allowEmpty=false){
   if(nativeProject&&result?.stopReason==='refusal')throw Error('native_model_refused');
-  if(result?.stopReason!=='end_turn')throw Error('external_cli_incomplete_result');let text='';
+  if(result?.stopReason!=='end_turn')throw Error('external_cli_incomplete_result');
+  return acpPromptText(events,sessionId,choice,nativeProject,agy,allowEmpty);
+}
+export function readAgyRefusalText(events:any[],sessionId:string,result:any,choice:AIModelChoice){
+  if(result?.stopReason!=='refusal')throw Error('external_cli_incomplete_result');
+  return acpPromptText(events,sessionId,choice,true,true,true);
+}
+function acpPromptText(events:any[],sessionId:string,choice:AIModelChoice|undefined,nativeProject:boolean,agy:boolean,allowEmpty:boolean){
+  let text='';
   checkAcpSessionEvents(events,sessionId,nativeProject,agy);
   for(const event of events){if(!event.method)continue;const u=event.params?.update;if(u?.sessionUpdate==='config_option_update'&&choice){const model=acpOptions(u.configOptions,'model'),effort=acpOptions(u.configOptions,'thought_level');if(model&&model.currentValue!==choice.model||effort&&choice.effort!==null&&effort.currentValue!==choice.effort)throw Error('ai_selected_model_not_applied');}if(u?.sessionUpdate==='agent_message_chunk'){if(u.content?.type!=='text'||typeof u.content.text!=='string')throw Error('external_cli_nontext_result');text+=u.content.text;}}
   if(!allowEmpty&&!text.trim()||Buffer.byteLength(text)>1024*1024)throw Error('external_cli_final_missing');return text;

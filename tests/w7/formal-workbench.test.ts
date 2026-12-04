@@ -3145,12 +3145,13 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final','expired-after-initial'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final','refusal','expired-after-initial'])test(
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
  mode==='no-final'?'Antigravity with no final report closes without another input':
+ mode==='refusal'?'Antigravity preserves an explicit refusal and releases the target without another input':
  mode==='expired-after-initial'?'Antigravity and OpenAI initial reports can be closed when authority expires before exchange':
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
- const permission=['non-json','no-final','expired-after-initial'].includes(mode??'')?null:mode;
+ const permission=['non-json','no-final','refusal','expired-after-initial'].includes(mode??'')?null:mode;
  const {f,peer}=await dualPrograms(t,'pass');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
@@ -3175,6 +3176,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
  if(mode==='non-json')peerCode=peerCode.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(rejectedReport)+'));')+
    '\nsetInterval(()=>{},1000);';
  if(mode==='no-final')peerCode=peerCode.replace('emit(chunk(outputText));','{}');
+ const refusalMessage='The original Antigravity refusal.';
+ if(mode==='refusal')peerCode=peerCode.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(refusalMessage)+'));')
+   .replace("result={stopReason:mode==='cancelled'?'cancelled':'end_turn'};","result={stopReason:'refusal'};");
  if(mode===null||mode==='expired-after-initial')peerCode+='\nsetInterval(()=>{},1000);';
  if(mode==='expired-after-initial'){
    const refresh=QueueFormalRoundHost.prototype.refresh;
@@ -3224,6 +3228,41 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(mode==='refusal'){
+  assert.equal(report.phase,'waiting');
+  assert.equal(report.detail?.reason,'native_model_refused');
+  assert.equal(report.canCheckRefusedReview,true);
+  assert.equal(report.holdsTarget,true);
+  const original=report.fullStages.at(-1)!;
+  assert.equal(original.result,null);
+  assert.equal(Reflect.get(original,'refusal')?.message,refusalMessage);
+  const state=f.q.formalReviews().state(prepared.operation);
+  assert.equal(Reflect.get(original,'refusal')?.inputSha256,state.stages.at(-1)!.stage.inputSha256);
+  await f.controls.drain();
+  f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+    undefined,undefined,()=>snapshot);
+  assert.deepEqual((await f.controls.report(f.entry.id,prepared.operation)).fullStages,report.fullStages);
+  const unverified=join(state.request.directory,'round-1-impact-project-worktree','unverified-review-change');
+  await writeFile(unverified,'Keep the target claimed while a source effect is unknown.');
+  await f.controls.begin(f.entry.id,prepared.operation);
+  const blocked=await ended(f,prepared.operation);
+  assert.equal(blocked.holdsTarget,true);
+  assert.equal(blocked.detail?.closeoutReason,'formal_original_refused_review_unverified');
+  await rm(unverified);
+  await f.controls.stop(f.entry.id,prepared.operation);
+  await f.controls.begin(f.entry.id,prepared.operation);
+  const closed=await ended(f,prepared.operation);
+  assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
+  assert.equal(closed.result.reason,'native_model_refused');
+  assert.equal(closed.stopped,true);
+  assert.equal(closed.holdsTarget,false);
+  assert.equal(closed.resourcesSettled,true);
+  assert.deepEqual(closed.fullStages,report.fullStages);
+  assert.equal((await f.calls()).length,1);
+  assert.equal((await peer.calls()).length,1);
+  assert.throws(()=>f.q.formalDeliveryReview(f.item,state.packet,'fixture'),/formal_delivery_review_required/);
+  return;
+ }
  if(mode==='expired-after-initial'){
   assert.equal(report.phase,'waiting');
   assert.equal(report.detail?.reason,'owner_authorization_expired');

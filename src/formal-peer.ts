@@ -7,7 +7,7 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,processState,regular} from './repair-workspace.js';
 import {codexTurnCaptureFiles,nativeCaptureFileLimit,nativeProjectTurnCaptureFiles,nativeTurnCaptureLimit,readRepairSession} from './repair-native.js';
-import {acpOptions,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier} from './additional-cli.js';
+import {acpOptions,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier,readAgyRefusalText} from './additional-cli.js';
 import {agyClosedSession,verifyAgyPermissionReplies} from './agy-permissions.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {codexSubscriptionProvider} from './live-codex.js';
@@ -50,7 +50,7 @@ export function formalPeerNative(request:PeerRequest,native:Row|undefined){
       native.tool==='agy'&&native.model===request.aiSelections?.verifier_impact.model&&
       native.effort===request.aiSelections?.verifier_impact?.effort&&native.billingRoute==='google_ai_subscription'));
 }
-export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>,finalText:string,closed=false){
+export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>,finalText:string,closed=false,refused=false){
   const selected=request.aiSelections?.verifier_impact;
   const fail=()=>{throw new Error('formal_original_impact_capture_unbound');};
   const read=(name:string)=>JSON.parse(originals[name]!.toString());
@@ -102,10 +102,13 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const end=received.indexOf(terminal);
   const effective=received.slice(received.indexOf(response(modelRequest.id))+1,end)
     .filter(row=>row.method==='session/update'&&row.params?.update?.sessionUpdate==='config_option_update');
+  const framesForTurn=received.slice(start,end+1);
+  const observed=closed&&refused?readAgyRefusalText(framesForTurn,native.sessionId,terminal.result,selected):
+    parseAcpPrompt(framesForTurn,native.sessionId,terminal.result,selected,true,true,closed);
   if(start!==boundary.stdoutEvents||start>end||closed&&end!==received.length-2||effective.some(row=>{
     const model=acpOptions(row.params.update.configOptions,'model');
     return row.params.sessionId!==native.sessionId||model&&model.currentValue!==selected.model;
-  })||parseAcpPrompt(received.slice(start,end+1),native.sessionId,terminal.result,selected,true,true,closed)!==finalText)fail();
+  })||observed!==finalText)fail();
 }
 export function verifyFormalCodexPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>){
   const system=request.effectiveSystems?.peer;
