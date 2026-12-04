@@ -11,7 +11,7 @@ import {openNativeClaudeProject,readNativeClaudeProject} from './live-claude-pro
 import {isAdditionalProgram} from './ai-programs.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {Candidate} from './live-codex.js';
-import {implementationOutputSchema,readRepairSession} from './repair-native.js';
+import {implementationOutputSchema,readRepairSession,verifyCapturedImplementationResume} from './repair-native.js';
 import {hash} from './snapshot.js';
 type Row=Record<string,any>;
 export type ImplementationAI=AIPreferenceSnapshot;
@@ -54,11 +54,14 @@ export function implementationTools(request:Row,plan:Row,manifest:Row){
 export const implementationPolicySource=(request:Row)=>request.workflowPrompt?'adopted_workflow' as const:'tongxu_implementation' as const;
 
 function nativeImplementationInput(envelope:Row,request:Row,plan:Row,manifest:Row){
+ const retained=request.retainedNative;
  if(envelope.rolePolicy?.source!==implementationPolicySource(request)||envelope.rolePolicy.text!==manifest.prompt.system||
     envelope.taskAndEvidence?.task?.issue?.bodySha256!==request.issue.bodySha256||
     envelope.taskAndEvidence.project?.candidateH!==plan.candidate.H||
     envelope.taskAndEvidence.project?.workspace!==plan.workspace||
-    canonical(envelope.taskAndEvidence.continuationEvidence??null)!==canonical(request.continuation??null))
+    canonical(envelope.taskAndEvidence.continuationEvidence??null)!==canonical(request.continuation??null)||
+    canonical(envelope.taskAndEvidence.retainedImplementation??null)!==
+      canonical(retained?{changed:retained.changed,treeSha256:retained.treeSha256,originalOutcome:'interrupted'}:null))
    throw new Error('implementation_native_input_changed');
  return envelope.taskAndEvidence;
 }
@@ -148,9 +151,14 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
   const start=starts[0], launch=await read('launch.json'), effective=await read('native-project.json');
   if(resumes.length){
    if(unsent||resumes.length!==1)throw new Error('implementation_native_execution_changed');
-   const restored=await readRepairSession(directory);
-   if(restored.binding.nativeResumeReplyId!==resumes[0].id)throw new Error('implementation_native_execution_changed');
+   const binding=await read('binding.json');
+   const resumption=await read('implementation-resume.json');
+   if(binding.nativeResumeReplyId!==resumes[0].id||
+      canonical(resumption.interruption??null)!==canonical(request.retainedNative?.capture??null))
+     throw new Error('implementation_native_execution_changed');
+   await verifyCapturedImplementationResume(directory,binding,sent,await regular(join(directory,'stdout.ndjson'),16*1024*1024));
   }
+  if(request.retainedNative&&!resumes.length)throw new Error('implementation_native_execution_changed');
   const expected=request.nativeExecution==='inherit'?undefined:request.nativeExecution;
   const reply=received.filter(x=>!x.method&&x.id===start?.id);
   const configRequests=sent.filter(x=>x.method==='config/read'),accountRequests=sent.filter(x=>x.method==='account/read');

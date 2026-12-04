@@ -68,7 +68,7 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   const plan=JSON.parse((await regular(state.plan.path)).toString());
   const capture=await readImplementationCapture(state.plan.request,plan,manifest,native,root);
   await verifyImplementationModel(state.plan.request,plan,manifest,native);await verifyImplementationEdits(state,plan,manifest,native);
-  if(state.result.validationCorrection){
+  if(state.result.validationCorrection||state.plan.request.retainedNative){
    const resumed='nativeResumeReplyId' in capture.binding&&capture.binding.nativeResumeReplyId!==undefined;
    if(resumed!==(state.result.nativeSessionResumed===true)||state.result.newNativeContext===resumed)
     throw new Error('implementation_validation_capture_changed');

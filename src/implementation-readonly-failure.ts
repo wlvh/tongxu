@@ -363,9 +363,10 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
     binding.role!=='implementer'||binding.run!==op||binding.workspace!==workspace||binding.inputManifestSha256!==manifest.inputManifestSha256||
     canonical(binding.candidate)!==canonical(plan.candidate)||inputs.length!==1||binding.turnIds.length!==1||pairs.length||
     binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))fail('capture_mismatch');
- const handoff=await json(join(op,'handoff-'+lease.generation+'-1.json'));
- if(canonical(handoff)!==canonical({from:'trusted-preparer',to:binding.sessionId,sessionContinuity:'new_implementer_context',
-    grant,lease,verifiedTreeSha256:treeHash(initial),backgroundCommands:'none-active-in-managed-workspace'}))fail('handoff_changed');
+ const handoff=await json(join(op,'handoff-'+lease.generation+'-1.json')),retained=request.retainedNative;
+ if(canonical(handoff)!==canonical({from:'trusted-preparer',to:binding.sessionId,
+    sessionContinuity:retained?'resumed_implementer_session':'new_implementer_context',
+    grant,lease,verifiedTreeSha256:retained?.treeSha256??treeHash(initial),backgroundCommands:'none-active-in-managed-workspace'}))fail('handoff_changed');
  await checkCapture(native);
  await verifyImplementationModel(request,plan,manifest,native);
  const raw=await regular(join(native,'stdout.ndjson'),16*1024*1024),received=frames(raw),
@@ -398,12 +399,12 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  const lookup=await json(join(history,'launch.json')),lookupPid=(await json(join(history,'process.json'))).pid;
  const reads=frames(await regular(join(history,'stdin.ndjson'),16*1024*1024)),
    replies=frames(await regular(join(history,'stdout.ndjson'),16*1024*1024));
- const thread=replies.find(f=>f.id===2&&!f.method)?.result?.thread,turn=thread?.turns?.[0];
+ const thread=replies.find(f=>f.id===2&&!f.method)?.result?.thread,turn=thread?.turns?.at(-1);
  if(!ownedProcessGroupEnded(lookupPid)||lookup.cwd!==workspace||lookup.command!==launch.command||
     canonical(lookup.executableSelection)!==canonical(launch.executableSelection)||canonical(lookup.args)!==canonical(launch.args)||
     canonical(reads)!==canonical([{id:1,method:'initialize',params:initialize},{method:'initialized',params:{}},{id:2,method:'thread/read',params}])||
     replies.some(f=>f.method&&Object.hasOwn(f,'id'))||replies.filter(f=>!f.method&&f.id===2).length!==1||
-    thread?.id!==binding.threadId||thread.cwd!==workspace||thread.turns.length!==1||
+    thread?.id!==binding.threadId||thread.cwd!==workspace||thread.turns.length!==(retained?2:1)||
     turn.id!==binding.turnIds[0]||turn.status!=='interrupted'||canonical(terminalNativeItems(turn.items))!==canonical(completed))
     fail('native_turn_unresolved');
  const indexSha256=hash(await regular(join(workspace,'.git','index'),8*1024*1024));

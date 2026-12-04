@@ -1742,14 +1742,17 @@ export class ProjectWork{
     const result=await controls.settleClosedFailure(d.source,requestId,{stoppedRoot:d.requestId},guard);
     return {...result,newModelInputs:0};
   }
-  async restartFailure(scope:ProjectChatScope,id:string){
+  async restartFailure(scope:ProjectChatScope,id:string,resumeNative=false){
     return this.job(scope,id,async()=>{
       let d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');
       this.checkRestartIdentity(d);
       if(d.events.some(e=>['expired_grant_failure_closed','superseded_grant_failure_closed'].includes(e.kind)&&e.detail===d.requestId))return;
-      if(d.restart&&d.version===d.restart.successor.version){this.checkRestartMode(scope,d,!!d.projectDevelopment);if(d.catalog){await(await this.controls(scope,d.source)).settleClosedFailure(d.source!,d.requestId);return;}await this.buildCurrent(scope,id);return;}
+      if(d.restart&&d.version===d.restart.successor.version&&(!resumeNative||d.restart.predecessor.resumeNative)){this.checkRestartMode(scope,d,!!d.projectDevelopment);if(d.catalog){await(await this.controls(scope,d.source)).settleClosedFailure(d.source!,d.requestId);return;}await this.buildCurrent(scope,id);return;}
       if(!d.catalog||!d.source||!d.preparation?.proposal)throw new Error('project_work_original_not_registered');await this.unchanged(scope,d,true);const controls=await this.controls(scope,d.source);
-      if(!d.restart){const info=await controls.failureRestartInfo(d.source,d.requestId);const restart={predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}};this.restartDevelopment(scope,{...d,restart},!!d.projectDevelopment,true);d=this.save(scope,{...d,restart},'failure_restart_requested','Explicitly settle strictly proved ended failure and redo once from original H0 if authorized; original WIP retained, not transferred');}
+      if(!d.restart||resumeNative&&d.version===d.restart.successor.version){
+        const info=await controls.failureRestartInfo(d.source,d.requestId,resumeNative);const restart={predecessor:{...info,version:d.version,source:d.source,requestId:d.requestId},successor:{version:d.version+1,requestId:randomUUID()}};this.restartDevelopment(scope,{...d,restart},!!d.projectDevelopment,true);d=this.save(scope,{...d,restart},'failure_restart_requested',resumeNative?'Continue the verified interrupted session with its retained files in a separate checkout':
+          'Explicitly settle strictly proved ended failure and redo once from original H0 if authorized; original WIP retained, not transferred');}
+      else if(!!d.restart.predecessor.resumeNative!==resumeNative)throw new Error('project_work_preparation_changed');
       const intent=d.restart!,guard=()=>{this.currentGate(scope,d,true);return this.restartDevelopment(scope,d,!!d.projectDevelopment,true);};
       // Closing the old claim requires its original authority binding. Only the successor needs an unexpired grant.
       guard();await controls.closeKnownFailure(intent.predecessor.source,intent.predecessor.requestId,intent.predecessor,guard);
@@ -1760,7 +1763,8 @@ export class ProjectWork{
         return;
       }
       const prior=[...(d.prior??[]),{version:d.version,requestId:d.requestId,source:d.source,sourceStore:d.sourceStore,catalog:d.catalog,preparation:d.preparation,delivery:d.delivery,issue:d.issue,issueFacts:d.issueFacts}];if(prior.length>32)throw new Error('project_work_history_limit');
-      d=this.save(scope,{...d,prior,version:intent.successor.version,requestId:intent.successor.requestId,catalog:undefined,source:undefined,sourceStore:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,stage:'prepared',problem:null},'failed_work_successor_prepared','Original failed/H1=null and own release verified; same work new version starts clean H0, one initial context and zero further corrections');
+      d=this.save(scope,{...d,prior,version:intent.successor.version,requestId:intent.successor.requestId,catalog:undefined,source:undefined,sourceStore:undefined,delivery:undefined,currentCheck:undefined,checking:undefined,stage:'prepared',problem:null},'failed_work_successor_prepared',resumeNative?'Original failure retained; successor resumes the exact ended session and verifies its retained files':
+        'Original failed/H1=null and own release verified; same work new version starts clean H0, one initial context and zero further corrections');
       await this.buildCurrent(scope,id);
     });
   }
@@ -1812,7 +1816,8 @@ export class ProjectWork{
     const profile=workAuthorityProfile(this.config.owner,scope,d.issue.number);if(profile.executorId!==scope.account.id)throw new Error('project_work_owner_identity_not_configured');
     const current=d.currentCheck?assertWorkCurrent(d.currentCheck,this.currentBinding(d)):null,expiresAt=current?Date.parse(current.expiresAt):Date.parse(d.preparation.observedAt!)+Math.min(profile.maxGrantDurationMs,86400000);if(!Number.isFinite(expiresAt)||expiresAt<=Date.now())throw new Error('project_work_preparation_expired_recheck');
     const implementer=current?.binding.implementationAI?.roles.implementer;
-    return {active:undefined,alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel:implementer?[programNames[implementer.tool as keyof typeof programNames],implementer.model,implementer.effort??'程序默认强度'].join(' / ')+'（本次核对已固定）':'Codex CLI 默认模型与强度（实际发送时回报）'}:{}),...(d.restart?{restartNotice:'原失败已结清，原改动和报告保留；从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。'}:{}),expiresAt:new Date(expiresAt).toISOString(),project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:verified.proposal.goal,originalGoal:d.goal,acceptance:verified.proposal.acceptance,allowedPaths:verified.proposal.allowedPaths,validation:verified.proposal.validation.description,readableDefinition:{script:verified.proposal.validation.script,sha256:hash(verified.proposal.validation.script),notice:'同意后，这份准确验收定义会只读提供给原工作实施者；定义和测试计划不可修改。'},identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
+    return {active:undefined,alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel:implementer?[programNames[implementer.tool as keyof typeof programNames],implementer.model,implementer.effort??'程序默认强度'].join(' / ')+'（本次核对已固定）':'Codex CLI 默认模型与强度（实际发送时回报）'}:{}),...(d.restart?{restartNotice:d.restart.predecessor.resumeNative?'原失败已结清。将核对保留的文件，并在该工作的独立检出继续原 Codex 会话。':
+      '原失败已结清，原改动和报告保留；从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。'}:{}),expiresAt:new Date(expiresAt).toISOString(),project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:verified.proposal.goal,originalGoal:d.goal,acceptance:verified.proposal.acceptance,allowedPaths:verified.proposal.allowedPaths,validation:verified.proposal.validation.description,readableDefinition:{script:verified.proposal.validation.script,sha256:hash(verified.proposal.validation.script),notice:'同意后，这份准确验收定义会只读提供给原工作实施者；定义和测试计划不可修改。'},identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
   }
   private registeredStartGrant(scope:ProjectChatScope,draft:ProjectWorkDraft){
     if(draft.restart){

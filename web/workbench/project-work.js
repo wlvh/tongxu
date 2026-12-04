@@ -329,7 +329,7 @@ function renderProjectWork(){
           if(modes?.files&&!modes.project)section.append(el('p',projectWorkError('project_work_workflow_migration_required'),'small'));
         }}
     }
-    if(current?.execution?.status==='failed')section.append(el('p',current.execution.failureKind==='ended_project_edit_rejected_before_registration'?'实施者尝试替换文件时缺少原摘要，宿主在登记写入前拒绝了该次调用。原文件已核实，尚无成功提交。':current.execution.failureKind==='ended_project_read_rejection'?'本次项目读取被拒绝，已核实原执行结束，文件保持原提交。':current.execution.failureKind==='ended_readonly_timeout'?'本次实施超时已结束。没有完整模型报告、改动或成功提交。':'登记验证明确失败。完整报告与原改动保留，未生成成功提交。','github-error'));
+    if(current?.execution?.status==='failed')section.append(el('p',current.execution.failureKind==='ended_project_edit_rejected_before_registration'?'实施者尝试替换文件时缺少原摘要，宿主在登记写入前拒绝了该次调用。原文件已核实，尚无成功提交。':current.execution.failureKind==='ended_project_read_rejection'?'本次项目读取被拒绝，已核实原执行结束，文件保持原提交。':current.execution.failureKind==='ended_readonly_timeout'?'本次实施超时已结束。没有完整模型报告、改动或成功提交。':current.execution.failureKind==='ended_native_implementation_timeout'?'原生实施已中断，现场已保留。当前没有完整实施报告或受测提交。':'登记验证明确失败。完整报告与原改动保留，未生成成功提交。','github-error'));
     if(current?.execution?.reason&&!active)section.append(el('p',projectWorkError(current.execution.reason),'github-error'));
     const implementationCommand=current?.execution?.nativeCommand;
     const nativeCommands=[
@@ -370,6 +370,13 @@ function renderProjectWork(){
       const label=native?'核对原生回合，结清后从原起点重做一次':item.restart?'核对并结清已结束的只读超时':'核对只读超时，结清后从原起点重做一次';
       const ended=el('button',label,'outline');ended.disabled=d.pending;ended.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{}));
       section.append(ended,el('p',native?'先读回原会话、核对进程及工作树。中断时已写入的改动保留在原工作树。':'先严格核对完整原件、所有受控进程与只读效果；条件不足时保留原未知，不释放或重发。','small'));
+    }
+    if(item.projectDevelopment&&!item.stopRequested&&!active&&!item.restart?.predecessor?.resumeNative&&
+       current?.execution?.failureKind==='ended_native_implementation_timeout'){
+      const resume=el('button','保留改动并继续原 Codex 会话','outline');
+      resume.disabled=d.pending;
+      resume.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{resumeNative:true}));
+      section.append(resume);
     }
     if(item.catalog&&!item.stopRequested&&!active&&d.detail.firstInputContinuation?.eligible){const first=el('button','继续原工作的首次输入');first.disabled=d.pending;first.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/continue-first-input',{requestId:d.detail.firstInputContinuation.requestId}));section.append(first);}
     if(d.detail.validationRecovery&&!active){

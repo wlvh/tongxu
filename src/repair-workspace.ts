@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID,createHash } from 'node:crypto';
 import { readFile, writeFile, readdir, lstat, realpath, mkdir, rename } from 'node:fs/promises';
-import { readFileSync, writeFileSync, renameSync, lstatSync, realpathSync, mkdirSync, linkSync, unlinkSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, lstatSync, realpathSync, mkdirSync, linkSync, unlinkSync, rmdirSync } from 'node:fs';
 import { join, resolve, isAbsolute, dirname } from 'node:path';
 import { hash, privateDirectory } from './snapshot.js';
 import { save } from './live-process.js';
@@ -321,6 +321,7 @@ export async function testClamp(workspace: string, directory: string, node: stri
   save(join(directory, 'result.json'), result); return result;
 }
 
+type ImplementationHandoff='same_fact_verifier_session'|'new_implementer_context'|'resumed_implementer_session';
 export class RepairTools {
   phase: 'read' | 'write' | 'closed' = 'read';
   private serial = 0;
@@ -352,10 +353,36 @@ export class RepairTools {
     this.expected = current;
     return this.check();
   }
-  private handoffContents(to:string,sessionContinuity:'same_fact_verifier_session'|'new_implementer_context',verifiedTreeSha256:string){
+  async seedRetainedNativeChanges(retained:Tree){
+    const current=await this.check(),changes=this.writableChanges(retained);
+    if(!this.nativeGitFiles||!this.grant.projectFiles||this.phase!=='read'||treeHash(current)!==this.grant.treeSha256)
+      throw new Error('implementation_retained_native_tree_changed');
+    this.commitStart(()=>{
+      for(const path of changes.filter(path=>!retained[path])){
+        const file=join(this.workspace,path);
+        unlinkSync(file);
+        for(let parent=dirname(file);parent!==this.workspace;parent=dirname(parent)){
+          try{rmdirSync(parent);}catch(error){
+            if((error as NodeJS.ErrnoException).code!=='ENOTEMPTY')throw error;
+            break;
+          }
+        }
+      }
+      for(const path of changes){
+        const value=retained[path];
+        if(!value)continue;
+        const file=this.projectFileTarget(path),temporary=file+'.tongxu-retained-'+randomUUID();
+        writeFileSync(temporary,value.text,{flag:'wx',mode:0o600|(value.executable??0)});
+        renameSync(temporary,file);
+      }
+    });
+    this.expected=retained;
+    await this.check();
+  }
+  private handoffContents(to:string,sessionContinuity:ImplementationHandoff,verifiedTreeSha256:string){
     return JSON.stringify({from:'trusted-preparer',to,sessionContinuity,grant:this.grant,lease:this.lease,verifiedTreeSha256,backgroundCommands:'none-active-in-managed-workspace'});
   }
-  async handoff(sessionId: string, sessionContinuity:'same_fact_verifier_session'|'new_implementer_context'='same_fact_verifier_session', beforeHandoff?:()=>void) {
+  async handoff(sessionId:string,sessionContinuity:ImplementationHandoff='same_fact_verifier_session',beforeHandoff?:()=>void) {
     await this.check(); if (!this.grant.allowRepair) throw new Error('repair_not_authorized');
     beforeHandoff?.();
     const path=join(this.operation,'handoff-'+this.lease.generation+'-'+(++this.handoffSerial)+'.json');
@@ -369,11 +396,13 @@ export class RepairTools {
     writeFileSync(path,this.handoffContents(sessionId,'new_implementer_context',treeHash(this.expected)),{flag:'wx',mode:0o600});
     this.phase='write';
   }
-  assertInitialImplementationHandoff(sessionId:string|undefined){
+  assertInitialImplementationHandoff(sessionId:string|undefined,retainedTree?:string){
     if(!sessionId||this.phase!=='write'||this.handoffSerial!==1)throw new Error('implementation_write_handoff_changed');
     const receipt=join(this.operation,'handoff-'+this.lease.generation+'-1.json');
     const lock=join(this.workspace,'.git','tongxu-writer.json');
-    for(const [file,bytes] of [[receipt,this.handoffContents(sessionId,'new_implementer_context',this.grant.treeSha256)],[lock,JSON.stringify(this.lease)]] as const){
+    const expected=retainedTree?this.handoffContents(sessionId,'resumed_implementer_session',retainedTree):
+      this.handoffContents(sessionId,'new_implementer_context',this.grant.treeSha256);
+    for(const [file,bytes] of [[receipt,expected],[lock,JSON.stringify(this.lease)]] as const){
       const stat=lstatSync(file,{throwIfNoEntry:false});
       if(!stat?.isFile()||stat.nlink!==1||realpathSync(file)!==file||readFileSync(file,'utf8')!==bytes)throw new Error('implementation_write_handoff_changed');
     }

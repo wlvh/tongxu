@@ -38,7 +38,7 @@ import {TaskControls} from '../../src/task-controls.js';
 import {IssueImplementationControls} from '../../src/issue-implementation-controls.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {TaskRecords} from '../../src/task-store.js';
-import { git, tree, treeHash, exists, acquireWorkspace, releaseWorkspace, RepairTools, commitScopedCandidate, projectFileMovesVersion, type Grant } from '../../src/repair-workspace.js';
+import { git, tree, treeHash, orderedProjectTree, exists, acquireWorkspace, releaseWorkspace, RepairTools, commitScopedCandidate, projectFileMovesVersion, type Grant } from '../../src/repair-workspace.js';
 import { hash } from '../../src/snapshot.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -106,6 +106,31 @@ test('registered validation tests a new nested executable source through an exis
   const H=await git(f.workspace,['rev-parse','HEAD']);
   assert.equal((await bindProjectTestToCandidate(f.workspace,{...f.request.candidate,H},tests)).candidateTree,tests.T);
   assert.deepEqual(await tree(f.objects,true),f.originalTree);
+});
+test('retained native files enter a separate owned checkout and the handoff binds that exact tree',async t=>{
+  const f=await project(t);
+  await mkdir(f.operation,{mode:0o700});
+  const initial=await tree(f.workspace,true,true);
+  const registered=JSON.parse(await readFile(f.projectPlan.grant,'utf8')) as Grant;
+  const grant:Grant={...registered,allowedPaths:[],projectFiles:{protectedPaths:['test/normalize.test.mjs']}};
+  const lease=await acquireWorkspace(f.workspace,f.operation,false,grant);
+  const gate=new RepairTools(f.workspace,f.operation,grant,lease,docker.node,initial,f.projectPlan.candidate.H,
+    undefined,undefined,undefined,undefined,undefined,initial,true);
+  const file='src/resumed/implementation.mjs',work=Object.assign(Object.create(null),initial),text='export const retained = true;\n';
+  delete work['README.md'];
+  work[file]={sha256:hash(text),bytes:Buffer.byteLength(text),text,executable:0o111};
+  const retained=orderedProjectTree(work);
+  await assert.rejects(gate.seedRetainedNativeChanges({...retained,'test/normalize.test.mjs':work[file]}),/out_of_scope_workspace_change/);
+  assert.deepEqual(await tree(f.workspace,true,true),initial);
+  await gate.seedRetainedNativeChanges(retained);
+  const current=await tree(f.workspace,true,true);
+  assert.deepEqual(current,retained);
+  await gate.handoff('original-session','resumed_implementer_session');
+  gate.assertInitialImplementationHandoff('original-session',treeHash(current));
+  assert.throws(()=>gate.assertInitialImplementationHandoff('another-session',treeHash(current)),/implementation_write_handoff_changed/);
+  assert.throws(()=>gate.assertInitialImplementationHandoff('original-session'),/implementation_write_handoff_changed/);
+  assert.deepEqual(await tree(f.objects,true),f.originalTree);
+  await releaseWorkspace(f.workspace,lease,'fixture_retained_native_complete');
 });
 test('registered validation refuses a source file missing from the actual candidate Git tree', async t => {
   const f=await project(t,true);
