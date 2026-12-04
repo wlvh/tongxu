@@ -1924,17 +1924,19 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const scenario of ['approval','native-approval','native-agy','native-agy-refused','blockers','second-work','native-second-work'] as const)test({
+for(const scenario of ['approval','native-approval','native-agy','native-agy-refused','native-agy-invalid-initial','blockers','second-work','native-second-work'] as const)test({
  approval:'Issue approval seals both original exchanges until the first-input check',
  'native-approval':'Issue approval reads both native reviews from separate exact checkouts',
  'native-agy':'Issue approval binds a selected Antigravity Gemini seat to its original exchange',
  'native-agy-refused':'Issue review reads the original Antigravity refusal and sends no second input',
+ 'native-agy-invalid-initial':'Issue review can correct a malformed original Google reply without replacing either seat',
  blockers:'Issue approval cannot drop an initial blocker in the exchange',
  'second-work':'Issue revision reads back the original review and findings of the second work',
  'native-second-work':'Issue revision uses native source and preserves the original review of the second work'
 }[scenario],async t=>{
  const secondWork=scenario==='second-work'||scenario==='native-second-work';
- const refused=scenario==='native-agy-refused',google=scenario==='native-agy'||refused;
+ const refused=scenario==='native-agy-refused',invalidInitial=scenario==='native-agy-invalid-initial';
+ const google=scenario==='native-agy'||refused||invalidInitial;
  const useNative=google||scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -1962,6 +1964,9 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
  if(refused)impact=impact.replace("waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}})",
    "waiting.chunk);emit({id:waiting.id,result:{stopReason:'refusal'}})")
    .replace('waiting={id:m.id,chunk:chunk(outputText)}','waiting={id:m.id,chunk:chunk('+JSON.stringify(refusalMessage)+')}');
+ if(invalidInitial)impact=impact.replace('sessionCapabilities:{close:{}}','sessionCapabilities:{close:{},resume:{}}')
+   .replace('waiting={id:m.id,chunk:chunk(outputText)}',
+     'waiting={id:m.id,chunk:chunk('+JSON.stringify('{"verdict":"PASS","report":"Unescaped "quote" in a report"}')+')}');
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
      "received=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1)),envelope=received.taskAndEvidence?.originalInput?JSON.parse(fs.readFileSync(received.taskAndEvidence.originalInput.path,'utf8')):received.taskAndEvidence??received")
@@ -2013,6 +2018,20 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
    assert.equal((await peer.calls()).length,1);
    await assert.rejects(runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},
      undefined,undefined,{objects:f.entry.objects,...(related?{related}:{})}),/project_issue_review_original_unknown/);
+   assert.equal((await peer.calls()).length,1);
+   return;
+ }
+ if(invalidInitial){
+   await assert.rejects(reviewing,SyntaxError);
+   const raw=join(directory,'minimality','stdout.ndjson'),original=await readFile(raw);
+   let approval=false;
+   const receipt=await readProjectIssueReview(directory,material,()=>{approval=true;});
+   assert.equal(approval,false);
+   assert.equal(receipt?.state,'ready_to_retry');
+   assert.equal(receipt.reason,'project_issue_review_peer_format_recovery_available');
+   assert.deepEqual(await readProjectIssueReview(directory,material),receipt);
+   assert.deepEqual(await readFile(raw),original);
+   assert.equal((await f.calls()).length,1);
    assert.equal((await peer.calls()).length,1);
    return;
  }
