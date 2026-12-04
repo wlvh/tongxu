@@ -51,7 +51,8 @@ type Requirement=Pick<ReviewedSupplement,'requirement'|'acceptance'|'validation'
 type ReturnedReview=Extract<NonNullable<Awaited<ReturnType<typeof readProjectIssueReview>>>,{state:'returned'}>;
 type ReviewedVersion={revision:Requirement;material:Parameters<typeof readProjectIssueReview>[1];review:ReturnedReview;verification?:SupplementVerification};
 function reviewSha256(version:ReviewedVersion){
-  return hash(canonical({material:version.material,review:version.review}));
+  const {originalInputTruncation:_display,...review}=version.review;
+  return hash(canonical({material:version.material,review}));
 }
 function canRevise({review}:ReviewedVersion){
   const verdicts=[review.correctness.exchanged.verdict,review.minimality.exchanged.verdict];
