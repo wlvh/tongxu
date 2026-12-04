@@ -24,6 +24,7 @@ import {additionalFixture} from './additional-cli-fixture.js';
 import {dualFormalBatch,formalBatch,formalReviewSchema,validateFormalReview,validateFormalVerification} from '../../src/formal-review-contract.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews,type FormalCaptureGap} from '../../src/formal-review-store.js';
+import {verifyCaptureGap} from '../../src/formal-capture-gap.js';
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
 import {AISettings,withAIPreferences,type AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
@@ -3476,6 +3477,16 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
   assert.equal((await f.calls()).length,firstSeatInputs);
   assert.equal(closed.fullStages.at(-1)?.key,mode==='exchange-no-final'?'round-1/impact-exchange':'round-1/impact-initial');
   const stored=f.q.formalReviews().state(prepared.operation);
+  if(mode==='exchange-no-final'){
+   const gap:FormalCaptureGap=stored.captureGap!;
+   assert.equal(gap.unretainedStage,'round-1/impact-exchange');
+   assert.deepEqual(gap.lanes.map(lane=>lane.inputs.length),[2,2]);
+   assert.ok(gap.latePeerAttachment);
+   verifyCaptureGap(stored.request.directory,gap);
+   assert.throws(()=>verifyCaptureGap(stored.request.directory,{
+    ...gap,latePeerAttachment:{...gap.latePeerAttachment!,sha256:'0'.repeat(64)}
+   }),/formal_capture_gap_originals_unavailable/);
+  }
   assert.throws(()=>f.q.formalDeliveryReview(f.item,stored.packet,'fixture'),/formal_delivery_review_required/);
   return;
  }
