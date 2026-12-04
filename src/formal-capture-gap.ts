@@ -11,7 +11,7 @@ import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
 import {capturedExternalExecutable,selectExternalExecutable,type ExternalExecutable} from './external-executable.js';
 import {codexCyberPolicyRefusal} from './repair-native.js';
-import {agyCommandPermission,agyPermissionTranscript} from './agy-permissions.js';
+import {agyClosedPendingPrompt,agyCommandPermission,agyPermissionTranscript} from './agy-permissions.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 
 type Lane=FormalCaptureGap['lanes'][number];
@@ -258,8 +258,7 @@ function readEndedAgyPermission(directory:string,files:Lane['files']){
   }
   const terminal=failed?canonical(request)===canonical(JSON.parse(read('native-interaction-request.json')))&&
     canonical(last)===canonical(request):
-    close?.method==='session/close'&&Number.isSafeInteger(close.id)&&canonical(close.params)===canonical({sessionId})&&
-    canonical(last)===canonical({jsonrpc:'2.0',id:close.id,result:{}})&&received.at(-2)===request;
+    agyClosedPendingPrompt(close,prompt,received.slice(received.indexOf(request)+1),sessionId);
   if(!permission||request.params.toolCall.status!=='pending'||unanswered.length!==1||unanswered[0]?.sha256!==permission.sha256||
      failed&&answered.length>0||
      !terminal||
@@ -276,7 +275,8 @@ function readEndedAgyPermission(directory:string,files:Lane['files']){
      sent.slice(sent.indexOf(prompt)+1,failed?undefined:-1).some(frame=>frame.method)||
      prompts.length!==1||
      prompt?.method!=='session/prompt'||typeof text!=='string'||canonical(prompt.params)!==canonical({sessionId,prompt:[{type:'text',text}]})||
-     received.some(frame=>!frame.method&&frame.id===prompt.id)||updates.some(update=>update?.sessionUpdate==='agent_message_chunk')||
+     received.slice(0,received.indexOf(request)+1).some(frame=>!frame.method&&frame.id===prompt.id)||
+     updates.some(update=>update?.sessionUpdate==='agent_message_chunk')||
      !['pending','in_progress'].includes(observedTools.get(permission.toolCallId)?.status)||
      answered.some(({request})=>!['completed','failed'].includes(observedTools.get(request.toolCallId)?.status))||
      [...observedTools.values()].some(item=>item.kind!=='read'&&item.toolCallId!==permission.toolCallId&&

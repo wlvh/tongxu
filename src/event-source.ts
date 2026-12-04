@@ -90,7 +90,7 @@ export async function readEventSource(profile:EventProfile,pr:number,directory:s
       // Give each missing HTTP response one retry of the same read-only request.
       // Both transport attempts are retained. The closing PR and target reads
       // still have to agree with the opening pair before the result is current.
-      if(!(error instanceof Error)||error.message!=='publication_http_response_unknown')throw error;
+      if(!(error instanceof Error)||!['publication_http_response_unknown','publication_http_timeout'].includes(error.message))throw error;
       await delay(1000);
       return client.request('GET',endpoint);
     });

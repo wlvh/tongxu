@@ -86,3 +86,19 @@ test('independent missing responses can each recover without dropping the closin
  const originals=await Promise.all((await readdir(directory)).map(path=>readFile(join(directory,path,'stderr.txt'),'utf8')));
  assert.deepEqual(originals.filter(Boolean).sort(),['Explicit fixture closing target EOF','Explicit fixture reviews EOF']);
 });
+
+test('a timed out read retries only its original endpoint once',async t=>{
+ const f=await sourceFixture(t),request=PublicationHttp.prototype.request;
+ const timeouts:string[]=[];
+ t.mock.method(PublicationHttp.prototype,'request',async function(this:PublicationHttp,...args:Parameters<typeof request>){
+  if(args[0]==='GET'&&args[1].includes('/comments?')&&!timeouts.length){
+   timeouts.push(args[1]);
+   throw Error('publication_http_timeout');
+  }
+  return request.apply(this,args);
+ });
+ const outcome=await readEventSource(f.profile,1,join(f.root,'timeout-retry'));
+ assert.equal(outcome.result.complete,true,JSON.stringify(outcome.result.gaps));
+ assert.equal(timeouts.length,1);
+ assert.equal(outcome.records.filter(r=>r.endpoint===timeouts[0]).length,1);
+});

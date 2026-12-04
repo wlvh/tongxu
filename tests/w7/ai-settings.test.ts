@@ -36,6 +36,7 @@ import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
 import {kimiOriginalProviderFailure,parseAcpPrompt} from '../../src/additional-cli.js';
+import {agyClosedPendingPrompt} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
 import {openNativeClaudeProject,readNativeClaudeProject} from '../../src/live-claude-project.js';
@@ -993,6 +994,19 @@ test('ACP native results retain same-session tool activity and distinguish expli
  assert.throws(()=>parseAcpPrompt(events,sessionId,{stopReason:'end_turn'}),/external_cli_tool_boundary_failed/);
  assert.throws(()=>parseAcpPrompt(events,'other',{stopReason:'end_turn'},undefined,true),/external_cli_wrong_session/);
  assert.throws(()=>parseAcpPrompt(events,sessionId,{stopReason:'refusal'},undefined,true),/native_model_refused/);
+});
+test('Antigravity permission interruption recognizes one close reply and the exact cancelled turn in either order',()=>{
+ const sessionId='original-session',prompt={id:5,method:'session/prompt'},close={id:6,method:'session/close',params:{sessionId}};
+ const acknowledgement={jsonrpc:'2.0',id:6,result:{}};
+ const cancelled={jsonrpc:'2.0',id:5,result:{stopReason:'cancelled',usage:{inputTokens:27460,outputTokens:1625}}};
+ assert.equal(agyClosedPendingPrompt(close,prompt,[acknowledgement],sessionId),true);
+ assert.equal(agyClosedPendingPrompt(close,prompt,[acknowledgement,cancelled],sessionId),true);
+ assert.equal(agyClosedPendingPrompt(close,prompt,[cancelled,acknowledgement],sessionId),true);
+ for(const suffix of [[cancelled],[acknowledgement,acknowledgement],
+   [acknowledgement,{...cancelled,id:7}],
+   [acknowledgement,{...cancelled,result:{stopReason:'end_turn'}}],
+   [acknowledgement,cancelled,{method:'session/update'}]])
+  assert.equal(agyClosedPendingPrompt(close,prompt,suffix,sessionId),false);
 });
 test('OpenCode native login is not a subscription authorization and submits zero model inputs',async t=>{
  const f=await additionalFixture(t,'opencode'),directory=join(f.root,'native-account-check');

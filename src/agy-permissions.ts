@@ -49,3 +49,16 @@ export function agyClosedSession(sent:any[],received:any[],sessionId:string){
   canonical(close.params)===canonical({sessionId})&&
   canonical(received.at(-1))===canonical({jsonrpc:'2.0',id:close.id,result:{}});
 }
+
+export function agyClosedPendingPrompt(close:any,prompt:any,suffix:any[],sessionId:string){
+ if(close?.method!=='session/close'||!Number.isSafeInteger(close.id)||close.id===prompt?.id||
+    canonical(close.params)!==canonical({sessionId})||!Number.isSafeInteger(prompt?.id))return false;
+ const acknowledgements=suffix.filter(row=>canonical(row)===canonical({jsonrpc:'2.0',id:close.id,result:{}}));
+ if(acknowledgements.length!==1||suffix.length>2)return false;
+ if(suffix.length===1)return true;
+ const cancelled=suffix.find(row=>row!==acknowledgements[0]),result=cancelled?.result,usage=result?.usage;
+ return cancelled?.id===prompt.id&&result?.stopReason==='cancelled'&&
+   (usage===undefined||usage!==null&&typeof usage==='object'&&!Array.isArray(usage)&&
+     Object.values(usage).every(value=>Number.isSafeInteger(value)&&Number(value)>=0))&&
+   canonical(cancelled)===canonical({jsonrpc:'2.0',id:prompt.id,result:{stopReason:'cancelled',...(usage===undefined?{}:{usage})}});
+}
