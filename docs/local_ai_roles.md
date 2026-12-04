@@ -1,6 +1,6 @@
 # 本机 AI 与角色设置
 
-正常启动并选择 GitHub 仓库，打开“AI 与角色设置”，点击“检测本机 AI”。页面列出已有 Codex CLI、Claude Code CLI、Kimi Code CLI、Gemini CLI、OpenCode 的入口、版本、认证状态，以及它们实际返回的模型和推理选项。未安装的新增程序单独显示，不把未找到入口当作检测成功。不会安装程序、登录新账号、复制凭据、改变额外用量开关或发送模型问题。其他尚未实现协议适配的程序不会被冒称可用。
+正常启动并选择 GitHub 仓库，打开“AI 与角色设置”，点击“检测本机 AI”。页面列出已有 Codex CLI、Claude Code CLI、Kimi Code CLI、Gemini CLI、OpenCode 和 Antigravity CLI 的入口、版本、认证状态，以及它们实际返回的模型和推理选项。未安装的程序单独显示。检测只读取程序与账号状态。
 
 为工作秘书、任务负责人、独立审核、事实核实与修复、影响核实、独立技术接收、接收与综合分别选择调用程序、模型、推理强度并保存。“独立技术接收”处理准确候选的接收判断；“接收与综合”解释成果和消息，两者分别设置。“调用程序”是当前角色已接入的本机 CLI 安装入口，同一程序的不同路径分别显示。选择按当前 GitHub 账号和仓库数值 ID 保存，名称来自 CLI 目录，不固定发布版本。选择“使用程序默认”时不覆盖该参数，也不把不同程序的强度当成相同能力。
 
@@ -41,14 +41,16 @@ CLI 按当前稳定入口解析，并按操作所需能力检查，不比较发�
 | 项目工作秘书 | 常驻右侧的工作秘书，直接输入和发送；收起后从右下角展开，没有已登记任务也可用 | `ProjectChat` → `BoundedCodexSession`；5种原项目查询加完整协作消息读取，返回全文与来源 | `secretary` 完整政策 + `projectChatInstructions` + 实际动态工具；只读，不能把聊天当成开发派发 |
 | 原任务秘书及获准跟进 | 右侧“原任务历史与跟进”的既有问题/动作 | `SecretaryControls` → `runSecretary`；使用该任务已固定的查询、报告、联系或提醒工具 | `selectedSecretaryTools` 只开放已登记动作；旧模板仍用其原执行配置及条件 |
 | 原任务负责人、联系、补查和综合 | 任务与报告中的原联系入口；目标/范围页中已准备的补查 | `TaskControls` / `ScopeFollowupControls` → `TaskInbox` → `runMessages`；完整材料与前序报告随原请求送达，完整消息可读回 | `issue_owner` + 完整上游 + `messagePolicy`；当前联系无任意工具，报告不能自行创建新权限 |
-| 事实核实、受控修复 | 原任务 RETURN 处理；CLI 受控修复入口 | `ReturnControls` → 独立 worker → `runQueueRepair` → `runRepair`；读取限定文件、运行登记测试，写权成立后替换允许路径，再取得新候选 | `verifier_fact` + 固定任务政策 + 受限工具；worker 显式接收已校验的角色选择，原操作冻结后不受后续设置影响 |
-| 独立候选审核和再审 | 修复链自动进入新审核；原 relay CLI | `runCodex` 或无工具的 `BoundedCodexSession`；当前候选源码、差异、测试和原报告作为材料输入 | `reviewer` + 完整固定上游审核政策；独立上下文，无写入，无工具时不能声称重跑测试 |
-| 独立影响核实 | 原局部核实/修复链在事实后触发；正式 PR 外层按完整 P0/P1 批次触发 | 局部链沿原 `runClaude`；正式外层默认 Claude，也可用冻结的 Kimi 选择，初次独立核影响不接收 fact 结论，完整原文交同一 fact 综合 | `verifier_impact` + 工作流与任务政策；无工具，不按报告中的命令另行执行 |
+| 普通项目准备、实施与验证修正 | 项目工作页的准备、开始与修正动作 | 宿主把实际工作交给独立检出内的所选程序，从 Git 读取候选并绑定登记验证 | `engineering_owner` 与 `implementer` 按采用的工作流、项目设置和实际程序配置执行。Codex 的对应修正可在已有原生线程与现场核清后继续，保留首次失败 |
+| 正式 PR 初审、核实及修复 | 项目工作 → 关联 PR → 正式审核 | 两席分别读取准确候选及独立检出，核对对方原件。获权后由原 Codex 审核会话修复，新候选重新启动两席 | 正式第二席采用冻结的 Antigravity 或 Kimi 选择，Codex 应急席单独标注。同一操作保留实际模型、输入和决定 |
+| 原任务事实核实与受控修复 | 原任务 RETURN 处理与既有受控修复 CLI | `ReturnControls` → `runQueueRepair` → `runRepair`；读取限定文件、运行登记测试，写权成立后替换允许路径 | `verifier_fact` 继续使用原操作冻结的任务政策和工具 |
+| 既有候选审核和再审 | 已登记的修复链与原 relay CLI | `runCodex` 或原操作的 `BoundedCodexSession` 接收当前候选源码、差异、测试和原报告 | `reviewer` 复用该操作原先固定的审核政策与工具范围 |
+| 既有独立影响核实 | 原局部核实/修复链在事实核实后触发 | 局部链沿原 `runClaude`，已固定的旧式单席审核可采用其原 Kimi 配置。影响报告原件交回该批次事实会话 | `verifier_impact` 使用原已登记的工作流和任务政策 |
 | 技术 PR 接收、组合接收、反证后的重新接收 | 正常任务页的已登记独立接收、既有接收 CLI，或已有退回/反证流程的后续阶段 | `runReception` / `runPairedReception` / `runMemberRefutation` 装配准确源码及原证据；明确冻结的接收计划可使用 Claude 或 Kimi，旧计划保持原配置 | `receiver` + 工作流 + 接收输入契约；正常新接收可用“独立技术接收者”设置，其他专用消费者不自动采用该页面偏好；不使用“接收与综合”的消息选择 |
 | 按需整体复盘 | 判断与复盘中的已登记复盘方案 | `OverallControls` → `overallReview`，输入已接受基线、累计变化、当前行为与文档 | `reviewer` 独立模式，当前选择固定入原输入；基线不足明确等待，不把空页或提示词当成执行 |
 | 成果场景验收与解释 | 成果与验收中的已登记验证方案 | 原场景执行器先提供实际输出，`runDeliveryAssessment` → `runMessages` → 原成果记录消费完整判断 | `acceptance` + 场景契约；不代替本人接受，也不把读报告说成亲自执行工具 |
 | 多任务只读协调 | 已固定协调计划的 CLI；页面组织方式保存本身不发模型 | `runCoordination` → 原消息执行器，按具体前置传入已完成产物 | `issue_owner` / 指定联系角色及 `messagePolicy`；当前组织设置不是通用自动调度 |
-| 子任务实现者、网页外部解读/简化反思 | 目前保留角色政策、原会话关联或外部结果记录 | `implementer` / `external_report` 模板的存在不等于本机新增独立启动器 | 不宣称本轮已接通独立子任务 Agent 或网页 GPT 自动调用；已有修复实现由上面的受控事实角色承担 |
+| 网页外部解读与简化反思 | 原会话关联或外部结果记录 | 复用 `external_report` 的既有接收流程 | 以保存的外部结果及其来源核对实际完成 |
 
 新项目只有仓库资料并不自动具备已授权 RETURN、接收或验收计划。相应页面须解释缺少的原任务/方案，不能因为保存了角色设置就显示运行成功；用户也不应为了读取现有报告而手工搬文件。项目秘书现在复用任务页的完整消息读取器，按所选项目、任务、run 与 messageId 读取原件；越界或原件不完整时不提供成功结论。
 
@@ -77,6 +79,6 @@ CLI 按当前稳定入口解析，并按操作所需能力检查，不比较发�
 
 旧任务消息接口沿其原计划运行。Kimi 使用官方托管 OAuth，并读取原生 profile.bind 核对当时约定的工具。Gemini 和 OpenCode 的旧只读消息计划仍采用各自当时的隔离配置。新原生编程入口沿上一节所述的实际程序配置。当前费用或接口缺失时只暂停对应动作，保留原程序和原件。
 
-本机检测不登录、安装、提取/复制凭据或发模型问题。执行仍依赖原任务的费用证明、现有账号和授权。Kimi存在独立Extra usage/Booster机制，不能把Claude的关闭确认自动套用到Kimi；新增真实模型验证须先确认相应费用边界。OpenCode只接收已有OAuth连接的模型，API key或外部计费路线不在本次授权内。未安装程序的结果仅为协议测试，不能写成真实模型运行成功。
+执行读取所选程序的现有账号并核实当次服务路线。Kimi 的 Extra usage/Booster 与 Claude 的额外用量独立核对。当前 OpenCode 适配器只验证已有 OAuth 连接，遇到尚未支持的账号路线时在派发前报告原因。程序缺少本机入口时，其验证范围为协议测试。
 
 官方接口与实现依据：[Kimi ACP](https://moonshotai.github.io/kimi-code/en/reference/kimi-acp.html)、[Gemini ACP](https://geminicli.com/docs/cli/acp-mode/)、[OpenCode ACP](https://opencode.ai/docs/acp/)。源码快照、实际本机元数据及受限边界核对在唯一当前余项F09.localAISelection.additionalCLIs引用的本机证据目录保留。
