@@ -1038,19 +1038,26 @@ export class FormalReviews{
       roundStages.length===2&&initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
       peer?.stage.key===roundPrefix+'impact-initial'&&!peer.dispatched&&!peer.returned&&
       !lstatSync(peer.stage.directory,{throwIfNoEntry:false})&&stages.every(s=>!s.dispatched||!!s.returned);
-    return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    const canCloseSourceInterruptedReview=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
+      !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
+      last?.phase==='waiting'&&['github_connection_unavailable','github_read_cancelled'].includes(last.detail?.reason)&&
+      initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
+      peer?.stage.key===roundPrefix+'impact-initial'&&!!peer.returned&&
+      stages.every(s=>!s.dispatched||!!s.returned)&&roundInputs.every(s=>['reviewer','verifier_impact'].includes(s.stage.role));
+    return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   closeEndedInitialReview(id:string,ended:Row[],workspace:Row|null){return this.transaction(()=>{
     const state=this.state(id);
     const unsent=state.canCloseUnsentPeer;
-    if((!unsent&&!state.canCloseExpiredDual)||!state.resourcesSettled||ended.length!==(unsent?1:2)||
-       workspace?.lease||unsent&&!workspace)
+    if((!unsent&&!state.canCloseExpiredDual&&!state.canCloseSourceInterruptedReview)||!state.resourcesSettled||ended.length!==(unsent?1:2)||
+       workspace?.lease||(unsent||state.canCloseSourceInterruptedReview)&&!workspace)
       throw new Error('formal_expired_analysis_closeout_unverified');
     const f=this.fixed(id),proofSha256=this.blob({ended,workspace,round:state.executionRound});
     const result={status:'needs_evidence',candidate:f.request.candidate,
       ...(unsent?{reason:'formal_second_seat_input_unsent',unsentPeerCloseoutSha256:proofSha256}:
+        state.canCloseSourceInterruptedReview?{reason:'formal_original_source_interrupted',sourceInterruptedCloseoutSha256:proofSha256}:
         {reason:'owner_authorization_expired',expiredDualCloseoutSha256:proofSha256}),
       originalExecutionRetained:true,newModelInputs:0};
     this.event('terminal',id,{result});
