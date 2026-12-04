@@ -61,7 +61,17 @@ else if(path===prefix)value={id:repoId,full_name:s.reportedRepo??${JSON.stringif
 else if(path===prefix+'/pulls/'+pr){s.prReads++;if(s.mode==='missing-response'||s.mode==='opening-eof'&&s.prReads===1){process.stderr.write('Explicit fixture transport EOF');process.exitCode=1;return;}value={id:100+pr,number:pr,body:s.body,state:s.prState??'open',...(s.mergeCommit?{merged:true,merge_commit_sha:s.mergeCommit}:{}),draft:false,comments:s.comments.length,review_comments:s.inline.length,updated_at:s.updatedAt,html_url:'https://github.com/'+prefix.slice(6)+'/pull/'+pr,head:{sha:s.H,ref:'fixture-pr-'+pr,repo:{id:repoId,full_name:prefix.slice(6)}},base:{sha:'0'.repeat(40),ref:s.target,repo:{id:repoId,full_name:s.reportedRepo??${JSON.stringify(repository)}}}};if(s.mode==='move-during-read'&&s.prReads%2===1)s.H='c'.repeat(40);}
 else if(s.related&&s.related[path])value=s.related[path];
 else if(path===prefix+'/git/ref/heads/'+encodeURIComponent(s.target))value={ref:'refs/heads/'+s.target,object:{type:'commit',sha:s.B}};
-else {const url=new URL('https://api.github.com/'+path),page=Number(url.searchParams.get('page')),kind=path.includes('/check-runs?')?'checks':path.includes('/statuses?')?'statuses':path.includes('/reviews?')?'reviews':path.includes('/pulls/'+pr+'/comments?')?'inline':path.includes('/issues/'+pr+'/comments?')?'comments':null;if(!kind){status=404;value={message:'fixture endpoint unavailable'};}else{const rows=s[kind],selected=rows.slice((page-1)*100,page*100);value=kind==='checks'?{total_count:rows.length,check_runs:selected}:selected;if(rows.length>page*100){url.searchParams.set('page',String(page+1));link='<'+url.href+'>; rel="next"';}if(s.mode==='forbidden-comments'&&kind==='comments'){status=403;value={message:'explicit fixture denied'};}if(s.mode==='bad-pagination'&&kind==='reviews')link='unparseable header';}}
+else {
+ const url=new URL('https://api.github.com/'+path),page=Number(url.searchParams.get('page')),kind=path.includes('/check-runs?')?'checks':path.includes('/statuses?')?'statuses':path.includes('/reviews?')?'reviews':path.includes('/pulls/'+pr+'/comments?')?'inline':path.includes('/issues/'+pr+'/comments?')?'comments':null;
+ if(kind==='statuses'&&['statuses-eof','statuses-eof-twice','statuses-eof-moving-head'].includes(s.mode)){
+  s.statusReads=(s.statusReads??0)+1;
+  if(s.statusReads===1||s.mode==='statuses-eof-twice'){
+   if(s.mode==='statuses-eof-moving-head')s.H='c'.repeat(40);
+   process.stderr.write('Explicit fixture statuses EOF');process.exitCode=1;return;
+  }
+ }
+ if(!kind){status=404;value={message:'fixture endpoint unavailable'};}else{const rows=s[kind],selected=rows.slice((page-1)*100,page*100);value=kind==='checks'?{total_count:rows.length,check_runs:selected}:selected;if(rows.length>page*100){url.searchParams.set('page',String(page+1));link='<'+url.href+'>; rel="next"';}if(s.mode==='forbidden-comments'&&kind==='comments'){status=403;value={message:'explicit fixture denied'};}if(s.mode==='bad-pagination'&&kind==='reviews')link='unparseable header';}
+}
 process.stdout.write('HTTP/2 '+status+' Fixture\\r\\ncontent-type: application/json\\r\\n'+(link?'link: '+link+'\\r\\n':'')+'\\r\\n'+JSON.stringify(value));process.exitCode=s.exitCode??(status>=400?1:0);
 });`;
   await writeFile(exe,source,{mode:0o700});

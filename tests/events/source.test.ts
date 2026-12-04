@@ -56,3 +56,18 @@ test('one absent opening GET is retried with both originals retained, while a se
  assert.equal((await f.get()).prReads,2);
  assert.equal(failed.records.length,0);
 });
+
+test('an empty statuses response gets one retained retry and still requires the closing candidate',async t=>{
+ const f=await sourceFixture(t);
+ for(const mode of ['statuses-eof','statuses-eof-twice','statuses-eof-moving-head']){
+  await f.change({mode,statusReads:0});
+  const directory=join(f.root,mode),observation=await readEventSource(f.profile,1,directory);
+  assert.equal((await f.get()).statusReads,2);
+  const originals=await Promise.all((await readdir(directory)).map(path=>readFile(join(directory,path,'stderr.txt'),'utf8')));
+  assert.deepEqual(originals.filter(Boolean),Array(mode==='statuses-eof-twice'?2:1).fill('Explicit fixture statuses EOF'));
+  assert.equal(observation.result.complete,mode==='statuses-eof');
+  if(mode==='statuses-eof-twice')assert.equal(observation.transportGap,'publication_http_response_unknown');
+  else assert.equal(observation.records.filter(record=>record.kind==='statuses').length,1);
+  if(mode==='statuses-eof-moving-head')assert.ok(observation.result.gaps.includes('pr_changed_during_read'));
+ }
+});
