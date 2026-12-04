@@ -124,7 +124,11 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
  }else checkConfig(config);
  if(status.status!=='complete'||status.failure!==null||exit.code!==0||exit.signal!==null||!Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt))throw new Error('project_work_billing_metadata_invalid');
  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(read(join(directory,name)))!==status.files?.[name])throw new Error('project_work_current_check_changed');
- const identity=JSON.parse(read(join(directory,'executable.json')).toString());if(!capturedExternalExecutable(identity.externalSelection,identity.path))throw new Error('project_work_billing_metadata_invalid');if(live)assertExternalExecutable(identity.externalSelection);
+ const identity=JSON.parse(read(join(directory,'executable.json')).toString());
+ if((choice?.tool==='codex'&&identity.path!==choice.executable)||launch.command!==identity.path||
+    !capturedExternalExecutable(identity.externalSelection,identity.path)||
+    canonical(launch.executableSelection)!==canonical(identity.externalSelection))throw new Error('project_work_billing_metadata_invalid');
+ if(live)assertExternalExecutable(identity.externalSelection);
  return {observedAt:exit.at as string,identity,accountRoute:'subscription' as const};
 }
 /** Explicit recheck may replace only a positively ended read-only attempt. */
@@ -160,14 +164,15 @@ export async function captureWorkBilling(config:RepairConfig,directory:string,ch
   check();return metadata(directory,true,choice);
  }
  for(const key of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])if(process.env[key])throw new Error('api_billing_override_present');
- if(await exists(directory)){const prior=metadata(directory);if(prior.identity.path!==config.codexExecutable)throw new Error('project_work_billing_metadata_invalid');check();return prior;}
- await privateDirectory(directory,true);const identity=await executable(config.codexExecutable,{tool:'codex',methods:['initialize','account/read','config/read','account/rateLimits/read']},config.executionKind??'native_capture');
+ const selectedExecutable=choice?.tool==='codex'?choice.executable:config.codexExecutable;
+ if(await exists(directory)){const prior=metadata(directory,true,choice);if(prior.identity.path!==selectedExecutable)throw new Error('project_work_billing_metadata_invalid');check();return prior;}
+ await privateDirectory(directory,true);const identity=await executable(selectedExecutable,{tool:'codex',methods:['initialize','account/read','config/read','account/rateLimits/read']},config.executionKind??'native_capture');
  await writeFile(join(directory,'executable.json'),canonical(identity),{flag:'wx',mode:0o600});const cwd=join(directory,'workspace');await mkdir(cwd,{mode:0o700});check();
- const rpc=new LiveProcess(directory,config.codexExecutable,codexDiscoveryArgs(),cwd,process.env,undefined,identity.externalSelection);
+ const rpc=new LiveProcess(directory,selectedExecutable,codexDiscoveryArgs(),cwd,process.env,undefined,identity.externalSelection);
  try{await rpc.request('initialize',{clientInfo:{name:'tongxu-project-work-current-billing',version:'0.1.0'},capabilities:{experimentalApi:true}});rpc.send({method:'initialized',params:{}});
   await rpc.request('account/read',{refreshToken:false});await rpc.request('config/read',{includeLayers:false,cwd});await rpc.request('account/rateLimits/read',{});
  }finally{await rpc.close();}
- await checkCapture(directory);check();return metadata(directory);
+ await checkCapture(directory);check();return metadata(directory,true,choice);
 }
 /** Seal current observations, keeping every historical source untouched. */
 export async function sealWorkCurrent(path:string,binding:Row,observedAt:string,duration:number,directories:string[],extraFiles:string[]=[]){

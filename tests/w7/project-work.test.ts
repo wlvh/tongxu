@@ -29,6 +29,7 @@ import {preparationInputBytes,previousPreparationContext} from '../../src/projec
 import {verifyRepositoryPath,receiveWorkResult,publishWorkIssueRevision} from '../../src/project-work-runtime.js';
 import {repositoryFiles,repositoryFile,checkWorkMaterial} from '../../src/project-work-preparation.js';
 import type {ProjectChatScope} from '../../src/project-chat.js';
+import type {AIRuntimeChoice} from '../../src/ai-settings.js';
 import {captureWorkBilling,sealWorkCurrent,assertWorkCurrent,assertCurrentAttemptEnded} from '../../src/project-work-current.js';
 import {fixture as repairFixture} from '../w5/repair-fixture.js';
 import {supplementPlanningDirectory,supplementPlanningStatus} from '../../src/project-supplement-planning.js';
@@ -145,6 +146,23 @@ test('current billing observations use only official metadata and immutable expi
  await replaceWarning({...warning,params:{...warning.params,summary:'Altered warning text'}});
  assert.throws(()=>assertWorkCurrent(ref),/project_work_current_check_changed/);
  await writeFile(ref.path,'{}');assert.throws(()=>assertWorkCurrent(ref),/changed/);
+});
+test('current billing follows the selected Codex executable and binds the original metadata to it',async t=>{
+ const f=await repairFixture(t),selected=join(f.root,'selected-codex.mjs'),directory=join(f.root,'selected-billing');
+ await cp(f.config.codexExecutable,selected);
+ const choice:AIRuntimeChoice={tool:'codex',executable:selected,model:'fixture',effort:null,resolvedModel:'fixture',
+   role:'implementer',project:{account:1,repository:2,nodeId:'REPO2'},settingsRevision:1,catalogObservedAt:new Date().toISOString()};
+ const observed=await captureWorkBilling(f.config,directory,()=>{},choice);
+ assert.equal(observed.identity.path,selected);
+ assert.equal(JSON.parse(await readFile(join(directory,'launch.json'),'utf8')).command,selected);
+ assert.equal((await captureWorkBilling(f.config,directory,()=>{},choice)).observedAt,observed.observedAt);
+ await assert.rejects(captureWorkBilling(f.config,directory,()=>{},{...choice,executable:f.config.codexExecutable}),/project_work_billing_metadata_invalid/);
+ const binding={metadataDirectory:directory,implementationAI:{roles:{implementer:choice}}};
+ const ref=await sealWorkCurrent(join(f.root,'selected-current.json'),binding,observed.observedAt,86400000,[directory]);
+ assert.equal(assertWorkCurrent(ref,binding,true).observedAt,observed.observedAt);
+ const mismatched={...binding,implementationAI:{roles:{implementer:{...choice,executable:f.config.codexExecutable}}}};
+ await assert.rejects(sealWorkCurrent(join(f.root,'wrong-current.json'),mismatched,observed.observedAt,86400000,[directory]),/project_work_billing_metadata_invalid/);
+ assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
 });
 for(const fault of ['account','usage','configuration'])test('current metadata refuses unavailable '+fault+' without a thread or model input',async t=>{
  const f=await repairFixture(t),original=await readFile(f.config.codexExecutable,'utf8'),bad=fault==='account'?original.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}"):fault==='usage'?original.replace('ordinaryUsageAllowed:true','ordinaryUsageAllowed:false'):original.replace("model_provider:'openai'","model_provider:'other'");assert.notEqual(bad,original);await writeFile(f.config.codexExecutable,bad);
