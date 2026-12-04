@@ -68,6 +68,11 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   const plan=JSON.parse((await regular(state.plan.path)).toString());
   const capture=await readImplementationCapture(state.plan.request,plan,manifest,native,root);
   await verifyImplementationModel(state.plan.request,plan,manifest,native);await verifyImplementationEdits(state,plan,manifest,native);
+  if(state.result.validationCorrection){
+   const resumed='nativeResumeReplyId' in capture.binding&&capture.binding.nativeResumeReplyId!==undefined;
+   if(resumed!==(state.result.nativeSessionResumed===true)||state.result.newNativeContext===resumed)
+    throw new Error('implementation_validation_capture_changed');
+  }
   if(state.plan.request.nativeExecution&&canonical(state.result.nativeRuntime)!==canonical(await readImplementationNativeRuntime(native,state.plan.request.nativeExecution,state.plan.request,plan,manifest)))
    throw new Error('implementation_native_execution_changed');
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');

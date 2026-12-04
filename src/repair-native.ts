@@ -17,7 +17,7 @@ import { hash } from './snapshot.js';
 import { parseCodexResult, currentCodexProtocol, resultCliVersion, codexCommandApprovalMethod, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
 import { disabledFeatures, checkConfig, codexSubscriptionProvider, type Candidate } from './live-codex.js';
-import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,projectFileMovesVersion } from './repair-workspace.js';
+import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,ownedProcessGroupEnded,projectFileMovesVersion } from './repair-workspace.js';
 import {selectedSecretaryTools} from './secretary-tools.js';
 import {isMessageReplySchema} from './message-contract.js';
 import {formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerificationReport} from './formal-review-contract.js';
@@ -38,6 +38,7 @@ export type NativeProjectExecution = {
   workspace: string;
   restriction?: 'read-only' | 'workspace-write';
   checkRunning?: () => void;
+  resumeCompletedFrom?: string;
   formalReview?:true;
   deliveryExplanation?:true;
   commandApproval?:true;
@@ -234,6 +235,10 @@ export class BoundedCodexSession {
     if(o.readonlyMessage!==undefined&&(o.readonlyMessage!==true||o.gate||!o.control||!o.persistent||!o.arrangementSource||!['reviewer','verifier_fact','issue_owner','acceptance'].includes(o.role))||['issue_owner','acceptance'].includes(o.role)&&!o.readonlyMessage)throw new Error('native_message_profile_required');
     if(o.persistent!==undefined&&(typeof o.persistent!=='boolean'||o.persistent&&(!o.control||o.gate)))throw new Error('native_persistence_requires_owned_no_tool_profile');
     if(o.resumeFrom!==undefined&&(!o.persistent||resolve(o.resumeFrom)!==o.resumeFrom))throw new Error('native_resume_requires_exact_owned_source');
+    if(o.nativeProject?.resumeCompletedFrom!==undefined&&(o.role!=='implementer'||
+      resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
+      !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
+      throw new Error('native_resume_requires_exact_owned_source');
     if(o.control&&(typeof o.control.beforeControl!=='function'||typeof o.control.beforeControlSendSync!=='function'))throw new Error('native_control_owner_gate_required');
     if (o.role === 'secretary' && (!o.gate || !o.arrangementSource || !o.beforeTurn)) throw new Error('secretary_query_boundary_missing');
     if((o.secretaryContacts||o.secretaryDeliveries||o.secretaryDeliveryReports||o.secretaryWorkbench||o.secretaryScopeFollowupReports||o.secretaryQueueActions||o.secretaryReceptionReports||o.secretaryTaskSources)&&o.role!=='secretary')throw new Error('secretary_contact_role_required');
@@ -333,6 +338,11 @@ export class BoundedCodexSession {
   }
   private async initialize() {
     const o = this.o;
+    const nativeResume=o.nativeProject?.resumeCompletedFrom?await completedImplementationThread(o.nativeProject.resumeCompletedFrom):undefined;
+    if(nativeResume&&(nativeResume.binding.run!==o.operation||nativeResume.binding.workspace!==o.nativeProject!.workspace||
+      nativeResume.binding.inputManifestSha256!==o.inputManifestSha256||nativeResume.binding.scopeSource!==o.scopeSource||
+      canonical(nativeResume.binding.candidate)!==canonical(o.candidate)||nativeResume.executable!==o.executable))
+      throw new Error('native_resume_original_scope_changed');
     if(o.persistent){
       if(await realpath(o.operation)!==o.operation||!o.directory.startsWith(o.operation+'/'))throw new Error('native_owned_operation_path_required');
       const path=join(o.operation,'owned-native-controller.sqlite');try{await writeFile(path,'',{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST')throw e;}await regular(path,4*1024*1024);
@@ -347,7 +357,7 @@ export class BoundedCodexSession {
       o.aiModel=source.aiModel?structuredClone(source.aiModel):undefined;
     }
     for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL']) if (process.env[key]) throw new Error('api_billing_override_present');
-    const identity = await executable(o.executable, {...codexConversation,...(o.nativeProject?{profile:'native-project' as const}:{}),methods:[...codexConversation.methods!,...(o.persistent?['thread/read','thread/resume','turn/steer','turn/interrupt']:o.control?['turn/interrupt']:[])]},o.executionKind);
+    const identity = await executable(o.executable, {...codexConversation,...(o.nativeProject?{profile:'native-project' as const}:{}),methods:[...codexConversation.methods!,...(o.persistent?['thread/read','thread/resume','turn/steer','turn/interrupt']:nativeResume?['thread/read','thread/resume']:o.control?['turn/interrupt']:[])]},o.executionKind);
     const expected=o.expectedExecutable;
     if(expected&&(identity.sha256!==expected.sha256||expected.realpath!==undefined&&identity.realpath!==expected.realpath||expected.version!==undefined&&identity.version!==expected.version))throw new Error('native_registered_executable_changed');
     this.selectedExecutable=identity.externalSelection;
@@ -443,7 +453,22 @@ export class BoundedCodexSession {
       }
       const usage = await this.request('account/rateLimits/read', {}); if (usage.ordinaryUsageAllowed !== true) throw new Error('ordinary_usage_unavailable');
       await checkCodexChoice((m,p)=>this.request(m,p),o.aiModel);
-      const thread = o.nativeProject ? await this.request('thread/start', {
+      let nativeResumeReplyId:number|undefined;
+      const thread = nativeResume?await (async()=>{
+        const threadId=nativeResume.binding.threadId;
+        const read=await this.request('thread/read',{threadId,includeTurns:true});
+        verifyCompletedImplementationHistory(read.thread,nativeResume);
+        o.nativeProject!.checkRunning?.();
+        nativeResumeReplyId=this.requestId+1;
+        const resumed=await this.request('thread/resume',{threadId,cwd,excludeTurns:true,
+          ...(o.nativeProject!.restriction?{sandbox:o.nativeProject!.restriction}:{})});
+        const current=await this.request('thread/read',{threadId,includeTurns:true});
+        verifyCompletedImplementationHistory(current.thread,nativeResume);
+        if(!sameOwnedThread(resumed.thread,nativeResume.binding)||resumed.model!==nativeResume.model||resumed.modelProvider!==nativeResume.modelProvider)
+          throw new Error('native_resume_identity_changed');
+        save(join(o.directory,'implementation-resume.json'),{source:o.nativeProject!.resumeCompletedFrom,proofSha256:nativeResume.proofSha256});
+        return resumed;
+      })():o.nativeProject ? await this.request('thread/start', {
         ...codexThreadChoice(o.aiModel), cwd,
         ...(o.nativeProject.restriction ? {sandbox: o.nativeProject.restriction} : {})
       }) : this.previous?await this.request('thread/resume',{threadId:this.previous.binding.threadId,cwd,approvalPolicy:'never',sandbox:'read-only',excludeTurns:true,runtimeWorkspaceRoots:[cwd]}):await this.request('thread/start', { ...codexThreadChoice(o.aiModel),cwd, ephemeral: !o.persistent, approvalPolicy: 'never', sandbox: 'read-only', baseInstructions: o.system,
@@ -489,6 +514,7 @@ export class BoundedCodexSession {
         if(!sameOwnedThread(current.thread,b)||current.thread.status?.type!=='idle'||canonical(current.thread.turns?.map((x:any)=>({id:x.id,status:x.status})))!==canonical(this.previous.parsed.turns.map(x=>({id:x.id,status:x.terminal}))))throw new Error('native_resume_history_changed_or_active');
       }
       this.binding = this.previous?structuredClone(this.previous.binding):{ schemaVersion: 1, ...currentCodexProtocol(t.cliVersion), sourceKind: o.executionKind, role: o.role, run: o.operation, sessionId: t.sessionId, threadId: t.id, turnIds: [], workspace: cwd, scopeSource: o.scopeSource, arrangementSource: o.role === 'secretary'||o.readonlyMessage||o.role==='implementer'||o.projectPreparation||o.nativeProject?.deliveryExplanation ? o.arrangementSource! : 'Issue7 CW01-CW08: fact/impact/synthesis/explicit writer handoff/repair/fresh review', inputManifestSha256: o.inputManifestSha256, promptSha256: hash(o.system), candidate: o.candidate,...(o.formalMaterialPaging?{formalMaterialPaging:true as const}:{}) };
+      if(nativeResumeReplyId!==undefined)this.binding.nativeResumeReplyId=nativeResumeReplyId;
       if(o.nativeProject?.commandApproval){
         this.binding.nativeCommandApproval=true;
         this.nativeCommandMayBeApproved=o.nativeProject.restriction===undefined&&thread.approvalPolicy!==undefined&&thread.approvalPolicy!=='never';
@@ -724,6 +750,25 @@ function canonicalReplies(messages: any[], raw: Buffer, pairs: ReconciledToolCal
   if (requireAll && [...counts].some(([key, count]) => used.get(key) !== count)) throw new Error('controlled_response_missing');
   return canonical;
 }
+async function completedImplementationThread(directory:string){
+  const bytes=await regular(join(directory,'binding.json'));
+  const binding:ResultBinding=JSON.parse(bytes.toString());
+  const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
+  if(binding.role!=='implementer'||binding.nativeResumeReplyId!==undefined||binding.turnIds.length!==1||!ownedProcessGroupEnded(process.pid))
+    throw new Error('native_resume_original_not_complete');
+  const parsed=await readRepairSession(directory),receipt=await regular(join(directory,'completed.json'));
+  const settings=await regular(join(directory,'native-project.json'));
+  const {workspace,billingRoute,model,modelProvider}=JSON.parse(settings.toString());
+  const {command}=JSON.parse((await regular(join(directory,'launch.json'))).toString());
+  if(parsed.status!=='final_observed'||workspace!==binding.workspace||billingRoute!=='chatgpt_subscription')
+    throw new Error('native_resume_original_not_complete');
+  return {binding,executable:command as string,model,modelProvider,proofSha256:hash(canonical([hash(bytes),hash(receipt),hash(settings)]))};
+}
+function verifyCompletedImplementationHistory(thread:any,original:Awaited<ReturnType<typeof completedImplementationThread>>){
+  if(!sameOwnedThread(thread,original.binding)||thread.turns?.length!==1||thread.turns[0]?.id!==original.binding.turnIds[0]||
+     thread.turns[0]?.status!=='completed'||['active','systemError'].includes(thread.status?.type))
+    throw new Error('native_resume_history_changed_or_active');
+}
 export async function readRepairSession(directory: string, stoppedComposition=false) {
   await checkCapture(directory);
   const read = async (name: string) => JSON.parse(await readFile(join(directory, name), 'utf8'));
@@ -738,6 +783,27 @@ export async function readRepairSession(directory: string, stoppedComposition=fa
   if (exit.code !== 0 || exit.signal != null || receipt&&(hash(raw) !== receipt.rawSha256 || hash(input) !== receipt.inputSha256 || hash(await readFile(join(directory, 'expected-requests.json'))) !== receipt.contractSha256 || hash(await readFile(join(directory, 'reconciled-tools.json'))) !== receipt.reconciledSha256 || !isDeepStrictEqual(binding, receipt.binding))) throw new Error('controlled_capture_integrity_failed');
   const sent = input.toString().trim().split('\n').map(x => JSON.parse(x));
   if (!isDeepStrictEqual(canonicalReplies(sent, raw, pairs, true), canonicalReplies(contract, raw, pairs, false)) || pairs.some((x: any) => !sent.some(m => isDeepStrictEqual(m, x.response)))) throw new Error('controlled_request_contract_changed');
+  if(binding.nativeResumeReplyId!==undefined){
+    const link=await read('implementation-resume.json');
+    if(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory)
+      throw new Error('native_resume_requires_exact_owned_source');
+    const original=await completedImplementationThread(link.source);
+    const launch=await read('launch.json'),resumes=sent.filter(m=>m.method==='thread/resume'),resume=resumes[0];
+    const histories=sent.filter(m=>m.method==='thread/read'),replies=raw.toString().trim().split('\n').map(s=>JSON.parse(s));
+    const reply=(id:number)=>replies.filter(m=>m.id===id&&!m.method);
+    const scope=(b:ResultBinding)=>canonical({run:b.run,workspace:b.workspace,candidate:b.candidate,threadId:b.threadId,
+      sessionId:b.sessionId,inputManifestSha256:b.inputManifestSha256,scopeSource:b.scopeSource});
+    if(original.proofSha256!==link.proofSha256||scope(original.binding)!==scope(binding)||original.executable!==launch.command||
+       sent.some(m=>m.method==='thread/start')||resumes.length!==1||resume.id!==binding.nativeResumeReplyId||
+       resume.params?.threadId!==binding.threadId||resume.params?.cwd!==binding.workspace||resume.params?.excludeTurns!==true||
+       histories.length!==2||histories[0].id>=resume.id||histories[1].id<=resume.id||
+       histories.some(m=>m.params?.threadId!==binding.threadId||m.params?.includeTurns!==true||reply(m.id).length!==1)||
+       sent.filter(m=>m.method==='turn/start').some(m=>m.id<=histories[1].id))throw new Error('native_resume_original_scope_changed');
+    for(const history of histories)verifyCompletedImplementationHistory(reply(history.id)[0]?.result?.thread,original);
+    const resumed=reply(resume.id);
+    if(resumed.length!==1||resumed[0]?.result?.model!==original.model||resumed[0]?.result?.modelProvider!==original.modelProvider)
+      throw new Error('native_resume_identity_changed');
+  }
   const parsed = parseCodexResult(raw, binding, pairs); if (parsed.status !== 'final_observed') throw new Error('controlled_result_not_final');
   const starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
   if(binding.candidate?.repository==='local/project-work-preparation'||starts.some(m=>m.params?.baseInstructions===workPreparationInstructions)||turns.some(m=>preparationSchemaFamily(m.params?.outputSchema))){

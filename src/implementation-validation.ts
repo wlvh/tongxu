@@ -249,9 +249,10 @@ export type CorrectionBootstrapAttempt={binding:CorrectionBootstrapBinding;evide
 function unknownCorrectionBootstrap():never{throw new Error('implementation_validation_bootstrap_unknown');}
 const correctionMetadataFiles=new Set(['binding.json','capture-status.json','effective-config.json','executable.json',
  'exit.json','expected-requests.json','inputs.json','launch.json','model-choice.json','native-boundary-failure.json','process.json',
- 'reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json','tool-host.json','turn-1-intent.json','native-project.json']);
+ 'reconciled-tools.json','stderr.txt','stdin.ndjson','stdout.ndjson','thread.json','tool-host.json','turn-1-intent.json','native-project.json',
+ 'implementation-resume.json']);
 const correctionMetadataMethods=new Set(['initialize','initialized','account/read','config/read',
- 'account/rateLimits/read','model/list','thread/start']);
+ 'account/rateLimits/read','model/list','thread/start','thread/read','thread/resume']);
 
 function correctionFile(path:string,limit=16*1024*1024){
  const stat=lstatSync(path);
@@ -305,7 +306,12 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
    if(!originals.has(name)||files![name]!==capture.files?.[name])unknownCorrectionBootstrap();
  }
  const sent=correctionFrames(originals.get('stdin.ndjson')!),received=correctionFrames(originals.get('stdout.ndjson')!);
+ const attachments=sent.filter(frame=>frame.method==='thread/resume'),history=sent.filter(frame=>frame.method==='thread/read');
  if(!sent.length||sent.some(frame=>!correctionMetadataMethods.has(frame.method))||
+    ((attachments.length||history.length)&&!!files?.workspace)||attachments.length>1||history.length>2||
+    attachments.some(frame=>frame.params?.cwd!==nativeWorkspace||frame.params?.excludeTurns!==true||typeof frame.params?.threadId!=='string')||
+    history.some(frame=>frame.params?.includeTurns!==true||typeof frame.params?.threadId!=='string'||
+      attachments.length&&frame.params.threadId!==attachments[0].params.threadId)||
     canonical(sent)!==canonical(read('expected-requests.json'))||
     received.some(frame=>frame.method?.startsWith('turn/')||frame.method?.startsWith('item/')||
       frame.method==='error'||frame.method&&Object.hasOwn(frame,'id')))unknownCorrectionBootstrap();
@@ -324,7 +330,9 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
    }
    if(canonical(read('native-boundary-failure.json'))!==canonical({reason,stage:'turn_rejected',turnIds:[]})||
       canonical(binding.turnIds)!=='[]'||canonical(read('reconciled-tools.json'))!=='[]'||
-      !sent.some(frame=>frame.method==='thread/start'))unknownCorrectionBootstrap();
+      !sent.some(frame=>frame.method==='thread/start'||!files?.workspace&&frame.method==='thread/resume'&&
+        frame.id===binding.nativeResumeReplyId&&frame.params?.threadId===binding.threadId&&frame.params?.cwd===launch.cwd))
+      unknownCorrectionBootstrap();
  }else if(originals.has('native-boundary-failure.json')||originals.has('binding.json')||originals.has('inputs.json')||originals.has('turn-1-intent.json')){
    unknownCorrectionBootstrap();
  }
@@ -397,11 +405,17 @@ export async function validationResultCapture(s:Row){
      throw new Error('implementation_validation_capture_changed');
    return ref.nativeDirectory;
  }
- const wire=(await regular(join(ref.nativeDirectory,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x)),starts=wire.filter(x=>x.method==='thread/start');
+ const wire=(await regular(join(ref.nativeDirectory,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x)),
+   starts=wire.filter(x=>x.method==='thread/start'||s.plan.request.nativeExecution&&x.method==='thread/resume');
  const turns=wire.filter(x=>x.method==='turn/start'),inputs=await json(join(ref.nativeDirectory,'inputs.json')),binding=await json(join(ref.nativeDirectory,'binding.json'));
  if(starts.length!==1||inputs.length!==1||turns.length!==1||canonical(turns[0].params.input)!==canonical([{type:'text',text:inputs[0].input}])||canonical(turns[0].params.outputSchema)!==canonical(inputs[0].schema)||binding.run!==s.plan.operationRoot||binding.role!=='implementer'||binding.inputManifestSha256!==manifest.inputManifestSha256||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate))throw new Error('implementation_validation_capture_changed');
  if(s.plan.request.nativeExecution){
    const envelope=JSON.parse(inputs[0].input);
+   if(starts[0].method==='thread/resume'){
+     const link=await json(join(ref.nativeDirectory,'implementation-resume.json'));
+     if(link.source!==s.validationFailure.nativeDirectory||starts[0].id!==binding.nativeResumeReplyId)
+       throw new Error('implementation_validation_capture_changed');
+   }
    if(hash(canonical(envelope.taskAndEvidence))!==ref.inputSha256||envelope.taskAndEvidence?.kind!=='project_implementation_correction'||
       canonical(envelope.rolePolicy)!==canonical({source:implementationPolicySource(s.plan.request),text:manifest.prompt.system})||
       envelope.taskAndEvidence.originalEvidence?.retainedTreeSha256!==s.validationFailure.treeSha256)

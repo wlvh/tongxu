@@ -492,7 +492,12 @@ function renderProjectWork(){
       }
     }
     for(const gap of reportGaps)section.append(el('p','验证原件待核'+(gap.H1?' · '+gap.H1:'')+'，当前无法确认注册测试通过。','github-error'));
-    for(const result of d.detail.execution?.reports||[]){const report=append(el('details',null,'panel'),el('summary',(result.requestId===item.requestId?'原实施':'原任务补充')+(result.hostEvidenceComplete?' · 宿主失败证据（无完整模型报告）':' · 完整报告与实际改动')),el('div',result.hostReport||result.report?.report||'','chat-text'),el('pre',result.diff||''),el('p',result.tests?'实际注册测试：'+(result.tests.passed?'通过':'未通过'):'本记录没有成功测试声明'));section.append(report);}
+    for(const result of d.detail.execution?.reports||[]){
+      const report=append(el('details',null,'panel'),el('summary',(result.requestId===item.requestId?'原实施':'原任务补充')+(result.hostEvidenceComplete?' · 宿主失败证据（无完整模型报告）':' · 完整报告与实际改动')));
+      if(result.nativeSessionResumed)report.append(el('p','验证修正在原 Codex 会话中完成。','small'));
+      append(report,el('div',result.hostReport||result.report?.report||'','chat-text'),el('pre',result.diff||''),el('p',result.tests?'实际注册测试：'+(result.tests.passed?'通过':'未通过'):'本记录没有成功测试声明'));
+      section.append(report);
+    }
     for(const old of d.detail.history||[]){for(const result of old.execution?.reports||[]){section.append(append(el('details',null,'panel'),el('summary','历史版本 '+old.version+' · '+(result.hostEvidenceComplete?'只读超时宿主证据（无完整模型报告）':'原失败与完整报告')),el('p',result.H1?'原提交：'+result.H1:'原结果没有成功提交。','small'),el('div',result.hostReport||result.report?.report||'','chat-text'),el('pre',result.diff||'')));}}
     if(d.detail.execution?.reports?.some(r=>r.status==='completed'&&r.H1||r.status==='no_change')){const supplement=el('button','在原对话中提出补充','outline');supplement.onclick=()=>openWorkSupplement(item);section.append(supplement);}
     const fresh=el('button','为这条 Issue 再新建一次工作','outline');fresh.disabled=d.pending||active;fresh.onclick=()=>{d.issue=String(item.issue.number);d.selected=null;d.detail=null;d.goal='';d.goalEdited=false;d.newWork=true;d.createId=crypto.randomUUID();render();};section.append(fresh);page.append(section);

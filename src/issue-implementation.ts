@@ -307,6 +307,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const dispatchGate=<T>(send:()=>T)=>dispatchImplementation({...external,dispatch:()=>{external.dispatch();dispatchRegistered=true;}},
     ()=>{dispatched=true;return send();},beforeTransport);
   const choice=implementationChoice(request,plan,proof.manifest);
+  const resumeCompletedFrom=native&&(!choice||choice.tool==='codex')?record.nativeDirectory as string:undefined;
   if(choice&&choice.tool!=='codex'){
     if(native!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
     launchAttempted=true;
@@ -317,7 +318,8 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
       beforeTurn,beforeSendSync:()=>external.check(),
       dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
   }else session=await BoundedCodexSession.start({...selectedProviderOptions(choice,'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit correction of the retained Issue implementation',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',
-   ...(native?{nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(native==='inherit'?{}:{restriction:native})}}:{
+   ...(native?{nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,
+     ...(resumeCompletedFrom?{resumeCompletedFrom}:{}),...(native==='inherit'?{}:{restriction:native})}}:{
      projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,
      gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)}}),
    beforeNativeLaunch:()=>{launchAttempted=true;},afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:()=>external.check(),dispatchGate});
@@ -336,7 +338,9 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const testsDirectory=latest?.directory??join(directory,'post-repair');
   const tests=latest?.result??await testProject(plan.workspace,testsDirectory,plan.project!,{refresh,start:effect=>external.check(effect),expectedImage:external.testImage});
   if(!tests.executionHealthy)throw new Error('project_test_environment_or_capture_failed');
-  const common={requestId:request.id,task:request.task,H0:request.workspaceRequest.candidate.H,report,sessionId,completeCapture:true,newNativeContext:true,nativeSessionResumed:false,validationCorrection:reference,...(firstInputContinuation?{firstInputContinuation}:{}),testsDirectory,tests,modelTests:projectModelTestResult(tests),treeSha256:treeHash(current),...runtime};
+  const common={requestId:request.id,task:request.task,H0:request.workspaceRequest.candidate.H,report,sessionId,completeCapture:true,
+    newNativeContext:!resumeCompletedFrom,nativeSessionResumed:!!resumeCompletedFrom,validationCorrection:reference,
+    ...(firstInputContinuation?{firstInputContinuation}:{}),testsDirectory,tests,modelTests:projectModelTestResult(tests),treeSha256:treeHash(current),...runtime};
   if(!tests.passed){await readFailedValidationTests(testsDirectory,plan);const result={...common,status:'failed' as const,H1:null};save(join(directory,'result.json'),result);gate.phase='closed';await releaseWorkspace(plan.workspace,lease,'failed');return result;}
   const amendment=request.continuation?.amendment;
   if(report.decision==='no_change'&&!changed.length&&amendment&&(latest||native)&&tests.tools.some((t:Row)=>t.id==='supplement-'+amendment.inputSha256.slice(0,20)&&t.exitCode===0)){
