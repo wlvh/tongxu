@@ -17,6 +17,7 @@ import type {RepairConfig} from './repair.js';
 import {parseDockerConfig,type DockerConfig} from './docker-sandbox.js';
 import type {BoundedCodexSession} from './repair-native.js';
 import {firstCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
+import {compiledSupplementId} from './project-chat-contract.js';
 
 export type SupplementPlanningSource={
   previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt?:CodingWorkflowPrompt;
@@ -67,7 +68,7 @@ const revisionSource=(source:SupplementPlanningSource,previous?:ReviewedVersion,
   return {...source,issue:{...source.issue,body,bodySha256:hash(body)}};
 };
 export function supplementPlanningDirectory(root:string,input:Pick<SupplementReviewInput,'requestId'|'formalBase'>){
-  if(!/^supplement-[a-f0-9-]{36}$/.test(input.requestId)||input.formalBase!==undefined&&!/^[a-f0-9]{64}$/.test(input.formalBase))
+  if(!compiledSupplementId(input.requestId)||input.formalBase!==undefined&&!/^[a-f0-9]{64}$/.test(input.formalBase))
     throw new Error('project_supplement_review_binding_changed');
   return join(root,'supplement-planning',input.requestId+(input.formalBase?'-'+input.formalBase:''));
 }

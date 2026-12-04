@@ -11,6 +11,7 @@ import {validateFormalReview} from './formal-review-contract.js';
 import {QueueStore} from './queue-store.js';
 import type {SupplementGroup,SupplementTarget} from './project-chat.js';
 import type {SupplementVerification} from './project-supplement-planning.js';
+import {compiledSupplementId} from './project-chat-contract.js';
 
 export type SupplementReviewInput={
   repository:string; target:SupplementTarget; H1:string; requestId:string; text:string; formalBase?:string;
@@ -41,7 +42,7 @@ export async function projectSupplementReviewMessages(completion:string,minimali
  * supply paths, review verdicts, or executable validation. The referenced
  * run retains both independent inputs and the actual two-way exchange. */
 export async function readReviewedSupplement(root:string,input:SupplementReviewInput,executionKind:string):Promise<ReviewedSupplement|null>{
-  if(!/^supplement-[a-f0-9-]{36}$/.test(input.requestId))throw new Error('project_supplement_review_binding_changed');
+  if(!compiledSupplementId(input.requestId))throw new Error('project_supplement_review_binding_changed');
   // The fixed locator names the legacy review only. The new verified base
   // uses its own planning and review originals under the same receipt ID.
   if(input.formalBase)return null;

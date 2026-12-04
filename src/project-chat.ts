@@ -9,7 +9,7 @@ import {regular,exists} from './repair-workspace.js';
 import {save} from './live-process.js';
 import {BoundedCodexSession,readRepairSession,projectSecretarySchema,isSecretaryOutputSchema} from './repair-native.js';
 import {assembleRolePrompt} from './role-prompts.js';
-import {chatId,validateProjectChatConfig,projectChatInstructionsFor,projectChatToolsFor,projectChatToolLimit,projectWorkTarget,type ProjectWorkTarget,type ProjectWorkOrigin,type ProjectChatConfig} from './project-chat-contract.js';
+import {chatId,legacySupplementMemberId,validateProjectChatConfig,projectChatInstructionsFor,projectChatToolsFor,projectChatToolLimit,projectWorkTarget,type ProjectWorkTarget,type ProjectWorkOrigin,type ProjectChatConfig} from './project-chat-contract.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import type {GitHubProjects} from './github-projects.js';
 import type {Candidate} from './live-codex.js';
@@ -596,14 +596,18 @@ export class ProjectChat{
     this.db.prepare('INSERT INTO task_supplement_groups (id,conversation,text,created_at,targets,coordination) VALUES (?,?,?,?,?,?)')
       .run(requestId,conversation,text,at,canonical(targets),coordination?canonical(coordination):null);
     for(const target of targets){
-      const digest=hash(canonical([requestId,target])).slice(0,32),id=digest.replace(/^(........)(....)(....)(............)$/,'$1-$2-$3-$4-$5');
+      const digest=hash(canonical([requestId,target])).slice(0,32);
+      const id=digest.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5');
       if(this.supplementUsesId(id)||this.db.prepare('SELECT id FROM messages WHERE id=?').get(id))throw new Error('project_chat_request_changed');
       this.db.prepare('INSERT INTO task_supplements(id,conversation,target,text,created_at) VALUES (?,?,?,?,?)').run(id,conversation,target,'',at);
       this.db.prepare('INSERT INTO task_supplement_members(member,group_id) VALUES (?,?)').run(id,requestId);
     }
   }
+  private knownSupplementId(id:unknown):id is string{
+    return chatId(id)||legacySupplementMemberId(id)&&!!this.db.prepare('SELECT member FROM task_supplement_members WHERE member=?').get(id);
+  }
   async reviewSupplement(scope:ProjectChatScope,id:string,revise?:string){
-    if(!chatId(id)||!this.supplements?.review)throw new Error('project_supplement_consumer_unavailable');
+    if(!this.knownSupplementId(id)||!this.supplements?.review)throw new Error('project_supplement_consumer_unavailable');
     const r=this.db.prepare('SELECT conversation FROM task_supplements WHERE id=?').get(id) as Row|undefined;
     if(!r)throw new Error('project_supplement_not_found');
     const row=this.supplementRows(r.conversation).find(item=>item.id===id)!;
@@ -625,7 +629,7 @@ export class ProjectChat{
     return this.supplements.review(scope,target,id,this.supplementText(row),check,revise);
   }
   async cancelSupplement(scope:ProjectChatScope,id:string){
-    if(!chatId(id)||!this.supplements)throw new Error('project_supplement_invalid');const r=this.db.prepare(`SELECT s.*,g.text AS original_text FROM task_supplements s LEFT JOIN task_supplement_members m ON m.member=s.id
+    if(!this.knownSupplementId(id)||!this.supplements)throw new Error('project_supplement_invalid');const r=this.db.prepare(`SELECT s.*,g.text AS original_text FROM task_supplements s LEFT JOIN task_supplement_members m ON m.member=s.id
       LEFT JOIN task_supplement_groups g ON g.id=m.group_id WHERE s.id=?`).get(id) as Row|undefined;if(!r)throw new Error('project_supplement_not_found');this.conversationRow(scope,r.conversation);
     if(r.cancelled)return {requestId:id,cancelled:true,duplicate:true,newModelInputs:0};
     if(savedSupplementGroup(this.db,scope,id,true)?.coordination.continuedBy)throw new Error('project_supplement_cancelled_or_changed');

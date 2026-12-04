@@ -9,6 +9,9 @@ import {mkdir} from 'node:fs/promises';
 import {DatabaseSync} from 'node:sqlite';
 import {startWorkbench} from '../../src/workbench.js';
 import {ProjectChat} from '../../src/project-chat.js';
+import {chatId} from '../../src/project-chat-contract.js';
+import {supplementPlanningDirectory} from '../../src/project-supplement-planning.js';
+import {readReviewedSupplement} from '../../src/project-supplement-review.js';
 import type {GitHubReaderFactory} from '../../src/github-projects.js';
 import {hash} from '../../src/snapshot.js';
 import {canonical} from '../../src/comparison.js';
@@ -85,18 +88,20 @@ emit({id:m.id,result});});
   return {...current,root,path,plan,logs,wait,waitForInput,launch,setOffline:(v:boolean)=>{offline=v;},offlineOnProjectRead:(number:number)=>{projectReadsUntilOffline=number;},offlineChecks:()=>offlineChecks,pauseNextProjectRead,setAccount:(v:number)=>{account=v;}};
 }
 const question=(text='当前项目有哪些待办？',parent:string|null=null,conversationId=randomUUID())=>({requestId:randomUUID(),conversationId,parent,question:text});
-test('an unsent shared receipt continues with the verified successor and keeps its original targets',async t=>{
+for(const legacy of [false,true])test('an unsent shared receipt continues with the verified successor and keeps its original targets, legacy='+legacy,async t=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-shared-continuation-')));
   const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];
   const target=(source:string)=>({source,requestId:randomUUID(),task:'task-'+source,operation:randomUUID()});
   const a=target('A'),oldB=target('B-prior'),currentB=target('B-current'),conversationId=randomUUID(),originalId=randomUUID();
   let replacement=false,checks=0;
+  const reviewed:string[]=[];
   const chat=await ProjectChat.open({root,codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],
     timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'},async()=>{},async()=>{},{
     targets:async()=>({supplementTargets:[]}),
     registered:async(_scope,target)=>[a,oldB,currentB].some(candidate=>canonical(candidate)===canonical(target)),
     read:async()=>({ready:false,successful:false}),
     work:async()=>assert.fail('continuation must not send a member input'),
+    review:async(_scope,_target,id,_text,check)=>{check();reviewed.push(id);return {state:'reviewed'};},
     cancel:async()=>assert.fail('original receipts must remain'),
     group:{
       state:async()=>({state:'awaiting_requirements'}),
@@ -111,7 +116,38 @@ test('an unsent shared receipt continues with the verified successor and keeps i
   t.after(async()=>{await chat.drain();await rm(root,{recursive:true,force:true});});
   const text='Generate large reports in the background before download.';
   await chat.receiveSupplement(scope,{conversationId,requestId:originalId,targets:[a,oldB],text});
+  const saved=chat.supplementGroup(scope,originalId)!;
+  const saveLegacyIds=(group:typeof saved)=>{
+    const db=new DatabaseSync(join(root,'conversations.sqlite'),{enableForeignKeyConstraints:false});
+    try{
+      db.exec('BEGIN');
+      for(const member of group.members){
+        const original=hash(canonical([group.id,canonical(member.target)])).slice(0,32);
+        db.prepare('UPDATE task_supplement_members SET member=? WHERE member=?').run(original,member.id);
+        db.prepare('UPDATE task_supplements SET id=? WHERE id=?').run(original,member.id);
+      }
+      db.exec('COMMIT');
+    }finally{db.close();}
+  };
+  if(legacy)saveLegacyIds(saved);
+  else assert.ok(saved.members.every(member=>chatId(member.id)));
   const anchor=chat.supplementGroup(scope,originalId)!.members.find(member=>member.target.source===a.source)!;
+  if(legacy)assert.match(anchor.id,/^[a-f0-9]{32}$/);
+  await chat.reviewSupplement(scope,anchor.id);
+  assert.deepEqual(reviewed,[anchor.id]);
+  const compiled='supplement-'+anchor.id;
+  assert.equal(supplementPlanningDirectory(root,{requestId:compiled}),join(root,'supplement-planning',compiled));
+  assert.equal(await readReviewedSupplement(root,{repository:scope.repository.fullName,target:a,
+    H1:'a'.repeat(40),requestId:compiled,text},'fixture'),null);
+  if(legacy){
+    await assert.rejects(chat.cancelSupplement(scope,'f'.repeat(32)),/project_supplement_invalid/);
+    const cancelledId=randomUUID();
+    await chat.receiveSupplement(scope,{conversationId,requestId:cancelledId,targets:[a,oldB],text});
+    saveLegacyIds(chat.supplementGroup(scope,cancelledId)!);
+    const extra=chat.supplementGroup(scope,cancelledId)!.members[0]!;
+    assert.match(extra.id,/^[a-f0-9]{32}$/);
+    assert.equal((await chat.cancelSupplement(scope,extra.id)).newModelInputs,0);
+  }
   await chat.reviewSupplementGroup(scope,originalId,anchor.id);
   const original=chat.supplementGroup(scope,originalId)!;
   replacement=true;
@@ -125,6 +161,10 @@ test('an unsent shared receipt continues with the verified successor and keeps i
   const continued=chat.supplementGroup(scope,successor)!;
   assert.equal(continued.text,text);
   assert.deepEqual(continued.members.map(member=>canonical(member.target)).sort(),[a,currentB].map(canonical).sort());
+  assert.ok(continued.members.every(member=>chatId(member.id)));
+  const cancelled=await chat.cancelSupplement(scope,continued.members[1]!.id);
+  assert.equal(cancelled.newModelInputs,0);
+  assert.equal((await chat.cancelSupplement(scope,continued.members[1]!.id)).duplicate,true);
   const view=await chat.conversation(scope,conversationId);
   assert.equal(view.sharedSupplements?.find(group=>group.id===originalId)?.state,'continued');
   assert.equal(view.sharedSupplements?.find(group=>group.id===successor)?.continuedFrom,originalId);
