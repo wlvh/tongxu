@@ -51,8 +51,10 @@ export function implementationProjectFileToolsVersion(request:Row,manifest:Row){
 export function implementationTools(request:Row,plan:Row,manifest:Row){
  return projectRepairToolsFor(implementationEditProfile(request,plan,manifest),request.workspaceRequest?.projectFiles,implementationProjectFileToolsVersion(request,manifest));
 }
+export const implementationPolicySource=(request:Row)=>request.workflowPrompt?'adopted_workflow' as const:'tongxu_implementation' as const;
+
 function nativeImplementationInput(envelope:Row,request:Row,plan:Row,manifest:Row){
- if(envelope.rolePolicy?.source!=='adopted_workflow'||envelope.rolePolicy.text!==manifest.prompt.system||
+ if(envelope.rolePolicy?.source!==implementationPolicySource(request)||envelope.rolePolicy.text!==manifest.prompt.system||
     envelope.taskAndEvidence?.task?.issue?.bodySha256!==request.issue.bodySha256||
     envelope.taskAndEvidence.project?.candidateH!==plan.candidate.H||
     envelope.taskAndEvidence.project?.workspace!==plan.workspace||
@@ -74,11 +76,11 @@ function implementationAcpReport(text:string,H:string){
 const implementationAcpSchema=(H:string)=>({
  candidateH:H,decision:['implemented','no_change','needs_owner'],report:'complete text'
 });
-export async function openExternalImplementation(o:{choice:AIRuntimeChoice;workspace:string;directory:string;system:string;executionKind:string;candidateH:string;
+export async function openExternalImplementation(o:{choice:AIRuntimeChoice;workspace:string;directory:string;system:string;rolePolicySource:ReturnType<typeof implementationPolicySource>;executionKind:string;candidateH:string;
   operation:string;inputManifestSha256:string;checkRunning():void;timeoutMs:number;
   beforeTurn():Promise<void>;beforeSendSync():void;dispatchGate<T>(effect:()=>T):T}){
  const envelope=(input:string,H:string)=>JSON.stringify({
-   rolePolicy:{source:'adopted_workflow',text:o.system},
+   rolePolicy:{source:o.rolePolicySource,text:o.system},
    taskAndEvidence:JSON.parse(input),
    executionBinding:{role:'implementer',operation:hash(o.operation),inputManifestSha256:o.inputManifestSha256},
    responseInstruction:'Return one JSON object matching responseSchema, with the exact candidateH, one decision, and the complete report.',

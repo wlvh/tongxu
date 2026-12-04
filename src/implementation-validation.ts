@@ -2,7 +2,7 @@ import {implementationFirstInput} from './implementation-first-input.js';
 import type {RepairPlan} from './repair.js';
 import {replayImplementationWrite} from './implementation-edits.js';
 import {implementationEditProfile,replacementText} from './repair-edits.js';
-import {implementationTools,readExternalImplementation,readImplementationCapture,verifyImplementationModel} from './implementation-ai.js';
+import {implementationPolicySource,implementationTools,readExternalImplementation,readImplementationCapture,verifyImplementationModel} from './implementation-ai.js';
 import {readdir} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {canonical,samples} from './comparison.js';
@@ -398,7 +398,7 @@ export async function validationResultCapture(s:Row){
  if(s.plan.request.nativeExecution){
    const envelope=JSON.parse(inputs[0].input);
    if(hash(canonical(envelope.taskAndEvidence))!==ref.inputSha256||envelope.taskAndEvidence?.kind!=='project_implementation_correction'||
-      canonical(envelope.rolePolicy)!==canonical({source:'adopted_workflow',text:manifest.prompt.system})||
+      canonical(envelope.rolePolicy)!==canonical({source:implementationPolicySource(s.plan.request),text:manifest.prompt.system})||
       envelope.taskAndEvidence.originalEvidence?.retainedTreeSha256!==s.validationFailure.treeSha256)
      throw new Error('implementation_validation_capture_changed');
  }else if(hash(inputs[0].input)!==ref.inputSha256||starts[0].params.baseInstructions!==manifest.prompt.system||

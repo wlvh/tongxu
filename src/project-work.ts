@@ -1118,7 +1118,7 @@ export class ProjectWork{
     if(draft.preparation?.proposal&&!draft.catalog){try{
       const verified=await this.readPreparation(scope,draft);
       validationProblem=verified.validationProblem??null;fileScopedProblem=verified.fileScopedProblem??null;
-      preparationModes={files:verified.ready&&!fileScopedProblem,project:verified.ready&&!!verified.workflowPrompt&&
+      preparationModes={files:verified.ready&&!fileScopedProblem,project:verified.ready&&!!(verified.workflowPrompt||verified.nativeProjectScope)&&
         (!verified.registeredValidation||!!draft.currentCheck)&&(!draft.restart||!!draft.restart.predecessor.project)};
     }catch{}}
     const history=[];for(const previous of draft.prior??[]){const old={...draft,...previous,issueFacts:previous.issueFacts};history.push({version:previous.version,delivery:previous.delivery,issueVersion:workIssueFactView(old),execution:previous.catalog?await this.implementationState(scope,old):null,preparationDiagnostic:await diagnostic(old)});}
@@ -1790,7 +1790,7 @@ export class ProjectWork{
     await this.verifyRegisteredStart(scope,d,b.projectDevelopment===true);
     if(!d.currentCheck)captureImplementationAI(scope.repository.fullName);
     const verified=await this.readPreparation(scope,d,b.projectDevelopment===true?'project':'files'),issue=await this.readCurrentIssue(scope,d.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;
-    if(b.projectDevelopment===true&&!verified.workflowPrompt)throw new Error('project_work_workflow_migration_required');
+    if(b.projectDevelopment===true&&!verified.workflowPrompt&&!verified.nativeProjectScope)throw new Error('project_work_workflow_migration_required');
     if(verified.validationProblem)throw new Error(verified.validationProblem);
     if(!b.projectDevelopment&&verified.fileScopedProblem)throw new Error(verified.fileScopedProblem);
     if(verified.validationEnvironment&&verified.validationEnvironment.configurationSha256!==hash(canonical(this.verificationFor(d))))throw new Error('project_work_environment_changed_prepare_again');
@@ -1842,7 +1842,7 @@ export class ProjectWork{
       }
       await this.verifyRegisteredStart(scope,draft,b.projectDevelopment===true);
       const verified=await this.readPreparation(scope,draft,b.projectDevelopment===true?'project':'files');if(!verified.ready||this.requiresIssueReview(scope,draft)&&verified.issueBodySha256!==draft.issue.bodySha256||canonical(verified.proposal)!==canonical(draft.preparation!.proposal))throw new Error('project_work_preparation_changed');
-      if(b.projectDevelopment===true&&!verified.workflowPrompt)throw new Error('project_work_workflow_migration_required');
+      if(b.projectDevelopment===true&&!verified.workflowPrompt&&!verified.nativeProjectScope)throw new Error('project_work_workflow_migration_required');
       if(verified.validationProblem)throw new Error(verified.validationProblem);
       if(!b.projectDevelopment&&verified.fileScopedProblem)throw new Error(verified.fileScopedProblem);
       const configurationSha256=hash(canonical(this.verificationFor(draft)));
@@ -1858,7 +1858,7 @@ export class ProjectWork{
         expectedImage=observed.imageId;
       }
       const issue=await this.readCurrentIssue(scope,draft.issue.number),head=issue.defaultHead===undefined?scope.repository.defaultHead:issue.defaultHead;await this.checkPreparedSource(scope,draft,issue,head);
-      await verifyRepositoryPath(scope,draft.preparation!.repositoryPath);await checkWorkMaterial(sourceFor(scope,draft),verified.proposal,b.projectDevelopment===true&&verified.preparationVersion===5);
+      await verifyRepositoryPath(scope,draft.preparation!.repositoryPath);await checkWorkMaterial(sourceFor(scope,draft),verified.proposal,b.projectDevelopment===true&&(verified.preparationVersion===5||verified.nativeProjectScope===true));
       await this.requireIssueReview(scope,draft);
       draft=this.save(scope,{...draft,stage:'authorizing',problem:null,...(b.projectDevelopment===true?{projectDevelopment:true as const}:{})},'confirmation_requested','Explicit scope/implementation/test confirmation; exact Owner source still required');
       const proposal=verified.proposal,source='work-'+draft.id+'-v'+draft.version,target='tongxu/work-'+draft.id+'-v'+draft.version;

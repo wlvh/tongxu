@@ -1,5 +1,5 @@
 import {implementationEditProfile,type EditProfile} from './repair-edits.js';
-import {implementationChoice,implementationProjectFileToolsVersion,openExternalImplementation,readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
+import {implementationChoice,implementationPolicySource,implementationProjectFileToolsVersion,openExternalImplementation,readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {selectedProviderOptions} from './ai-settings.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import {assertFirstSendFilesSync,checkFirstSendFiles,forgetEndedFirstSendReplacements,recordEndedFirstSendReplacement,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
@@ -50,7 +50,7 @@ export async function prepareIssueImplementation(config:string,request:Implement
      !request.workspaceRequest.projectFiles || request.workspaceRequest.nativeWorkingTree !== true || request.editProfile)) {
     throw new Error('implementation_native_execution_invalid');
   }
-  if(request.workspaceRequest.projectFiles&&!request.workflowPrompt)throw new Error('implementation_workflow_prompt_missing');
+  if(request.workspaceRequest.projectFiles&&!request.workflowPrompt&&!request.nativeExecution)throw new Error('implementation_workflow_prompt_missing');
   const requestPath=join(root+'-request.json');
   const bytes=Buffer.from(canonical(request.workspaceRequest));
   if(await exists(requestPath)){if(hash(await regular(requestPath))!==hash(bytes))throw new Error('issue_implementation_original_changed');}
@@ -148,11 +148,11 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     if(selectedAI&&selectedAI.tool!=='codex'){
       if(native!=='inherit'||firstSend)throw new Error('ai_provider_native_restriction_unsupported');
       session=await openExternalImplementation({choice:selectedAI,workspace:plan.workspace,directory:nativeDirectory,
-        system:prompt.system,operation,inputManifestSha256,candidateH:plan.candidate.H,executionKind:plan.executionKind??'native_capture',
+        system:prompt.system,rolePolicySource:implementationPolicySource(request),operation,inputManifestSha256,candidateH:plan.candidate.H,executionKind:plan.executionKind??'native_capture',
         timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),beforeTurn,beforeSendSync:beforeSend,
         dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
     }else{
-      const codex=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(native==='inherit'?{}:{restriction:native})}} :
+      const codex=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(native==='inherit'?{}:{restriction:native})}} :
         {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:beforeSend,dispatchGate});
       session=codex;
       if(native)external.nativeCommandSession?.(codex,async(sha256,decision)=>{
@@ -311,13 +311,13 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
     if(native!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
     launchAttempted=true;
     session=await openExternalImplementation({choice,workspace:plan.workspace,directory:reference.nativeDirectory,
-      system:proof.manifest.prompt.system,operation,inputManifestSha256:proof.manifest.inputManifestSha256,
+      system:proof.manifest.prompt.system,rolePolicySource:implementationPolicySource(request),operation,inputManifestSha256:proof.manifest.inputManifestSha256,
       candidateH:plan.candidate.H,
       executionKind:plan.executionKind??'native_capture',timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),
       beforeTurn,beforeSendSync:()=>external.check(),
       dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
   }else session=await BoundedCodexSession.start({...selectedProviderOptions(choice,'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit correction of the retained Issue implementation',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',
-   ...(native?{nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),...(native==='inherit'?{}:{restriction:native})}}:{
+   ...(native?{nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(native==='inherit'?{}:{restriction:native})}}:{
      projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,
      gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)}}),
    beforeNativeLaunch:()=>{launchAttempted=true;},afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:()=>external.check(),dispatchGate});

@@ -19,7 +19,7 @@ import type {BoundedCodexSession} from './repair-native.js';
 import {firstCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 
 export type SupplementPlanningSource={
-  previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt:CodingWorkflowPrompt;
+  previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt?:CodingWorkflowPrompt;
   context?:SupplementPlanningContext;verification?:SupplementVerification;
 };
 export type SupplementVerification={executor:DockerConfig;testPlanSha256:string;imageId?:string;dependencySha256?:string|null};
@@ -125,7 +125,7 @@ function reviewedMaterial(source:SupplementPlanningSource,revision:Requirement,e
     ...(sharedValidationMembers?{sharedValidationMembers}:{}),...revision});
   return {revision,...(selected&&environment?{verification:{...selected,imageId:environment.imageId}}:{}),
     material:{work:source.input.target.source,repository:source.input.repository,head:source.input.H1,goal:source.input.text,
-    ...(source.workflowPrompt.revision!==firstCodingWorkflowRevision?{workflowRevision:source.workflowPrompt.revision}:{}),
+    ...(source.workflowPrompt&&source.workflowPrompt.revision!==firstCodingWorkflowRevision?{workflowRevision:source.workflowPrompt.revision}:{}),
     issue:{number:source.issue.number,body,bodySha256:hash(body),url:source.issue.url}}};
 };
 async function readRequirementReview(directory:string,reviewed:Omit<ReviewedVersion,'review'>){

@@ -1178,6 +1178,19 @@ test('native ordinary preparation keeps the same output version without inventin
  assert.throws(()=>workPreparationVersion(instructions,base,H),/version_unknown/);
  assert.deepEqual(JSON.parse(nativeProjectInput(instructions,canonical(native),'tongxu_project_preparation')),
   {rolePolicy:{source:'tongxu_project_preparation',text:instructions},taskAndEvidence:native});
+ const project={...native,nativeProjectScope:true};
+ const projectInstructions=nativePreparationInstructions(undefined,true);
+ assert.equal(workPreparationVersion(projectInstructions,project,H),4);
+ assert.throws(()=>workPreparationVersion(instructions,project,H),/version_unknown/);
+ assert.throws(()=>workPreparationVersion(projectInstructions,native,H),/version_unknown/);
+ const generatedFile={candidateH:H,decision:'confirmed',proposal:{
+  goal:'Create the new report endpoint',acceptance:['Returns the sample report'],allowedPaths:[],
+  materialPaths:['AGENTS.md'],protectedPaths:['AGENTS.md'],
+  validation:{description:'Request the new sample URL',script:'import assert from "node:assert/strict";'},
+  questions:[],report:'This change creates a new file in the assigned project checkout'
+ }};
+ assert.deepEqual(parseWorkPreparationOutput(generatedFile,H,true),generatedFile.proposal);
+ assert.throws(()=>parseWorkPreparationOutput(generatedFile,H),/project_work_proposal_invalid/);
 });
 
 test('ordinary confirmation requires a plan and exchanged approval for frozen V5 work',async t=>{

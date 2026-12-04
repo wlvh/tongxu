@@ -1282,7 +1282,7 @@ export class IssueImplementationControls{
       throw new Error(source.reason??'project_supplement_review_required');
     const issue=await this.readAdoptedIssue(source.entry.id,source.rootRequest.issue);
     const workflowPrompt=source.request.workflowPrompt;
-    if(!workflowPrompt)throw new Error('coding_workflow_source_unavailable');
+    if(!workflowPrompt&&!source.request.nativeExecution)throw new Error('coding_workflow_source_unavailable');
     const originalH=provenHead(source.latest.result)!,published=ended?.published;
     if(ended&&!repairPredecessorMatches(ended,originalH))throw new Error('formal_repair_supplement_current_base_required');
     const H=ended?.H??originalH,requestId='supplement-'+receivedId;
@@ -1299,7 +1299,7 @@ export class IssueImplementationControls{
     });
     return {previousValidations:{goal:criteria.goal,acceptance:criteria.acceptance,definitions},
       input:supplementReviewInput(source.entry.repository,target,H,requestId,text,ended),
-      source:{path:published?.workspace??source.latest.plan.workspace,H,repository:source.entry.repository},workflowPrompt,
+      source:{path:published?.workspace??source.latest.plan.workspace,H,repository:source.entry.repository},...(workflowPrompt?{workflowPrompt}:{}),
       verification:await supplementVerification(source.request.workspaceRequest,published,source.imageId),
       issue:{number:issue.number,body,bodySha256:hash(body),url:issue.url}};
   }

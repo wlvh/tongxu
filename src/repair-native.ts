@@ -41,10 +41,10 @@ export type NativeProjectExecution = {
   formalReview?:true;
   deliveryExplanation?:true;
   commandApproval?:true;
-  rolePolicySource?:'tongxu_project_preparation';
+  rolePolicySource?:'tongxu_project_preparation'|'tongxu_implementation';
 };
 export type NativeCommandDecision='accept'|'decline';
-export const nativeProjectInput=(system:string,input:string,source:'adopted_workflow'|'tongxu_project_preparation'='adopted_workflow')=>JSON.stringify({
+export const nativeProjectInput=(system:string,input:string,source:'adopted_workflow'|'tongxu_project_preparation'|'tongxu_implementation'='adopted_workflow')=>JSON.stringify({
   rolePolicy:{source,text:system},taskAndEvidence:JSON.parse(input)
 });
 
@@ -288,8 +288,8 @@ export class BoundedCodexSession {
     if(!isDeepStrictEqual(binding,this.binding)||!isDeepStrictEqual(inputs,this.inputs)||!isDeepStrictEqual(pairs,this.pairs)||binding.promptSha256!==hash(JSON.stringify({system:this.o.system,inputs}))||!isDeepStrictEqual(canonicalReplies(sent,raw,pairs,true),canonicalReplies(contract,raw,pairs,false))||pairs.some((x:any)=>!sent.some(m=>isDeepStrictEqual(m,x.response))))throw new Error('native_original_turn_contract_changed');
     const parsed=parseCodexResult(raw,binding,pairs),turn=parsed.turns.at(-1),input=inputs.at(-1);
     if(parsed.status!=='final_observed'||!turn?.final||!input||turn.id!==binding.turnIds.at(-1))throw new Error('native_original_turn_not_complete');
-    const report=JSON.parse(turn.final.text);validateNativeReport(report,input.subjectCandidate,input.schema,
-      !!this.o.projectPreparation&&workPreparationVersion(this.o.system,this.preparationInput(input.input),input.subjectCandidate.H)===5);
+    const report=JSON.parse(turn.final.text);
+    validateNativeReport(report,input.subjectCandidate,input.schema,this.preparationAllowsProjectScope(input.input,input.subjectCandidate.H));
     return {binding:structuredClone(binding),turnId:turn.id,report,input:structuredClone(input),originals,wholeProcessCompleted:false,ownedContextCanContinue:this.controlState().ownedRuntime};
   }
   controlState(){const ended=this.activeTurn&&this.rpc.events.some(m=>m.method==='turn/completed'&&m.params?.threadId===this.binding.threadId&&m.params?.turn?.id===this.activeTurn);return {operation:this.o.operation,directory:this.o.directory,role:this.o.role,threadId:this.binding?.threadId??null,sessionId:this.binding?.sessionId??null,turnId:ended?null:this.activeTurn,ownedRuntime:!this.closed&&!this.rpc?.exit,currentTurnActive:Boolean(this.activeTurn&&!ended&&!this.closed&&!this.rpc.failure),controlGateInstalled:Boolean(this.o.control),resumeVerified:false,pauseSupported:false,permissionGranted:false};}
@@ -517,6 +517,12 @@ export class BoundedCodexSession {
     if (this.o.nativeProject) return {threadId:this.binding.threadId,input:[{type:'text',text:input}],...codexTurnChoice(this.turnModelChoice),outputSchema:schema};
     return {threadId:this.binding.threadId,input:[{type:'text',text:input}],approvalPolicy:'never',sandboxPolicy:{type:'readOnly',networkAccess:false},...codexTurnChoice(this.turnModelChoice),outputSchema:schema};
   }
+  private preparationAllowsProjectScope(input:string,H:string){
+    if(!this.o.projectPreparation)return false;
+    const original=this.preparationInput(input);
+    return workPreparationVersion(this.o.system,original,H)===5||original.nativeProjectScope===true;
+  }
+
   private async runTurn(input: string, candidate: Candidate, schema: unknown, captureBudget?:CaptureBudget) {
     if(this.o.nativeProject?.deliveryExplanation&&!isDeepStrictEqual(schema,deliveryExplanationOutputSchema(candidate.H)))
       throw new Error('native_delivery_explanation_output_required');
@@ -525,8 +531,9 @@ export class BoundedCodexSession {
     let sourcedPreparation=false;
     if(typed&&!this.o.projectPreparation)throw new Error('native_project_preparation_output_profile_mismatch');
     if(this.o.projectPreparation){
-      const original=this.preparationInput(input),version=workPreparationVersion(this.o.system,original,candidate.H),expected=version>=4?workPreparationSchema(candidate.H,version===5&&!!original.previousValidations):findingSchema;
-      sourcedPreparation=version===5;
+      const original=this.preparationInput(input),version=workPreparationVersion(this.o.system,original,candidate.H);
+      sourcedPreparation=version===5||original.nativeProjectScope===true;
+      const expected=version>=4?workPreparationSchema(candidate.H,sourcedPreparation&&!!original.previousValidations):findingSchema;
       if((original.repositoryFileSlices??false)!==this.preparationLookup)throw new Error('native_project_preparation_output_profile_mismatch');
       if(!isDeepStrictEqual(schema,expected)||version<4&&this.o.executionKind!=='fixture')throw new Error('native_project_preparation_output_required');
     }
@@ -627,7 +634,7 @@ export class BoundedCodexSession {
           const expected = this.inputs[index];
           if (!expected || !turn.final) throw new Error('controlled_late_final_input_mismatch');
           validateNativeReport(JSON.parse(turn.final.text), expected.subjectCandidate, expected.schema,
-            !!this.o.projectPreparation&&workPreparationVersion(this.o.system,this.preparationInput(expected.input),expected.subjectCandidate.H)===5);
+            this.preparationAllowsProjectScope(expected.input,expected.subjectCandidate.H));
         }
       } catch (error) {
         this.boundaryFailure = error instanceof Error ? error.message : String(error);
@@ -741,12 +748,13 @@ export async function readRepairSession(directory: string, stoppedComposition=fa
     const workspace=native?join(dirname(directory),'project-worktree'):join(directory,'workspace');
     const expectedTools=native?undefined:preparationToolsFor(original.repositoryFileSlices??false);
     const policySource=original.workflowPrompt?'adopted_workflow':'tongxu_project_preparation';
-    const version=workPreparationVersion(system,original,c.H),schema=version>=4?workPreparationSchema(c.H,version===5&&!!original.previousValidations):findingSchema;
+    const version=workPreparationVersion(system,original,c.H),projectScope=version===5||original.nativeProjectScope===true;
+    const schema=version>=4?workPreparationSchema(c.H,projectScope&&!!original.previousValidations):findingSchema;
     if(binding.workspace!==workspace||start.params.cwd!==workspace||native&&value.rolePolicy?.source!==policySource||
        !isDeepStrictEqual(start.params.dynamicTools,expectedTools)||!isDeepStrictEqual(turn.params.outputSchema,schema)||
        !isDeepStrictEqual(inputs,[{input:text,subjectCandidate:c,schema}])||binding.inputManifestSha256!==hash(native?canonical(original):text)||
        binding.promptSha256!==hash(JSON.stringify({system,inputs})))throw new Error('native_project_preparation_capture_changed');
-    validateNativeReport(JSON.parse(parsed.turns[0]!.final!.text),c,schema,version===5);
+    validateNativeReport(JSON.parse(parsed.turns[0]!.final!.text),c,schema,projectScope);
   }
   return parsed;
 }
