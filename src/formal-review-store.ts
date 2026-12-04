@@ -194,7 +194,7 @@ export class FormalReviews{
         if(first.stage.directory!==directory)return false;
         const names=['stdin.ndjson','stdout.ndjson','stderr.txt','exit.json','capture-status.json','process.json'];
         if(existsSync(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
-        const files=readCaptureGapOriginals(directory,names);
+        const files=readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(old.request));
         const read=(name:string)=>{
           const bytes=readFileSync(join(directory,name));
           if(hash(bytes)!==files[name]!.sha256)throw new Error('formal_original_capture_changed');

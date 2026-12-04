@@ -3,6 +3,7 @@ import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {readCaptureGapOriginals} from './formal-capture-gap.js';
+import {formalPeerIsAgy} from './formal-peer.js';
 import type {FormalReviews} from './formal-review-store.js';
 import type {RepairPlan} from './repair.js';
 import {readRepairSession} from './repair-native.js';
@@ -113,7 +114,7 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     if(!laneStages.length||laneStages[0]!.stage.directory!==directory)unknown();
     const names=[...captureFiles,...(codex?['completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
     if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
-    const originals=readCaptureGapOriginals(directory,names);
+    const originals=readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request));
     const wire:Record<string,Buffer>={};
     for(const [name,ref] of Object.entries(originals)){
       const path=join(directory,name);wire[name]=remember(path);

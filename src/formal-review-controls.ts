@@ -1,5 +1,5 @@
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
-import {readClosedAgyReplyWithoutJudgment} from './formal-capture-gap.js';
+import {readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment} from './formal-capture-gap.js';
 import type {FormalCaptureGap} from './formal-review-store.js';
 import {assertFormalDeliveryFile,sameFormalPR,type FormalPRIdentity,type FixedDeliveryFile} from './formal-delivery-context.js';
 import {projectFormalIssue} from './formal-delivery-work.js';
@@ -16,7 +16,7 @@ import {canonical} from './comparison.js';
 import {assertGitTreeParents} from './composition-git.js';
 import {inspectActualMergeRelease} from './merge-validation.js';
 import {replayToolReceipt} from './implementation-edits.js';
-import {regular,exists,processState,tree,treeHash,git,gitReadOnly,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
+import {regular,exists,ownedProcessGroupEnded,processState,tree,treeHash,git,gitReadOnly,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
 import {assertRepairNotRevoked,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import type {AgyPermissionDecision} from './agy-permissions.js';
@@ -559,8 +559,12 @@ export class FormalReviewControls{
      await checkCapture(peer);
      const exit=await json(join(peer,'exit.json')),peerProcess=await json(join(peer,'process.json'));
      const lastPeer=s.stages.findLast((item:Row)=>item.stage.role==='verifier_impact'&&item.stage.key.startsWith('round-'+round+'/')&&item.returned);
-     if(!lastPeer||exit.code!==0||exit.signal!==null||peerProcess.status!=='spawn_attempted'||processState(peerProcess.pid)!=='ended')
+     if(!lastPeer||peerProcess.status!=='spawn_attempted'||processState(peerProcess.pid)!=='ended')
        throw new Error('formal_repair_supplement_writer_unresolved');
+     if(formalPeerIsAgy(s.request)){
+       if(!ownedProcessGroupEnded(peerProcess.pid))throw new Error('formal_repair_supplement_writer_unresolved');
+       readCaptureGapOriginals(peer,['stdin.ndjson','stdout.ndjson','stderr.txt','process.json','capture-status.json','exit.json'],undefined,true);
+     }else if(exit.code!==0||exit.signal!==null)throw new Error('formal_repair_supplement_writer_unresolved');
      if(s.request.peerMode)await closedFormalCodexPeer(peer,lastPeer.returned,s.request);
      for(const name of ['stdin.ndjson','stdout.ndjson',...(!s.request.peerMode?['prompt-boundaries.ndjson']:[]),'process.json'])
        await retained(peer,lastPeer.returned.proof.originals,name,name.endsWith('.ndjson'));

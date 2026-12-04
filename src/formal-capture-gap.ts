@@ -11,7 +11,7 @@ import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
 import {capturedExternalExecutable,selectExternalExecutable,type ExternalExecutable} from './external-executable.js';
 import {codexCyberPolicyRefusal} from './repair-native.js';
-import {agyClosedPendingPrompt,agyCommandPermission,agyPermissionTimedOut,agyPermissionTranscript} from './agy-permissions.js';
+import {agyClosedPendingPrompt,agyClosedSession,agyCommandPermission,agyPermissionTimedOut,agyPermissionTranscript} from './agy-permissions.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 
 type Lane=FormalCaptureGap['lanes'][number];
@@ -29,8 +29,31 @@ export function requireUnsentCapture(directory:string,role:Lane['role'],codex=ro
 
 /** Read large originals with bounded memory, including at the resource
  * provider's synchronous dispatch check. */
-export function readCaptureGapOriginals(directory:string,names:string[],expected?:Lane['files']):Lane['files']{
-  return readClosedCapture(directory,names,expected);
+export function readCaptureGapOriginals(directory:string,names:string[],expected?:Lane['files'],agy=false):Lane['files']{
+  const files=readClosedCapture(directory,names,expected,agy?'agy-closed':'complete');
+  if(agy){
+    const exit=JSON.parse(capturedRead(directory,files)('exit.json'));
+    if(exit.signal!==null)assertAgySessionShutdown(directory,files);
+  }
+  return files;
+}
+
+function assertAgySessionShutdown(directory:string,files:Lane['files']){
+  const last=(name:string)=>{
+    const ref=files[name];
+    if(!ref)throw interruptedUnverified();
+    const length=Math.min(ref.bytes,8192),tail=Buffer.allocUnsafe(length);
+    const fd=openSync(join(directory,name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try{
+      const stat=fstatSync(fd);
+      if(!stat.isFile()||stat.size!==ref.bytes||
+         readSync(fd,tail,0,length,ref.bytes-length)!==length||tail.at(-1)!==10)throw interruptedUnverified();
+      return JSON.parse(tail.toString('utf8').split('\n').at(-2)!);
+    }finally{closeSync(fd);}
+  };
+  const sent=last('stdin.ndjson'),received=last('stdout.ndjson'),sessionId=sent?.params?.sessionId;
+  if(typeof sessionId!=='string'||!sessionId||!agyClosedSession([sent],[received],sessionId))
+    throw interruptedUnverified();
 }
 
 function readClosedCapture(directory:string,names:string[],expected?:Lane['files'],
@@ -487,8 +510,14 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const agyInterruption=gap.reason==='formal_agy_permission_interrupted'||gap.reason==='formal_agy_prompt_interrupted'?gap.reason:null;
       const agyInterrupted=unresolvedLane&&agyInterruption;
       const agyWithoutJudgment=withoutJudgment&&(unresolvedLane||lateStage&&lane.role==='verifier_impact');
-      readClosedCapture(original,Object.keys(lane.files),lane.files,
-        agyInterrupted&&lane.files['capture-failure.json']?'old-agy-permission':agyInterrupted||agyWithoutJudgment?'agy-closed':'complete');
+      if(agyInterrupted||agyWithoutJudgment){
+        readClosedCapture(original,Object.keys(lane.files),lane.files,
+          agyInterrupted&&lane.files['capture-failure.json']?'old-agy-permission':'agy-closed');
+      }else{
+        const agy=lane.role==='verifier_impact'&&lane.files['profile.json']&&
+          JSON.parse(capturedRead(original,lane.files)('profile.json')).tool==='agy';
+        readCaptureGapOriginals(original,Object.keys(lane.files),lane.files,!!agy);
+      }
       if(gap.interruptedReadback&&unresolvedLane){
         if(agyInterrupted)verifyInterruptedAgyPermission(directory,original,lane,gap.interruptedReadback,agyInterrupted);
         else verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);

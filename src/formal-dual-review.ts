@@ -439,7 +439,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
             throw new Error('formal_capture_gap_unbound');
         }
       }
-      const files=readCaptureGapOriginals(directory,names);
+      const files=readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&agy);
       if(hash(wire)!==files['stdin.ndjson']?.sha256||hash(stdout)!==files['stdout.ndjson']?.sha256)
         throw new Error('formal_capture_gap_unbound');
       gap.lanes.push({role,sessionId,inputs,files});
