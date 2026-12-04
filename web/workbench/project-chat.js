@@ -49,6 +49,7 @@ function appendSupplementAssociation(data,message,row,targets){
   control.append(save);row.append(control);
 }
 const chatError=e=>({
+  project_review_native_restriction_unsupported:'当前第二席无法落实你保存的项目能力限制。这轮审核尚未派发。',
   project_supplement_test_environment_changed:'原工作登记的验证环境已变化，补充保留，等待核对。',
   project_shared_supplement_test_environment_changed:'原工作的验证环境已变化，或两项工作不能使用同一验证环境，补充保留。',
   project_shared_supplement_test_environment_incompatible:'两项工作的验证环境不兼容，共同验证等待核对。',

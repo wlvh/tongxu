@@ -25,7 +25,7 @@ import {dualFormalBatch,formalBatch,formalReviewSchema,validateFormalReview,vali
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
 import {FormalReviews,type FormalCaptureGap} from '../../src/formal-review-store.js';
 import {QueueFormalRoundHost} from '../../src/formal-review-host.js';
-import {AISettings,type AIPreferenceSnapshot} from '../../src/ai-settings.js';
+import {AISettings,withAIPreferences,type AIPreferenceSnapshot} from '../../src/ai-settings.js';
 import {ProjectWork} from '../../src/project-work.js';
 import type {ProjectWorkDraft} from '../../src/project-work-store.js';
 import {formalCombinationEvidence,readFormalMaterialPage,reviewPageProtocol} from '../../src/formal-review-material.js';
@@ -1952,6 +1952,12 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
  let observedIssue=currentIssue;
  const work=await ProjectWork.open({path:configPath,sha256:hash(config)},async()=>observedIssue,async()=>{},async()=>assert.fail('no implementation dispatch'));
  t.after(()=>work.drain());
+ if(google){
+  const settings:AIPreferenceSnapshot={revision:0,scope,roles:{formal_peer:{...choice,role:'formal_peer'}},nativeExecution:'read-only'};
+  await assert.rejects(async()=>withAIPreferences(settings,()=>work['projectReviewPeer'](scope)),/project_review_native_restriction_unsupported/);
+  assert.equal(withAIPreferences({...settings,nativeExecution:'inherit'},()=>work['projectReviewPeer'](scope)).tool,'agy');
+  assert.equal((await peer.calls()).length,0);
+ }
  const initial:ProjectWorkDraft={id:material.work,requestId:randomUUID(),conversationId:randomUUID(),issue:currentIssue,goal:material.goal,
    issueReviewRequired:true,createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),revision:0,version:0,stage:'draft',problem:null,events:[]};
  const first=secondWork?work['store'].create(scope,{...initial,id:randomUUID(),goal:'Verify the first work’s different goal'}):undefined;

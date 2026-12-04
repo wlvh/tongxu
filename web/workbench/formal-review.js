@@ -1,6 +1,7 @@
 const formalPeerName=record=>record.formalPeer?'OpenAI 第二席 · '+record.formalPeer.label:record.formalPeerCompany||'Moonshot';
 const formalMaterialLabel=status=>status==='historical'?'历史材料':status==='unknown'?'材料待核':'';
 const formalTestReasons={
+  project_review_native_restriction_unsupported:'当前第二席无法落实你保存的项目能力限制。正式审核尚未派发。',
   native_command_approval_changed:'原命令许可已改变或结束，请查看当前记录。',
   native_model_refused:'Antigravity 拒绝了原回合。原输入和拒绝回执已保留。',
   native_model_cyber_policy_refused:'模型因网络安全规则拒绝了原回合。可在完整原报告查看拒绝原文。',

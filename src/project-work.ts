@@ -745,6 +745,8 @@ export class ProjectWork{
     const peer=chosen&&chosen.tool!=='codex'?chosen:currentAIChoice('verifier_impact');
     if(!isProjectReviewPeer(peer)||peer.project.repository!==scope.repository.id||peer.project.account!==scope.account.id||
        peer.project.nodeId!==scope.repository.nodeId)throw new Error('project_issue_review_second_company_required');
+    const restriction=currentAIPreferences()?.nativeExecution;
+    if(restriction&&restriction!=='inherit')throw new Error('project_review_native_restriction_unsupported');
     return peer;
   }
   async reviewIssue(scope:ProjectChatScope,id:string,body:unknown){

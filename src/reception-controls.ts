@@ -102,6 +102,10 @@ export class ReceptionControls{
     await this.fixed();
     const {source,entry:{compositionReview:profile}}=this.selected(id);
     if(!profile)throw new Error('formal_composition_review_not_configured');
+    if(action==='start'){
+      const restriction=(this.readPreferences?.()??currentAIPreferences())?.nativeExecution;
+      if(restriction&&restriction!=='inherit')throw new Error('project_review_native_restriction_unsupported');
+    }
     const admit=()=>{if(!this.accepting)throw new Error('reception_controls_closing');this.assertSelection();};
     const q=await QueueStore.open(source.store);let handedOff=false;
     try{

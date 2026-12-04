@@ -1084,6 +1084,8 @@ export class FormalReviewControls{
    const effectiveSystems=(peerMode||agy)&&workflowReview?{correctness:formalSeatPrompt(workflowReview.correctness.system,peerMode,agy),
      peer:formalSeatPrompt(workflowReview.impact.system,peerMode,agy)}:undefined;
    const restriction=currentAIPreferences()?.nativeExecution;
+   if(workflowReview&&restriction&&restriction!=='inherit'&&!peerMode)
+     throw new Error('project_review_native_restriction_unsupported');
    const nativePrimary=workflowReview&&config.executionKind!=='fixture'?
      {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{}}:{};
    // The review checkout can be opened under the receive grant. The write
