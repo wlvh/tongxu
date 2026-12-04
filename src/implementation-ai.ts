@@ -113,24 +113,35 @@ export async function openExternalImplementation(o:{choice:AIRuntimeChoice;works
    }
  };
 }
-export async function readExternalImplementation(request:Row,plan:Row,manifest:Row,directory:string){
+async function readExternalImplementationCapture(request:Row,plan:Row,manifest:Row,directory:string,outcome:'reply'|'refusal',expectedInputSha256?:string){
  const choice=externalImplementationChoice(request,plan,manifest);
  if(!choice)return null;
  if(request.nativeExecution!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
  const selected=modelChoice(choice);
  const capture=choice.tool==='claude'?await readNativeClaudeProject({directory,workspace:plan.workspace,
-   executable:choice.executable,choice:selected,resolvedModel:choice.resolvedModel,schema:implementationOutputSchema(plan.candidate.H)}):
-   isAdditionalProgram(choice.tool)?await readNativeAcpTurn(directory,plan.workspace,choice.tool,choice.executable,selected):null;
+   executable:choice.executable,choice:selected,resolvedModel:choice.resolvedModel,schema:implementationOutputSchema(plan.candidate.H)},outcome):
+   isAdditionalProgram(choice.tool)?await readNativeAcpTurn(directory,plan.workspace,choice.tool,choice.executable,selected,outcome):null;
  if(!capture)throw new Error('ai_selected_provider_not_supported_by_operation');
  if(choice.tool!=='claude'&&capture.billingRoute!==(plan.billing?.mode==='selected_native_account'?'existing_account':'subscription'))
    throw new Error('project_work_billing_route_unverified');
  const envelope=JSON.parse(capture.input),logicalInput=nativeImplementationInput(envelope,request,plan,manifest);
+ if(expectedInputSha256!==undefined&&hash(canonical(logicalInput))!==expectedInputSha256)
+   throw new Error('implementation_native_input_changed');
  const {inputManifestSha256,...original}=manifest;
  if(canonical(original.request)!==canonical(request)||hash(canonical(original))!==inputManifestSha256||
     canonical(envelope.executionBinding)!==canonical({role:'implementer',operation:hash(join(request.workspaceRequest.executionRoot,'operation')),inputManifestSha256})||
     canonical(envelope.responseSchema)!==canonical(implementationAcpSchema(plan.candidate.H)))
    throw new Error('implementation_native_input_changed');
- return {...capture,logicalInput,report:implementationAcpReport(capture.final,plan.candidate.H)};
+ return {...capture,logicalInput};
+}
+export async function readExternalImplementation(request:Row,plan:Row,manifest:Row,directory:string){
+ const capture=await readExternalImplementationCapture(request,plan,manifest,directory,'reply');
+ return capture&&{...capture,report:implementationAcpReport(capture.final,plan.candidate.H)};
+}
+export async function readExternalImplementationRefusal(request:Row,plan:Row,manifest:Row,directory:string,correctionInputSha256?:string){
+ const capture=await readExternalImplementationCapture(request,plan,manifest,directory,'refusal',correctionInputSha256);
+ return capture&&{reason:'native_model_refused' as const,message:capture.final,provider:capture.provider,model:capture.model,
+   sessionId:capture.sessionId,turnId:capture.turnId,candidateH:plan.candidate.H,inputSha256:hash(capture.input),observedAt:capture.observedAt};
 }
 export async function readImplementationCapture(request:Row,plan:Row,manifest:Row,directory:string,operation:string){
  const native=await readExternalImplementation(request,plan,manifest,directory);

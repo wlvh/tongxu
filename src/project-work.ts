@@ -1995,7 +1995,7 @@ export class ProjectWork{
     const controls=await this.controls(scope,d.source),entry=(await controls.state(d.source,true)).find(e=>e.id===d.source),requests=entry?.requests??[];
     const reports=[],reportGaps=[];
     for(const r of requests){
-      if(!r.completeCapture&&!r.hostEvidenceComplete&&r.reason!=='native_model_cyber_policy_refused')continue;
+      if(!r.completeCapture&&!r.hostEvidenceComplete&&!['native_model_cyber_policy_refused','native_model_refused'].includes(r.reason))continue;
       try{reports.push({requestId:r.id,...await controls.report(d.source!,r.id)});}
       catch(error){
         if(problem(error)!=='implementation_validation_capture_changed')throw error;

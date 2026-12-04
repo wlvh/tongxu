@@ -100,12 +100,17 @@ export async function openNativeClaudeProject(o:NativeClaudeOptions){
      throw new Error(failure);
    }
    await wait(frame=>frame.type==='command_lifecycle'&&frame.command_uuid===uuid&&frame.state==='completed');
+   if(terminal.stop_reason==='refusal'){
+     nativeClaudeTurn(runtime.events,sessionId,request,o.choice,o.resolvedModel,'refusal');
+     throw new Error('native_model_refused');
+   }
    return nativeClaudeTurn(runtime.events,sessionId,request,o.choice,o.resolvedModel).final;
   }
  };
 }
 
-function nativeClaudeTurn(events:any[],sessionId:string,request:any,choice:AIModelChoice|undefined,resolvedModel:string|null){
+function nativeClaudeTurn(events:any[],sessionId:string,request:any,choice:AIModelChoice|undefined,resolvedModel:string|null,
+    outcome:'reply'|'refusal'='reply'){
  const echoes=events.filter(frame=>frame.type==='user'&&frame.uuid===request.uuid);
  const inits=events.filter(frame=>frame.type==='system'&&frame.subtype==='init'&&frame.session_id===sessionId);
  const results=events.filter(frame=>frame.type==='result'&&frame.session_id===sessionId);
@@ -114,17 +119,21 @@ function nativeClaudeTurn(events:any[],sessionId:string,request:any,choice:AIMod
  if(echoes.length!==1||echoes[0].session_id!==sessionId||canonical(echoes[0].message)!==canonical(request.message)||
     inits.length!==1||init.apiKeySource!=='none'||!Array.isArray(init.tools)||!Array.isArray(init.mcp_servers)||
     typeof init.model!=='string'||!init.model||choice&&![choice.model,resolvedModel].includes(init.model)||results.length!==1||result.subtype!=='success'||
-    result.is_error!==false||result.terminal_reason!=='completed'||result.stop_reason!=='end_turn'||result.api_error_status!=null||
+    result.is_error!==false||result.terminal_reason!=='completed'||result.stop_reason!==(outcome==='refusal'?'refusal':'end_turn')||result.api_error_status!=null||
     result.user_message_uuid!==request.uuid||canonical(result.user_message_uuids)!==canonical([request.uuid])||
     result.queued_turn_count!==0||finished.length!==1||events.indexOf(echoes[0])>events.indexOf(result)||
-    events.indexOf(finished[0])<events.indexOf(result)||!result.structured_output)
+    events.indexOf(finished[0])<events.indexOf(result)||outcome==='reply'&&!result.structured_output)
    throw new Error('claude_native_original_result_unverified');
- return {input:request.message.content,final:JSON.stringify(result.structured_output),sessionId,
+ const final=outcome==='reply'?JSON.stringify(result.structured_output):
+   typeof result.result==='string'&&result.result.trim()?result.result:
+   typeof result.stop_details?.explanation==='string'?result.stop_details.explanation:'';
+ return {input:request.message.content,final,sessionId,turnId:request.uuid as string,
    provider:'Anthropic',billingRoute:'claude_subscription',model:init.model,effort:init.effort??choice?.effort??null,
    permissionMode:init.permissionMode as string|undefined};
 }
 
-export async function readNativeClaudeProject(o:{directory:string;workspace:string;executable:string;choice?:AIModelChoice;resolvedModel:string|null;schema:unknown}){
+export async function readNativeClaudeProject(o:{directory:string;workspace:string;executable:string;choice?:AIModelChoice;resolvedModel:string|null;schema:unknown},
+    outcome:'reply'|'refusal'='reply'){
  await checkCapture(o.directory);
  const read=(name:string)=>regular(join(o.directory,name),16*1024*1024);
  const json=async(name:string)=>JSON.parse((await read(name)).toString());
@@ -137,11 +146,12 @@ export async function readNativeClaudeProject(o:{directory:string;workspace:stri
       cliVersion(identity.version,'claude'),sessionId,input.uuid,input.message.content,'composed-command-v1'))||
     !confirmedNativeClaudeSubscription(account)||!identity.supportsNativeProject||!capturedExternalExecutable(identity.externalSelection,o.executable)||
     launch.command!==o.executable||launch.cwd!==o.workspace||canonical(launch.args)!==canonical(argsFor(sessionId,o.choice,o.schema))||
-    canonical(launch.executableSelection)!==canonical(identity.externalSelection)||exit.code!==0||exit.signal!==null)
+    canonical(launch.executableSelection)!==canonical(identity.externalSelection)||exit.code!==0||exit.signal!==null||
+    !Number.isFinite(Date.parse(exit.at))||Date.parse(exit.at)<Date.parse(launch.startedAt))
    throw new Error('claude_native_original_result_unverified');
  const observed=nativeInitialization(raw,identity.version,o.choice?.model);
  if(canonical(effective)!==canonical({workspace:o.workspace,source:'native_configuration',provider:'Anthropic',
     model:o.choice?.model??null,billingRoute:'claude_subscription',permissionMode:observed.current_permission_mode}))
    throw new Error('claude_native_project_metadata_changed');
- return nativeClaudeTurn(raw,sessionId,input,o.choice,o.resolvedModel);
+ return {...nativeClaudeTurn(raw,sessionId,input,o.choice,o.resolvedModel,outcome),observedAt:exit.at as string};
 }

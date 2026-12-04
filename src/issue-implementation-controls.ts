@@ -6,7 +6,7 @@ import type {ReviewedSupplement,SupplementReviewInput} from './project-supplemen
 import {retainedProjectAdditions} from './implementation-edits.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {readEndedReadonlyImplementationFailure,readEndedNativeImplementationFailure,endedNativeTimeout,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
-import {captureImplementationAI,parseImplementationAI,readExternalImplementation,readImplementationCapture,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
+import {captureImplementationAI,parseImplementationAI,readExternalImplementation,readExternalImplementationRefusal,readImplementationCapture,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidation} from './project-work-preparation.js';
 import {assertFixedWorkspaceSnapshot,observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
@@ -1093,9 +1093,22 @@ export class IssueImplementationControls{
           acceptance:shared.acceptance,originalResponsibility:request.continuation!.originalTarget}}:{})};
     }
     const projectFiles=state.plan?.request.workspaceRequest.projectFiles===true;
-    const refusal=state.plan&&state.reason==='native_model_cyber_policy_refused'?
-      await readCodexCyberRefusal(state.validationCorrection?.nativeDirectory??state.firstInputContinuation?.nativeDirectory??join(state.plan.operationRoot,'implementer'),
-        {operation:state.plan.operationRoot,H:state.H0}).catch(()=>null):null;
+    let refusal=null;
+    if(state.plan&&['native_model_cyber_policy_refused','native_model_refused'].includes(state.reason)){
+      const fixed=state.plan,correction=state.validationCorrection,first=state.firstInputContinuation;
+      const native=correction?.nativeDirectory??first?.nativeDirectory??join(fixed.operationRoot,'implementer');
+      try{
+        if(state.reason==='native_model_cyber_policy_refused'){
+          refusal=await readCodexCyberRefusal(native,{operation:fixed.operationRoot,H:state.H0});
+        }else{
+          const [planBytes,manifestBytes]=await Promise.all([regular(fixed.path),regular(join(fixed.operationRoot,'input-manifest.json'))]);
+          const plan=JSON.parse(planBytes.toString()),manifest=JSON.parse(manifestBytes.toString());
+          if(hash(planBytes)!==fixed.sha256||manifest.planSha256!==fixed.sha256||plan.candidate.H!==state.H0||plan.workspace!==fixed.workspace)
+            throw new Error('implementation_native_input_changed');
+          refusal=await readExternalImplementationRefusal(fixed.request,plan,manifest,native,correction?.inputSha256);
+        }
+      }catch{/* An unverified original remains an observation. */}
+    }
     try{
       const proof=projectFiles||!state.validationFailure?await observeValidationFailure(state,projectFiles):null;
       const record=proof?.record??await readRecordedValidationFailure(state);

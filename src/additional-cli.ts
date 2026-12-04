@@ -415,7 +415,8 @@ function acpPromptText(events:any[],sessionId:string,choice:AIModelChoice|undefi
   for(const event of events){if(!event.method)continue;const u=event.params?.update;if(u?.sessionUpdate==='config_option_update'&&choice){const model=acpOptions(u.configOptions,'model'),effort=acpOptions(u.configOptions,'thought_level');if(model&&model.currentValue!==choice.model||effort&&choice.effort!==null&&effort.currentValue!==choice.effort)throw Error('ai_selected_model_not_applied');}if(u?.sessionUpdate==='agent_message_chunk'){if(u.content?.type!=='text'||typeof u.content.text!=='string')throw Error('external_cli_nontext_result');text+=u.content.text;}}
   if(!allowEmpty&&!text.trim()||Buffer.byteLength(text)>1024*1024)throw Error('external_cli_final_missing');return text;
 }
-export async function readNativeAcpTurn(directory:string,workspace:string,tool:AdditionalProgram,executable:string,choice:AIModelChoice){
+export async function readNativeAcpTurn(directory:string,workspace:string,tool:AdditionalProgram,executable:string,choice:AIModelChoice,
+    outcome:'reply'|'refusal'='reply'){
   await checkCapture(directory);
   const read=async(path:string)=>await regular(join(directory,path),16*1024*1024);
   const json=async(path:string)=>JSON.parse((await read(path)).toString());
@@ -483,8 +484,12 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
     if(observed.modelAlias!==choice.model||choice.effort!==null&&observed.thinkingEffort!==choice.effort)
       throw Error('ai_selected_model_not_applied');
   }
-  const final=parseAcpPrompt(received.slice(start,end+1),session.sessionId,response(prompt).result,choice,true);
-  return {input,final,sessionId:session.sessionId,provider:tool==='kimi'?'Moonshot':tool==='gemini'?'Google':choice.model.split('/')[0]!,
+  const events=received.slice(start,end+1),terminal=response(prompt).result;
+  if(outcome==='refusal'&&terminal?.stopReason!=='refusal')throw Error('external_cli_refusal_not_recorded');
+  const final=outcome==='refusal'?acpPromptText(events,session.sessionId,choice,true,false,true):
+    parseAcpPrompt(events,session.sessionId,terminal,choice,true);
+  return {input,final,sessionId:session.sessionId,turnId:String(prompt.id),observedAt:exit.at as string,
+    provider:tool==='kimi'?'Moonshot':tool==='gemini'||tool==='agy'?'Google':choice.model.split('/')[0]!,
     billingRoute:profile.auth,model:choice.model,effort:choice.effort};
 }
 export async function probeAdditionalProgram(tool:AdditionalProgram,path:string,directory:string):Promise<AIProvider>{

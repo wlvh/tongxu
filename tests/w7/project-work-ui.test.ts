@@ -28,16 +28,16 @@ test('a saved shared delivery opens while the workspace reception snapshot is lo
  assert.match(bodyText(content),/原接收记录/);
  assert.equal(p.fetchCalls.length,0);
 });
-test('ordinary work reveals the original model refusal without reporting a test result or sending work',async()=>{
- const p=await workPage(),id='refused-request',reason='native_model_cyber_policy_refused';
+for(const reason of ['native_model_cyber_policy_refused','native_model_refused'])test('ordinary work reveals '+reason+' without reporting a test result or sending work',async()=>{
+ const p=await workPage(),id='refused-request';
  p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
  const execution={id,phase:'active_or_unknown',controllerActive:false,reason},draft={...detail.draft,stage:'execution'};
- const refusal={message:'The original platform refusal remains visible.',provider:'openai',model:'fixture',candidateH:'a'.repeat(40)};
+ const refusal={reason,message:'The original platform refusal remains visible.',provider:'fixture',model:'fixture',candidateH:'a'.repeat(40)};
  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[{...summary,execution}],
    detail:{...detail,draft,execution:{requests:[execution],reports:[{requestId:id,status:'model_refused',refusal}]}}})
    +");view='project-work';renderProjectWork();");
  const text=bodyText(p.nodes.get('content'));
- assert.match(text,/查看模型对原回合的网络安全拒绝/);
+ assert.match(text,reason==='native_model_refused'?/查看模型对原回合的拒绝/:/查看模型对原回合的网络安全拒绝/);
  assert.match(text,/The original platform refusal remains visible/);
  assert.doesNotMatch(text,/登记验证明确失败|实现与注册测试完成/);
  assert.equal(p.fetchCalls.filter(call=>call.options.method==='POST').length,0);

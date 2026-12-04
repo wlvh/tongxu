@@ -3,6 +3,7 @@
 const implementationProjects=new Map();
 const implementationReason=value=>({
   native_model_cyber_policy_refused:'模型因网络安全规则拒绝了原回合，可查看原始拒绝信息。',
+  native_model_refused:'模型拒绝了原回合，可查看原始拒绝信息。',
   native_command_approval_changed:'原命令请求已经结束或发生变化。请刷新查看原工作。',
   native_command_approval_checkout_changed:'命令的工作目录已变化，原请求仍保留。',
   native_model_refused:'原生模型拒绝了这次执行。原回合已保留。',
@@ -91,8 +92,9 @@ async function openImplementationReport(entry,request,expectedProject=implementa
       $('report-body').textContent+='\n\n实际执行配置 '+details.filter(Boolean).join(' · ');
     }
     if(result.refusal){
-      $('report-meta').textContent='模型因网络安全规则拒绝 · '+result.refusal.provider+' / '+result.refusal.model;
-      $('report-body').textContent=result.refusal.message+'\n\n原回合 '+result.refusal.turnId+' · 候选 '+result.refusal.candidateH;
+      const label=result.refusal.reason==='native_model_refused'?'模型拒绝':'模型因网络安全规则拒绝';
+      $('report-meta').textContent=label+' · '+result.refusal.provider+' / '+result.refusal.model;
+      $('report-body').textContent=(result.refusal.message||'平台标记为拒绝，原响应没有文字。')+'\n\n原回合 '+result.refusal.turnId+' · 候选 '+result.refusal.candidateH;
     }
     if(result.diff){const label=result.validationFailed?'受测失败树差异':result.observationOnly?'保留工作区差异（只读观察）':'本次代码差异';$('report-body').textContent+='\n\n'+label+'\n'+result.diff;}
     if(result.evidenceGap==='retained_additions_unverified')$('report-body').textContent+='\n\n新增文件证据待核。已显示可读取的 Git 差异。';

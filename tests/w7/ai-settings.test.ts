@@ -8,7 +8,7 @@ import {hash} from '../../src/snapshot.js';
 import {parseAIModels,requireModelChoice,codexModelList,inspectAIProvider,type AIProvider} from '../../src/ai-catalog.js';
 import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,currentAIPreferences,modelsForAIRole,participantWithAI} from '../../src/ai-settings.js';
 import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice,recordedCodexTurnChoice,claudeChoiceArgs} from '../../src/ai-execution.js';
-import {captureImplementationAI,parseImplementationAI,implementationChoice,openExternalImplementation} from '../../src/implementation-ai.js';
+import {captureImplementationAI,parseImplementationAI,implementationChoice,openExternalImplementation,readExternalImplementation,readExternalImplementationRefusal} from '../../src/implementation-ai.js';
 import {setup as receiverFixture} from '../w3/receiver-fixture.js';
 import {formalFixture} from '../w5/formal-round-fixture.js';
 import {FormalReviewControls,type FormalSource} from '../../src/formal-review-controls.js';
@@ -1121,7 +1121,35 @@ for(const tool of ['gemini','opencode'] as const)test(tool+' uses the frozen nat
  assert.equal(original.billingRoute,'existing_account');
  assert.equal(original.model,chosen.model);
 });
-test('Claude native project execution captures the selected account and original structured output',async t=>{
+for(const tool of ['kimi','gemini','opencode'] as const)test(tool+' reports an original native refusal without accepting it as an implementation reply',async t=>{
+ const f=await additionalFixture(t,tool,'refused'),workspace=join(f.root,'assigned'),directory=join(f.root,'native');
+ await mkdir(workspace,{mode:0o700});await git(workspace,['init','--quiet']);
+ const H='a'.repeat(40),candidate={repository:'fixture/project-1',pr:137,H,B:H,target:'main'};
+ const selected=scope(),choice={tool,executable:f.binary,model:'fixture/model-next',effort:'future-depth',
+   resolvedModel:null,settingsRevision:0,role:'implementer' as const,project:{account:selected.account.id,repository:selected.repository.id,nodeId:selected.repository.nodeId},
+   catalogObservedAt:new Date().toISOString()};
+ const implementationAI={revision:0,scope:selected,roles:{implementer:choice}};
+ const accountRoute=tool==='kimi'?'subscription':'existing_account';
+ const request={nativeExecution:'inherit',implementationAI,issue:{bodySha256:'b'.repeat(64)},workspaceRequest:{executionRoot:f.root}};
+ const system='Carry out the assigned fixture work.',prompt={system},fixed={request,implementationAI,prompt};
+ const manifest={...fixed,inputManifestSha256:hash(canonical(fixed))};
+ const plan={implementationAI,workspace,candidate,billing:{mode:accountRoute==='subscription'?'existing_subscription_only':'selected_native_account'}};
+ const input={task:{issue:request.issue},project:{candidateH:H,workspace}};
+ const session=await openExternalImplementation({accountRoute,choice,workspace,directory,system,rolePolicySource:'tongxu_implementation',
+   executionKind:'fixture',candidateH:H,operation:join(f.root,'operation'),inputManifestSha256:manifest.inputManifestSha256,timeoutMs:3000,
+   checkRunning:()=>{},beforeTurn:async()=>{},beforeSendSync:()=>{},dispatchGate:effect=>effect()});
+ try{await assert.rejects(session.turn(canonical(input),candidate),/native_model_refused/);}
+ finally{await session.close();}
+ const observed=await readExternalImplementationRefusal(request,plan,manifest,directory);
+ assert.equal(observed?.message,'The fixture agent declined this original request.');
+ assert.equal(observed?.provider,{kimi:'Moonshot',gemini:'Google',opencode:'fixture'}[tool]);
+ assert.equal(observed?.candidateH,H);
+ assert.equal(observed?.sessionId,session.sessionId);
+ assert.equal((await f.calls()).length,1);
+ await assert.rejects(readExternalImplementation(request,plan,manifest,directory),/native_model_refused/);
+ await assert.rejects(readExternalImplementationRefusal(request,plan,manifest,directory,'0'.repeat(64)),/implementation_native_input_changed/);
+});
+test('Claude native project execution captures the selected account, structured output and original refusal',async t=>{
  const root=await realpath(await mkdtemp(join(tmpdir(),'tongxu-native-claude-project-')));
  t.after(()=>rm(root,{recursive:true,force:true}));
  const executable=join(root,'claude.mjs'),workspace=join(root,'workspace'),directory=join(root,'native');
@@ -1147,9 +1175,11 @@ for await(const line of createInterface({input:process.stdin})){
  send({type:'user',session_id:id,uuid:m.uuid,message:m.message});
  send({type:'system',subtype:'init',session_id:id,model:'fixture-model',apiKeySource:'none',
    permissionMode:'default',tools:['Read','Edit','Bash'],mcp_servers:[]});
- writeFileSync('change.txt','Edited by the native protocol fixture');
- send({type:'result',session_id:id,subtype:'success',is_error:false,terminal_reason:'completed',stop_reason:'end_turn',
-   user_message_uuid:m.uuid,user_message_uuids:[m.uuid],queued_turn_count:0,structured_output:{report:'Native fixture complete'}});
+ const refused=m.message.content==='Refused fixture input';
+ if(!refused)writeFileSync('change.txt','Edited by the native protocol fixture');
+ send({type:'result',session_id:id,subtype:'success',is_error:false,terminal_reason:'completed',stop_reason:refused?'refusal':'end_turn',
+   user_message_uuid:m.uuid,user_message_uuids:[m.uuid],queued_turn_count:0,
+   ...(refused?{result:'Claude fixture declined the original request.'}:{structured_output:{report:'Native fixture complete'}})});
  send({type:'command_lifecycle',session_id:id,command_uuid:m.uuid,state:'completed'});
 }
 `;
@@ -1167,6 +1197,18 @@ for await(const line of createInterface({input:process.stdin})){
  assert.equal(result.billingRoute,'claude_subscription');
  assert.equal(dispatches,1);
  assert.equal(await readFile(join(workspace,'change.txt'),'utf8'),'Edited by the native protocol fixture');
+ await assert.rejects(readNativeClaudeProject(bound,'refusal'),/claude_native_original_result_unverified/);
+ const refused={...bound,directory:join(root,'refused-native')};
+ const refusalSession=await openNativeClaudeProject({...refused,timeoutMs:3000,beforeTurn:async()=>{},beforeSendSync:()=>{},
+   checkRunning:()=>{},dispatchGate:effect=>{dispatches++;return effect();}});
+ try{await assert.rejects(refusalSession.turn('Refused fixture input'),/native_model_refused/);}
+ finally{await refusalSession.close();}
+ const refusal=await readNativeClaudeProject(refused,'refusal');
+ assert.equal(refusal.input,'Refused fixture input');
+ assert.equal(refusal.final,'Claude fixture declined the original request.');
+ assert.equal(refusal.sessionId,refusalSession.sessionId);
+ assert.equal(dispatches,2);
+ await assert.rejects(readNativeClaudeProject(refused),/claude_native_original_result_unverified/);
 });
 test('Kimi ACP empty terminal can be tied to the original native provider failure',()=>{
  const input='Preserve the actual input',promptId='original-prompt',agentId='main',turnId=0;
