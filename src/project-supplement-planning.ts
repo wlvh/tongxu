@@ -5,7 +5,7 @@ import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {exists,regular,processState} from './repair-workspace.js';
 import {fixedGit,prepareWorkProposal,readWorkProposal,type FixedRepository} from './project-work-preparation.js';
-import {readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview,type IssueReviewCommandControl,type ReviewMaterial} from './project-issue-review.js';
+import {readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview,type IssueReviewCommandControl,type RelatedReviewCandidate,type ReviewMaterial} from './project-issue-review.js';
 import {reviewAttempt} from './project-review-recovery.js';
 import {writeFixed} from './project-work-runtime.js';
 import {assertWorkEnvironmentEnded,prepareWorkEnvironment,readWorkEnvironment,type WorkEnvironment} from './project-work-environment.js';
@@ -337,7 +337,8 @@ export async function readSharedSupplementPlanning(root:string,group:SupplementG
 }
 export async function planAndReviewSupplement(root:string,source:SupplementPlanningSource,peer:AIRuntimeChoice,config:RepairConfig,verification:DockerConfig,
   check:()=>Promise<void>,admit:()=>void,stopped:()=>boolean,onSession:(s:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,
-  revise?:string,recheck?:SupplementEnvironmentReview,onNativeCommand?:(control:IssueReviewCommandControl,H:string)=>void){
+  revise?:string,recheck?:SupplementEnvironmentReview,onNativeCommand?:(control:IssueReviewCommandControl,H:string)=>void,
+  related?:RelatedReviewCandidate[]){
   const directory=supplementPlanningDirectory(root,source.input);
   return withQueueRepairLock(join(root,'supplement-planning'),source.input.requestId.slice('supplement-'.length),async()=>{
     await check();await privateDirectory(directory,!await exists(directory));
@@ -360,7 +361,7 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     source=original;
     let current=versions.path,prior=versions.previous,changedEnvironment=versions.changedEnvironment,environmentReview=versions.environmentReview;
     const review=(material:ReviewMaterial)=>runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer,undefined,undefined,
-      config.executionKind==='fixture'&&peer.tool!=='agy'?undefined:{objects:source.source.path},
+      config.executionKind==='fixture'&&peer.tool!=='agy'?undefined:{objects:source.source.path,...(related?.length?{related}:{})},
       onNativeCommand?control=>onNativeCommand(control,material.head):undefined);
     if(revise){
       if(environmentReview?.kind==='shared'&&!reviewingAgain||versions.result.state!=='returned'||!addingProof&&!mismatch&&!canRevise(versions.result)||

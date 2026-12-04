@@ -741,11 +741,21 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               throw new Error('project_shared_supplement_test_environment_changed');
           };
           await checkEnvironments();
-          if(source)return work.reviewSupplement(scope,{...source,verification:prepared.verification},check,checkEnvironments,revise);
-          const material=await Promise.all(saved.members.map(async({target})=>
+          const material=source?.context?.kind==='shared'?source.context.material:await Promise.all(saved.members.map(async({target})=>
             (await openImplementation(scope,target.source)).supplementMemberMaterial(target)));
+          const related=await Promise.all(saved.members.flatMap(({id,target},index)=>{
+            const H=material[index]?.head;
+            if(id===anchor.id||!H||H===prepared.input.H1)return [];
+            return [(async()=>{
+              const controls=await openImplementation(scope,target.source);
+              const member=await controls.supplementPlanningInput(target,id,saved.text);
+              if(member.input.H1!==H||member.source.H!==H)throw new Error('project_shared_supplement_test_environment_changed');
+              return {objects:member.source.path,H};
+            })()];
+          }));
+          if(source)return work.reviewSupplement(scope,{...source,verification:prepared.verification},check,checkEnvironments,revise,undefined,related);
           const {previousValidations:_,...base}=prepared,group=claim();
-          return work.reviewSupplement(scope,withSupplementContext(base,{kind:'shared',group,material}),check,checkEnvironments,revise);
+          return work.reviewSupplement(scope,withSupplementContext(base,{kind:'shared',group,material}),check,checkEnvironments,revise,undefined,related);
         },
         async state(scope,group,receipts){
           const work=await openProjectWork(),planning=await work.sharedSupplementPlanning(group),decision=planning?.decision;

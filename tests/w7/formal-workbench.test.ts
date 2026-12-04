@@ -1931,9 +1931,9 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
    originalImpact;
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
-     "received=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1)),envelope=received.taskAndEvidence??received")
+     "received=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1)),envelope=received.taskAndEvidence?.originalInput?JSON.parse(fs.readFileSync(received.taskAndEvidence.originalInput.path,'utf8')):received.taskAndEvidence??received")
    .replace('reviewedInputSha256:envelope.material.sha256,','reviewedInputSha256:envelope.reviewedInputSha256,'));
- const issue=f.live.issue,body=issue.body+'\n\n## 用户视角验收计划\n- Verify the original behavior.';
+ const issue=f.live.issue,body=issue.body+(google?'x'.repeat(202000):'')+'\n\n## 用户视角验收计划\n- Verify the original behavior.';
  const material={work:randomUUID(),repository:f.live.candidate.repository,head:f.live.candidate.H,goal:'Verify the fixed Issue',
    issue:{...issue,body,bodySha256:hash(body)}};
  const choice={tool:google?'agy':'kimi',executable:peer.binary,model,effort:google?'max':'future-depth',resolvedModel:null,
@@ -1952,8 +1952,9 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
  const draft=work['store'].create(scope,{...initial,...(first?{issueReviewSourceWork:first.id}:{})},!first);
  const directory=work['issueReviewPath'](material);await mkdir(dirname(directory),{recursive:true});
  let commandControl:import('../../src/project-issue-review.js').IssueReviewCommandControl|undefined;
+ const related=google?[{objects:f.entry.objects,H:f.live.candidate.B}]:undefined;
  const reviewing=runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},undefined,undefined,
-   useNative?{objects:f.entry.objects}:undefined,google?control=>{commandControl=control;}:undefined);
+   useNative?{objects:f.entry.objects,...(related?{related}:{})}:undefined,google?control=>{commandControl=control;}:undefined);
  if(google){
   await Promise.race([reviewing.then(()=>assert.fail('native command should wait for a decision')),
     waitFor(async()=>!!commandControl?.current())]);
@@ -1974,7 +1975,15 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
   const firstWire=JSON.parse(first.find(row=>row.method==='turn/start')!.params.input[0].text);
   const secondWire=JSON.parse(second.find(row=>row.method==='session/prompt')!.params.prompt[0].text);
   assert.notEqual(firstWire.rolePolicy.text,secondWire.rolePolicy.text);
-  assert.deepEqual(firstWire.taskAndEvidence,secondWire.taskAndEvidence);
+  if(google){
+   const attachment=await readFile(secondWire.taskAndEvidence.originalInput.path,'utf8');
+   assert.equal(hash(attachment),secondWire.taskAndEvidence.originalInput.sha256);
+   assert.deepEqual(JSON.parse(attachment),firstWire.taskAndEvidence);
+   assert.match(attachment,/Verify the original behavior/);
+   assert.ok(Buffer.byteLength(JSON.stringify(secondWire))<10000);
+   assert.deepEqual(secondWire.relatedCandidates,[{H:f.live.candidate.B,ref:'refs/tongxu/review-source-1'}]);
+   for(const cwd of [primary.cwd,impact.cwd])assert.equal(await git(cwd,['rev-parse','refs/tongxu/review-source-1']),f.live.candidate.B);
+  }else assert.deepEqual(firstWire.taskAndEvidence,secondWire.taskAndEvidence);
  }
  let approval:import('../../src/project-issue-review.js').IssueReviewApproval|undefined;
  const read=async()=>{
@@ -1985,8 +1994,8 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
  if(google){
    assert.equal(current.minimality.company,'Google');
    assert.equal(current.minimality.model,model);
-   const initial=current.correctness.initial.report,peerWire=await readFile(join(directory,'minimality','stdin.ndjson'),'utf8');
-   assert.ok(peerWire.includes(initial));
+   const initial=current.correctness.initial.report,exchange=await readFile(join(directory,'minimality','review-input-2.json'),'utf8');
+   assert.ok(exchange.includes(initial));
    assert.equal((await peer.calls()).length,2);
  }
  if(originalBlocker){

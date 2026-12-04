@@ -2,7 +2,7 @@ import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,sameSupplementEnvironment,supplementPlanningDirectory,supplementPlanningStatus,type SupplementEnvironmentReview,type SupplementPlanningContext,type SupplementPlanningSource,type SupplementVerification} from './project-supplement-planning.js';
-import {hasIssueAcceptancePlan,isProjectReviewPeer,issueRevisionInput,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueReviewCommandControl,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
+import {hasIssueAcceptancePlan,isProjectReviewPeer,issueRevisionInput,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueReviewCommandControl,type IssueRevisionContext,type ReviewMaterial,type RelatedReviewCandidate} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {currentWorkIssue,issueFactAppendix,matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
@@ -363,7 +363,7 @@ export class ProjectWork{
         await this.readExplanation(anchor,binding.H,binding.source,undefined,undefined,binding.shared,directory)};
   }
   async reviewSupplement(scope:ProjectChatScope,source:SupplementPlanningSource,checkReceived:()=>void,verifySource?:()=>Promise<void>,revise?:string,
-    recheck?:SupplementEnvironmentReview){
+    recheck?:SupplementEnvironmentReview,related?:RelatedReviewCandidate[]){
     const {input}=source,work=this.store.list(scope).find(d=>d.source===input.target.source);
     if(!work||work.stopRequested||work.requestId!==input.target.requestId)throw new Error('project_supplement_original_target_changed');
     const path=supplementPlanningDirectory(this.config.root,input);
@@ -394,7 +394,7 @@ export class ProjectWork{
       await mkdir(join(this.config.root,'supplement-planning'),{recursive:true,mode:0o700});
       await planAndReviewSupplement(this.config.root,source,peer,config,source.verification?.executor??this.config.verification,check,admit,()=>job.stop,
         session=>{job.session=session;},stop=>{job.stopPeer=stop;},revise,recheck,
-        (control,H)=>{job.nativeReview={kind:'supplement',H,control};});
+        (control,H)=>{job.nativeReview={kind:'supplement',H,control};},related);
     })().catch(()=>{/* The intent and any partial review stay available at the fixed original path. */}).finally(()=>this.issueReviews.delete(path));
     return {state:'running',requestId:input.requestId};
   }
