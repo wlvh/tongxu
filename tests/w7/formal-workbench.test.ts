@@ -3265,7 +3265,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
  mode==='unsent-peer'?'Antigravity second seat interrupted before dispatch releases its target through the original entry':
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
  const permission=['non-json','no-final','exchange-no-final','refusal','expired-after-initial','unsent-peer'].includes(mode??'')?null:mode;
- const {f,peer}=await dualPrograms(t,'pass',mode==='unsent-peer'?unusedDockerFixture:undefined);
+ const {f,peer}=await dualPrograms(t,'pass',mode==='unsent-peer'?unusedDockerFixture:undefined,
+   undefined,mode==='expired-after-initial'||mode==='unsent-peer');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
  if(permission==='owner-waits'){

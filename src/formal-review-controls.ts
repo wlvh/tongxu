@@ -1394,7 +1394,8 @@ export class FormalReviewControls{
    const invalid=state.canCheckInvalidAgy||['formal_agy_response_format_invalid','formal_agy_response_missing'].includes(state.captureGap?.reason);
    const missing=['external_cli_final_missing','formal_agy_response_missing'].includes(state.detail?.reason)||
      state.captureGap?.reason==='formal_agy_response_missing';
-   const displayed=state.canCloseExpiredDual?'owner_authorization_expired':refusalReason??(invalid?(missing?'formal_agy_response_missing':'formal_agy_response_format_invalid'):reason);
+   const displayed=state.canCloseExpiredDual?'owner_authorization_expired':state.canCloseUnsentPeer?'source_tick_controller_active':
+     refusalReason??(invalid?(missing?'formal_agy_response_missing':'formal_agy_response_format_invalid'):reason);
    records.progress(operation,'waiting',{reason:displayed,
     ...(displayed!==reason?{closeoutReason:reason}:{}),
     originalExecutionRetained:true,...(state.request.peerMode?{formalPeer:formalPeerSummary(state.request)}:{})});
