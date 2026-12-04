@@ -1083,17 +1083,18 @@ export class FormalReviewControls{
    const agy=aiSelections?.verifier_impact?.tool==='agy';
    const effectiveSystems=(peerMode||agy)&&workflowReview?{correctness:formalSeatPrompt(workflowReview.correctness.system,peerMode,agy),
      peer:formalSeatPrompt(workflowReview.impact.system,peerMode,agy)}:undefined;
-   // Only the trusted catalog and the recorded project delegates can select this tool profile.
-   // Every subsequent effect still checks the live grants, adoption, stops, and exact candidate.
-   const projectFiles=!!workflowReview&&entry.repair.allowedPaths.length===0&&!scopeAuthority.controls.some(s=>['investment','implementation'].includes(s.control)&&s.state==='stopped')&&(['implement','test'] as const).every(action=>{
+   const restriction=currentAIPreferences()?.nativeExecution;
+   const nativePrimary=workflowReview&&config.executionKind!=='fixture'?
+     {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{}}:{};
+   // The review checkout can be opened under the receive grant. The write
+   // handoff and registered tests still reserve their respective actions.
+   const projectFiles=!!workflowReview&&entry.repair.allowedPaths.length===0&&(!!nativePrimary.nativePrimaryWorkspace||
+     !scopeAuthority.controls.some(s=>['investment','implementation'].includes(s.control)&&s.state==='stopped')&&(['implement','test'] as const).every(action=>{
      const recorded=scopeAuthority.requests.find(r=>r.proposalSha256===entry.authorization[action]);
      if(!recorded?.applied||recorded.revoked)return false;
      const p=q.authority().inspectRecordedDecision(entry.authorization[action]).proposal;
      return p.kind==='delegate'&&p.projectFiles===true&&p.adoption===adoption&&p.actions.includes(action)&&Date.parse(p.expiresAt)>Date.now();
-   });
-   const restriction=currentAIPreferences()?.nativeExecution;
-   const nativePrimary=projectFiles&&config.executionKind!=='fixture'?
-     {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{}}:{};
+   }));
    const project:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:join(directory,'project'),objects,candidate:{kind:'github-pr',repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target},...entry.repair,...(projectFiles?{projectFiles:true as const,formalProjectFileTools:projectFileMovesVersion}:{}),...(nativePrimary.nativePrimaryWorkspace?{nativeWorkingTree:true as const}:{}),findings:[],authorization:{source:entry.issue.adjudication,allowRepair:true,allowReconcileEnded:false,maxRepairRounds:1}};
    const projectWorkTests=projectWorkTest?{projectWorkTest,...(projectWorkVerification?{projectWorkVerification}:{})}:{};
    let historicalInput:Pick<FormalFrozenRequest,'historicalWorkRevalidation'|'historicalWorkTestSource'|'projectWorkVerification'>={};

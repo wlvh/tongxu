@@ -542,8 +542,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     let revisions=await host.admitRepairRevisions(inbox);
     const supplements=(items:FormalRepairInboxItem[])=>({policy:'Acknowledge each related request by requestId and explain its impact or dependency. Only entries with a reviewed revision are adopted in this turn. Implement those within the authorized files. Preserve the original findings, the independent formal validation, and every ordinary requirement still applicable after an exact approved replacement. If the approved scope cannot cover a revision, report the blocker. The host verifies the registered acceptance against the resulting candidate separately.',items});
     const project=host.request.project;
-    const fileScope=project.formalProjectFileTools?{authorizedFiles:{
+    const fileScope=project.formalProjectFileTools||nativePrimary?{authorizedFiles:{
       repository:source.repository,candidate,range:'private_project_checkout',protectedPaths:project.protectedPaths,
+      ...(!project.projectFiles?{allowedPaths:project.allowedPaths}:{}),
       ...(nativePrimary?{execution:'Use the selected program’s native tools in this assigned Git checkout. The host checks the resulting scope and runs the registered validation.'}:
         {toolVersion:project.formalProjectFileTools}),
       registeredTestPlanSha256:project.testPlanSha256,publishing:false

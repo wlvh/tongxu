@@ -347,7 +347,7 @@ export class RepairTools {
     await checkRepairIndex(this.workspace,this.operation,this.grant.projectFiles?this.writableChanges(current):this.grant.allowedPaths,current,this.indexView,false,!!this.grant.projectFiles);return current;
   }
   async observeEndedNativeChanges() {
-    if (!this.nativeGitFiles || !this.grant.projectFiles || this.phase !== 'write') throw new Error('native_project_write_not_owned');
+    if (!this.nativeGitFiles || this.grant.profile !== 'project-v1' || this.phase !== 'write') throw new Error('native_project_write_not_owned');
     const current = await tree(this.workspace, true, true);
     this.writableChanges(current);
     this.expected = current;

@@ -44,7 +44,7 @@ export function validProjectOutputDirectories(value:unknown):value is string[] {
     !value.some(x => value.some(y => y !== x && x.startsWith(y + '/')));
 }
 export function validateProjectContract(p: ProjectContract, grant: Grant) {
-  if (p.nativeWorkingTree !== undefined && (p.nativeWorkingTree !== true || !p.projectFiles)) throw new Error('invalid_native_project_working_tree');
+  if (p.nativeWorkingTree !== undefined && (p.nativeWorkingTree !== true || p.materialView)) throw new Error('invalid_native_project_working_tree');
   if(p.expectedImage!==undefined&&(typeof p.expectedImage!=='string'||!/^sha256:[a-f0-9]{64}$/.test(p.expectedImage)))throw new Error('invalid_project_test_image');
   if(p.materialView!==undefined&&p.materialView!=='selected_files')throw new Error('invalid_project_material_view');
   const c = p?.sourceCandidate;

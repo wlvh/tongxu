@@ -357,7 +357,7 @@ export class FormalReviews{
     if(request.nativePeerWorkspace!==undefined&&(request.nativePeerWorkspace!==true||!request.workflowReview||
        (request.peerMode?!request.nativePrimaryWorkspace||request.aiSelections?.verifier_impact?.tool!=='codex':!agy&&request.aiSelections?.verifier_impact?.tool!=='kimi')))
       throw new Error('formal_peer_selection_invalid');
-    if(request.nativePrimaryWorkspace!==undefined&&(!request.nativePrimaryWorkspace||!request.workflowReview||request.project?.projectFiles!==true||
+    if(request.nativePrimaryWorkspace!==undefined&&(!request.nativePrimaryWorkspace||!request.workflowReview||request.project?.materialView||
        request.project?.nativeWorkingTree!==true||!exactKeys(request.nativePrimaryWorkspace,request.nativePrimaryWorkspace.restriction===undefined?[]:['restriction'])||
        request.nativePrimaryWorkspace.restriction!==undefined&&!['read-only','workspace-write'].includes(request.nativePrimaryWorkspace.restriction)))
       throw new Error('formal_primary_native_workspace_required');

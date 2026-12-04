@@ -3189,6 +3189,38 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
+for(const scope of ['project','files'] as const)test('formal primary gets its native checkout with review authority alone, scope='+scope,async t=>{
+ const {f,peer}=await dualPrograms(t,'pass',unusedDockerFixture);
+ const receive=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['background'],
+   targets:[f.live.candidate.target],actions:['receive'],paths:[],resourceRefs:[],
+   expiresAt:new Date(Date.now()+3600000).toISOString()});
+ const catalog=JSON.parse(await readFile(f.catalog,'utf8')),entry=catalog.entries[0];
+ if(scope==='project')entry.repair.allowedPaths=[];
+ entry.authorization={receive:receive.sha,implement:receive.sha,test:receive.sha};
+ const config=JSON.parse(await readFile(entry.config.path,'utf8'));
+ config.executionKind='native_capture';
+ const executor=canonical(config);
+ await writeFile(entry.config.path,executor);
+ entry.config.sha256=hash(executor);
+ const bytes=canonical(catalog);
+ await writeFile(f.catalog,bytes);
+ const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:f.live.candidate.repository}},roles:{
+   verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,
+     settingsRevision:0,role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
+ }};
+ f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,async()=>f.live,undefined,undefined,()=>snapshot);
+ const prepared=await f.controls.prepare(f.entry.id,'review-authority-alone');
+ const request=f.q.formalReviews().state(prepared.operation).request;
+ assert.deepEqual(request.nativePrimaryWorkspace,{});
+ assert.equal(request.project.projectFiles,scope==='project'?true:undefined);
+ const host=new QueueFormalRoundHost(f.q,prepared.operation,request,async()=>{},()=>{});
+ const path=await host.nativeReviewWorkspace();
+ assert.notEqual(path,f.entry.objects);
+ assert.equal(await git(path,['rev-parse','HEAD']),f.live.candidate.H);
+ assert.equal((await host.fixAvailable()).available,false);
+ assert.equal((await f.calls()).length,0);
+});
+
 for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final','refusal','expired-after-initial','unsent-peer'])test(
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
  mode==='no-final'?'Antigravity with no final report closes without another input':
