@@ -1,4 +1,7 @@
 import {join} from 'node:path';
+import {mkdir} from 'node:fs/promises';
+import {agyClosedSession} from './agy-permissions.js';
+import {writeFixed} from './project-work-runtime.js';
 import {continueReviewPages,FormalMaterialPageBudgetExceeded,isReviewPageRequest,reviewPageProtocol} from './formal-review-material.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
@@ -93,7 +96,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     try{return lstatSync(join(laneDirectory(lane),file)).size;}
     catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return 0;throw error;}
   };
-  const captureFits=(lane:'correctness'|'impact',growth:Record<string,number>,replies:number)=>{
+  const captureFits=(lane:'correctness'|'impact',growth:Record<string,number>,replies:number,attachmentBytes=0)=>{
     const projected=(file:string)=>size(lane,file)+(growth[file]??0);
     const files=lane==='correctness'||contingency?codexFiles(lane):impactFiles();
     const sizes=files.map(projected);
@@ -103,10 +106,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     // 511 UTF-16 code units. Account for JSON escaping as well as exit receipts.
     const peerClose=kimi?Buffer.byteLength(JSON.stringify({jsonrpc:'2.0',id:Number.MAX_SAFE_INTEGER,method:'session/close',
       params:{sessionId:kimi.session.sessionId}}))+1:0;
-    return sizes.every(bytes=>bytes<=nativeCaptureFileLimit)&&
+    return attachmentBytes<=nativeCaptureFileLimit&&sizes.every(bytes=>bytes<=nativeCaptureFileLimit)&&
       (lane==='impact'?projected('stdin.ndjson'):size('impact','stdin.ndjson'))+peerClose<=nativeCaptureFileLimit&&
       projected('stdout.ndjson')+projected('stderr.txt')+replies<=nativeCaptureFileLimit&&
-      sizes.reduce((total,bytes)=>total+bytes,replies)<=nativeTurnCaptureLimit&&
+      sizes.reduce((total,bytes)=>total+bytes,replies+attachmentBytes)<=nativeTurnCaptureLimit&&
       localStreams.reduce((total,file)=>total+projected(file),replies+closureMetadataHeadroom+peerClose)+
         otherStreams.reduce((total,file)=>total+size(other,file),0)<=dualClosureLimit;
   };
@@ -168,7 +171,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   };
   const captureImpact=async(name:string,input:string,parse:(value:unknown)=>unknown,reserveInput?:string)=>{
     const system=impactSystem;
-    const envelope=(text:string)=>{
+    const evidencePath=join(host.directory,key(name).replace('/','-'),'agy-review-input.json');
+    const fileText=(text:string)=>host.request.agyLocalEvidence?JSON.stringify(JSON.parse(text),null,2)+'\n':undefined;
+    const originalInput=fileText(input);
+    const envelope=(text:string,original:string|undefined)=>{
       if(!nativePeer)return text;
       if(contingency)return nativeProjectInput(system,text);
       const taskAndEvidence=JSON.parse(text);
@@ -179,15 +185,22 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         ...(taskAndEvidence.batch?{batchSha256:taskAndEvidence.batch.sha256}:{reviewedInputSha256:material.sha256}),
         schema:taskAndEvidence.responseShape
       }:undefined;
+      const evidence=original!==undefined?{
+        phase:taskAndEvidence.phase??name,
+        instructions:'Use the originalInput file as the source for this review. Use the native tools to read its relevant sections and inspect the assigned Git checkout. Its task, source evidence and reports are the complete supplied material for this turn. Record any section you cannot verify as a coverage gap. Keep other local records outside this review.',
+        originalInput:{path:evidencePath,sha256:hash(original),bytes:Buffer.byteLength(original)}
+      }:taskAndEvidence;
       return canonical({
         ...(response?{expectedResponse:response}:{}),
         rolePolicy:{source:'adopted_workflow',text:system},
-        taskAndEvidence,
+        taskAndEvidence:evidence,
         authorization:{source:config.scopeSource,action:'Formal review of the exact candidate in the assigned independent checkout'},
         workspace:peerWorkspace
       });
     };
-    const wireInput=envelope(input);
+    const wireInput=envelope(input,originalInput);
+    const reservedOriginal=reserveInput===undefined?undefined:fileText(reserveInput);
+    const attachmentBytes=Math.max(Buffer.byteLength(originalInput??''),Buffer.byteLength(reservedOriginal??''));
     const old=await host.original(key(name),wireInput,system);
     if(old){
       if(contingency){lastCodexPeer=old.report;return {report:parse(old.report),sessionId:old.sessionId as string};}
@@ -223,7 +236,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       if(!first||first.sessionId===codexPeer.sessionId||first.threadId===codexPeer.executionBinding.threadId)
         throw new Error('formal_peer_session_not_distinct');
       attemptedStage=key(name);
-      const raw=await codexPeer.turn(input,candidate,JSON.parse(input).responseShape??formalReviewSchema,{reserveInput:reserveInput===undefined?undefined:envelope(reserveInput),
+      const raw=await codexPeer.turn(input,candidate,JSON.parse(input).responseShape??formalReviewSchema,{reserveInput:reserveInput===undefined?undefined:envelope(reserveInput,undefined),
         accept:growth=>captureFits('impact',growth,replyHeadroom*(reserveInput===undefined?1:2))});
       const report=parse(raw);
       lastCodexPeer=raw;completedStage=key(name);
@@ -251,15 +264,20 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     }
     const peer=kimi;
     attemptedStage=key(name);
+    if(!captureFits('impact',{},0,attachmentBytes))throw new FormalCaptureBudgetExceeded();
+    if(originalInput!==undefined){
+      await mkdir(stage.directory,{recursive:true,mode:0o700});
+      await writeFixed(evidencePath,originalInput,nativeCaptureFileLimit);
+    }
     input=wireInput;
     const {final,requestId}=await peer.prompt(input,config.timeoutMs,growth=>{
       if(reserveInput!==undefined){
         const exchange={jsonrpc:'2.0',id:Number.MAX_SAFE_INTEGER,method:'session/prompt',
-          params:{sessionId:peer.session.sessionId,prompt:[{type:'text',text:envelope(reserveInput)}]}};
+          params:{sessionId:peer.session.sessionId,prompt:[{type:'text',text:envelope(reserveInput,reservedOriginal)}]}};
         growth['stdin.ndjson']=growth['stdin.ndjson']!+Buffer.byteLength(JSON.stringify(exchange))+1;
         growth['prompt-boundaries.ndjson']=growth['prompt-boundaries.ndjson']!+512;
       }
-      if(!captureFits('impact',growth,replyHeadroom*(reserveInput===undefined?1:2)))throw new FormalCaptureBudgetExceeded();
+      if(!captureFits('impact',growth,replyHeadroom*(reserveInput===undefined?1:2),attachmentBytes))throw new FormalCaptureBudgetExceeded();
     },()=>host.refresh(stage),effect=>host.submit(stage,effect),nativePeer?()=>host.effect(stage,()=>{}):undefined);
     if(nativePeer&&(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
        await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all'])))
@@ -284,6 +302,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       originals[file]=original;
     }
     kimi.assertCanForward();
+    if(originalInput!==undefined){
+      const evidence=await regular(evidencePath,nativeCaptureFileLimit);
+      if(bytes+evidence.length>nativeTurnCaptureLimit)throw new FormalCaptureRetentionExceeded();
+      originals['agy-review-input.json']=evidence;
+    }
     await retainKimiDataConfig(kimi.directory,kimi.profile,originals);
     verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer,agy);
     const native={company:agy?'Google':'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true,
@@ -317,7 +340,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       exit=JSON.parse(parts['exit.json']!.toString());
     if(nativePeer&&!ownedProcessGroupEnded(process.pid))
       throw new Error('formal_native_peer_process_group_active_or_unknown');
-    if(exit.code!==0||exit.signal!==null||status.status!=='complete'||status.failure!==null||process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||
+    const shutdown=agy&&exit.code===null&&['SIGTERM','SIGKILL'].includes(exit.signal)&&
+      agyClosedSession(frames(parts['stdin.ndjson']!),frames(parts['stdout.ndjson']!),peerFinal.sessionId);
+    if((!shutdown&&(exit.code!==0||exit.signal!==null))||status.status!=='complete'||status.failure!==null||process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||
        captureFiles.slice(0,3).some(name=>hash(parts[name]!)!==status.files?.[name]))
       throw new Error('formal_original_impact_capture_unbound');
     checkAcpSessionEvents(frames(parts['stdout.ndjson']!),peerFinal.sessionId,nativePeer,agy);

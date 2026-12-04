@@ -202,7 +202,7 @@ const rpcFrames=(wire:string)=>wire.trimEnd().split('\n').map(line=>JSON.parse(l
 /** A non-JSON reply can be terminal without being a judgment. Recheck the
  * same transport, seat and input required for a structured Google result. */
 export function readClosedAgyFormatFailure(request:PeerRequest,stage:FormalStage,expected?:Lane){
-  const files=readClosedCapture(stage.directory,agyOriginalFiles,expected?.files,'agy-closed');
+  const files=readClosedCapture(stage.directory,request.agyLocalEvidence?[...agyOriginalFiles,'agy-review-input.json']:agyOriginalFiles,expected?.files,'agy-closed');
   const originals=Object.fromEntries(Object.entries(files).map(([name,ref])=>{
     if(ref.bytes>16*1024*1024)throw interruptedUnverified();
     const bytes=readFileSync(join(stage.directory,name));
@@ -219,7 +219,7 @@ export function readClosedAgyFormatFailure(request:PeerRequest,stage:FormalStage
      prompt.length!==1||boundaries.length!==1||!Number.isSafeInteger(boundary.stdoutEvents)||
      boundary.stdoutEvents<0||terminal?.id!==prompt[0]?.id||terminal?.method)
     throw interruptedUnverified();
-  const final=parseAcpPrompt(received.slice(boundary.stdoutEvents,-1),session.sessionId,terminal.result,selected,true,true);
+  const final=parseAcpPrompt(received.slice(boundary.stdoutEvents,-1),session.sessionId,terminal.result,selected,true,true,true);
   const native={company:'Google',tool:'agy',sessionId:session.sessionId,requestId:prompt[0].id,
     model:selected.model,effort:selected.effort,promptBoundaryVerified:true,
     billingRoute:'google_ai_subscription',subscriptionTier:personalAntigravityTier(session)};
@@ -229,7 +229,7 @@ export function readClosedAgyFormatFailure(request:PeerRequest,stage:FormalStage
     if(!(error instanceof SyntaxError))throw error;
     const lane:Lane={role:'verifier_impact',sessionId:session.sessionId,inputs:[stage.inputSha256],files};
     if(expected&&canonical(expected)!==canonical(lane))throw interruptedUnverified();
-    return {lane,final};
+    return {lane,final,reason:final.trim()?'formal_agy_response_format_invalid' as const:'formal_agy_response_missing' as const};
   }
   throw interruptedUnverified();
 }
@@ -398,7 +398,7 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       const unresolvedLane=gap.unretainedStage===`round-${gap.round}/${name}-initial`;
       const agyInterrupted=unresolvedLane&&gap.reason==='formal_agy_permission_interrupted';
-      const agyInvalid=unresolvedLane&&gap.reason==='formal_agy_response_format_invalid';
+      const agyInvalid=unresolvedLane&&['formal_agy_response_format_invalid','formal_agy_response_missing'].includes(gap.reason);
       readClosedCapture(original,Object.keys(lane.files),lane.files,
         agyInterrupted&&lane.files['capture-failure.json']?'old-agy-permission':agyInterrupted||agyInvalid?'agy-closed':'complete');
       if(gap.interruptedReadback&&unresolvedLane){

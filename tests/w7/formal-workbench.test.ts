@@ -3145,10 +3145,11 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','non-json'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final'])test(
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
+ mode==='no-final'?'Antigravity with no final report closes without another input':
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
- const permission=mode==='non-json'?null:mode;
+ const permission=mode==='non-json'||mode==='no-final'?null:mode;
  const {f,peer}=await dualPrograms(t,'pass');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
@@ -3167,11 +3168,13 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json'])tes
  let peerCode=original.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
    .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
    .replace('result={sessionId:session,configOptions:options()', 'result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()')
-   .replace(marker,"context=JSON.parse(input),envelope=context.taskAndEvidence")
+   .replace(marker,"context=JSON.parse(input),envelope=JSON.parse(fs.readFileSync(context.taskAndEvidence.originalInput.path,'utf8'))")
    .replace("if(m.method==='session/prompt'){","if(m.method==='session/prompt'){if(!fs.existsSync('.git')||!fs.existsSync('AGENTS.md'))throw Error('fixture_checkout_missing');");
  const rejectedReport='# 原始审查稿\n\n需要返工。';
  if(mode==='non-json')peerCode=peerCode.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(rejectedReport)+'));')+
    '\nsetInterval(()=>{},1000);';
+ if(mode==='no-final')peerCode=peerCode.replace('emit(chunk(outputText));','{}');
+ if(mode===null)peerCode+='\nsetInterval(()=>{},1000);';
  if(permission)peerCode=peerCode
    .replace("let session=","let waiting;let session=")
    .replace("if(!m.method)return;","if(!m.method){if(waiting&&m.id===waiting.permissionId&&m.result?.outcome?.optionId==='allow'){emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;}return;}")
@@ -3213,10 +3216,10 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json'])tes
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
- if(mode==='non-json'){
-  const reason='formal_agy_response_format_invalid';
+ if(mode==='non-json'||mode==='no-final'){
+  const reason=mode==='non-json'?'formal_agy_response_format_invalid':'formal_agy_response_missing';
   assert.equal(report.phase,'waiting');
-  assert.equal(report.detail?.reason,reason);
+  assert.equal(report.detail?.reason,mode==='non-json'?reason:'external_cli_final_missing');
   assert.equal(report.canCheckInterruptedReview,true);
   assert.equal(report.holdsTarget,true);
   assert.equal((await peer.calls()).length,1);
@@ -3225,7 +3228,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json'])tes
   assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
   assert.equal(closed.result.reason,reason);
   assert.equal(closed.holdsTarget,false);
-  assert.equal(closed.fullStages.at(-1)?.rejectedAgyReport,rejectedReport);
+  assert.equal(closed.fullStages.at(-1)?.rejectedAgyReport,mode==='non-json'?rejectedReport:undefined);
   assert.equal(closed.fullStages.at(-1)?.result,null);
   assert.equal((await peer.calls()).length,1);
   const stored=f.q.formalReviews().state(prepared.operation);
@@ -3249,14 +3252,20 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json'])tes
  const wireText=prompts[0].params.prompt[0].text,wireInput=JSON.parse(wireText);
  assert.equal(wireInput.expectedResponse.candidateH,stateForAgy.request.candidate.H);
  assert.equal(wireInput.expectedResponse.reviewedInputSha256,stateForAgy.request.material.sha256);
- assert.deepEqual(wireInput.expectedResponse.schema,wireInput.taskAndEvidence.responseShape);
+ const materialBytes=await readFile(wireInput.taskAndEvidence.originalInput.path);
+ const materialInput=JSON.parse(materialBytes.toString());
+ assert.equal(wireInput.taskAndEvidence.originalInput.sha256,hash(materialBytes));
+ assert.equal(wireInput.taskAndEvidence.originalInput.bytes,materialBytes.length);
+ assert.deepEqual(wireInput.expectedResponse.schema,materialInput.responseShape);
+ assert.equal(materialInput.material.sha256,stateForAgy.request.material.sha256);
  assert.ok(wireText.indexOf('"expectedResponse"')<wireText.indexOf('"taskAndEvidence"'));
  const checkout=wireInput.workspace;
  const {B,H}=stateForAgy.request.candidate;
  assert.equal(await git(checkout,['cat-file','-t',B]),'commit');
  assert.equal(await git(checkout,['merge-base',B,H]),await git(f.entry.objects,['merge-base',B,H]));
  assert.equal(await git(checkout,['rev-list','--count',B+'..'+H]),await git(f.entry.objects,['rev-list','--count',B+'..'+H]));
- assert.ok(prompts[1].params.prompt[0].text.includes(originalReport.report));
+ const exchange=JSON.parse(prompts[1].params.prompt[0].text).taskAndEvidence.originalInput;
+ assert.ok((await readFile(exchange.path,'utf8')).includes(originalReport.report));
  assert.notEqual(impact[0].sessionId,report.stages[0].sessionId);
  const state=f.q.formalReviews().state(prepared.operation);
  assert.deepEqual(f.q.formalDeliveryReview(f.item,state.packet,'fixture')!.reports.reviews.map(review=>review.company),['OpenAI','Google']);

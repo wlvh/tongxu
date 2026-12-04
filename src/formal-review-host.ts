@@ -34,7 +34,7 @@ import {closedFormalCodexPeer,formalPeerIsAgy,formalPeerNative,formalPeerSummary
 type Row=Record<string,any>;
 // An explicit null combination marks a verified direct work delivery. Older
 // work-associated requests omit it and must recover their original binding.
-export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:string;item:string;round:number;previousOperation:string|null;candidate:FormalStage['candidate'];executionKind:'fixture'|'native_capture';workSha256:string;directory:string;material:FormalRoundHost['material'];config:FormalRoundHost['config'];configRef:{path:string;sha256:string};prompts:{prompts:FormalRoundHost['systems'];promptAssemblies:Row};project:ProjectRequest;authorization:{receive:string;implement:string;test:string};budgets:Array<{phase:'analysis'|'fix'|'candidate';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;aiSelections:Row;peerMode?:FormalPeerMode;nativePeerWorkspace?:true;agyResponseHeader?:true;nativePrimaryWorkspace?:{restriction?:'read-only'|'workspace-write'};effectiveSystems?:FormalPeerSystems;pageQueue?:ReviewPageQueue;workflowReview?:DualReviewPrompts;workbenchProject?:{account:number;repository:number;fullName:string};projectWork?:FormalProjectWork;projectCombination?:FormalCombinationBinding|null;supplementVerification?:Row;projectWorkTest?:FormalWorkTest;projectWorkVerification?:FormalWorkVerification;historicalWorkRevalidation?:true;historicalWorkTestSource?:string};
+export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:string;item:string;round:number;previousOperation:string|null;candidate:FormalStage['candidate'];executionKind:'fixture'|'native_capture';workSha256:string;directory:string;material:FormalRoundHost['material'];config:FormalRoundHost['config'];configRef:{path:string;sha256:string};prompts:{prompts:FormalRoundHost['systems'];promptAssemblies:Row};project:ProjectRequest;authorization:{receive:string;implement:string;test:string};budgets:Array<{phase:'analysis'|'fix'|'candidate';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;aiSelections:Row;peerMode?:FormalPeerMode;nativePeerWorkspace?:true;agyResponseHeader?:true;agyLocalEvidence?:true;nativePrimaryWorkspace?:{restriction?:'read-only'|'workspace-write'};effectiveSystems?:FormalPeerSystems;pageQueue?:ReviewPageQueue;workflowReview?:DualReviewPrompts;workbenchProject?:{account:number;repository:number;fullName:string};projectWork?:FormalProjectWork;projectCombination?:FormalCombinationBinding|null;supplementVerification?:Row;projectWorkTest?:FormalWorkTest;projectWorkVerification?:FormalWorkVerification;historicalWorkRevalidation?:true;historicalWorkTestSource?:string};
 
 /** A host for one original operation. Every native turn, registered test and
  * atomic write passes the same authority/claim/source/stop consumers. */
@@ -318,7 +318,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(peer&&!prior?.returned)throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
   const gap=state.canCheckInvalidAgy?
-   {reason:'formal_agy_response_format_invalid' as const,lane:readClosedAgyFormatFailure(this.request,original.stage).lane}:
+   readClosedAgyFormatFailure(this.request,original.stage):
    state.canCheckRefusedReview?
    {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable)}:
    peer&&formalPeerIsAgy(this.request)?

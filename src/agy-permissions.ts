@@ -42,3 +42,10 @@ export function agyPermissionTranscript(sent:any[],received:any[],sessionId:stri
 export function verifyAgyPermissionReplies(sent:any[],received:any[],sessionId:string){
   if(agyPermissionTranscript(sent,received,sessionId).unanswered.length)throw new Error('agy_native_permission_binding_changed');
 }
+
+export function agyClosedSession(sent:any[],received:any[],sessionId:string){
+ const close=sent.at(-1);
+ return close?.method==='session/close'&&Number.isSafeInteger(close.id)&&
+  canonical(close.params)===canonical({sessionId})&&
+  canonical(received.at(-1))===canonical({jsonrpc:'2.0',id:close.id,result:{}});
+}

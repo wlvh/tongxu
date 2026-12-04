@@ -19,6 +19,7 @@ import type {ResourceRecords,ResourceOutcome} from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {dualFormalBatch,sameFormalCandidate,validateFormalCandidate,validateFormalReview,validateFormalVerification,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
+import {agyClosedSession} from './agy-permissions.js';
 import {proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyFormatFailure,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {formalPeerClosureKey,formalPeerCompany,formalPeerIsAgy,formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,verifyFormalAgyPeer,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
@@ -66,7 +67,7 @@ export type FormalStage={key:string;role:'reviewer'|'verifier_fact'|'verifier_im
 export type FormalCaptureGap={
   round:number;
   peerMode?:FormalPeerMode;
-  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_original_native_input_unsent'|'formal_agy_permission_interrupted'|'formal_agy_response_format_invalid'|'native_model_cyber_policy_refused';
+  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_original_native_input_unsent'|'formal_agy_permission_interrupted'|'formal_agy_response_format_invalid'|'formal_agy_response_missing'|'native_model_cyber_policy_refused';
   unsentStage?:string;
   unretainedStage?:string;
   failedPeerPrompt?:number;
@@ -347,6 +348,8 @@ export class FormalReviews{
   register(id:string,item:string,request:Row,expectedPacket?:number,explicit=false,checkHistoricalTest?: (old:Row)=>boolean,assertWork?:()=>void){return this.transaction(()=>{
     this.mode();if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)||request.kind!=='tongxu-formal-pr-review'||request.item!==item||!isAuthorityDigest(request.workSha256))throw new Error('formal_request_invalid');
     const agy=formalPeerIsAgy(request);
+    if(request.agyLocalEvidence!==undefined&&(request.agyLocalEvidence!==true||!agy||request.agyResponseHeader!==true))
+      throw new Error('formal_peer_selection_invalid');
     if(request.agyResponseHeader!==undefined&&(request.agyResponseHeader!==true||!agy))
       throw new Error('formal_peer_selection_invalid');
     if(agy&&(!request.nativePeerWorkspace||!request.workflowReview||selectFormalPeerMode(request.aiSelections.verifier_impact)!==undefined))
@@ -799,7 +802,11 @@ export class FormalReviews{
            !exactKeys(lane.files,[...streams,'exit.json','capture-status.json',...(seat==='moonshot'||seat==='google'?['prompt-boundaries.ndjson']:[])]))return false;
         for(const digest of Object.values(lane.files)){if(!isAuthorityDigest(digest))return false;this.bytes(digest);}
         const exit=JSON.parse(this.bytes(lane.files['exit.json']).toString()),capture=JSON.parse(this.bytes(lane.files['capture-status.json']).toString());
-        if(exit.code!==0||exit.signal!==null||capture.status!=='complete'||capture.failure!==null||streams.some(name=>capture.files?.[name]!==lane.files[name]))return false;
+        const frames=(name:string)=>this.bytes(lane.files[name]).toString().trimEnd().split('\n').map(line=>JSON.parse(line));
+        const shutdown=seat==='google'&&exit.code===null&&['SIGTERM','SIGKILL'].includes(exit.signal)&&
+          agyClosedSession(frames('stdin.ndjson'),frames('stdout.ndjson'),lane.sessionId);
+        if((!shutdown&&(exit.code!==0||exit.signal!==null))||capture.status!=='complete'||capture.failure!==null||
+           streams.some(name=>capture.files?.[name]!==lane.files[name]))return false;
         for(const name of streams.slice(0,2)){
           const previous=this.bytes(stage.proof.originals[name].sha256),closed=this.bytes(lane.files[name]);
           if(!closed.subarray(0,previous.length).equals(previous))return false;
@@ -1002,7 +1009,7 @@ export class FormalReviews{
     const formatError=last?.detail?.reason;
     const canCheckInvalidAgy=holdsTarget&&!stored&&!captureGap&&last?.phase==='waiting'&&nativePeer&&
       formalPeerIsAgy(f.request)&&typeof formatError==='string'&&
-      (formatError==='formal_agy_response_format_invalid'||/^(Unexpected token |Unexpected end of JSON input)/.test(formatError))&&
+      (['formal_agy_response_format_invalid','formal_agy_response_missing','external_cli_final_missing'].includes(formatError)||/^(Unexpected token |Unexpected end of JSON input)/.test(formatError))&&
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
     const unresolved=primaryOnly?initial:nativePeer&&(!!f.request.peerMode||interruptedAgyPermission)?peer:null;
     const canCheckOriginalReview=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
@@ -1124,7 +1131,7 @@ export class FormalReviews{
     const nativeUnsent=gap.reason==='formal_original_native_input_unsent';
     if(canonical(unmatched)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
        gap.unretainedStage&&!['formal_review_capture_retention_limit','native_provider_subscription_quota_exhausted',
-         'formal_original_native_turn_interrupted','formal_agy_permission_interrupted','formal_agy_response_format_invalid','native_model_cyber_policy_refused'].includes(gap.reason)||
+         'formal_original_native_turn_interrupted','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused'].includes(gap.reason)||
        gap.unsentStage&&((gap.reason!=='formal_review_capture_budget'&&!nativeUnsent)||!stages.some(s=>s.stage.key===gap.unsentStage&&!s.dispatched)))
       throw new Error('formal_capture_gap_unbound');
     if(nativeUnsent){
@@ -1156,7 +1163,7 @@ export class FormalReviews{
         throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
     }else if(gap.interruptedReadback)throw new Error('formal_capture_gap_unbound');
-    if(gap.reason==='formal_agy_response_format_invalid'){
+    if(gap.reason==='formal_agy_response_format_invalid'||gap.reason==='formal_agy_response_missing'){
       const stage=stages.find(s=>s.stage.key===gap.unretainedStage)?.stage;
       const lane=gap.lanes[1];
       if(!state.canCheckInvalidAgy||!stage||stage.key!==prefix+'impact-initial'||!lane||
@@ -1164,7 +1171,7 @@ export class FormalReviews{
       const first=stages.find(s=>s.stage.key===prefix+'correctness-initial');
       if(!first?.returned||canonical(retainReturnedReviewLane(first.stage,first.returned.proof as Parameters<typeof retainReturnedReviewLane>[1]))!==canonical(gap.lanes[0]))
         throw new Error('formal_capture_gap_unbound');
-      readClosedAgyFormatFailure(f.request,stage,lane);
+      if(readClosedAgyFormatFailure(f.request,stage,lane).reason!==gap.reason)throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
     }
     for(const role of ['reviewer','verifier_impact'] as const){
@@ -1232,10 +1239,10 @@ export class FormalReviews{
     }
   }const old=f.events.find(e=>e.kind==='formal_review_terminal');if(old){if(canonical(old.data.result)!==canonical(result))throw new Error('formal_terminal_is_fixed');return this.state(id);}const gap=f.events.find(e=>e.kind==='formal_review_capture_gap')?.data as FormalCaptureGap|undefined;
     if(gap&&(result.status!=='needs_evidence'||result.reason!==gap.reason||canonical(result.captureGap)!==canonical(gap)))throw new Error('formal_capture_gap_unbound');
-    if(gap?.reason==='formal_agy_response_format_invalid'){
+    if(gap?.reason==='formal_agy_response_format_invalid'||gap?.reason==='formal_agy_response_missing'){
       const lane=gap.lanes[1];
       if(!lane||!gap.unretainedStage)throw new Error('formal_capture_gap_unbound');
-      readClosedAgyFormatFailure(f.request,this.stage(id,gap.unretainedStage).stage,lane);
+      if(readClosedAgyFormatFailure(f.request,this.stage(id,gap.unretainedStage).stage,lane).reason!==gap.reason)throw new Error('formal_capture_gap_unbound');
     }
     if(f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key!==gap?.unretainedStage&&!f.events.some(r=>r.kind==='formal_review_stage_returned'&&r.data.key===e.data.key)))throw new Error('formal_original_stage_unknown');
     if(!(checked??this.state(id)).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');

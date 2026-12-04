@@ -361,12 +361,12 @@ export function kimiOriginalProviderFailure(raw:Buffer,input:string){
 export function checkAcpSessionEvents(events:any[],sessionId:string,nativeProject=false,agy=false){
   for(const event of events){if(!event.method||agy&&agyCommandPermission(event,sessionId))continue;if(event.method!=='session/update')throw Error('external_cli_unexpected_event');if(event.params?.sessionId!==sessionId)throw Error('external_cli_wrong_session');if(!nativeProject&&['tool_call','tool_call_update','plan'].includes(event.params?.update?.sessionUpdate))throw Error('external_cli_tool_boundary_failed');}
 }
-export function parseAcpPrompt(events:any[],sessionId:string,result:any,choice?:AIModelChoice,nativeProject=false,agy=false){
+export function parseAcpPrompt(events:any[],sessionId:string,result:any,choice?:AIModelChoice,nativeProject=false,agy=false,allowEmpty=false){
   if(nativeProject&&result?.stopReason==='refusal')throw Error('native_model_refused');
   if(result?.stopReason!=='end_turn')throw Error('external_cli_incomplete_result');let text='';
   checkAcpSessionEvents(events,sessionId,nativeProject,agy);
   for(const event of events){if(!event.method)continue;const u=event.params?.update;if(u?.sessionUpdate==='config_option_update'&&choice){const model=acpOptions(u.configOptions,'model'),effort=acpOptions(u.configOptions,'thought_level');if(model&&model.currentValue!==choice.model||effort&&choice.effort!==null&&effort.currentValue!==choice.effort)throw Error('ai_selected_model_not_applied');}if(u?.sessionUpdate==='agent_message_chunk'){if(u.content?.type!=='text'||typeof u.content.text!=='string')throw Error('external_cli_nontext_result');text+=u.content.text;}}
-  if(!text.trim()||Buffer.byteLength(text)>1024*1024)throw Error('external_cli_final_missing');return text;
+  if(!allowEmpty&&!text.trim()||Buffer.byteLength(text)>1024*1024)throw Error('external_cli_final_missing');return text;
 }
 export async function readNativeAcpTurn(directory:string,workspace:string,tool:AdditionalProgram,executable:string,choice:AIModelChoice){
   await checkCapture(directory);

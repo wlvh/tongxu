@@ -8,14 +8,14 @@ import {hash} from './snapshot.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,processState,regular} from './repair-workspace.js';
 import {codexTurnCaptureFiles,nativeCaptureFileLimit,nativeProjectTurnCaptureFiles,nativeTurnCaptureLimit,readRepairSession} from './repair-native.js';
 import {acpOptions,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier} from './additional-cli.js';
-import {verifyAgyPermissionReplies} from './agy-permissions.js';
+import {agyClosedSession,verifyAgyPermissionReplies} from './agy-permissions.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {codexSubscriptionProvider} from './live-codex.js';
 import type {FormalStage,FormalReviews} from './formal-review-store.js';
 
 type Row=Record<string,any>;
 export type PeerRequest={peerMode?:FormalPeerMode;aiSelections?:Row;workflowReview?:{impact:{system:string};correctness:{system:string}};
-  effectiveSystems?:FormalPeerSystems;nativePeerWorkspace?:true;nativePrimaryWorkspace?:{restriction?:'read-only'|'workspace-write'}};
+  effectiveSystems?:FormalPeerSystems;nativePeerWorkspace?:true;agyLocalEvidence?:true;nativePrimaryWorkspace?:{restriction?:'read-only'|'workspace-write'}};
 export function selectFormalPeerMode(choice:Row|undefined):FormalPeerMode|undefined{
   if(choice?.tool==='kimi')return undefined;
   if(choice?.tool==='agy'&&choice.role==='formal_peer'&&googleAntigravityModel(choice.model)){
@@ -69,9 +69,13 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const turn=sent.findLast(row=>row.method==='session/prompt');
   const boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===turn?.id);
   const boundary=boundaries[0],text=turn?.params?.prompt?.[0]?.text;
-  const close=closed?sent.at(-1):undefined;
-  if(closed&&(!close||close.method!=='session/close'||canonical(close.params)!==canonical({sessionId:native.sessionId})||
-     canonical(received.at(-1))!==canonical({jsonrpc:'2.0',id:close.id,result:{}})))fail();
+  if(closed&&!agyClosedSession(sent,received,native.sessionId))fail();
+  if(request.agyLocalEvidence){
+    const ref=JSON.parse(text).taskAndEvidence?.originalInput,material=originals['agy-review-input.json'];
+    if(!material||ref?.path!==join(stage.directory,'agy-review-input.json')||ref.bytes!==material.length||ref.sha256!==hash(material))
+      throw new Error('formal_original_impact_capture_unbound');
+    if(JSON.parse(material.toString()).material?.sha256!==stage.materialSha256)fail();
+  }
   if(!formalPeerNative(request,native)||!request.nativePeerWorkspace||launch.cwd!==cwd||launch.command!==selected.executable||
      canonical(launch.args)!==canonical(['acp'])||profile.tool!=='agy'||profile.auth!=='subscription'||canonical(profile.files)!=='{}'||
      !capturedExternalExecutable(identity.externalSelection,selected.executable)||
@@ -101,7 +105,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   if(start!==boundary.stdoutEvents||start>end||closed&&end!==received.length-2||effective.some(row=>{
     const model=acpOptions(row.params.update.configOptions,'model');
     return row.params.sessionId!==native.sessionId||model&&model.currentValue!==selected.model;
-  })||parseAcpPrompt(received.slice(start,end+1),native.sessionId,terminal.result,selected,true,true)!==finalText)fail();
+  })||parseAcpPrompt(received.slice(start,end+1),native.sessionId,terminal.result,selected,true,true,closed)!==finalText)fail();
 }
 export function verifyFormalCodexPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>){
   const system=request.effectiveSystems?.peer;

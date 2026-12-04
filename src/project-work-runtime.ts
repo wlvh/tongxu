@@ -14,8 +14,8 @@ import {selectGhExecutable,assertGhExecutableUnchanged} from './gh-executable.js
 import {fixedGit,type FixedRepository} from './project-work-preparation.js';
 import type {ProjectChatScope} from './project-chat.js';
 const exec=promisify(execFile);
-export async function writeFixed(path:string,bytes:string){
-  if(await exists(path)){if(!(await regular(path,2*1024*1024)).equals(Buffer.from(bytes)))throw new Error('project_work_fixed_input_changed');}
+export async function writeFixed(path:string,bytes:string,maximum=2*1024*1024){
+  if(await exists(path)){if(!(await regular(path,maximum)).equals(Buffer.from(bytes)))throw new Error('project_work_fixed_input_changed');}
   else await writeFile(path,bytes,{flag:'wx',mode:0o600});
 }
 export async function verifyRepositoryPath(scope:ProjectChatScope,path:string){

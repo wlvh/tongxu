@@ -153,11 +153,11 @@ export class FormalReviewControls{
   const nativeCommand=controllerActive&&!s.stopped?this.hosts.get(s.operation)?.dual.kimi?.currentCommandApproval():null;
   const materialStatus=r?.status==='pass'||r?.recordedStatus==='pass'?q?.formalReviews().reviewMaterialStatus(s.operation):undefined;
   const nativeReviewClosed=r?.status==='needs_evidence'&&
-    ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','native_model_cyber_policy_refused'].includes(s.captureGap?.reason);
+    ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused'].includes(s.captureGap?.reason);
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(formalPeerIsAgy(s.request)?{formalPeerCompany:'Google',formalPeerModel:s.request.aiSelections.verifier_impact.model}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
-   ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid'].includes(s.captureGap?.reason)),
+   ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
    canCheckRefusedReview:!controllerActive&&!s.terminal&&(s.canCheckRefusedReview||s.captureGap?.reason==='native_model_cyber_policy_refused'),controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
  private async verifyHistoricalWork(q:QueueStore,s:Row){
   const records=q.formalReviews(),request=s.request as FormalFrozenRequest,source=request.historicalWorkTestSource?records.state(request.historicalWorkTestSource):s;
@@ -1115,7 +1115,7 @@ export class FormalReviewControls{
     }
    }
    const nativePeer=workflowReview&&(agy||config.executionKind!=='fixture'&&
-     (aiSelections?.verifier_impact?.tool==='kimi'||peerMode&&projectFiles))?{nativePeerWorkspace:true as const,...(agy?{agyResponseHeader:true as const}:{})}:{};
+     (aiSelections?.verifier_impact?.tool==='kimi'||peerMode&&projectFiles))?{nativePeerWorkspace:true as const,...(agy?{agyResponseHeader:true as const,agyLocalEvidence:true as const}:{})}:{};
    const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary}));
    const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);
@@ -1143,7 +1143,7 @@ export class FormalReviewControls{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
    const settling=state.canCheckEndedFix||state.canCheckInterruptedReview||state.canCheckRefusedReview||
-     !state.terminal&&['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','native_model_cyber_policy_refused'].includes(state.captureGap?.reason);
+     !state.terminal&&['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused'].includes(state.captureGap?.reason);
    if((state.terminal||state.stopped||state.detail?.reason==='native_model_cyber_policy_refused')&&!settling)return this.public(state,q);
    if(!settling)admit?.(state.request);
   }finally{q.close();}
@@ -1379,8 +1379,10 @@ export class FormalReviewControls{
   }catch(error){
    const records=q.formalReviews(),state=records.state(operation),reason=error instanceof Error?error.message:'formal_execution_unknown';
    const refused=state.canCheckRefusedReview||state.captureGap?.reason==='native_model_cyber_policy_refused';
-   const invalid=state.canCheckInvalidAgy||state.captureGap?.reason==='formal_agy_response_format_invalid';
-   const displayed=refused?'native_model_cyber_policy_refused':invalid?'formal_agy_response_format_invalid':reason;
+   const invalid=state.canCheckInvalidAgy||['formal_agy_response_format_invalid','formal_agy_response_missing'].includes(state.captureGap?.reason);
+   const missing=['external_cli_final_missing','formal_agy_response_missing'].includes(state.detail?.reason)||
+     state.captureGap?.reason==='formal_agy_response_missing';
+   const displayed=refused?'native_model_cyber_policy_refused':invalid?(missing?'formal_agy_response_missing':'formal_agy_response_format_invalid'):reason;
    records.progress(operation,'waiting',{reason:displayed,
     ...(displayed!==reason?{closeoutReason:reason}:{}),
     originalExecutionRetained:true,...(state.request.peerMode?{formalPeer:formalPeerSummary(state.request)}:{})});
