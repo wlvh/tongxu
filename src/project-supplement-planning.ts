@@ -131,7 +131,8 @@ function reviewedMaterial(source:SupplementPlanningSource,revision:Requirement,e
 };
 async function readRequirementReview(directory:string,reviewed:Omit<ReviewedVersion,'review'>){
   const review=await readProjectIssueReview(directory,reviewed.material);
-  if(review?.state!=='returned')return {state:review?.state??(await exists(directory)?'pending_or_unknown' as const:'ready_to_retry' as const)};
+  if(review?.state!=='returned')return {state:review?.state??(await exists(directory)?'pending_or_unknown' as const:'ready_to_retry' as const),
+    ...(review?.reason?{reason:review.reason}:{})};
   return {state:'returned' as const,...reviewed,review};
 }
 const requirement=(proposal:{goal:string;acceptance:string[];validation:WorkValidation}):Requirement=>
@@ -271,6 +272,7 @@ const reviewStatus=(result:ReviewedVersion)=>({state:'returned' as const,approve
   openai:result.review.correctness.exchanged,moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind,
   ...(result.review.minimality.company?{impactCompany:result.review.minimality.company}:{}),
   reviewSha256:reviewSha256(result),candidateH:result.material.head,canRevise:canRevise(result),
+  ...(result.review.originalInputTruncation?{originalInputTruncation:true as const}:{}),
   ...(result.review.unresolvedFindings?{unresolvedFindings:result.review.unresolvedFindings,reason:result.review.reason}:{})});
 function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlanning>>>,selected?:SupplementVerification,
   recheck?:SupplementEnvironmentReview){
@@ -279,7 +281,7 @@ function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlann
   const requiresSharedEnvironment=result.state==='returned'&&result.review.approved&&versions.source.context?.kind==='shared'&&!result.verification?.imageId;
   const requiresMemberReview=result.state==='returned'&&result.review.approved&&recheck?.kind==='member'&&
     versions.source.context?.kind==='member'&&canonical(versions.source.context.decision)===canonical(recheck.previousDecision);
-  return {...(result.state==='returned'?reviewStatus(result):{state:result.state}),version,
+  return {...(result.state==='returned'?reviewStatus(result):{state:result.state,...('reason' in result?{reason:result.reason}:{})}),version,
     ...(versions.source.context?.kind==='member'?{memberDecisionSha256:versions.source.context.decision.inputSha256}:{}),
     ...(environmentChanged?{approved:false,canRevise:true,environmentChanged:true}:{}),
     ...(requiresSharedEnvironment||requiresMemberReview?{approved:false,recordedApproved:true,canRevise:true,environmentRecheck:true}:{}),

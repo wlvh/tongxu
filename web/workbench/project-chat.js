@@ -121,8 +121,11 @@ function appendSupplementReview(row,planning){
   else if(planning.state==='awaiting_requirements')row.append(el('p',planning.missingCandidateMembers?.length
     ?'共同准备时有成员缺少受测候选，原补充仍在等待采用。':'原准备需要补足要求或验收定义。','small'));
   else if(planning.state==='pending_or_unknown')row.append(el('p','原审查已登记，完整结论待核。','small'));
-  else if(planning.state==='ready_to_retry')row.append(el('p','原补充保存，可沿同一条收件继续准备或审查。','small'));
+  else if(planning.state==='ready_to_retry')row.append(el('p',planning.reason==='project_issue_review_attachment_required'
+    ?'原第二席报告收到的材料被截断，原件已保存。可沿同一收件用完整材料继续审查。'
+    :'原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
+    if(planning.originalInputTruncation)row.append(el('p','原输入截断与原报告已保存。以下结论来自补齐材料后的审核。','small'));
     if(planning.environmentRecheck)row.append(el('p','旧报告已查回。请用原工作登记的环境补审这一版原要求。','small'));
     else if(planning.environmentChanged)row.append(el('p','原双审报告继续保留。请在原工作登记的验证环境中重新审查。','small'));
     else if(planning.recordedApproved)row.append(el('p','原意见通过，当前采用依据待核。','small'));

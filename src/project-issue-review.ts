@@ -395,7 +395,7 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
       assertCurrent();
       bindApproval({sha256:approvalSha256,assertCurrent});
     }
-    return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,
+  return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,
       approved,executionKind:request.executionKind,
       ...(unresolvedFindings.length&&(passed||includeReworkFindings)?{unresolvedFindings}:{}),
       ...(unresolvedFindings.length&&passed?{recordedApproved:true as const,reason:'project_review_unresolved_original_findings' as const}:{}),
@@ -455,7 +455,8 @@ function isAttachmentCorrection(request:ReviewRequest,corrected:ReviewRequest){
   return nativeReview?.objects===original?.objects&&canonical(fixed)===canonical({...previous,agyLocalEvidence:true});
 }
 
-type ProjectIssueReviewRead=Awaited<ReturnType<typeof readReviewAttempt>>|
+type ProjectIssueReviewRead=(Extract<Awaited<ReturnType<typeof readReviewAttempt>>,{state:'returned'}>&{originalInputTruncation?:true})|
+  Exclude<Awaited<ReturnType<typeof readReviewAttempt>>,{state:'returned'}>|
   {state:'ready_to_retry';issueBodySha256:string;reason?:string};
 export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind'],includeReworkFindings=false):Promise<ProjectIssueReviewRead>{
   try{
@@ -486,7 +487,7 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
       bindApproval({sha256:hash(canonical([failed.sha256,approval.sha256])),assertCurrent});
     }:undefined,expectedKind,includeReworkFindings);
     failed.assertCurrent();
-    return checked??result;
+    return checked?.state==='returned'?{...checked,originalInputTruncation:true}:checked??result;
   }catch{return {state:'pending_or_unknown' as const,issueBodySha256:material.issue.bodySha256};}
 }
 
