@@ -301,10 +301,12 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const intent=this.intent(phase),records=this.records(),resources=this.q.resources();
   records.completeResourcePhase(this.operation,intent,endedDualRound);
   for(const b of this.request.budgets.filter(b=>b.phase===phase)){
-   const stage=records.state(this.operation).stages.find((s:Row)=>s.stage.budgetIntent===intent)!;
+   const state=records.state(this.operation),stage=state.stages.find((s:Row)=>s.stage.budgetIntent===intent)!;
    const resource=stage.stage.resources.find((r:ResourceRequest)=>r.ledgerId===b.ledgerId&&r.resourceRef===b.resourceRef)!;
    const id=resourceRequestHash(resource);
    if(resources.settledOutcome(id))continue;
+   if(state.captureGap?.reason==='formal_original_native_input_unsent'&&state.captureGap.unsentStage===stage.stage.key&&
+      resources.unclaimedForCancellation(id,this.operation,stage.stage.authorityIntent,true))continue;
    if(resources.status(id).pendingResultAttempt)await resourceAction(this.q.directory,id,'lookup',resource.role);
    if(resources.settledOutcome(id))continue;
    await resourceAction(this.q.directory,id,'record-result',resource.role);
@@ -328,6 +330,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    const executable=this.aiSelections.reviewer?.executable??this.config.codexExecutable;
    if(!work)throw new Error('formal_original_interrupted_review_unverified');
    const proof=proveUnsentFormalReviewer(unsent.stage,this.directory,this.request.executionKind,executable,work.workspace);
+   for(const resource of unsent.stage.resources)
+    await resourceAction(this.q.directory,resourceRequestHash(resource),'lookup',resource.role);
    records.recordCaptureGap(this.operation,{round:this.round,reason:'formal_original_native_input_unsent',unsentStage:unsent.stage.key,
     lanes:[{role:'reviewer',sessionId:proof.sessionId,inputs:[],files:proof.files}],...(this.request.peerMode?{peerMode:this.request.peerMode}:{})});
    return this.finishCaptureGap();

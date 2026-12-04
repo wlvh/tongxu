@@ -1047,7 +1047,11 @@ export class FormalReviews{
     return {holdsTarget,generation:op.generation,canCheckUnstarted,canCheckInterruptedReview,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
-      resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{return !!this.resources().settledOutcome(resourceRequestHash(r));}catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
+      resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{
+        const resources=this.resources(),digest=resourceRequestHash(r);
+        return !!resources.settledOutcome(digest)||captureGap?.reason==='formal_original_native_input_unsent'&&
+          captureGap.unsentStage===s.stage.key&&resources.unclaimedForCancellation(digest,id,s.stage.authorityIntent,true);
+      }catch(error){if((error as Error).message==='original_resource_request_required')return false;throw error;}}))};}
   closeEndedInitialReview(id:string,ended:Row[],workspace:Row|null){return this.transaction(()=>{
     const state=this.state(id);
     const unsent=state.canCloseUnsentPeer;
@@ -1177,7 +1181,11 @@ export class FormalReviews{
       const stage=this.unstartedReviewer(f.request,stages),lane=gap.lanes[0];
       if(!state.canCheckUnstarted||!state.canCheckInterruptedReview||!f.request.nativePrimaryWorkspace||!stage||
          stage.key!==gap.unsentStage||gap.lanes.length!==1||lane?.role!=='reviewer'||
-         stage.resources.some(resource=>!this.resources().unclaimedForCancellation(resourceRequestHash(resource),id,stage.authorityIntent)))
+         stage.resources.some(resource=>{
+           const resources=this.resources(),digest=resourceRequestHash(resource);
+           return !resources.unclaimedForCancellation(digest,id,stage.authorityIntent,true)&&
+             !resources.currentHeldForCancellation(digest,id,stage.authorityIntent);
+         }))
         throw new Error('formal_capture_gap_unbound');
       const executable=f.request.aiSelections?.reviewer?.executable??f.request.config.codexExecutable;
       const workspace=join(f.request.directory,gap.round===f.request.round?'project':'project-round-'+gap.round,'workspace');

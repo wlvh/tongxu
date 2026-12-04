@@ -3258,17 +3258,19 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final','exchange-no-final','refusal','expired-after-initial','unsent-peer'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-final','exchange-no-final','refusal','expired-after-initial','unsent-peer','unsent-primary-held'])test(
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
  mode==='no-final'?'Antigravity with no final report closes without another input':
  mode==='exchange-no-final'?'Antigravity with no exchange report closes without replaying either original seat':
  mode==='refusal'?'Antigravity preserves an explicit refusal and releases the target without another input':
  mode==='expired-after-initial'?'Antigravity and OpenAI initial reports can be closed when authority expires before exchange':
  mode==='unsent-peer'?'Antigravity second seat interrupted before dispatch releases its target through the original entry':
+ mode==='unsent-primary-held'?'a proven unsent primary with a held analysis resource releases its original target':
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
- const permission=['non-json','no-final','exchange-no-final','refusal','expired-after-initial','unsent-peer'].includes(mode??'')?null:mode;
- const {f,peer}=await dualPrograms(t,'pass',mode==='unsent-peer'?unusedDockerFixture:undefined,
-   undefined,mode==='expired-after-initial'||mode==='unsent-peer');
+ const unsent=mode==='unsent-peer'||mode==='unsent-primary-held';
+ const permission=unsent||['non-json','no-final','exchange-no-final','refusal','expired-after-initial'].includes(mode??'')?null:mode;
+ const {f,peer}=await dualPrograms(t,'pass',unsent?unusedDockerFixture:undefined,
+   undefined,mode==='expired-after-initial'||unsent);
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
  if(permission==='owner-waits'){
@@ -3304,7 +3306,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
      return refresh.apply(this,args);
    });
  }
- if(mode==='unsent-peer'){
+ if(unsent){
    const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],
      targets:[],actions:['implement','test'],paths:[],projectFiles:true,resourceRefs:[],
      expiresAt:new Date(Date.now()+3600000).toISOString()});
@@ -3316,14 +3318,17 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
    const executable=f.n.config.codexExecutable;
    const code=await readFile(executable,'utf8');
    await writeFile(executable,code.replace('context.candidate??=context.material.candidate;',
-     'context=context.taskAndEvidence??context;context.candidate??=context.material.candidate;'));
+     'context=context.taskAndEvidence??context;context.candidate??=context.material.candidate;')
+     .replace('thread={id,sessionId:id,cwd:m.params.cwd,','thread={id,sessionId:id,cwd:m.params.cwd,ephemeral:false,'));
    const register=FormalReviews.prototype.register,refresh=QueueFormalRoundHost.prototype.refresh;
    t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
      args[2]={...args[2],nativePrimaryWorkspace:{},project:{...args[2].project,nativeWorkingTree:true}};
      return register.apply(this,args);
    });
    t.mock.method(QueueFormalRoundHost.prototype,'refresh',async function(this:QueueFormalRoundHost,...args:Parameters<typeof refresh>){
-     if(args[0]?.key.endsWith('/impact-initial'))throw Error('source_tick_controller_active');
+     if(mode==='unsent-peer'&&args[0]?.key.endsWith('/impact-initial'))throw Error('source_tick_controller_active');
+     if(mode==='unsent-primary-held'&&args[0]?.key.endsWith('/correctness-initial')&&
+        await exists(join(args[0].directory,'thread.json')))throw Error('owner_original_source_unavailable');
      return refresh.apply(this,args);
    });
  }
@@ -3375,6 +3380,22 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(mode==='unsent-primary-held'){
+   assert.equal(report.phase,'waiting',JSON.stringify(report.detail));
+   assert.equal(report.detail?.reason,'owner_original_source_unavailable');
+   assert.equal(report.resourcesSettled,false);
+   assert.deepEqual(report.stages.map((s:{dispatched:boolean;returned:boolean})=>[s.dispatched,s.returned]),[[false,false]]);
+   assert.equal((await f.calls()).length,0);
+   assert.equal((await peer.calls()).length,0);
+   await f.controls.begin(f.entry.id,prepared.operation);
+   const closed=await ended(f,prepared.operation);
+   assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
+   assert.equal(closed.result.reason,'formal_original_native_input_unsent');
+   assert.equal(closed.holdsTarget,false);
+   assert.equal(closed.resourcesSettled,true);
+   assert.equal((await f.calls()).length+(await peer.calls()).length,0);
+   return;
+ }
  if(mode==='unsent-peer'){
    assert.equal(report.phase,'waiting');
    assert.equal(report.detail?.reason,'source_tick_controller_active');
