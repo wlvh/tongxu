@@ -4471,6 +4471,13 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
  const realDocker=interrupted||generated||['both','same-issue-regression','shared independent fails','supplement fails'].includes(scenario);
  const docker=realDocker&&configured?{config:configured}:await dockerProtocolFixture(t,configured?.endpoint);
  const {f,peer}=await dualPrograms(t,'fix',docker.config,undefined,independentFails);
+ if(scenario==='interrupted success'){
+   const executable=f.n.config.codexExecutable,program=await readFile(executable,'utf8');
+   assert.ok(program.includes("verdict:owner?'OWNER_DECISION_REQUIRED'")&&program.includes('findings:problem?'));
+   await writeFile(executable,program
+     .replace("verdict:owner?'OWNER_DECISION_REQUIRED'","verdict:context.phase==='initial-report-exchange'?'PASS':owner?'OWNER_DECISION_REQUIRED'")
+     .replace('findings:problem?',"findings:context.phase==='initial-report-exchange'?[]:problem?"));
+ }
  const candidate=f.live.candidate,formalPlan=JSON.parse(await readFile(f.entry.repair.testPlan,'utf8'));
  if(independentFails){
    formalPlan.tools[0].argv=[docker.config.node,'--input-type=module','--eval',"import {value} from './sample.js';if(value!==2)process.exit(7);"];
@@ -4626,6 +4633,11 @@ for(const scenario of ['both','same-issue-regression','replacement','shared repl
    const {validation,fix}=JSON.parse(await readFile(boundaryPath!,'utf8'));
    const records=f.q.formalReviews(),before=records.state(action.operation);
    assert.equal(before.terminal,null);assert.equal(before.failedFix,undefined);assert.equal(before.fixWorkspaceRelease,undefined);
+   if(scenario==='interrupted success'){
+     const primary=records.stage(action.operation,'round-1/correctness-initial').returned!.result;
+     const exchange=records.stage(action.operation,'round-1/correctness-exchange').returned!.result;
+     assert.ok(primary.findings.length);assert.deepEqual(exchange.findings,[]);
+   }
    assert.equal(final.detail.reason,checkLiveWriter?'formal_fix_original_controller_active':'fixture_before_formal_fix_registration');
    const claim=f.q.status().claims.find((row:any)=>row.operation===action.operation);
    assert.ok(claim);

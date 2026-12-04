@@ -6,7 +6,7 @@ import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} 
 import {readLatestProjectToolValidation} from './implementation-validation.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution} from './formal-project-work-tests.js';
 import {formalRepairRevisions,formalRepairSupplementDefinition,readRepairInbox} from './formal-repair-inbox.js';
-import {formalBatch,formalDisagreements,validateFormalReview,validateFormalVerification} from './formal-review-contract.js';
+import {dualFormalBatch,formalDisagreements,validateFormalReview,validateFormalVerification} from './formal-review-contract.js';
 import {observeFormalFixClosure,formalFixFailureReason,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalPeerSummary} from './formal-peer.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
@@ -76,11 +76,14 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
     const result=records.stage(state.operation,name).returned?.result;
     return peer?result?.report:result;
   };
-  const review=validateFormalReview(report(reviewKey),candidate.H,request.material.sha256);
-  const peerReview=validateFormalReview(report(peerReviewKey,true),candidate.H,request.material.sha256);
-  const findings=[review,peerReview].flatMap((r,i)=>r.findings.filter(f=>f.priority<2)
-    .map(f=>({...f,id:(i?'impact:':'correctness:')+f.id})));
-  const batch=formalBatch(candidate,{...review,verdict:'REWORK_REQUIRED',findings});
+  const laneReports=(lane:'correctness'|'impact')=>{
+    const pages=stages.filter(s=>s.stage.key.startsWith(key(lane+'-material-')));
+    return [key(lane+'-initial'),...pages.map(s=>s.stage.key),key(lane+'-exchange')]
+      .map(name=>validateFormalReview(report(name,lane==='impact'),candidate.H,request.material.sha256));
+  };
+  const correctnessReports=laneReports('correctness'),impactReports=laneReports('impact');
+  const review=correctnessReports.at(-1)!,peerReview=impactReports.at(-1)!;
+  const batch=dualFormalBatch(candidate,correctnessReports,impactReports)??unknown();
   const exchanges=stages.filter(s=>s.returned&&/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))&&s.stage.key.startsWith(prefix));
   const exchangeRounds=exchanges.length;
   if(!exchangeRounds)unknown();
