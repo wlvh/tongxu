@@ -879,7 +879,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const owned=await locals.get(github?'project:'+repository:'legacy')?.value,formal=owned?.formal??await FormalReviewControls.load(p.formalReview.path,p.formalReview.sha256,p.sources);
         json(res,200,await formal.stop(formalStop[1]!,body.operation,github?{account,repository}:undefined,legacyProject));return;
       }
-      const receptionAction=/^\/api\/reception\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/(check|start|review-prepare|review-owner-apply|review-start|review-resume|review-stop)$/.exec(url.pathname);
+      const receptionAction=/^\/api\/reception\/([A-Za-z0-9][A-Za-z0-9_.-]{0,63})\/(check|start|review-prepare|review-owner-apply|review-start|review-resume|review-stop|review-command)$/.exec(url.pathname);
       const accountId=Number(req.headers['x-tongxu-account']),projectId=Number(req.headers['x-tongxu-project']);
       if(req.method==='POST'&&receptionAction?.[2]==='review-stop'){
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
@@ -1194,6 +1194,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           const id=receptionAction[1]!,requested=receptionAction[2]!;
           if(requested==='check'){if(!exactKeys(body,[]))throw new Error('reception_request_invalid');json(res,200,await receptions!.check(id));}
           else if(requested==='start')json(res,202,await receptions!.begin(id,body));
+          else if(requested==='review-command')json(res,200,await receptions!.answerReviewCommand(id,body));
           else{
             const reviewAction=requested.slice('review-'.length) as CompositionReviewAction;
             json(res,reviewAction==='start'||reviewAction==='resume'?202:200,await receptions!.review(id,reviewAction,body));

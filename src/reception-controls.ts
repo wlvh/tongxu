@@ -15,6 +15,7 @@ import {sourceTick} from './event-tick.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
+import type {IssueReviewCommandControl} from './project-issue-review.js';
 import {captureRoleAI,currentAIPreferences,withAIPreferences,type AIPreferenceSnapshot} from './ai-settings.js';
 import type {FormalReviewControls,FormalWorkbenchProject} from './formal-review-controls.js';
 type Row=Record<string,any>;
@@ -37,6 +38,7 @@ async function receiverTemplate(ref:ReceiverSettings['template'],source:Source){
 export class ReceptionControls{
   private active=new Map<string,Promise<unknown>>();private problems=new Map<string,string>();private accepting=true;
   private reviews=new Map<string,Promise<unknown>>();private reviewProblems=new Map<string,string>();
+  private reviewCommands=new Map<string,{packet:number;operation:string;control:IssueReviewCommandControl}>();
   private constructor(private path:string,private sha256:string,private entries:SelectedEntry[],private verify:()=>Promise<void>,
     private assertSelection:()=>void,private project?:FormalWorkbenchProject,private readPreferences?:()=>AIPreferenceSnapshot,private formal?:FormalControls){ }
   private static async catalog(path:string,sha256:string){
@@ -95,8 +97,31 @@ export class ReceptionControls{
   private async reviewState(source:Source,id:string,packet:number){
     const {requests,adoption}=await QueueStore.observeCompositionReviewOwner(source.store,source.item,compositionReviewProposalPrefix(source,this.sha256,packet));
     const request=requests.findLast(r=>r.proposal.kind==='confirm_action'&&r.proposal.adoption===adoption&&!r.revoked&&Date.parse(r.proposal.expiresAt)>Date.now());
+    const bound=this.reviewCommands.get(id),command=this.reviews.has(id)&&bound?.packet===packet?bound.control.current():null;
     return {active:this.reviews.has(id),problem:this.reviewProblems.get(id)??null,adopted:!!adoption,
+      ...(command&&bound?{nativeCommand:{...command,operation:bound.operation}}:{}),
       proposal:request?{sha256:request.proposalSha256,comment:request.ownerComment,applied:request.applied}:null};
+  }
+  async answerReviewCommand(id:string,body:Row){
+    const {expectedPacket,operation,sha256,decision}=body??{};
+    if(!exactKeys(body,['expectedPacket','operation','sha256','decision'])||!Number.isSafeInteger(expectedPacket)||
+       !messageId(operation)||!isAuthorityDigest(sha256)||!['accept','decline'].includes(decision))
+      throw new Error('native_command_approval_changed');
+    const {source}=this.selected(id);
+    await this.verify();
+    await this.fixed();
+    this.assertSelection();
+    const bound=this.reviewCommands.get(id);
+    if(!this.accepting||!this.reviews.has(id)||!bound||bound.packet!==expectedPacket||bound.operation!==operation||
+       bound.control.current()?.sha256!==sha256)throw new Error('native_command_approval_changed');
+    const q=await QueueStore.open(source.store);
+    try{
+      const current=q.compositionReviewState(source.item,expectedPacket);
+      if(current?.record.operation!==operation||current.stopped||current.result)
+        throw new Error('native_command_approval_changed');
+      await bound.control.decide(sha256,decision);
+      return {operation,sha256,decision,newModelInputs:0};
+    }finally{q.close();}
   }
   async review(id:string,action:CompositionReviewAction,body:Row){
     await this.fixed();
@@ -110,13 +135,14 @@ export class ReceptionControls{
     const q=await QueueStore.open(source.store);let handedOff=false;
     try{
       return await controlCompositionReview(q,{source,profile,catalog:this.sha256,project:this.project,admit,fixed:async()=>{await this.verify();await this.fixed();},
+        onNativeCommand:(binding,control)=>{this.reviewCommands.set(id,{...binding,control});},
         refresh:(queue,packet)=>this.refreshSources(queue,source.item,packet).then(()=>{}),
         assertFixed:()=>{assertFormalDeliveryFile({path:this.path,sha256:this.sha256});}},action,body,run=>{
         admit();
         if(this.reviews.has(id))return {controllerActive:true,duplicate:true,registrationIsNotDispatch:true};
         handedOff=true;this.reviewProblems.delete(id);
         const work=run().catch(error=>{this.reviewProblems.set(id,error instanceof Error?error.message:'formal_composition_review_unknown');})
-          .finally(()=>{q.close();this.reviews.delete(id);});
+          .finally(()=>{q.close();this.reviews.delete(id);this.reviewCommands.delete(id);});
         this.reviews.set(id,work);
         return {controllerActive:true,registrationIsNotDispatch:true};
       });

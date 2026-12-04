@@ -39,7 +39,7 @@ function compositionReviewPanel(task){
   }
   const entry=(state?.receptions||[]).find(e=>e.source===task.id&&e.packet===task.currentPacket&&e.review);
   if(entry){
-    const {proposal,active,adopted,problem}=entry.review,base={expectedPacket:entry.packet};
+    const {proposal,active,adopted,problem,nativeCommand}=entry.review,base={expectedPacket:entry.packet};
     const controls=el('div',null,'actions');
     const action=(label,name,body,disabled=false)=>{
       const button=el('button',label,'outline');
@@ -49,6 +49,12 @@ function compositionReviewPanel(task){
     };
     if(problem)panel.append(el('p',receptionReason(problem),'small'));
     if(active)panel.append(el('p','原组审请求正在办理。','small'));
+    if(nativeCommand?.allowOnce&&nativeCommand.operation===review.operation){
+      panel.append(el('p','第二审核席等待一次性原生许可。','small'),el('pre',nativeCommand.command),el('p',nativeCommand.cwd,'small'));
+      const respond=decision=>({...base,operation:nativeCommand.operation,sha256:nativeCommand.sha256,decision});
+      action('允许此操作一次','command',()=>respond('accept'));
+      action('拒绝此操作','command',()=>respond('decline'));
+    }
     if(review.operation){
       const original={expectedPacket:review.operationPacket??entry.packet,operation:review.operation};
       if(original.expectedPacket!==entry.packet)panel.append(el('p','原材料包 '+original.expectedPacket+' · 原操作 '+original.operation,'small'));

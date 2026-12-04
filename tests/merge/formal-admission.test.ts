@@ -1331,7 +1331,7 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode
     plan.authorization=grant.sha;
     return prepared;
   };
-  return {f,group,plan,run,modelInputs,refresh,authorize,correctness,impact,resource};
+  return {f,group,plan,run,modelInputs,refresh,authorize,correctness,impact,resource,peer};
 }
 
 for(const monitored of [false,true])test('actual managed merge closes once with real Git and Docker evidence and a new exact two-company review'+(monitored?' with monitored closed PR':''),realCompositionDocker,async t=>{
@@ -1884,6 +1884,63 @@ test('a composition records the original Google exchange before independent rece
   assert.deepEqual(sent.data.formalCompositionReview.reports,[completed.result]);
   assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:1});
   await loop.drain();
+});
+
+test('the composition workbench answers an exact Google native permission in the original review',realCompositionDocker,async t=>{
+  let close=async()=>{};
+  t.after(()=>close());
+  const x=await ownCompositionReviewFixture(t,false,'normal',undefined,false,false,true),{f,group,plan,peer}=x;
+  const binary=await readFile(peer.binary,'utf8');
+  const start='if(!m.method)return;';
+  const result="if(!(mode==='unsolicited-between-inputs'&&turn===2))emit(chunk(outputText));";
+  assert.ok(binary.includes(start)&&binary.includes(result));
+  await writeFile(peer.binary,binary.replace('let session=','let waiting;let session=')
+    .replace(start,`if(!m.method){
+      if(waiting&&m.id===waiting.permission&&m.result?.outcome?.optionId==='allow'){
+        emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;
+      }
+      return;
+    }`)
+    .replace(result,`if(turn===1){
+      const file=JSON.parse(input).taskAndEvidence.originalInput.path;
+      waiting={id:m.id,permission:'composition-review-file',chunk:chunk(outputText)};
+      emit({method:'session/request_permission',id:waiting.permission,params:{sessionId:session,
+        toolCall:{toolCallId:'composition-review-file',kind:'read',status:'pending',rawInput:{Path:file}},
+        options:[{kind:'allow_once',optionId:'allow'},{kind:'reject_once',optionId:'deny'}]}});
+      return;
+    }
+    ${result}`));
+  const page=await compositionWorkbench(f.delivery,group,{config:plan.config,scopeIssue:plan.issue.number,
+    workflowRevision:plan.workflowRevision,peer:plan.peer,budgets:plan.budgets});
+  close=page.close;
+  const route='/api/reception/receive-group/review-',base={expectedPacket:group.packetId};
+  const prepared=await page.request(route+'prepare',base);
+  const selected={...base,proposalSha256:prepared.proposalSha256};
+  const owner=await f.delivery.owner.publish(prepared.proposalSha256);
+  await page.request(route+'owner-apply',{...selected,sourceUrl:owner.url});
+  await page.request(route+'start',selected,202);
+  const wait=async(condition:(state:Awaited<ReturnType<typeof page.state>>)=>boolean)=>{
+    const deadline=Date.now()+90000;
+    for(;;){
+      const state=await page.state();
+      if(condition(state))return state;
+      if(Date.now()>deadline)assert.fail(JSON.stringify(state));
+      await delay(1000);
+    }
+  };
+  const waiting=await wait(state=>!!state.reception.review.nativeCommand||!!state.reception.review.problem);
+  const command=waiting.reception.review.nativeCommand;
+  assert.ok(command,JSON.stringify(waiting.reception));
+  assert.equal(command.operation,waiting.review.operation);
+  assert.match(command.command,/读取 .*review-input-1\.json$/);
+  assert.deepEqual(await x.modelInputs(),{correctness:1,impact:1,receiver:0});
+  const answer={...base,operation:command.operation,sha256:command.sha256,decision:'accept'};
+  assert.equal((await page.request(route+'command',{...answer,sha256:'0'.repeat(64)},503)).error,'native_command_approval_changed');
+  assert.equal((await page.request(route+'command',answer)).newModelInputs,0);
+  const finished=await wait(state=>!state.reception.review.active);
+  assert.equal(finished.review.state,'pass',JSON.stringify(finished.reception));
+  assert.equal((await page.request(route+'command',answer,503)).error,'native_command_approval_changed');
+  assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
 });
 
 for(const lost of [false,true])test('a group review with '+(lost?'a dropped initial blocker':'a blocking seat conclusion')+' settles its own resource and leaves reception waiting',realCompositionDocker,async t=>{

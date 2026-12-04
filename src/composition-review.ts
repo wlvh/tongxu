@@ -15,7 +15,7 @@ import {projectFormalIssue,storedDeliveryWork} from './formal-delivery-work.js';
 import {assertFormalTestPlan} from './formal-project-work-tests.js';
 import {formalWorkCriteria} from './project-work.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
-import {readFirstCompositionReviewTurn,readProjectIssueReview,readStoppedCompositionReview,runProjectIssueReview,type IssueReviewApproval,type ReviewMaterial} from './project-issue-review.js';
+import {readFirstCompositionReviewTurn,readProjectIssueReview,readStoppedCompositionReview,runProjectIssueReview,type IssueReviewApproval,type IssueReviewCommandControl,type ReviewMaterial} from './project-issue-review.js';
 import {reviewAttempt,withProjectReviewLock} from './project-review-recovery.js';
 import type {QueueStore} from './queue-store.js';
 import type {RepairConfig} from './repair.js';
@@ -265,6 +265,7 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
 }
 
 type WorkbenchReviewGate={refresh:()=>Promise<void>;admit:()=>void;checkBasis:(basis:CompositionReviewBasis)=>void;
+  onNativeCommand?:(binding:{packet:number;operation:string},control:IssueReviewCommandControl)=>void;
   project?:CompositionReviewRecord['workbenchProject']};
 
 export async function reconcileCompositionReview(q:QueueStore,record:CompositionReviewRecord){
@@ -351,7 +352,8 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
   };
   await runProjectIssueReview(record.directory,material,plan.peer,config,verify,admit,()=>{},()=>{},basis.git.objects,
     (seat,effect)=>q.compositionReviewEffect(record,stores,observations,seat,checkOriginal,effect),
-    config.executionKind==='fixture'&&plan.peer.tool!=='agy'?undefined:{objects:basis.git.objects});
+    config.executionKind==='fixture'&&plan.peer.tool!=='agy'?undefined:{objects:basis.git.objects},
+    gate?.onNativeCommand?control=>gate.onNativeCommand!({operation,packet:plan.packet},control):undefined);
   const original=await readCompositionReviewOriginal(record);
   if(!original)throw new Error('formal_composition_review_originals_unavailable');
   const returned=q.finishCompositionReview(record,original.result,original.assertOriginals);

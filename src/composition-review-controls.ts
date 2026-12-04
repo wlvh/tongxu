@@ -7,12 +7,14 @@ import {assertFormalDeliveryFile} from './formal-delivery-context.js';
 import {OwnerControls} from './owner-controls.js';
 import type {QueueStore} from './queue-store.js';
 import {hash} from './snapshot.js';
+import type {IssueReviewCommandControl} from './project-issue-review.js';
 
 export type CompositionReviewProfile=Pick<CompositionReviewPlan,'config'|'workflowRevision'|'peer'|'budgets'>&{scopeIssue:number};
 export type CompositionReviewAction='prepare'|'owner-apply'|'start'|'resume';
 type Source={id:string;store:string;item:string};
 type Project=NonNullable<CompositionReviewRecord['workbenchProject']>;
 type Context={source:Source;profile:CompositionReviewProfile;fixed:()=>Promise<void>;assertFixed:()=>void;admit:()=>void;
+  onNativeCommand?:(binding:{packet:number;operation:string},control:IssueReviewCommandControl)=>void;
   refresh:(q:QueueStore,packet:number)=>Promise<void>;catalog:string;project?:Project};
 type Body=Record<string,any>;
 
@@ -74,7 +76,7 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
        basis.sources.some(source=>source.profile.repositoryId!==c.project!.repository)))
       throw new Error('formal_composition_review_repository_changed');
   };
-  const gateFor=(plan:CompositionReviewPlan)=>({refresh:fixed,checkBasis,project:c.project,admit:()=>{
+  const gateFor=(plan:CompositionReviewPlan)=>({refresh:fixed,checkBasis,project:c.project,onNativeCommand:c.onNativeCommand,admit:()=>{
     admit();assertFixed();
     if(q.formalReviews().currentSource(source.item).packet!==plan.packet)throw new Error('formal_composition_review_candidate_changed');
   }});
