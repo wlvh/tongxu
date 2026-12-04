@@ -1048,7 +1048,8 @@ export class FormalReviews{
       (last?.detail?.reason==='native_model_cyber_policy_refused'||
        !!lstatSync(join(unresolved!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
     const canCheckUnsentNativeReview=canCheckUnstarted&&!!f.request.nativePrimaryWorkspace&&!!initial&&
-      last?.phase==='waiting'&&['owner_original_source_unavailable','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
+      (last?.phase==='waiting'||stopped)&&
+      !!lstatSync(join(initial.stage.directory,'native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile();
     const canCheckInterruptedReview=canCheckInvalidAgy||canCheckUnsentNativeReview||canCheckOriginalReview&&!canCheckRefusedReview&&
       (stopped||waitingForInterruptedReview||interruptedAgyPermission);
     const canCloseExpiredDual=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&!!f.request.nativePeerWorkspace&&

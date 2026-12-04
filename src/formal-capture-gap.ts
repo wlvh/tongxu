@@ -622,7 +622,8 @@ export function proveUnsentFormalReviewer(stage:FormalStage,operation:string,kin
       capturedExternalExecutable(launch.executableSelection,executable)&&
       canonical(identity.externalSelection)===canonical(launch.executableSelection)&&
       ownedProcessGroupEnded(json('process.json').pid)&&
-      canonical(boundary)===canonical({reason:'owner_original_source_unavailable',stage:'turn_rejected',turnIds:[]});
+      typeof boundary?.reason==='string'&&boundary.reason.length>0&&boundary.reason.length<=4096&&
+      canonical(boundary)===canonical({reason:boundary.reason,stage:'turn_rejected',turnIds:[]});
   })():start?.params?.ephemeral===true&&start.params.approvalPolicy==='never'&&start.params.sandbox==='read-only'&&
     typeof start.params.baseInstructions==='string'&&hash(start.params.baseInstructions)===stage.systemSha256&&
     thread.approvalPolicy==='never'&&thread.sandbox?.type==='readOnly'&&thread.sandbox.networkAccess===false;

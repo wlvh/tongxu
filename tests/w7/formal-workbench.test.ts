@@ -3303,7 +3303,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='primary-permission'?'formal Codex primary accepts a bound native command decision in the original review session':
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
  mode==='no-final'?'Antigravity with no final report closes without another input':
@@ -3314,8 +3314,11 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  mode==='expired-after-initial'?'Antigravity and OpenAI initial reports can be closed when authority expires before exchange':
  mode==='unsent-peer'?'Antigravity second seat interrupted before dispatch releases its target through the original entry':
  mode==='unsent-primary-held'?'a proven unsent primary with a held analysis resource releases its original target':
+ mode==='unsent-primary-usage'?'a proven unsent primary releases the original target when the usage read is unavailable':
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
- const unsent=mode==='unsent-peer'||mode==='unsent-primary-held';
+ const unsentPrimary=mode==='unsent-primary-held'||mode==='unsent-primary-usage';
+ const unsent=mode==='unsent-peer'||unsentPrimary;
+ const unsentReason=mode==='unsent-primary-usage'?'ordinary_usage_unavailable':'owner_original_source_unavailable';
  const primaryPermission=mode==='primary-permission';
  const permission=unsent||primaryPermission||['non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial'].includes(mode??'')?null:mode;
  const {f,peer}=await dualPrograms(t,'pass',unsent||primaryPermission?unusedDockerFixture:undefined,
@@ -3402,8 +3405,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    });
    t.mock.method(QueueFormalRoundHost.prototype,'refresh',async function(this:QueueFormalRoundHost,...args:Parameters<typeof refresh>){
      if(mode==='unsent-peer'&&args[0]?.key.endsWith('/impact-initial'))throw Error('source_tick_controller_active');
-     if(mode==='unsent-primary-held'&&args[0]?.key.endsWith('/correctness-initial')&&
-        await exists(join(args[0].directory,'thread.json')))throw Error('owner_original_source_unavailable');
+     if(unsentPrimary&&args[0]?.key.endsWith('/correctness-initial')&&
+        await exists(join(args[0].directory,'thread.json')))throw Error(unsentReason);
      return refresh.apply(this,args);
    });
  }
@@ -3457,9 +3460,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
- if(mode==='unsent-primary-held'){
+ if(unsentPrimary){
    assert.equal(report.phase,'waiting',JSON.stringify(report.detail));
-   assert.equal(report.detail?.reason,'owner_original_source_unavailable');
+   assert.equal(report.detail?.reason,unsentReason);
    assert.equal(report.resourcesSettled,false);
    assert.deepEqual(report.stages.map((s:{dispatched:boolean;returned:boolean})=>[s.dispatched,s.returned]),[[false,false]]);
    assert.equal((await f.calls()).length,0);
