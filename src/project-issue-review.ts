@@ -445,14 +445,17 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
       correctness:{sessionId:gpt.binding.sessionId,initial:originalCorrectness,exchanged:correctness},
       minimality:{sessionId:kimi.sessionId,initial:originalMinimality,exchanged:minimality,
         ...(kimi.company==='Google'?{company:kimi.company,model:request.peer.model}:{})}};
-  }catch{
-    let diagnostic:string|undefined;
-    try{
-      const original=await read(directory,'request.json'),note=JSON.parse((await read(directory,'review-diagnostic.json')).toString());
-      if(note?.requestSha256===hash(original)&&typeof note.reason==='string'&&/^[a-z0-9_:,-]{1,160}$/.test(note.reason))diagnostic=note.reason;
-    }catch{/* Earlier originals can lack a dispatch diagnostic. */}
-    return {state:'pending_or_unknown' as const,issueBodySha256:material.issue.bodySha256,...(diagnostic?{reason:diagnostic}:{})};
-  }
+  }catch{return pendingReviewDiagnostic(directory,material.issue.bodySha256);}
+}
+
+async function pendingReviewDiagnostic(directory:string,issueBodySha256:string){
+  let reason:string|undefined;
+  try{
+    const original=await read(directory,'request.json'),note=JSON.parse((await read(directory,'review-diagnostic.json')).toString());
+    if(note?.requestSha256===hash(original)&&typeof note.reason==='string'&&/^[a-z0-9_:,-]{1,160}$/.test(note.reason))
+      reason=note.reason;
+  }catch{/* Earlier originals can lack a dispatch diagnostic. */}
+  return {state:'pending_or_unknown' as const,issueBodySha256,...(reason?{reason}:{})};
 }
 
 async function endedInlineAgyReview(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,request:ReviewRequest){
@@ -693,17 +696,20 @@ async function readContinuedPeerExchange(directory:string,request:ReviewRequest,
      (await read(directory,'review-controller-ended.json')).toString()!==canonical(controller))
     throw new Error('project_issue_review_binding_changed');
   const files=issueReviewOriginalFiles(directory,request,['previous.json','review-controller.json','review-controller-ended.json','minimality-launch-intent.json']);
-  const peer=await peerCapture(join(directory,'minimality'),request,1,false,false,resume);
+  const peer=await peerCapture(join(directory,'minimality'),request,1,true,false,resume);
   const material=request.material;
   if(peer.sessionId!==resume.peerSession||peer.turns.length!==1||
      peer.turns[0]?.input!==reviewWireInput(request,'minimality',envelope(request,resume.correctness)))
     throw new Error('project_issue_review_exchange_changed');
+  const assertCurrent=()=>{resume.assertCurrent();assertReviewCaptureFiles(directory,files);};
+  assertCurrent();
+  const refusal=peer.turns[0].refusal;
+  if(refusal)return {state:'refused' as const,issueBodySha256:material.issue.bodySha256,reason:'native_model_refused' as const,
+    refusal:{company:'Google' as const,model:request.peer.model,message:refusal.message,inputSha256:refusal.inputSha256}};
   const second=parse(peer.turns[0].final,material),first=resume.primaryExchange;
   const unresolvedFindings=[...reviewBlockers([resume.correctness]).map(f=>({...f,id:'correctness:'+f.id})),
     ...reviewBlockers([resume.peerInitial]).map(f=>({...f,id:'minimality:'+f.id}))];
   const passed=first.verdict==='PASS'&&second.verdict==='PASS',approved=passed&&!unresolvedFindings.length;
-  const assertCurrent=()=>{resume.assertCurrent();assertReviewCaptureFiles(directory,files);};
-  assertCurrent();
   if(approved)bindApproval?.({sha256:hash(canonical([resume.sha256,files])),assertCurrent});
   return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,
     approved,executionKind:request.executionKind,
@@ -727,8 +733,8 @@ async function readIssueReviewRefusal(original:NonNullable<Awaited<ReturnType<ty
   try{
     original.assertReturnedEnded();
     if(reason==='native_model_cyber_policy_refused'){
-      const refusal=await readCodexCyberRefusal(join(original.path,'correctness'),{operation:original.path,H:request.material.head});
-      if(refusal.provider!=='openai')return null;
+      const refusal=await readCodexCyberRefusal(join(original.path,'correctness'),{
+        operation:original.path,H:request.material.head,subscription:true});
       return {company:'OpenAI' as const,model:refusal.model,message:refusal.message,inputSha256:refusal.inputSha256};
     }
     if(request.peer.tool!=='agy')return null;
@@ -788,7 +794,8 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
               if(exchange){
                 const attempt=await peerExchangeAttempt(exchange,request);
                 if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_exchange_available'};
-                return await readContinuedPeerExchange(attempt.directory,request,attempt.resume,bindApproval,includeReworkFindings);
+                return await readContinuedPeerExchange(attempt.directory,request,attempt.resume,bindApproval,includeReworkFindings)
+                  .catch(()=>pendingReviewDiagnostic(attempt.directory,material.issue.bodySha256));
               }
             }
             return next??resumed;
@@ -983,7 +990,7 @@ export type IssueReviewCommandControl={
   decide:(sha256:string,decision:AgyPermissionDecision)=>Promise<void>;
 };
 export async function runProjectIssueReview(directory:string,material:ReviewMaterial,peer:ReviewPeer,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,integrationObjects?:string,dispatch?:ReviewDispatchGate,nativeReview?:NativeReview,
-  onNativeCommand?:(control:IssueReviewCommandControl)=>void){
+  onNativeCommand?:(control:IssueReviewCommandControl)=>void):Promise<void>{
   if(!isProjectReviewPeer(peer)||peer.tool==='agy'&&!nativeReview)throw new Error('project_issue_review_second_company_required');
   const source=await readCodingWorkflowRevision(material.workflowRevision),correctness=source.prompt(material.integration?'pr_review_correctness':'issue_review_completion'),
     minimality=source.prompt(material.integration?'pr_review_impact':'issue_review_minimality');
@@ -1043,7 +1050,8 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
               if(exchange){
                 const attempt=await peerExchangeAttempt(exchange,request);
                 if(attempt.recorded){
-                  await readContinuedPeerExchange(attempt.directory,request,attempt.resume);
+                  const continued=await readContinuedPeerExchange(attempt.directory,request,attempt.resume);
+                  if(continued.state==='refused')throw new Error('project_issue_review_original_unknown');
                   return;
                 }
                 await privateDirectory(attempt.directory,true);
@@ -1067,12 +1075,8 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
         await writeFixed(join(corrected,'previous.json'),canonical({originalCaptureSha256:failed.sha256}));
         if(await exists(join(corrected,'request.json'))){
           if(!(await read(corrected,'request.json')).equals(Buffer.from(canonical(replacement))))throw new Error('project_issue_review_binding_changed');
-          const recorded=await reviewAttempt(corrected);
-          if(!recorded)throw new Error('project_issue_review_original_unknown');
-          if((await readReviewAttempt(recorded.path,material))?.state==='returned')return;
-          const attempt=await recorded.next();
-          await writeFixed(join(attempt,'request.json'),canonical(replacement));
-          return runReviewAttempt(attempt,replacement,config,async()=>{failed.assertCurrent();await verify();},admit,onSession,onPeer,dispatch,onNativeCommand);
+          return runProjectIssueReview(corrected,material,peer,config,async()=>{failed.assertCurrent();await verify();},
+            admit,onSession,onPeer,integrationObjects,dispatch,replacement.nativeReview,onNativeCommand);
         }
         await writeFixed(join(corrected,'request.json'),canonical(replacement));
         return runReviewAttempt(corrected,replacement,config,async()=>{failed.assertCurrent();await verify();},admit,onSession,onPeer,dispatch,onNativeCommand);

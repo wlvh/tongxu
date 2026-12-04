@@ -96,7 +96,7 @@ export function codexCyberPolicyRefusal(terminal: any, events: readonly any[]) {
   return error?{threadId,turnId:turn.id,error}:null;
 }
 
-export async function readCodexCyberRefusal(directory:string,expected:{operation:string;H:string}){
+export async function readCodexCyberRefusal(directory:string,expected:{operation:string;H:string;subscription?:true}){
   await checkCapture(directory);
   const json=async(name:string)=>JSON.parse((await regular(join(directory,name),nativeCaptureFileLimit)).toString());
   const record=await json('native-cyber-refusal.json'),binding=await json('binding.json'),provider=await json('thread.json');
@@ -118,6 +118,17 @@ export async function readCodexCyberRefusal(directory:string,expected:{operation
     canonical(threadResponses[0].result)!==canonical(provider)||
     provider.modelProvider!==record.modelProvider||provider.model!==record.model||
     !Number.isFinite(Date.parse(record.observedAt)))throw new Error('native_refusal_original_changed');
+  if(expected.subscription){
+    const originalReply=(method:string)=>{
+      const requests=sent.filter(frame=>frame.method===method);
+      const replies=wire.filter(frame=>!frame.method&&frame.id===requests[0]?.id);
+      if(requests.length!==1||replies.length!==1||replies[0].error)throw new Error('native_refusal_original_changed');
+      return replies[0].result;
+    };
+    if(originalReply('account/read')?.account?.type!=='chatgpt'||
+       !codexSubscriptionProvider(originalReply('config/read')?.config,record.modelProvider))
+      throw new Error('native_refusal_original_changed');
+  }
   return {reason:'native_model_cyber_policy_refused',message:refusal.error.message,model:record.model,
     provider:record.modelProvider,turnId:record.turnId,candidateH:expected.H,inputSha256:record.inputSha256,observedAt:record.observedAt};
 }
