@@ -1296,7 +1296,7 @@ async function ownCompositionReviewFixture(t:TestContext,ledger=false,ledgerMode
     .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
     .replace('result={sessionId:session,configOptions:options()','result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()')
     .replace('envelope=JSON.parse(responseKind===\'message\'?input:input.slice(input.lastIndexOf(\'\\n\')+1))',
-      "envelope=JSON.parse(input).taskAndEvidence"):
+      "envelope=JSON.parse(fs.readFileSync(JSON.parse(input).taskAndEvidence.originalInput.path,'utf8'))"):
     originalPeerCode;
   assert.ok(peerCode.includes(marker));
   await writeFile(peer.binary,peerCode.replace(marker,`if(responseKind==='message')output={candidateH:envelope.material.head,
