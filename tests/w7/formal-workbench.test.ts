@@ -3145,7 +3145,10 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const mode of ['manual','timer','ch
  const sent=(await readFile(join(stored.stages[0].stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s)),thread=sent.find(m=>m.method==='thread/start'),turn=sent.find(m=>m.method==='turn/start');assert.equal(thread.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(thread.params.config?.model_reasoning_effort,mode==='default'?undefined:'max');assert.equal(turn.params.model,mode==='default'?undefined:'fixture-astra');assert.equal(turn.params.effort,mode==='default'?undefined:'max');assert.deepEqual(f.q.formalReviews().state(operation).request,original);assert.equal((await f.calls()).length,6);await get('/api/formal-review-report/'+f.entry.id+'/'+child.operation);assert.equal((await f.calls()).length,6);
 });
 
-for(const permission of [null,'string','same-numeric-id','owner-waits'])test('Antigravity completes a Google formal second seat and exchanges in its original checkout'+(permission?' after one explicit command decision ('+permission+')':''),async t=>{
+for(const mode of [null,'string','same-numeric-id','owner-waits','non-json'])test(
+ mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
+ 'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
+ const permission=mode==='non-json'?null:mode;
  const {f,peer}=await dualPrograms(t,'pass');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
@@ -3166,6 +3169,8 @@ for(const permission of [null,'string','same-numeric-id','owner-waits'])test('An
    .replace('result={sessionId:session,configOptions:options()', 'result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()')
    .replace(marker,"context=JSON.parse(input),envelope=context.taskAndEvidence")
    .replace("if(m.method==='session/prompt'){","if(m.method==='session/prompt'){if(!fs.existsSync('.git')||!fs.existsSync('AGENTS.md'))throw Error('fixture_checkout_missing');");
+ const rejectedReport='# 原始审查稿\n\n需要返工。';
+ if(mode==='non-json')peerCode=peerCode.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(rejectedReport)+'));');
  if(permission)peerCode=peerCode
    .replace("let session=","let waiting;let session=")
    .replace("if(!m.method)return;","if(!m.method){if(waiting&&m.id===waiting.permissionId&&m.result?.outcome?.optionId==='allow'){emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;}return;}")
@@ -3207,6 +3212,25 @@ for(const permission of [null,'string','same-numeric-id','owner-waits'])test('An
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(mode==='non-json'){
+  const reason='formal_agy_response_format_invalid';
+  assert.equal(report.phase,'waiting');
+  assert.equal(report.detail?.reason,reason);
+  assert.equal(report.canCheckInterruptedReview,true);
+  assert.equal(report.holdsTarget,true);
+  assert.equal((await peer.calls()).length,1);
+  await f.controls.begin(f.entry.id,prepared.operation);
+  const closed=await ended(f,prepared.operation);
+  assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
+  assert.equal(closed.result.reason,reason);
+  assert.equal(closed.holdsTarget,false);
+  assert.equal(closed.fullStages.at(-1)?.rejectedAgyReport,rejectedReport);
+  assert.equal(closed.fullStages.at(-1)?.result,null);
+  assert.equal((await peer.calls()).length,1);
+  const stored=f.q.formalReviews().state(prepared.operation);
+  assert.throws(()=>f.q.formalDeliveryReview(f.item,stored.packet,'fixture'),/formal_delivery_review_required/);
+  return;
+ }
  assert.equal(report.phase,'pass',JSON.stringify(report.detail));
  assert.equal(report.formalPeerCompany,'Google');
  assert.equal(report.formalPeer,undefined);

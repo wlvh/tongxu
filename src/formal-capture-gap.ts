@@ -3,7 +3,9 @@ import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,readdirSyn
 import {join} from 'node:path';
 import {safeRelativePath} from './authority-contract.js';
 import {ownedProcessGroupEnded,processState} from './repair-workspace.js';
-import {kimiOriginalProviderFailure} from './additional-cli.js';
+import {kimiOriginalProviderFailure,parseAcpPrompt,personalAntigravityTier} from './additional-cli.js';
+import {parseFormalReportText} from './formal-review-contract.js';
+import {verifyFormalAgyPeer,type PeerRequest} from './formal-peer.js';
 import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
@@ -196,6 +198,41 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
 }
 
 const rpcFrames=(wire:string)=>wire.trimEnd().split('\n').map(line=>JSON.parse(line));
+
+/** A non-JSON reply can be terminal without being a judgment. Recheck the
+ * same transport, seat and input required for a structured Google result. */
+export function readClosedAgyFormatFailure(request:PeerRequest,stage:FormalStage,expected?:Lane){
+  const files=readClosedCapture(stage.directory,agyOriginalFiles,expected?.files,'agy-closed');
+  const originals=Object.fromEntries(Object.entries(files).map(([name,ref])=>{
+    if(ref.bytes>16*1024*1024)throw interruptedUnverified();
+    const bytes=readFileSync(join(stage.directory,name));
+    if(bytes.length!==ref.bytes||hash(bytes)!==ref.sha256)throw interruptedUnverified();
+    return [name,bytes];
+  }));
+  const read=(name:string)=>JSON.parse(originals[name]!.toString());
+  const sent=rpcFrames(originals['stdin.ndjson']!.toString()),received=rpcFrames(originals['stdout.ndjson']!.toString());
+  const prompt=sent.filter(row=>row.method==='session/prompt');
+  const session=read('session.json'),process=read('process.json'),selected=request.aiSelections?.verifier_impact;
+  const boundaries=rpcFrames(originals['prompt-boundaries.ndjson']!.toString()),boundary=boundaries[0];
+  const terminal=received.at(-2);
+  if(stage.role!=='verifier_impact'||selected?.tool!=='agy'||!ownedProcessGroupEnded(process.pid)||
+     prompt.length!==1||boundaries.length!==1||!Number.isSafeInteger(boundary.stdoutEvents)||
+     boundary.stdoutEvents<0||terminal?.id!==prompt[0]?.id||terminal?.method)
+    throw interruptedUnverified();
+  const final=parseAcpPrompt(received.slice(boundary.stdoutEvents,-1),session.sessionId,terminal.result,selected,true,true);
+  const native={company:'Google',tool:'agy',sessionId:session.sessionId,requestId:prompt[0].id,
+    model:selected.model,effort:selected.effort,promptBoundaryVerified:true,
+    billingRoute:'google_ai_subscription',subscriptionTier:personalAntigravityTier(session)};
+  verifyFormalAgyPeer(request,stage,native,originals,final,true);
+  try{parseFormalReportText(final);}
+  catch(error){
+    if(!(error instanceof SyntaxError))throw error;
+    const lane:Lane={role:'verifier_impact',sessionId:session.sessionId,inputs:[stage.inputSha256],files};
+    if(expected&&canonical(expected)!==canonical(lane))throw interruptedUnverified();
+    return {lane,final};
+  }
+  throw interruptedUnverified();
+}
 
 function readEndedAgyPermission(directory:string,files:Lane['files']){
   const read=capturedRead(directory,files),launch=JSON.parse(read('launch.json'));

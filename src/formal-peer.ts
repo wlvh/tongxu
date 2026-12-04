@@ -14,7 +14,7 @@ import {codexSubscriptionProvider} from './live-codex.js';
 import type {FormalStage,FormalReviews} from './formal-review-store.js';
 
 type Row=Record<string,any>;
-type PeerRequest={peerMode?:FormalPeerMode;aiSelections?:Row;workflowReview?:{impact:{system:string};correctness:{system:string}};
+export type PeerRequest={peerMode?:FormalPeerMode;aiSelections?:Row;workflowReview?:{impact:{system:string};correctness:{system:string}};
   effectiveSystems?:FormalPeerSystems;nativePeerWorkspace?:true;nativePrimaryWorkspace?:{restriction?:'read-only'|'workspace-write'}};
 export function selectFormalPeerMode(choice:Row|undefined):FormalPeerMode|undefined{
   if(choice?.tool==='kimi')return undefined;
@@ -50,7 +50,7 @@ export function formalPeerNative(request:PeerRequest,native:Row|undefined){
       native.tool==='agy'&&native.model===request.aiSelections?.verifier_impact.model&&
       native.effort===request.aiSelections?.verifier_impact?.effort&&native.billingRoute==='google_ai_subscription'));
 }
-export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>,finalText:string){
+export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>,finalText:string,closed=false){
   const selected=request.aiSelections?.verifier_impact;
   const fail=()=>{throw new Error('formal_original_impact_capture_unbound');};
   const read=(name:string)=>JSON.parse(originals[name]!.toString());
@@ -69,6 +69,9 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const turn=sent.findLast(row=>row.method==='session/prompt');
   const boundaries=frames(originals['prompt-boundaries.ndjson']!).filter(row=>row.requestId===turn?.id);
   const boundary=boundaries[0],text=turn?.params?.prompt?.[0]?.text;
+  const close=closed?sent.at(-1):undefined;
+  if(closed&&(!close||close.method!=='session/close'||canonical(close.params)!==canonical({sessionId:native.sessionId})||
+     canonical(received.at(-1))!==canonical({jsonrpc:'2.0',id:close.id,result:{}})))fail();
   if(!formalPeerNative(request,native)||!request.nativePeerWorkspace||launch.cwd!==cwd||launch.command!==selected.executable||
      canonical(launch.args)!==canonical(['acp'])||profile.tool!=='agy'||profile.auth!=='subscription'||canonical(profile.files)!=='{}'||
      !capturedExternalExecutable(identity.externalSelection,selected.executable)||
@@ -80,7 +83,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
      acpOptions(response(modelRequest.id).result.configOptions,'model')?.currentValue!==selected.model||
      selected.effort!==null&&(!effortRequest||effortRequest.params.sessionId!==native.sessionId||
        acpOptions(response(effortRequest.id).result.configOptions,'thought_level')?.currentValue!==selected.effort)||
-     !turn||sent.slice(sent.indexOf(turn)+1).some(row=>row.method)||
+     !turn||sent.slice(sent.indexOf(turn)+1,closed?-1:undefined).some(row=>row.method)||
      turn.id!==native.requestId||typeof text!=='string'||hash(text)!==stage.inputSha256||
      canonical(turn.params)!==canonical({sessionId:native.sessionId,prompt:[{type:'text',text}]})||
      boundaries.length!==1||boundary.schemaVersion!==1||
@@ -95,7 +98,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const end=received.indexOf(terminal);
   const effective=received.slice(received.indexOf(response(modelRequest.id))+1,end)
     .filter(row=>row.method==='session/update'&&row.params?.update?.sessionUpdate==='config_option_update');
-  if(start!==boundary.stdoutEvents||start>end||effective.some(row=>{
+  if(start!==boundary.stdoutEvents||start>end||closed&&end!==received.length-2||effective.some(row=>{
     const model=acpOptions(row.params.update.configOptions,'model');
     return row.params.sessionId!==native.sessionId||model&&model.currentValue!==selected.model;
   })||parseAcpPrompt(received.slice(start,end+1),native.sessionId,terminal.result,selected,true,true)!==finalText)fail();

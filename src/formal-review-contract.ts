@@ -94,3 +94,4 @@ export function formalSynthesisNext(synthesis:FormalVerification,disagreements:s
   if(disagreements.length||synthesis.assessments.some(a=>a.decision==='needs_evidence'))return 'needs_evidence' as const;
   return synthesis.assessments.some(a=>a.decision==='confirmed')?'authorized_fix' as const:'reviewer_refutation_conclusion' as const;
 }
+export const parseFormalReportText=(raw:string)=>JSON.parse(/^\s*\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}\s*$/.exec(raw)?.[1]??raw);

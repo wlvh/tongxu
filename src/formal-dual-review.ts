@@ -15,14 +15,13 @@ import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerClosureKey,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
-import {dualFormalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {parseFormalReportText as jsonReport,dualFormalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
   fact:CodingWorkflowPrompt; verificationImpact:CodingWorkflowPrompt;
 };
 const jsonInput=(facts:unknown)=>canonical(facts);
-const jsonReport=(raw:string)=>JSON.parse(/^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/.exec(raw)?.[1]??raw);
 const dualClosureLimit=32*1024*1024;
 // The admission margin helps avoid starting a turn with very little room.
 // The exact captured traffic is checked separately before any copy is retained.
@@ -252,7 +251,13 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(nativePeer&&(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
        await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all'])))
       throw new Error('formal_original_impact_workspace_changed');
-    const report=parse(jsonReport(final)),sessionId=kimi.session.sessionId,originals:Record<string,Buffer>={};
+    let decoded:unknown;
+    try{decoded=jsonReport(final);}
+    catch(error){
+      if(agy&&name==='impact-initial'&&error instanceof SyntaxError)throw new Error('formal_agy_response_format_invalid',{cause:error});
+      throw error;
+    }
+    const report=parse(decoded),sessionId=kimi.session.sessionId,originals:Record<string,Buffer>={};
     peerFinal={input,sessionId,requestId,final};
     completedStage=key(name);
     if(!captureFits('impact',{},0))throw new FormalCaptureRetentionExceeded();
@@ -561,7 +566,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       return await host.finish({status:'needs_evidence',candidate:source,reason,
         ...(error instanceof FormalCaptureBudgetExceeded?{unsentStage:attemptedStage}:{}),originalClosure});
     }
-    retain=!(error instanceof Error&&error.message==='repair_revoked')&&!closingPeerForFix&&host.retainDual();
+    retain=!(error instanceof Error&&['repair_revoked','formal_agy_response_format_invalid'].includes(error.message))&&
+      !closingPeerForFix&&host.retainDual();
     throw error;
   }
   finally{if(!retain)await host.closeDual();}

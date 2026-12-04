@@ -18,7 +18,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
 import type {FormalReviews,FormalStage} from './formal-review-store.js';
-import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
+import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,readClosedAgyFormatFailure,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
@@ -293,18 +293,21 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(!state.canCheckInterruptedReview&&!state.canCheckRefusedReview||this.ownsDual())
    throw new Error('formal_original_interrupted_review_unverified');
   const work=await this.verifyEndedReviewWorkspace();
-  if(!work||work.lease)throw new Error('formal_original_interrupted_review_unverified');
+  if(work?.lease||!work&&(!state.canCheckInvalidAgy||this.request.nativePrimaryWorkspace))
+   throw new Error('formal_original_interrupted_review_unverified');
   if(!original){
    const unsent=stages[0];
    if(!unsent||!state.canCheckUnstarted)throw new Error('formal_original_interrupted_review_unverified');
    const executable=this.aiSelections.reviewer?.executable??this.config.codexExecutable;
+   if(!work)throw new Error('formal_original_interrupted_review_unverified');
    const proof=proveUnsentFormalReviewer(unsent.stage,this.directory,this.request.executionKind,executable,work.workspace);
    records.recordCaptureGap(this.operation,{round:this.round,reason:'formal_original_native_input_unsent',unsentStage:unsent.stage.key,
     lanes:[{role:'reviewer',sessionId:proof.sessionId,inputs:[],files:proof.files}],...(this.request.peerMode?{peerMode:this.request.peerMode}:{})});
    return this.finishCaptureGap();
   }
   const peer=original.stage.role==='verifier_impact';
-  const workspace=peer?join(this.directory,'round-'+this.round+'-impact-project-worktree'):work.workspace;
+  if(!peer&&!work)throw new Error('formal_original_interrupted_review_unverified');
+  const workspace=peer?join(this.directory,'round-'+this.round+'-impact-project-worktree'):work!.workspace;
   const executable=(peer?this.aiSelections.verifier_impact?.executable:this.aiSelections.reviewer?.executable)??this.config.codexExecutable;
   const checkPeer=async()=>{
    if(peer&&(await gitReadOnly(workspace,['rev-parse','HEAD'])!==this.request.candidate.H||
@@ -314,7 +317,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const prior=peer?stages[0]:undefined;
   if(peer&&!prior?.returned)throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
-  const gap=state.canCheckRefusedReview?
+  const gap=state.canCheckInvalidAgy?
+   {reason:'formal_agy_response_format_invalid' as const,lane:readClosedAgyFormatFailure(this.request,original.stage).lane}:
+   state.canCheckRefusedReview?
    {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable)}:
    peer&&formalPeerIsAgy(this.request)?
    {reason:'formal_agy_permission_interrupted' as const,

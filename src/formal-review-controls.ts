@@ -1,4 +1,6 @@
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
+import {readClosedAgyFormatFailure} from './formal-capture-gap.js';
+import type {FormalCaptureGap} from './formal-review-store.js';
 import {assertFormalDeliveryFile,sameFormalPR,type FormalPRIdentity,type FixedDeliveryFile} from './formal-delivery-context.js';
 import {projectFormalIssue} from './formal-delivery-work.js';
 import {FormalWorkCriteriaChanged,formalWorkCriteria,sharedCombinationEvidence,type FormalCombinationBinding,type FormalCriteriaStaleness,type SharedFormalAdoption} from './project-work.js';
@@ -151,11 +153,11 @@ export class FormalReviewControls{
   const nativeCommand=controllerActive&&!s.stopped?this.hosts.get(s.operation)?.dual.kimi?.currentCommandApproval():null;
   const materialStatus=r?.status==='pass'||r?.recordedStatus==='pass'?q?.formalReviews().reviewMaterialStatus(s.operation):undefined;
   const nativeReviewClosed=r?.status==='needs_evidence'&&
-    ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','native_model_cyber_policy_refused'].includes(s.captureGap?.reason);
+    ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','native_model_cyber_policy_refused'].includes(s.captureGap?.reason);
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(formalPeerIsAgy(s.request)?{formalPeerCompany:'Google',formalPeerModel:s.request.aiSelections.verifier_impact.model}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
-   ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted'].includes(s.captureGap?.reason)),
+   ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid'].includes(s.captureGap?.reason)),
    canCheckRefusedReview:!controllerActive&&!s.terminal&&(s.canCheckRefusedReview||s.captureGap?.reason==='native_model_cyber_policy_refused'),controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
  private async verifyHistoricalWork(q:QueueStore,s:Row){
   const records=q.formalReviews(),request=s.request as FormalFrozenRequest,source=request.historicalWorkTestSource?records.state(request.historicalWorkTestSource):s;
@@ -1141,7 +1143,7 @@ export class FormalReviewControls{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
    const settling=state.canCheckEndedFix||state.canCheckInterruptedReview||state.canCheckRefusedReview||
-     !state.terminal&&['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','native_model_cyber_policy_refused'].includes(state.captureGap?.reason);
+     !state.terminal&&['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_response_format_invalid','native_model_cyber_policy_refused'].includes(state.captureGap?.reason);
    if((state.terminal||state.stopped||state.detail?.reason==='native_model_cyber_policy_refused')&&!settling)return this.public(state,q);
    if(!settling)admit?.(state.request);
   }finally{q.close();}
@@ -1377,8 +1379,10 @@ export class FormalReviewControls{
   }catch(error){
    const records=q.formalReviews(),state=records.state(operation),reason=error instanceof Error?error.message:'formal_execution_unknown';
    const refused=state.canCheckRefusedReview||state.captureGap?.reason==='native_model_cyber_policy_refused';
-   records.progress(operation,'waiting',{reason:refused?'native_model_cyber_policy_refused':reason,
-    ...(refused&&reason!=='native_model_cyber_policy_refused'?{closeoutReason:reason}:{}),
+   const invalid=state.canCheckInvalidAgy||state.captureGap?.reason==='formal_agy_response_format_invalid';
+   const displayed=refused?'native_model_cyber_policy_refused':invalid?'formal_agy_response_format_invalid':reason;
+   records.progress(operation,'waiting',{reason:displayed,
+    ...(displayed!==reason?{closeoutReason:reason}:{}),
     originalExecutionRetained:true,...(state.request.peerMode?{formalPeer:formalPeerSummary(state.request)}:{})});
    throw error;
   }finally{
@@ -1388,10 +1392,15 @@ export class FormalReviewControls{
    }
   }
  }
- private async stageReport(request:FormalFrozenRequest,record:ReturnType<FormalReviews['stage']>){
+ private async stageReport(request:FormalFrozenRequest,record:ReturnType<FormalReviews['stage']>,gap?:FormalCaptureGap){
   const {stage,dispatched,returned}=record;
   const result={key:stage.key,role:stage.role,result:returned?.result??null,proof:returned?.proof??null};
   if(!dispatched||returned)return result;
+  if(gap?.reason==='formal_agy_response_format_invalid'&&gap.unretainedStage===stage.key){
+   const lane=gap.lanes.find(l=>l.role==='verifier_impact');
+   if(!lane)throw new Error('formal_capture_gap_unbound');
+   return {...result,rejectedAgyReport:readClosedAgyFormatFailure(request,stage,lane).final};
+  }
   const codexPeer=stage.role==='verifier_impact'&&!!request.peerMode;
   if(!codexPeer&&stage.role!=='reviewer'&&stage.role!=='fix')return result;
   const round=stage.key.split('/')[0];
@@ -1405,7 +1414,7 @@ export class FormalReviewControls{
   try{
    const s=await this.criteriaView(q,await this.currentView(q,q.formalReviews().state(operation)));
    this.selectedReview(q.formalReviews(),id,s);
-   const stages=await Promise.all(s.stages.map((stage:ReturnType<FormalReviews['stage']>)=>this.stageReport(s.request,stage)));
+   const stages=await Promise.all(s.stages.map((stage:ReturnType<FormalReviews['stage']>)=>this.stageReport(s.request,stage,s.captureGap)));
    return {...this.public(s,q),material:s.request.material,prompts:s.request.prompts,
     ...(s.request.workflowReview?{workflowReview:s.request.workflowReview}:{}),...(s.request.effectiveSystems?{effectiveSystems:s.request.effectiveSystems}:{}),
     fullStages:stages,result:s.terminal?.result??null,...(s.request.projectCombination?{projectWorkBinding:s.request.projectCombination}:{}),
