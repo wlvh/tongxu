@@ -973,7 +973,13 @@ export class FormalReviewControls{
     throw new Error('formal_original_project_work_changed');
    const dual=published?!!published.request.workflowReview:!!workflowRevision||entry.workflowContract==='coding-loop-v2';
    const capture=()=>dual?captureFormalReviewAI(live.candidate.repository):captureRoleAI(['reviewer','verifier_fact','verifier_impact'],live.candidate.repository);
-   const preferences=()=>this.readPreferences?withAIPreferences(this.readPreferences(),capture):capture();
+   const snapshot=this.readPreferences?.()??currentAIPreferences();
+   const preferences=()=>snapshot?withAIPreferences(snapshot,capture):capture();
+   const dualSelections=dual?preferences():null;
+   const peerMode=dualSelections?selectFormalPeerMode(dualSelections.verifier_impact):undefined;
+   const restriction=snapshot?.nativeExecution;
+   if(dual&&restriction&&restriction!=='inherit'&&!peerMode)
+    throw new Error('project_review_native_restriction_unsupported');
    if(published?.request.projectWork&&requestedWork&&canonical(published.request.projectWork)!==canonical(requestedWork))
     throw new Error('formal_original_project_work_changed');
    const projectWork=dual?(requestedWork??published?.request.projectWork):undefined;
@@ -1001,8 +1007,6 @@ export class FormalReviewControls{
    if(historicalWorkRevalidation&&(!explicit||published.request.project.testPlanSha256!==entry.repair.testPlanSha256||
       !mayRevalidatePublishedWorkTest(published.request,criteria,fixed.reviewFixRecord.projectWorkVerification)))
     throw new Error('formal_historical_work_test_explicit_required');
-   const dualSelections=dual?preferences():null;
-   const peerMode=dualSelections?selectFormalPeerMode(dualSelections.verifier_impact):undefined;
    if(dualSelections?.reviewer&&dualSelections.reviewer.tool!=='codex')throw new Error('ai_selected_provider_not_supported_by_operation');
    const original=records.currentSource(source.item);
    const select=()=>q.candidateStatuses({...live.candidate,targetRef:live.candidate.target})
@@ -1083,9 +1087,6 @@ export class FormalReviewControls{
    const agy=aiSelections?.verifier_impact?.tool==='agy';
    const effectiveSystems=(peerMode||agy)&&workflowReview?{correctness:formalSeatPrompt(workflowReview.correctness.system,peerMode,agy),
      peer:formalSeatPrompt(workflowReview.impact.system,peerMode,agy)}:undefined;
-   const restriction=currentAIPreferences()?.nativeExecution;
-   if(workflowReview&&restriction&&restriction!=='inherit'&&!peerMode)
-     throw new Error('project_review_native_restriction_unsupported');
    const nativePrimary=workflowReview&&config.executionKind!=='fixture'?
      {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{}}:{};
    // The review checkout can be opened under the receive grant. The write

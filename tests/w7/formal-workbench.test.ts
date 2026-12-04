@@ -3344,6 +3344,13 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json','no-
  snapshot.roles.formal_peer!.model='claude-opus-5-5';
  await assert.rejects(f.controls.prepare(f.entry.id,'wrong-model-company'),/formal_peer_selection_invalid/);
  snapshot.roles.formal_peer!.model=model;
+ if(mode===null){
+  snapshot.nativeExecution='read-only';
+  await assert.rejects(f.controls.prepare(f.entry.id,'restricted-background-entry'),/project_review_native_restriction_unsupported/);
+  assert.equal((await f.calls()).length,0);
+  assert.equal((await peer.calls()).length,0);
+  delete snapshot.nativeExecution;
+ }
  const prepared=await f.controls.prepare(f.entry.id,'formal-google-original');
  await f.controls.begin(f.entry.id,prepared.operation);
  if(permission){

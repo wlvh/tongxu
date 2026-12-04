@@ -202,7 +202,7 @@ function renderAISettings(){
   root.append(el('p','模型和强度来自当前 CLI 返回的目录。检测与保存不发送模型问题；服务端认证和额度以实际请求结果为准，执行仍检查任务范围和权限。','small'));
   if(!page.value){root.append(el('p',page.loading?'正在读取设置…':'尚未读取设置。','empty'));$('content').replaceChildren(root);$('refresh').disabled=page.loading;return;}
   const execution=el('section',null,'panel ai-role-card');
-  const label=el('label','Codex 普通实施的权限设置');
+  const label=el('label','项目编程执行设置');
   const mode=el('select');
   for(const [value,name] of [['inherit','沿用原生配置'],['read-only','只读'],['workspace-write','使用原生工作区写入沙箱']]){
     const option=el('option',name);option.value=value;mode.append(option);
@@ -212,7 +212,7 @@ function renderAISettings(){
   label.append(mode);
   const save=el('button','保存执行设置','outline');save.type='button';save.disabled=mode.disabled;
   save.onclick=()=>saveProjectExecution(mode.value);
-  execution.append(label,save,el('p','此设置用于之后登记的普通实施。沿用原生配置时，实际权限由所选程序和运行环境决定。其他程序可通过各自的原生设置选择权限。','small'));
+  execution.append(label,save,el('p','之后启动的编程工作和审核会读取此设置。所选程序无法落实手动限制时，工作台会在发送前显示原因。选择沿用原生配置时，实际权限由所选程序和运行环境决定。','small'));
   root.append(execution);
   const workflow=el('button','查看编程工作流来源','outline');workflow.type='button';workflow.onclick=()=>openCodingWorkflowSource();root.append(workflow);
   const providers=page.value.catalog||[],list=el('details',null,'ai-provider-list');list.append(el('summary','本机调用程序 · '+providers.filter(p=>p.available).length+' 个可用入口 · '+providers.filter(p=>!p.available).length+' 个待处理（展开查看路径与版本）'));list.append(el('p','同一个程序的不同安装路径会分别列出；入口数量不代表模型数量。','small'));
