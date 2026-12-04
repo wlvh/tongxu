@@ -45,6 +45,22 @@ test('an active native command is shown without sending until its exact action i
  respond(p,0,{error:'native_command_approval_changed'},503);await action;
  assert.match(p.run('projectWorkData().actionError'),/原命令请求已经结束或发生变化/);
 });
+test('Antigravity command decisions identify the active project review',async()=>{
+ const p=await workPage(),requestId='issue-review-request',sha256='d'.repeat(64),H='a'.repeat(40);
+ p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
+ const reviewCommands=[{kind:'issue',H,sha256,allowOnce:true,command:'git status --short',cwd:'/isolated/review'}];
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[summary],
+   detail:{...detail,draft:{...detail.draft,requestId},reviewCommands}})+
+   ");view='project-work';renderProjectWork();render=()=>{};");
+ const view=p.nodes.get('content');
+ assert.match(bodyText(view),/Antigravity 正等待 Issue 审核的命令决定/);
+ assert.match(bodyText(view),new RegExp(H));
+ assert.equal(p.fetchCalls.length,0);
+ const action=find(view,'拒绝此命令').onclick(),call=p.fetchCalls[0]!;
+ assert.equal(call.path,'/api/project-work/'+summary.id+'/native-command');
+ assert.deepEqual(JSON.parse(call.options.body),{requestId,sha256,decision:'decline',review:'issue'});
+ respond(p,0,{error:'native_command_approval_changed'},503);await action;
+});
 test('empty project offers a usable start path and an Issue detail opens the same saved work without a POST',async()=>{
   const p=await workPage(),home=p.run('overview()');assert.ok(find(home,'从 Issue 开始一项工作'));
   p.run('projectWorkData().works='+JSON.stringify([summary]));const pending=p.run("openGithubItem('issues',{number:201,title:'A useful issue'})");

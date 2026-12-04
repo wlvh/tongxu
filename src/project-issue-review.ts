@@ -6,7 +6,7 @@ import {regular,exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCh
 import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {BoundedCodexSession,nativeProjectInput,projectIssueDraftSchema,readRepairSession} from './repair-native.js';
 import {acpOptions,checkAcpSessionEvents,ExtraCliSession,extraProfileFiles,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier,retainKimiDataConfig} from './additional-cli.js';
-import {agyClosedSession,verifyAgyPermissionReplies} from './agy-permissions.js';
+import {agyClosedSession,verifyAgyPermissionReplies,type AgyPermissionDecision} from './agy-permissions.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {formalSeatPrompt,independentPeerCompany} from './formal-peer-policy.js';
 import {checkCapture} from './live-process.js';
@@ -542,7 +542,12 @@ export async function readCombinationReview(parent:string,material:ReviewMateria
 }
 
 type ReviewDispatchGate=<T>(seat:'correctness'|'impact',effect:()=>T)=>T;
-export async function runProjectIssueReview(directory:string,material:ReviewMaterial,peer:ReviewPeer,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,integrationObjects?:string,dispatch?:ReviewDispatchGate,nativeReview?:NativeReview){
+export type IssueReviewCommandControl={
+  current:()=>ReturnType<ExtraCliSession['currentCommandApproval']>;
+  decide:(sha256:string,decision:AgyPermissionDecision)=>Promise<void>;
+};
+export async function runProjectIssueReview(directory:string,material:ReviewMaterial,peer:ReviewPeer,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,integrationObjects?:string,dispatch?:ReviewDispatchGate,nativeReview?:NativeReview,
+  onNativeCommand?:(control:IssueReviewCommandControl)=>void){
   if(!isProjectReviewPeer(peer)||peer.tool==='agy'&&!nativeReview)throw new Error('project_issue_review_second_company_required');
   const source=await readCodingWorkflowRevision(material.workflowRevision),correctness=source.prompt(material.integration?'pr_review_correctness':'issue_review_completion'),
     minimality=source.prompt(material.integration?'pr_review_impact':'issue_review_minimality');
@@ -563,12 +568,13 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
     const attempt=original?await original.next():directory;
     if(!original)await privateDirectory(attempt,true);
     await writeFixed(join(attempt,'request.json'),canonical(request));
-    await runReviewAttempt(attempt,request,config,verify,admit,onSession,onPeer,dispatch);
+    await runReviewAttempt(attempt,request,config,verify,admit,onSession,onPeer,dispatch,onNativeCommand);
   });
 }
 
 async function runReviewAttempt(directory:string,request:ReviewRequest,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,
-  onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,dispatch?:ReviewDispatchGate){
+  onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,dispatch?:ReviewDispatchGate,
+  onNativeCommand?:(control:IssueReviewCommandControl)=>void){
   const {material,peer,integrationObjects}=request,candidate=subject(material);
   if(!isProjectReviewPeer(peer))throw new Error('project_issue_review_second_company_required');
   const controller=registerReviewController(directory,hash(canonical(request)));
@@ -600,9 +606,18 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
       ...(material.integration?.reviewPages?{formalMaterialPaging:true as const}:{})
     });
     onSession(gpt);
-    kimi=await ExtraCliSession.open(peer.tool,peer.executable,join(directory,'minimality'),reviewSystem(request,'minimality'),request.executionKind==='fixture',false,beforeLaunch('minimality'),peerWorkspace);
+    kimi=await ExtraCliSession.open(peer.tool,peer.executable,join(directory,'minimality'),reviewSystem(request,'minimality'),
+      request.executionKind==='fixture',false,beforeLaunch('minimality'),peerWorkspace,!!onNativeCommand);
     const openedPeer=kimi;onPeer(()=>openedPeer.close());
     await kimi.select({model:peer.model,effort:peer.effort});
+    if(peer.tool==='agy')onNativeCommand?.({
+      current:()=>openedPeer.currentCommandApproval(),
+      decide:async(sha256,decision)=>{
+        await beforeTurn('minimality');
+        admit();
+        openedPeer.respondToAgyCommand(sha256,decision);
+      }
+    });
     const check=(result:unknown)=>validateFormalReview(result,material.head,hash(canonical(material)));
     const promptPeer=(input:string)=>openedPeer.prompt(reviewWireInput(request,'minimality',input),config.timeoutMs,admit,
       ()=>beforeTurn('minimality'),sendPeer,peerWorkspace?admit:undefined);

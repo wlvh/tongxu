@@ -2,7 +2,7 @@ import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,sameSupplementEnvironment,supplementPlanningDirectory,supplementPlanningStatus,type SupplementEnvironmentReview,type SupplementPlanningContext,type SupplementPlanningSource,type SupplementVerification} from './project-supplement-planning.js';
-import {hasIssueAcceptancePlan,isProjectReviewPeer,issueRevisionInput,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
+import {hasIssueAcceptancePlan,isProjectReviewPeer,issueRevisionInput,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueReviewCommandControl,type IssueRevisionContext,type ReviewMaterial} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {currentWorkIssue,issueFactAppendix,matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
@@ -47,7 +47,9 @@ type ProjectTestRegistration={repository:string;path:string;sha256:string};
 export type ProjectWorkConfiguration={root:string;executor:{path:string;sha256:string};verification:DockerConfig;preparationTimeoutMs?:number;
   projectTests?:ProjectTestRegistration[];owner:Omit<AuthorityProfile,'repository'|'issue'|'kind'|'schemaVersion'>};
 type ReviewExecutionKind = 'fixture' | 'native_capture';
-type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string};
+type ReviewCommandKind='issue'|'integration';
+type Job={stop:boolean;promise:Promise<void>;session?:BoundedCodexSession;stopPeer?:()=>Promise<void>;ownerWork?:string;
+  nativeReview?:{kind:ReviewCommandKind;H:string;control:IssueReviewCommandControl}};
 type IntegrationTarget=Pick<WorkIntegrationPreviewInput,'B'|'target'>;
 type AssertIntegrationTarget=(scope:ProjectChatScope,input:IntegrationTarget)=>void;
 export type SharedFormalAdoption={operation:string;round:number;requirementSha256:string;reviewRun:string;testPlanSha256:string};
@@ -751,7 +753,8 @@ export class ProjectWork{
       const executor=await this.executor(true);
       const nativeReview=await this.nativeIssueReviewSource(scope,material,executor);
       await runProjectIssueReview(directory,material,peer,executor,verify,admit,session=>{job.session=session;},
-        stop=>{job.stopPeer=stop;},undefined,undefined,nativeReview);
+        stop=>{job.stopPeer=stop;},undefined,undefined,nativeReview,
+        control=>{job.nativeReview={kind:'issue',H:material.head,control};});
     })().catch(()=>{/* No automatic input replay after an original capture is created. */}).finally(()=>this.issueReviews.delete(path));
     return {state:'running',issueBodySha256:d.issue.bodySha256};
   }
@@ -1196,7 +1199,13 @@ export class ProjectWork{
       !draft.stopRequested&&!draft.catalog&&!draft.restart&&draft.stage!=='prepared'&&draft.stage!=='authorizing'&&
       (!!this.activeDevelopment(scope)||hasRegisteredIssueTest(draft.issue.body)||
         this.config.projectTests?.some(test=>test.repository.toLowerCase()===scope.repository.fullName.toLowerCase())===true);
+    const reviewCommands=draft.stopRequested?[]:[...this.issueReviews.values()].flatMap(job=>{
+      const review=job.ownerWork===draft.id&&!job.stop?job.nativeReview:undefined;
+      const command=review?.control.current();
+      return review&&command?[{kind:review.kind,H:review.H,...command}]:[];
+    });
     return {draft:{...draft,issueReviewRequired:this.requiresIssueReview(scope,draft)?true as const:undefined},execution:result,history,validationProblem,fileScopedProblem,preparationModes,canPrepareRegisteredValidation,issueAcceptancePlan:hasIssueAcceptancePlan(draft.issue.body),issueReview:review,issueRevision,issueRevisionCloseout,canReviseIssue:!!revisionSource,issueProposalChoices,
+      ...(reviewCommands.length?{reviewCommands}:{}),
       issueVersion:workIssueFactView(factWork),canCheckIssueFacts:!!draft.catalog&&!!draft.preparation?.workflowPrompt&&!!draft.issue.githubIssue&&!draft.stopRequested,
       resultStatus,formalCriteria,...(explanationHistory.length?{explanationHistory}:{}),
       ...(draft.preparation&&scope.repository.defaultHead?{startingCommit:{H0:draft.preparation.H,current:scope.repository.defaultHead,target:scope.repository.defaultBranch}}:{}),
@@ -1437,7 +1446,8 @@ export class ProjectWork{
     job.promise=(async()=>{
       const executor=await this.executor(),objects=join(parent,'validation','worktree');
       await runProjectIssueReview(directory,material,peer,executor,check,admit,
-        session=>{job.session=session;},stop=>{job.stopPeer=stop;},objects,undefined,executor.executionKind==='fixture'&&peer.tool!=='agy'?undefined:{objects});
+        session=>{job.session=session;},stop=>{job.stopPeer=stop;},objects,undefined,executor.executionKind==='fixture'&&peer.tool!=='agy'?undefined:{objects},
+        control=>{job.nativeReview={kind:'integration',H:material.head,control};});
     })().catch(()=>{/* Preserve the original request and native reports. */})
       .finally(()=>this.issueReviews.delete(directory));
     return {state:'running',H:tested.H};
@@ -1934,6 +1944,16 @@ export class ProjectWork{
   }
   async answerNativeCommand(scope:ProjectChatScope,id:string,value:unknown){
     const body=value as Row,d=this.store.get(scope,id);
+    if(body?.review!==undefined){
+      if(!exactKeys(body,['review','requestId','sha256','decision'])||!['issue','integration'].includes(body.review)||
+         body.requestId!==d.requestId||!isAuthorityDigest(body.sha256)||!['accept','decline'].includes(body.decision)||d.stopRequested)
+        throw new Error('native_command_approval_changed');
+      const job=[...this.issueReviews.values()].find(job=>job.ownerWork===id&&!job.stop&&
+        job.nativeReview?.kind===body.review&&job.nativeReview?.control.current()?.sha256===body.sha256);
+      if(!job?.nativeReview)throw new Error('native_command_approval_changed');
+      await job.nativeReview.control.decide(body.sha256,body.decision);
+      return {requestId:body.requestId,sha256:body.sha256,decision:body.decision};
+    }
     if(!exactKeys(body,['requestId','sha256','decision'])||!messageId(body.requestId)||!isAuthorityDigest(body.sha256)||
        !['accept','decline'].includes(body.decision)||!d.source||!d.catalog||d.stopRequested)
       throw new Error('native_command_approval_changed');

@@ -1916,7 +1916,18 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
  const originalImpact=await readFile(peer.binary,'utf8'),model=google?'gemini-4-neon':'fixture/model-next';
  const impact=google?originalImpact.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
    .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
-   .replace('result={sessionId:session,configOptions:options()','result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()'):
+   .replace('result={sessionId:session,configOptions:options()','result={sessionId:session,_meta:{antigravity:{tier:{id:"g1-ultra-lite-tier"}}},configOptions:options()')
+   .replace("let session=","let waiting;let session=")
+   .replace("if(!m.method)return;","if(!m.method){if(waiting&&m.id==='review-read'&&m.result?.outcome?.optionId==='allow'){emit(waiting.chunk);emit({id:waiting.id,result:{stopReason:'end_turn'}});waiting=null;}return;}")
+   .replace('emit(chunk(outputText));',`{
+     if(turn===1){
+       waiting={id:m.id,chunk:chunk(outputText)};
+       emit({id:'review-read',method:'session/request_permission',params:{sessionId:session,toolCall:{toolCallId:'review-read',
+         kind:'execute',rawInput:{CommandLine:'git status --short'}},options:[{optionId:'allow',kind:'allow_once'},{optionId:'deny',kind:'reject_once'}]}});
+       return;
+     }
+     emit(chunk(outputText));
+   }`):
    originalImpact;
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
@@ -1940,8 +1951,19 @@ for(const scenario of ['approval','native-approval','native-agy','blockers','sec
  const first=secondWork?work['store'].create(scope,{...initial,id:randomUUID(),goal:'Verify the first work’s different goal'}):undefined;
  const draft=work['store'].create(scope,{...initial,...(first?{issueReviewSourceWork:first.id}:{})},!first);
  const directory=work['issueReviewPath'](material);await mkdir(dirname(directory),{recursive:true});
- await runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},undefined,undefined,
-   useNative?{objects:f.entry.objects}:undefined);
+ let commandControl:import('../../src/project-issue-review.js').IssueReviewCommandControl|undefined;
+ const reviewing=runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},undefined,undefined,
+   useNative?{objects:f.entry.objects}:undefined,google?control=>{commandControl=control;}:undefined);
+ if(google){
+  await Promise.race([reviewing.then(()=>assert.fail('native command should wait for a decision')),
+    waitFor(async()=>!!commandControl?.current())]);
+  const command=commandControl!.current()!;
+  assert.equal(command.command,'git status --short');
+  await assert.rejects(commandControl!.decide('0'.repeat(64),'accept'),/native_command_approval_changed/);
+  await commandControl!.decide(command.sha256,'accept');
+  await assert.rejects(commandControl!.decide(command.sha256,'accept'),/native_command_approval_changed/);
+ }
+ await reviewing;
  if(useNative){
   const original=async(seat:string)=> (await readFile(join(directory,seat,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
   const first=await original('correctness'),second=await original('minimality');
