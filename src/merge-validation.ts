@@ -22,6 +22,7 @@ export function mergeVerificationIdentity(report:Row,read:(sha256:string)=>Buffe
     tools:stage.tools.map((tool:Row)=>{
       const connection=tool.sandbox&&JSON.parse(read(tool.sandbox.sha256).toString()).connection;
       return {id:tool.id,argv:tool.argv,status:tool.status,exit:tool.exitCode,
+        stdoutSha256:tool.stdout?.sha256??null,stderrSha256:tool.stderr?.sha256??null,
         ...(tool.sampleSet?{samples:tool.sampleSet}:{}),
         environment:connection&&{image:connection.imageId??connection.config.image,engine:connection.engineId,
           server:connection.serverVersion,config:connection.config,client:connection.clientSha256,

@@ -269,7 +269,7 @@ test('serialized provider receipts and request path/payload overrides cannot cre
   const q=await QueueStore.open(f.store);try{assert.equal(q.merges().status(f.operation).operation,f.operation);}finally{q.close();}
 });
 test('actual-version validation consumes a new explicit fixture W2 packet and a separately executed fixture receiver, never an old PASS',async t=>{
-  for(const format of ['current','legacy','changed-environment']){
+  for(const format of ['current','legacy','changed-environment','changed-output']){
   const f=await ready(t,'base-race');await managedMergeAction(f.store,f.operation,'run');if(format==='legacy')expandedIndexFixture(f);
   const reference=format==='legacy'?f.q.merges().validationReferences(f.operation)[1]!:f.q.merges().validationInput(f.operation),actual=JSON.parse(reference.toString()).actual;
   await assert.rejects(validateManagedMerge(f.store,f.operation,f.store,f.operation),/separate_actual_version/);
@@ -282,8 +282,8 @@ test('actual-version validation consumes a new explicit fixture W2 packet and a 
   const report=JSON.parse((await readFile(join(verification,'verification.json'))).toString());report.id='explicit-actual-version-fixture';report.startedAt=at;report.finishedAt=at;report.inputs[0].candidate=manifest.candidate;report.inputs[0].manifestHash=hash(manifestBytes);report.inputs[0].manifest={sha256:hash(manifestBytes),path:`raw/${hash(manifestBytes)}.bin`,bytes:manifestBytes.length};await writeFile(join(verification,report.inputs[0].manifest.path),manifestBytes,{mode:0o600});
   if(format==='changed-environment')report.toolVersions={...report.toolVersions,node:'v99.1.0'};
   const finalTool=report.stages.at(-1).tools[0];
-  if(format==='current')for(const stream of ['stdout','stderr']){
-    const output=Buffer.from(`Explicit fixture ${stream} with reporter timing 21.7ms\n`),sha256=hash(output);
+  if(format==='changed-output')for(const stream of ['stdout','stderr']){
+    const output=Buffer.from(`Explicit fixture ${stream} observed a different commit parent\n`),sha256=hash(output);
     finalTool[stream]={sha256,path:`raw/${sha256}.bin`,bytes:output.length};
     await writeFile(join(verification,finalTool[stream].path),output,{mode:0o600});
   }
@@ -330,7 +330,7 @@ test('actual-version validation consumes a new explicit fixture W2 packet and a 
       assert.equal(f.q.merges().status(f.operation).merge.phase,'merged_pending_verification');
     }finally{db.close();}
   }
-  if(format==='changed-environment'){
+  if(format==='changed-environment'||format==='changed-output'){
     await assert.rejects(validateManagedMerge(f.store,f.operation,store,received.operation),/actual_merge_formal_review_required/);
     assert.equal(f.q.merges().status(f.operation).merge.phase,'merged_pending_verification');
     assert.equal(f.q.status().claims.length,1);
@@ -353,6 +353,7 @@ test('actual-version equivalence keeps declared comparisons, stage outcomes and 
   const sampleSet=(content:string)=>samples({samples:[{id:'behavior',status:'ok',content,identity:'behavior',source:'fixture',sideEffects:null}]},['behavior'],true);
   const image='sha256:'+hash('fixture image X');
   const tool={id:'fixture',argv:['/fixture/runner'],status:'completed',exitCode:0,
+    stdout:{sha256:hash('checked parent metadata for the reviewed commit')},stderr:{sha256:hash('')},
     sandbox:sandbox(image),sampleSet:sampleSet('expected behavior')};
   const report={schemaVersion:2,planHash:hash('fixture plan'),dependencyHash:hash('fixture dependencies'),toolVersions:{runner_verification_sha256:hash('fixture runner')}};
   const identity=(observation:typeof tool,baseline=tool)=>mergeVerificationIdentity({...report,stages:[
@@ -365,6 +366,8 @@ test('actual-version equivalence keeps declared comparisons, stage outcomes and 
   assert.notEqual(identity(tool,{...tool,sandbox:sandbox(image,501,21)}),expected);
   assert.notEqual(identity(tool,{...tool,sampleSet:sampleSet('different baseline')}),expected);
   assert.notEqual(identity({...tool,exitCode:1}),expected);
+  assert.notEqual(identity({...tool,stdout:{sha256:hash('checked different parent metadata')}}),expected);
+  assert.notEqual(identity({...tool,stderr:{sha256:hash('different deployment environment')}}),expected);
 });
 test('confirmed unsent cancellation releases the queue target and reports original resource facts without assuming a refund',async t=>{
   const f=await ready(t,'draft');await managedMergeAction(f.store,f.operation,'run');assert.equal(f.ledger.state().claims.length,1);
