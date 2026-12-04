@@ -81,8 +81,23 @@ async function normalKimi(t:test.TestContext,resources=false,baselineMode='compl
  const scan=await post('/api/ai-settings/scan'),provider=scan.catalog.find((p:any)=>p.path===k.binary);assert.equal(provider.capabilities.receptionReports,true);assert.equal((await k.calls()).length,0);let revision=0;
  const choose=async(model:string|null)=>{const changed=await post('/api/ai-settings/role',{revision,role:'receiver',choice:model?{providerId:provider.id,model,effort:'future-depth'}:null});revision=changed.revision;};await choose('fixture/model-next');
  const changed=async(id:number)=>{await f.observed.source.change({comments:[{id,user:{id:15},body:'Explicit new reception material '+id}]});await f.post('check');return (await f.get()).tasks[0].currentPacket;};
- return {...f,k,postAI:post,choose,changed,probe:probe!,unavailable:()=>{unavailable=true;}};
+ const restrict=async(mode:'inherit'|'read-only')=>{const changed=await post('/api/ai-settings/native-execution',{revision,mode});revision=changed.revision;};
+ return {...f,k,postAI:post,choose,changed,restrict,probe:probe!,unavailable:()=>{unavailable=true;}};
 }
+test('independent reception respects an explicit native restriction and resumes with restored defaults',async t=>{
+ const f=await normalKimi(t),packet=await f.changed(95),existing=f.q.status().operations.length;
+ await f.restrict('read-only');
+ await f.post('start',{expectedPacket:packet});
+ const blocked=await f.settled();
+ assert.equal(blocked.entry.problem,'receiver_native_restriction_unsupported');
+ assert.equal(f.q.status().operations.length,existing);
+ assert.equal((await f.k.calls()).length,0);
+ await f.restrict('inherit');
+ await f.post('start',{expectedPacket:packet});
+ const completed=await f.settled();
+ assert.equal(completed.entry.phase,'returned',JSON.stringify(completed.entry));
+ assert.equal((await f.k.calls()).length,1);
+});
 test('normal project AI settings freeze Kimi per new packet, read full originals and retain old choices after model changes and cold reopen',async t=>{
  const f=await normalKimi(t),packet=await f.changed(91);await f.post('start',{expectedPacket:packet});const first=await f.settled();assert.equal(first.entry.phase,'returned',JSON.stringify(first.entry));assert.equal((await f.k.calls()).length,1);assert.equal(await f.count(),1);
  const frozen=f.q.receiverState(first.entry.operation);assert.equal(JSON.parse(frozen.plan.toString()).ai.roles.receiver.model,'fixture/model-next');const original=await readFile(join(frozen.receiver.directory,'kimi/stdout.ndjson'));

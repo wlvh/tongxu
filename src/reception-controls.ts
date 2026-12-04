@@ -159,6 +159,10 @@ export class ReceptionControls{
       if(item.summary.actualMerge&&this.project&&q.actualMergeReviewSubject(f.source.item,expectedPacket)?.repositoryId!==this.project.repository)
         throw new Error('formal_composition_review_repository_changed');
       if(original?.result?.receiver)return await reconcileReception(f.source.store,original.id);
+      const prepared=before.operations.some((operation:Row)=>operation.packet===expectedPacket&&q.receiverPreparedPlan(operation.id));
+      const preferences=prepared?undefined:this.readPreferences?.()??currentAIPreferences(['receiver']);
+      if(preferences?.nativeExecution&&preferences.nativeExecution!=='inherit')
+        throw new Error('receiver_native_restriction_unsupported');
       await this.refreshSources(q,f.source.item,expectedPacket);item=snapshot().items[0];if(!item||item.currentPacket!==expectedPacket)throw new Error('reception_material_changed_refresh_required');
       const composition=item.summary.composition;
       if(composition&&(template.schemaVersion!==2||!template.memberSources||template.memberSources.length!==composition.subject.members.length||
@@ -189,7 +193,7 @@ export class ReceptionControls{
       else{
         if(file)throw new Error('reception_original_plan_binding_missing');
         const capture=()=>{const selected=captureRoleAI(['receiver'],candidate.repository);if(!selected.receiver)return undefined;const snapshot=currentAIPreferences(['receiver'])!,scope=snapshot.scope;return {revision:snapshot.revision,scope:{account:{id:scope.account.id},repository:{id:scope.repository.id,nodeId:scope.repository.nodeId,fullName:scope.repository.fullName}},roles:{receiver:selected.receiver}};};
-        const ai=this.readPreferences?withAIPreferences(this.readPreferences(),capture):capture(),plan=await freezeReceiverWorkflow({...base,...(ai?{ai}:{})},q,expectedPacket);bytes=Buffer.from(canonical(plan));parseReceiverPlan(bytes);
+        const ai=preferences?withAIPreferences(preferences,capture):capture(),plan=await freezeReceiverWorkflow({...base,...(ai?{ai}:{})},q,expectedPacket);bytes=Buffer.from(canonical(plan));parseReceiverPlan(bytes);
       }
       a.enableGovernedReceiver();
       for(const request of requests)await prepareResourceRequest(f.source.store,Buffer.from(canonical(request)),'receiver');
