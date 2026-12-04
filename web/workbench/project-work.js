@@ -190,11 +190,11 @@ function renderProjectWork(){
       if(result.formalWork){
         shared.append(formalReviewPanel(result.formalWork.source,result.formalWork));
         const candidate=result.formalWork.candidate;
-        const sources=new Set((state.receptions||[]).filter(entry=>{
+        const sources=new Set((state?.receptions||[]).filter(entry=>{
           const c=entry.candidate;
           return c?.repository===candidate.repository&&c.pr===candidate.pr&&c.H===result.H&&c.B===result.B&&c.targetRef===result.target;
         }).map(entry=>entry.source));
-        for(const task of state.tasks||[])if(sources.has(task.id)){
+        for(const task of state?.tasks||[])if(sources.has(task.id)){
           const reception=receptionPanel(task);
           if(reception)shared.append(reception);
         }

@@ -112,6 +112,23 @@ test('a shared supplement exposes its own reviewed contract, exact revision acti
   assert.deepEqual(JSON.parse(p.sends[3]!.options.body),{requestId:A,member:B,revise});
   await finish(3,recheck,historical);
 });
+test('a shared supplement review polls until its report returns even after all member receipts are complete',async()=>{
+  const p=await page(),receipt={id:B,target:{source:'A',requestId:A,task:'task-A',operation:A},originalRequestId:A,
+    text:'Keep the request visible',original:{completeCapture:true}};
+  const group={id:A,state:'running',members:[{id:B,target:receipt.target}],planning:{state:'running'}};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A})})`);
+  const load=p.run('loadProjectChat()');
+  p.calls[0]!.resolve(list);await flush();
+  p.calls[1]!.resolve({messages:[],supplements:[receipt],sharedSupplements:[group]});await load;
+  assert.equal(p.timers.size,1);
+  const poll=p.fireTimer();
+  p.calls[2]!.resolve(list);await flush();
+  p.calls[3]!.resolve({messages:[],supplements:[receipt],sharedSupplements:[{...group,state:'reviewed',planning:{state:'returned'}}]});
+  await poll;
+  assert.equal(p.run('chatData().sharedSupplements[0].planning.state'),'returned');
+  assert.equal(p.timers.size,0);
+  assert.equal(p.sends.length,0);
+});
 test('shared preparation identifies the member lacking a tested candidate without adopting the request',async()=>{
   const p=await page(),id=randomUUID(),first=randomUUID(),second=randomUUID();
   const a={source:'A',requestId:A,task:'task-A',operation:A},b={source:'B',requestId:B,task:'task-B',operation:B};

@@ -14,6 +14,20 @@ const list={available:true,settings:null,works:[summary]},detail={draft:{...summ
 const respond=(p:Awaited<ReturnType<typeof workPage>>,index:number,body:unknown,status=200)=>
   p.fetchCalls[index]!.resolve({ok:status<400,status,json:async()=>body});
 const bodyText=(node:any):string=>[node.textContent,...(node.children??[]).map(bodyText)].join('\n');
+test('a saved shared delivery opens while the workspace reception snapshot is loading',async()=>{
+ const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),T='c'.repeat(40),target='refs/heads/main';
+ const delivery={H,B,T,target,criteria:{testPlanSha256:'d'.repeat(64)},
+   formalWork:{source:'shared-pr',candidate:{repository:'fixture/repo1',pr:72,H,B,targetRef:target}}};
+ const d={...detail,sharedRequests:[{requestId:'shared-receipt',conversationId:summary.conversationId,delivery}]};
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,detail:d,works:[summary]})+
+   ");state=null;formalReviewPanel=()=>el('p','原正式审核记录');view='project-work';renderProjectWork();");
+ const content=p.nodes.get('content');
+ assert.match(bodyText(content),/共同组合成果/);
+ assert.match(bodyText(content),/原正式审核记录/);
+ p.run("state={receptions:[{source:'shared-pr',candidate:projectWorkData().detail.sharedRequests[0].delivery.formalWork.candidate}],tasks:[{id:'shared-pr'}]};receptionPanel=()=>el('p','原接收记录');renderProjectWork();");
+ assert.match(bodyText(content),/原接收记录/);
+ assert.equal(p.fetchCalls.length,0);
+});
 test('ordinary work reveals the original model refusal without reporting a test result or sending work',async()=>{
  const p=await workPage(),id='refused-request',reason='native_model_cyber_policy_refused';
  p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
