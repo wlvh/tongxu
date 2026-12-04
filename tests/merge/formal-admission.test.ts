@@ -2097,7 +2097,7 @@ test('a new verified common Issue revision reuses the tested group but needs its
   await loop.drain();
 });
 
-test('an adopted ordinary work requirement makes the original group review historical until its newly tested scope is reviewed',
+test('a prepared ordinary requirement makes the original group review historical until its newly tested scope is reviewed',
   {...realCompositionDocker,timeout:480000},async t=>{
   const {firstUseProjectWork}=await import('../project-repair/first-use-fixture.js'),{fixtureRoots}=await import('../project-repair/fixture.js');
   const roots:string[]=[];
@@ -2135,7 +2135,7 @@ test('an adopted ordinary work requirement makes the original group review histo
     return {
       pending:async()=>{
         assert.deepEqual(await memberFacts(),originalFacts);
-        t.diagnostic(JSON.stringify({oldGroupReview:old.operation,memberPR:{H:originalFacts.H,B:originalFacts.B,unchanged:true},ordinaryAdoptedAndAwaitingCoverage:true}));
+        t.diagnostic(JSON.stringify({oldGroupReview:old.operation,memberPR:{H:originalFacts.H,B:originalFacts.B,unchanged:true},ordinaryPreparedAndAwaitingCoverage:true}));
         await assert.rejects(group.run,/formal_composition_work_verification_pending/);
         assert.deepEqual(await x.modelInputs(),before);
         await page.reopen();

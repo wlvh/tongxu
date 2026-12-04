@@ -4221,8 +4221,14 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await submitNote(notes[0]!);
      const progress=async()=>(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements;
      if(composition){
-       const pending=await until(progress,rows=>rows.find((row:any)=>row.id===notes[0]!.id)?.original.adopted);
+       const pending=await until(progress,rows=>{
+         const original=rows.find((row:any)=>row.id===notes[0]!.id)?.original;
+         return original?.status==='prepared'&&original.requirementSha256&&original.resumable;
+       });
        const {original}=pending.find((row:any)=>row.id===notes[0]!.id);
+       assert.equal(original.delivered,false);
+       assert.equal(original.adopted,false);
+       assert.equal(original.dispatchRecorded,false);
        assert.equal(original.coveringCandidate,null);
        assert.equal((await detail(b)).draft.delivery.H,workHead);
        await composition.pending();
