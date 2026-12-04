@@ -1653,7 +1653,10 @@ export class ProjectWork{
     if(d.preparation?.registeredValidation&&!allowExpired)this.registeredStartGrant(scope,d);
     if(d.currentCheck){
       if(canonical(current.currentCheck)!==canonical(d.currentCheck))throw new Error('project_work_current_check_changed');
-      assertWorkCurrent(d.currentCheck,this.currentBinding(d),allowExpired);
+      // The registered failure still pins its original check after an explicit
+      // continuation replaces the previous restart intent on this draft.
+      const originalCheck=allowExpired&&d.restart?.predecessor.resumeNative&&d.version===d.restart.predecessor.version;
+      assertWorkCurrent(d.currentCheck,originalCheck?undefined:this.currentBinding(d),allowExpired);
     }
   }
   private async checkPreparedSource(scope:ProjectChatScope,d:ProjectWorkDraft,issue:Issue,head:string|null|undefined){
