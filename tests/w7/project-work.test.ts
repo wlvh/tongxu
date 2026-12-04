@@ -967,6 +967,12 @@ test('fixed material reads preserve exact Git bytes and omit unrelated large/bin
 test('project location verifies the selected repository without modifying a dirty user checkout',async t=>{
   const f=await repository(t);await writeFile(join(f.source,'code.mjs'),'user dirty');const index=await readFile(join(f.source,'.git','index'));
   assert.equal(await verifyRepositoryPath(scope,f.source),f.source);await assert.rejects(verifyRepositoryPath({...scope,repository:{...scope.repository,fullName:'fixture/other'}},f.source),/identity_mismatch/);
+  await git(f.source,['remote','rename','origin','github']);
+  await git(f.source,['remote','add','origin',f.root]);
+  const config=await readFile(join(f.source,'.git','config'));
+  assert.equal(await verifyRepositoryPath(scope,f.source),f.source);
+  await assert.rejects(verifyRepositoryPath({...scope,repository:{...scope.repository,fullName:'fixture/other'}},f.source),/identity_mismatch/);
+  assert.deepEqual(await readFile(join(f.source,'.git','config')),config);
   assert.equal(await readFile(join(f.source,'code.mjs'),'utf8'),'user dirty');assert.deepEqual(await readFile(join(f.source,'.git','index')),index);
 });
 test('complete results return to a real project branch; receipt recovery never overwrites dirty source or external result changes',async t=>{

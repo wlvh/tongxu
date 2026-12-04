@@ -6,7 +6,7 @@ import {join,resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,exists,git,mutateGit,safeEnv,processState} from './repair-workspace.js';
+import {regular,exists,git,gitReadOnly,mutateGit,safeEnv,processState} from './repair-workspace.js';
 import {parseAuthorityProfile,ownerDecisionText,type AuthorityProfile,type OwnerProposal} from './authority-contract.js';
 import {parseOwnerDecision,readOwnerSource} from './authority-source.js';
 import {QueueStore} from './queue-store.js';
@@ -20,9 +20,17 @@ export async function writeFixed(path:string,bytes:string,maximum=2*1024*1024){
 }
 export async function verifyRepositoryPath(scope:ProjectChatScope,path:string){
   if(!path.startsWith('/'))throw new Error('project_work_repository_path_invalid');
-  let selected:string,remote:string;try{selected=await realpath(resolve(path));if(!(await lstat(selected)).isDirectory()||await git(selected,['rev-parse','--show-toplevel'])!==selected)throw new Error();remote=await git(selected,['config','--get','remote.origin.url']);}catch{throw new Error('project_work_repository_path_invalid');}
-  const match=/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(remote);
-  if(!match||match[1]!.toLowerCase()!==scope.repository.fullName.toLowerCase())throw new Error('project_work_repository_identity_mismatch');return selected;
+  let selected:string,remotes:string;
+  try{
+    selected=await realpath(resolve(path));
+    if(!(await lstat(selected)).isDirectory()||await gitReadOnly(selected,['rev-parse','--show-toplevel'])!==selected)throw new Error();
+    remotes=await gitReadOnly(selected,['config','--null','--get-regexp','^remote\\..*\\.url$']);
+  }catch{throw new Error('project_work_repository_path_invalid');}
+  const github=/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/;
+  const expected=scope.repository.fullName.toLowerCase();
+  const matches=remotes.split('\0').some(entry=>github.exec(entry.slice(entry.indexOf('\n')+1))?.[1]?.toLowerCase()===expected);
+  if(!matches)throw new Error('project_work_repository_identity_mismatch');
+  return selected;
 }
 /** Acquire only the selected immutable commit when absent. No checkout,
  * branch, index, FETCH_HEAD or remote configuration is changed. */
