@@ -17,8 +17,10 @@ export type ActualMergeRelease={store:string;operation:string;base:string;tree:s
  * Keep result lines, diagnostics, summaries, and arbitrary command output. */
 function verificationStdout(tool:Row,read:(sha256:string)=>Buffer){
   const sha256=tool.stdout?.sha256??null;
+  const inlineTest=Array.isArray(tool.argv)&&tool.argv[1]==='-e'&&typeof tool.argv[2]==='string'&&
+    /\brequire\(\s*(['"])node:test\1\s*\)/.test(tool.argv[2]);
   if(!sha256||tool.status!=='completed'||tool.exitCode!==0||!Array.isArray(tool.argv)||
-     typeof tool.argv[0]!=='string'||basename(tool.argv[0])!=='node'||!tool.argv.includes('--test'))
+     typeof tool.argv[0]!=='string'||basename(tool.argv[0])!=='node'||!tool.argv.includes('--test')&&!inlineTest)
     return sha256;
   const raw=read(sha256);
   if(hash(raw)!==sha256)throw new Error('actual_version_test_binding_mismatch');
