@@ -344,8 +344,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    state.canCheckRefusedReview?
    {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable)}:
    peer&&formalPeerIsAgy(this.request)?
-   {reason:'formal_agy_permission_interrupted' as const,
-    ...await observeInterruptedAgyPermission(this.directory,original.stage,workspace,executable)}:
+   await observeInterruptedAgyPermission(this.directory,original.stage,workspace,executable,this.request.agyLocalEvidence):
    {reason:'formal_original_native_turn_interrupted' as const,
     ...await observeInterruptedFormalReview(this.directory,original.stage,workspace,executable)};
   const current=await this.verifyEndedReviewWorkspace();

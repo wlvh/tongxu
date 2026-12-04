@@ -95,7 +95,11 @@ const agyReadName=/^agy-permission-read-[a-f0-9-]{36}$/;
 const agyOriginalFiles=[...closedCaptureFiles,'initialize.json','session.json','executable.json',
   'native-project.json','profile.json','prompt-boundaries.ndjson'];
 const agyFailedOriginals=['capture-failure.json','native-interaction-request.json'];
-const agyCaptureNames=(failed:boolean)=>failed?[...agyOriginalFiles,...agyFailedOriginals]:agyOriginalFiles;
+const agyInputAttachment='agy-review-input.json';
+const agyCaptureNames=(failed:boolean,attached=false)=>[
+  ...agyOriginalFiles,...(failed?agyFailedOriginals:[]),...(attached?[agyInputAttachment]:[])
+];
+type AgyInterruption='formal_agy_permission_interrupted'|'formal_agy_prompt_interrupted';
 
 function capturedRead(directory:string,files:Lane['files']){
   return (name:string)=>{
@@ -267,9 +271,9 @@ function readEndedAgyPermission(directory:string,files:Lane['files']){
     canonical(last)===canonical(request):
     agyClosedPendingPrompt(close,prompt,received.slice(lastUpdate+1),sessionId);
   const permissionIds=[...answered.map(row=>row.request.toolCallId),...unanswered.map(row=>row.toolCallId)];
-  if(!permission||!unanswered.length||new Set(permissionIds).size!==permissionIds.length||
+  if(new Set(permissionIds).size!==permissionIds.length||
      receivedRequests.some(row=>row.params.toolCall.status!=='pending')||
-     failed&&(unanswered.length!==1||unanswered[0]?.sha256!==permission.sha256)||
+     failed&&(!permission||unanswered.length!==1||unanswered[0]?.sha256!==permission.sha256)||
      failed&&answered.length>0||
      !terminal||
      !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||initialize.agentInfo?.name!=='Antigravity ACP Server'||
@@ -292,7 +296,13 @@ function readEndedAgyPermission(directory:string,files:Lane['files']){
        return !item||item.kind!=='execute'||item.rawInput?.CommandLine!==request.command||
          !['pending','in_progress'].includes(item.status)&&!agyPermissionTimedOut(item,request.command);
      })||
-     answered.some(({request})=>!['completed','failed'].includes(observedTools.get(request.toolCallId)?.status))||
+     answered.some(({request})=>{
+       const item=observedTools.get(request.toolCallId);
+       return !['completed','failed'].includes(item?.status)||
+         (request.path===undefined
+           ?item.kind!=='execute'||item.rawInput?.CommandLine!==request.command
+           :item.kind!=='read'||item.rawInput?.Path!==request.path);
+     })||
      [...observedTools.values()].some(item=>item.kind!=='read'&&!permissionIds.includes(item.toolCallId)&&!agyNativeSubagent(item))||
      boundaries.length!==1||boundary.schemaVersion!==1||boundary.requestId!==prompt.id||
      !Number.isSafeInteger(boundary.stdinBytes)||boundary.stdinBytes<0||
@@ -302,12 +312,20 @@ function readEndedAgyPermission(directory:string,files:Lane['files']){
      Buffer.from(input).subarray(boundary.stdinBytes).toString().split('\n')[0]!==JSON.stringify(prompt)||
      hash(JSON.stringify(prompt)+'\n')!==boundary.requestSha256)
     throw interruptedUnverified();
-  return {launch,sessionId,unanswered,answered,observedTools,initialize:sent[0].params,inputSha256:hash(text)};
+  const attachment=files[agyInputAttachment];
+  if(attachment){
+    const ref=JSON.parse(text).taskAndEvidence?.originalInput;
+    if(ref?.path!==join(directory,agyInputAttachment)||ref.bytes!==attachment.bytes||ref.sha256!==attachment.sha256)
+      throw interruptedUnverified();
+    read(agyInputAttachment);
+  }
+  const reason:AgyInterruption=unanswered.length?'formal_agy_permission_interrupted':'formal_agy_prompt_interrupted';
+  return {launch,sessionId,unanswered,answered,observedTools,initialize:sent[0].params,inputSha256:hash(text),reason};
 }
 
-export async function observeInterruptedAgyPermission(directory:string,stage:FormalStage,workspace:string,executable:string){
+export async function observeInterruptedAgyPermission(directory:string,stage:FormalStage,workspace:string,executable:string,attached=false){
   const failed=!!lstatSync(join(stage.directory,'capture-failure.json'),{throwIfNoEntry:false});
-  const files=readClosedCapture(stage.directory,agyCaptureNames(failed),undefined,failed?'old-agy-permission':'agy-closed');
+  const files=readClosedCapture(stage.directory,agyCaptureNames(failed,attached),undefined,failed?'old-agy-permission':'agy-closed');
   const original=readEndedAgyPermission(stage.directory,files),{launch,sessionId}=original;
   if(stage.role!=='verifier_impact'||launch.cwd!==workspace||launch.command!==executable||original.inputSha256!==stage.inputSha256)
     throw interruptedUnverified();
@@ -326,16 +344,19 @@ export async function observeInterruptedAgyPermission(directory:string,stage:For
   }finally{await reader.close();}
   const proof={name,files:readClosedCapture(location,closedCaptureFiles,undefined,'agy-closed')};
   const lane:Lane={role:'verifier_impact',sessionId,inputs:[stage.inputSha256],files};
-  verifyInterruptedAgyPermission(directory,stage.directory,lane,proof);
-  return {proof,lane};
+  verifyInterruptedAgyPermission(directory,stage.directory,lane,proof,original.reason);
+  return {proof,lane,reason:original.reason};
 }
 
-function verifyInterruptedAgyPermission(directory:string,original:string,lane:Lane,proof:NonNullable<FormalCaptureGap['interruptedReadback']>){
+function verifyInterruptedAgyPermission(directory:string,original:string,lane:Lane,
+  proof:NonNullable<FormalCaptureGap['interruptedReadback']>,reason:AgyInterruption){
   const failedCapture=!!lane.files['capture-failure.json'];
   if(!agyReadName.test(proof.name)||lane.role!=='verifier_impact'||
      canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
-     canonical(Object.keys(lane.files).sort())!==canonical([...agyCaptureNames(failedCapture)].sort()))throw interruptedUnverified();
-  const {launch,sessionId,unanswered,answered,observedTools,initialize,inputSha256}=readEndedAgyPermission(original,lane.files);
+     canonical(Object.keys(lane.files).sort())!==canonical(agyCaptureNames(failedCapture,!!lane.files[agyInputAttachment]).sort()))throw interruptedUnverified();
+  const ended=readEndedAgyPermission(original,lane.files);
+  if(ended.reason!==reason)throw interruptedUnverified();
+  const {launch,sessionId,unanswered,answered,observedTools,initialize,inputSha256}=ended;
   const lookup=join(directory,proof.name),files=readClosedCapture(lookup,closedCaptureFiles,proof.files,'agy-closed');
   const read=capturedRead(lookup,files),readLaunch=JSON.parse(read('launch.json'));
   const sent=rpcFrames(read('stdin.ndjson')),received=rpcFrames(read('stdout.ndjson'));
@@ -367,8 +388,10 @@ function verifyInterruptedAgyPermission(directory:string,original:string,lane:La
      tools.length!==executions.length+reads.length+native.length||executions.some(item=>!permissionIds.includes(item.toolCallId))||
      new Set(tools.map(item=>item.toolCallId)).size!==tools.length||
      answered.some(({request,accepted})=>{
-       const item=executions.find(x=>x.toolCallId===request.toolCallId),observed=observedTools.get(request.toolCallId);
-       return !item||item.rawInput?.CommandLine!==request.command||item.status!==observed.status||!accepted&&item.status!=='failed';
+       const item=(request.path===undefined?executions:reads).find(x=>x.toolCallId===request.toolCallId);
+       const observed=observedTools.get(request.toolCallId);
+       return !item||(request.path===undefined?item.rawInput?.CommandLine!==request.command:item.rawInput?.Path!==request.path)||
+         item.status!==observed.status||!accepted&&item.status!=='failed';
      })||reads.some(item=>!unobservedReads.includes(item)&&observedTools.get(item.toolCallId)?.status!==item.status)||
      [...observedTools.values()].some(item=>item.kind==='read'&&['completed','failed'].includes(item.status)&&!reads.some(x=>x.toolCallId===item.toolCallId))||
      native.some(item=>{
@@ -420,12 +443,13 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const original=join(directory,`round-${gap.round}-${name}-initial`);
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       const unresolvedLane=gap.unretainedStage===`round-${gap.round}/${name}-initial`;
-      const agyInterrupted=unresolvedLane&&gap.reason==='formal_agy_permission_interrupted';
+      const agyInterruption=gap.reason==='formal_agy_permission_interrupted'||gap.reason==='formal_agy_prompt_interrupted'?gap.reason:null;
+      const agyInterrupted=unresolvedLane&&agyInterruption;
       const agyWithoutJudgment=unresolvedLane&&['formal_agy_response_format_invalid','formal_agy_response_missing','native_model_refused'].includes(gap.reason);
       readClosedCapture(original,Object.keys(lane.files),lane.files,
         agyInterrupted&&lane.files['capture-failure.json']?'old-agy-permission':agyInterrupted||agyWithoutJudgment?'agy-closed':'complete');
       if(gap.interruptedReadback&&unresolvedLane){
-        if(agyInterrupted)verifyInterruptedAgyPermission(directory,original,lane,gap.interruptedReadback);
+        if(agyInterrupted)verifyInterruptedAgyPermission(directory,original,lane,gap.interruptedReadback,agyInterrupted);
         else verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
       }
       if(gap.reason==='native_model_cyber_policy_refused'&&unresolvedLane){

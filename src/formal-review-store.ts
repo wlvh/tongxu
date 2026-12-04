@@ -67,7 +67,7 @@ export type FormalStage={key:string;role:'reviewer'|'verifier_fact'|'verifier_im
 export type FormalCaptureGap={
   round:number;
   peerMode?:FormalPeerMode;
-  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_original_native_input_unsent'|'formal_agy_permission_interrupted'|'formal_agy_response_format_invalid'|'formal_agy_response_missing'|'native_model_cyber_policy_refused'|'native_model_refused';
+  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_original_native_input_unsent'|'formal_agy_permission_interrupted'|'formal_agy_prompt_interrupted'|'formal_agy_response_format_invalid'|'formal_agy_response_missing'|'native_model_cyber_policy_refused'|'native_model_refused';
   unsentStage?:string;
   unretainedStage?:string;
   failedPeerPrompt?:number;
@@ -1156,9 +1156,10 @@ export class FormalReviews{
     const dispatched=stages.filter(s=>s.dispatched&&s.stage.role!=='test');
     const unmatched=dispatched.filter(s=>!s.returned).map(s=>s.stage.key);
     const nativeUnsent=gap.reason==='formal_original_native_input_unsent';
+    const agyInterrupted=gap.reason==='formal_agy_permission_interrupted'||gap.reason==='formal_agy_prompt_interrupted';
     if(canonical(unmatched)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
-       gap.unretainedStage&&!['formal_review_capture_retention_limit','native_provider_subscription_quota_exhausted',
-         'formal_original_native_turn_interrupted','formal_agy_permission_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(gap.reason)||
+       gap.unretainedStage&&!agyInterrupted&&!['formal_review_capture_retention_limit','native_provider_subscription_quota_exhausted',
+         'formal_original_native_turn_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(gap.reason)||
        gap.unsentStage&&((gap.reason!=='formal_review_capture_budget'&&!nativeUnsent)||!stages.some(s=>s.stage.key===gap.unsentStage&&!s.dispatched)))
       throw new Error('formal_capture_gap_unbound');
     if(nativeUnsent){
@@ -1179,13 +1180,14 @@ export class FormalReviews{
         throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
     }else if(gap.failedPeerPrompt!==undefined)throw new Error('formal_capture_gap_unbound');
-    if(['formal_original_native_turn_interrupted','formal_agy_permission_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)){
+    if(agyInterrupted||['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)){
       const eligible=gap.reason==='native_model_cyber_policy_refused'?
         state.canCheckRefusedReview&&!gap.interruptedReadback:state.canCheckInterruptedReview&&!!gap.interruptedReadback;
       const endedStage=stages.find(s=>s.stage.key===gap.unretainedStage);
       const completeLanes=endedStage?.stage.role==='verifier_impact'?['reviewer','verifier_impact']:['reviewer'];
       if(!eligible||!endedStage||!endedStage.dispatched||endedStage.returned||
-         gap.reason==='formal_agy_permission_interrupted'&&(!formalPeerIsAgy(f.request)||endedStage.stage.role!=='verifier_impact')||
+         agyInterrupted&&(!formalPeerIsAgy(f.request)||endedStage.stage.role!=='verifier_impact')||
+         gap.reason==='formal_agy_prompt_interrupted'&&f.request.agyLocalEvidence&&!gap.lanes[1]?.files['agy-review-input.json']||
          canonical(gap.lanes.map(lane=>lane.role))!==canonical(completeLanes))
         throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
