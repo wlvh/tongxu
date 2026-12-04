@@ -1103,8 +1103,9 @@ export class FormalReviewControls{
    const agy=aiSelections?.verifier_impact?.tool==='agy';
    const effectiveSystems=(peerMode||agy)&&workflowReview?{correctness:formalSeatPrompt(workflowReview.correctness.system,peerMode,agy),
      peer:formalSeatPrompt(workflowReview.impact.system,peerMode,agy)}:undefined;
-   const nativePrimary=workflowReview&&config.executionKind!=='fixture'?
-     {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{}}:{};
+   const nativePrimary:Pick<FormalFrozenRequest,'nativePrimaryWorkspace'|'nativePrimaryLocalEvidence'>=workflowReview&&config.executionKind!=='fixture'?
+     {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{},
+       ...(material.reviewPages?{nativePrimaryLocalEvidence:true as const}:{})}:{};
    // The review checkout can be opened under the receive grant. The write
    // handoff and registered tests still reserve their respective actions.
    const projectFiles=!!workflowReview&&entry.repair.allowedPaths.length===0&&(!!nativePrimary.nativePrimaryWorkspace||

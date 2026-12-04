@@ -1431,8 +1431,8 @@ for(const effect of ['write','test start'])test('work-associated formal repair f
  }finally{await controls.drain();}
 });
 
-for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-fits','acp-overflow']){
- const acp=scenario.startsWith('acp'),long=!scenario.startsWith('short'),over=scenario.endsWith('overflow');
+for(const scenario of ['short-3','short-7','attached-primary','native-fits','native-overflow','acp-fits','acp-overflow']){
+ const attached=scenario==='attached-primary',acp=scenario.startsWith('acp'),long=!scenario.startsWith('short')&&!attached,over=scenario.endsWith('overflow');
  const requestedFiles=scenario==='short-7'||over?7:scenario==='native-fits'?1:3;
  test('formal controller keeps bounded complete originals '+scenario,async t=>{
  const workspace=await realpath(await mkdtemp(join(tmpdir(),'tongxu-capture-budget-')));
@@ -1453,7 +1453,16 @@ for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-
  for(let i=0;i<7;i++)await writeFile(join(workspace,'added-'+i+'.jsonl'),contents);
  const H=await commit('fixture candidate');
  const issue={number:72,body:'Fixture exact capture',url:'https://github.com/fixture/reception/issues/72'};
- const {f,peer}=await dualPrograms(t,'pass',undefined,{workspace,H,B,issue},scenario==='native-overflow');
+ const {f,peer}=await dualPrograms(t,'pass',attached?unusedDockerFixture:undefined,{workspace,H,B,issue},scenario==='native-overflow');
+ if(attached){
+   const register=FormalReviews.prototype.register;
+   t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
+     const {materialView:_,...project}=args[2].project;
+     args[2]={...args[2],nativePrimaryWorkspace:{},nativePrimaryLocalEvidence:true,project:{...project,nativeWorkingTree:true,
+       allowedPaths:['added-0.jsonl'],materialPaths:['AGENTS.md','SOP.md','added-0.jsonl'],protectedPaths:['AGENTS.md','SOP.md']}};
+     return register.apply(this,args);
+   });
+ }
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  const requests='(context.phase==="independent-initial"?'+JSON.stringify(paths.slice(0,requestedFiles).map(path=>'source:'+path))+':[])';
  if(acp){
@@ -1469,9 +1478,11 @@ for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-
          for(let i=0;i<outputText.length;i+=29)emit(chunk(outputText.slice(i,i+29)));
        }else emit(chunk(outputText));`));
  }else{
-   const code=codex
+   let code=codex
      .replace("problem||incomplete?'REWORK_REQUIRED':'PASS'","problem||incomplete||"+requests+".length?'REWORK_REQUIRED':'PASS'")
      .replace("coverageGaps:incomplete?['Fixture missing caller evidence']:[]","coverageGaps:"+requests);
+   if(attached)code=code.replace('context.candidate??=context.material.candidate;',
+     'context=context.taskAndEvidence??context;if(context.originalInput){context=JSON.parse(fs.readFileSync(context.originalInput.path,"utf8"));}context.candidate??=context.material.candidate;');
    await writeFile(f.n.config.codexExecutable,long?code.replace('const finish=(report)=>{',`const finish=(report)=>{
      if(turn===${over?20:12}){
        report={...report,report:'r'.repeat(110000),findings:Array.from({length:4},(_,i)=>({
@@ -1501,8 +1512,21 @@ for(const scenario of ['short-3','short-7','native-fits','native-overflow','acp-
  const b=join(directory,'round-1-impact-initial','stdin.ndjson');
  const originals=await Promise.all([readFile(a),readFile(b)]);
  const inputs=originals.map(wire=>wire.toString().trim().split('\n').map(line=>JSON.parse(line))
-   .filter(row=>['turn/start','session/prompt'].includes(row.method)).map(row=>JSON.parse((row.params.input??row.params.prompt)[0].text)));
- const pages=inputs[acp?1:0]!.filter(input=>input.phase==='fixed-review-material').map(input=>input.page);
+   .filter(row=>['turn/start','session/prompt'].includes(row.method)).map(row=>{
+     const input=JSON.parse((row.params.input??row.params.prompt)[0].text);
+     return input.taskAndEvidence??input;
+   }));
+ const pages=await Promise.all(inputs[acp?1:0]!.filter(input=>input.phase==='fixed-review-material').map(async(input,index)=>{
+   if(!attached)return input.page;
+   const stage='round-1/correctness-material-'+(index+1),reference=input.originalInput;
+   const document=await readFile(reference.path);
+   assert.ok(Buffer.byteLength(canonical(input))<4096&&document.length>4096);
+   assert.deepEqual(reference,{path:join(directory,stage.replace('/','-'),'primary-review-page.json'),sha256:hash(document),bytes:document.length});
+   const retained=f.q.formalReviews().stage(operation,stage).returned.proof.originals['primary-review-page.json'];
+   assert.deepEqual(retained,{sha256:hash(document),bytes:document.length});
+   assert.ok(f.q.formalReviews().originalStageInputIncludes(operation,stage,logical=>canonical(logical)===document.toString()));
+   return JSON.parse(document.toString()).page;
+ }));
  const stages=report.stages as Array<{key:string;dispatched:boolean;returned:boolean}>;
  const sent=stages.filter(stage=>stage.dispatched);
  assert.equal(sent.length,inputs[0]!.length+inputs[1]!.length);

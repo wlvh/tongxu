@@ -6,6 +6,7 @@ import {eventMaterialHash,materialProjection,requireEventSource,interpretEventSo
 import {packetSourceMaterial,storedEventMaterial} from './event-gates.js';
 import type {EventProfile} from './event-contract.js';
 import {formalReviewResourceKey} from './formal-review-format.js';
+import {primaryReviewPageFile} from './formal-review-material.js';
 import {mayRevalidatePublishedWorkTest,missingHistoricalWorkTest,needsFormalWorkTest} from './formal-project-work-tests.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {canonical} from './comparison.js';
@@ -28,6 +29,25 @@ import {formalIntegrationStores} from './formal-integration-review.js';
 import {ownedProcessGroupEnded} from './repair-workspace.js';
 import type {QueueStore} from './queue-store.js';
 type Row=Record<string,any>;
+function originalCodexStageInput(stdin:Buffer,stage:FormalStage){
+  const inputs=stdin.toString().split('\n').filter(Boolean).map(line=>JSON.parse(line))
+    .filter(frame=>frame.method==='turn/start'&&typeof frame.params?.input?.[0]?.text==='string'&&
+      hash(frame.params.input[0].text)===stage.inputSha256);
+  return inputs.length===1?JSON.parse(inputs[0].params.input[0].text):null;
+}
+function attachedPrimaryReviewPage(stage:FormalStage,wire:Row|null,bytes:Buffer){
+  const input=wire?.taskAndEvidence,ref=input?.originalInput;
+  if(!bytes||wire?.rolePolicy?.source!=='adopted_workflow'||typeof wire.rolePolicy.text!=='string'||
+     hash(wire.rolePolicy.text)!==stage.systemSha256||input?.phase!=='fixed-review-material'||
+     canonical(ref)!==canonical({path:join(stage.directory,primaryReviewPageFile),sha256:hash(bytes),bytes:bytes.length}))
+    throw new Error('formal_primary_page_original_changed');
+  const page=JSON.parse(bytes.toString());
+  if(page?.phase!=='fixed-review-material'||page.material?.sha256!==stage.materialSha256||
+     canonical(page.material)!==canonical(input.material)||!sameFormalCandidate(page.material.candidate,stage.candidate)||
+     !page.page||canonical(page.responseShape)!==canonical(input.responseShape))
+    throw new Error('formal_primary_page_original_changed');
+  return page;
+}
 function assertIntegrationMaterial(request:Row,source:Row){
   const binding=request.projectCombination as FormalCombinationBinding|undefined;
   if(!binding||request.candidateMaterialOnly)return;
@@ -361,6 +381,9 @@ export class FormalReviews{
     if(request.nativePrimaryWorkspace!==undefined&&(!request.nativePrimaryWorkspace||!request.workflowReview||request.project?.materialView||
        request.project?.nativeWorkingTree!==true||!exactKeys(request.nativePrimaryWorkspace,request.nativePrimaryWorkspace.restriction===undefined?[]:['restriction'])||
        request.nativePrimaryWorkspace.restriction!==undefined&&!['read-only','workspace-write'].includes(request.nativePrimaryWorkspace.restriction)))
+      throw new Error('formal_primary_native_workspace_required');
+    if(request.nativePrimaryLocalEvidence!==undefined&&(request.nativePrimaryLocalEvidence!==true||
+       !request.nativePrimaryWorkspace||!request.material?.reviewPages))
       throw new Error('formal_primary_native_workspace_required');
     if(request.peerMode||agy){
       if(request.peerMode)formalPeerSummary(request);
@@ -1085,11 +1108,15 @@ export class FormalReviews{
     const {stage,returned}=this.stage(id,key);
     if(!returned)return false;
     const stdin=this.bytes(returned.proof.originals['stdin.ndjson'].sha256);
-    const turns=stdin.toString().split('\n').filter(Boolean).map(line=>JSON.parse(line)).filter(frame=>frame.method==='turn/start');
-    const matches=turns.filter(frame=>typeof frame.params?.input?.[0]?.text==='string'&&hash(frame.params.input[0].text)===stage.inputSha256);
-    if(matches.length!==1)return false;
-    const input=JSON.parse(matches[0].params.input[0].text);
-    if(!this.fixed(id).request.nativePrimaryWorkspace)return match(input);
+    const input=originalCodexStageInput(stdin,stage);
+    if(!input)return false;
+    const request=this.fixed(id).request;
+    if(request.nativePrimaryLocalEvidence&&/\/correctness-material-[1-9]\d*$/.test(key)){
+      const ref=returned.proof.originals[primaryReviewPageFile];
+      if(!ref)throw new Error('formal_primary_page_original_changed');
+      return match(attachedPrimaryReviewPage(stage,input,this.bytes(ref.sha256)));
+    }
+    if(!request.nativePrimaryWorkspace)return match(input);
     return input.rolePolicy?.source==='adopted_workflow'&&typeof input.rolePolicy.text==='string'&&
       hash(input.rolePolicy.text)===stage.systemSha256&&!!input.taskAndEvidence&&match(input.taskAndEvidence);
   }
@@ -1135,6 +1162,8 @@ export class FormalReviews{
   returned(id:string,key:string,result:Row,proof:Row,originals:Record<string,Buffer>){return this.transaction(()=>{const refs:Row={};if(!Object.keys(originals).length||Object.keys(originals).length>20)throw new Error('formal_original_capture_required');for(const [name,bytes] of Object.entries(originals)){const sha256=hash(bytes);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);if(this.bytes(sha256).length!==bytes.length)throw new Error('formal_original_capture_changed');refs[name]={sha256,bytes:bytes.length};}proof={...proof,originals:refs};const s=this.stage(id,key),request=this.fixed(id).request;
     const role=s.stage.role==='fix'?(request.workflowReview?'reviewer':'verifier_fact'):s.stage.role;
     if(!s.dispatched||proof.inputSha256!==s.stage.inputSha256||proof.systemSha256!==s.stage.systemSha256||!sameFormalCandidate(proof.candidate,s.stage.candidate)||proof.completeCapture!==true||proof.role!==role||proof.executionKind!==request.executionKind)throw new Error('formal_complete_original_capture_required');
+    if(request.nativePrimaryLocalEvidence&&/\/correctness-material-[1-9]\d*$/.test(key))
+      attachedPrimaryReviewPage(s.stage,originalCodexStageInput(originals['stdin.ndjson']!,s.stage),originals[primaryReviewPageFile]!);
     if(request.workflowReview&&s.stage.role==='verifier_impact'){
       if(!formalPeerNative(request,proof.native)||!request.peerMode&&!refs['prompt-boundaries.ndjson'])
         throw new Error('formal_original_impact_capture_unbound');

@@ -2,14 +2,14 @@ import {join} from 'node:path';
 import {mkdir} from 'node:fs/promises';
 import {agyClosedSession} from './agy-permissions.js';
 import {writeFixed} from './project-work-runtime.js';
-import {continueReviewPages,FormalMaterialPageBudgetExceeded,isReviewPageRequest,reviewPageProtocol} from './formal-review-material.js';
+import {continueReviewPages,FormalMaterialPageBudgetExceeded,isReviewPageRequest,primaryReviewPageFile,reviewPageProtocol} from './formal-review-material.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,personalAntigravityTier,retainKimiDataConfig} from './additional-cli.js';
 import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBudgetExceeded,nativeCaptureFileLimit,nativeTurnCaptureLimit,nativeProjectInput,nativeProjectTurnCaptureFiles,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {canonical} from './comparison.js';
-import {hash} from './snapshot.js';
+import {hash,privateDirectory} from './snapshot.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout,processState,regular} from './repair-workspace.js';
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
 import type {OwnedFormalFact} from './formal-review.js';
@@ -119,7 +119,16 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     role,inputSha256,systemSha256,candidate:source,completeCapture:true,executionKind:kind,native
   });
   const capturePrompt=async(name:string,input:string,schema:unknown,fix?:OwnedFormalFact,reserveInput?:string)=>{
-    const system=correctnessSystem,wireInput=primaryWire(input),old=await host.original(key(name),wireInput,system);
+    const attach=host.request.nativePrimaryLocalEvidence&&/^correctness-material-[1-9]\d*$/.test(name);
+    const bytes=attach?Buffer.from(input):null;
+    const pagePath=join(host.directory,key(name).replace('/','-'),primaryReviewPageFile);
+    const logicalInput=bytes?jsonInput({
+      phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
+      originalInput:{path:pagePath,sha256:hash(bytes),bytes:bytes.length},responseShape:formalReviewSchema,
+      authorization:{source:config.scopeSource,action:'Read the fixed evidence page in the assigned formal review checkout.'},
+      instructions:'Read the complete fixed review page at originalInput as repository evidence under the adopted scope. Report new or changed findings and remaining source requests for this page. The host preserves all earlier reports.'
+    }):input;
+    const system=correctnessSystem,wireInput=primaryWire(logicalInput),old=await host.original(key(name),wireInput,system);
     if(old){lastCorrectness=old.report;return {report:old.report,sessionId:old.sessionId as string};}
     const initial=name==='correctness-initial';
     const stage=await host.prepare(key(name),fix?'fix':'reviewer',wireInput,system,fix?'fix':'analysis');
@@ -145,14 +154,18 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         beforeSendSync:()=>host.assertCombinationCurrent(),toolResponseGate:effect=>host.effect(host.activeStage(),effect),dispatchGate:effect=>host.submit(host.activeStage(),effect)
       });
     }
+    if(bytes){
+      await privateDirectory(stage.directory,!await exists(stage.directory));
+      await writeFixed(pagePath,input,nativeCaptureFileLimit);
+    }
     attemptedStage=key(name);
     const captureBudget={reserveInput,
-      accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom*(reserveInput===undefined?1:2))};
-    const report=await gpt.turn(input,candidate,schema,captureBudget);
+      accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom*(reserveInput===undefined?1:2),bytes?.length??0)};
+    const report=await gpt.turn(logicalInput,candidate,schema,captureBudget);
     lastCorrectness=report;
     completedStage=key(name);
     const requireRetentionRoom=()=>{
-      if(captureFits('correctness',{},0))return;
+      if(captureFits('correctness',{},0,bytes?.length??0))return;
       if(schema===formalReviewSchema)validateFormalReview(report,candidate.H,material.sha256);
       if(schema===formalVerificationSchema)validateFormalVerification(report,JSON.parse(input).batch);
       throw new FormalCaptureRetentionExceeded();
@@ -166,6 +179,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       canonical(capture.report)!==canonical(report))throw new Error('formal_original_native_input_or_result_changed');
     if(nativePrimary&&!fix&&capture.binding.workspace!==await host.nativeReviewWorkspace())
       throw new Error('formal_primary_native_workspace_required');
+    if(bytes){
+      const retained=await regular(pagePath,nativeCaptureFileLimit);
+      if(!retained.equals(bytes))throw new Error('formal_primary_page_original_changed');
+      capture.originals[primaryReviewPageFile]=retained;
+    }
     const native={company:'OpenAI',sessionId:capture.binding.sessionId,threadId:capture.binding.threadId,turnId:capture.turnId};
     host.record(stage,report,stageProof('reviewer',stage.inputSha256,stage.systemSha256,native),capture.originals);
     return {report,sessionId:native.sessionId};
