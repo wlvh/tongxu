@@ -15,7 +15,7 @@ import {programNames} from './ai-programs.js';
 import {assertWorkCurrent,assertCurrentAttemptEnded,captureWorkBilling,sealWorkCurrent} from './project-work-current.js';
 import {prepareWorkEnvironment,readWorkEnvironment} from './project-work-environment.js';
 import {projectValidationConstraint,readableValidationConstraint} from './work-validation-definition.js';
-import {mkdir,readFile,realpath,readdir,writeFile} from 'node:fs/promises';
+import {mkdir,mkdtemp,readFile,realpath,readdir,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
@@ -28,7 +28,7 @@ import {exactKeys,isAuthorityDigest,type AuthorityProfile,type ScopeBody} from '
 import {canonical} from './comparison.js';
 import type {FormalWorkTest} from './formal-project-work-tests.js';
 import {hash} from './snapshot.js';
-import {exists,regular,processState,gitReadOnly} from './repair-workspace.js';
+import {exists,regular,processState,git,gitReadOnly} from './repair-workspace.js';
 import {chatId} from './project-chat-contract.js';
 import {messageId} from './message-contract.js';
 import {QueueStore} from './queue-store.js';
@@ -630,7 +630,7 @@ export class ProjectWork{
     const workflowRevision=this.selectedWorkflow(scope);
     if(!workflowRevision)throw new Error('project_issue_draft_workflow_not_adopted');
     await this.verify(scope);
-    const config=await this.executor(true);
+    const config=await this.executor(true),preference=currentAIPreferences()?.nativeExecution??'inherit';
     const head=this.store.registerIssueProposal(scope,b.requestId,b.goal,H);
     if(this.issueProposals.has(directory))return {requestId:b.requestId,state:'running'};
     const job:Job={stop:false,promise:Promise.resolve()};
@@ -639,7 +639,13 @@ export class ProjectWork{
     allowed();this.issueProposals.set(directory,job);
     job.promise=(async()=>{
       await mkdir(root,{recursive:true,mode:0o700});
-      await runProjectIssueDraft(directory,{requestId:b.requestId,repository:scope.repository.fullName,head,goal:b.goal},config,check,allowed,session=>{job.session=session;},workflowRevision);
+      const settings=this.store.settings(scope);
+      const localPath=settings?.verified===false?undefined:settings?.repositoryPath;
+      const objects=localPath?await verifyRepositoryPath(scope,localPath):await mkdtemp(join(root,'source-'));
+      if(!localPath)await git(objects,['init','--bare','--quiet']);
+      await ensureWorkCommit({path:objects,H:head,repository:scope.repository.fullName},this.config.owner);
+      await runProjectIssueDraft(directory,{requestId:b.requestId,repository:scope.repository.fullName,head,goal:b.goal},
+        config,check,allowed,session=>{job.session=session;},workflowRevision,{objects,preference});
       const draft=await readProjectIssueDraft(directory,b.requestId,scope.repository.fullName);
       if(draft?.state!=='ready')throw new Error('project_issue_draft_original_changed');
       this.store.sealIssueProposal(scope,b.requestId,draft.bodySha256);

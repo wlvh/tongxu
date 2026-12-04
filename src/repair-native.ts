@@ -225,7 +225,8 @@ export class BoundedCodexSession {
       'local/ordered-composition-review'].includes(o.candidate.repository);
     const nativeReviewer=o.nativeProject?.formalReview===true&&o.role==='reviewer'&&(o.candidate.kind==='github-pr'||localReview);
     const nativeExplanation=o.nativeProject?.deliveryExplanation===true&&o.role==='reviewer'&&o.candidate.kind==='local-git';
-    if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer&&!nativeExplanation ||
+    const nativeIssueDraft=o.role==='reviewer'&&o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-draft';
+    if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer&&!nativeExplanation&&!nativeIssueDraft ||
       o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||
       o.nativeProject.deliveryExplanation===true&&!nativeExplanation ||
       o.nativeProject.commandApproval===true&&!(o.role==='implementer'&&o.candidate.repository==='local/project-repair'||

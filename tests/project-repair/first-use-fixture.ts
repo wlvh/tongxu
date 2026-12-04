@@ -288,14 +288,15 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          ...(carry&&context.peer===null?[{id:'saved-link',priority:1,description:'Verify the saved download link',evidence:['I0 acceptance plan']}]:[])]:[],
        coverageGaps:[],ownerQuestions:[]});return;
    }
+   const draft=context.taskAndEvidence??context;
    if(m.params.outputSchema.properties.title){
      const input=context.material,hidden=${JSON.stringify(hiddenIssueBlockers)},revision=input&&context.correctness?.verdict===(hidden?'PASS':'REWORK_REQUIRED')&&context.minimality?.report&&
        (!${carryIssueBlockers}||context.unresolvedFindings?.length===${retainedIssueFindings});
      if(input&&!revision)throw Error('fixture_missing_two_original_reports');
      const report=revision?input.issue.body+'\\n\\nI1: assert that a blank explicit fallback returns Draft.':'The original requirement is optional fallback.';
-     finish({candidateH:input?.head??context.head,title:'Optional fallback',report});return;
+     finish({candidateH:input?.head??draft.head,title:'Optional fallback',report});return;
    }
-   if(context.draft&&context.issue){finish({candidateH:context.draft.head,report:'Open a blank label and check the default.'});return;}
+   if(draft.draft&&draft.issue){finish({candidateH:draft.draft.head,report:'Open a blank label and check the default.'});return;}
    `+stage);
  }
  if(fault==='validation-failed')code=code.replace("decision:repairing?'implemented':","decision:context.originalReport?'no_change':repairing?'implemented':");
@@ -311,7 +312,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      "if(name==='tongxu_replace_file'&&context.originalReport)args.text='export function normalizeLabel(value){return value.trim() || \"Still wrong\";}\\n';stage=name;const serial=");
  }
  if(fault==='project-development'||sharedCase)code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.technicalEvidence&&context.work){finish({candidateH:context.candidate.H,report:'Explicit fixture Tech Lead explanation: tested download retention, with review and publication still unobserved.'});return;}if(mode==='host-unavailable'&&turn===1)");
- if(fault==='project-development'||adoptionBinding)code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.material?.issue&&context.reviewedInputSha256){const lookup=context.material.integration&&context.peer===null;finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:lookup?'REWORK_REQUIRED':'PASS',report:'Explicit fixture review of the exact acceptance material.',findings:[],coverageGaps:lookup?['source:src/caller.mjs']:[],ownerQuestions:[]});return;}if(m.params.outputSchema.properties.title){finish({candidateH:context.head,title:'Add download expiry',report:'Track the specified availability deadline for completed downloads.'});return;}if(context.draft&&context.issue){finish({candidateH:context.draft.head,report:'From Downloads, open a result before the deadline, at the deadline and afterward. Check that expired results are refused.'});return;}if(mode==='host-unavailable'&&turn===1)");
+ if(fault==='project-development'||adoptionBinding)code=code.replace("if(mode==='host-unavailable'&&turn===1)","if(context.material?.issue&&context.reviewedInputSha256){const lookup=context.material.integration&&context.peer===null;finish({candidateH:context.material.head,reviewedInputSha256:context.reviewedInputSha256,verdict:lookup?'REWORK_REQUIRED':'PASS',report:'Explicit fixture review of the exact acceptance material.',findings:[],coverageGaps:lookup?['source:src/caller.mjs']:[],ownerQuestions:[]});return;}const issueDraft=context.taskAndEvidence??context;if(m.params.outputSchema.properties.title){finish({candidateH:issueDraft.head,title:'Add download expiry',report:'Track the specified availability deadline for completed downloads.'});return;}if(issueDraft.draft&&issueDraft.issue){finish({candidateH:issueDraft.draft.head,report:'From Downloads, open a result before the deadline, at the deadline and afterward. Check that expired results are refused.'});return;}if(mode==='host-unavailable'&&turn===1)");
  if(fault==='project-development')code=code.replace('stage=name;const serial=',"if(name==='tongxu_replace_file'&&context.request?.continuation?.amendment){if(!context.validationDefinition?.supplement)throw Error('fixture_original_supplement_required');const amend=context.request.continuation.supplement.text,repaired=amend==='Also mark corrected downloads.',shared=amend==='Expose whether the report was queued before download.';if(!repaired&&!shared&&amend!=='Also add a retention deadline for the download.')throw Error('fixture_original_supplement_required');args.text+='\\nexport function downloadAvailableAt(createdAt,now){return now>=createdAt && now-createdAt'+(repaired||shared||context.request.issue.number!==202||context.originalReport?'<':'<=')+'86400000;}\\n';if(repaired||shared)args.text+='export const correctedDownload=true;\\n';if(shared)args.text+='export const reportQueued=true;\\n';}stage=name;const serial=");
  if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){", "const initialB=context.request?.issue?.number===202&&context.request.continuation?.supplement.text==='Also add a retention deadline for the download.'&&!context.originalReport;if(initialB&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(initialB&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The unchanged candidate failed the new download requirement.'});return;}if(stage==='tongxu_read_file'){");
  if(fault==='project-development')code=code.replace("if(stage==='tongxu_read_file'){readHash","if(context.request?.continuation?.supplement.text.startsWith('Confirm the existing marker')&&stage==='tongxu_read_file'){tool('tongxu_run_tests',{});return;}if(context.request?.continuation?.supplement.text.startsWith('Confirm the existing marker')&&stage==='tongxu_run_tests'){finish({candidateH:context.candidate.H,decision:'no_change',report:'The existing export passed the new registered check.'});return;}if(stage==='tongxu_read_file'){readHash");
@@ -3124,6 +3125,23 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    }else{
      assert.equal((await post('/api/project-work/draft-issue',{requestId:proposalId,goal:originalGoal})).status,202);
      proposed=await poll(async()=>(await get('/api/project-work')).value.issueProposal,value=>value?.state==='ready');
+     const draftDirectory=join(config.root,'issue-drafts',hash(workProjectKey(scopedProject)),proposalId);
+     const worktrees=[];
+     for(const stage of ['author','plan']){
+       const native=join(draftDirectory,stage);
+       const input=(await readFile(join(native,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+       const start=input.find(frame=>frame.method==='thread/start')!;
+       const [sent]=await turnInputs(native);
+       assert.equal(start.params.baseInstructions,undefined);
+       assert.equal(start.params.dynamicTools,undefined);
+       assert.equal(start.params.sandbox,undefined);
+       assert.equal(sent.rolePolicy.source,'adopted_workflow');
+       assert.equal(await git(start.params.cwd,['rev-parse','HEAD']),proposed.head);
+       assert.equal(start.params.cwd,join(draftDirectory,stage+'-worktree'));
+       worktrees.push(start.params.cwd);
+     }
+     assert.equal(new Set(worktrees).size,2);
+     assert.notEqual(proposed.authorSession,proposed.plannerSession);
      const marker='<!-- tongxu-issue-proposal:'+proposalId+' -->';
      marked=proposed.body+'\n\n'+marker;
      initial=fault==='issue-revision-legacy'?marked:marked.replace(marker,'Check the saved fallback when reopening.');

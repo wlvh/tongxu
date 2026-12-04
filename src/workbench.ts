@@ -940,7 +940,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>16384)throw new Error('project_work_request_limit');chunks.push(Buffer.from(chunk));}
         const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
         if(url.pathname.endsWith('/settings'))json(res,200,await work.settings(selection,body));
-        else if(url.pathname.endsWith('/draft-issue'))json(res,202,await work.draftIssue(selection,body));
+        else if(url.pathname.endsWith('/draft-issue'))json(res,202,await withAI(()=>work.draftIssue(selection,body)));
         else if(url.pathname.endsWith('/issue-publication'))json(res,200,await work.beginIssuePublication(selection,body));
         else if(url.pathname.endsWith('/abandon-issue-publication'))json(res,200,await work.abandonIssuePublication(selection,body));
         else if(url.pathname.endsWith('/create')){const draft=await work.create(selection,body);(await openProjectChat()).ensureWorkConversation(selection,draft.conversationId,'工作：Issue #'+draft.issue.number+' '+draft.issue.title);json(res,200,draft);}

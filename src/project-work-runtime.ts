@@ -26,7 +26,7 @@ export async function verifyRepositoryPath(scope:ProjectChatScope,path:string){
 }
 /** Acquire only the selected immutable commit when absent. No checkout,
  * branch, index, FETCH_HEAD or remote configuration is changed. */
-export async function ensureWorkCommit(source:FixedRepository,profile:AuthorityProfile){
+export async function ensureWorkCommit(source:FixedRepository,profile:Pick<AuthorityProfile,'ghExecutable'|'ghSha256'>){
   const present=async()=>{try{return (await fixedGit(source,['rev-parse','--verify',source.H+'^{commit}'])).toString().trim()===source.H;}catch{return false;}};
   if(await present())return;
   if(!/^[\w.-]+\/[\w.-]+$/.test(source.repository)||!/^[a-f0-9]{40}$/.test(source.H))throw new Error('project_work_repository_commit_required');
