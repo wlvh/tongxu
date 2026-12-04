@@ -5,11 +5,11 @@ import type {SupplementPlanningSource,SupplementVerification} from './project-su
 import type {ReviewedSupplement,SupplementReviewInput} from './project-supplement-review.js';
 import {retainedProjectAdditions} from './implementation-edits.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {readEndedReadonlyImplementationFailure,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
+import {readEndedReadonlyImplementationFailure,readEndedNativeImplementationFailure,endedNativeTimeout,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
 import {captureImplementationAI,parseImplementationAI,readExternalImplementation,readImplementationCapture,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidation} from './project-work-preparation.js';
-import {observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
+import {assertFixedWorkspaceSnapshot,observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
 import {workValidationDefinition,definitionConsentContents,definitionScopeAllows} from './work-validation-definition.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {readCodexCyberRefusal,type BoundedCodexSession,type NativeCommandDecision} from './repair-native.js';
@@ -399,7 +399,7 @@ export class IssueImplementationControls{
   async stopProjectWork(id:string,issueNumber:number,request:ProjectWorkRequest){const entry=this.entry(id),q=await QueueStore.open(entry.store);let s:Row|null;try{s=this.projectWorkState(q,entry,issueNumber,request);}finally{q.close();}if(!s)throw new Error('project_work_original_not_registered');return this.stop(id,s.id);}
   private publicState(s:Row,includeNativeCommand=false){
     const nativeCommand=includeNativeCommand&&!s.stopped?this.nativeCommandSessions.get(s.source+':'+s.id)?.session.currentCommandApproval():null;
-    return {sourceId:'implementation-'+hash(canonical([s.source,s.id])).slice(0,32),id:s.id,task:s.task,logicalOwner:s.logicalOwner,supplement:s.supplement,issue:s.issue,workflow:s.workflow,lastRecordedAt:s.lastRecordedAt,H0:s.H0,H1:s.result?.H1??null,phase:s.phase,reason:s.reason,...(s.readonlyFailureBlocked?{readonlyFailureBlocked:s.readonlyFailureBlocked}:{}),controllerActive:this.active.has(s.source+':'+s.id),status:s.result?.status??(s.validationFailure&&!s.validationCorrection?'validation_failed':null),stopped:s.stopped,hostEvidenceComplete:s.result?.hostEvidenceComplete===true,failureKind:s.result?.failureKind??null,completeCapture:s.result?.completeCapture===true||!!s.validationFailure,
+    return {sourceId:'implementation-'+hash(canonical([s.source,s.id])).slice(0,32),id:s.id,task:s.task,logicalOwner:s.logicalOwner,supplement:s.supplement,issue:s.issue,workflow:s.workflow,lastRecordedAt:s.lastRecordedAt,H0:s.H0,H1:s.result?.H1??null,phase:s.phase,reason:s.reason,...(s.plan?.request.nativeExecution?{nativeExecution:s.plan.request.nativeExecution}:{}),...(s.readonlyFailureBlocked?{readonlyFailureBlocked:s.readonlyFailureBlocked}:{}),controllerActive:this.active.has(s.source+':'+s.id),status:s.result?.status??(s.validationFailure&&!s.validationCorrection?'validation_failed':null),stopped:s.stopped,hostEvidenceComplete:s.result?.hostEvidenceComplete===true,failureKind:s.result?.failureKind??null,completeCapture:s.result?.completeCapture===true||!!s.validationFailure,
       ...(nativeCommand?{nativeCommand}:{}),...(s.result?.failureClosure?{failureClosureRecorded:true}:{}),...(s.validationCorrection?{validationCorrectionRegistered:true}:{})};
   }
   async answerNativeCommand(id:string,requestId:string,sha256:string,decision:NativeCommandDecision){
@@ -520,7 +520,7 @@ export class IssueImplementationControls{
     const ref=state.result?.failureClosure;if(!ref||state.result.status!=='failed'||ref.failureSha256!==hash(canonical(isEndedHostFailure(state.result?.failureKind)?recordedHostFailure(state)?.record:state.validationFailure)))throw new Error('implementation_known_failure_close_refused');
     await readImplementationResult(state);const closed=join(state.plan.operationRoot,'failure-close');await mkdir(closed,{recursive:true,mode:0o700});const bytes=canonical(state.result),path=join(closed,'result.json');
     try{await writeFile(path,bytes,{flag:'wx',mode:0o600});}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(path,32*1024*1024)).toString()!==bytes)throw e;}
-    const outcome=state.result.failureKind===rejectedEditKind?'known_pre_registration_edit_failure_closed':isEndedHostFailure(state.result.failureKind)?'known_ended_readonly_failure_closed':'known_validation_failure_closed',lease=ref.lease,lock=join(state.plan.workspace,'.git/tongxu-writer.json'),history=join(lease.operation,'ownership-history');
+    const outcome=state.result.failureKind===endedNativeTimeout?'known_ended_native_timeout_closed':state.result.failureKind===rejectedEditKind?'known_pre_registration_edit_failure_closed':isEndedHostFailure(state.result.failureKind)?'known_ended_readonly_failure_closed':'known_validation_failure_closed',lease=ref.lease,lock=join(state.plan.workspace,'.git/tongxu-writer.json'),history=join(lease.operation,'ownership-history');
     if(await exists(lock)){
       const actual=JSON.parse((await regular(lock)).toString());if(canonical(actual)!==canonical(lease))throw new Error('writer_lease_changed');
       await releaseWorkspace(state.plan.workspace,actual,outcome,true);
@@ -542,14 +542,23 @@ export class IssueImplementationControls{
   }
   private async hostFailureProof(q:QueueStore,id:string,requestId:string,edit=false){
     if(this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');
-    const kind=edit?'rejected_edit':'readonly',reader=edit?readEndedProjectEditRejection:readEndedReadonlyImplementationFailure;
-    const check=q.issueImplementations().hostFailureCheck(id,requestId,kind),s=q.issueImplementations().state(id,requestId);
+    const records=q.issueImplementations(),s=records.state(id,requestId);
+    const native=!!s.plan?.request.nativeExecution&&s.reason==='executor_wait_timeout';
+    const kind=edit?'rejected_edit':native?'native_timeout':'readonly';
+    const reader=edit?readEndedProjectEditRejection:native?readEndedNativeImplementationFailure:readEndedReadonlyImplementationFailure;
+    const check=records.hostFailureCheck(id,requestId,kind);
     try{const proof=await reader(s,{...check,controllerReturned:true});q.issueImplementations().recordEndedHostFailure(id,requestId,proof);return proof;}
     catch(error){const e=error as Error&{indexObservation?:Row};q.issueImplementations().hostFailureCheckRejected(id,requestId,check.checkId,e.message,e.indexObservation??null,kind);throw error;}
   }
   private async retainedHostFailureWorkspace(s:Row){
     await readEndedHostReport(s);const data=recordedHostFailure(s).record,plan=JSON.parse((await regular(s.plan.path)).toString()),initial=JSON.parse((await regular(join(s.plan.operationRoot,'initial-tree.json'),20*1024*1024)).toString());
-    if(treeHash(initial)!==data.initialTreeSha256)throw new Error('implementation_readonly_original_changed');await observeReadonlyWorkspace(plan,initial,s.plan.operationRoot);
+    if(treeHash(initial)!==data.initialTreeSha256)throw new Error('implementation_readonly_original_changed');
+    if(data.failureKind===endedNativeTimeout){
+      const current=await tree(plan.workspace,true,true),lock=join(plan.workspace,'.git/tongxu-writer.json');
+      if(treeHash(current)!==data.treeSha256)throw new Error('implementation_readonly_original_changed');
+      assertFixedWorkspaceSnapshot(plan.workspace,plan.candidate.H,current,recordedHostFailure(s).observation.indexSha256,
+        await exists(lock)?data.lease:null,true);
+    }else await observeReadonlyWorkspace(plan,initial,s.plan.operationRoot);
   }
   async failureRestartInfo(id:string,requestId:string){
     if(!this.generated.has(id)||this.active.has(id+':'+requestId))throw new Error('implementation_validation_request_active');
@@ -561,7 +570,7 @@ export class IssueImplementationControls{
       if(project&&(s.plan.request.workspaceRequest.projectFiles!==true||project.delegation!==s.plan.authorization.test))throw new Error('implementation_readonly_binding_changed');
       const identity={operation:s.operation,requestSha256:s.requestSha256,planSha256:s.plan.sha256,...(project?{project}:{})};
       await this.knownFailureSource(q,s);
-      if(ended){await this.retainedHostFailureWorkspace(s);return {...identity,failureSha256:hash(canonical(recordedHostFailure(s).record)),failureKind:s.result.failureKind as 'ended_readonly_timeout'|typeof rejectedEditKind};}
+      if(ended){await this.retainedHostFailureWorkspace(s);return {...identity,failureSha256:hash(canonical(recordedHostFailure(s).record)),failureKind:s.result.failureKind as 'ended_readonly_timeout'|typeof rejectedEditKind|typeof endedNativeTimeout};}
       if(unresolved){const p=await this.hostFailureProof(q,id,requestId,!!edit);if(!isRestartableHostFailure(p.record.failureKind))throw new Error('implementation_host_failure_kind_changed');return {...identity,failureSha256:hash(canonical(p.record)),failureKind:p.record.failureKind};}
       const p=await observeValidationFailure(s);if(s.result){if(!s.result.failureClosure)throw new Error('project_work_restart_limit');await checkValidationTree(p);await this.releaseClosedFailure(s);}else await checkValidationWorkspace(p,true);
       return {...identity,failureSha256:hash(canonical(p.record))};

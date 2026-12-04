@@ -1,3 +1,4 @@
+import {inspectRolePrompt} from './role-prompts.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import type {RepairPlan} from './repair.js';
 import {replayImplementationWrite} from './implementation-edits.js';
@@ -131,7 +132,11 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  const projectFiles=fixed.request.workspaceRequest.projectFiles===true,nativeProject=typeof fixed.request.nativeExecution==='string';
  if(projectFiles!==Boolean(plan.project?.projectFiles))throw new Error('implementation_validation_original_changed');
  if(hash(planBytes)!==fixed.sha256||(!projectFiles&&plan.project?.materialView!=='selected_files')||canonical(manifest.request)!==canonical(fixed.request)||manifest.planSha256!==fixed.sha256||hash(canonical(original))!==inputManifestSha256)throw new Error('implementation_validation_original_changed');
- const grant:Grant=await json(plan.grant);if(projectFiles&&(!grant.projectFiles||grant.allowedPaths.length||canonical(grant.projectFiles.protectedPaths)!==canonical(fixed.request.workspaceRequest.protectedPaths)||canonical(plan.project.protectedPaths)!==canonical(grant.projectFiles.protectedPaths)||canonical(manifest.prompt)!==canonical(fixed.request.workflowPrompt)))throw new Error('implementation_validation_original_changed');
+ const grant:Grant=await json(plan.grant);if(projectFiles&&(!grant.projectFiles||grant.allowedPaths.length||canonical(grant.projectFiles.protectedPaths)!==canonical(fixed.request.workspaceRequest.protectedPaths)||canonical(plan.project.protectedPaths)!==canonical(grant.projectFiles.protectedPaths)))throw new Error('implementation_validation_original_changed');
+ if(projectFiles){
+  if(nativeProject&&!fixed.request.workflowPrompt)inspectRolePrompt(manifest.prompt,'implementer');
+  else if(canonical(manifest.prompt)!==canonical(fixed.request.workflowPrompt))throw new Error('implementation_validation_original_changed');
+ }
  if(grant.H!==plan.candidate.H||treeHash(initial)!==grant.treeSha256)throw new Error('implementation_validation_original_changed');
  const native=await implementationCaptureDirectory({...s,result:s.firstInputContinuation?{firstInputContinuation:s.firstInputContinuation}:null}),
    acp=await readExternalImplementation(fixed.request,plan,manifest,native),

@@ -1651,7 +1651,7 @@ export class ProjectWork{
       throw new Error('project_work_source_changed_prepare_again');
     if(head===p.H)return;
     // Only a verified forward move on this same branch can preserve the fixed starting commit.
-    if(!p.workflowPrompt||!d.issue.defaultBranch||!head||!/^[a-f0-9]{40}$/.test(head))
+    if((!p.workflowPrompt&&!p.nativeProjectScope)||!d.issue.defaultBranch||!head||!/^[a-f0-9]{40}$/.test(head))
       throw new Error('project_work_source_changed_prepare_again');
     const source=sourceFor(scope,d);
     await verifyRepositoryPath(scope,source.path);

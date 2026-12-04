@@ -359,7 +359,12 @@ function renderProjectWork(){
       const edit=el('button',item.restart?'核查本次替换是否在写入前被拒绝':'核查替换请求，结清后从原起点重做一次','outline');
       edit.disabled=d.pending;edit.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{}));section.append(edit);
     }
-    if(item.catalog&&!item.stopRequested&&!active&&!current?.execution?.readonlyFailureBlocked&&!current?.execution?.supplement&&current?.execution?.reason==='executor_wait_timeout'){const ended=el('button',item.restart?'核对并结清已结束的只读超时':'核对只读超时，结清后从原起点重做一次','outline');ended.disabled=d.pending;ended.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{}));section.append(ended,el('p','先严格核对完整原件、所有受控进程与只读效果；条件不足时保留原未知，不释放或重发。','small'));}
+    if(item.catalog&&!item.stopRequested&&!active&&!current?.execution?.readonlyFailureBlocked&&!current?.execution?.supplement&&current?.execution?.reason==='executor_wait_timeout'){
+      const native=!!current.execution.nativeExecution;
+      const label=native?'核对原生回合，结清后从原起点重做一次':item.restart?'核对并结清已结束的只读超时':'核对只读超时，结清后从原起点重做一次';
+      const ended=el('button',label,'outline');ended.disabled=d.pending;ended.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/restart-failure',{}));
+      section.append(ended,el('p',native?'先读回原会话、核对进程及工作树。中断时已写入的改动保留在原工作树。':'先严格核对完整原件、所有受控进程与只读效果；条件不足时保留原未知，不释放或重发。','small'));
+    }
     if(item.catalog&&!item.stopRequested&&!active&&d.detail.firstInputContinuation?.eligible){const first=el('button','继续原工作的首次输入');first.disabled=d.pending;first.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/continue-first-input',{requestId:d.detail.firstInputContinuation.requestId}));section.append(first);}
     if(d.detail.validationRecovery&&!active){
       const recovery=el('button',item.stopRequested?'核对并结清已停止的原验证修正':'核对并记录原验证修正','outline');recovery.disabled=d.pending;

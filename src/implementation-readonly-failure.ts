@@ -4,8 +4,8 @@ import {createHash} from 'node:crypto';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,exists,tree,treeHash,checkRepairIndex,gitReadOnly,processState,projectFilePath,missingProjectFile,type Tree,type Lease} from './repair-workspace.js';
-import {checkCapture} from './live-process.js';
+import {regular,exists,tree,treeHash,checkRepairIndex,gitReadOnly,processState,ownedProcessGroupEnded,changedWorkspacePaths,projectFilePath,missingProjectFile,type Tree,type Lease} from './repair-workspace.js';
+import {checkCapture,LiveProcess,newStage} from './live-process.js';
 import {checkConfig,disabledFeatures} from './live-codex.js';
 import {parseCodexResult,resultCliVersion} from './codex-results.js';
 import {boundedRoleDeveloperInstructions,implementationOutputSchema} from './repair-native.js';
@@ -30,10 +30,15 @@ export type ReadonlyFailureKind='ended_readonly_timeout'|'ended_project_read_rej
 export const isHostReadonlyFailure=(kind:unknown):kind is ReadonlyFailureKind=>
  kind==='ended_readonly_timeout'||kind==='ended_project_read_rejection';
 // These originals describe a failed host callback. Do not admit them as a completed capture.
-export const isRestartableHostFailure=(kind:unknown):kind is 'ended_readonly_timeout'|typeof rejectedEditKind=>
- kind==='ended_readonly_timeout'||kind===rejectedEditKind;
-export const isEndedHostFailure=(kind:unknown)=>isHostReadonlyFailure(kind)||kind===rejectedEditKind;
-export const recordedHostFailure=(s:Row)=>s.result?.failureKind===rejectedEditKind?s.rejectedEditFailure:s.readonlyFailure;
+export const endedNativeTimeout='ended_native_implementation_timeout' as const;
+export type HostFailureCheckKind='readonly'|'rejected_edit'|'native_timeout';
+export const hostFailureCheckKind=(kind:unknown):HostFailureCheckKind=>
+ kind===rejectedEditKind?'rejected_edit':kind===endedNativeTimeout?'native_timeout':'readonly';
+export const isRestartableHostFailure=(kind:unknown):kind is 'ended_readonly_timeout'|typeof rejectedEditKind|typeof endedNativeTimeout=>
+ kind==='ended_readonly_timeout'||kind===rejectedEditKind||kind===endedNativeTimeout;
+export const isEndedHostFailure=(kind:unknown)=>isHostReadonlyFailure(kind)||isRestartableHostFailure(kind);
+export const recordedHostFailure=(s:Row)=>s.result?.failureKind===endedNativeTimeout?s.nativeTimeoutFailure:
+ s.result?.failureKind===rejectedEditKind?s.rejectedEditFailure:s.readonlyFailure;
 async function checkRejectedCapture(native:string,reason:string){
  const failure=await json(join(native,'capture-failure.json')),status=await json(join(native,'capture-status.json'));
  if(!exactKeys(failure,['reason'])||failure.reason!==reason||!exactKeys(status,['status','failure','files'])||
@@ -326,11 +331,109 @@ async function readEndedFailure(s:Row,options:EvidenceCheck,rejectedEdit:boolean
  const proof={record,observation:options.retained?.observation??observed,proofSha256:'',plan,initial,current:initial,lease,testClients};proof.proofSha256=hash(canonical({record:proof.record,observation:proof.observation}));immutable(proof);issued.set(proof,proof.proofSha256);return proof;
  }catch(error){const e=error as Error&{indexObservation?:Row};if(['repair_index_changed_during_observation','implementation_readonly_observation_changed'].includes(e.message)){let after:string|null=null;try{after=hash(await regular(join(fixed.workspace,'.git/index'),8*1024*1024));}catch{}e.indexObservation={before:indexBefore,after};}throw error;}
 }
+function terminalNativeItems(items:Row[]){
+ const allowed=['userMessage','agentMessage','reasoning','commandExecution','fileChange'];
+ if(new Set(items.map(i=>i.id)).size!==items.length||items.some(i=>typeof i.id!=='string'||!allowed.includes(i.type)||
+    i.type==='agentMessage'&&i.phase==='final_answer'||
+    i.type==='fileChange'&&i.status!=='completed'||
+    i.type==='commandExecution'&&(!['completed','failed'].includes(i.status)||!Number.isSafeInteger(i.exitCode))))fail('native_turn_unresolved');
+ return items.map(i=>({id:i.id,type:i.type,status:i.status,phase:i.phase,exitCode:i.exitCode})).sort((a,b)=>a.id.localeCompare(b.id));
+}
+
+/** Prove the original Codex turn ended with its changes retained. The lookup
+ * reads history only, so this cannot consume another model input. */
+export async function readEndedNativeImplementationFailure(s:Row,options:EvidenceCheck):Promise<EndedHostFailureProof>{
+ const fixed=s.plan,request=fixed?.request,op=fixed?.operationRoot;
+ if(!fixed||!request?.nativeExecution||request.continuation||s.firstInputContinuation||s.validationFailure||
+    s.reason!=='executor_wait_timeout'||!/^[0-9a-f-]{36}$/.test(options.checkId))fail('native_timeout_original_required');
+ const {plan,manifest,initial,grant}=await readFirstSendMaterial(fixed);
+ const workspace=plan.workspace,native=join(op,'implementer'),path=join(workspace,'.git','tongxu-writer.json');
+ if(!plan.project?.nativeWorkingTree||!grant.projectFiles||!await exists(path))throw new Error('implementation_readonly_native_timeout_original_required');
+ const lease=await json(path) as Lease;
+ if(lease.operation!==op||lease.status!=='held'||
+    processState(lease.controllerPid)!=='ended'&&!(options.controllerReturned&&lease.controllerPid===process.pid))fail('controller_active_or_unknown');
+ const managed=await json(join(workspace,'.git','tongxu-managed.json'));
+ if(managed.kind!=='owned-project-workspace'||managed.initialH!==grant.H||managed.initialTreeSha256!==grant.treeSha256||
+    managed.executionRoot!==request.workspaceRequest.executionRoot||managed.requestSha256!==hash(canonical(request.workspaceRequest)))fail('original_changed');
+ const read=(name:string)=>json(join(native,name));
+ const [proc,exit,binding,launch,boundary,inputs,pairs,contract]=await Promise.all(
+  ['process.json','exit.json','binding.json','launch.json','native-boundary-failure.json','inputs.json','reconciled-tools.json','expected-requests.json'].map(read));
+ if(exit.code!==0||exit.signal!==null||!ownedProcessGroupEnded(proc.pid)||await exists(join(native,'completed.json'))||
+    boundary.reason!=='executor_wait_timeout'||boundary.stage!=='turn_rejected'||canonical(boundary.turnIds)!==canonical(binding.turnIds)||
+    binding.role!=='implementer'||binding.run!==op||binding.workspace!==workspace||binding.inputManifestSha256!==manifest.inputManifestSha256||
+    canonical(binding.candidate)!==canonical(plan.candidate)||inputs.length!==1||binding.turnIds.length!==1||pairs.length||
+    binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))fail('capture_mismatch');
+ const handoff=await json(join(op,'handoff-'+lease.generation+'-1.json'));
+ if(canonical(handoff)!==canonical({from:'trusted-preparer',to:binding.sessionId,sessionContinuity:'new_implementer_context',
+    grant,lease,verifiedTreeSha256:treeHash(initial),backgroundCommands:'none-active-in-managed-workspace'}))fail('handoff_changed');
+ await checkCapture(native);
+ await verifyImplementationModel(request,plan,manifest,native);
+ const raw=await regular(join(native,'stdout.ndjson'),16*1024*1024),received=frames(raw),
+   sent=frames(await regular(join(native,'stdin.ndjson'),16*1024*1024));
+ if(canonical(sent)!==canonical(contract)||received.some(f=>f.method&&Object.hasOwn(f,'id'))||
+    (await readdir(join(op,'attempt-1'))).length)fail('forbidden_effect');
+ const input=sent.find(f=>f.method==='turn/start');
+ if(input?.params?.threadId!==binding.threadId||canonical(input.params.input)!==canonical([{type:'text',text:inputs[0].input}])||
+    canonical(input.params.outputSchema)!==canonical(inputs[0].schema))fail('input_changed');
+ const parsed=parseCodexResult(raw,binding,pairs);
+ if(parsed.status!=='unknown'||parsed.gaps.length||parsed.waiting.length||parsed.turns.length!==1||
+    parsed.turns[0]?.final||parsed.turns[0]?.terminal)fail('native_turn_unresolved');
+ const items=(method:string)=>received.filter(f=>f.method===method&&f.params?.threadId===binding.threadId&&
+    f.params?.turnId===binding.turnIds[0]).map(f=>f.params.item);
+ const completed=terminalNativeItems(items('item/completed'));
+ if(canonical(items('item/started').map(i=>i.id).sort())!==canonical(completed.map(i=>i.id)))fail('native_turn_unresolved');
+ const history=join(op,'native-timeout-read-'+options.checkId),params={threadId:binding.threadId,includeTurns:true};
+ const initialize={clientInfo:{name:'tongxu-native-timeout-readback',version:'1.0.0'},capabilities:{experimentalApi:true}};
+ if(!options.retained){
+  await newStage(history);
+  const reader=new LiveProcess(history,launch.command,launch.args,workspace,process.env,undefined,launch.executableSelection);
+  try{
+   await reader.request('initialize',initialize,12000);
+   reader.send({method:'initialized',params:{}});
+   await reader.request('thread/read',params,12000);
+  }
+  finally{await reader.close();}
+ }
+ await checkCapture(history);
+ const lookup=await json(join(history,'launch.json')),lookupPid=(await json(join(history,'process.json'))).pid;
+ const reads=frames(await regular(join(history,'stdin.ndjson'),16*1024*1024)),
+   replies=frames(await regular(join(history,'stdout.ndjson'),16*1024*1024));
+ const thread=replies.find(f=>f.id===2&&!f.method)?.result?.thread,turn=thread?.turns?.[0];
+ if(!ownedProcessGroupEnded(lookupPid)||lookup.cwd!==workspace||lookup.command!==launch.command||
+    canonical(lookup.executableSelection)!==canonical(launch.executableSelection)||canonical(lookup.args)!==canonical(launch.args)||
+    canonical(reads)!==canonical([{id:1,method:'initialize',params:initialize},{method:'initialized',params:{}},{id:2,method:'thread/read',params}])||
+    replies.some(f=>f.method&&Object.hasOwn(f,'id'))||replies.filter(f=>!f.method&&f.id===2).length!==1||
+    thread?.id!==binding.threadId||thread.cwd!==workspace||thread.turns.length!==1||
+    turn.id!==binding.turnIds[0]||turn.status!=='interrupted'||canonical(terminalNativeItems(turn.items))!==canonical(completed))
+    fail('native_turn_unresolved');
+ const indexSha256=hash(await regular(join(workspace,'.git','index'),8*1024*1024));
+ const current=await tree(workspace,true,true),changed=changedWorkspacePaths(initial,current,grant);
+ await checkRepairIndex(workspace,op,changed,current,undefined,true,true);
+ const files=await digests(op);
+ for(const path of [fixed.path,plan.grant,plan.project.testPlan,join(workspace,'.git','tongxu-managed.json'),join(workspace,'.git','config')])
+  files[path]=hash(await regular(path,32*1024*1024));
+ const record={schemaVersion:1,failureKind:endedNativeTimeout,operationRoot:op,operation:s.operation,
+  requestSha256:s.requestSha256,planSha256:fixed.sha256,H0:grant.H,initialTreeSha256:treeHash(initial),
+  treeSha256:treeHash(current),changed,nativeDirectory:native,history,sessionId:binding.sessionId,
+  nativeProcessPid:proc.pid,historyProcessPid:lookupPid,lease,files};
+ const observation={checkId:options.checkId,generation:options.generation,indexSha256};
+ if(options.retained&&(canonical(options.retained.record)!==canonical(record)||canonical(options.retained.observation)!==canonical(observation)))
+  fail('original_changed');
+ const proof={record,observation,plan,initial,current,lease,testClients:[],proofSha256:hash(canonical({record,observation}))};
+ immutable(proof);issued.set(proof,proof.proofSha256);assertEndedHostCurrent(proof);return proof;
+}
+
 export function requireEndedHostProof(proof:EndedHostFailureProof){if(issued.get(proof)!==proof.proofSha256||hash(canonical({record:proof.record,observation:proof.observation}))!==proof.proofSha256)fail('proof_required');return proof;}
 export function assertEndedHostCurrent(proof:EndedHostFailureProof){
  requireEndedHostProof(proof);
  if(proof.record.failureKind===rejectedEditKind)assertRejectedEditInventory(proof.record.operationRoot,proof.record.editInventory.helpers,proof.record.editInventory.modelSelection);
  for(const [path,sha] of Object.entries(proof.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)fail('original_changed');}
+ if(proof.record.failureKind===endedNativeTimeout){
+  if(!ownedProcessGroupEnded(proof.record.nativeProcessPid)||!ownedProcessGroupEnded(proof.record.historyProcessPid)||
+     processState(proof.lease.controllerPid)!=='ended'&&proof.lease.controllerPid!==process.pid)fail('child_active_or_unknown');
+  assertFixedWorkspaceSnapshot(proof.plan.workspace,proof.plan.candidate.H,proof.current,proof.observation.indexSha256,proof.lease,true);
+  return;
+ }
  if(proof.record.projectFiles){
   const root=proof.record.operationRoot,testRoot=join(root,'tests'),tests=proof.record.testToolResults??[];
   const dataDirectories=testDataDirectories(testRoot,tests,proof.plan.project.generatedDirectories);
@@ -355,6 +458,9 @@ export function assertEndedHostCurrent(proof:EndedHostFailureProof){
 export async function readEndedHostReport(s:Row){
  const value=recordedHostFailure(s),result=s.result;if(!value||!isEndedHostFailure(result?.failureKind)||value.record.failureKind!==result.failureKind||result.completeCapture!==false||result.report!==null||result.H1!==null||!result.hostEvidenceComplete||result.proofSha256!==value.proofSha256||hash(canonical({record:value.record,observation:value.observation}))!==value.proofSha256||value.record.requestSha256!==s.requestSha256||value.record.planSha256!==s.plan.sha256)fail('host_evidence_changed');
  for(const [path,sha] of Object.entries(value.record.files) as Array<[string,string]>)if(hash(await regular(path,32*1024*1024))!==sha)fail('original_changed');
+ if(result.failureKind===endedNativeTimeout)return {id:s.id,task:s.task,issue:s.issue,operation:s.operation,...result,
+  reason:'executor_wait_timeout',changed:value.record.changed,originalExecutionRetained:true,
+  hostReport:'已读回原生实施回合的中断状态。原工作树及改动已保留，本次没有完整终稿或受测提交。'};
  const {readToolCalls,testToolCalls,partialFinalAnswer}=value.record,testToolResults:TestResult[]=value.record.testToolResults??[];
  const failures=testToolResults.filter(t=>!t.passed).length;
  const tests=testToolCalls?`登记测试 ${testToolCalls} 次，其中 ${failures} 次未通过。原测试仅作为本次记录保留。`:'没有在本次实施中调用测试。';
