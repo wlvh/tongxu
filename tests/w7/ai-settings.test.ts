@@ -35,7 +35,7 @@ import {startWorkbench} from '../../src/workbench.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision} from '../../src/coding-workflow-source.js';
 import {randomUUID} from 'node:crypto';
 import {codexCyberPolicyRefusal,readCodexCyberRefusal} from '../../src/repair-native.js';
-import {kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
+import {hasAdditionalRouteOverride,kimiOriginalProviderFailure,parseAcpPrompt,readNativeAcpTurn} from '../../src/additional-cli.js';
 import {agyClosedPendingPrompt,agyPermissionTimedOut,verifyAgyPermissionReplies} from '../../src/agy-permissions.js';
 import {additionalFixture} from './additional-cli-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
@@ -1031,6 +1031,15 @@ test('an expired Antigravity permission has a retained outcome without an invent
  assert.throws(()=>verifyAgyPermissionReplies([],[event,request],sessionId),/agy_native_permission_binding_changed/);
  const contradictory={...event,params:{...event.params,update:{...event.params.update,status:'completed'}}};
  assert.throws(()=>verifyAgyPermissionReplies([],[request,event,contradictory],sessionId),/agy_native_permission_binding_changed/);
+});
+test('native ACP profiles check only the settings that can select their billing route',()=>{
+ const openai={OPENAI_API_KEY:'explicit-test-placeholder'};
+ for(const tool of ['agy','gemini','kimi'] as const)assert.equal(hasAdditionalRouteOverride(tool,true,openai),false);
+ assert.equal(hasAdditionalRouteOverride('agy',true,{GOOGLE_APPLICATION_CREDENTIALS:'explicit-test-config'}),true);
+ assert.equal(hasAdditionalRouteOverride('gemini',true,{GOOGLE_GENAI_USE_VERTEXAI:'true'}),true);
+ assert.equal(hasAdditionalRouteOverride('kimi',true,{KIMI_CODE_BASE_URL:'explicit-test-config'}),true);
+ assert.equal(hasAdditionalRouteOverride('opencode',true,openai),true);
+ assert.equal(hasAdditionalRouteOverride('gemini',false,openai),true);
 });
 for(const tool of ['gemini','opencode'] as const)test(tool+' uses the frozen native account for implementation without changing its route',async t=>{
  const f=await additionalFixture(t,tool),directory=join(f.root,'native-account-check');

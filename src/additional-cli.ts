@@ -26,7 +26,17 @@ export function readConfigJson(b:Buffer):any{
   if(ast.body.length!==1||ast.body[0].type!=='ExpressionStatement')throw Error('external_cli_configuration_invalid');return value(ast.body[0].expression);
 }
 const read=async(p:string)=>{const b=await readFile(p);if(b.length>1024*1024)throw Error('external_cli_configuration_limit');return b;};
-const overrides=['OPENAI_API_KEY','CODEX_API_KEY','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_APPLICATION_CREDENTIALS','GOOGLE_CLOUD_PROJECT','GOOGLE_CLOUD_LOCATION','GOOGLE_GENAI_USE_VERTEXAI','GOOGLE_GEMINI_BASE_URL','KIMI_MODEL_NAME','KIMI_CODE_BASE_URL','KIMI_CODE_OAUTH_HOST','KIMI_OAUTH_HOST','KIMI_CODE_CUSTOM_HEADERS','OPENCODE_API_KEY'];
+const geminiRoute=['GEMINI_API_KEY','GOOGLE_API_KEY','GOOGLE_APPLICATION_CREDENTIALS','GOOGLE_CLOUD_PROJECT',
+  'GOOGLE_CLOUD_LOCATION','GOOGLE_GENAI_USE_VERTEXAI','GOOGLE_GEMINI_BASE_URL'];
+const kimiRoute=['KIMI_MODEL_NAME','KIMI_CODE_BASE_URL','KIMI_CODE_OAUTH_HOST','KIMI_OAUTH_HOST','KIMI_CODE_CUSTOM_HEADERS'];
+const sharedRoutes=['OPENAI_API_KEY','CODEX_API_KEY','ANTHROPIC_API_KEY','ANTHROPIC_AUTH_TOKEN','OPENCODE_API_KEY',...geminiRoute,...kimiRoute];
+const nativeRoute:Record<AdditionalProgram,string[]>={
+  agy:[...geminiRoute,'CLOUDSDK_CORE_PROJECT','GOOGLE_CLOUD_PROJECT_ID','GEMINI_AUTH_TOKEN'],
+  gemini:geminiRoute,kimi:kimiRoute,opencode:sharedRoutes
+};
+export function hasAdditionalRouteOverride(tool:AdditionalProgram,native:boolean,environment:NodeJS.ProcessEnv=process.env){
+  return (native?nativeRoute[tool]:sharedRoutes).some(key=>Boolean(environment[key]));
+}
 export const googleAntigravityModel=(id:unknown):id is string=>typeof id==='string'&&/^gemini-[0-9]+(?:\.[0-9]+)?-[a-z0-9-]+$/.test(id);
 export const personalAntigravityTier=(session:any)=>{
   const id=session?._meta?.antigravity?.tier?.id;
@@ -34,8 +44,7 @@ export const personalAntigravityTier=(session:any)=>{
 };
 function agyConfiguration(workspace:string){
   const base=join(homedir(),'.gemini'),settings=[join(base,'antigravity-cli','settings.json'),join(workspace,'.gemini','settings.json')];
-  if([...overrides,'CLOUDSDK_CORE_PROJECT','GOOGLE_CLOUD_PROJECT_ID','GOOGLE_GEMINI_BASE_URL','GEMINI_AUTH_TOKEN']
-     .some(key=>Boolean(process.env[key])))throw Error('agy_billing_route_unverified');
+  if(hasAdditionalRouteOverride('agy',true))throw Error('agy_billing_route_unverified');
   const observed=settings.map(path=>{
     if(!existsSync(path))return null;
     const bytes=readFileSync(path);
@@ -107,7 +116,7 @@ export async function prepareExtraProfile(tool:AdditionalProgram,directory:strin
     await mkdir(cwd,{recursive:true,mode:0o700});
     await mkdir(join(cwd,'.git'),{recursive:true});
   }
-  if(!fixture&&overrides.some(k=>process.env[k]))throw Error('api_billing_override_present');
+  if(!fixture&&tool!=='agy'&&hasAdditionalRouteOverride(tool,!!nativeWorkspace))throw Error('api_billing_override_present');
   const files=nativeWorkspace?{}:extraProfileFiles(tool,directory,system),env:Record<string,string>={};let configurationSha256=hash('explicit-fixture'),auth:ExtraProfile['auth']='subscription',allowedModelPrefixes:string[]=[];
   if(tool==='kimi'){
     if(!fixture){
