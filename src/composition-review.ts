@@ -234,7 +234,18 @@ async function recoverCompositionReview(q:QueueStore,previous:CompositionReviewS
       return inspectCompositionReview(q,record.plan);
     }
     if(previous.result)throw new Error('formal_composition_review_originals_unavailable');
-    if(!previous.stopped)return null;
+    if(!previous.stopped){
+      if(record.plan.peer.tool!=='agy')return null;
+      const recorded=await (async()=>{
+        const integrationObjects=q.originalCompositionReviewGit(record);
+        return readStoppedCompositionReview(record.directory,{material:record.material,peer:record.plan.peer,
+          executionKind:record.executionKind,integrationObjects},record.plan.workflowRevision,record.workflowPackageSha256);
+      })().catch(()=>null);
+      if(!recorded?.unjudged)return null;
+      const {assertCurrent,...partial}=recorded;
+      const closed=q.closePartialCompositionReview(record,partial,assertCurrent);
+      return publicCompositionReview(await settleCompositionReview(q,closed,assertCurrent));
+    }
     let assertOriginals=()=>{},closed:CompositionReviewState|undefined;
     if(!previous.partial)try{
       const attempt=await reviewAttempt(record.directory);
@@ -350,10 +361,18 @@ async function runOriginalCompositionReview(q:QueueStore,plan:CompositionReviewP
     gate?.admit();
     if(q.compositionReviewState(plan.item,plan.packet)?.stopped)throw new Error('formal_composition_review_stopped_or_unresolved');
   };
-  await runProjectIssueReview(record.directory,material,plan.peer,config,verify,admit,()=>{},()=>{},basis.git.objects,
-    (seat,effect)=>q.compositionReviewEffect(record,stores,observations,seat,checkOriginal,effect),
-    config.executionKind==='fixture'&&plan.peer.tool!=='agy'?undefined:{objects:basis.git.objects},
-    gate?.onNativeCommand?control=>gate.onNativeCommand!({operation,packet:plan.packet},control):undefined);
+  try{
+    await runProjectIssueReview(record.directory,material,plan.peer,config,verify,admit,()=>{},()=>{},basis.git.objects,
+      (seat,effect)=>q.compositionReviewEffect(record,stores,observations,seat,checkOriginal,effect),
+      config.executionKind==='fixture'&&plan.peer.tool!=='agy'?undefined:{objects:basis.git.objects},
+      gate?.onNativeCommand?control=>gate.onNativeCommand!({operation,packet:plan.packet},control):undefined);
+  }catch(error){
+    const pending=q.compositionReviewState(plan.item,plan.packet);
+    const settled=plan.peer.tool==='agy'&&pending?.record.operation===operation&&!pending.stopped?
+      await recoverCompositionReview(q,pending):null;
+    if(settled&&'holdsTarget' in settled&&!settled.holdsTarget)return settled;
+    throw error;
+  }
   const original=await readCompositionReviewOriginal(record);
   if(!original)throw new Error('formal_composition_review_originals_unavailable');
   const returned=q.finishCompositionReview(record,original.result,original.assertOriginals);
@@ -377,6 +396,7 @@ export function publicCompositionReview(state:import('./composition-review-contr
   if(!state)return {state:'unprepared',newModelInputs:0};
   return {operation:state.record.operation,subject:state.record.material.orderedComposition!.subject,
     workSha256:state.record.workSha256,stopped:state.stopped,holdsTarget:state.holdsTarget,knownUnsent:!!state.unstarted,result:state.result,
-    ...(state.partial?{partialReview:state.partial.review,...(state.partial.turns?{partialTurns:state.partial.turns}:{})}:{}),
-    state:state.stopped?'stopped':!state.result?'pending_or_unknown':state.result.approved?'pass':'needs_evidence'};
+    ...(state.partial?{partialReview:state.partial.review,...(state.partial.turns?{partialTurns:state.partial.turns}:{}),
+      ...(state.partial.unjudged?{partialUnjudged:state.partial.unjudged}:{})}:{}),
+    state:state.stopped?'stopped':state.partial?.unjudged?'needs_evidence':!state.result?'pending_or_unknown':state.result.approved?'pass':'needs_evidence'};
 }

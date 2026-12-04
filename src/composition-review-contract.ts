@@ -36,6 +36,8 @@ export type CompositionReviewRecord={plan:CompositionReviewPlan;workSha256:strin
 export type CompositionReviewResult={materialSha256:string;originalsSha256:string;approved:boolean;unresolvedFindings?:FormalFinding[];
   reviews:Array<{company:'OpenAI'|'Moonshot'|'Google';sessionId:string;report:FormalReview;reportSha256:string}>};
 export type CompositionReviewPartial={materialSha256:string;files:ReviewCaptureFiles;review:CompositionReviewResult['reviews'][number];
+  unjudged?:{seat:'impact';reason:'native_model_refused'|'formal_agy_response_format_invalid'|'formal_agy_response_missing';
+    sessionId:string;inputSha256:string;rawSha256:string;refusal?:string};
   turns?:Array<{seat:'correctness'|'impact';phase:'initial'|'page'|'exchange';materialSha256:string;review:CompositionReviewResult['reviews'][number]}>};
 export type CompositionReviewState={record:CompositionReviewRecord;result:CompositionReviewResult|null;stopped:boolean;holdsTarget:boolean;
   unstarted?:{at:string;originalsSha256:string|null};partial?:CompositionReviewPartial};

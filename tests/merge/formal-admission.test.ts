@@ -1943,6 +1943,30 @@ test('the composition workbench answers an exact Google native permission in the
   assert.deepEqual(await x.modelInputs(),{correctness:2,impact:2,receiver:0});
 });
 
+test('an explicit Google refusal closes its original composition and settles the analysis claim',realCompositionDocker,async t=>{
+  const x=await ownCompositionReviewFixture(t,true,'normal',undefined,false,false,true);
+  const {f,group,peer}=x,message='This is the original explicit refusal in the controlled protocol fixture.';
+  const binary=await readFile(peer.binary,'utf8');
+  await writeFile(peer.binary,binary.replace('emit(chunk(outputText));','emit(chunk('+JSON.stringify(message)+'));')
+    .replace("result={stopReason:mode==='cancelled'?'cancelled':'end_turn'};","result={stopReason:'refusal'};"));
+  await x.authorize();const loop=await x.refresh();
+  const ended=await x.run('review');
+  assert.equal(ended.state,'needs_evidence',JSON.stringify(ended));
+  assert.equal(ended.holdsTarget,false);
+  assert.equal(ended.partialUnjudged.reason,'native_model_refused');
+  assert.equal(ended.partialUnjudged.refusal,message);
+  assert.equal(ended.result,null);
+  assert.equal(ended.partialReview.company,'OpenAI');
+  assert.deepEqual(await x.modelInputs(),{correctness:1,impact:1,receiver:0});
+  const resource=f.delivery.q.compositionReviewState(group.item,group.packetId)!.record.resources[0]!;
+  const {resourceRequestHash}=await import('../../src/resource-contract.js');
+  assert.equal(f.delivery.q.resources().settledOutcome(resourceRequestHash(resource)),true);
+  assert.deepEqual(await x.run('review'),ended);
+  assert.deepEqual(await x.modelInputs(),{correctness:1,impact:1,receiver:0});
+  await assert.rejects(group.run,/formal_delivery_composition_review_required/);
+  await loop.drain();
+});
+
 for(const lost of [false,true])test('a group review with '+(lost?'a dropped initial blocker':'a blocking seat conclusion')+' settles its own resource and leaves reception waiting',realCompositionDocker,async t=>{
   const x=await ownCompositionReviewFixture(t,true,'normal',undefined,false,lost);
   await x.authorize();const loop=await x.refresh();

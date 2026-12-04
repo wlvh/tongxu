@@ -91,6 +91,8 @@ async function openCompositionReviewReport(task,report,project){
     const reviews=r.partialTurns?.map(turn=>turn.review)??(r.partialReview?[r.partialReview]:r.result.reviews);
     if(r.partialReview)$('report-meta').textContent+=' · 已核实 '+reviews.length+' 个已结束回合，组合审核未完成';
     $('report-body').textContent=reviews.map(seat=>seat.company+' · '+seat.report.verdict+'\n'+seat.report.report).join('\n\n────────\n\n');
+    if(r.partialUnjudged)$('report-body').textContent+='\n\nGoogle · '+receptionReason(r.partialUnjudged.reason)+
+      (r.partialUnjudged.refusal?'\n'+r.partialUnjudged.refusal:'');
     $('report-raw').textContent=JSON.stringify(r,null,2);document.querySelector('#report-original summary').textContent='查看准确组合、两席原件摘要与结论';
     $('report-original').hidden=false;
   }catch(error){if(nonce===reportNonce&&project===receptionProject())$('report-body').textContent=receptionReason(error.message);}

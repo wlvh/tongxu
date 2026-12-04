@@ -856,6 +856,9 @@ type ReviewTurn=NonNullable<CompositionReviewPartial['turns']>[number];
 class ReviewPrefixEnd extends Error {
   constructor(readonly seat:ReviewTurn['seat'],readonly input:string){super('composition_review_prefix_end');}
 }
+class UnjudgedCompositionPeer extends Error {
+  constructor(readonly unjudged:NonNullable<CompositionReviewPartial['unjudged']>){super(unjudged.reason);}
+}
 
 /** Replay the original schedule through the first absent input. Every wire
  * input before it must have a matching final in the same ended session. */
@@ -873,7 +876,8 @@ export async function readStoppedCompositionReview(directory:string,expected:Pic
     ['intent','final','terminal'].map(part=>`correctness/turn-${i}-${part}.json`))];
   const sealed=original.sealReturnedFiles(issueReviewOriginalFiles(root,request,extra));
   if(sealed.files.some(([path,digest])=>digest!==null&&/\/correctness\/(native-waiting|native-interrupted|native-tool-transports|turn-\d+-terminal)\.json$/.test('/'+path)))throw changed();
-  const [gpt,kimi]=await Promise.all([readRepairSession(native,true),peerCapture(join(root,'minimality'),request,1)]);
+  const agy=peer.tool==='agy';
+  const [gpt,kimi]=await Promise.all([readRepairSession(native,true),peerCapture(join(root,'minimality'),request,1,agy,agy)]);
   const {binding}=gpt,inputList=JSON.parse((await read(native,'inputs.json')).toString());
   const wire=rows(await read(native,'stdin.ndjson')),received=rows(await read(native,'stdout.ndjson'));
   const starts=wire.filter(m=>m.method==='thread/start'),sent=wire.filter(m=>m.method==='turn/start');
@@ -905,12 +909,25 @@ export async function readStoppedCompositionReview(directory:string,expected:Pic
     const expected=reviewWireInput(request,correctness?'correctness':'minimality',input);
     if(!actual)throw new ReviewPrefixEnd(seat,expected);
     if((correctness?inputList[index].input:kimi.turns[index]!.input)!==expected)throw changed();
-    const report=parse(correctness?gpt.turns[index]!.final!.text:kimi.turns[index]!.final,reviewed);
+    const text=correctness?gpt.turns[index]!.final!.text:kimi.turns[index]!.final;
+    const refusal=correctness?null:kimi.turns[index]!.refusal;
+    let report:FormalReview;
+    try{
+      if(refusal)throw new SyntaxError();
+      report=parse(text,reviewed);
+    }catch(error){
+      if(correctness||!agy)throw error;
+      count.impact++;
+      const reason=refusal?'native_model_refused':text.trim()?'formal_agy_response_format_invalid':'formal_agy_response_missing';
+      throw new UnjudgedCompositionPeer({seat:'impact',reason,sessionId:kimi.sessionId,inputSha256:refusal?.inputSha256??hash(expected),
+        rawSha256:hash(text),...(refusal?{refusal:refusal.message}:{})});
+    }
     turns.push({seat,phase,materialSha256:hash(canonical(reviewed)),review:{company:correctness?'OpenAI':kimi.company,
       sessionId:correctness?binding.sessionId:kimi.sessionId,report,reportSha256:hash(canonical(report))}});
     count[seat]++;
     return report;
   };
+  let unjudged:CompositionReviewPartial['unjudged'];
   try{
     const initial=envelope(request,null);
     let a=next('correctness','initial',initial),b=next('impact','initial',initial);
@@ -929,9 +946,11 @@ export async function readStoppedCompositionReview(directory:string,expected:Pic
     next('impact','exchange',envelope(request,a,reviewed),reviewed);
     throw changed(); // The full exchange belongs to the complete reader.
   }catch(error){
-    if(!(error instanceof ReviewPrefixEnd)||count.correctness!==sent.length||count.impact!==kimi.turns.length)throw error;
+    if(!(error instanceof ReviewPrefixEnd)&&!(error instanceof UnjudgedCompositionPeer)||
+       count.correctness!==sent.length||count.impact!==kimi.turns.length)throw error;
+    if(error instanceof UnjudgedCompositionPeer)unjudged=error.unjudged;
     const prepared=inputList[sent.length],nextFile=`turn-${sent.length+1}-intent.json`;
-    if(prepared&&(error.seat!=='correctness'||
+    if(prepared&&(!(error instanceof ReviewPrefixEnd)||error.seat!=='correctness'||
        canonical(prepared)!==canonical({input:error.input,subjectCandidate:candidate,schema:formalReviewSchema})||
        canonical(JSON.parse((await read(native,nextFile)).toString()))!==
          canonical({subjectCandidate:candidate,inputSha256:hash(error.input),status:'send_registered'})))throw changed();
@@ -943,7 +962,7 @@ export async function readStoppedCompositionReview(directory:string,expected:Pic
   }
   const assertCurrent=()=>{original.assertReturnedEnded();sealed.assertCurrent();};
   assertCurrent();
-  return {...sealed,assertCurrent,materialSha256:hash(canonical(material)),review:turns[0]!.review,turns};
+  return {...sealed,assertCurrent,materialSha256:hash(canonical(material)),review:turns[0]!.review,turns,...(unjudged?{unjudged}:{})};
 }
 
 export async function readCombinationReview(parent:string,material:ReviewMaterial,running:(directory:string)=>boolean){

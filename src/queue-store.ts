@@ -2,7 +2,7 @@ import {formalIntegrationStores} from './formal-integration-review.js';
 import {controlledSourceOperationMatches} from './resource-contract.js';
 import {actualMergeSubject,type ActualMergePacket} from './actual-merge-evidence.js';
 import {installRecompositionTestGuards} from './recomposition-test-guards.js';
-import {exactKeys,scopeBodyHash,type ScopeBody} from './authority-contract.js';
+import {exactKeys,isAuthorityDigest,scopeBodyHash,type ScopeBody} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
 import {FormalReviews,type FormalDeliveryCheckpoint,type FormalDeliveryReview} from './formal-review-store.js';
 import {compositionReviewReports,compositionReviewStores,requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
@@ -858,15 +858,22 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   closePartialCompositionReview(record:CompositionReviewRecord,partial:CompositionReviewPartial,assertOriginals:()=>void){
     return this.transaction(()=>{
       const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
-      if(!state?.stopped||state.result||state.unstarted||canonical(state.record)!==canonical(record))
+      if(!state||!state.stopped&&!partial.unjudged||state.result||state.unstarted||canonical(state.record)!==canonical(record))
         throw new Error('formal_composition_review_stopped_or_unresolved');
       const dispatches=(this.db.prepare("SELECT data FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id").all(operation) as Row[])
         .map(row=>JSON.parse(row.data));
       const {review,materialSha256}=partial,turns=partial.turns??[{seat:'correctness',phase:'initial',materialSha256,review}];
-      const expected=turns.map(({seat})=>({seat,workSha256:record.workSha256}));
+      const unjudged=partial.unjudged;
+      const expected=[...turns,...(unjudged?[unjudged]:[])].map(({seat})=>({seat,workSha256:record.workSha256}));
+      const onlyPrimary=!!unjudged&&turns.length===1;
       if(canonical(dispatches)!==canonical(expected)||materialSha256!==hash(canonical(record.material))||
+         unjudged&&(plan.peer.tool!=='agy'||!partial.turns||unjudged.seat!=='impact'||unjudged.sessionId===review.sessionId||
+           !unjudged.sessionId||!isAuthorityDigest(unjudged.inputSha256)||!isAuthorityDigest(unjudged.rawSha256)||
+           !['native_model_refused','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(unjudged.reason)||
+           (unjudged.reason==='native_model_refused')!==!!unjudged.refusal||
+           !!unjudged.refusal&&hash(unjudged.refusal)!==unjudged.rawSha256)||
          turns[0]?.seat!=='correctness'||turns[0].phase!=='initial'||turns[0].materialSha256!==materialSha256||
-         canonical(turns[0].review)!==canonical(review)||partial.turns&&(turns[1]?.seat!=='impact'||turns[1].phase!=='initial'||
+         canonical(turns[0].review)!==canonical(review)||partial.turns&&!onlyPrimary&&(turns[1]?.seat!=='impact'||turns[1].phase!=='initial'||
           turns[1].materialSha256!==materialSha256||turns[1].review.sessionId===review.sessionId)||
          turns.filter(({phase})=>phase==='exchange').length>1||turns.some(turn=>
            turn.review.company!==(turn.seat==='correctness'?'OpenAI':independentPeerCompany(plan.peer.tool))||!turn.review.sessionId||
@@ -2044,7 +2051,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const state=this.compositionReviewResource(action,request.operation);
     if(state){
       const {record}=state;
-      if(state.stopped||state.result||!record.resources.some(ref=>resourceRequestHash(ref)===resourceRequestHash(request)))
+      if(state.stopped||state.result||state.partial||state.unstarted||
+         !record.resources.some(ref=>resourceRequestHash(ref)===resourceRequestHash(request)))
         throw new Error('formal_composition_review_resource_binding_required');
       const basis=this.compositionReviewBasis(record.plan.item,record.plan.packet,record.executionKind);
       if(compositionReviewSourcesSha(basis)!==record.sourceSha256)throw new Error('formal_composition_review_candidate_changed');
