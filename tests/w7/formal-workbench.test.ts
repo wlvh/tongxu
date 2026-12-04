@@ -3246,7 +3246,12 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','non-json'])tes
  const stage=stateForAgy.stages.find((row:{stage:{role:string}})=>row.stage.role==='verifier_impact')!.stage;
  const prompts=(await readFile(join(stage.directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line))
    .filter(frame=>frame.method==='session/prompt');
- const checkout=JSON.parse(prompts[0].params.prompt[0].text).workspace;
+ const wireText=prompts[0].params.prompt[0].text,wireInput=JSON.parse(wireText);
+ assert.equal(wireInput.expectedResponse.candidateH,stateForAgy.request.candidate.H);
+ assert.equal(wireInput.expectedResponse.reviewedInputSha256,stateForAgy.request.material.sha256);
+ assert.deepEqual(wireInput.expectedResponse.schema,wireInput.taskAndEvidence.responseShape);
+ assert.ok(wireText.indexOf('"expectedResponse"')<wireText.indexOf('"taskAndEvidence"'));
+ const checkout=wireInput.workspace;
  const {B,H}=stateForAgy.request.candidate;
  assert.equal(await git(checkout,['cat-file','-t',B]),'commit');
  assert.equal(await git(checkout,['merge-base',B,H]),await git(f.entry.objects,['merge-base',B,H]));

@@ -168,12 +168,25 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   };
   const captureImpact=async(name:string,input:string,parse:(value:unknown)=>unknown,reserveInput?:string)=>{
     const system=impactSystem;
-    const envelope=(text:string)=>contingency&&nativePeer?nativeProjectInput(system,text):nativePeer?canonical({
-      rolePolicy:{source:'adopted_workflow',text:system},
-      taskAndEvidence:JSON.parse(text),
-      authorization:{source:config.scopeSource,action:'Formal review of the exact candidate in the assigned independent checkout'},
-      workspace:peerWorkspace
-    }):text;
+    const envelope=(text:string)=>{
+      if(!nativePeer)return text;
+      if(contingency)return nativeProjectInput(system,text);
+      const taskAndEvidence=JSON.parse(text);
+      // Keep the response contract ahead of the potentially large evidence body.
+      const response=host.request.agyResponseHeader?{
+        instruction:'Return exactly one JSON object following this schema. Put readable explanations in the report field.',
+        candidateH:candidate.H,
+        ...(taskAndEvidence.batch?{batchSha256:taskAndEvidence.batch.sha256}:{reviewedInputSha256:material.sha256}),
+        schema:taskAndEvidence.responseShape
+      }:undefined;
+      return canonical({
+        ...(response?{expectedResponse:response}:{}),
+        rolePolicy:{source:'adopted_workflow',text:system},
+        taskAndEvidence,
+        authorization:{source:config.scopeSource,action:'Formal review of the exact candidate in the assigned independent checkout'},
+        workspace:peerWorkspace
+      });
+    };
     const wireInput=envelope(input);
     const old=await host.original(key(name),wireInput,system);
     if(old){
