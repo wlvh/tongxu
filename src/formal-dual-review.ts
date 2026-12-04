@@ -285,7 +285,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     let decoded:unknown;
     try{decoded=jsonReport(final);}
     catch(error){
-      if(agy&&name==='impact-initial'&&error instanceof SyntaxError)throw new Error('formal_agy_response_format_invalid',{cause:error});
+      if(agy&&error instanceof SyntaxError)throw new Error('formal_agy_response_format_invalid',{cause:error});
       throw error;
     }
     const report=parse(decoded),sessionId=kimi.session.sessionId,originals:Record<string,Buffer>={};

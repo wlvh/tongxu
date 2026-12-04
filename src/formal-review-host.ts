@@ -336,11 +336,14 @@ export class QueueFormalRoundHost implements FormalRoundHost{
       await gitReadOnly(workspace,['status','--porcelain','--untracked-files=all'])))
      throw new Error('formal_native_peer_workspace_changed');
   };
-  const prior=peer?stages[0]:undefined;
-  if(peer&&!prior?.returned)throw new Error('formal_original_interrupted_review_unverified');
+  const retained=(role:'reviewer'|'verifier_impact')=>stages
+    .filter(s=>s.stage.role===role&&s.returned)
+    .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
+  const primary=peer?retained('reviewer'):[],prior=primary.pop();
+  if(peer&&!prior)throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
   const gap=endedAgyReply?
-   readClosedAgyReplyWithoutJudgment(this.request,original.stage):
+   readClosedAgyReplyWithoutJudgment(this.request,original.stage,undefined,retained('verifier_impact')):
    state.canCheckRefusedReview?
    {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable)}:
    peer&&formalPeerIsAgy(this.request)?
@@ -350,8 +353,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const current=await this.verifyEndedReviewWorkspace();
   if(canonical(current)!==canonical(work))throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
-  const lanes=prior?.returned?[retainReturnedReviewLane(prior.stage,prior.returned.proof as Parameters<typeof retainReturnedReviewLane>[1]),gap.lane]:[gap.lane];
+  const lanes=prior?[retainReturnedReviewLane(prior.stage,prior.proof,primary),gap.lane]:[gap.lane];
   records.recordCaptureGap(this.operation,{round:this.round,reason:gap.reason,lanes,
+   ...('attachment' in gap&&gap.attachment?{latePeerAttachment:gap.attachment}:{}),
    unretainedStage:original.stage.key,...('proof' in gap?{interruptedReadback:gap.proof}:{}),
    ...(this.request.peerMode?{peerMode:this.request.peerMode}:{})});
   return this.finishCaptureGap();

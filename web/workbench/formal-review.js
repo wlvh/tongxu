@@ -12,7 +12,7 @@ const formalTestReasons={
   owner_authorization_expired:'正式委托已到期，保留已收到的原报告，剩余阶段未完成。',
   formal_agy_response_missing:'Antigravity 回合已结束，原会话没有最终答复。原记录已保留，本轮需要重新取得正式结论。',
   formal_agy_response_format_invalid:'Antigravity 已交回原文，回复格式未通过校验。原件已保留，本轮需要重新取得可接收的正式结论。',
-  formal_agy_permission_interrupted:'已核实 Antigravity 原回合中断，一次性命令许可未获答复，原输入及已收到的报告已保留。',
+  formal_agy_permission_interrupted:'已核实 Antigravity 原回合中断，一次性原生许可未获答复，原输入及已收到的报告已保留。',
   formal_agy_prompt_interrupted:'已核实 Antigravity 原审查中断。已答复的原生许可、原输入及已收到的报告均已保留；本席没有返回结论。',
   formal_original_interrupted_review_unverified:'尚无法核实原生会话中断及同组进程已退出，继续保留占用。',
   native_provider_subscription_quota_exhausted:'Kimi 已收到本轮输入并报告本期订阅额度用尽。原失败已保留，可在额度恢复后重新准备正式审核。',

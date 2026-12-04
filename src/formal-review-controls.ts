@@ -1415,8 +1415,8 @@ export class FormalReviewControls{
    if(!lane)throw new Error('formal_capture_gap_unbound');
    return {...result,rejectedAgyReport:readClosedAgyReplyWithoutJudgment(request,stage,lane).final};
   }
-  if(formalPeerIsAgy(request)&&stage.key.endsWith('/impact-initial')&&
-     (gap?.reason==='native_model_refused'||agyRefused)){
+  if(formalPeerIsAgy(request)&&stage.role==='verifier_impact'&&
+     (gap?.reason==='native_model_refused'&&gap.unretainedStage===stage.key||agyRefused)){
    const checked=()=>{
     const original=readClosedAgyReplyWithoutJudgment(request,stage,gap?.lanes.find(l=>l.role==='verifier_impact'));
     if(original.reason!=='native_model_refused')throw new Error('formal_capture_gap_unbound');

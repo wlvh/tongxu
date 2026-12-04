@@ -70,6 +70,7 @@ export type FormalCaptureGap={
   reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_original_native_input_unsent'|'formal_agy_permission_interrupted'|'formal_agy_prompt_interrupted'|'formal_agy_response_format_invalid'|'formal_agy_response_missing'|'native_model_cyber_policy_refused'|'native_model_refused';
   unsentStage?:string;
   unretainedStage?:string;
+  latePeerAttachment?:{sha256:string;bytes:number};
   failedPeerPrompt?:number;
   interruptedReadback?:{name:string;files:FormalCaptureGap['lanes'][number]['files']};
   lanes:Array<{role:'reviewer'|'verifier_impact';sessionId:string|null;inputs:string[];
@@ -1007,8 +1008,11 @@ export class FormalReviews{
       (!!lstatSync(join(peer.stage.directory,'native-interaction-request.json'),{throwIfNoEntry:false})||
         stopped||waitingForInterruptedReview||last?.detail?.reason==='executor_rpc_timeout');
     const formatError=last?.detail?.reason;
-    const waitingForAgyReply=holdsTarget&&!stored&&!captureGap&&last?.phase==='waiting'&&nativePeer&&
-      formalPeerIsAgy(f.request)&&
+    const missingRound=roundInputs.filter(s=>!s.returned);
+    const waitingForAgyReply=holdsTarget&&!stored&&!captureGap&&last?.phase==='waiting'&&
+      !!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&!!initial?.returned&&
+      missingRound.length===1&&missingRound[0]?.stage.role==='verifier_impact'&&
+      roundInputs.every(s=>s.stage.role==='reviewer'||s.stage.role==='verifier_impact')&&
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
     const canCheckAgyRefusal=waitingForAgyReply&&formatError==='native_model_refused';
     const canCheckInvalidAgy=waitingForAgyReply&&typeof formatError==='string'&&
@@ -1196,14 +1200,17 @@ export class FormalReviews{
       const stage=stages.find(s=>s.stage.key===gap.unretainedStage)?.stage;
       const lane=gap.lanes[1];
       const eligible=gap.reason==='native_model_refused'?state.canCheckAgyRefusal:state.canCheckInvalidAgy;
-      if(!eligible||!stage||stage.key!==prefix+'impact-initial'||!lane||
+      if(!eligible||!stage||stage.role!=='verifier_impact'||!lane||
          canonical(gap.lanes.map(x=>x.role))!==canonical(['reviewer','verifier_impact']))throw new Error('formal_capture_gap_unbound');
-      const first=stages.find(s=>s.stage.key===prefix+'correctness-initial');
-      if(!first?.returned||canonical(retainReturnedReviewLane(first.stage,first.returned.proof as Parameters<typeof retainReturnedReviewLane>[1]))!==canonical(gap.lanes[0]))
+      const retained=(role:'reviewer'|'verifier_impact')=>dispatched
+        .filter(s=>s.stage.role===role&&s.returned).map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
+      const primary=retained('reviewer'),last=primary.pop();
+      if(!last||canonical(retainReturnedReviewLane(last.stage,last.proof,primary))!==canonical(gap.lanes[0]))
         throw new Error('formal_capture_gap_unbound');
-      if(readClosedAgyReplyWithoutJudgment(f.request,stage,lane).reason!==gap.reason)throw new Error('formal_capture_gap_unbound');
+      const closed=readClosedAgyReplyWithoutJudgment(f.request,stage,lane,retained('verifier_impact'));
+      if(closed.reason!==gap.reason||canonical(closed.attachment)!==canonical(gap.latePeerAttachment))throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
-    }
+    }else if(gap.latePeerAttachment)throw new Error('formal_capture_gap_unbound');
     for(const role of ['reviewer','verifier_impact'] as const){
       const owned=gap.lanes.filter(lane=>lane.role===role),inputs=dispatched.filter(s=>
         (s.stage.role==='verifier_impact'?'verifier_impact':'reviewer')===role).map(s=>s.stage.inputSha256);
