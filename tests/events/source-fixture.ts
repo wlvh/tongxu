@@ -60,7 +60,11 @@ else if(method!=='GET')throw new Error('fixture mutation forbidden');
 else if(path===prefix)value={id:repoId,full_name:s.reportedRepo??${JSON.stringify(repository)}};
 else if(path===prefix+'/pulls/'+pr){s.prReads++;if(s.mode==='missing-response'||s.mode==='opening-eof'&&s.prReads===1){process.stderr.write('Explicit fixture transport EOF');process.exitCode=1;return;}value={id:100+pr,number:pr,body:s.body,state:s.prState??'open',...(s.mergeCommit?{merged:true,merge_commit_sha:s.mergeCommit}:{}),draft:false,comments:s.comments.length,review_comments:s.inline.length,updated_at:s.updatedAt,html_url:'https://github.com/'+prefix.slice(6)+'/pull/'+pr,head:{sha:s.H,ref:'fixture-pr-'+pr,repo:{id:repoId,full_name:prefix.slice(6)}},base:{sha:'0'.repeat(40),ref:s.target,repo:{id:repoId,full_name:s.reportedRepo??${JSON.stringify(repository)}}}};if(s.mode==='move-during-read'&&s.prReads%2===1)s.H='c'.repeat(40);}
 else if(s.related&&s.related[path])value=s.related[path];
-else if(path===prefix+'/git/ref/heads/'+encodeURIComponent(s.target))value={ref:'refs/heads/'+s.target,object:{type:'commit',sha:s.B}};
+else if(path===prefix+'/git/ref/heads/'+encodeURIComponent(s.target)){
+ s.targetReads=(s.targetReads??0)+1;
+ if(s.mode==='separate-eofs'&&s.targetReads===2){process.stderr.write('Explicit fixture closing target EOF');process.exitCode=1;return;}
+ value={ref:'refs/heads/'+s.target,object:{type:'commit',sha:s.B}};
+}
 else {
  const url=new URL('https://api.github.com/'+path),page=Number(url.searchParams.get('page')),kind=path.includes('/check-runs?')?'checks':path.includes('/statuses?')?'statuses':path.includes('/reviews?')?'reviews':path.includes('/pulls/'+pr+'/comments?')?'inline':path.includes('/issues/'+pr+'/comments?')?'comments':null;
  if(kind==='statuses'&&['statuses-eof','statuses-eof-twice','statuses-eof-moving-head'].includes(s.mode)){
@@ -69,6 +73,10 @@ else {
    if(s.mode==='statuses-eof-moving-head')s.H='c'.repeat(40);
    process.stderr.write('Explicit fixture statuses EOF');process.exitCode=1;return;
   }
+ }
+ if(kind==='reviews'&&s.mode==='separate-eofs'){
+  s.reviewReads=(s.reviewReads??0)+1;
+  if(s.reviewReads===1){process.stderr.write('Explicit fixture reviews EOF');process.exitCode=1;return;}
  }
  if(!kind){status=404;value={message:'fixture endpoint unavailable'};}else{const rows=s[kind],selected=rows.slice((page-1)*100,page*100);value=kind==='checks'?{total_count:rows.length,check_runs:selected}:selected;if(rows.length>page*100){url.searchParams.set('page',String(page+1));link='<'+url.href+'>; rel="next"';}if(s.mode==='forbidden-comments'&&kind==='comments'){status=403;value={message:'explicit fixture denied'};}if(s.mode==='bad-pagination'&&kind==='reviews')link='unparseable header';}
 }

@@ -83,15 +83,14 @@ export function interpretEventSource(p:EventProfile,pr:number,records:SourceRead
 
 export async function readEventSource(profile:EventProfile,pr:number,directory:string,knownPublished:Array<{id:number;bodySha256:string}>=[]):Promise<EventSourceObservation>{
   const p=parseEventProfile(Buffer.from(canonical(profile)));if(!p.prs.includes(pr))throw new Error('event_subject_not_registered');
-  await privateDirectory(directory,true);const records:SourceRead[]=[];let total=0,transportGap:string|null=null,retried=false;
+  await privateDirectory(directory,true);const records:SourceRead[]=[];let total=0,transportGap:string|null=null;
   const http=(H:string,target:string)=>new PublicationHttp(directory,p.ghExecutable,p.ghSha256,p.repository,pr,H,target,true,p.executionKind==='github'),root=`repos/${p.repository}`;
   const get=async(client:PublicationHttp,kind:string,endpoint:string,page=1)=>{
     const reply=await client.request('GET',endpoint).catch(async error=>{
-      // Give a missing HTTP response one read-only retry across this observation.
+      // Give each missing HTTP response one retry of the same read-only request.
       // Both transport attempts are retained. The closing PR and target reads
       // still have to agree with the opening pair before the result is current.
-      if(retried||!(error instanceof Error)||error.message!=='publication_http_response_unknown')throw error;
-      retried=true;
+      if(!(error instanceof Error)||error.message!=='publication_http_response_unknown')throw error;
       await delay(1000);
       return client.request('GET',endpoint);
     });

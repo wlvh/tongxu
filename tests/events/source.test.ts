@@ -71,3 +71,18 @@ test('an empty statuses response gets one retained retry and still requires the 
   if(mode==='statuses-eof-moving-head')assert.ok(observation.result.gaps.includes('pr_changed_during_read'));
  }
 });
+
+test('independent missing responses can each recover without dropping the closing target',async t=>{
+ const f=await sourceFixture(t);
+ await f.change({mode:'separate-eofs'});
+ const directory=join(f.root,'separate-eofs');
+ const observation=await readEventSource(f.profile,1,directory);
+ assert.equal(observation.result.complete,true,JSON.stringify(observation.result.gaps));
+ assert.equal(observation.records.filter(record=>record.kind==='target').length,2);
+ assert.equal(observation.records.filter(record=>record.kind==='reviews').length,1);
+ const {reviewReads,targetReads}=await f.get();
+ assert.equal(reviewReads,2);
+ assert.equal(targetReads,3);
+ const originals=await Promise.all((await readdir(directory)).map(path=>readFile(join(directory,path,'stderr.txt'),'utf8')));
+ assert.deepEqual(originals.filter(Boolean).sort(),['Explicit fixture closing target EOF','Explicit fixture reviews EOF']);
+});
