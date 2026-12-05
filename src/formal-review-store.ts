@@ -382,7 +382,7 @@ export class FormalReviews{
        request.project?.nativeWorkingTree!==true||!exactKeys(request.nativePrimaryWorkspace,request.nativePrimaryWorkspace.restriction===undefined?[]:['restriction'])||
        request.nativePrimaryWorkspace.restriction!==undefined&&!['read-only','workspace-write'].includes(request.nativePrimaryWorkspace.restriction)))
       throw new Error('formal_primary_native_workspace_required');
-    if(request.nativePrimaryLocalEvidence!==undefined&&(request.nativePrimaryLocalEvidence!==true||
+    if(request.nativePrimaryLocalEvidence!==undefined&&(![true,'batched'].includes(request.nativePrimaryLocalEvidence)||
        !request.nativePrimaryWorkspace||!request.material?.reviewPages))
       throw new Error('formal_primary_native_workspace_required');
     if(request.peerMode||agy){

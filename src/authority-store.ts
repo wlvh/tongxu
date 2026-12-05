@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { canonical } from './comparison.js';
 import { hash } from './snapshot.js';
 import { now } from './contract.js';
-import { parseAuthorityProfile, parseOwnerProposal, parseActionRequest, scopeBodyHash, actionHash, roleCanRequest, ownerDecisionText, exactKeys, isAuthorityDigest, sharedAccountApprovalProjection, type AuthorityProfile, type PreparedProposal, type OwnerProposal, type AuthorityRole, type ActionRequest,type AuthorityCandidateSource,type DeliveryOutcomeProposal } from './authority-contract.js';
+import { parseAuthorityProfile, parseOwnerProposal, parseActionRequest, scopeBodyHash, actionHash, roleCanRequest, ownerDecisionText, exactKeys, isAuthorityDigest, ownerGrantInTime, sharedAccountApprovalProjection, type AuthorityProfile, type PreparedProposal, type OwnerProposal, type AuthorityRole, type ActionRequest,type AuthorityCandidateSource,type DeliveryOutcomeProposal } from './authority-contract.js';
 import { requireOwnerObservation,inspectStoredOwnerSource, type OwnerObservation } from './authority-source.js';
 import {installRecompositionTestGuards} from './recomposition-test-guards.js';
 import {publicationConsumerKey,legacyPublicationEffectGuard,governedPublicationEffectGuard,publicationGuardsCurrent,installPublicationGuards,overallConsumerKey,overallAdmission,expectedEffectGuard,installOverallResultGuard} from './publication-guards.js';
@@ -234,6 +234,7 @@ export class AuthorityRecords {
     const p=prepared.proposal;
     // Expiry is validated again at the actual adoption boundary, never extended.
     parseOwnerProposal(p,this.profile().profile,Date.now());this.proposalContext(p);
+    if(p.kind==='delegate'&&p.expiresAt===null)this.requireOpenWork(observation);
     if(p.kind==='delivery_outcome')this.freshDecision(p.adoption,dependencyObservations);
     const control=p.kind==='control'?{kind:p.control,state:p.state}:p.kind==='delivery_outcome'&&p.outcome==='stopped'?{kind:'investment',state:'stopped'}:null;
     if(control&&'adoption' in p){
@@ -256,7 +257,16 @@ export class AuthorityRecords {
     const values=observations.filter(o=>o.proposalSha256===sha&&o.commentId===d.source.commentId);
     if(values.length!==1)throw new Error('fresh_exact_owner_source_required');
     const source=this.observe(values[0]!);
-    if(source.semanticSha256!==d.source.semanticSha256)throw new Error('owner_decision_source_changed');return d;
+    if(source.semanticSha256!==d.source.semanticSha256)throw new Error('owner_decision_source_changed');
+    if(d.proposal.kind==='delegate'&&d.proposal.expiresAt===null)this.requireOpenWork(values[0]!);
+    return d;
+  }
+  private requireOpenWork(observation:OwnerObservation){
+    if(observation.issueState===undefined||observation.lastIssueCloseAt===undefined)
+      throw new Error('owner_issue_lifetime_unverified');
+    if(observation.issueState!=='OPEN'||observation.lastIssueCloseAt&&
+       Date.parse(observation.lastIssueCloseAt)>=Date.parse(observation.createdAt))
+      throw new Error('owner_delegated_work_ended');
   }
   private check(request:ActionRequest,role:AuthorityRole,authorization:string,observations:OwnerObservation[]){
     const {profile}=this.profile();parseActionRequest(request);
@@ -264,7 +274,7 @@ export class AuthorityRecords {
     if(request.repository.toLowerCase()!==profile.repository.toLowerCase())throw new Error('authority_repository_mismatch');
     const d=this.freshDecision(authorization,observations),p=d.proposal;
     if(!['confirm_action','delegate'].includes(p.kind))throw new Error('owner_action_authorization_required');
-    if(Date.parse(p.expiresAt)<=Date.now())throw new Error('owner_authorization_expired');
+    if(!ownerGrantInTime(p))throw new Error('owner_authorization_expired');
     const a=this.adoption(p.adoption),scope=a.proposal;this.freshDecision(p.adoption,observations);
     if(request.scopeId!==scope.scopeId||request.scopeVersion!==scope.scopeVersion||request.scopeBodySha256!==scopeBodyHash(scope.body))throw new Error('owner_request_scope_mismatch');
     if(request.projectFiles&&request.formalWorkSha256&&(role!=='implementer'||p.kind!=='delegate'||!p.projectFiles))throw new Error('formal_project_delegation_required');

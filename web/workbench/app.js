@@ -227,7 +227,8 @@ function ownerRequests(entry,kind,send=ownerAction){
       append(detail,el('p','角色：'+p.roles.map(role=>roleLabels[role]||role).join('、')),el('p','动作：'+p.actions.map(action=>actionLabels[action]||action).join('、')));
       if(projectFiles)detail.append(el('p',p.actions.includes('implement')?'允许读写项目内普通文件，受保护对象与工作区边界仍适用。':'允许按项目文件范围执行已登记的测试。'));
       else append(detail,el('p','目标分支：'+p.targets.join('、')),el('p','允许路径：'+(p.paths.join('、')||'未授予文件修改')));
-      append(detail,el('p','资源引用：'+(p.resourceRefs.join('、')||'无')),el('p','截止：'+p.expiresAt));
+      append(detail,el('p','资源引用：'+(p.resourceRefs.join('、')||'无')),
+        el('p',p.expiresAt===null?'有效期：此项 Issue 结束或本人撤销前':'截止：'+p.expiresAt));
     }else if(p.kind==='control'){const action=({investment:'新增投入',implementation:'新增实施',merge:'新合入'}[p.control]||p.control);append(detail,el('h3',(p.state==='stopped'?'停止':'恢复')+action),el('p',p.state==='open'?'解除这一个范围停止项；不会恢复其他已撤销权限，也不会重发未知任务。':'停止后续对应动作；已发生执行和原结果继续保留。'));}else if(p.kind==='confirm_action'){const a=p.request;append(detail,el('h3','确认一次准确动作'),el('p','动作：'+({implement:'修改',test:'测试',receive:'接收',publish:'发布',merge:'合入',coordinate:'协调'}[a.action]||a.action)),el('p','角色：'+p.performerRole+' · 目标：'+a.target),el('p','允许路径：'+(a.paths.join('、')||'无')),el('p','资源引用：'+(a.resourceRefs.join('、')||'无')),el('p','截止：'+p.expiresAt));}else detail.append(el('p','撤销原委托或单次授权；原执行和结果仍保留。'));
     detail.append(append(el('details'),el('summary','核对完整固定请求'),el('pre',JSON.stringify(p,null,2),'outcome-original')));
     if(r.sourceUrl){const link=el('a','查看原决定 ↗');link.href=r.sourceUrl;link.target='_blank';link.rel='noreferrer noopener';detail.append(link);}
@@ -241,6 +242,19 @@ function ownerRequests(entry,kind,send=ownerAction){
     const reception=p.kind==='delegate'&&p.actions.length===1&&p.actions[0]==='receive'&&p.roles.every(receptionRole)||
       p.kind==='confirm_action'&&p.request.action==='receive'&&receptionRole(p.performerRole);
     const repair=p.kind==='delegate'&&projectFiles&&p.actions.length===2&&p.actions.includes('implement')&&p.actions.includes('test');
+    if(r.applied&&!r.revoked&&p.kind==='delegate'&&(repair||reception)&&p.adoption===entry.currentAdoption){
+      const form=el('form',null,'outcome-source'),label=el('label','选择同范围委托的有效期'),duration=el('select');
+      for(const [value,name] of [['','请选择'],['until-end','持续到工作结束或本人撤销'],['24','24 小时'],['4','4 小时'],['1','1 小时']]){
+        const option=el('option',name);option.value=value;duration.append(option);
+      }
+      duration.required=true;label.append(duration);
+      const button=el('button','准备同范围委托','outline');button.type='submit';button.disabled=pendingOwner.has(entry.source);
+      form.onsubmit=e=>{e.preventDefault();if(!duration.value)return;
+        void send(entry,'prepare',{kind:'extend-formal-delegation',decision:r.proposalSha256,
+          expiresAt:duration.value==='until-end'?null:new Date(Date.now()+Number(duration.value)*3600000).toISOString()});
+      };
+      append(form,label,button);detail.append(form);
+    }
     if(!r.applied&&(reception||repair)&&p.adoption===entry.currentAdoption&&entry.executionKind==='github'&&entry.ownerApprovalMode==='shared_account'&&gh.selected){
       const button=el('button',repair?'打开本机窗口核对修复与测试权限':'打开本机窗口核对接收权限','outline');
       button.type='button';button.disabled=pendingOwner.has(entry.source);

@@ -20,7 +20,7 @@ import {regular,exists,ownedProcessGroupEnded,processState,tree,treeHash,git,git
 import {assertRepairNotRevoked,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import type {AgyPermissionDecision} from './agy-permissions.js';
-import {exactKeys,isAuthorityDigest,safeRelativePath} from './authority-contract.js';
+import {exactKeys,isAuthorityDigest,ownerGrantInTime,safeRelativePath} from './authority-contract.js';
 import {messageId} from './message-contract.js';
 import {readEventSource,eventMaterialHash,type EventSourceObservation} from './event-source.js';
 import {shaPattern} from './contract.js';
@@ -1105,15 +1105,27 @@ export class FormalReviewControls{
      peer:formalSeatPrompt(workflowReview.impact.system,peerMode,agy)}:undefined;
    const nativePrimary:Pick<FormalFrozenRequest,'nativePrimaryWorkspace'|'nativePrimaryLocalEvidence'>=workflowReview&&config.executionKind!=='fixture'?
      {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{},
-       ...(material.reviewPages?{nativePrimaryLocalEvidence:true as const}:{})}:{};
+       ...(material.reviewPages?{nativePrimaryLocalEvidence:'batched' as const}:{})}:{};
+   const authorization={...entry.authorization};
+   for(const action of ['receive','implement','test'] as const){
+     const original=scopeAuthority.requests.find(r=>r.proposalSha256===authorization[action]&&r.applied);
+     if(original?.proposal.kind!=='delegate'||original.proposal.adoption!==adoption)continue;
+     const {expiresAt:_old,...scope}=original.proposal;
+     const renewal=scopeAuthority.requests.findLast(r=>{
+       if(!r.applied||r.revoked||r.proposal.kind!=='delegate'||!ownerGrantInTime(r.proposal))return false;
+       const {expiresAt:_new,...candidateScope}=r.proposal;
+       return canonical(candidateScope)===canonical(scope);
+     });
+     if(renewal)authorization[action]=renewal.proposalSha256;
+   }
    // The review checkout can be opened under the receive grant. The write
    // handoff and registered tests still reserve their respective actions.
    const projectFiles=!!workflowReview&&entry.repair.allowedPaths.length===0&&(!!nativePrimary.nativePrimaryWorkspace||
      !scopeAuthority.controls.some(s=>['investment','implementation'].includes(s.control)&&s.state==='stopped')&&(['implement','test'] as const).every(action=>{
-     const recorded=scopeAuthority.requests.find(r=>r.proposalSha256===entry.authorization[action]);
+     const recorded=scopeAuthority.requests.find(r=>r.proposalSha256===authorization[action]);
      if(!recorded?.applied||recorded.revoked)return false;
-     const p=q.authority().inspectRecordedDecision(entry.authorization[action]).proposal;
-     return p.kind==='delegate'&&p.projectFiles===true&&p.adoption===adoption&&p.actions.includes(action)&&Date.parse(p.expiresAt)>Date.now();
+     const p=q.authority().inspectRecordedDecision(authorization[action]).proposal;
+     return p.kind==='delegate'&&p.projectFiles===true&&p.adoption===adoption&&p.actions.includes(action)&&ownerGrantInTime(p);
    }));
    const project:ProjectRequest={schemaVersion:1,kind:'tongxu-project-repair-request',executionRoot:join(directory,'project'),objects,candidate:{kind:'github-pr',repository:candidate.repository,pr:candidate.pr,H:candidate.H,B:candidate.B,target:candidate.target},...entry.repair,...(projectFiles?{projectFiles:true as const,formalProjectFileTools:projectFileMovesVersion}:{}),...(nativePrimary.nativePrimaryWorkspace?{nativeWorkingTree:true as const}:{}),findings:[],authorization:{source:entry.issue.adjudication,allowRepair:true,allowReconcileEnded:false,maxRepairRounds:1}};
    const projectWorkTests=projectWorkTest?{projectWorkTest,...(projectWorkVerification?{projectWorkVerification}:{})}:{};
@@ -1142,8 +1154,8 @@ export class FormalReviewControls{
    }
    const nativePeer=workflowReview&&(agy||config.executionKind!=='fixture'&&
      (aiSelections?.verifier_impact?.tool==='kimi'||peerMode&&projectFiles))?{nativePeerWorkspace:true as const,...(agy?{agyResponseHeader:true as const,agyLocalEvidence:true as const}:{})}:{};
-   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary}));
-   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization:entry.authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary};
+   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary}));
+   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);
    const workCheck=projectCombination?(await this.checkWorkTest(projectCombination,project,projectWorkTest,undefined,dual)).check:undefined;
    const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest,workCheck);return this.public(registered);

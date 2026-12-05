@@ -59,6 +59,32 @@ test('configuration is not adoption; fixed proposals keep original encoding and 
   assert.throws(()=>f.r.apply(f.scope.sha,{...f.scope.obs} as OwnerObservation),/fresh_provider/);
   const fresh=observation(f.scope.raw,f.scope.sha);fresh.graphRaw.fill(32);assert.throws(()=>f.r.apply(f.scope.sha,fresh));
 });
+test('continuous formal delegation survives the old cutoff and ends on withdrawal or Issue closure',async t=>{
+  const f=await fixture(t),original={kind:'delegate',adoption:f.scope.sha,roles:['receiver'],targets:['fixture'],
+    actions:['receive'],paths:f.request.paths,resourceRefs:[]};
+  const make=(expiresAt:string|null)=>{
+    const prepared=f.prepare({...original,expiresAt}),sha=prepared.proposalSha256,raw=originals(sha);
+    const issue=Object.assign(raw.graph.data.node.issue,{state:'OPEN',timelineItems:{nodes:[] as {createdAt:string}[]}});
+    f.r.apply(sha,observation(raw,sha));
+    return {sha,raw,issue};
+  };
+  const timed=make(new Date(Date.now()+60000).toISOString()),continuous=make(null);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  t.mock.timers.tick(61000);
+  for(const raw of [timed.raw,continuous.raw,f.scope.raw])raw.readAt=new Date().toISOString();
+  const check=(p:typeof timed)=>f.r.checkAction(f.request,'receiver',p.sha,[observation(p.raw,p.sha),observation(f.scope.raw,f.scope.sha)]);
+  assert.throws(()=>check(timed),/owner_authorization_expired/);
+  assert.equal(check(continuous).authorization,continuous.sha);
+  assert.throws(()=>f.prepare({...original,actions:['merge'],expiresAt:null}),/owner_continuous_delegation_requires_formal_scope/);
+  continuous.issue.state='CLOSED';
+  continuous.issue.timelineItems.nodes.push({createdAt:continuous.raw.readAt});
+  assert.throws(()=>check(continuous),/owner_delegated_work_ended/);
+  continuous.issue.state='OPEN';
+  assert.throws(()=>check(continuous),/owner_delegated_work_ended/);
+  const fresh=make(null);
+  f.adopt({kind:'revoke',decision:fresh.sha});
+  assert.throws(()=>check(fresh),/owner_decision_revoked/);
+});
 const sharedProfile:AuthorityProfile={...profile,executorId:profile.ownerId,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}};
 test('shared account policy is explicit, strictly shaped and does not materialize legacy profile defaults',()=>{
   const original=bytes(profile),canonicalBefore=hash(canonical(profile));assert.deepEqual(parseAuthorityProfile(original),profile);assert.equal(hash(canonical(parseAuthorityProfile(original))),canonicalBefore);assert.equal(Object.hasOwn(parseAuthorityProfile(original),'sharedAccountApproval'),false);

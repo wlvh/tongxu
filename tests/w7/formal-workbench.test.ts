@@ -1431,8 +1431,9 @@ for(const effect of ['write','test start'])test('work-associated formal repair f
  }finally{await controls.drain();}
 });
 
-for(const scenario of ['short-3','short-7','attached-primary','native-fits','native-overflow','acp-fits','acp-overflow']){
- const attached=scenario==='attached-primary',acp=scenario.startsWith('acp'),long=!scenario.startsWith('short')&&!attached,over=scenario.endsWith('overflow');
+for(const scenario of ['short-3','short-7','attached-primary','attached-batched','native-fits','native-overflow','acp-fits','acp-overflow']){
+ const batched=scenario==='attached-batched',attached=batched||scenario==='attached-primary';
+ const acp=scenario.startsWith('acp'),long=!scenario.startsWith('short')&&!attached,over=scenario.endsWith('overflow');
  const requestedFiles=scenario==='short-7'||over?7:scenario==='native-fits'?1:3;
  test('formal controller keeps bounded complete originals '+scenario,async t=>{
  const workspace=await realpath(await mkdtemp(join(tmpdir(),'tongxu-capture-budget-')));
@@ -1458,7 +1459,7 @@ for(const scenario of ['short-3','short-7','attached-primary','native-fits','nat
    const register=FormalReviews.prototype.register;
    t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
      const {materialView:_,...project}=args[2].project;
-     args[2]={...args[2],nativePrimaryWorkspace:{},nativePrimaryLocalEvidence:true,project:{...project,nativeWorkingTree:true,
+     args[2]={...args[2],nativePrimaryWorkspace:{},nativePrimaryLocalEvidence:batched?'batched':true,project:{...project,nativeWorkingTree:true,
        allowedPaths:['added-0.jsonl'],materialPaths:['AGENTS.md','SOP.md','added-0.jsonl'],protectedPaths:['AGENTS.md','SOP.md']}};
      return register.apply(this,args);
    });
@@ -1516,7 +1517,7 @@ for(const scenario of ['short-3','short-7','attached-primary','native-fits','nat
      const input=JSON.parse((row.params.input??row.params.prompt)[0].text);
      return input.taskAndEvidence??input;
    }));
- const pages=await Promise.all(inputs[acp?1:0]!.filter(input=>input.phase==='fixed-review-material').map(async(input,index)=>{
+ const pageTurns=await Promise.all(inputs[acp?1:0]!.filter(input=>input.phase==='fixed-review-material').map(async(input,index)=>{
    if(!attached)return input.page;
    const stage='round-1/correctness-material-'+(index+1),reference=input.originalInput;
    const document=await readFile(reference.path);
@@ -1527,6 +1528,11 @@ for(const scenario of ['short-3','short-7','attached-primary','native-fits','nat
    assert.ok(f.q.formalReviews().originalStageInputIncludes(operation,stage,logical=>canonical(logical)===document.toString()));
    return JSON.parse(document.toString()).page;
  }));
+ const pages=pageTurns.flatMap(page=>page.pages??[page]);
+ if(batched){
+   assert.ok(pageTurns.some(turn=>turn.pages?.length>1));
+   assert.ok(pageTurns.length<pages.length);
+ }
  const stages=report.stages as Array<{key:string;dispatched:boolean;returned:boolean}>;
  const sent=stages.filter(stage=>stage.dispatched);
  assert.equal(sent.length,inputs[0]!.length+inputs[1]!.length);

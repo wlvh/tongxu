@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {QueueStore} from './queue-store.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {exactKeys,isAuthorityDigest,type OwnerProposal} from './authority-contract.js';
+import {exactKeys,isAuthorityDigest,isFormalDelegation,ownerGrantInTime,type OwnerProposal} from './authority-contract.js';
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {applyWorkOwnerProposal} from './project-work-runtime.js';
 import type {ProjectChatScope} from './project-chat.js';
@@ -25,7 +25,7 @@ export class OwnerControls{
     const applies=(state:{latestAdoption:string|null;currentAdoption:string|null})=>{
       if(kind==='scope')return proposal?.kind==='adopt_scope'&&proposal.previousAdoption===state.latestAdoption;
       if(!proposal||!(proposal.kind==='delegate'||proposal.kind==='confirm_action')||proposal.adoption!==state.currentAdoption||
-         Date.parse(proposal.expiresAt)<=Date.now())return false;
+         !ownerGrantInTime(proposal))return false;
       if(kind==='implement-test')return proposal.kind==='delegate'&&proposal.projectFiles===true&&
         proposal.roles.length===1&&proposal.roles[0]==='implementer'&&proposal.actions.length===2&&
         proposal.actions.includes('implement')&&proposal.actions.includes('test');
@@ -77,6 +77,11 @@ export class OwnerControls{
     if(body?.kind==='goal'&&exactKeys(body,['kind','scopeVersion','body','previousAdoption','activeAdoption'])){
       if(body.activeAdoption!==current.currentAdoption||body.previousAdoption!==current.latestAdoption)throw new Error('owner_scope_previous_version_changed');
       proposal={kind:'adopt_scope',scopeId:current.scopeId,scopeVersion:body.scopeVersion,body:body.body,previousAdoption:current.latestAdoption};
+    }else if(body?.kind==='extend-formal-delegation'&&exactKeys(body,['kind','decision','expiresAt'])){
+      const original=current.requests.find(row=>row.proposalSha256===body.decision&&row.applied&&!row.revoked)?.proposal;
+      if(original?.kind!=='delegate'||original.adoption!==current.currentAdoption||!isFormalDelegation(original))
+        throw new Error('owner_control_decision_outside_task');
+      proposal={...original,expiresAt:body.expiresAt};
     }else if(body?.kind==='delegate'&&exactKeys(body,['kind','adoption','roles','actions','paths','resourceRefs','expiresAt'])){
       if(body.adoption!==current.currentAdoption)throw new Error('current_adopted_scope_required');
       proposal={kind:'delegate',adoption:body.adoption,roles:body.roles,targets:[current.target],actions:body.actions,paths:body.paths,resourceRefs:body.resourceRefs,expiresAt:body.expiresAt};

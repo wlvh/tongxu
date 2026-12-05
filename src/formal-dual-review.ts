@@ -80,6 +80,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const contingency=formalPeerSummary(host.request),agy=selected.tool==='agy';
   const correctnessSystem=host.request.effectiveSystems?.correctness??prompts.correctness.system;
   const nativePrimary=host.request.nativePrimaryWorkspace;
+  const batchedEvidence=host.request.nativePrimaryLocalEvidence==='batched';
   const primaryWire=(input:string)=>nativePrimary?nativeProjectInput(correctnessSystem,input):input;
   const codexFiles=(lane:string)=>(lane==='correctness'?nativePrimary:nativePeer&&contingency)?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles;
   const impactSystem=host.request.effectiveSystems?.peer??prompts.impact.system;
@@ -108,7 +109,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       params:{sessionId:kimi.session.sessionId}}))+1:0;
     return attachmentBytes<=nativeCaptureFileLimit&&sizes.every(bytes=>bytes<=nativeCaptureFileLimit)&&
       (lane==='impact'?projected('stdin.ndjson'):size('impact','stdin.ndjson'))+peerClose<=nativeCaptureFileLimit&&
-      projected('stdout.ndjson')+projected('stderr.txt')+replies<=nativeCaptureFileLimit&&
+      projected('stdout.ndjson')+replies<=nativeCaptureFileLimit&&
       sizes.reduce((total,bytes)=>total+bytes,replies+attachmentBytes)<=nativeTurnCaptureLimit&&
       localStreams.reduce((total,file)=>total+projected(file),replies+closureMetadataHeadroom+peerClose)+
         otherStreams.reduce((total,file)=>total+size(other,file),0)<=dualClosureLimit;
@@ -159,8 +160,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       await writeFixed(pagePath,input,nativeCaptureFileLimit);
     }
     attemptedStage=key(name);
-    const captureBudget={reserveInput,
-      accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom*(reserveInput===undefined?1:2),bytes?.length??0)};
+    const captureBudget={reserveInput:reserveInput===undefined?undefined:primaryWire(reserveInput),
+      accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom,bytes?.length??0)};
     const report=await gpt.turn(logicalInput,candidate,schema,captureBudget);
     lastCorrectness=report;
     completedStage=key(name);
@@ -339,7 +340,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     host.q.formalReviews().state(host.operation).stages.find((s:ReturnType<FormalReviews['stage']>)=>s.stage.key==='round-'+host.request.round+'/test-1')?.returned?.result):undefined;
   const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,
     ...(revalidation?{publishedWorkRevalidation:{tests:revalidation.tests,binding:revalidation.binding}}:{}),
-    ...reviewPageProtocol(material.reviewPages,host.request.pageQueue)});
+    ...reviewPageProtocol(material.reviewPages,host.request.pageQueue,batchedEvidence)});
   const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),nativeCaptureFileLimit)] as const)));
   const captureFiles=[...streams,'exit.json','capture-status.json'];
   const closedPeer=async()=>{
@@ -481,13 +482,13 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(material.reviewPages){
       const pages=material.reviewPages,objects=host.request.project.objects;
       const pageInput=(page:unknown)=>jsonInput({phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
-        page,responseShape:formalReviewSchema,...reviewPageProtocol(pages,host.request.pageQueue)});
+        page,responseShape:formalReviewSchema,...reviewPageProtocol(pages,host.request.pageQueue,batchedEvidence)});
       correctness=await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
         keep(correctnessReports,parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema,undefined,
-          reviewFor('initial-report-exchange',impact))).report)),host.request.pageQueue??2);
+          reviewFor('initial-report-exchange',impact))).report)),host.request.pageQueue??2,undefined,batchedEvidence);
       impact=await continueReviewPages(objects,source.H,pages,impact,async(page,index)=>
         keep(impactReports,parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview,
-          reviewFor('initial-report-exchange',correctness))).report)),host.request.pageQueue??2);
+          reviewFor('initial-report-exchange',correctness))).report)),host.request.pageQueue??2,undefined,batchedEvidence&&agy&&!!host.request.agyLocalEvidence);
     }
     const exchangedCorrectness=await capturePrompt('correctness-exchange',reviewFor('initial-report-exchange',impact),formalReviewSchema);
     const exchangedImpact=await captureImpact('impact-exchange',reviewFor('initial-report-exchange',correctness),parseReview);

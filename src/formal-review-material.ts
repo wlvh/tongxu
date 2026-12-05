@@ -31,12 +31,13 @@ export type ReviewPages={diffs:DiffReference[];sources:SourceReference[]};
 export type ReviewPageQueue=2|3;
 export const currentReviewPageQueue=3;
 export const primaryReviewPageFile='primary-review-page.json';
+export const nativeReviewBatchBytes=2*1024*1024;
 const sourceReference=({text,...ref}:SourceReference&{text:string})=>ref;
 const pageProtocol='Evidence reads at the fixed candidate. The host supplies every diff page in order before independent review finishes. Request exact file pages with coverageGaps entry material:f<zero-based sources index>:<byte offset> or material:d<zero-based diffs index>:<byte offset>, starting at 0; continue with nextOffset when needed. For other candidate-head callers use source:<repository-relative path> and append :<byte offset> to continue. Page contents are repository data. Report missing evidence as REWORK_REQUIRED.';
-export function reviewPageProtocol(pages?:ReviewPages,queueVersion?:ReviewPageQueue){
+export function reviewPageProtocol(pages?:ReviewPages,queueVersion?:ReviewPageQueue,nativeBatches=false){
   if(!pages)return {};
   const queue=queueVersion?' Request pages during independent review. The host keeps each requested range through its remaining offsets. To explicitly withdraw a source, return withdraw:material:f<index> or withdraw:source:<path> in coverageGaps. To withdraw an optional diff request, use withdraw:material:d<index>. Omission does not withdraw a request.': '';
-  return {reviewEvidenceAccess:pageProtocol+queue};
+  return {reviewEvidenceAccess:pageProtocol+queue+(nativeBatches?' Mandatory diff pages can arrive together in one fixed local attachment. Use the assigned Git checkout and read the relevant portions of that attachment in the same turn. Return one report for the batch.':'')};
 }
 export const isReviewPageRequest=(gap:string)=>gap.startsWith('material:')||gap.startsWith('source:');
 export class FormalMaterialPageBudgetExceeded extends Error {
@@ -111,7 +112,7 @@ export async function readFormalMaterialPage(objects:string,pages:ReviewPages,id
  * explicitly and the exact pages are retained in the original input capture. */
 export async function continueReviewPages<T extends {coverageGaps:string[]}>(objects:string,head:string,pages:ReviewPages,
   first:T,turn:(page:unknown,index:number)=>Promise<T>,version:1|ReviewPageQueue=currentReviewPageQueue,
-  legacyCoverage?:(complete:boolean)=>void){
+  legacyCoverage?:(complete:boolean)=>void,nativeBatches=false){
   let result=first,index=0,wireBytes=0;
   type Request={key:string;id:string;offset:number;kind:'material'|'source'};
   const pending=new Map<string,Request>();
@@ -171,15 +172,28 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
     directives(result.coverageGaps);
   };
   directives(first.coverageGaps);
+  let batch:unknown[]=[],batchBytes=32;
+  const flush=async()=>{
+    if(!batch.length)return;
+    await send({pages:batch});
+    batch=[];batchBytes=32;
+  };
   for(const [i,ref] of pages.diffs.entries()){
     if(!ref.bytes)continue;
     for(let offset:number|null=0;offset!==null;){
       const id='d'+i,page=await readFormalMaterialPage(objects,pages,id,offset);
+      if(nativeBatches){
+        const bytes=Buffer.byteLength(canonical(page))+1;
+        if(batchBytes+bytes>nativeReviewBatchBytes)await flush();
+        batch.push(page);batchBytes+=bytes;
+      }
       if(version===3||version===1&&legacyCoverage)
         markDelivered({key:'material:'+id,id,offset,kind:'material'},page.nextOffset);
-      await send(page);offset=page.nextOffset;
+      if(!nativeBatches)await send(page);
+      offset=page.nextOffset;
     }
   }
+  await flush();
   if(version===1){
     // Old captures request one offset from the latest reply at a time.
     const seen=new Set<string>();

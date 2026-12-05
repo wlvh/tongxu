@@ -28,7 +28,7 @@ export type OwnerProposal =
   { kind: 'adopt_scope'; scopeId: string; scopeVersion: string; body: ScopeBody; previousAdoption: string | null } |
   { kind: 'accept_baseline'; adoption: string; material: Record<'goals'|'rules'|'capabilities',{name:string;sha256:string}> } |
   { kind: 'confirm_action'; adoption: string; performerRole: AuthorityRole; request: ActionRequest; expiresAt: string } |
-  { kind: 'delegate'; adoption: string; roles: AuthorityRole[]; targets: string[]; actions: AuthorityAction[]; paths: string[]; resourceRefs: string[]; expiresAt: string; projectFiles?:true } |
+  { kind: 'delegate'; adoption: string; roles: AuthorityRole[]; targets: string[]; actions: AuthorityAction[]; paths: string[]; resourceRefs: string[]; expiresAt: string|null; projectFiles?:true } |
   { kind: 'revoke'; decision: string } |
   { kind: 'control'; adoption: string; control: 'implementation' | 'investment' | 'merge'; state: 'stopped' | 'open' } | DeliveryOutcomeProposal;
 export type PreparedProposal = { schemaVersion: 1; requestId: string; profileSha256: string; repository: string; issue: number; createdAt: string; proposal: OwnerProposal };
@@ -85,8 +85,21 @@ export function parseOwnerProposal(x:any,profile:AuthorityProfile,at:number):Own
   } else if(x.kind==='delivery_outcome') {
     if(!exactKeys(x,['kind','adoption','batchSha256','evidenceSha256','previousOutcome','outcome','rationale'])||![x.adoption,x.batchSha256,x.evidenceSha256].every(isAuthorityDigest)||!(x.previousOutcome===null||isAuthorityDigest(x.previousOutcome))||!['accepted','rejected','needs_evidence','stopped'].includes(x.outcome)||!text(x.rationale,4096))throw new Error('owner_delivery_outcome_invalid');
   } else throw new Error('owner_proposal_kind_invalid');
-  if('expiresAt' in x){const end=Date.parse(x.expiresAt);if(!authorityTime(x.expiresAt)||!Number.isFinite(end)||end<=at||end-at>profile.maxGrantDurationMs)throw new Error('owner_authorization_expiry_invalid');}
+  if(x.kind==='delegate'&&x.expiresAt===null){
+    if(!isFormalDelegation(x))throw new Error('owner_continuous_delegation_requires_formal_scope');
+  }else if('expiresAt' in x){const end=Date.parse(x.expiresAt);if(!authorityTime(x.expiresAt)||!Number.isFinite(end)||end<=at||end-at>profile.maxGrantDurationMs)throw new Error('owner_authorization_expiry_invalid');}
   return x;
+}
+
+export function isFormalDelegation(p:Extract<OwnerProposal,{kind:'delegate'}>){
+  return p.projectFiles===true?p.roles.length===1&&p.roles[0]==='implementer'&&
+    p.actions.length===2&&p.actions.includes('implement')&&p.actions.includes('test'):
+    p.targets.length===1&&p.roles.every(role=>role==='background'||role==='receiver')&&
+    p.actions.length===1&&p.actions[0]==='receive';
+}
+
+export function ownerGrantInTime(p:Extract<OwnerProposal,{kind:'delegate'|'confirm_action'}>,at=Date.now()){
+  return p.expiresAt===null||Date.parse(p.expiresAt)>at;
 }
 /** Role comes from the trusted endpoint/session binding, never the request JSON. */
 export function roleCanRequest(role:AuthorityRole,action:AuthorityAction):boolean {

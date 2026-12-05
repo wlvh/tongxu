@@ -10,7 +10,8 @@ call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.formalScope||p.f
   const rows=p.formalScope?[['范围版本',p.scopeVersion],['目标',p.goals],['不在范围内',p.nonGoals],['需要保留',p.preserve],['验收',p.acceptance],['限制',p.constraints]]:
     [['授权方式',p.formalRepair?'本范围的项目文件委托':p.proposal.kind==='delegate'?'所选分支的有限委托':'一次准确动作'],
      ['适用角色',(p.proposal.roles??[p.proposal.performerRole]).map(role=>({background:'正式审查的后台执行者',receiver:'独立技术接收者',implementer:'正式核实后的实施者'}[role]??role))],
-     ['动作',p.formalRepair?'实施与登记测试':'接收'],['有效截止',new Date(p.proposal.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})],
+     ['动作',p.formalRepair?'实施与登记测试':'正式审核与独立接收'],
+     ['有效期',p.proposal.expiresAt===null?'此项 Issue 结束或本人撤销前':new Date(p.proposal.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})],
      ['完整固定提议',JSON.stringify(p.proposal,null,2)]];
   if(p.formalRepair)rows.push(['适用范围','本委托随已采用范围生效。当前任务分支仅用于定位，实际写入由原核实修复会话使用独立工作树执行。']);
   for(const [label,value] of [['项目',p.project],['Issue',p.issue],['工作范围',p.scopeId],[p.formalRepair?'当前任务分支':'目标分支',p.target],...rows,

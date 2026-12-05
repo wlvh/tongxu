@@ -12,6 +12,7 @@ export type OwnerObservation = {
   profileSha256:string; proposalSha256:string; commentId:number; sourceNodeId:string; issue:number; repository:string;
   authorId:number; editorId:number|null; executorId:number; createdAt:string; updatedAt:string; lastEditedAt:string|null; readAt:string;
   semanticSha256:string; sourceBodySha256:string; sourceUrl:string; executionKind:'github'|'fixture';
+  issueState?:'OPEN'|'CLOSED'; lastIssueCloseAt?:string|null;
   graphRaw:Buffer; commentRaw:Buffer;
 };
 const verifiedObservations=new WeakSet<object>();
@@ -36,7 +37,13 @@ function verifyOwnerObservation(profile:AuthorityProfile,profileSha256:string,pr
   if(node.editor!==null&&(node.editor?.__typename!=='User'||node.editor.databaseId!==profile.ownerId))throw new Error('owner_source_edited_by_another_identity');
   if(node.lastEditedAt!==null&&(node.editor===null||Date.parse(node.lastEditedAt)>Date.parse(node.updatedAt)||Date.parse(node.lastEditedAt)<Date.parse(node.createdAt)))throw new Error('owner_editor_attribution_unavailable');
   const decision=parseOwnerDecision(comment.body,proposalSha256);
-  const value=Object.freeze({profileSha256,proposalSha256,commentId,sourceNodeId:node.id as string,issue:profile.issue,repository:profile.repository,authorId:node.author.databaseId as number,editorId:node.editor?.databaseId??null,executorId:actor.databaseId as number,createdAt:comment.created_at as string,updatedAt:comment.updated_at as string,lastEditedAt:node.lastEditedAt as string|null,readAt,semanticSha256:hash(canonical(decision)),sourceBodySha256:hash(comment.body),sourceUrl:url,executionKind:profile.executionKind,graphRaw:Buffer.from(graphRaw),commentRaw:Buffer.from(commentRaw)});
+  const issueState=node.issue?.state as 'OPEN'|'CLOSED'|undefined;
+  const closes=node.issue?.timelineItems?.nodes;
+  if(issueState!==undefined&&(!['OPEN','CLOSED'].includes(issueState)||!Array.isArray(closes)||closes.length>1||
+     closes.some(close=>!authorityTime(close?.createdAt)||Date.parse(close.createdAt)>Date.parse(readAt)+60000)))
+    throw new Error('owner_issue_lifetime_unverified');
+  const value=Object.freeze({profileSha256,proposalSha256,commentId,sourceNodeId:node.id as string,issue:profile.issue,repository:profile.repository,authorId:node.author.databaseId as number,editorId:node.editor?.databaseId??null,executorId:actor.databaseId as number,createdAt:comment.created_at as string,updatedAt:comment.updated_at as string,lastEditedAt:node.lastEditedAt as string|null,readAt,semanticSha256:hash(canonical(decision)),sourceBodySha256:hash(comment.body),sourceUrl:url,executionKind:profile.executionKind,
+    ...(issueState!==undefined?{issueState,lastIssueCloseAt:closes[0]?.createdAt??null}:{}),graphRaw:Buffer.from(graphRaw),commentRaw:Buffer.from(commentRaw)});
   verifiedObservations.add(value);return value;
 }
 
@@ -61,7 +68,9 @@ export const ownerCommentQuery=`query($id: ID!) {
       id fullDatabaseId body createdAt updatedAt lastEditedAt url
       author { __typename login ... on User { databaseId } }
       editor { __typename login ... on User { databaseId } }
-      issue { number repository { nameWithOwner } }
+      issue { number state repository { nameWithOwner }
+        timelineItems(last:1,itemTypes:[CLOSED_EVENT]) { nodes { ... on ClosedEvent { createdAt } } }
+      }
     }
   }
 }`;
