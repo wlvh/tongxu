@@ -181,7 +181,14 @@ async function readVersion(directory:string,source:SupplementPlanningSource,veri
     const retry=executor&&!await exists(join(directory,'review'))&&await unsentPreparation(preparation.path,executor);
     return {state:retry?'ready_to_retry' as const:'pending_or_unknown' as const};
   }
-  if(!proposal.ready||proposal.validationProblem)return {state:'awaiting_requirements' as const};
+  if(!proposal.ready||proposal.validationProblem){
+    if(executor&&preparation.attempt===1&&proposal.validationProblem==='project_work_validation_esm_syntax_required'&&
+       !await exists(review)){
+      await assertReviewedPreparation(preparation.path,request,previous);
+      return {state:'ready_to_retry' as const,reason:'project_supplement_validation_syntax_correction_available'};
+    }
+    return {state:'awaiting_requirements' as const};
+  }
   await assertReviewedPreparation(preparation.path,request,previous);
   const revision=requirement(proposal.proposal);
   let reviewed=reviewedMaterial(request,revision,proposal.validationEnvironment);
@@ -422,12 +429,17 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     const previous=await preparationAttempt(current);
     let preparedDirectory=previous.path;
     let prepared=await readWorkProposal(preparedDirectory,source.source).catch(()=>null);
-    if(!prepared){
-      if(!await unsentPreparation(previous.path,executor))throw new Error('project_supplement_original_preparation_unknown');
+    const correctSyntax=previous.attempt===1&&prepared?.validationProblem==='project_work_validation_esm_syntax_required'&&
+      !await exists(join(current,'review'));
+    if(!prepared||correctSyntax){
+      if(correctSyntax)await assertReviewedPreparation(previous.path,source,prior);
+      else if(!await unsentPreparation(previous.path,executor))throw new Error('project_supplement_original_preparation_unknown');
       const attempt=previous.attempt?join(current,'preparation-'+(previous.attempt+1)):previous.path;
       preparedDirectory=attempt;
       prepared=await prepareWorkProposal({source:source.source,issue:source.issue,goal:source.input.text,directory:attempt,
-        config,verification:executor,expectedImage:selected?.imageId,check,stopped,onSession,workflowPrompt:source.workflowPrompt,previousValidations:source.previousValidations});
+        config,verification:executor,expectedImage:selected?.imageId,check,stopped,onSession,workflowPrompt:source.workflowPrompt,
+        previousValidations:source.previousValidations,...(correctSyntax?{previous:{directory:previous.path,source:source.source,
+          issue:source.issue,goal:source.input.text}}:{})});
     }
     if(!prepared.ready||prepared.validationProblem)return {state:'awaiting_requirements'};
     await assertReviewedPreparation(preparedDirectory,source,prior);
