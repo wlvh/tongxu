@@ -67,7 +67,8 @@ const reviewSystem=(request:ReviewRequest,seat:'correctness'|'minimality')=>
 const reviewWireInput=(request:ReviewRequest,seat:'correctness'|'minimality',input:string)=>
   request.nativeReview?nativeProjectInput(reviewSystem(request,seat),input):input;
 const peerInputName=(turn:number)=>'review-input-'+turn+'.json';
-type ResumeIssueReviewReason='declined_command'|'read_permission'|'peer_exchange'|'peer_unsent'|'peer_format'|'peer_interrupted'|'peer_exchange_interrupted';
+type ResumeIssueReviewReason='declined_command'|'read_permission'|'peer_exchange'|'peer_unsent'|'peer_format'|'peer_interrupted'|'peer_interrupted_after_command'|'peer_exchange_interrupted';
+const interruptedPeerInitial=(reason:ResumeIssueReviewReason)=>reason==='peer_interrupted'||reason==='peer_interrupted_after_command';
 function agyReviewWireInput(request:ReviewRequest,directory:string,turn:number,input:string,resumed?:ResumeIssueReviewReason){
   const data=JSON.parse(input);
   const continuation=resumed&&turn===1?(resumed==='declined_command'?
@@ -82,6 +83,8 @@ function agyReviewWireInput(request:ReviewRequest,directory:string,turn:number,i
     'Your original completed report has been retained. Its response could not be parsed as JSON. Return the same judgment, findings and evidence in valid JSON for this exact review. Preserve any previous uncertainty. ':
     resumed==='peer_interrupted'?
     'Continue the original independent review. The prior prompt reached this session, but no final report was recorded and the last permission was unanswered. Keep prior tool and permission outcomes. Use the supplied original material and disclose remaining gaps. ':
+    resumed==='peer_interrupted_after_command'?
+    'Continue the original independent review. The last approved command completed, and the connection closed before a final report was recorded. Use the existing tool results and permission decisions in this session. Use the supplied original material and disclose remaining gaps. ':
     'Run your independent initial review. The earlier connection closed before your initial review was submitted. '):'';
   return canonical({
     expectedResponse:{instruction:'Return exactly one JSON object matching this schema. Put the complete report in its report field.',
@@ -230,6 +233,7 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
   const resumeSession=resume?.peerSession;
   const sent=rows(rawIn),received=rows(rawOut),boundaries=rows(rawBoundaries),session=JSON.parse(rawSession.toString()),exit=JSON.parse(rawExit.toString());
   const {sessionId}=session,agy=request.peer.tool==='agy';
+  let initialInterruption:ReturnType<typeof closedInterruptedPeer>;
   const launch=JSON.parse((await read(directory,'launch.json')).toString()),selection=JSON.parse((await read(directory,'selection.json')).toString());
   if(launch.command!==request.peer.executable||canonical(selection.requested)!==canonical({model:request.peer.model,effort:request.peer.effort}))
     throw new Error('project_issue_review_peer_binding_changed');
@@ -252,6 +256,7 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
        request.peer.effort!==null&&selection.reportedEffort!==request.peer.effort)
       throw new Error('project_issue_review_peer_binding_changed');
     if(agy){
+      if(interrupted==='initial')initialInterruption=closedInterruptedPeer(sent,received,sessionId);
       const identity=JSON.parse((await read(directory,'executable.json')).toString());
       const initialize=JSON.parse((await read(directory,'initialize.json')).toString());
       const initial=sent.filter(frame=>frame.method==='initialize'),replies=received.filter(frame=>!frame.method&&frame.id===initial[0]?.id);
@@ -261,7 +266,7 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
            sent.some(frame=>frame.method==='session/new'))||
          canonical(initialize)!==canonical(replies[0].result)||!capturedExternalExecutable(identity.externalSelection,request.peer.executable)||
          canonical(launch.executableSelection)!==canonical(identity.externalSelection)||!personalAntigravityTier(session)||
-         !(interrupted==='initial'?closedInterruptedPeer(sent,received,sessionId):
+         !(interrupted==='initial'?initialInterruption:
            interrupted==='exchange'?closedInterruptedExchange(sent,received,sessionId):agyClosedSession(sent,received,sessionId)))
         throw new Error('project_issue_review_peer_binding_changed');
       const selectorCount=request.peer.effort===null?1:2;
@@ -347,24 +352,33 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
     }else turns.push({input,final:parseAcpPrompt(events,sessionId,result,request.peer,!!request.nativeReview,agy,allowEmpty)});
   }
   if(received.slice(previous+1).some(item=>item.params?.update?.sessionUpdate==='agent_message_chunk'))throw new Error('project_issue_review_peer_boundary_changed');
-  return {sessionId,turns,company:independentPeerCompany(agy?'agy':'kimi')};
+  return {sessionId,turns,company:independentPeerCompany(agy?'agy':'kimi'),initialInterruption};
 }
 
 function closedInterruptedPeer(sent:any[],received:any[],sessionId:string){
   const prompts=sent.filter(row=>row.method==='session/prompt');
-  if(prompts.length!==1)return false;
+  if(prompts.length!==1)return;
   const prompt=prompts[0],closeAt=sent.findIndex(row=>row.method==='session/close'),closes=sent.slice(closeAt);
   if(closeAt<=sent.indexOf(prompt)||closes.length>2||closes.some(row=>row.method!=='session/close'||
-     !Number.isSafeInteger(row.id)||canonical(row.params)!==canonical({sessionId})))return false;
+     !Number.isSafeInteger(row.id)||canonical(row.params)!==canonical({sessionId})))return;
   const replies=received.filter(row=>!row.method&&closes.some(close=>close.id===row.id));
+  if(replies.length!==1||replies[0]!==received.at(-1)||
+     canonical(replies[0])!==canonical({jsonrpc:'2.0',id:closes[0].id,result:{}})||
+     received.some(row=>!row.method&&row.id===prompt.id))return;
   const lastOffer=received.findLast(row=>row.method==='session/request_permission');
+  if(!lastOffer)return;
   const permissions=agyPermissionTranscript(sent,received,sessionId);
   const pending=permissions.unanswered[0];
-  return replies.length===1&&canonical(replies[0])===canonical({jsonrpc:'2.0',id:closes[0].id,result:{}})&&
-    replies[0]===received.at(-1)&&lastOffer===received.at(-2)&&permissions.unanswered.length===1&&
-    pending?.id===lastOffer?.id&&received.indexOf(lastOffer)>=0&&
-    lastOffer.params?.toolCall?.status==='pending'&&
-    !received.some(row=>!row.method&&row.id===prompt.id);
+  if(lastOffer===received.at(-2)&&permissions.unanswered.length===1&&pending?.id===lastOffer.id&&
+     lastOffer.params?.toolCall?.status==='pending')return 'permission_unanswered' as const;
+  const approved=permissions.answered.at(-1);
+  if(permissions.unanswered.length||!approved||approved.request.id!==lastOffer.id||!approved.accepted)return;
+  const updates=received.slice(received.indexOf(lastOffer)+1).filter(row=>row.method==='session/update');
+  const terminal=updates.findLast(row=>row.params?.update?.toolCallId===approved.request.toolCallId);
+  if(terminal?.params.sessionId!==sessionId||terminal.params.update.sessionUpdate!=='tool_call_update'||
+     terminal.params.update.status!=='completed'||updates.some(row=>row.params?.update?.toolCallId&&
+       row.params.update.toolCallId!==approved.request.toolCallId))return;
+  return 'command_completed' as const;
 }
 function closedInterruptedExchange(sent:any[],received:any[],sessionId:string){
   const prompts=sent.filter(row=>row.method==='session/prompt');
@@ -557,6 +571,7 @@ function attachmentCorrection(directory:string){
 function originalReviewResume(directory:string,reason:ResumeIssueReviewReason='declined_command'){
   return join(directory,reason==='declined_command'?'original-session-resume':
     reason==='read_permission'?'original-session-resume-read':
+    reason==='peer_interrupted_after_command'?'original-session-peer-interrupted-after-command':
     reason==='peer_interrupted'?'original-session-peer-interrupted':
     reason==='peer_exchange_interrupted'?'original-session-interrupted-exchange':
     reason==='peer_unsent'?'original-session-peer-initial':
@@ -634,8 +649,10 @@ async function endedPeerInitial(original:NonNullable<Awaited<ReturnType<typeof r
     const correctness=parse(first.turns[0].final.text,request.material);
     const assertCurrent=()=>{proof?.assertCurrent();sealed.assertCurrent();};
     assertCurrent();
+    const resumeReason=reason==='peer_interrupted'&&second.initialInterruption==='command_completed'?
+      'peer_interrupted_after_command' as const:reason;
     return {root,correctness,correctnessSession:first.binding.sessionId,peerSession:second.sessionId,
-      reason,sha256:hash(canonical(proof?[proof.files,sealed.files]:sealed.files)),assertCurrent,interruptedWire};
+      reason:resumeReason,sha256:hash(canonical(proof?[proof.files,sealed.files]:sealed.files)),assertCurrent,interruptedWire};
   }catch{return null;}
 }
 async function endedMalformedPeerInitial(request:ReviewRequest,original:EndedDeclinedPeerReview):Promise<EndedDeclinedPeerReview|null>{
@@ -675,11 +692,14 @@ async function endedMalformedPeerInitial(request:ReviewRequest,original:EndedDec
 
 async function verifyInterruptedPeerReadback(request:ReviewRequest,
     original:NonNullable<Awaited<ReturnType<typeof endedPeerInitial>>>,start=false){
-  const directory=join(original.root,'original-session-peer-interrupted-readback');
+  const completedCommand=original.reason==='peer_interrupted_after_command';
+  const directory=join(original.root,completedCommand?'original-session-peer-interrupted-after-command-readback':'original-session-peer-interrupted-readback');
   const peer=join(original.root,'minimality'),workspace=await requireNativeReviewCheckout(original.root,request,'minimality');
   const [initialize,launch,raw]=await Promise.all([read(peer,'stdin.ndjson'),read(peer,'launch.json'),read(peer,'stdout.ndjson')]);
   const first=rows(initialize)[0],initial=JSON.parse(launch.toString());
-  const offered=rows(raw).at(-2),permission=agyCommandPermission(offered,original.peerSession);
+  const captured=rows(raw);
+  const offered=captured.findLast(row=>row.method==='session/request_permission');
+  const permission=agyCommandPermission(offered,original.peerSession);
   if(!original.interruptedWire||!permission||initial.cwd!==workspace||initial.command!==request.peer.executable||
      !capturedExternalExecutable(initial.executableSelection,initial.command))
     throw new Error('project_issue_review_original_unknown');
@@ -706,8 +726,10 @@ async function verifyInterruptedPeerReadback(request:ReviewRequest,
     .map(([method,params],index)=>({jsonrpc:'2.0',id:index+1,method,params}));
   const replayed=updates.filter(row=>row.params.update.sessionUpdate==='user_message_chunk')
     .map(row=>row.params.update.content?.text??'').join('');
-  const knownTools=new Set(rows(raw).filter(row=>row.params?.update?.sessionUpdate==='tool_call')
+  const knownTools=new Set(captured.filter(row=>row.params?.update?.sessionUpdate==='tool_call')
     .map(row=>row.params.update.toolCallId));
+  const finalTools=new Map(captured.filter(row=>['tool_call','tool_call_update'].includes(row.params?.update?.sessionUpdate))
+    .map(row=>[row.params.update.toolCallId,row.params.update.status]));
   const processEnded=ended.code===0&&ended.signal===null||ended.code===null&&['SIGTERM','SIGKILL'].includes(ended.signal);
   if(canonical(sent)!==canonical(requestFrames)||started.cwd!==workspace||started.command!==initial.command||
      canonical(started.args)!==canonical(initial.args)||canonical(started.executableSelection)!==canonical(initial.executableSelection)||
@@ -718,7 +740,9 @@ async function verifyInterruptedPeerReadback(request:ReviewRequest,
      updates.some(row=>Object.hasOwn(row,'id')||row.params.sessionId!==original.peerSession||
        row.params.update.sessionUpdate==='agent_message_chunk')||replayed!==original.interruptedWire||
      replayTools.some(tool=>!knownTools.has(tool.toolCallId)||!['completed','failed'].includes(tool.status))||
-     !replayTools.some(tool=>tool.toolCallId===permission.toolCallId&&tool.status==='failed'&&
+     completedCommand&&(replayTools.length!==knownTools.size||new Set(replayTools.map(tool=>tool.toolCallId)).size!==knownTools.size||
+       replayTools.some(tool=>finalTools.get(tool.toolCallId)!==tool.status))||
+     !replayTools.some(tool=>tool.toolCallId===permission.toolCallId&&tool.status===(completedCommand?'completed':'failed')&&
        canonical(tool.rawInput)===canonical(offered.params.toolCall.rawInput)))
     throw new Error('project_issue_review_original_unknown');
   const files=names.map((name,index):[string,string]=>[name,hash(originals[index]!)]);
@@ -938,7 +962,7 @@ async function linkedReviewResumeAttempt<T extends EndedDeclinedPeerReview>(orig
          (await read(directory,'previous.json')).toString()!==resumeLink(resume)||
          canonical(ended)!==canonical({requestSha256:hash(attempt.request),reason:'github_connection_unavailable'}))
         return {directory,resume,recorded:true};
-      const proof=original.reason==='peer_interrupted'?await proveUnsentPeerReattachment(directory,request,resume,attempt):
+      const proof=interruptedPeerInitial(original.reason)?await proveUnsentPeerReattachment(directory,request,resume,attempt):
         attempt.proveUnstarted();
       const previous=resume;
       const assertCurrent=()=>{previous.assertCurrent();proof.assertCurrent();assertReviewCaptureFiles(directory,originals);};
@@ -1309,7 +1333,7 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
             await verify();admit();
             resume=await verifyInterruptedPeerReadback(request,originalPeer,true);
           }
-          const interrupted=resume.reason==='peer_interrupted'?await linkedReviewResumeAttempt(resume,request):undefined;
+          const interrupted=interruptedPeerInitial(resume.reason)?await linkedReviewResumeAttempt(resume,request):undefined;
           if(interrupted)resume=interrupted.resume;
           let directory=interrupted?.directory??originalReviewResume(resume.root,resume.reason);
           if(await exists(directory)){
