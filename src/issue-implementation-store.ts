@@ -1,10 +1,11 @@
 import {assertWorkCurrent} from './project-work-current.js';
-import {requireValidationFailure,assertValidationClosure,type ValidationFailureProof} from './implementation-validation.js';
-import {requireFirstSendProof,type FirstSendProof} from './implementation-first-send.js';
+import {requireValidationFailure,assertValidationClosure,validValidationCorrectionDirectory,checkCorrectionBootstraps,captureCorrectionBootstrap,type CorrectionBootstrapAttempt,type CorrectionBootstrapBinding,type CorrectionBootstrapEvidence,type ValidationFailureProof} from './implementation-validation.js';
+import {requireFirstSendProof,type FirstSendOrigin,type FirstSendProof,type ImplementationSourceRefusal} from './implementation-first-send.js';
 import type {DatabaseSync} from 'node:sqlite';
 import {readFileSync,existsSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
-import {requireEndedReadonlyProof,assertEndedReadonlyCurrent,type EndedReadonlyProof} from './implementation-readonly-failure.js';
+import {requireEndedHostProof,assertEndedHostCurrent,endedNativeTimeout,hostFailureCheckKind,type HostFailureCheckKind,type EndedHostFailureProof} from './implementation-readonly-failure.js';
+import {rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {now} from './contract.js';
@@ -16,6 +17,9 @@ import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ImplementationRequest} from './issue-implementation.js';
 import type {ImplementationOwnerTarget} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
+// Older readers rejected all test effects before inspecting their evidence.
+function blocksHostFailureCheck(e:Row,native=false){return e.data?.permanent&&(native?e.kind==='issue_implementation_native_timeout_check_rejected':e.kind==='issue_implementation_rejected_edit_check_rejected'||e.kind==='issue_implementation_readonly_check_rejected'&&e.data.reason!=='implementation_readonly_project_test_effect_unreconciled');}
+type ValidationCorrectionReference={failureSha256:string;inputSha256:string;definition:Row;nativeDirectory:string};
 
 // Older shadow evaluators must not finish an active implementation or release
 // its claim. Completion is admitted only by this consumer's exact terminal
@@ -77,6 +81,10 @@ export class IssueImplementations {
     if(terminal)this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(operation,op.generation);
   }
   check(source:string,id:string,observations:OwnerObservation[],effect?:()=>void){return this.transaction(()=>this.checkValue(source,id,observations,effect));}
+  checkInWriteTransaction(source:string,id:string,observations:OwnerObservation[],effect:()=>void){
+    if(!this.db.isTransaction)throw new Error('implementation_dispatch_transaction_required');
+    return this.checkValue(source,id,observations,effect);
+  }
   original(source:string,id:string){return this.fixed(source,id).request;}
   findState(source:string,id:string){
     const recorded=this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind LIKE 'issue_implementation_%' LIMIT 1").get(this.key(source,id));
@@ -107,20 +115,67 @@ export class IssueImplementations {
   }
   dispatch(source:string,id:string,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.fixed(source,id);if(f.dispatched)throw new Error('implementation_sent_or_unknown_never_resend');
-    this.checkValue(source,id,observations);this.event('dispatched',this.key(source,id),{operation:f.selected!.operation,newNativeContext:true,nativeSessionResumed:false});
-    this.updateOperation(f.selected!.operation,{...this.operation(f.selected!.operation),phase:'active_or_unknown'});
+    this.checkValue(source,id,observations);this.recordDispatch(source,id,f.selected!.operation);
   });}
-  firstSendCandidate(source:string,id:string){
+  private recordDispatch(source:string,id:string,operation:string){
+    this.event('dispatched',this.key(source,id),{operation,newNativeContext:true,nativeSessionResumed:false});
+    this.updateOperation(operation,{...this.operation(operation),phase:'active_or_unknown'});
+  }
+  firstSendCandidate(source:string,id:string,allowOwnerFailure=false){
     const f=this.fixed(source,id),dispatches=f.events.filter(e=>e.kind==='issue_implementation_dispatched');
-    if(f.terminal||f.events.some(e=>e.kind==='issue_implementation_stopped')||!f.selected||dispatches.length!==1||f.events.some(e=>e.kind==='issue_implementation_first_input'))throw new Error('implementation_first_send_not_available');
-    return {dispatchEvent:dispatches[0]!.id,plan:f.selected.plan};
+    const checkpoint=f.events.find(e=>e.kind==='issue_implementation_first_input')?.data;
+    const ownerFailure=allowOwnerFailure&&!dispatches.length&&f.request.workspaceRequest.projectFiles&&!f.request.continuation&&
+      f.events.findLast(e=>e.kind==='issue_implementation_problem'&&e.data.reason==='owner_original_source_unavailable'&&
+        (!checkpoint||checkpoint.proof.ownerSourceFailureEvent===e.id));
+    const issueFailures=dispatches.length?[]:f.events.filter(e=>e.kind==='issue_implementation_problem'&&
+      (e.data.reason==='implementation_issue_source_changed'||(e.data.reason==='github_connection_unavailable'||e.data.sourceRefusal)&&e.data.issueFailureSha256)&&
+      (!checkpoint||checkpoint.proof.issueSourceFailureEvent===e.id));
+    const issueFailure=issueFailures.find(e=>e.data.issueFailureSha256)??issueFailures.at(-1);
+    if(f.terminal||f.events.some(e=>['issue_implementation_stopped','issue_implementation_first_input_dispatch'].includes(e.kind))||
+       !f.selected||dispatches.length!==1&&!ownerFailure&&!issueFailure)throw new Error('implementation_first_send_not_available');
+    const origin:FirstSendOrigin=ownerFailure?{ownerSourceFailureEvent:ownerFailure.id}:
+      issueFailure?{issueSourceFailureEvent:issueFailure.id,
+        ...(issueFailure.data.sourceRefusal?{sourceRefusal:issueFailure.data.sourceRefusal}:
+          issueFailure.data.reason==='github_connection_unavailable'?{issueReadUnavailable:true as const}:{}),
+        ...(issueFailure.data.issueFailureSha256?{issueFailureSha256:issueFailure.data.issueFailureSha256}:{})}:{dispatchEvent:dispatches[0]!.id};
+    return {origin,operation:f.selected.operation,plan:f.selected.plan,checkpoint,retired:this.retiredFirstInput(f.events,checkpoint)};
   }
   firstInput(source:string,id:string,proof:FirstSendProof,observations:OwnerObservation[]){return this.transaction(()=>{
-    const record=requireFirstSendProof(proof),candidate=this.firstSendCandidate(source,id),f=this.fixed(source,id);
-    if(candidate.dispatchEvent!==record.dispatchEvent||f.registered.requestSha256!==record.requestSha256||candidate.plan.sha256!==record.planSha256||candidate.plan.operationRoot!==record.operationRoot)throw new Error('implementation_first_send_binding_changed');
+    const record=requireFirstSendProof(proof),candidate=this.firstSendCandidate(source,id,!!record.ownerSourceFailureEvent),f=this.fixed(source,id);
+    const origin=['ownerSourceFailureEvent','issueSourceFailureEvent','dispatchEvent','issueReadUnavailable','issueFailureSha256','sourceRefusal'].every(key=>
+      canonical(record[key]??null)===canonical((candidate.origin as Record<string,unknown>)[key]??null));
+    if(!origin||f.registered.requestSha256!==record.requestSha256||candidate.plan.sha256!==record.planSha256||candidate.plan.operationRoot!==record.operationRoot)throw new Error('implementation_first_send_binding_changed');
     this.checkValue(source,id,observations);
-    const ref={nativeDirectory:record.nativeDirectory,requestSha256:record.requestSha256,planSha256:record.planSha256,firstInputSha256:record.firstInputSha256,proofSha256:hash(canonical(record)),proof:record};
+    const guard=candidate.checkpoint?candidate.checkpoint.replacementDispatchGuard:'v1';
+    const ref={nativeDirectory:record.nativeDirectory,requestSha256:record.requestSha256,planSha256:record.planSha256,firstInputSha256:record.firstInputSha256,proofSha256:hash(canonical(record)),proof:record,
+      ...(guard?{replacementDispatchGuard:guard}:{})};
+    if(candidate.checkpoint){
+      if(canonical(candidate.checkpoint)!==canonical(ref))throw new Error('implementation_first_send_checkpoint_changed');
+      return candidate.checkpoint;
+    }
     this.event('first_input',this.key(source,id),ref);return ref;
+  });}
+  private retiredFirstInput(events:Row[],checkpoint?:Row):Record<string,string>{
+    const record=events.findLast(e=>e.kind==='issue_implementation_first_input_replacement_retained')?.data;
+    if(record&&(!checkpoint||record.proofSha256!==checkpoint.proofSha256))throw new Error('implementation_first_send_checkpoint_changed');
+    return record?.files??{};
+  }
+  retainFirstInputReplacement(source:string,id:string,proof:FirstSendProof){return this.transaction(()=>{
+    const record=requireFirstSendProof(proof),{checkpoint,retired}=this.firstSendCandidate(source,id,!!record.ownerSourceFailureEvent);
+    if(!checkpoint||canonical(checkpoint.proof)!==canonical(record)||
+       Object.entries(retired).some(([name,sha])=>proof.retired[name]!==sha))throw new Error('implementation_first_send_checkpoint_changed');
+    if(canonical(retired)!==canonical(proof.retired))
+      this.event('first_input_replacement_retained',this.key(source,id),{proofSha256:checkpoint.proofSha256,files:proof.retired});
+  });}
+  firstInputDispatch(source:string,id:string,reference:Row,observations:OwnerObservation[],proof:FirstSendProof){return this.transaction(()=>{
+    const {checkpoint,origin,operation,retired}=this.firstSendCandidate(source,id,!!reference.proof?.ownerSourceFailureEvent);
+    if(!checkpoint||canonical(checkpoint)!==canonical(reference)||
+       Object.entries(origin).some(([key,value])=>canonical(checkpoint.proof[key]??null)!==canonical(value)))throw new Error('implementation_first_send_checkpoint_changed');
+    this.checkValue(source,id,observations);
+    if(!('dispatchEvent' in origin))this.recordDispatch(source,id,operation);
+    if(canonical(requireFirstSendProof(proof))!==canonical(reference.proof)||canonical(proof.retired)!==canonical(retired))throw new Error('implementation_first_send_binding_changed');
+    this.event('first_input_dispatch',this.key(source,id),{nativeDirectory:reference.nativeDirectory,firstInputSha256:reference.firstInputSha256,
+      ...(Object.keys(retired).length?{retired}:{})});
   });}
   recordValidationFailure(source:string,id:string,proof:ValidationFailureProof){return this.transaction(()=>{
     const record=requireValidationFailure(proof),f=this.fixed(source,id);if(!f.dispatched||f.terminal||record.requestSha256!==f.registered.requestSha256||record.operationRoot!==f.selected?.plan.operationRoot||record.planSha256!==f.selected.plan.sha256)throw new Error('implementation_validation_binding_changed');
@@ -130,44 +185,48 @@ export class IssueImplementations {
   recordDefinitionConsent(source:string,id:string,baseline:string){return this.transaction(()=>{const f=this.fixed(source,id);if(f.terminal)throw new Error('implementation_request_ended');const old=f.events.find(e=>e.kind==='issue_implementation_definition_consent')?.data;if(old&&old.baseline!==baseline)throw new Error('work_validation_consent_is_fixed');if(!old)this.event('definition_consent',this.key(source,id),{baseline});return {baseline};});}
   requireValidationBudget(source:string,id:string){const f=this.fixed(source,id);if(f.request.workspaceRequest.authorization.maxRepairRounds!==1||f.selected?.plan.resourceRequests.length||this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');}
   requireFailureClosureBudget(source:string,id:string){const f=this.fixed(source,id);if(![0,1].includes(f.request.workspaceRequest.authorization.maxRepairRounds)||f.selected?.plan.resourceRequests.length||this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');}
-  readonlyCheck(source:string,id:string){return this.transaction(()=>{
-    const f=this.fixed(source,id);this.requireFailureClosureBudget(source,id);if(!f.selected||f.terminal||!f.dispatched||f.request.continuation||f.events.some(e=>['issue_implementation_stopped','issue_implementation_validation_failed','issue_implementation_validation_correction'].includes(e.kind)))throw new Error('implementation_readonly_initial_required');
-    if(f.events.some(e=>e.kind==='issue_implementation_readonly_check_rejected'&&e.data.permanent))throw new Error('implementation_readonly_prior_substantive_rejection');
-    const saved=f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data,retained=saved&&!f.events.some(e=>e.kind==='issue_implementation_readonly_check_rejected'&&e.data.checkId===saved.observation.checkId)?saved:undefined;
+  hostFailureCheck(source:string,id:string,kind:HostFailureCheckKind='readonly'){return this.transaction(()=>{
+    const f=this.fixed(source,id);this.requireFailureClosureBudget(source,id);if(!f.selected||f.terminal||!f.dispatched||f.request.continuation||f.events.some(e=>['issue_implementation_validation_failed','issue_implementation_validation_correction'].includes(e.kind)))throw new Error('implementation_readonly_initial_required');
+    if(kind==='rejected_edit'&&(f.request.workspaceRequest.projectFiles!==true||this.state(source,id).reason!==rejectedEditReason))throw new Error('implementation_rejected_edit_unproven');
+    if(kind==='native_timeout'&&(!f.request.nativeExecution||this.state(source,id).reason!=='executor_wait_timeout'))
+      throw new Error('implementation_readonly_native_timeout_original_required');
+    if(f.events.some(e=>blocksHostFailureCheck(e,kind==='native_timeout')))throw new Error('implementation_readonly_prior_substantive_rejection');
+    const saved=f.events.filter(e=>e.kind==='issue_implementation_'+kind+'_failure_recorded').at(-1)?.data,retained=saved&&!f.events.some(e=>e.kind==='issue_implementation_'+kind+'_check_rejected'&&e.data.checkId===saved.observation.checkId)?saved:undefined;
     const op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(f.selected.operation) as Row,claim=this.db.prepare('SELECT * FROM claims WHERE operation=?').get(f.selected.operation) as Row;
     if(op?.status!=='running'||!claim||op.generation!==claim.generation)throw new Error('implementation_original_binding_changed');
-    const checkId=retained?.observation.checkId??randomUUID();if(!retained)this.event('readonly_check_started',this.key(source,id),{checkId,operation:f.selected.operation,generation:op.generation,priorRejections:f.events.filter(e=>e.kind==='issue_implementation_readonly_check_rejected').map(e=>e.id)});
+    const checkId=retained?.observation.checkId??randomUUID();if(!retained)this.event(kind+'_check_started',this.key(source,id),{checkId,operation:f.selected.operation,generation:op.generation,priorRejections:f.events.filter(e=>e.kind==='issue_implementation_'+kind+'_check_rejected').map(e=>e.id)});
     return {checkId,generation:op.generation,retained};
   });}
-  readonlyCheckRejected(source:string,id:string,checkId:string,reason:string,observation:Row|null){return this.transaction(()=>{
-    const f=this.fixed(source,id);if(f.terminal||!f.events.some(e=>e.kind==='issue_implementation_readonly_check_started'&&e.data.checkId===checkId))throw new Error('implementation_readonly_check_not_registered');
-    if(f.events.some(e=>e.kind==='issue_implementation_readonly_check_rejected'&&e.data.checkId===checkId))return;
+  hostFailureCheckRejected(source:string,id:string,checkId:string,reason:string,observation:Row|null,kind:HostFailureCheckKind='readonly'){return this.transaction(()=>{
+    const f=this.fixed(source,id);if(f.terminal||!f.events.some(e=>e.kind==='issue_implementation_'+kind+'_check_started'&&e.data.checkId===checkId))throw new Error('implementation_readonly_check_not_registered');
+    if(f.events.some(e=>e.kind==='issue_implementation_'+kind+'_check_rejected'&&e.data.checkId===checkId))return;
     const temporary=['repair_index_changed_during_observation','implementation_readonly_observation_changed','implementation_readonly_controller_active_or_unknown','implementation_readonly_child_active_or_unknown','implementation_validation_writer_active_or_unknown','git_write_active_or_unknown'];
-    this.event('readonly_check_rejected',this.key(source,id),{checkId,reason,permanent:!temporary.includes(reason),observation});
+    this.event(kind+'_check_rejected',this.key(source,id),{checkId,reason,permanent:!temporary.includes(reason),observation});
   });}
-  recordReadonlyFailure(source:string,id:string,proof:EndedReadonlyProof){return this.transaction(()=>{
-    requireEndedReadonlyProof(proof);const f=this.fixed(source,id);if(f.terminal||f.registered.requestSha256!==proof.record.requestSha256||f.selected?.plan.sha256!==proof.record.planSha256||f.selected.operation!==proof.record.operation||!f.events.some(e=>e.kind==='issue_implementation_readonly_check_started'&&e.data.checkId===proof.observation.checkId)||f.events.some(e=>e.kind==='issue_implementation_readonly_check_rejected'&&e.data.checkId===proof.observation.checkId))throw new Error('implementation_readonly_binding_changed');
-    const value={record:proof.record,observation:proof.observation,proofSha256:proof.proofSha256},old=f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data;if(old?.observation.checkId===proof.observation.checkId){if(canonical(old)!==canonical(value))throw new Error('implementation_readonly_original_changed');return old;}this.event('readonly_failure_recorded',this.key(source,id),value);return value;
+  recordEndedHostFailure(source:string,id:string,proof:EndedHostFailureProof){return this.transaction(()=>{
+    requireEndedHostProof(proof);const kind=hostFailureCheckKind(proof.record.failureKind),f=this.fixed(source,id);if(f.terminal||f.registered.requestSha256!==proof.record.requestSha256||f.selected?.plan.sha256!==proof.record.planSha256||f.selected.operation!==proof.record.operation||!f.events.some(e=>e.kind==='issue_implementation_'+kind+'_check_started'&&e.data.checkId===proof.observation.checkId)||f.events.some(e=>e.kind==='issue_implementation_'+kind+'_check_rejected'&&e.data.checkId===proof.observation.checkId))throw new Error('implementation_readonly_binding_changed');
+    const value={record:proof.record,observation:proof.observation,proofSha256:proof.proofSha256},old=f.events.filter(e=>e.kind==='issue_implementation_'+kind+'_failure_recorded').at(-1)?.data;if(old?.observation.checkId===proof.observation.checkId){if(canonical(old)!==canonical(value))throw new Error('implementation_readonly_original_changed');return old;}this.event(kind+'_failure_recorded',this.key(source,id),value);return value;
   });}
   private failureClosureControls(f:ReturnType<IssueImplementations['fixed']>){
     const s=f.selected!,scope=this.tasks.current(f.request.task).context.scope.id,status=this.authority.status(),current=this.authority.forScope(scope,{item:f.request.task,target:f.request.workspaceRequest.candidate.target}),references=[f.request.adoptedScope.adoption,...Object.values(s.plan.authorization)];
     if(current.currentAdoption!==f.request.adoptedScope.adoption||status.revocations.some(r=>references.includes(r.decision)))throw new Error('owner_decision_revoked');
     if(current.controls.some(c=>['implementation','investment'].includes(c.control)&&(c.state==='stopped'||c.verifiedOwnerStop))||existsSync(s.plan.operationRoot+'/revoked.json'))throw new Error('implementation_stopped');
   }
-  closeReadonlyFailure(source:string,id:string,proof:EndedReadonlyProof){return this.transaction(()=>{
-    requireEndedReadonlyProof(proof);const f=this.fixed(source,id);if(f.terminal)return this.state(source,id);this.requireFailureClosureBudget(source,id);
-    const recorded=f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data,s=f.selected;
-    if(!s||!f.dispatched||f.events.some(e=>['issue_implementation_stopped','issue_implementation_validation_failed','issue_implementation_validation_correction'].includes(e.kind))||recorded?.proofSha256!==proof.proofSha256||f.registered.requestSha256!==proof.record.requestSha256||s.plan.sha256!==proof.record.planSha256||s.operation!==proof.record.operation)throw new Error('implementation_readonly_binding_changed');
+  closeEndedHostFailure(source:string,id:string,proof:EndedHostFailureProof){return this.transaction(()=>{
+    requireEndedHostProof(proof);const f=this.fixed(source,id);if(f.terminal)return this.state(source,id);this.requireFailureClosureBudget(source,id);
+    const kind=hostFailureCheckKind(proof.record.failureKind);
+    const recorded=f.events.filter(e=>e.kind==='issue_implementation_'+kind+'_failure_recorded').at(-1)?.data,s=f.selected;
+    if(!s||!f.dispatched||f.events.some(e=>['issue_implementation_validation_failed','issue_implementation_validation_correction'].includes(e.kind))||recorded?.proofSha256!==proof.proofSha256||f.registered.requestSha256!==proof.record.requestSha256||s.plan.sha256!==proof.record.planSha256||s.operation!==proof.record.operation)throw new Error('implementation_readonly_binding_changed');
     const current=this.tasks.current(f.request.task),op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(s.operation) as Row,claim=this.db.prepare('SELECT * FROM claims WHERE operation=?').get(s.operation) as Row;
     if(op?.status!=='running'||!claim||claim.generation!==op.generation||op.generation!==proof.observation.generation||current.packet!==f.registered.packet||current.fingerprint!==f.registered.fingerprint||this.db.prepare("SELECT 1 FROM controls WHERE scope=? AND kind IN ('implementation','investment') AND stopped=1").get(current.context.scope.id))throw new Error('implementation_original_binding_changed');
-    this.failureClosureControls(f);assertEndedReadonlyCurrent(proof);
-    const result={status:'failed',failureKind:'ended_readonly_timeout',requestId:id,task:f.request.task,H0:f.request.workspaceRequest.candidate.H,H1:null,completeCapture:false,report:null,hostEvidenceComplete:true,proofSha256:proof.proofSha256,readonlyCheckId:proof.observation.checkId,sessionId:proof.record.sessionId,firstInputContinuation:this.state(source,id).firstInputContinuation??undefined,failureClosure:{failureSha256:hash(canonical(proof.record)),lease:proof.lease,originalFilesPreserved:true,newModelRequests:0}};
+    this.failureClosureControls(f);assertEndedHostCurrent(proof);
+    const result={status:'failed',... (proof.record.failureKind===endedNativeTimeout?{retainedTreeSha256:proof.record.treeSha256}:{}),failureKind:proof.record.failureKind,requestId:id,task:f.request.task,H0:f.request.workspaceRequest.candidate.H,H1:null,completeCapture:false,report:null,hostEvidenceComplete:true,proofSha256:proof.proofSha256,...(kind==='native_timeout'?{nativeTimeoutCheckId:proof.observation.checkId}:kind==='rejected_edit'?{rejectedEditCheckId:proof.observation.checkId}:{readonlyCheckId:proof.observation.checkId}),sessionId:proof.record.sessionId,firstInputContinuation:this.state(source,id).firstInputContinuation??undefined,failureClosure:{failureSha256:hash(canonical(proof.record)),lease:proof.lease,originalFilesPreserved:true,newModelRequests:0}};
     const resultSha256=this.blob(result);this.event('terminal',this.key(source,id),{operation:s.operation,resultSha256});this.updateOperation(s.operation,{...this.operation(s.operation),phase:'returned',resultSha256,controllerReturned:true},true);this.event('problem',this.key(source,id),{reason:''});return this.state(source,id);
   });}
   closeValidationFailure(source:string,id:string,proof:ValidationFailureProof){return this.transaction(()=>{
     const record=requireValidationFailure(proof),f=this.fixed(source,id),s=f.selected;
     if(f.terminal)return this.state(source,id);
-    if(!s||!f.dispatched||f.events.some(e=>['issue_implementation_stopped','issue_implementation_validation_correction'].includes(e.kind))||record.requestSha256!==f.registered.requestSha256||record.planSha256!==s.plan.sha256||record.operationRoot!==s.plan.operationRoot||![0,1].includes(f.request.workspaceRequest.authorization.maxRepairRounds)||s.plan.resourceRequests.length||this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_known_failure_close_refused');
+    if(!s||!f.dispatched||f.events.some(e=>e.kind==='issue_implementation_validation_correction')||record.requestSha256!==f.registered.requestSha256||record.planSha256!==s.plan.sha256||record.operationRoot!==s.plan.operationRoot||![0,1].includes(f.request.workspaceRequest.authorization.maxRepairRounds)||s.plan.resourceRequests.length||this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_known_failure_close_refused');
     const current=this.tasks.current(f.request.task),op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(s.operation) as Row,claim=this.db.prepare('SELECT * FROM claims WHERE operation=?').get(s.operation) as Row;
     if(!op||op.status!=='running'||!claim||claim.generation!==op.generation||current.packet!==f.registered.packet||current.fingerprint!==f.registered.fingerprint||this.db.prepare("SELECT 1 FROM controls WHERE scope=? AND kind IN ('implementation','investment') AND stopped=1").get(current.context.scope.id))throw new Error('implementation_original_binding_changed');
     if(!proof.lease||proof.lease.operation!==record.operationRoot)throw new Error('implementation_validation_writer_active_or_unknown');
@@ -176,15 +235,85 @@ export class IssueImplementations {
     const result={status:'failed',requestId:id,task:f.request.task,H0:f.request.workspaceRequest.candidate.H,H1:null,report:record.report,sessionId:record.sessionId,completeCapture:true,testsDirectory:record.testsDirectory,tests:JSON.parse(bytes.toString()),treeSha256:record.treeSha256,firstInputContinuation:this.state(source,id).firstInputContinuation??undefined,failureClosure:{failureSha256:hash(canonical(record)),lease:proof.lease,originalFilesPreserved:true,newModelRequests:0}};
     const resultSha256=this.blob(result);this.event('terminal',this.key(source,id),{operation:s.operation,resultSha256});this.updateOperation(s.operation,{...this.operation(s.operation),phase:'returned',resultSha256,controllerReturned:true},true);return this.state(source,id);
   });}
-  reserveValidationCorrection(source:string,id:string,proof:ValidationFailureProof,input:string,definition:Row,observations:OwnerObservation[]){return this.transaction(()=>{
+  correctionBootstraps(source:string,id:string):CorrectionBootstrapAttempt[]{
+    const attempts:CorrectionBootstrapAttempt[]=[];
+    let validationFailed=false;
+    for(const event of this.fixed(source,id).events){
+      if(event.kind==='issue_implementation_validation_failed')validationFailed=true;
+      // Historical controllers cleared the problem immediately before native
+      // correction startup. A lost directory cannot erase that attempt.
+      if(validationFailed&&!attempts.length&&event.kind==='issue_implementation_problem'&&event.data.reason==='')
+        throw new Error('implementation_validation_bootstrap_unknown');
+      if(event.kind==='issue_implementation_correction_bootstrap_started'){
+        attempts.push({binding:event.data as CorrectionBootstrapBinding});
+      }else if(event.kind==='issue_implementation_correction_bootstrap_ended'){
+        const attempt=attempts.at(-1);
+        if(!attempt||attempt.evidence||canonical(attempt.binding)!==canonical(event.data.binding))
+          throw new Error('implementation_validation_bootstrap_unknown');
+        attempt.evidence=event.data.evidence;
+      }
+    }
+    return attempts;
+  }
+  startCorrectionBootstrap(source:string,id:string,proof:ValidationFailureProof,binding:CorrectionBootstrapBinding){
+    return this.transaction(()=>{
+      const f=this.fixed(source,id),record=requireValidationFailure(proof),attempts=this.correctionBootstraps(source,id);
+      const {nativeDirectory,...identity}=binding;
+      if(f.terminal||f.events.some(e=>['issue_implementation_stopped','issue_implementation_validation_correction'].includes(e.kind))||
+         record.requestSha256!==f.registered.requestSha256||binding.requestSha256!==record.requestSha256||
+         binding.operation!==record.operationRoot||record.operationRoot!==f.selected?.plan.operationRoot||
+         binding.failureSha256!==hash(canonical(record))||canonical(binding.lease)!==canonical(proof.lease)||
+         !validValidationCorrectionDirectory(record.operationRoot,nativeDirectory)||attempts.some(({binding:previous})=>{
+           const {nativeDirectory:previousDirectory,...previousIdentity}=previous;
+           return previousDirectory===nativeDirectory||canonical(identity)!==canonical(previousIdentity);
+         }))throw new Error('implementation_validation_bootstrap_unknown');
+      checkCorrectionBootstraps(record.operationRoot,attempts);
+      this.event('correction_bootstrap_started',this.key(source,id),binding);
+      this.event('problem',this.key(source,id),{reason:''});
+    });
+  }
+  endCorrectionBootstrap(source:string,id:string,binding:CorrectionBootstrapBinding,evidence:CorrectionBootstrapEvidence){
+    return this.transaction(()=>{
+      const attempts=this.correctionBootstraps(source,id),attempt=attempts.at(-1);
+      if(!attempt||attempt.evidence||canonical(attempt.binding)!==canonical(binding))
+        throw new Error('implementation_validation_bootstrap_unknown');
+      if(canonical(captureCorrectionBootstrap(binding.nativeDirectory,evidence.phase,evidence.reason,binding.inputSha256))!==canonical(evidence))
+        throw new Error('implementation_validation_bootstrap_unknown');
+      this.event('correction_bootstrap_ended',this.key(source,id),{binding,evidence});
+    });
+  }
+  private checkCorrectionBootstrapForSend(source:string,id:string,proof:ValidationFailureProof,ref:ValidationCorrectionReference){
+    const record=requireValidationFailure(proof),{nativeDirectory,failureSha256,inputSha256,definition}=ref;
+    const attempts=this.correctionBootstraps(source,id),attempt=attempts.at(-1);
+    if(failureSha256!==hash(canonical(record))||!attempt||attempt.evidence||
+      canonical(attempt.binding)!==canonical({nativeDirectory,operation:record.operationRoot,
+      requestSha256:record.requestSha256,failureSha256,inputSha256,
+      definitionSha256:hash(canonical(definition)),lease:proof.lease}))throw new Error('implementation_validation_bootstrap_unknown');
+    checkCorrectionBootstraps(record.operationRoot,attempts,nativeDirectory);
+  }
+  reserveValidationCorrection(source:string,id:string,proof:ValidationFailureProof,input:string,definition:Row,nativeDirectory:string,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.fixed(source,id),record=requireValidationFailure(proof);if(f.events.some(e=>e.kind==='issue_implementation_validation_correction')||!f.events.some(e=>e.kind==='issue_implementation_validation_failed'&&canonical(e.data)===canonical(record)))throw new Error('implementation_validation_correction_consumed');
     if(f.request.workspaceRequest.authorization.maxRepairRounds!==1||f.selected?.plan.resourceRequests.length||this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');
-    this.checkValue(source,id,observations);const ref={failureSha256:hash(canonical(record)),inputSha256:hash(input),definition, nativeDirectory:record.operationRoot+'/validation-correction/native'};this.event('validation_correction',this.key(source,id),ref);return ref;
+    if(!validValidationCorrectionDirectory(record.operationRoot,nativeDirectory))throw new Error('implementation_validation_binding_changed');
+    this.checkValue(source,id,observations);assertValidationClosure(proof);
+    const ref={failureSha256:hash(canonical(record)),inputSha256:hash(input),definition,nativeDirectory};
+    this.checkCorrectionBootstrapForSend(source,id,proof,ref);
+    this.event('validation_correction',this.key(source,id),ref);return ref;
   });}
+  checkReservedValidationCorrection(source:string,id:string,proof:ValidationFailureProof,ref:ValidationCorrectionReference){
+    if(!this.db.isTransaction)throw new Error('implementation_dispatch_transaction_required');
+    const reserved=this.fixed(source,id).events.find(e=>e.kind==='issue_implementation_validation_correction');
+    if(!reserved||canonical(reserved.data)!==canonical(ref))throw new Error('implementation_validation_binding_changed');
+    this.checkCorrectionBootstrapForSend(source,id,proof,ref);
+    assertValidationClosure(proof);
+  }
   complete(source:string,id:string,result:Row){return this.transaction(()=>{
     const f=this.fixed(source,id);if(f.terminal){if(f.terminal.resultSha256!==hash(canonical(result)))throw new Error('implementation_terminal_is_fixed');return this.state(source,id);}
     if(!f.dispatched||!result.completeCapture||result.task!==f.request.task||result.requestId!==id||!['completed','no_change','owner_decision_required','failed'].includes(result.status))throw new Error('implementation_complete_capture_required');
     if(result.H0!==f.request.workspaceRequest.candidate.H||result.status==='completed'&&(!/^[a-f0-9]{40}$/.test(result.H1)||result.H1===result.H0||result.testCandidateBinding?.candidate?.H!==result.H1))throw new Error('implementation_success_commit_required');
+    if(result.coveringCandidate!==undefined&&(result.status!=='no_change'||result.H1!==null||result.coveringCandidate!==result.H0||
+       !f.request.continuation?.amendment||!result.projectValidationCallId&&!f.request.nativeExecution||result.tests?.passed!==true||
+       result.testCandidateBinding?.candidate?.H!==result.H0||result.testCandidateBinding?.testPlanSha256!==f.request.workspaceRequest.testPlanSha256))throw new Error('implementation_validation_capture_changed');
     const continuation=f.events.find(e=>e.kind==='issue_implementation_first_input')?.data;if(canonical(result.firstInputContinuation??null)!==canonical(continuation??null))throw new Error('implementation_first_send_capture_changed');
     const correction=f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data;if(canonical(result.validationCorrection??null)!==canonical(correction??null)||result.status==='failed'&&(!correction||result.H1!==null))throw new Error('implementation_validation_capture_changed');
     const resultSha256=this.blob(result);this.event('terminal',this.key(source,id),{operation:f.selected!.operation,resultSha256});
@@ -207,7 +336,11 @@ export class IssueImplementations {
     }
   });}
   stop(source:string,id:string){return this.transaction(()=>{const f=this.fixed(source,id);if(!f.terminal&&!f.events.some(e=>e.kind==='issue_implementation_stopped'))this.event('stopped',this.key(source,id),{operation:f.selected?.operation??null,existingFilesRetained:true,newModelRequests:0});return this.state(source,id);});}
-  problem(source:string,id:string,reason:string){return this.transaction(()=>{this.fixed(source,id);this.event('problem',this.key(source,id),{reason:reason.slice(0,256)});return this.state(source,id);});}
+  problem(source:string,id:string,reason:string,issueFailureSha256?:string,sourceRefusal?:ImplementationSourceRefusal){return this.transaction(()=>{
+    this.fixed(source,id);
+    this.event('problem',this.key(source,id),{reason:reason.slice(0,256),...(issueFailureSha256?{issueFailureSha256,...(sourceRefusal?{sourceRefusal}:{})}:{})});
+    return this.state(source,id);
+  });}
   private operation(id:string){const row=this.db.prepare('SELECT result FROM operations WHERE id=?').get(id) as Row|undefined,value=row&&JSON.parse(row.result??'null')?.implementation;if(!value||this.bytes(value.recordSha256).toString()!==canonical(Object.fromEntries(Object.entries(value).filter(([key])=>key!=='recordSha256'))))throw new Error('implementation_operation_changed');return value;}
   /** A proven no-change result retains its original packet and operation.
    * Admit the original readonly message consumer without changing that result,
@@ -224,9 +357,14 @@ export class IssueImplementations {
   }
   outcome(operation:string,action:Row):ResourceOutcome{
     const value=this.operation(operation);if(!value.controllerReturned||value.phase!=='returned'||![value.implementIntent,value.testIntent].includes(action.requestId))throw new Error('implementation_original_outcome_unknown');
-    const result=JSON.parse(this.bytes(value.resultSha256).toString()),state=result.status==='completed'?'completed':['no_change','cancelled_unstarted'].includes(result.status)?'cancelled':'failed';
+    const result=JSON.parse(this.bytes(value.resultSha256).toString()),state=result.status==='completed'||result.status==='no_change'&&result.coveringCandidate===result.H0?'completed':['no_change','cancelled_unstarted'].includes(result.status)?'cancelled':'failed';
     return {state,executionKind:action.executionKind==='fixture'?'fixture':'external',source:'verified_issue_implementation_capture',proof:Buffer.from(canonical({operation,resultSha256:value.resultSha256,state,completeCapture:result.completeCapture,H1:result.H1}))};
   }
-  state(source:string,id:string){const f=this.fixed(source,id);return {source,id,task:f.request.task,logicalOwner:f.request.continuation?.logicalOwner??f.request.task,supplement:!!f.request.continuation,issue:f.request.issue.number,H0:f.request.workspaceRequest.candidate.H,phase:f.terminal?'returned':f.events.some(e=>e.kind==='issue_implementation_validation_failed')&&!f.events.some(e=>e.kind==='issue_implementation_validation_correction')?'validation_failed':f.dispatched?'active_or_unknown':f.selected?'prepared':'registered',stopped:f.events.some(e=>e.kind==='issue_implementation_stopped'),reason:f.events.filter(e=>e.kind==='issue_implementation_problem').at(-1)?.data.reason??null,operation:f.selected?.operation??null,requestSha256:f.registered.requestSha256,plan:f.selected?.plan??null,definitionConsent:f.events.find(e=>e.kind==='issue_implementation_definition_consent')?.data??null,readonlyFailure:f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data??null,validationFailure:f.events.find(e=>e.kind==='issue_implementation_validation_failed')?.data??null,validationCorrection:f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data??null,firstInputContinuation:f.events.find(e=>e.kind==='issue_implementation_first_input')?.data??null,result:f.terminal?JSON.parse(this.bytes(f.terminal.resultSha256).toString()):null};}
+  state(source:string,id:string){
+    const f=this.fixed(source,id),prompt=f.request.workflowPrompt;
+    const workflow=prompt?{revision:prompt.revision,executionContract:prompt.executionContract,promptSha256:prompt.sha256}:null;
+    const reason=f.events.findLast(e=>e.kind==='issue_implementation_problem')?.data.reason??null;
+    const nativeTimeout=!!f.request.nativeExecution&&reason==='executor_wait_timeout';
+    return {source,id,workflow,lastRecordedAt:f.events.at(-1)?.observed_at??null,task:f.request.task,logicalOwner:f.request.continuation?.logicalOwner??f.request.task,supplement:!!f.request.continuation,issue:f.request.issue.number,H0:f.request.workspaceRequest.candidate.H,phase:f.terminal?'returned':f.events.some(e=>e.kind==='issue_implementation_validation_failed')&&!f.events.some(e=>e.kind==='issue_implementation_validation_correction')?'validation_failed':f.dispatched?'active_or_unknown':f.selected?'prepared':'registered',stopped:f.events.some(e=>e.kind==='issue_implementation_stopped'),reason,readonlyFailureBlocked:f.events.findLast(e=>blocksHostFailureCheck(e,nativeTimeout))?.data.reason??null,operation:f.selected?.operation??null,requestSha256:f.registered.requestSha256,plan:f.selected?.plan??null,definitionConsent:f.events.find(e=>e.kind==='issue_implementation_definition_consent')?.data??null,nativeTimeoutFailure:f.events.findLast(e=>e.kind==='issue_implementation_native_timeout_failure_recorded')?.data??null,rejectedEditFailure:f.events.findLast(e=>e.kind==='issue_implementation_rejected_edit_failure_recorded')?.data??null,readonlyFailure:f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data??null,validationFailure:f.events.find(e=>e.kind==='issue_implementation_validation_failed')?.data??null,validationCorrection:f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data??null,firstInputContinuation:f.events.find(e=>e.kind==='issue_implementation_first_input')?.data??null,firstInputRetired:f.events.find(e=>e.kind==='issue_implementation_first_input_dispatch')?.data.retired??null,result:f.terminal?JSON.parse(this.bytes(f.terminal.resultSha256).toString()):null};}
   requests(source:string){return (this.db.prepare("SELECT data FROM events WHERE kind='issue_implementation_registered' ORDER BY id").all() as Row[]).map(e=>JSON.parse(e.data).value).filter(e=>e.source===source).map(e=>this.state(source,e.id));}
 }

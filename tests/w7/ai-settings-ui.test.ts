@@ -28,3 +28,125 @@ test('metadata scan refreshes the persistent secretary summary without sending o
   const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8'),paths:string[]=[],context:any={gh:{epoch:1,account:{id:7},selected:{id:1}},key:'fixture',view:'ai-settings',render(){},chatReads:0,loadProjectChat(){context.chatReads++;},workspaceFetch:async(path:string)=>{paths.push(path);return {ok:true,json:async()=>({revision:0,roles:[],choices:{},catalog:[]})};}};
   runInNewContext(source+'\nthis.scan=()=>loadAISettings(true);',context);await context.scan();assert.equal(context.chatReads,1);assert.deepEqual(paths,['/api/ai-settings/scan']);
 });
+
+test('the candidate report displays readable reasons for missing files and mismatched bytes',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8');
+  const nodes=new Map<string,{textContent:string;open?:boolean;hidden?:boolean}>();
+  const get=(id:string)=>{
+    if(!nodes.has(id))nodes.set(id,{textContent:''});
+    return nodes.get(id)!;
+  };
+  let error='coding_workflow_source_unavailable';
+  const context:any={reportNonce:0,$:get,api:async()=>{throw new Error(error);},showWorkbenchReport:()=>{get('report-dialog').open=true;}};
+  runInNewContext(source+'\nthis.openSource=openCodingWorkflowSource;',context);
+  await context.openSource();
+  assert.equal(get('report-meta').textContent,'来源核对未完成');
+  assert.match(get('report-body').textContent,/本机源文件缺失/);
+  error='coding_workflow_source_digest_mismatch';
+  await context.openSource();
+  assert.match(get('report-body').textContent,/摘要不一致/);
+});
+
+test('a cold workflow report can recheck the same selected request while its package is unavailable',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8'),nodes=new Map<string,any>();
+  const el=(tag:string,textContent:string)=>({tag,textContent,children:[] as any[],open:false,append(...children:any[]){this.children.push(...children);},
+    replaceChildren(...children:any[]){this.children.splice(0,this.children.length,...children);}});
+  const get=(id:string)=>{
+    if(!nodes.has(id))nodes.set(id,el('div',''));
+    return nodes.get(id);
+  };
+  const check={requestId:'persisted-check',mode:'upstream-main',selectedRevision:'b'.repeat(40),observedMain:'b'.repeat(40),
+    packageSha256:null,reason:'coding_workflow_candidate_package_unavailable'},requests:unknown[]=[];
+  let issued=0;
+  const state={activeRevision:'a'.repeat(40),candidate:null,check};
+  const context:any={el,$:get,key:'fixture',gh:{epoch:1,account:{id:7},selected:{id:1}},reportNonce:0,
+    crypto:{randomUUID:()=>{issued++;return 'new-check';}},
+    api:async()=>state,showWorkbenchReport:()=>{get('report-dialog').open=true;},
+    workspaceFetch:async(path:string,init:any)=>{requests.push([path,JSON.parse(init.body)]);return {ok:true,json:async()=>check};}};
+  runInNewContext(source+'\nthis.openSource=openCodingWorkflowSource;',context);
+  await context.openSource();
+  assert.match(get('report-body').textContent,/尚无对应的兼容源包/);
+  const button=(label:string)=>get('report-meta').children.find((child:any)=>child.textContent===label);
+  assert.equal(button('启用这个固定版本'),undefined);
+  await button('重新核对这个固定版本').onclick();
+  assert.deepEqual(requests,[['/api/ai-settings/workflow/check',{requestId:check.requestId,mode:check.mode}]]);
+  assert.equal(issued,0);
+  await button('核对上游 main 当前版本').onclick();
+  assert.deepEqual(requests.at(-1),['/api/ai-settings/workflow/check',{requestId:'new-check',mode:check.mode}]);
+  assert.equal(issued,1);
+});
+
+test('the settings report resumes a persisted observation and compares the actual current and selected sources',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8'),nodes=new Map<string,any>();
+  const el=(tag:string,textContent:string)=>({tag,textContent,children:[] as any[],open:false,append(...children:any[]){this.children.push(...children);},
+    replaceChildren(...children:any[]){this.children=[...children];}});
+  const get=(id:string)=>{if(!nodes.has(id))nodes.set(id,el('div',''));return nodes.get(id)!;};
+  const active='a'.repeat(40),X='b'.repeat(40),Y='c'.repeat(40),digest='d'.repeat(64),path='zh/prompts/engineering_owner.md';
+  const pending={requestId:'persisted-observation',mode:'upstream-main',selectedRevision:X,observedMain:X,reason:'coding_workflow_check_incomplete'};
+  const requests:unknown[]=[],reads:string[]=[];
+  const projection={activeRevision:active,candidate:null,check:null,pendingChecks:[pending]};
+  const compared={
+    activeRevision:active,
+    adopted:{revision:active,evidence:{runtimeHead:'current-install',operation:'current-review',testReport:'current-test'}},
+    candidate:{identity:{repository:'wlvh/coding-workflow',revision:X,packageSha256:digest},
+      entrypoint:'README.md',adoption:'adoption.md',manifest:[{use:'engineering_owner',promptPaths:[path]}]},
+    assembly:{system:'candidate system'},comparison:{status:'compared',contract:'same_declared_contract',
+      active:{revision:active,packageSha256:'e'.repeat(64)},candidate:{revision:X,packageSha256:digest,executionContract:'coding-loop-v2'},
+      roles:[{use:'engineering_owner',before:{parts:[path]},after:{parts:[path]},scenarios:['S1','S2']}],
+      changes:[{path,kind:'prompt',fromLine:12,beforeSha256:'old-digest',afterSha256:'new-digest',before:'old line',after:'new line'}]},
+    check:{...pending,packageSha256:digest,activeRevision:active},pendingChecks:[]
+  };
+  const context:any={el,$:get,key:'fixture',gh:{epoch:1},reportNonce:0,crypto:{randomUUID:()=> 'explicit-new-observation'},
+    document:{createTextNode:(text:string)=>el('text',text),querySelector:get},
+    api:async(route:string)=>{
+      reads.push(route);
+      return route.endsWith(pending.requestId)?compared:route.endsWith('explicit-new-observation')?
+        {...projection,pendingChecks:[],check:{...pending,selectedRevision:Y,observedMain:Y,packageSha256:null}}:projection;
+    },
+    showWorkbenchReport:()=>{get('report-dialog').open=true;},
+    workspaceFetch:async(route:string,init:any)=>{requests.push([route,JSON.parse(init.body)]);return {ok:true,json:async()=>({})};}};
+  runInNewContext(source+'\nthis.openSource=openCodingWorkflowSource;',context);
+  const button=(label:string)=>get('report-meta').children.find((child:any)=>child.textContent===label);
+  await context.openSource();
+  assert.equal(requests.length,0);
+  assert.match(get('report-body').textContent,/persisted-observation/);
+  await button('继续原检查 '+X.slice(0,12)).onclick();
+  assert.deepEqual(requests[0],['/api/ai-settings/workflow/check',{requestId:pending.requestId,mode:pending.mode}]);
+  assert.match(reads.at(-1)!,/checkRequestId=persisted-observation$/);
+  assert.match(get('report-body').textContent,/engineering_owner · S1、S2/);
+  assert.match(get('report-body').textContent,/适配与验证仍待候选安装依据确认/);
+  assert.match(get('report-raw').textContent,/old line\n候选 SHA-256 new-digest\nnew line/);
+  await button('核对上游 main 当前版本').onclick();
+  assert.deepEqual(requests[1],['/api/ai-settings/workflow/check',{requestId:'explicit-new-observation',mode:pending.mode}]);
+  assert.match(get('report-body').textContent,new RegExp(Y));
+  assert.equal(button('启用这个固定版本'),undefined);
+});
+
+test('formal PR peer preview distinguishes an explicit emergency choice from the inherited Kimi seat',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8');
+  const el=(tag:string,text:string)=>({tag,text,children:[] as any[],append(...nodes:any[]){this.children.push(...nodes);}});
+  const context:any={el};runInNewContext(source+'\nthis.preview=aiChoicePreview;',context);
+  const value={catalog:[{id:'openai',tool:'codex',models:[]},{id:'moon',tool:'kimi',models:[]}],choices:{verifier_impact:{providerId:'moon',model:'peer-model',effort:null}}};
+  const labels=(draft:unknown)=>context.preview('formal_peer',draft,value,false).children.map((n:any)=>n.text).join('\n');
+  assert.match(labels({providerId:'openai',model:'gpt-6.2-sol',effort:'max'}),/临时应急 · 同公司不同提示/);
+  assert.match(labels(null),/Kimi Code CLI/);
+  assert.doesNotMatch(labels(null),/临时应急/);
+});
+
+test('workflow preview and cold readback show the verified merge alongside the original review and test',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8'),nodes=new Map<string,any>();
+  const el=(tag:string,textContent:string)=>({tag,textContent,children:[] as any[],open:false,append(...children:any[]){this.children.push(...children);},
+    replaceChildren(...children:any[]){this.children=[...children];}});
+  const get=(id:string)=>{if(!nodes.has(id))nodes.set(id,el('div',''));return nodes.get(id)!;};
+  const evidence={runtimeHead:'installation-sha',operation:'formal-original',testReport:'tested-original',release:{repository:'wlvh/tongxu',pr:137,
+    H:'reviewed-head',B:'reviewed-base',target:'main',tree:'verified-tree',merge:{operation:'merge-original',commit:'release-sha',targetTip:'observed-tip'}}};
+  const revision='a'.repeat(40);let state:object={activeRevision:'b'.repeat(40),installationEvidence:evidence};
+  const context:any={el,$:get,reportNonce:0,api:async()=>state,showWorkbenchReport:()=>{get('report-dialog').open=true;}};
+  runInNewContext(source+'\nthis.openSource=openCodingWorkflowSource;',context);
+  const report=async()=>{await context.openSource();return get('report-body').textContent as string;};
+  const preview=await report();
+  for(const text of ['候选安装依据','已核对受管合并','审核时目标 main reviewed-base','验证树 verified-tree','合并提交 release-sha','合并操作 merge-original','正式审核 formal-original','验证报告 tested-original'])assert.ok(preview.includes(text),text);
+  state={activeRevision:revision,adopted:{revision,evidence}};
+  const saved=await report();assert.match(saved,/新建工作采用/);assert.match(saved,/安装提交 installation-sha/);assert.match(saved,/已核对受管合并/);
+  state={activeRevision:revision,installationEvidence:null};assert.match(await report(),/候选安装依据待核/);
+});

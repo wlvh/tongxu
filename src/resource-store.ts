@@ -16,7 +16,8 @@ export type ResourceOutcome={state:'completed'|'failed'|'cancelled';source:strin
 export class ResourceRecords {
   constructor(private db:DatabaseSync,private transaction:<T>(f:()=>T)=>T,
     private authority:(id:string,fresh:OwnerObservation[]|null)=>Row,
-    private execution:(operation:string,action:Row,claimedAt:string)=>ResourceOutcome,private newClaimGate?:(action:Row,request:ResourceRequest,dispatch:boolean)=>void,private outcomeGate?:(request:ResourceRequest,record:Row,dispatch:boolean)=>void){}
+    private execution:(operation:string,action:Row,claimedAt:string)=>ResourceOutcome,private newClaimGate?:(action:Row,request:ResourceRequest,dispatch:boolean)=>void,
+    private outcomeGate?:(request:ResourceRequest,record:Row,dispatch:boolean)=>void,private matchesComposition?:(action:Row,request:ResourceRequest)=>boolean){}
   private event(kind:string,object:string,data:unknown){this.db.prepare('INSERT INTO events(kind,object,data,observed_at) VALUES(?,?,?,?)').run(kind,object,JSON.stringify(data),now());}
   private events(key:string):Row[]{return (this.db.prepare("SELECT * FROM events WHERE object=? AND kind LIKE 'resource_%' ORDER BY id").all('resource:'+key) as Row[]).map(e=>({...e,data:JSON.parse(e.data)}));}
   private blob(b:Buffer){const h=hash(b);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(h,b);this.bytes(h);return h;}
@@ -52,12 +53,21 @@ export class ResourceRecords {
     return {id,request:f.request,profileSha256:hash(canonical(f.profile)),executionKind:f.profile.executionKind,state,claim,claimAttempts:sent.length,resultAttempts:settlement.length,pendingResultAttempt,outcome:outcome?.data??null,issues,originalOperation:f.request.operation,resourceBalanceStored:false,automaticRefund:false,newExecutionAllowed:false};
   }
   status(id:string){return this.transaction(()=>this.statusOf(id));}
+  preparedStatus(id:string){return this.transaction(()=>this.events(id).length?this.statusOf(id):null);}
   settledOutcome(id:string){return this.transaction(()=>{const s=this.statusOf(id);if(!s.outcome)return false;this.validateOutcome(s);return ['consumed','released'].includes(s.state)&&Boolean(s.claim?.outcomeSha256)&&s.claim.outcomeSha256===s.outcome.outcomeSha256;});}
-  /** Cancellation only: no provider investment ever dispatched, with an intact
-   * original lookup. This is not a settlement or permission to execute. */
-  unclaimedForCancellation(id:string,operation:string,intent:string){return this.transaction(()=>{
+  /** An intact original lookup must confirm absence. Only the candidate
+   * verifier may also use an explicit refusal or a closed-unsent claim. */
+  unclaimedForCancellation(id:string,operation:string,intent:string,allowReconciledAttempt=false){return this.transaction(()=>{
     const f=this.fixed(id),s=this.statusOf(id),last=f.events.findLast(e=>e.kind==='resource_reply_observed'),problem=f.events.findLast(e=>e.kind==='resource_problem');
-    return f.request.operation===operation&&f.request.authorityIntent===intent&&s.state==='prepared_not_sent'&&s.claimAttempts===0&&s.claim===null&&s.outcome===null&&s.resultAttempts===0&&!s.pendingResultAttempt&&last?.data.command==='lookup'&&last.data.reply.result.state==='absent'&&(!problem||problem.id<last.id);
+    const unclaimed=s.state==='prepared_not_sent'&&(s.claimAttempts===0||allowReconciledAttempt)||
+      allowReconciledAttempt&&s.state==='refused';
+    return f.request.operation===operation&&f.request.authorityIntent===intent&&unclaimed&&s.claim===null&&s.outcome===null&&s.resultAttempts===0&&!s.pendingResultAttempt&&last?.data.command==='lookup'&&last.data.reply.result.state==='absent'&&(!problem||problem.id<last.id);
+  });}
+  currentHeldForCancellation(id:string,operation:string,intent:string){return this.transaction(()=>{
+    const f=this.fixed(id),s=this.statusOf(id),last=f.events.findLast(e=>e.kind==='resource_reply_observed'),problem=f.events.findLast(e=>e.kind==='resource_problem');
+    return f.request.operation===operation&&f.request.authorityIntent===intent&&s.claim?.state==='held'&&
+      last?.data.command==='lookup'&&last.data.reply.result.state==='present'&&last.data.reply.result.claim.state==='held'&&
+      Date.now()-Date.parse(last.data.capturedAt)<=60000&&(!problem||problem.id<last.id);
   });}
   prepare(request:ResourceRequest,observations:OwnerObservation[],callerRole:AuthorityRole){return this.transaction(()=>{
     const p=this.profile(request.ledgerId);parseResourceRequest(request,p);const id=resourceRequestHash(request);
@@ -79,6 +89,13 @@ export class ResourceRecords {
     const op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(request.operation) as Row;
     const result=op&&JSON.parse(op.result??'null'),claim=op&&this.db.prepare('SELECT * FROM claims WHERE target=?').get(op.target) as Row|undefined;
     if(action.request.formalWorkSha256!==undefined){
+      if(this.matchesComposition?.(action,request)){
+        if(!op||op.status!=='complete'||claim?.operation!==op.id||claim?.generation!==op.generation||
+           action.request.item!==op.item||action.binding?.packet!==op.packet||action.role!==request.role||
+           action.requestSha256!==request.actionSha256||action.request.repository.toLowerCase()!==request.repository.toLowerCase())
+          throw new Error('formal_resource_exact_consumer_required');
+        return;
+      }
       const prepared=this.db.prepare("SELECT data FROM events WHERE kind='formal_review_stage_prepared' AND object=? AND json_extract(data,'$.value.stage.authorityIntent')=?").get(op.id,request.authorityIntent) as Row|undefined,stage=prepared&&JSON.parse(prepared.data).value.stage;
       if(!result?.formalReview||op.status!=='running'||claim?.operation!==op.id||claim?.generation!==op.generation||action.request.item!==op.item||action.binding?.packet!==op.packet||action.role!==request.role||stage?.actorRole!==action.role||action.requestSha256!==request.actionSha256||action.request.repository.toLowerCase()!==request.repository.toLowerCase()||!stage||canonical(stage.action)!==canonical(action.request)||!stage.resources.some((r:ResourceRequest)=>resourceRequestHash(r)===resourceRequestHash(request)))throw new Error('formal_resource_exact_consumer_required');return;
     }

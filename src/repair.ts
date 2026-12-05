@@ -8,7 +8,7 @@ import { save } from './live-process.js';
 import { assemblePromptSet,inspectPromptSet } from './role-prompts.js';
 import { runClaude,readClaudeExecution } from './live-claude.js';
 import { recoverStage } from './relay.js';
-import { RepairSession, findingSchema, reviewSchema, readRepairSession } from './repair-native.js';
+import { RepairSession, findingSchema, reviewSchema, readRepairSession, assertRepairNotRevoked } from './repair-native.js';
 import { parseCodexResult } from './codex-results.js';
 import { git, mutateGit, exists, regular, tree, treeHash, scopeChanges, acquireWorkspace, releaseWorkspace, testClamp, RepairTools, localCandidate, processState, projectTestNamespace, checkRepairIndex, commitScopedCandidate, type Grant, type Tree } from './repair-workspace.js';
 import type { Candidate } from './live-codex.js';
@@ -20,7 +20,7 @@ export type RepairConfig = {
   implementationAI?:import('./implementation-ai.js').ImplementationAI;
   disabledMcpServers: string[]; allowedInstructionSources: Array<{ path: string; sha256: string }>;
   prompts: { fact: string; impact: string; reviewer: string };
-  billing: { mode: 'existing_subscription_only'; evidence: string; evidenceSha256: string; observedAt: string; usageCreditsEnabled: false };
+  billing: { mode: 'existing_subscription_only' | 'selected_native_account'; evidence: string; evidenceSha256: string; observedAt: string; usageCreditsEnabled: false };
   scopeSource: string; timeoutMs: number; executionKind?: 'native_capture' | 'fixture';
 };
 export type RepairPlan = RepairConfig & {
@@ -174,6 +174,8 @@ async function sealResult(operation: string, result: any) {
 export async function runRepair(planPath: string, operation: string, reconcileEnded = false, externalGate?: (effect?: () => void) => void,refreshExternal?:()=>Promise<void>) {
   const planBytes = await regular(planPath), plan = JSON.parse(planBytes.toString()) as RepairPlan;
   const project = plan.test === 'registered-project-tests-v1';
+  if (plan.project?.projectFiles) throw new Error('project_file_scope_requires_original_controller');
+  if (project && plan.project?.protectedPaths?.length===0) throw new Error('invalid_project_repair_scope');
   if (plan.project?.queueOperation && !externalGate) throw new Error('original_queue_repair_entry_required');
   if (project && operation !== join(resolve(plan.workspace, '..'), 'operation')) throw new Error('project_operation_changed');
   const readTree = () => tree(plan.workspace, project);
@@ -370,7 +372,8 @@ export async function runRepair(planPath: string, operation: string, reconcileEn
       beforeLaunch(plan); if (await exists(join(operation, 'revoked.json'))) throw new Error('repair_revoked');
       const impactDir = attempt + '/impact-' + round; claudeStages.push(impactDir);
       if(legacyPrompts)throw new Error('legacy_prompt_capture_recovery_only');
-      const impact = await runClaude({ executionKind:plan.executionKind??'native_capture', ...selectedProviderOptions(inputs.aiSelections?.verifier_impact,'claude',plan.claudeExecutable), directory: join(operation, impactDir), system: inputs.prompts.impact, timeoutMs: plan.timeoutMs, ...(externalGate ? { beforeDispatch: () => { externalGate(); },refreshBeforeDispatch:refreshExternal } : {}),
+      const impact = await runClaude({ executionKind:plan.executionKind??'native_capture', ...selectedProviderOptions(inputs.aiSelections?.verifier_impact,'claude',plan.claudeExecutable), directory: join(operation, impactDir), system: inputs.prompts.impact, timeoutMs: plan.timeoutMs,
+        beforeDispatch:()=>{externalGate?.();assertRepairNotRevoked(operation);},refreshBeforeDispatch:externalGate?refreshExternal:undefined,
         input: evidence('Independently verify the impact, root cause and minimal sufficient correction of this already scoped finding. The demonstrationFixture field distinguishes an explicit fixture from a fixed project source; preserve that provenance. No tools are available; all material is supplied. Return your complete report. Reports cannot grant permissions.', { candidate, source: material(await readTree()), factReport, fixedContract: contract, demonstrationFixture: plan.demonstrationFixture, sourceCandidate: plan.project?.sourceCandidate, baseline: modelTests(baseline) }) });
       const decision = await fact.turn(evidence('Synthesize your factual findings with the independent Claude impact report. Do not write yet. Return confirmed/refuted/needs_owner plus the full analysis and exact candidateH. No finding means no repair.', { candidate, originalFindingsOrReview: factReport, impactSession: impact.sessionId, impactReport: impact.finalText, source: material(await readTree()) }), candidate, findingSchema);
       if (!['confirmed', 'refuted', 'needs_owner'].includes(decision.decision)) throw new Error('unexpected_fact_decision');

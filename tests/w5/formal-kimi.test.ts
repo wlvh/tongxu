@@ -6,7 +6,7 @@ import {additionalFixture} from '../w7/additional-cli-fixture.js';
 import {runFormalKimiImpact,readFormalKimiImpact,type FormalKimiRequest} from '../../src/formal-kimi.js';
 import {probeAdditionalProgram} from '../../src/additional-cli.js';
 import {AISettings,withAIPreferences} from '../../src/ai-settings.js';
-import {formalFixture,ended} from './formal-round-fixture.js';
+import {formalFixture,ended,assertFormalImpactRevoked} from './formal-round-fixture.js';
 import {hash} from '../../src/snapshot.js';
 import {ExtraCliSession} from '../../src/additional-cli.js';
 import {FormalReviewControls} from '../../src/formal-review-controls.js';
@@ -45,6 +45,10 @@ async function configuredFormal(t:test.TestContext,mode='complete',withLedger=fa
   const settings=await AISettings.open(config,probe);t.after(()=>settings.close());await settings.scan(scope);assert.equal((await k.calls()).length,0);const provider=settings.state(scope).catalog.find(p=>p.path===k.binary)!;assert.equal(provider.capabilities.impactReports,true);await settings.change(scope,{revision:0,role:'verifier_impact',choice:{providerId:provider.id,model:k.o.aiModel.model,effort:k.o.aiModel.effort}});const snapshot=settings.snapshot(scope);
   const prepared=await withAIPreferences(snapshot,()=>f.controls.prepare(f.entry.id,'selected-kimi'));await settings.change(scope,{revision:1,role:'verifier_impact',choice:null});return {f,k,prepared};
 }
+test('formal impact revocation after dispatch registration blocks compatibility Kimi',async t=>{
+ const {f,k,prepared}=await configuredFormal(t);
+ await assertFormalImpactRevoked(t,f,prepared.operation,'round-1/impact-0',k.trace);
+});
 for(const withLedger of [false,true])test('normal AI selection freezes Kimi and returns its full report to the SAME fact context; original ledger='+withLedger,async t=>{
   const {f,k,prepared}=await configuredFormal(t,'complete',withLedger);await f.controls.begin(f.entry.id,prepared.operation);const report=await ended(f,prepared.operation);assert.equal(report.phase,'pass',JSON.stringify(report.detail));
   const impact=report.fullStages.find((s:any)=>s.role==='verifier_impact');assert.equal(impact.proof.native.protocol,'kimi-acp/1');assert.match(impact.result.finalText,/retained full text/);const fact=report.fullStages.filter((s:any)=>s.role==='verifier_fact');assert.equal(fact.length,2);assert.equal(fact[0].proof.native.sessionId,fact[1].proof.native.sessionId);assert.equal((await k.calls()).length,1);const actual=JSON.parse((await k.calls())[0]!.input.slice((await k.calls())[0]!.input.lastIndexOf('\n')+1));assert.equal(actual.batch.findings.length,2);assert.equal(actual.initialFact,undefined);

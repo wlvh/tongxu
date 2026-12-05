@@ -1,5 +1,35 @@
 const token=location.hash.slice(1);history.replaceState(null,'',location.pathname);const view=document.getElementById('preview'),status=document.getElementById('status'),approve=document.getElementById('approve'),decline=document.getElementById('decline');let pending=false;
+const decisionStatus={processing:'确认正在处理，请回原工作台核对。',approved:'本窗口已确认，请回原工作台查看原记录。',declined:'此次未批准，原提议保留。',unresolved:'确认结果仍待核。请回原工作台核对原记录。'};
 async function call(action){const r=await fetch('/api/project-owner'+action,{method:action?'POST':'GET',headers:{Authorization:'Owner '+token,...(action?{'Content-Type':'application/json'}:{})},...(action?{body:'{}'}:{})});const j=await r.json();if(!r.ok)throw new Error(j.error);return j;}
-call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.implementationModel){const model=document.createElement('p');model.textContent='实施模型：'+p.implementationModel;view.append(model);}if(p.restartNotice){const notice=document.createElement('p');notice.textContent=p.restartNotice;view.append(notice);}for(const [title,value] of [['项目',p.project],['Issue',p.issue],['本次目标',p.goal],['原话',p.originalGoal],['完成标准',p.acceptance.join(String.fromCharCode(10))],['获准修改',p.allowedPaths.join(String.fromCharCode(10))],['验证目标',p.validation],['批准账号模式',p.identity],['本次实施／测试许可到期',new Date(p.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京时间）']]){const h=document.createElement('h3'),text=document.createElement('pre');h.textContent=title;text.textContent=value;view.append(h,text);}if(p.readableDefinition){const h=document.createElement('h3'),text=document.createElement('pre');h.textContent='验收定义的只读材料同意';text.textContent=p.readableDefinition.notice+'\nSHA-256: '+p.readableDefinition.sha256+'\n'+p.readableDefinition.script;view.append(h,text);}if(p.materialOnly){document.querySelector('h1').textContent='确认原验收定义的只读提供';approve.textContent='同意只读提供，并按原范围修正验证';}approve.disabled=decline.disabled=j.used;status.textContent=j.used?'本窗口已处理，请返回原工作台查看。':'请核对目标和实际范围。';}).catch(()=>{view.textContent='这次确认不可用或已经过期。请回原工作台重新打开，原草案仍保留。';});
-async function choose(action){if(pending)return;pending=true;approve.disabled=decline.disabled=true;status.textContent='正在记录这次明确选择…';try{const result=await call(action);status.textContent=result.alreadyApproved?'本窗口已经批准，请返回原工作台查看。':action==='/approve'?'已确认，请返回原工作台查看执行和完整结果。':'未批准实施，原草案保留。';}catch{status.textContent='这次确认未完成。请返回原工作查看具体原因；不会自动重复发送。';}}
+call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.formalScope||p.formalReception||p.formalRepair){
+  document.querySelector('h1').textContent=p.formalScope?'核对并采用正式范围':p.formalRepair?'核对正式修复与测试权限':'核对正式接收权限';
+  document.getElementById('scope-description').textContent=p.formalScope?'确认后，同序会用已登记的 GitHub 账号记录这份范围决定并读回原评论。正式审查、技术接收、发布、合入及本人验收各自沿原流程核对。':
+    p.formalRepair?'确认后，同序会记录本范围内的实施与登记测试委托。原核实修复会话取得独立工作树写入责任后才可行动。':
+    '确认后，同序会记录这项接收权限并读回原评论。派发前仍会核对候选、角色、费用和原材料。';
+  approve.textContent=p.formalScope?'采用这份准确范围':p.formalRepair?'确认正式修复与测试':'确认这项接收权限';
+  const rows=p.formalScope?[['范围版本',p.scopeVersion],['目标',p.goals],['不在范围内',p.nonGoals],['需要保留',p.preserve],['验收',p.acceptance],['限制',p.constraints]]:
+    [['授权方式',p.formalRepair?'本范围的项目文件委托':p.proposal.kind==='delegate'?'所选分支的有限委托':'一次准确动作'],
+     ['适用角色',(p.proposal.roles??[p.proposal.performerRole]).map(role=>({background:'正式审查的后台执行者',receiver:'独立技术接收者',implementer:'正式核实后的实施者'}[role]??role))],
+     ['动作',p.formalRepair?'实施与登记测试':'正式审核与独立接收'],
+     ['有效期',p.proposal.expiresAt===null?'此项 Issue 结束或本人撤销前':new Date(p.proposal.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})],
+     ['完整固定提议',JSON.stringify(p.proposal,null,2)]];
+  if(p.formalRepair)rows.push(['适用范围','本委托随已采用范围生效。当前任务分支仅用于定位，实际写入由原核实修复会话使用独立工作树执行。']);
+  for(const [label,value] of [['项目',p.project],['Issue',p.issue],['工作范围',p.scopeId],[p.formalRepair?'当前任务分支':'目标分支',p.target],...rows,
+    ['打开时读到的 Issue 正文摘要',p.issueBodySha256],['提议摘要',p.proposalSha256]]){
+    const title=document.createElement('h3'),text=document.createElement('pre');title.textContent=label;
+    text.textContent=Array.isArray(value)?value.join('\n'):value;view.append(title,text);
+  }
+  approve.disabled=decline.disabled=j.used;
+  status.textContent=decisionStatus[j.decision]??'请核对这次决定的完整范围。';
+  return;
+}if(p.issueRevision){
+  document.querySelector('h1').textContent='核对并发布 Issue 修订';
+  document.getElementById('scope-description').textContent='确认后将更新这条 GitHub Issue 并读回正文，随后仍需两家公司复核。';
+  approve.textContent='发布这份准确正文';
+  for(const [label,value] of [['项目',p.project],['Issue',p.issue],['原正文',p.previousBody],['拟发布正文',p.body]]){
+    const title=document.createElement('h3'),text=document.createElement('pre');title.textContent=label;text.textContent=value;view.append(title,text);
+  }
+  approve.disabled=decline.disabled=j.used;status.textContent=j.used?'本窗口已处理，请返回原工作台查看。':'请核对这次正文修改。';return;
+}if(p.implementationModel){const model=document.createElement('p');model.textContent='实施模型：'+p.implementationModel;view.append(model);}if(p.restartNotice){const notice=document.createElement('p');notice.textContent=p.restartNotice;view.append(notice);}for(const [title,value] of [['项目',p.project],['Issue',p.issue],['本次目标',p.goal],['原话',p.originalGoal],['完成标准',p.acceptance.join(String.fromCharCode(10))],['获准修改',p.projectDevelopment?'授权本项目的实施与测试。当前工作及授权期内从此工作台明确启动的其他 Issue 各用独立工作区。受保护文件与冻结验证定义保持只读。':p.allowedPaths.join(String.fromCharCode(10))],['验证目标',p.validation],['批准账号模式',p.identity],['本次实施／测试许可到期',new Date(p.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京时间）']]){const h=document.createElement('h3'),text=document.createElement('pre');h.textContent=title;text.textContent=value;view.append(h,text);}if(p.readableDefinition){const h=document.createElement('h3'),text=document.createElement('pre');h.textContent='验收定义的只读材料同意';text.textContent=p.readableDefinition.notice+'\nSHA-256: '+p.readableDefinition.sha256+'\n'+p.readableDefinition.script;view.append(h,text);}if(p.projectDevelopment){document.querySelector('h1').textContent='授权本项目并开始这项工作';approve.textContent='授权本项目的实施与测试';}if(p.materialOnly){document.querySelector('h1').textContent='确认原验收定义的只读提供';approve.textContent='同意只读提供，并按原范围修正验证';}approve.disabled=decline.disabled=j.used;status.textContent=j.used?'本窗口已处理，请返回原工作台查看。':'请核对目标和实际范围。';}).catch(()=>{view.textContent='这次确认不可用或已经过期。请回原工作台重新打开，原草案仍保留。';});
+async function choose(action){if(pending)return;pending=true;approve.disabled=decline.disabled=true;status.textContent='正在记录这次明确选择…';try{const result=await call(action);status.textContent=decisionStatus[result.state]??(result.alreadyApproved||result.accepted?decisionStatus.approved:decisionStatus.declined);}catch{status.textContent=decisionStatus.unresolved;}}
 approve.onclick=()=>choose('/approve');decline.onclick=()=>choose('/decline');

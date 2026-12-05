@@ -1,11 +1,21 @@
 import type test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { mkdtemp, writeFile, readFile, rm, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { hash } from '../../src/snapshot.js';
 import { prepareRepairFixture, type RepairConfig } from '../../src/repair.js';
 
-export async function fixture(t: test.TestContext, mode = '', cleanup = true) {
+export function revokeInOtherProcess(operation: string) {
+  const cli = fileURLToPath(new URL('../../src/repair-cli.js', import.meta.url));
+  const reply = execFileSync(process.execPath, [cli, 'revoke', '--output', operation,
+    '--source', 'fixture: separate process revoked before input'], {encoding:'utf8',timeout:10000});
+  assert.deepEqual(JSON.parse(reply), {status:'revoked'});
+}
+
+export async function fixture(t: test.TestContext, mode = '', cleanup = true, timeoutMs = 3000) {
   const root = await mkdtemp(join(await realpath(tmpdir()), 'tongxu-controlled-fixture-')); if (cleanup) t.after(() => rm(root, { recursive: true, force: true }));
   const trace = join(root, 'trace.ndjson'); await writeFile(trace, '');
   const code = `#!${process.execPath}
@@ -32,7 +42,7 @@ emit({id:m.id,result});});}
 `;
   const codex = join(root, 'codex-fixture.mjs'), claude = join(root, 'claude-fixture.mjs'); let actualCode = mode.startsWith('project') ? code.replaceAll("'clamp.mjs'", "'src/normalize.mjs'").replace("export function clamp(value,low,high){return Math.min(high,Math.max(low,value));}", "export function normalizeLabel(value){return value.trim() || \"Untitled\";}") : code; if(mode==='project-rounds')actualCode=actualCode.replace("text:'// repaired by synthetic agent fixture\\n","text:'// repaired '+context.candidate.H+'\\n"); await writeFile(codex, actualCode, { mode: 0o700 }); await writeFile(claude, actualCode, { mode: 0o700 });
   const prompt = join(root, 'role.txt'), billing = join(root, 'billing.txt'); await writeFile(prompt, 'Explicit synthetic role test.'); await writeFile(billing, 'Synthetic subscription evidence; no vendor or model is invoked.');
-  const config: RepairConfig = { codexExecutable: codex, claudeExecutable: claude, nodeExecutable: process.execPath, disabledMcpServers: [], allowedInstructionSources: [], prompts: { fact: prompt, impact: prompt, reviewer: prompt }, billing: { mode: 'existing_subscription_only', evidence: billing, evidenceSha256: hash(await readFile(billing)), observedAt: new Date().toISOString(), usageCreditsEnabled: false }, scopeSource: 'fixture:explicit-controlled-repair-authorization', timeoutMs: 3000, executionKind: 'fixture' };
+  const config: RepairConfig = { codexExecutable: codex, claudeExecutable: claude, nodeExecutable: process.execPath, disabledMcpServers: [], allowedInstructionSources: [], prompts: { fact: prompt, impact: prompt, reviewer: prompt }, billing: { mode: 'existing_subscription_only', evidence: billing, evidenceSha256: hash(await readFile(billing)), observedAt: new Date().toISOString(), usageCreditsEnabled: false }, scopeSource: 'fixture:explicit-controlled-repair-authorization', timeoutMs, executionKind: 'fixture' };
   const configPath = join(root, 'config.json'); await writeFile(configPath, JSON.stringify(config));
   const prepared = await prepareRepairFixture(configPath, join(root, 'managed'));
   const plan = JSON.parse(await readFile(prepared.plan, 'utf8'));

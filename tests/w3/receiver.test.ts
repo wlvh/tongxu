@@ -10,7 +10,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { Snapshot, hash } from '../../src/snapshot.js';
 import { QueueStore } from '../../src/queue-store.js';
 import { readPacket } from '../../src/queue-evidence.js';
-import { runReception, reconcileReception, supplementReception, type ReceiverPlan } from '../../src/receiver.js';
+import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
+import { freezeReceiverWorkflow,runReception, reconcileReception, supplementReception, type ReceiverPlan } from '../../src/receiver.js';
 import { canonical } from '../../src/comparison.js';
 
 import { setup, waitPhase } from './receiver-fixture.js';
@@ -21,6 +22,20 @@ test('one entry sends fixed queued materials to a separate fixture process and r
   assert.equal(await f.count(), 1); assert.equal(f.q.status().operations.length, 1); assert.equal(f.q.status().claims.length, 0);
   const packet = JSON.parse(await readFile(join(result.receiver.directory, 'binding-input.json'), 'utf8')); assert.equal(packet.binding.operation, result.operation); assert.ok(packet.data.sources[0].text.includes('explicit test fixture'));
   const before = await readFile(join(result.receiver.directory, 'claude/stdout.ndjson')); const again = await runReception(f.path); assert.equal(again.operation, result.operation); assert.equal(again.duplicate, true); assert.equal(await f.count(), 1); assert.deepEqual(await readFile(join(result.receiver.directory, 'claude/stdout.ndjson')), before);
+});
+test('new coding reception sends its pinned acceptance source and reuses the original judgment',async t=>{
+ const f=await setup(t),source=await readCodingWorkflowSource(),expected=source.prompt('integration_acceptance');
+ const packet=f.q.status().items.find((i:any)=>i.id===f.item)!.currentPacket;
+ const plan=await freezeReceiverWorkflow({...f.plan,workflowRevision:expected.revision},f.q,packet);
+ assert.deepEqual(plan.workflowPrompt,expected);
+ await writeFile(f.path,canonical(plan));
+ const result=await runReception(f.path),fixed=f.q.receiverState(result.operation);
+ assert.equal(fixed.system.toString(),expected.system);
+ assert.deepEqual(JSON.parse(fixed.promptAssembly!.toString()),expected);
+ assert.equal(JSON.parse(fixed.input.toString()).binding.systemSha256,hash(expected.system));
+ const count=await f.count();assert.equal(count,1);
+ const cold=await runReception(f.path);assert.equal(cold.operation,result.operation);assert.equal(await f.count(),count);
+ await assert.rejects(freezeReceiverWorkflow({...plan,workflowPrompt:{...expected,system:'different'}},f.q,packet),/workflow_prompt_changed/);
 });
 test('existing shadow stores require explicit format enablement and cannot change format during an active operation', async t => {
   const f = await setup(t, 'no-enable'); await assert.rejects(runReception(f.path), /receiver_mode_not_enabled/); assert.equal(f.q.status().operations.length, 0);

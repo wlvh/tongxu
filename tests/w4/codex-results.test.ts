@@ -38,6 +38,18 @@ test('two explicitly registered ordered turns preserve exact top-level final tex
   for (const source of ['cli', 'vscode', 'exec', 'appServer']) { const f = frames(); f[0].params.thread.source = source; assert.equal(parseCodexResult(encode(f), binding()).status, 'final_observed'); }
 });
 
+test('a resume reply establishes the root only for the one bound correction stream',()=>{
+ const b:ResultBinding={...single(),protocol:'codex-app-server/thread-turn-v1',runtimeVersion:version,
+  role:'implementer',candidate:{kind:'local-git',repository:'local/project-repair',pr:null,H:'a'.repeat(40),B:'b'.repeat(40),target:'project-base'},
+  nativeResumeReplyId:9};
+ const thread={...rootFrame().params.thread,ephemeral:false},ack={id:9,result:{thread}};
+ const completed=turnFrames('turn-one');
+ assert.equal(parseCodexResult(encode([ack,...completed]),b).status,'final_observed');
+ for(const prior of [[],[...completed,ack],[{...ack,id:11},...completed],
+   [{...ack,result:{thread:{...thread,cwd:'/other-checkout'}}},...completed],[ack,ack,...completed]])
+  assert.equal(parseCodexResult(encode(prior),b).handoffReady,false);
+});
+
 test('child-thread PASS, commentary, null/absent phase and RPC replies cannot become final', () => {
   for (const phase of ['commentary', 'partial_answer', null, undefined, 'unknown']) {
     const f = singleFrames(); f[2].params.item.phase = phase; f[3].params.turn.items[0].phase = phase;

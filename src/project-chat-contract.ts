@@ -8,6 +8,12 @@ export function validateProjectChatConfig(p:unknown):asserts p is ProjectChatCon
   if(!exactKeys(c,['root','codexExecutable','disabledMcpServers','allowedInstructionSources','timeoutMs','billing','executionKind'])||!path(c.root)||!path(c.codexExecutable)||c.billing!=='existing_subscription_only'||!['native_capture','fixture'].includes(c.executionKind)||!Number.isSafeInteger(c.timeoutMs)||c.timeoutMs<1000||c.timeoutMs>600000||!Array.isArray(c.disabledMcpServers)||c.disabledMcpServers.length>32||c.disabledMcpServers.some(x=>typeof x!=='string'||!/^[-\w]+$/.test(x))||!Array.isArray(c.allowedInstructionSources)||c.allowedInstructionSources.length>8||c.allowedInstructionSources.some(x=>!exactKeys(x,['path','sha256'])||!path(x.path)||!isAuthorityDigest(x.sha256)))throw new Error('project_chat_configuration_invalid');
 }
 export const chatId=(s:unknown):s is string=>typeof s==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s);
+export const legacySupplementMemberId=(s:unknown):s is string=>typeof s==='string'&&/^[0-9a-f]{32}$/.test(s);
+export function compiledSupplementId(id:string){
+  if(!id.startsWith('supplement-'))return false;
+  const receipt=id.slice('supplement-'.length);
+  return chatId(receipt)||legacySupplementMemberId(receipt);
+}
 export type ProjectWorkTarget={source:string;issueNumber:number};
 export type ProjectWorkOrigin={kind:'project_secretary_work_request';conversationId:string;requestId:string;text:string};
 export function projectWorkTarget(value:unknown):value is ProjectWorkTarget{const p=value as ProjectWorkTarget;return !!p&&exactKeys(p,['source','issueNumber'])&&typeof p.source==='string'&&/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(p.source)&&Number.isSafeInteger(p.issueNumber)&&p.issueNumber>0;}

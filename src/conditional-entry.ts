@@ -14,7 +14,7 @@ import {runCoordinationEarlyReceiver} from './coordination-early-receiver.js';
 import {runIntegration} from './integration.js';
 import {parseIntegrationRequest,type IntegrationRequest} from './integration-contract.js';
 import {parsePlan} from './verification.js';
-import {parseReceiverPlan,runReception,type ReceiverPlan} from './receiver.js';
+import {freezeReceiverWorkflow,parseReceiverPlan,runReception,type ReceiverPlan} from './receiver.js';
 import {scopeBodyHash,type ActionRequest} from './authority-contract.js';
 import {readOwnerSource} from './authority-source.js';
 import {collectConditionalCandidate,reportConditionalCollection,type ConditionalCollection,type ConditionalMemberCollection} from './conditional-entry-source.js';
@@ -310,7 +310,7 @@ export class ConditionalDeliveryEntry{
    const begin=q.begin(candidate.reference.item,'conditional-entry-receiver:'+this.plan.id);if(begin.blocked)throw new Error('conditional_entry_receiver_original_operation_waiting');operation=begin.operation;q.evaluate(operation);
    const e=q.receiverEvidence(operation),template=parseReceiverPlan(await reference(this.plan.integration.receiverTemplate)),context=Buffer.from(canonical({kind:'tongxu-normal-entry-reception-context',entryId:this.plan.id,coordination:id,relation:reception.value,semanticSha256:reception.semanticSha256,validation:validation!.reference.id,ownCandidate:observed.manifest.candidate,adviceIsNotFinalAcceptance:true}));
    if(context.length>512*1024)throw new Error('conditional_entry_receiver_context_limit');const contextPath=join(root,'reception-context-'+hash(context)+'.json');await fixed(contextPath,context);
-   receiver={...template,store:this.plan.store,item:candidate.reference.item,objects:join(q.integrations().state(integration!.reference.id).directory,'candidate.git'),material:[...template.material,{path:contextPath,sha256:hash(context)}]};parseReceiverPlan(Buffer.from(canonical(receiver)));
+   receiver=await freezeReceiverWorkflow({...template,store:this.plan.store,item:candidate.reference.item,objects:join(q.integrations().state(integration!.reference.id).directory,'candidate.git'),material:[...template.material,{path:contextPath,sha256:hash(context)}]},q,e.packet);parseReceiverPlan(Buffer.from(canonical(receiver)));
    const auth=this.plan.integration.receiverAuthorization,owner=await QueueStore.observeOrganization(this.plan.store,plan.name,plan.tasks.map(t=>t.item));
    if(owner.ownerSourceConfigured){
     if(!auth)throw new Error('conditional_entry_receiver_authority_required');const a=q.authority(),decision=a.inspectRecordedDecision(auth.authorization);if(decision.proposal.kind!=='delegate'||decision.proposal.adoption!==auth.adoption)throw new Error('conditional_entry_existing_receiver_delegation_required');
