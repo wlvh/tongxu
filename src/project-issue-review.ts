@@ -762,7 +762,48 @@ async function endedInitialAndPrimaryExchange(request:ReviewRequest,resume:Ended
   }catch{return null;}
 }
 type PeerExchangeContinuation=NonNullable<Awaited<ReturnType<typeof endedInitialAndPrimaryExchange>>>;
-async function peerExchangeAttempt(original:PeerExchangeContinuation,request:ReviewRequest){
+async function proveUnsentPeerReattachment(directory:string,request:ReviewRequest,resume:EndedDeclinedPeerReview,
+    attempt:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>){
+  const primary=join(directory,'correctness'),peer=join(directory,'minimality');
+  const files=issueReviewOriginalFiles(directory,request,[
+    'previous.json','review-controller.json','review-controller-ended.json','review-diagnostic.json',
+    'correctness-launch-intent.json','minimality-launch-intent.json','correctness/implementation-resume.json',
+    'correctness/native-boundary-failure.json','correctness/turn-1-intent.json','correctness/turn-1-final.json'
+  ]);
+  attempt.assertReturnedEnded();
+  const [observedPrimary,observedPeer]=await Promise.all([
+    checkCapture(primary).then(async()=>{
+      const sent=rows(await read(primary,'stdin.ndjson')),received=rows(await read(primary,'stdout.ndjson'));
+      const start=sent.filter(row=>row.method==='thread/resume');
+      const reply=received.filter(row=>!row.method&&row.id===start[0]?.id);
+      const binding=JSON.parse((await read(primary,'binding.json')).toString());
+      const original=JSON.parse((await read(join(resume.root,'correctness'),'binding.json')).toString());
+      const workspace=await requireNativeReviewCheckout(resume.root,request,'correctness');
+      const allowed=['initialize','initialized','account/read','config/read','account/rateLimits/read','model/list','thread/read','thread/resume'];
+      return start.length===1&&reply.length===1&&!reply[0].error&&sent.every(row=>allowed.includes(row.method))&&
+        !received.some(row=>/^(?:turn|item)\//.test(row.method??'')||row.method&&Object.hasOwn(row,'id'))&&
+        canonical(start[0].params)===canonical({threadId:original.threadId,cwd:workspace,excludeTurns:true})&&
+        reply[0].result?.thread?.id===original.threadId&&reply[0].result?.thread?.sessionId===resume.correctnessSession&&
+        binding.threadId===original.threadId&&binding.sessionId===resume.correctnessSession&&binding.workspace===workspace&&
+        binding.run===resume.root&&binding.inputManifestSha256===hash(attempt.request)&&binding.role==='reviewer'&&
+        canonical(binding.candidate)===canonical(subject(request.material))&&canonical(binding.turnIds)==='[]'&&
+        files.every(([name,digest])=>digest===null||!['correctness/inputs.json','correctness/completed.json',
+          'correctness/turn-1-intent.json','correctness/turn-1-final.json','correctness/native-boundary-failure.json'].includes(name));
+    }),
+    peerCapture(peer,request,0,false,false,resume).then(async result=>{
+      const sent=rows(await read(peer,'stdin.ndjson')),received=rows(await read(peer,'stdout.ndjson'));
+      const allowed=['initialize','session/resume','session/set_config_option','session/close'];
+      return !result.turns.length&&result.sessionId===resume.peerSession&&sent.every(row=>allowed.includes(row.method))&&
+        !received.some(row=>row.method&&Object.hasOwn(row,'id')||
+          ['user_message_chunk','agent_message_chunk','agent_thought_chunk','tool_call','tool_call_update'].includes(row.params?.update?.sessionUpdate));
+    })
+  ]);
+  if(!observedPrimary||!observedPeer)throw new Error('project_issue_review_original_unknown');
+  const assertCurrent=()=>{attempt.assertReturnedEnded();assertReviewCaptureFiles(directory,files);};
+  assertCurrent();
+  return {sha256:hash(canonical(files)),assertCurrent};
+}
+async function linkedReviewResumeAttempt<T extends EndedDeclinedPeerReview>(original:T,request:ReviewRequest){
   const base=originalReviewResume(original.root,original.reason);
   let resume=original;
   for(let number=1;;number++){
@@ -776,7 +817,9 @@ async function peerExchangeAttempt(original:PeerExchangeContinuation,request:Rev
          (await read(directory,'previous.json')).toString()!==resumeLink(resume)||
          canonical(ended)!==canonical({requestSha256:hash(attempt.request),reason:'github_connection_unavailable'}))
         return {directory,resume,recorded:true};
-      const proof=attempt.proveUnstarted(),previous=resume;
+      const proof=original.reason==='peer_interrupted'?await proveUnsentPeerReattachment(directory,request,resume,attempt):
+        attempt.proveUnstarted();
+      const previous=resume;
       const assertCurrent=()=>{previous.assertCurrent();proof.assertCurrent();assertReviewCaptureFiles(directory,originals);};
       assertCurrent();
       resume={...previous,sha256:hash(canonical([previous.sha256,proof.sha256,originals])),assertCurrent};
@@ -886,7 +929,9 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
         const directory=originalReviewResume(originalPeer.root,originalPeer.reason);
         if(!await exists(directory))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_interrupted_readback_available'};
         const resume=await verifyInterruptedPeerReadback(request,originalPeer);
-        return await readReviewAttempt(directory,material,bindApproval,expectedKind,includeReworkFindings,resume)??result;
+        const attempt=await linkedReviewResumeAttempt(resume,request);
+        if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_interrupted_readback_available'};
+        return await readReviewAttempt(attempt.directory,material,bindApproval,expectedKind,includeReworkFindings,attempt.resume)??result;
       }
     }
     if(result.reason==='external_cli_final_missing'){
@@ -904,7 +949,7 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
             if(next?.state==='pending_or_unknown'&&next.reason==='invalid_result_binding'){
               const exchange=await endedInitialAndPrimaryExchange(request,readResume);
               if(exchange){
-                const attempt=await peerExchangeAttempt(exchange,request);
+                const attempt=await linkedReviewResumeAttempt(exchange,request);
                 if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_exchange_available'};
                 return await readContinuedPeerExchange(attempt.directory,request,attempt.resume,bindApproval,includeReworkFindings)
                   .catch(()=>pendingReviewDiagnostic(attempt.directory,material.issue.bodySha256));
@@ -1133,7 +1178,9 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
             await verify();admit();
             resume=await verifyInterruptedPeerReadback(request,originalPeer,true);
           }
-          let directory=originalReviewResume(resume.root,resume.reason);
+          const interrupted=resume.reason==='peer_interrupted'?await linkedReviewResumeAttempt(resume,request):undefined;
+          if(interrupted)resume=interrupted.resume;
+          let directory=interrupted?.directory??originalReviewResume(resume.root,resume.reason);
           if(await exists(directory)){
             if((await readReviewAttempt(directory,material,undefined,undefined,false,resume))?.state==='returned')return;
             const format=resume.reason==='peer_unsent'?await endedMalformedPeerInitial(request,resume):null;
@@ -1168,7 +1215,7 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
             if(partial?.reason==='invalid_result_binding'){
               const exchange=await endedInitialAndPrimaryExchange(request,resume);
               if(exchange){
-                const attempt=await peerExchangeAttempt(exchange,request);
+                const attempt=await linkedReviewResumeAttempt(exchange,request);
                 if(attempt.recorded){
                   const continued=await readContinuedPeerExchange(attempt.directory,request,attempt.resume);
                   if(continued.state==='refused')throw new Error('project_issue_review_original_unknown');
