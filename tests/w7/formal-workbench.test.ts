@@ -1431,8 +1431,10 @@ for(const effect of ['write','test start'])test('work-associated formal repair f
  }finally{await controls.drain();}
 });
 
-for(const scenario of ['short-3','short-7','attached-primary','attached-batched','native-fits','native-overflow','acp-fits','acp-overflow']){
- const batched=scenario==='attached-batched',attached=batched||scenario==='attached-primary';
+for(const scenario of ['short-3','short-7','attached-primary','attached-batched','attached-batched-open-coverage',
+ 'attached-batched-verified-coverage','native-fits','native-overflow','acp-fits','acp-overflow']){
+ const coverage=scenario.endsWith('-coverage'),verifiedCoverage=scenario==='attached-batched-verified-coverage';
+ const batched=scenario.startsWith('attached-batched'),attached=batched||scenario==='attached-primary';
  const acp=scenario.startsWith('acp'),long=!scenario.startsWith('short')&&!attached,over=scenario.endsWith('overflow');
  const requestedFiles=scenario==='short-7'||over?7:scenario==='native-fits'?1:3;
  test('formal controller keeps bounded complete originals '+scenario,async t=>{
@@ -1459,13 +1461,16 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
    const register=FormalReviews.prototype.register;
    t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
      const {materialView:_,...project}=args[2].project;
-     args[2]={...args[2],nativePrimaryWorkspace:{},nativePrimaryLocalEvidence:batched?'batched':true,project:{...project,nativeWorkingTree:true,
+     args[2]={...args[2],nativePrimaryWorkspace:{},nativePrimaryLocalEvidence:batched?'batched':true,
+       ...(coverage?{verifyReviewCoverage:true}:{}),project:{...project,nativeWorkingTree:true,
        allowedPaths:['added-0.jsonl'],materialPaths:['AGENTS.md','SOP.md','added-0.jsonl'],protectedPaths:['AGENTS.md','SOP.md']}};
      return register.apply(this,args);
    });
  }
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
- const requests='(context.phase==="independent-initial"?'+JSON.stringify(paths.slice(0,requestedFiles).map(path=>'source:'+path))+':[])';
+ const earlierGap='Expected behavior on an ordinary workbench reopen has no evidence.';
+ const requests='(context.phase==="independent-initial"?'+JSON.stringify(paths.slice(0,requestedFiles).map(path=>'source:'+path))+
+   (coverage?':context.phase==="fixed-review-material"&&turn===2?'+JSON.stringify([earlierGap]):'')+':[])';
  if(acp){
    const code=await readFile(peer.binary,'utf8');
    const peerRequests=requests.replace('context.phase','envelope.phase');
@@ -1484,6 +1489,11 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
      .replace("coverageGaps:incomplete?['Fixture missing caller evidence']:[]","coverageGaps:"+requests);
    if(attached)code=code.replace('context.candidate??=context.material.candidate;',
      'context=context.taskAndEvidence??context;if(context.originalInput){context=JSON.parse(fs.readFileSync(context.originalInput.path,"utf8"));}context.candidate??=context.material.candidate;');
+   if(verifiedCoverage){
+     code=code.replace("decision,report:'Fixture code/test evidence'","decision:'refuted',report:'Fixture code/test evidence'");
+     await writeFile(peer.binary,(await readFile(peer.binary,'utf8'))
+       .replace("decision:'confirmed',report:'Fixture confirms the finding'","decision:'refuted',report:'Fixture verifies the missing evidence'"));
+   }
    await writeFile(f.n.config.codexExecutable,long?code.replace('const finish=(report)=>{',`const finish=(report)=>{
      if(turn===${over?20:12}){
        report={...report,report:'r'.repeat(110000),findings:Array.from({length:4},(_,i)=>({
@@ -1507,7 +1517,7 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
  await controls.begin(f.entry.id,operation);
  await waitFor(async()=>!(await controls.report(f.entry.id,operation)).controllerActive,150);
  const report=await controls.report(f.entry.id,operation),overflow=scenario==='short-7'||over;
- assert.equal(report.phase,overflow?'needs_evidence':'pass',JSON.stringify(report.detail));
+ assert.equal(report.phase,overflow||coverage&&!verifiedCoverage?'needs_evidence':'pass',JSON.stringify(report.detail));
  const {directory}=f.q.formalReviews().state(operation).request;
  const a=join(directory,'round-1-correctness-initial','stdin.ndjson');
  const b=join(directory,'round-1-impact-initial','stdin.ndjson');
@@ -1577,8 +1587,18 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
    }
  }else{
    assert.ok(sent.every(stage=>stage.returned));
-   assert.ok(report.result.originalClosure.openai.files['stdin.ndjson']);
-   assert.ok(report.result.originalClosure.moonshot.files['stdin.ndjson']);
+   if(coverage){
+     const verification=inputs[0]!.find(input=>Array.isArray(input.batch?.findings));
+     assert.deepEqual(verification.batch.findings.map((finding:{id:string;description:string})=>[finding.id,finding.description]),
+       [['coverage:'+hash(earlierGap),earlierGap]]);
+     assert.equal(report.result.synthesis.assessments[0].decision,verifiedCoverage?'refuted':'confirmed');
+     assert.ok(!sent.some(stage=>stage.key.endsWith('/fix')));
+     if(!verifiedCoverage)assert.equal(report.result.reason,'formal_dual_coverage_unresolved');
+   }
+   if(!coverage||verifiedCoverage){
+     assert.ok(report.result.originalClosure.openai.files['stdin.ndjson']);
+     assert.ok(report.result.originalClosure.moonshot.files['stdin.ndjson']);
+   }
    if(overflow){
      assert.equal(report.result.reason,'formal_review_capture_budget');
      const unsent=stages.find(stage=>stage.key===report.result.unsentStage);
@@ -1591,8 +1611,10 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
    }else{
      for(const path of paths.slice(0,requestedFiles))
        assert.equal(pages.filter(page=>page.path===path).map(page=>page.text).join(''),contents);
-     assert.equal(inputs[0]!.at(-1).phase,'initial-report-exchange');
-     assert.equal(inputs[1]!.at(-1).phase,'initial-report-exchange');
+     if(!coverage){
+       assert.equal(inputs[0]!.at(-1).phase,'initial-report-exchange');
+       assert.equal(inputs[1]!.at(-1).phase,'initial-report-exchange');
+     }
      if(batched){
        for(const [lane,other] of [[0,'impact'],[1,'correctness']] as const){
          const originals=sent.filter(stage=>stage.key.startsWith('round-1/'+other+'-material-')||
@@ -1601,7 +1623,7 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
              return other==='impact'?returned.result.report:returned.result;
            });
          assert.ok(originals.length>1);
-         assert.deepEqual(inputs[lane]!.at(-1).context.reports,originals);
+         assert.deepEqual(inputs[lane]!.find(input=>input.phase==='initial-report-exchange').context.reports,originals);
        }
      }
    }

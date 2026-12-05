@@ -1103,9 +1103,9 @@ export class FormalReviewControls{
    const agy=aiSelections?.verifier_impact?.tool==='agy';
    const effectiveSystems=(peerMode||agy)&&workflowReview?{correctness:formalSeatPrompt(workflowReview.correctness.system,peerMode,agy),
      peer:formalSeatPrompt(workflowReview.impact.system,peerMode,agy)}:undefined;
-   const nativePrimary:Pick<FormalFrozenRequest,'nativePrimaryWorkspace'|'nativePrimaryLocalEvidence'>=workflowReview&&config.executionKind!=='fixture'?
+   const nativePrimary:Pick<FormalFrozenRequest,'nativePrimaryWorkspace'|'nativePrimaryLocalEvidence'|'verifyReviewCoverage'>=workflowReview&&config.executionKind!=='fixture'?
      {nativePrimaryWorkspace:restriction&&restriction!=='inherit'?{restriction}:{},
-       ...(material.reviewPages?{nativePrimaryLocalEvidence:'batched' as const}:{})}:{};
+       ...(material.reviewPages?{nativePrimaryLocalEvidence:'batched' as const,verifyReviewCoverage:true as const}:{})}:{};
    const authorization={...entry.authorization};
    for(const action of ['receive','implement','test'] as const){
      const original=scopeAuthority.requests.find(r=>r.proposalSha256===authorization[action]&&r.applied);

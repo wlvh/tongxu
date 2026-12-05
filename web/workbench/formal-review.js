@@ -23,6 +23,7 @@ const formalTestReasons={
   formal_peer_session_not_distinct:'两个审核席位的原会话身份冲突，本轮暂停。',
   formal_dual_blocking_findings_unresolved:'原始审查的阻断问题缺少两席逐项反证。原结论已保留，当前不能用于交付。',
   formal_dual_blocking_findings_limit:'待处理的问题超过一次核实可保留的数量。原阶段已保留，当前审核待补证。',
+  formal_dual_coverage_unresolved:'两席核实确认仍有缺失证据，正式审核待补证。',
   formal_project_work_test_source_unverified:'尚无法从当前已采用的工作回执核对登记测试。',
   formal_project_work_test_plan_changed:'项目工作登记的测试方案缺失或已经变化。',
   formal_independent_test_plan_changed:'正式目录登记的独立测试方案缺失或已经变化。',

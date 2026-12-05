@@ -385,6 +385,9 @@ export class FormalReviews{
     if(request.nativePrimaryLocalEvidence!==undefined&&(![true,'batched'].includes(request.nativePrimaryLocalEvidence)||
        !request.nativePrimaryWorkspace||!request.material?.reviewPages))
       throw new Error('formal_primary_native_workspace_required');
+    if(request.verifyReviewCoverage!==undefined&&
+       (request.verifyReviewCoverage!==true||request.nativePrimaryLocalEvidence!=='batched'))
+      throw new Error('formal_request_invalid');
     if(request.peerMode||agy){
       if(request.peerMode)formalPeerSummary(request);
       const systems=request.effectiveSystems;
@@ -854,7 +857,7 @@ export class FormalReviews{
           return validateFormalReview(seat==='impact'?s.returned.result.report:s.returned.result,s.stage.candidate.H,s.stage.materialSha256);
         });
       };
-      const batch=dualFormalBatch(f.request.candidate,reports('correctness'),reports('impact'));
+      const batch=dualFormalBatch(f.request.candidate,reports('correctness'),reports('impact'),f.request.verifyReviewCoverage===true);
       if(!batch)return result.reviewKey===prefix+'correctness-exchange'&&result.peerReviewKey===prefix+'impact-exchange';
       const rounds=result.exchangeRounds;
       if(result.reviewKey!==prefix+'correctness-final'||result.peerReviewKey!==prefix+'impact-final'||

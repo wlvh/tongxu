@@ -18,7 +18,7 @@ import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerClosureKey,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
-import {parseFormalReportText as jsonReport,dualFormalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {parseFormalReportText as jsonReport,dualFormalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
@@ -503,11 +503,15 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     // Requests raised for the first time at exchange are evidence gaps. They
     // cannot disappear through the verification/refutation stages.
     if(material.reviewPages&&reviews.some(r=>r.coverageGaps.some(isReviewPageRequest)))return await finish('needs_evidence',verdicts);
-    const batch=dualFormalBatch(source,correctnessReports,impactReports);
+    const batch=dualFormalBatch(source,correctnessReports,impactReports,host.request.verifyReviewCoverage===true);
     if(!batch)return await finish(reviews.every(r=>r.verdict==='PASS')?'pass':'needs_evidence',verdicts);
     if(batch.findings.length>formalVerificationFindingLimit)return await finish('needs_evidence',{...verdicts,reason:'formal_dual_blocking_findings_limit'});
+    const hasCoverageFindings=batch.findings.some(f=>isFormalCoverageFinding(f.id));
     const evidence=(prompt:CodingWorkflowPrompt,other:unknown)=>jsonInput({
       instructions:formalSeatPrompt(prompt.system,peerMode,agy),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},
+      ...(hasCoverageFindings?{
+        coverageInstructions:'For a coverage finding, refuted means the earlier evidence gap has been closed. Cite the exact candidate-bound evidence that closes it. Confirm an unresolved gap or return needs_evidence if you cannot establish the outcome.'
+      }:{}),
       material,batch,other,responseShape:formalVerificationSchema
     });
     const verification=(value:unknown)=>validateFormalVerification(value,batch);
@@ -523,6 +527,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     }
     const batchResult={...verdicts,batchSha256:batch.sha256,exchangeRounds:rounds,synthesis:fact};
     if(formalDisagreements(fact,assessed).length||fact.assessments.some(a=>a.decision==='needs_evidence'))return await finish('needs_evidence',batchResult);
+    if(fact.assessments.some(a=>isFormalCoverageFinding(a.id)&&a.decision==='confirmed'))
+      return await finish('needs_evidence',{...batchResult,reason:'formal_dual_coverage_unresolved'});
     if(fact.assessments.every(a=>a.decision==='refuted')){
       const context={refutedBatch:batch,fact,assessed};
       const confirmed=await capturePrompt('correctness-final',reviewFor('conclude-unchanged-candidate',context),formalReviewSchema);

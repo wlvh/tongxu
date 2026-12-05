@@ -8,6 +8,8 @@ export type FormalFinding={id:string;priority:0|1|2;description:string;evidence:
 export type FormalReview={candidateH:string;reviewedInputSha256:string;verdict:'PASS'|'REWORK_REQUIRED'|'OWNER_DECISION_REQUIRED';report:string;findings:FormalFinding[];coverageGaps:string[];ownerQuestions:string[]};
 export type BatchAssessment={id:string;decision:'confirmed'|'refuted'|'needs_evidence';report:string;evidence:string[]};
 export type FormalVerification={candidateH:string;batchSha256:string;report:string;assessments:BatchAssessment[]};
+export const isReviewPageRequest=(gap:string)=>gap.startsWith('material:')||gap.startsWith('source:');
+export const isFormalCoverageFinding=(id:string)=>id.startsWith('coverage:');
 const text=(v:unknown,max=128000):v is string=>typeof v==='string'&&!!v.trim()&&v.length<=max&&!v.includes('\0');
 const strings=(v:unknown,max:number):v is string[]=>Array.isArray(v)&&v.length<=max&&v.every(s=>text(s,16000));
 export const formalMaterialPageTurns=48;
@@ -70,9 +72,19 @@ export function reviewBlockers(reports:readonly FormalReview[]):FormalFinding[]{
     return {...finding,id};
   });
 }
-export function dualFormalBatch(candidate:FormalCandidate,correctness:FormalReview[],impact:FormalReview[]){
+export function dualFormalBatch(candidate:FormalCandidate,correctness:FormalReview[],impact:FormalReview[],verifyCoverage=false){
   const findings=[...reviewBlockers(correctness).map(f=>({...f,id:'correctness:'+f.id})),
     ...reviewBlockers(impact).map(f=>({...f,id:'impact:'+f.id}))];
+  if(verifyCoverage){
+    const gaps=new Map<string,FormalFinding>();
+    for(const [seat,reports] of [['correctness',correctness],['impact',impact]] as const)
+      for(const report of reports)for(const gap of report.coverageGaps){
+        if(isReviewPageRequest(gap.replace(/^withdraw:/,''))||gaps.has(gap))continue;
+        gaps.set(gap,{id:'coverage:'+hash(gap),priority:1,description:gap,
+          evidence:[seat+' review '+hash(canonical(report))]});
+      }
+    findings.push(...gaps.values());
+  }
   return findings.length?formalBatch(candidate,{...correctness.at(-1)!,verdict:'REWORK_REQUIRED',findings,ownerQuestions:[]}):null;
 }
 export function validateFormalVerification(value:unknown,batch:ReturnType<typeof formalBatch>):FormalVerification{

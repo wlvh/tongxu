@@ -6,7 +6,8 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {safeRelativePath} from './authority-contract.js';
 import {projectWorkspaceFileLimit,projectWorkspaceTreeLimit,safeEnv} from './repair-workspace.js';
-import {formalMaterialPageTurns,validateFormalCandidate,type FormalCandidate} from './formal-review-contract.js';
+import {formalMaterialPageTurns,isReviewPageRequest,validateFormalCandidate,type FormalCandidate} from './formal-review-contract.js';
+export {isReviewPageRequest} from './formal-review-contract.js';
 const exec=promisify(execFile);
 type File={path:string;revision:'base'|'head';object:string;mode:string;sha256:string;bytes:number;text:string};
 export type FormalMaterialRequest={objects:string;candidate:FormalCandidate;issue:{number:number;body:string;url:string};adoptedScope:unknown;requiredPaths:string[];contextPaths:string[];sourceEvidence?:unknown;originalBase?:string};
@@ -39,7 +40,6 @@ export function reviewPageProtocol(pages?:ReviewPages,queueVersion?:ReviewPageQu
   const queue=queueVersion?' Request pages during independent review. The host keeps each requested range through its remaining offsets. To explicitly withdraw a source, return withdraw:material:f<index> or withdraw:source:<path> in coverageGaps. To withdraw an optional diff request, use withdraw:material:d<index>. Omission does not withdraw a request.': '';
   return {reviewEvidenceAccess:pageProtocol+queue+(nativeBatches?' Mandatory diff pages can arrive together in one fixed local attachment. Use the assigned Git checkout and read the relevant portions of that attachment in the same turn. Return one report for the batch.':'')};
 }
-export const isReviewPageRequest=(gap:string)=>gap.startsWith('material:')||gap.startsWith('source:');
 export class FormalMaterialPageBudgetExceeded extends Error {
   constructor(){super('formal_material_page_budget');}
 }
