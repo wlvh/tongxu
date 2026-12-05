@@ -169,6 +169,7 @@ export class ExtraCliSession{
   private agyPermissions=new Map<string,NonNullable<ReturnType<typeof agyCommandPermission>>&{offeredAt:number}>();
   private agyPermissionIds=new Set<string>();
   private agyPromptActive=false;
+  private closing:Promise<void>|undefined;
   private removeEndedAgyPermissions(){
     if(!this.agyPermissions.size)return;
     for(const [key,request] of this.agyPermissions){
@@ -370,7 +371,8 @@ export class ExtraCliSession{
     if(this.choice&&(profile.modelAlias!==this.choice.model||this.choice.effort!==null&&profile.thinkingEffort!==this.choice.effort))throw Error('ai_selected_model_not_applied');
     return true;
   }
-  async close(){
+  close(){return this.closing??=this.closeOnce();}
+  private async closeOnce(){
     if(this.rpc){
       try{if(this.session?.sessionId&&this.initial?.agentCapabilities?.sessionCapabilities?.close)await this.rpc.request('session/close',{sessionId:this.session.sessionId},3000);}catch{}
       await this.rpc.close();

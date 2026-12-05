@@ -172,7 +172,7 @@ export async function reviewAttempt(directory:string){
     if(!allowPreparedInput)return proof;
     return {sha256:hash(canonical([...histories.map(({proof})=>proof.sha256),proof.sha256])),
       assertCurrent:()=>{assertHistory();proof.assertCurrent();}};
-  },assertReturnedEnded:()=>{
+  },assertReturnedEnded:(allowInterruptedPeerCloseRetry=false)=>{
     assertHistory();
     const controller=json(optional(join(path,'review-controller.json')));
     const closed=json(optional(join(path,'review-controller-ended.json')));
@@ -190,7 +190,16 @@ export async function reviewAttempt(directory:string){
       if(!agy||seat!=='minimality'||exit.code!==null||!['SIGTERM','SIGKILL'].includes(exit.signal))throw fail();
       const session=json(optional(join(path,seat,'session.json')));
       const input=optional(join(path,seat,'stdin.ndjson')),output=optional(join(path,seat,'stdout.ndjson'));
-      if(!session?.sessionId||!input||!output||!agyClosedSession(frames(input),frames(output),session.sessionId))throw fail();
+      if(!session?.sessionId||!input||!output)throw fail();
+      const sent=frames(input),received=frames(output);
+      if(agyClosedSession(sent,received,session.sessionId))continue;
+      const retry=sent.at(-1),first=sent.at(-2);
+      // An interrupted review could issue close from both shutdown paths.
+      // The first acknowledgement still belongs to this exact ended session.
+      if(!allowInterruptedPeerCloseRetry||retry?.method!=='session/close'||first?.method!=='session/close'||
+         !Number.isSafeInteger(retry.id)||retry.id<=first.id||canonical(retry.params)!==canonical({sessionId:session.sessionId})||
+         received.some(row=>!row.method&&row.id===retry.id)||
+         !agyClosedSession(sent.slice(0,-1),received,session.sessionId))throw fail();
     }
   },proveFirstReturned:()=>{
     const proof=reviewClosure(path,request,'first-returned');

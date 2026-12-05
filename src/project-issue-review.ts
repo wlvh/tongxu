@@ -624,7 +624,7 @@ async function endedPeerInitial(original:NonNullable<Awaited<ReturnType<typeof r
       'correctness/turn-1-intent.json','correctness/turn-1-final.json','correctness/native-boundary-failure.json'
     ])];
     const sealed=original.sealReturnedFiles(issueReviewOriginalFiles(root,request,extras));
-    original.assertReturnedEnded();
+    original.assertReturnedEnded(reason==='peer_interrupted');
     const workspace=await requireClosedNativeReview(root,request,'correctness');
     const expectedPeerTurns=unsent?0:1;
     const [first,second]=await Promise.all([readRepairSession(primary),

@@ -1065,6 +1065,15 @@ test('Antigravity preserves a native read permission for the exact supplied file
  assert.equal(agyCommandPermission(changed,sessionId),null);
  verifyAgyPermissionReplies([{jsonrpc:'2.0',id:'read-1',result:{outcome:{outcome:'selected',optionId:'allow'}}}],[request],sessionId);
 });
+test('concurrent native review shutdown sends one session close',async t=>{
+ const f=await additionalFixture(t,'gemini'),workspace=join(f.root,'assigned'),directory=join(f.root,'native');
+ await mkdir(workspace,{mode:0o700});
+ await git(workspace,['init','--quiet']);
+ const session=await ExtraCliSession.open('gemini',f.binary,directory,'',true,false,undefined,workspace);
+ await Promise.all([session.close(),session.close()]);
+ const requests=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ assert.equal(requests.filter(frame=>frame.method==='session/close').length,1);
+});
 test('native ACP profiles check only the settings that can select their billing route',()=>{
  const openai={OPENAI_API_KEY:'explicit-test-placeholder'};
  for(const tool of ['agy','gemini','kimi'] as const)assert.equal(hasAdditionalRouteOverride(tool,true,openai),false);
