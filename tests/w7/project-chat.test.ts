@@ -93,7 +93,7 @@ for(const legacy of [false,true])test('an unsent shared receipt continues with t
   const scope={account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/repo'}} as Parameters<ProjectChat['list']>[0];
   const target=(source:string)=>({source,requestId:randomUUID(),task:'task-'+source,operation:randomUUID()});
   const a=target('A'),oldB=target('B-prior'),currentB=target('B-current'),conversationId=randomUUID(),originalId=randomUUID();
-  let replacement=false,checks=0;
+  let replacement=false,checks=0,stateUnavailable=false;
   const reviewed:string[]=[];
   const chat=await ProjectChat.open({root,codexExecutable:process.execPath,disabledMcpServers:[],allowedInstructionSources:[],
     timeoutMs:3000,billing:'existing_subscription_only',executionKind:'fixture'},async()=>{},async()=>{},{
@@ -104,7 +104,10 @@ for(const legacy of [false,true])test('an unsent shared receipt continues with t
     review:async(_scope,_target,id,_text,check)=>{check();reviewed.push(id);return {state:'reviewed'};},
     cancel:async()=>assert.fail('original receipts must remain'),
     group:{
-      state:async()=>({state:'awaiting_requirements'}),
+      state:async()=>{
+        if(stateUnavailable)throw new Error('github_connection_unavailable');
+        return {state:'awaiting_requirements'};
+      },
       review:async(_scope,_group,_member,claim)=>{claim();return {state:'awaiting_requirements'};},
       verify:async()=>assert.fail('the original never had a common verdict'),
       continuedMembers:async(_scope,group)=>{
@@ -162,6 +165,14 @@ for(const legacy of [false,true])test('an unsent shared receipt continues with t
   assert.equal(continued.text,text);
   assert.deepEqual(continued.members.map(member=>canonical(member.target)).sort(),[a,currentB].map(canonical).sort());
   assert.ok(continued.members.every(member=>chatId(member.id)));
+  stateUnavailable=true;
+  const unavailable=(await chat.conversation(scope,conversationId)).sharedSupplements?.find(group=>group.id===successor);
+  assert.equal(unavailable?.state,'pending_or_unknown');
+  assert.equal(unavailable?.reason,'github_connection_unavailable');
+  assert.equal(unavailable?.continuedFrom,originalId);
+  assert.deepEqual(unavailable?.members,continued.members);
+  assert.equal(unavailable?.decision,undefined);
+  stateUnavailable=false;
   const cancelled=await chat.cancelSupplement(scope,continued.members[1]!.id);
   assert.equal(cancelled.newModelInputs,0);
   assert.equal((await chat.cancelSupplement(scope,continued.members[1]!.id)).duplicate,true);

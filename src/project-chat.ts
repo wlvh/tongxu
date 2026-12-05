@@ -219,14 +219,17 @@ export class ProjectChat{
     const supplements=await this.supplementState(scope,id);
     const sharedSupplements:Row[]=this.supplements?.group?await Promise.all((this.db.prepare('SELECT id FROM task_supplement_groups WHERE conversation=? AND coordination IS NOT NULL').all(id) as Row[])
       .map(async row=>{
+        let identity:Row={id:row.id};
         try{
           const saved=savedSupplementGroup(this.db,scope,row.id)!,{group,coordination}=saved;
+          // A failed status lookup does not invalidate the saved receipt.
+          identity={id:group.id,anchor:group.anchor,members:group.members,
+            ...(coordination.continuedFrom?{continuedFrom:coordination.continuedFrom}:{})};
           const members=supplements.filter(receipt=>receipt.originalRequestId===group.id);
-          return {id:group.id,anchor:group.anchor,members:group.members,
-            ...(coordination.continuedFrom?{continuedFrom:coordination.continuedFrom}:{}),
+          return {...identity,
             ...(coordination.continuedBy?{state:'continued',continuedBy:coordination.continuedBy}:
               members.some(receipt=>receipt.cancelled)?{state:'cancelled'}:await this.supplements!.group!.state(scope,group,members))};
-        }catch(error){return {id:row.id,state:'pending_or_unknown',reason:reason(error)};}
+        }catch(error){return {...identity,state:'pending_or_unknown',reason:reason(error)};}
       })):[];
     const groups=new Map(sharedSupplements.map(group=>[group.id,group]));
     for(const receipt of supplements){
