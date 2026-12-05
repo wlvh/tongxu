@@ -48,6 +48,7 @@ export class LiveProcess {
   private acpRequests = new Set<number>();
   private acpResponses = new Set<number>();
   private acpPrompt: number | undefined;
+  private acpHistory: {id:number;sessionId:string} | undefined;
   private pending = new Map<number,PendingRequest>();
   constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex',private readonly beforeToolReplay?:(result:unknown)=>void,private readonly toolResponse?:(request:any,response:any,replay:boolean,send:()=>void)=>void,private readonly requestMode?:'native-project',private readonly onNativeInteraction?:(request:any)=>boolean) {
     const selected=expected??selectExternalExecutable(command);
@@ -85,8 +86,8 @@ export class LiveProcess {
   }
   private receive(m: any) {
     this.events.push(m);
-    if(this.protocol==='acp'&&m?.method==='session/update'&&
-      m.params?.update?.sessionUpdate==='agent_message_chunk'&&this.acpPrompt===undefined){
+    if(this.protocol==='acp'&&m?.method==='session/update'&&m.params?.update?.sessionUpdate==='agent_message_chunk'&&
+       this.acpPrompt===undefined&&(!this.acpHistory||this.acpHistory.sessionId!==m.params.sessionId)){
       this.fail('external_cli_text_outside_prompt');return;
     }
     if (typeof m?.method === 'string' && 'id' in m) {
@@ -130,6 +131,7 @@ export class LiveProcess {
       if(m.jsonrpc!=='2.0'||!this.acpRequests.has(m.id)||this.acpResponses.has(m.id)||Object.hasOwn(m,'result')===Object.hasOwn(m,'error')){this.fail('external_cli_response_ambiguous');return;}
       this.acpResponses.add(m.id);
       if(m.id===this.acpPrompt)this.acpPrompt=undefined;
+      if(m.id===this.acpHistory?.id)this.acpHistory=undefined;
     }
     if (p && !('method' in m)) { clearTimeout(p.timer); this.pending.delete(m.id); 'error' in m ? p.reject(new Error('executor_rpc_error')) : p.resolve(m.result); }
   }
@@ -158,6 +160,12 @@ export class LiveProcess {
   }
   request(method: string, params: unknown, timeoutMs = 30_000, beforeSendSync?:(growth:Record<string,number>)=>void,dispatchGate?:<T>(effect:()=>T)=>T): Promise<any> {
     if (this.failure || this.exit) throw new Error(this.failure ?? 'executor_closed');
+    if(this.acpHistory)throw new Error('external_cli_history_still_pending');
+    const historySession=this.protocol==='acp'&&method==='session/load'?
+      (params as {sessionId?:unknown}|null)?.sessionId:undefined;
+    if(this.protocol==='acp'&&method==='session/load'&&
+       (typeof historySession!=='string'||!historySession||this.acpPrompt!==undefined))
+      throw new Error('external_cli_history_binding_invalid');
     const id = ++this.sequence;
     let boundary:string|undefined;
     let growth:Record<string,number>={};
@@ -182,6 +190,7 @@ export class LiveProcess {
           appendFileSync(join(this.directory,'prompt-boundaries.ndjson'),boundary,{mode:0o600});
           this.acpPrompt=id;
         }
+        if(typeof historySession==='string')this.acpHistory={id,sessionId:historySession};
         this.send({id,method,params});
       };
       try{if(dispatchGate)dispatchGate(send);else send();}
