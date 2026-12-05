@@ -17,7 +17,7 @@ import type {RepairConfig} from './repair.js';
 import {parseDockerConfig,type DockerConfig} from './docker-sandbox.js';
 import type {BoundedCodexSession} from './repair-native.js';
 import {firstCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {compiledSupplementId} from './project-chat-contract.js';
+import {compiledSupplementId,legacySupplementMemberId} from './project-chat-contract.js';
 
 export type SupplementPlanningSource={
   previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt?:CodingWorkflowPrompt;
@@ -344,7 +344,12 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
   revise?:string,recheck?:SupplementEnvironmentReview,onNativeCommand?:(control:IssueReviewCommandControl,H:string)=>void,
   related?:RelatedReviewCandidate[]){
   const directory=supplementPlanningDirectory(root,source.input);
-  return withQueueRepairLock(join(root,'supplement-planning'),source.input.requestId.slice('supplement-'.length),async()=>{
+  const receipt=source.input.requestId.slice('supplement-'.length);
+  // Older shared members keep their compact receipt IDs in all saved evidence.
+  const operation=legacySupplementMemberId(receipt)
+    ?receipt.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/,'$1-$2-$3-$4-$5')
+    :receipt;
+  return withQueueRepairLock(join(root,'supplement-planning'),operation,async()=>{
     await check();await privateDirectory(directory,!await exists(directory));
     const path=join(directory,'request.json');
     const saved=await exists(path)?JSON.parse((await regular(path,1024*1024)).toString()) as SupplementPlanningSource:source;

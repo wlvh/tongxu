@@ -12,8 +12,35 @@ import {readWorkProposal} from '../../src/project-work-preparation.js';
 import {ProjectWorkStore} from '../../src/project-work-store.js';
 import {exists,git} from '../../src/repair-workspace.js';
 import {hash} from '../../src/snapshot.js';
+import {planAndReviewSupplement} from '../../src/project-supplement-planning.js';
+import {withQueueRepairLock} from '../../src/queue-repair.js';
 import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
 import {fixture} from '../w5/repair-fixture.js';
+
+test('an older shared supplement member acquires its planning lock without changing its receipt ID',async t=>{
+  const native=await fixture(t),directory=join(native.root,'supplement-planning');
+  await mkdir(directory);
+  const operation=randomUUID(),receipt=operation.replaceAll('-',''),requestId='supplement-'+receipt;
+  const H='a'.repeat(40),repository='fixture/reception',body='Original Issue body';
+  const input={repository,requestId,H1:H,text:'Original supplement',target:{source:'work-exact',requestId:randomUUID(),task:'b'.repeat(64),operation:randomUUID()}};
+  const source={input,source:{repository,H,path:native.root},issue:{
+    number:1,body,bodySha256:hash(body),url:'https://github.com/fixture/reception/issues/1'
+  }};
+  const peer={tool:'kimi' as const,executable:native.config.codexExecutable,model:'fixture',effort:null,resolvedModel:null,
+    settingsRevision:0,role:'verifier_impact' as const,project:{account:1,repository:1,nodeId:'fixture'},catalogObservedAt:new Date().toISOString()};
+  const configPath=process.env.TONGXU_TEST_DOCKER_CONFIG;
+  assert.ok(configPath,'TONGXU_TEST_DOCKER_CONFIG is required for the project test suite');
+  const verification=parseDockerConfig(JSON.parse(await readFile(configPath,'utf8')));
+  const checked=new Error('checked original receipt before preparation');
+  const unexpected=()=>assert.fail('Review must remain unsent');
+  await assert.rejects(planAndReviewSupplement(native.root,source,peer,native.config,verification,async()=>{
+    assert.equal(source.input.requestId,requestId);
+    await assert.rejects(withQueueRepairLock(directory,operation,async()=>unexpected()),/queue_repair_controller_active/);
+    throw checked;
+  },unexpected,()=>false,unexpected,unexpected),error=>error===checked);
+  assert.equal(await exists(join(directory,requestId)),false);
+  await withQueueRepairLock(directory,operation,async()=>{});
+});
 
 for(const mode of ['current','selection-at-last-tool','issue-before-input','head-at-final','stop-at-final'] as const){
   test('preparation current reads and exact capture: '+mode,async t=>{
