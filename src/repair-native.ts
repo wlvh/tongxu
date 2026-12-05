@@ -36,6 +36,7 @@ export const boundedRoleDeveloperInstructions='Only the supplied role and fixed 
 
 export type InterruptedImplementationCapture={
   directory:string;history:string;files:Record<string,string>;
+  issueReview?:true;
 };
 export type NativeProjectExecution = {
   workspace: string;
@@ -259,7 +260,10 @@ export class BoundedCodexSession {
       resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
       !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
       throw new Error('native_resume_requires_exact_owned_source');
-    if(o.nativeProject?.resumeInterruptedFrom&&(o.role!=='implementer'||o.nativeProject.resumeCompletedFrom||!o.dispatchGate))
+    if(o.nativeProject?.resumeInterruptedFrom&&(o.nativeProject.resumeCompletedFrom||!o.dispatchGate||
+      (o.nativeProject.resumeInterruptedFrom.issueReview?
+        o.role!=='reviewer'||!o.nativeProject.formalReview||o.candidate.kind!=='local-git'||o.candidate.repository!=='local/project-issue-review':
+        o.role!=='implementer')))
       throw new Error('native_resume_requires_exact_owned_source');
     if(o.control&&(typeof o.control.beforeControl!=='function'||typeof o.control.beforeControlSendSync!=='function'))throw new Error('native_control_owner_gate_required');
     if (o.role === 'secretary' && (!o.gate || !o.arrangementSource || !o.beforeTurn)) throw new Error('secretary_query_boundary_missing');
@@ -364,7 +368,7 @@ export class BoundedCodexSession {
     const nativeResume=interruption?await interruptedImplementationThread(interruption):
       o.nativeProject?.resumeCompletedFrom?await completedNativeThread(o.nativeProject.resumeCompletedFrom,o.role):undefined;
     if(nativeResume&&(canonical(nativeResume.binding.candidate)!==canonical(o.candidate)||nativeResume.executable!==o.executable||
-      (interruption?nativeResume.binding.run===o.operation||nativeResume.binding.workspace===o.nativeProject!.workspace:
+      (interruption&&!interruption.issueReview?nativeResume.binding.run===o.operation||nativeResume.binding.workspace===o.nativeProject!.workspace:
         nativeResume.binding.run!==o.operation||nativeResume.binding.workspace!==o.nativeProject!.workspace||
         nativeResume.binding.inputManifestSha256!==o.inputManifestSha256||nativeResume.binding.scopeSource!==o.scopeSource)))
       throw new Error('native_resume_original_scope_changed');
@@ -807,8 +811,10 @@ async function completedNativeThread(directory:string,role:ResultBinding['role']
 }
 async function interruptedImplementationThread(source:InterruptedImplementationCapture){
   const {directory,history,files}=source,operation=dirname(directory);
-  if(resolve(directory)!==directory||directory!==join(operation,'implementer')||resolve(history)!==history||
-     dirname(history)!==operation||!/^native-timeout-read-[0-9a-f-]{36}$/.test(history.slice(operation.length+1)))
+  const review=source.issueReview===true,role=review?'reviewer':'implementer';
+  if(resolve(directory)!==directory||directory!==join(operation,review?'correctness':'implementer')||resolve(history)!==history||
+     dirname(history)!==operation||(review?history!==join(operation,'primary-timeout-readback'):
+       !/^native-timeout-read-[0-9a-f-]{36}$/.test(history.slice(operation.length+1))))
     throw new Error('native_resume_requires_exact_owned_source');
   const read=async(root:string,name:string)=>{
     const path=join(root,name),bytes=await regular(path,nativeCaptureFileLimit);
@@ -823,17 +829,28 @@ async function interruptedImplementationThread(source:InterruptedImplementationC
     json(directory,'process.json'),json(history,'process.json'),json(directory,'native-boundary-failure.json'),
     frames(history,'stdin.ndjson'),frames(history,'stdout.ndjson')]);
   const commands=sent.map(row=>row.method),lookup=sent[2],replies=received.filter(row=>!row.method&&row.id===lookup?.id);
-  if(binding.role!=='implementer'||binding.run!==operation||binding.nativeResumeReplyId!==undefined||binding.turnIds.length!==1||
+  if(binding.role!==role||binding.run!==operation||binding.nativeResumeReplyId!==undefined||binding.turnIds.length!==1||
      working.workspace!==binding.workspace||working.billingRoute!=='chatgpt_subscription'||launch.cwd!==binding.workspace||
      !ownedProcessGroupEnded(originalProcess.pid)||!ownedProcessGroupEnded(historyProcess.pid)||
      canonical(boundary)!==canonical({reason:'executor_wait_timeout',stage:'turn_rejected',turnIds:binding.turnIds})||
      canonical(commands)!==canonical(['initialize','initialized','thread/read'])||
      canonical(lookup.params)!==canonical({threadId:binding.threadId,includeTurns:true})||replies.length!==1)
     throw new Error('native_resume_original_scope_changed');
+  if(review){
+    const replayLaunch=await json(history,'launch.json');
+    if(replayLaunch.command!==launch.command||replayLaunch.cwd!==launch.cwd||
+       canonical(replayLaunch.args)!==canonical(launch.args)||
+       canonical(replayLaunch.executableSelection)!==canonical(launch.executableSelection))
+      throw new Error('native_resume_original_scope_changed');
+  }
   const original={binding,executable:launch.command as string,model:working.model,modelProvider:working.modelProvider,
     status:'interrupted' as const,proofSha256:hash(canonical(source))};
   verifyImplementationHistory(replies[0].result?.thread,original,binding.workspace);
   return original;
+}
+export async function verifyInterruptedIssueReview(source:InterruptedImplementationCapture){
+  if(source.issueReview!==true)throw new Error('native_resume_requires_exact_owned_source');
+  await interruptedImplementationThread(source);
 }
 function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted'},workspace:string){
   if(!sameOwnedThread(thread,{...original.binding,workspace})||thread.turns?.length!==1||thread.turns[0]?.id!==original.binding.turnIds[0]||
@@ -853,11 +870,12 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   const reply=(id:number)=>replies.filter(m=>m.id===id&&!m.method);
   const scope=(b:ResultBinding)=>canonical({run:b.run,workspace:b.workspace,candidate:b.candidate,threadId:b.threadId,
     sessionId:b.sessionId,inputManifestSha256:b.inputManifestSha256,scopeSource:b.scopeSource});
-  const sameRun=link.interruption?
+  const sameRun=link.interruption&&!link.interruption.issueReview?
     original.binding.run!==binding.run&&original.binding.workspace!==binding.workspace&&original.binding.sessionId===binding.sessionId&&
     original.binding.threadId===binding.threadId&&canonical(original.binding.candidate)===canonical(binding.candidate):
     scope(original.binding)===scope(binding);
   if(original.proofSha256!==link.proofSha256||!sameRun||original.executable!==launch.command||
+     link.interruption?.issueReview===true&&binding.role!=='reviewer'||
      sent.some(m=>m.method==='thread/start')||resumes.length!==1||resume.id!==binding.nativeResumeReplyId||
      resume.params?.threadId!==binding.threadId||resume.params?.cwd!==binding.workspace||resume.params?.excludeTurns!==true||
      histories.length!==2||histories[0].id>=resume.id||histories[1].id<=resume.id||

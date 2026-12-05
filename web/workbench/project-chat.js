@@ -147,7 +147,9 @@ function appendSupplementReview(row,planning){
                   ?'第二席的初审中途结束。可先核对原会话与发送记录，再续完初审。'
                   :planning.reason==='project_issue_review_original_writer_recheck_available'
                     ?'上次接续因原会话被占用，在派发前结束。可重新连接一次，由原会话核对写入权。'
-                    :'原补充保存，可沿同一条收件继续准备或审查。','small'));
+                    :planning.reason==='project_issue_review_primary_timeout_readback_available'
+                      ?'首席在初审时达到等待上限，第二席尚未收到输入。可核对首席原会话后接续。'
+                      :'原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
     if(planning.originalInputTruncation)row.append(el('p','原输入截断与原报告已保存。以下结论来自补齐材料后的审核。','small'));
     if(planning.environmentRecheck)row.append(el('p','旧报告已查回。请用原工作登记的环境补审这一版原要求。','small'));
