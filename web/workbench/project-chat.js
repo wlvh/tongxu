@@ -121,7 +121,9 @@ function appendSupplementReview(row,planning){
   if(planning.state==='running')row.append(el('p','正在准备验收定义并进行双公司审查。','small'));
   else if(planning.state==='awaiting_requirements')row.append(el('p',planning.missingCandidateMembers?.length
     ?'共同准备时有成员缺少受测候选，原补充仍在等待采用。':'原准备需要补足要求或验收定义。','small'));
-  else if(planning.state==='pending_or_unknown')row.append(el('p','原审查已登记，完整结论待核。','small'));
+  else if(planning.state==='pending_or_unknown')row.append(el('p',planning.reason==='project_issue_review_original_writer_active'
+    ?'原审查会话仍被占用。这次接续在发送前停止，原报告已保留。'
+    :'原审查已登记，完整结论待核。','small'));
   else if(planning.state==='refused'&&planning.refusal){
     const label=planning.reason==='native_model_cyber_policy_refused'?'原生模型报告网络安全拒绝':'原生模型拒绝本轮审核';
     row.append(append(el('details'),el('summary',label+' · '+planning.refusal.company+' '+planning.refusal.model),
@@ -139,7 +141,11 @@ function appendSupplementReview(row,planning){
             ?'首席初审已保留。GitHub 连接曾中断，第二席的原请求经核实尚未发出，可从原会话继续。'
             :planning.reason==='project_issue_review_peer_format_recovery_available'
               ?'第二席已返回原报告，格式无法解析。可从原会话补正格式并保留原件。'
-              :'原补充保存，可沿同一条收件继续准备或审查。','small'));
+              :planning.reason==='project_issue_review_interrupted_exchange_readback_available'
+                ?'第二席的交换回复中途结束。可查回已保留的内容，从原会话续完交换。'
+                :planning.reason==='project_issue_review_peer_interrupted_readback_available'
+                  ?'第二席的初审中途结束。可先核对原会话与发送记录，再续完初审。'
+                  :'原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
     if(planning.originalInputTruncation)row.append(el('p','原输入截断与原报告已保存。以下结论来自补齐材料后的审核。','small'));
     if(planning.environmentRecheck)row.append(el('p','旧报告已查回。请用原工作登记的环境补审这一版原要求。','small'));

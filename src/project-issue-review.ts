@@ -494,10 +494,28 @@ async function pendingReviewDiagnostic(directory:string,issueBodySha256:string){
   let reason:string|undefined;
   try{
     const original=await read(directory,'request.json'),note=JSON.parse((await read(directory,'review-diagnostic.json')).toString());
-    if(note?.requestSha256===hash(original)&&typeof note.reason==='string'&&/^[a-z0-9_:,-]{1,160}$/.test(note.reason))
+    if(note?.requestSha256===hash(original)&&typeof note.reason==='string'&&/^[a-z0-9_:,-]{1,160}$/.test(note.reason)){
       reason=note.reason;
+      if(reason==='executor_rpc_error'&&await originalReviewWriterConflict(directory))
+        reason='project_issue_review_original_writer_active';
+    }
   }catch{/* Earlier originals can lack a dispatch diagnostic. */}
   return {state:'pending_or_unknown' as const,issueBodySha256,...(reason?{reason}:{})};
+}
+async function originalReviewWriterConflict(directory:string){
+  if(!await exists(join(directory,'previous.json'))||await exists(join(directory,'minimality')))return false;
+  const primary=join(directory,'correctness');
+  await checkCapture(primary);
+  const sent=rows(await read(primary,'stdin.ndjson')),received=rows(await read(primary,'stdout.ndjson'));
+  const resume=sent.at(-1),threadId=resume?.params?.threadId,terminal=received.at(-1);
+  const process=JSON.parse((await read(primary,'process.json')).toString());
+  const exit=JSON.parse((await read(primary,'exit.json')).toString());
+  return resume?.method==='thread/resume'&&typeof threadId==='string'&&/^[0-9a-f-]{36}$/.test(threadId)&&
+    sent.filter(row=>row.method==='thread/resume').length===1&&
+    !sent.some(row=>row.method==='thread/start'||row.method?.startsWith('turn/'))&&
+    !terminal?.method&&terminal?.id===resume.id&&terminal.error?.code===-32600&&
+    terminal.error.message==='thread '+threadId+' already has an active writer'&&
+    process.status==='spawn_attempted'&&ownedProcessGroupEnded(process.pid)&&exit.code===0&&exit.signal===null;
 }
 
 async function endedInlineAgyReview(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,request:ReviewRequest){
