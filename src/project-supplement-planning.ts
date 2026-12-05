@@ -429,16 +429,22 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     const previous=await preparationAttempt(current);
     let preparedDirectory=previous.path;
     let prepared=await readWorkProposal(preparedDirectory,source.source).catch(()=>null);
-    const correctSyntax=previous.attempt===1&&prepared?.validationProblem==='project_work_validation_esm_syntax_required'&&
+    const firstDirectory=join(current,'preparation');
+    const first=previous.attempt===1?prepared:!prepared&&previous.attempt>1?
+      await readWorkProposal(firstDirectory,source.source).catch(()=>null):null;
+    const correctSyntax=first?.validationProblem==='project_work_validation_esm_syntax_required'&&
       !await exists(join(current,'review'));
     if(!prepared||correctSyntax){
-      if(correctSyntax)await assertReviewedPreparation(previous.path,source,prior);
-      else if(!await unsentPreparation(previous.path,executor))throw new Error('project_supplement_original_preparation_unknown');
+      if(correctSyntax){
+        await assertReviewedPreparation(firstDirectory,source,prior);
+        for(let index=2;index<=previous.attempt;index++)
+          if(!await unsentPreparation(join(current,'preparation-'+index),executor))throw new Error('project_supplement_original_preparation_unknown');
+      }else if(!await unsentPreparation(previous.path,executor))throw new Error('project_supplement_original_preparation_unknown');
       const attempt=previous.attempt?join(current,'preparation-'+(previous.attempt+1)):previous.path;
       preparedDirectory=attempt;
       prepared=await prepareWorkProposal({source:source.source,issue:source.issue,goal:source.input.text,directory:attempt,
         config,verification:executor,expectedImage:selected?.imageId,check,stopped,onSession,workflowPrompt:source.workflowPrompt,
-        previousValidations:source.previousValidations,...(correctSyntax?{previous:{directory:previous.path,source:source.source,
+        previousValidations:source.previousValidations,...(correctSyntax?{previous:{directory:firstDirectory,source:source.source,
           issue:source.issue,goal:source.input.text}}:{})});
     }
     if(!prepared.ready||prepared.validationProblem)return {state:'awaiting_requirements'};
