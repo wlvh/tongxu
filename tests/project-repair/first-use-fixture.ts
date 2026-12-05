@@ -904,11 +904,13 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const get=async(path:string)=>{const r=await fetch(url.origin+path,{headers});return {status:r.status,value:await r.json() as any};},post=async(path:string,body:unknown)=>{const r=await fetch(url.origin+path,{method:'POST',headers:{...headers,Origin:url.origin,'Content-Type':'application/json'},body:canonical(body)});return {status:r.status,value:await r.json() as any};};await get('/api/github/projects');
  const chooseImplementer=async(model:string)=>{const settings=(await get('/api/ai-settings')).value;const changed=await post('/api/ai-settings/role',{revision:settings.revision,role:'implementer',choice:{providerId:'fixture-program',model,effort:'max'}});assert.equal(changed.status,200,JSON.stringify(changed.value));};if(fault==='implementation-ai'){assert.equal((await post('/api/ai-settings/scan',{})).status,200);const state=(await get('/api/ai-settings')).value;assert.equal((await post('/api/ai-settings/role',{revision:state.revision,role:'issue_owner',choice:{providerId:'fixture-program',model:'fixture-owner',effort:'max'}})).status,200);}
  const wait=async(id:string,stage:string)=>{const deadline=Date.now()+120000;for(let i=0;i<5000&&Date.now()<deadline;i++){const all=await get('/api/project-work'),work=all.value.works.find((w:any)=>w.id===id);if(work?.stage===stage&&!work.active)return work;if(work?.problem&&work.stage!=='preparing'&&!work.active&&stage!=='needs_input'&&stage!=='authorizing')throw new Error(JSON.stringify(work));await new Promise(r=>setTimeout(r,25));}throw new Error('first_use_fixture_timeout');};
+ let reopenedWorkflowRevision:string|undefined;
  if(projectReadonly||sharedCase||supplementRevision||fault==='project-development'||fault==='project-development-failure'||
     fault?.startsWith('project-new-file')&&!registeredCase){
    const workflow=await readCodingWorkflowSource();
    const active=AISettings.prototype.workflowRevision;
    t.mock.method(AISettings.prototype,'workflowRevision',function(this:AISettings,scope:Parameters<typeof active>[0]){
+     if(reopenedWorkflowRevision&&scope.repository.id===repository.id)return reopenedWorkflowRevision;
      return sharedInstallation&&scope.repository.id!==repository.id?active.call(this,scope):workflow.identity.revision;
    });
  }
@@ -4100,10 +4102,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        const {upstreamRevision}=await import('../../src/role-prompts.js');
        assert.equal(originalWorkflow,firstCodingWorkflowRevision);
        assert.notEqual(originalWorkflow,upstreamRevision);
-       const activeWorkflow=AISettings.prototype.workflowRevision;
-       t.mock.method(AISettings.prototype,'workflowRevision',function(this:AISettings,scope:Parameters<typeof activeWorkflow>[0]){
-         return scope.repository.id===repository.id?upstreamRevision:activeWorkflow.call(this,scope);
-       });
+       reopenedWorkflowRevision=upstreamRevision;
        await app.close();app=await startWorkbench(planPath,undefined,dependencies);url=new URL(app.url);headers={...headers,Authorization:'Bearer '+url.hash.slice(1)};
        await get('/api/github/projects');
        const reopened=(await get('/api/project-secretary/conversations/'+conversationId)).value.supplements[0];
