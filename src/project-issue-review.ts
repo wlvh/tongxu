@@ -672,9 +672,10 @@ async function verifyInterruptedPeerReadback(request:ReviewRequest,
     .map(row=>row.params.update.content?.text??'').join('');
   const knownTools=new Set(rows(raw).filter(row=>row.params?.update?.sessionUpdate==='tool_call')
     .map(row=>row.params.update.toolCallId));
+  const processEnded=ended.code===0&&ended.signal===null||ended.code===null&&['SIGTERM','SIGKILL'].includes(ended.signal);
   if(canonical(sent)!==canonical(requestFrames)||started.cwd!==workspace||started.command!==initial.command||
      canonical(started.args)!==canonical(initial.args)||canonical(started.executableSelection)!==canonical(initial.executableSelection)||
-     !ownedProcessGroupEnded(JSON.parse(processMeta!.toString()).pid)||ended.code!==0||ended.signal!==null||
+     !ownedProcessGroupEnded(JSON.parse(processMeta!.toString()).pid)||!processEnded||
      received.length!==updates.length+responses.length||responses.length!==3||
      responses.some((row,index)=>row.id!==index+1||row.error)||responses[0].result?.agentInfo?.name!=='Antigravity ACP Server'||
      responses[1].result?.sessionId!==original.peerSession||canonical(responses[2].result)!=='{}'||
