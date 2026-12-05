@@ -948,27 +948,54 @@ async function proveUnsentPeerReattachment(directory:string,request:ReviewReques
   assertCurrent();
   return {sha256:hash(canonical(files)),assertCurrent};
 }
+async function proveUnsentWriterConflict(directory:string,request:ReviewRequest,resume:EndedDeclinedPeerReview,
+    attempt:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>){
+  if(!await originalReviewWriterConflict(directory))throw new Error('project_issue_review_original_unknown');
+  const files=issueReviewOriginalFiles(directory,request,[
+    'previous.json','review-controller.json','review-controller-ended.json','review-diagnostic.json','correctness-launch-intent.json','minimality-launch-intent.json'
+  ]);
+  const controller=JSON.parse((await read(directory,'review-controller.json')).toString()),requestSha256=hash(attempt.request);
+  const binding=JSON.parse((await read(join(resume.root,'correctness'),'binding.json')).toString());
+  const workspace=await requireNativeReviewCheckout(resume.root,request,'correctness');
+  const sent=rows(await read(join(directory,'correctness'),'stdin.ndjson'));
+  const allowed=['initialize','initialized','account/read','config/read','account/rateLimits/read','model/list','thread/read','thread/resume'];
+  if(!Number.isSafeInteger(controller.pid)||controller.pid<2||canonical(controller)!==canonical({requestSha256,pid:controller.pid})||
+     (await read(directory,'review-controller-ended.json')).toString()!==canonical(controller)||
+     (await read(directory,'correctness-launch-intent.json')).toString()!==canonical({requestSha256,seat:'correctness'})||
+     await exists(join(directory,'minimality-launch-intent.json'))||
+     binding.sessionId!==resume.correctnessSession||!sent.every(row=>allowed.includes(row.method))||
+     canonical(sent.at(-1)?.params)!==canonical({threadId:binding.threadId,cwd:workspace,excludeTurns:true}))
+    throw new Error('project_issue_review_original_unknown');
+  const assertCurrent=()=>{attempt.assertHistory();assertReviewCaptureFiles(directory,files);};
+  assertCurrent();
+  return {sha256:hash(canonical(files)),assertCurrent};
+}
 async function linkedReviewResumeAttempt<T extends EndedDeclinedPeerReview>(original:T,request:ReviewRequest){
   const base=originalReviewResume(original.root,original.reason);
   let resume=original;
+  let writerRecheck=false;
   for(let number=1;;number++){
     const directory=number===1?base:base+'-retry-'+number;
-    if(!await exists(directory))return {directory,resume,recorded:false};
+    if(!await exists(directory))return {directory,resume,recorded:false,writerRecheck};
     try{
       const attempt=await reviewAttempt(directory);
       const originals=issueReviewOriginalFiles(directory,request,['previous.json','review-diagnostic.json']);
       const ended=JSON.parse((await read(directory,'review-diagnostic.json')).toString());
+      const initial=interruptedPeerInitial(original.reason);
+      const writerConflict=initial&&!writerRecheck&&ended.reason==='executor_rpc_error';
       if(!attempt||attempt.path!==directory||attempt.request.toString()!==canonical(request)||
          (await read(directory,'previous.json')).toString()!==resumeLink(resume)||
-         canonical(ended)!==canonical({requestSha256:hash(attempt.request),reason:'github_connection_unavailable'}))
-        return {directory,resume,recorded:true};
-      const proof=interruptedPeerInitial(original.reason)?await proveUnsentPeerReattachment(directory,request,resume,attempt):
+         canonical(ended)!==canonical({requestSha256:hash(attempt.request),reason:writerConflict?'executor_rpc_error':'github_connection_unavailable'}))
+        return {directory,resume,recorded:true,writerRecheck};
+      const proof=writerConflict?await proveUnsentWriterConflict(directory,request,resume,attempt):
+        initial?await proveUnsentPeerReattachment(directory,request,resume,attempt):
         attempt.proveUnstarted();
       const previous=resume;
       const assertCurrent=()=>{previous.assertCurrent();proof.assertCurrent();assertReviewCaptureFiles(directory,originals);};
       assertCurrent();
       resume={...previous,sha256:hash(canonical([previous.sha256,proof.sha256,originals])),assertCurrent};
-    }catch{return {directory,resume,recorded:true};}
+      if(writerConflict)writerRecheck=true;
+    }catch{return {directory,resume,recorded:true,writerRecheck};}
   }
 }
 async function readContinuedPeerExchange(directory:string,request:ReviewRequest,resume:PeerExchangeContinuation,
@@ -1075,7 +1102,8 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
         if(!await exists(directory))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_interrupted_readback_available'};
         const resume=await verifyInterruptedPeerReadback(request,originalPeer);
         const attempt=await linkedReviewResumeAttempt(resume,request);
-        if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_interrupted_readback_available'};
+        if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:attempt.writerRecheck?
+          'project_issue_review_original_writer_recheck_available':'project_issue_review_peer_interrupted_readback_available'};
         return await readReviewAttempt(attempt.directory,material,bindApproval,expectedKind,includeReworkFindings,attempt.resume)??result;
       }
       const originalExchange=await endedInterruptedExchange(original,request);
