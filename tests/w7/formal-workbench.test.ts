@@ -2015,7 +2015,9 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
  let commandControl:import('../../src/project-issue-review.js').IssueReviewCommandControl|undefined;
  const related=google?[{objects:f.entry.objects,H:f.live.candidate.B}]:undefined;
  const reviewing=runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},undefined,undefined,
-   useNative?{objects:f.entry.objects,...(related?{related}:{})}:undefined,google?control=>{commandControl=control;}:undefined);
+   useNative?{objects:f.entry.objects,...(related?{related}:{}),
+     ...(scenario==='native-approval'?{reachableHistory:true as const}:{})}:undefined,
+   google?control=>{commandControl=control;}:undefined);
  if(google){
   await Promise.race([reviewing.then(()=>assert.fail('native command should wait for a decision')),
     waitFor(async()=>!!commandControl?.current())]);
@@ -2060,6 +2062,10 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
   assert.notEqual(primary.cwd,impact.cwd);
   assert.equal(primary.baseInstructions,undefined);assert.equal(primary.dynamicTools,undefined);
   for(const cwd of [primary.cwd,impact.cwd])assert.equal(await git(cwd,['rev-parse','HEAD']),material.head);
+  if(scenario==='native-approval')for(const cwd of [primary.cwd,impact.cwd]){
+    assert.equal(await git(cwd,['rev-parse','--is-shallow-repository']),'false');
+    assert.equal(await git(cwd,['rev-parse',f.live.candidate.B+'^{commit}']),f.live.candidate.B);
+  }
   const firstWire=JSON.parse(first.find(row=>row.method==='turn/start')!.params.input[0].text);
   const secondWire=JSON.parse(second.find(row=>row.method==='session/prompt')!.params.prompt[0].text);
   assert.notEqual(firstWire.rolePolicy.text,secondWire.rolePolicy.text);

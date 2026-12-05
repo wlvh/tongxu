@@ -370,7 +370,9 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
     source=original;
     let current=versions.path,prior=versions.previous,changedEnvironment=versions.changedEnvironment,environmentReview=versions.environmentReview;
     const review=(material:ReviewMaterial)=>runProjectIssueReview(join(current,'review'),material,peer,config,check,admit,onSession,onPeer,undefined,undefined,
-      config.executionKind==='fixture'&&peer.tool!=='agy'?undefined:{objects:source.source.path,...(related?.length?{related}:{})},
+      config.executionKind==='fixture'&&peer.tool!=='agy'?undefined:{
+        objects:source.source.path,reachableHistory:true,...(related?.length?{related}:{})
+      },
       onNativeCommand?control=>onNativeCommand(control,material.head):undefined);
     if(revise){
       if(environmentReview?.kind==='shared'&&!reviewingAgain||versions.result.state!=='returned'||!addingProof&&!mismatch&&!canRevise(versions.result)||

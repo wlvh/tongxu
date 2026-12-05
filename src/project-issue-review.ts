@@ -38,7 +38,7 @@ export function isProjectReviewPeer<T extends ReviewPeer>(peer:T|undefined):peer
   return !!peer&&(peer.tool==='kimi'||peer.tool==='agy'&&googleAntigravityModel(peer.model));
 }
 export type RelatedReviewCandidate={objects:string;H:string};
-type NativeReview={objects:string;related?:RelatedReviewCandidate[]};
+type NativeReview={objects:string;related?:RelatedReviewCandidate[];reachableHistory?:true};
 type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:ReviewPeer;executionKind:'fixture'|'native_capture';verdictProtocol?:1;pageQueue?:ReviewPageQueue;integrationObjects?:string;nativeReview?:NativeReview;agyLocalEvidence?:true};
 export type IssueReviewApproval={sha256:string;assertCurrent:()=>void};
 const subject=(m:ReviewMaterial)=>({kind:'local-git' as const,repository:m.orderedComposition?'local/ordered-composition-review':m.integration?'local/project-integration-review':'local/project-issue-review',pr:null,
@@ -1432,7 +1432,10 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
     if(request.nativeReview&&!resume)for(const seat of ['correctness','minimality'] as const){
       admit();
       const workspace=nativeCheckout(directory,seat);
-      await prepareNativeProjectCheckout(workspace,request.nativeReview.objects,candidate.H);
+      const objects=request.nativeReview.objects;
+      const fullLocalHistory=request.nativeReview.reachableHistory===true&&
+        await gitReadOnly(objects,['rev-parse','--is-shallow-repository'])==='false';
+      await prepareNativeProjectCheckout(workspace,objects,candidate.H,fullLocalHistory?candidate.H:undefined);
       for(const [index,{objects,H}] of (request.nativeReview.related??[]).entries()){
         if(!/^[0-9a-f]{40}$/.test(H)||await gitReadOnly(objects,['rev-parse','--verify',H+'^{commit}'])!==H)
           throw new Error('project_issue_review_related_candidate_changed');
