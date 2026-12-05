@@ -614,7 +614,9 @@ async function endedDeclinedPeerReview(original:NonNullable<Awaited<ReturnType<t
       sha256:hash(canonical(sealed.files)),assertCurrent:sealed.assertCurrent};
   }catch{return null;}
 }
-type EndedDeclinedPeerReview=NonNullable<Awaited<ReturnType<typeof endedDeclinedPeerReview>>>;
+type EndedDeclinedPeerReview=NonNullable<Awaited<ReturnType<typeof endedDeclinedPeerReview>>>&{
+  retainedPrimary?:string;peerCaptureDirectory?:string;
+};
 type PrimaryReviewResume=Omit<EndedDeclinedPeerReview,'correctness'|'reason'>&{
   correctness?:undefined;reason:'primary_interrupted';interruption:InterruptedImplementationCapture;
 };
@@ -682,23 +684,28 @@ async function readInterruptedPrimary(original:NonNullable<Awaited<ReturnType<ty
     sha256:hash(canonical([sealed.files,files.map(([name,digest])=>[name.slice(root.length+1),digest])])),assertCurrent};
 }
 async function endedPeerInitial(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,
-    request:ReviewRequest,reason:'peer_unsent'|'peer_format'|'peer_interrupted'){
+    request:ReviewRequest,reason:'peer_unsent'|'peer_format'|'peer_interrupted',primaryResume?:PrimaryReviewResume){
   if(request.peer.tool!=='agy'||!request.agyLocalEvidence||!request.nativeReview||request.material.integration||request.material.orderedComposition)
     return null;
   try{
-    const root=original.path,primary=join(root,'correctness'),peer=join(root,'minimality');
+    const root=primaryResume?.root??original.path,primary=join(original.path,'correctness'),peer=join(original.path,'minimality');
+    if(primaryResume&&(!original.request.equals(Buffer.from(canonical(request)))||
+       (await read(original.path,'previous.json')).toString()!==resumeLink(primaryResume)||
+       (await read(original.path,'review-diagnostic.json')).toString()!==
+         canonical({requestSha256:hash(original.request),reason:'project_supplement_original_target_changed'})))return null;
     const unsent=reason==='peer_unsent',proof=unsent?original.proveFirstReturned():null;
     const extras=['review-diagnostic.json',...(unsent?[]:[
       'review-controller.json','review-controller-ended.json','correctness-launch-intent.json','minimality-launch-intent.json',
       'correctness/turn-1-intent.json','correctness/turn-1-final.json','correctness/native-boundary-failure.json'
     ])];
-    const sealed=original.sealReturnedFiles(issueReviewOriginalFiles(root,request,extras));
+    const sealed=original.sealReturnedFiles(issueReviewOriginalFiles(original.path,request,extras));
     original.assertReturnedEnded(reason==='peer_interrupted');
     const workspace=await requireClosedNativeReview(root,request,'correctness');
     const expectedPeerTurns=unsent?0:1;
     const [first,second]=await Promise.all([readRepairSession(primary),
-      peerCapture(peer,request,expectedPeerTurns,false,false,undefined,reason==='peer_interrupted'?'initial':undefined)]);
-    const candidate=subject(request.material),initial=envelope(request,null),input=reviewWireInput(request,'correctness',initial);
+      peerCapture(peer,request,expectedPeerTurns,false,false,primaryResume,reason==='peer_interrupted'?'initial':undefined)]);
+    const candidate=subject(request.material),initial=envelope(request,null),
+      input=reviewWireInput(request,'correctness',primaryResume?primaryReviewContinuation(initial):initial);
     const inputs=JSON.parse((await read(primary,'inputs.json')).toString());
     const initialize=JSON.parse((await read(peer,'initialize.json')).toString());
     if(first.binding.run!==root||first.binding.workspace!==workspace||first.binding.role!=='reviewer'||
@@ -716,12 +723,14 @@ async function endedPeerInitial(original:NonNullable<Awaited<ReturnType<typeof r
     const interruptedWire=second.turns[0]?.interruptedWire;
     if(reason==='peer_interrupted'&&(!interruptedWire||second.turns[0]?.input!==reviewWireInput(request,'minimality',initial)))return null;
     const correctness=parse(first.turns[0].final.text,request.material);
-    const assertCurrent=()=>{proof?.assertCurrent();sealed.assertCurrent();};
+    const assertCurrent=()=>{primaryResume?.assertCurrent();proof?.assertCurrent();sealed.assertCurrent();};
     assertCurrent();
     const resumeReason=reason==='peer_interrupted'&&second.initialInterruption==='command_completed'?
       'peer_interrupted_after_command' as const:reason;
     return {root,correctness,correctnessSession:first.binding.sessionId,peerSession:second.sessionId,
-      reason:resumeReason,sha256:hash(canonical(proof?[proof.files,sealed.files]:sealed.files)),assertCurrent,interruptedWire};
+      reason:resumeReason,sha256:hash(canonical(primaryResume?[primaryResume.sha256,sealed.files]:
+        proof?[proof.files,sealed.files]:sealed.files)),assertCurrent,interruptedWire,
+      ...(primaryResume?{retainedPrimary:primary,peerCaptureDirectory:peer}:{})};
   }catch{return null;}
 }
 async function endedMalformedPeerInitial(request:ReviewRequest,original:EndedDeclinedPeerReview):Promise<EndedDeclinedPeerReview|null>{
@@ -763,7 +772,7 @@ async function verifyInterruptedPeerReadback(request:ReviewRequest,
     original:NonNullable<Awaited<ReturnType<typeof endedPeerInitial>>>,start=false){
   const completedCommand=original.reason==='peer_interrupted_after_command';
   const directory=join(original.root,completedCommand?'original-session-peer-interrupted-after-command-readback':'original-session-peer-interrupted-readback');
-  const peer=join(original.root,'minimality'),workspace=await requireNativeReviewCheckout(original.root,request,'minimality');
+  const peer=original.peerCaptureDirectory??join(original.root,'minimality'),workspace=await requireNativeReviewCheckout(original.root,request,'minimality');
   const [initialize,launch,raw]=await Promise.all([read(peer,'stdin.ndjson'),read(peer,'launch.json'),read(peer,'stdout.ndjson')]);
   const first=rows(initialize)[0],initial=JSON.parse(launch.toString());
   const captured=rows(raw);
@@ -1154,7 +1163,19 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
         if(!await exists(join(primary.root,'primary-timeout-readback')))return ready;
         const resume=await readInterruptedPrimary(primary),directory=originalReviewResume(resume.root,resume.reason);
         if(!await exists(directory))return ready;
-        return await readReviewAttempt(directory,material,bindApproval,expectedKind,includeReworkFindings,resume)??result;
+        const resumed=await readReviewAttempt(directory,material,bindApproval,expectedKind,includeReworkFindings,resume);
+        const next=resumed?.reason==='project_supplement_original_target_changed'?await reviewAttempt(directory):null;
+        const preflight=next&&await endedPeerInitial(next,request,'peer_interrupted',resume);
+        if(preflight){
+          const ready={state:'ready_to_retry' as const,issueBodySha256:material.issue.bodySha256,
+            reason:'project_issue_review_peer_interrupted_readback_available'};
+          if(!await exists(originalReviewResume(preflight.root,preflight.reason)))return ready;
+          const originalPeer=await verifyInterruptedPeerReadback(request,preflight);
+          const attempt=await linkedReviewResumeAttempt(originalPeer,request);
+          if(!attempt.recorded)return ready;
+          return await readReviewAttempt(attempt.directory,material,bindApproval,expectedKind,includeReworkFindings,attempt.resume)??resumed;
+        }
+        return resumed??result;
       }
     }
     if(result.reason==='native_model_refused'||result.reason==='native_model_cyber_policy_refused'){
@@ -1450,7 +1471,20 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
           const resume=await readInterruptedPrimary(primary,{executable:config.codexExecutable,admit});
           const directory=originalReviewResume(resume.root,resume.reason);
           if(await exists(directory)){
-            if((await readReviewAttempt(directory,material,undefined,undefined,false,resume))?.state==='returned')return;
+            const resumed=await readReviewAttempt(directory,material,undefined,undefined,false,resume);
+            if(resumed?.state==='returned')return;
+            const next=resumed?.reason==='project_supplement_original_target_changed'?await reviewAttempt(directory):null;
+            const preflight=next&&await endedPeerInitial(next,request,'peer_interrupted',resume);
+            if(preflight){
+              const checked=await verifyInterruptedPeerReadback(request,preflight,true),attempt=await linkedReviewResumeAttempt(checked,request);
+              if(!attempt.recorded){
+                await verify();admit();
+                await privateDirectory(attempt.directory,true);
+                await writeFixed(join(attempt.directory,'previous.json'),resumeLink(attempt.resume));
+                await writeFixed(join(attempt.directory,'request.json'),canonical(request));
+                return runReviewAttempt(attempt.directory,request,config,verify,admit,onSession,onPeer,dispatch,onNativeCommand,attempt.resume);
+              }
+            }
             throw new Error('project_issue_review_original_unknown');
           }
           await privateDirectory(directory,true);
@@ -1641,7 +1675,7 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
       beforeNativeLaunch:beforeLaunch('correctness'),
       ...(correctWorkspace?{nativeProject:{workspace:correctWorkspace,formalReview:true as const,checkRunning:admit,
         ...(resume&&'interruption' in resume?{resumeInterruptedFrom:resume.interruption}:
-          resume?{resumeCompletedFrom:join(resume.root,'correctness')}:{})},
+          resume?{resumeCompletedFrom:resume.retainedPrimary??join(resume.root,'correctness')}:{})},
         dispatchGate:send??((effect)=>{admit();return effect();})}:send?{dispatchGate:send}:{}),
       ...(material.integration?.reviewPages?{formalMaterialPaging:true as const}:{})
     });
