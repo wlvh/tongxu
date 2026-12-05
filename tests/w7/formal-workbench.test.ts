@@ -1593,6 +1593,17 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
        assert.equal(pages.filter(page=>page.path===path).map(page=>page.text).join(''),contents);
      assert.equal(inputs[0]!.at(-1).phase,'initial-report-exchange');
      assert.equal(inputs[1]!.at(-1).phase,'initial-report-exchange');
+     if(batched){
+       for(const [lane,other] of [[0,'impact'],[1,'correctness']] as const){
+         const originals=sent.filter(stage=>stage.key.startsWith('round-1/'+other+'-material-')||
+           stage.key==='round-1/'+other+'-initial').map(({key})=>{
+             const returned=f.q.formalReviews().stage(operation,key).returned!;
+             return other==='impact'?returned.result.report:returned.result;
+           });
+         assert.ok(originals.length>1);
+         assert.deepEqual(inputs[lane]!.at(-1).context.reports,originals);
+       }
+     }
    }
  }
  await controls.drain();

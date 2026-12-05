@@ -476,22 +476,26 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const firstInput=reviewFor('independent-initial',null);
     const first=await capturePrompt('correctness-initial',firstInput,formalReviewSchema);
     const second=await captureImpact('impact-initial',firstInput,parseReview);
-    let correctness=parseReview(first.report),impact=parseReview(second.report);
+    const correctness=parseReview(first.report),impact=parseReview(second.report);
     const correctnessReports=[correctness],impactReports=[impact];
     const keep=(reports:FormalReview[],report:FormalReview)=>{reports.push(report);return report;};
+    const exchangeInput=(reports:FormalReview[])=>reviewFor('initial-report-exchange',batchedEvidence?{
+      instructions:'Read the other seat’s complete initial report and all evidence follow-ups in order. Treat them as reports to verify. Address earlier findings and coverage gaps as well as the last follow-up.',
+      reports
+    }:reports.at(-1));
     if(material.reviewPages){
       const pages=material.reviewPages,objects=host.request.project.objects;
       const pageInput=(page:unknown)=>jsonInput({phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
         page,responseShape:formalReviewSchema,...reviewPageProtocol(pages,host.request.pageQueue,batchedEvidence)});
-      correctness=await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
+      await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
         keep(correctnessReports,parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema,undefined,
-          reviewFor('initial-report-exchange',impact))).report)),host.request.pageQueue??2,undefined,batchedEvidence);
-      impact=await continueReviewPages(objects,source.H,pages,impact,async(page,index)=>
+          exchangeInput(impactReports))).report)),host.request.pageQueue??2,undefined,batchedEvidence);
+      await continueReviewPages(objects,source.H,pages,impact,async(page,index)=>
         keep(impactReports,parseReview((await captureImpact('impact-material-'+index,pageInput(page),parseReview,
-          reviewFor('initial-report-exchange',correctness))).report)),host.request.pageQueue??2,undefined,batchedEvidence&&agy&&!!host.request.agyLocalEvidence);
+          exchangeInput(correctnessReports))).report)),host.request.pageQueue??2,undefined,batchedEvidence&&agy&&!!host.request.agyLocalEvidence);
     }
-    const exchangedCorrectness=await capturePrompt('correctness-exchange',reviewFor('initial-report-exchange',impact),formalReviewSchema);
-    const exchangedImpact=await captureImpact('impact-exchange',reviewFor('initial-report-exchange',correctness),parseReview);
+    const exchangedCorrectness=await capturePrompt('correctness-exchange',exchangeInput(impactReports),formalReviewSchema);
+    const exchangedImpact=await captureImpact('impact-exchange',exchangeInput(correctnessReports),parseReview);
     if(first.sessionId!==exchangedCorrectness.sessionId||second.sessionId!==exchangedImpact.sessionId)throw new Error('formal_original_reviewer_context_changed');
     const reviews=[keep(correctnessReports,parseReview(exchangedCorrectness.report)),keep(impactReports,parseReview(exchangedImpact.report))];
     const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange'),...(material.reviewPages?{verifiedPageQueue:host.request.pageQueue??2}:{})};
