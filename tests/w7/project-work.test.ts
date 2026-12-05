@@ -57,6 +57,7 @@ test('published repair planning reads the tested Git successor and retains the o
    await git(repo,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m',text]);
    return git(repo,['rev-parse','HEAD']);
  };
+ const registeredInitialHead=await save('original registered starting point');
  const H0=await save('original ordinary result'),H1=await save('actual formal repair');
  const target={source:'A',requestId:randomUUID(),task:'A',operation:randomUUID()},id=randomUUID();
  const issue={number:72,body:'Original adopted issue',url:'https://github.com/fixture/project/issues/72'};
@@ -76,7 +77,8 @@ test('published repair planning reads the tested Git successor and retains the o
  let observedIssue=issue;
  const controls:IssueImplementationControls=Object.assign(Object.create(IssueImplementationControls.prototype),{
    supplementSource:async()=>({
-     ready:true,criteria,root:{issue:issue.number},rootRequest:{issue:{number:issue.number,bodySha256:hash(issue.body)}},
+     ready:true,criteria,root:{issue:issue.number,H0:registeredInitialHead},
+     rootRequest:{issue:{number:issue.number,bodySha256:hash(issue.body)},workspaceRequest:{candidate:{H:registeredInitialHead}}},
      entry:{id:'A',repository:'fixture/project',projectFiles:true,workRequestId:target.requestId},
      latest:{result:{status:'completed',H1:H0},plan:{workspace:repo}},request:{workflowPrompt:{},workspaceRequest:original}
    }),
@@ -86,6 +88,7 @@ test('published repair planning reads the tested Git successor and retains the o
  });
  const plan=await controls.supplementPlanningInput(target,id,'late change',ended);
  assert.equal(plan.input.requestId,'supplement-'+id);assert.equal(plan.input.H1,H1);
+ assert.equal(plan.registeredInitialHead,registeredInitialHead);
  assert.equal(plan.input.formalBase,hash(canonical(published)));
  assert.deepEqual(plan.previousValidations?.definitions,[{ref:'work-acceptance@'+hash(canonical(oldTest)),requirement:issue.body,acceptance:['A works']}]);
  assert.equal(await git(plan.source.path,['show',plan.source.H+':sample.txt']),'actual formal repair');
