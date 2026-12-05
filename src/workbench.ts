@@ -639,7 +639,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(decision)prepared=withSupplementContext(prepared,{kind:'member',decision});
         return work.reviewSupplement(scope,prepared,stillCurrent,async()=>{
           const current=await controls.supplementPlanningInput(target,id,text,published);
-          if(canonical(current.verification)!==canonical(prepared.verification)||canonical(current.input)!==canonical(prepared.input))
+          if(canonical(current.verification)!==canonical(prepared.verification)||canonical(current.input)!==canonical(prepared.input)||
+             current.registeredInitialHead!==prepared.registeredInitialHead)
             throw new Error('project_supplement_test_environment_changed');
           if(decision){
             const latest=await memberGroup(scope,id);

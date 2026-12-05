@@ -21,7 +21,7 @@ import {compiledSupplementId,legacySupplementMemberId} from './project-chat-cont
 
 export type SupplementPlanningSource={
   previousValidations?:PreviousValidations;input:SupplementReviewInput;source:FixedRepository;issue:{number:number;body:string;bodySha256:string;url:string};workflowPrompt?:CodingWorkflowPrompt;
-  context?:SupplementPlanningContext;verification?:SupplementVerification;
+  context?:SupplementPlanningContext;verification?:SupplementVerification;registeredInitialHead?:string;
 };
 export type SupplementVerification={executor:DockerConfig;testPlanSha256:string;imageId?:string;dependencySha256?:string|null};
 export function sameSupplementEnvironment(a:SupplementVerification,b:SupplementVerification){
@@ -59,6 +59,12 @@ function canRevise({review}:ReviewedVersion){
   return (verdicts.includes('REWORK_REQUIRED')||!!review.unresolvedFindings)&&!verdicts.includes('OWNER_DECISION_REQUIRED');
 }
 const revisionSource=(source:SupplementPlanningSource,previous?:ReviewedVersion,changedEnvironment=false)=>{
+  if(source.registeredInitialHead){
+    const body=source.issue.body+'\n\n## Registered starting commit for this work\n\n'+canonical({
+      work:source.input.target,initialHead:source.registeredInitialHead,reviewedHead:source.input.H1
+    });
+    source={...source,issue:{...source.issue,body,bodySha256:hash(body)}};
+  }
   if(!previous)return source;
   const purpose=changedEnvironment?'Recheck the retained requirements in the original work’s registered environment':'Amend this supplement using both complete exchanged reviews';
   const body=source.issue.body+'\n\n## '+purpose+'\n\n'+canonical({
@@ -201,17 +207,22 @@ async function requirementVersions(directory:string,source:SupplementPlanningSou
     const next=join(directory,name);
     await privateDirectory(next,false);
     const raw=(await regular(join(next,'previous.json'),1024*1024)).toString(),saved=JSON.parse(raw),nextSource=saved.source as SupplementPlanningSource|undefined;
+    const registeredInitialHead=saved.registeredInitialHead;
     const sharedRetry=environmentReview?.kind==='shared'&&canRevise(result)&&nextSource&&samePlanningSource(source,nextSource)&&
       canonical(source.verification)===canonical(nextSource.verification)&&canonical(environmentReview)===canonical(saved.environmentReview);
     if(!sharedRetry&&(environmentReview?.kind==='shared'||environmentReview&&saved.environmentReview))throw new Error('project_supplement_review_binding_changed');
     environmentReview=saved.environmentReview;
     changedEnvironment=!!nextSource&&(!environmentReview||result.review.approved||!!sharedRetry);
-    if(raw!==canonical({reviewSha256:reviewSha256(result),...(nextSource?{source:nextSource}:{}),...(environmentReview?{environmentReview}:{})})||
+    if(registeredInitialHead!==undefined&&(source.registeredInitialHead||nextSource?.registeredInitialHead||
+         typeof registeredInitialHead!=='string'||!/^[a-f0-9]{40}$/.test(registeredInitialHead))||
+       raw!==canonical({reviewSha256:reviewSha256(result),...(nextSource?{source:nextSource}:{}),...(environmentReview?{environmentReview}:{}),
+         ...(registeredInitialHead===undefined?{}:{registeredInitialHead})})||
        (environmentReview?!(sharedRetry||nextSource&&canReviewEnvironment(source,result,nextSource,environmentReview)):
          nextSource?!legacyEnvironmentChanged(source,observed,nextSource.verification)||!samePlanningSource(source,nextSource):!canRevise(result)))
       throw new Error('project_supplement_review_binding_changed');
     history.push(result);previous=result;path=next;
     if(nextSource)source=nextSource;
+    if(registeredInitialHead!==undefined)source={...source,registeredInitialHead};
   }
   const observed=await legacyEnvironment(path,source);
   return {path,source,observed,changedEnvironment,environmentReview,previous,history,version:folders.length+1,
@@ -239,8 +250,9 @@ function legacyEnvironmentChanged(source:SupplementPlanningSource,observed?:{exe
     !!observed.imageId&&!!selected.imageId&&observed.imageId!==selected.imageId);
 }
 function samePlanningSource(a:SupplementPlanningSource,b:SupplementPlanningSource){
-  const {verification:av,previousValidations:ap,...left}=a,{verification:bv,previousValidations:bp,...right}=b;
-  return canonical(left)===canonical(right)&&(!ap||canonical(ap)===canonical(bp));
+  const {verification:av,previousValidations:ap,registeredInitialHead:ah,...left}=a,
+    {verification:bv,previousValidations:bp,registeredInitialHead:bh,...right}=b;
+  return canonical(left)===canonical(right)&&(!ap||canonical(ap)===canonical(bp))&&(!ah||ah===bh);
 }
 function beforeContext(source:SupplementPlanningSource){
   if(!source.context)return source;
@@ -388,8 +400,10 @@ export async function planAndReviewSupplement(root:string,source:SupplementPlann
       await privateDirectory(current,true);
       changedEnvironment=mismatch||addingProof&&(prior.review.approved||reviewingAgain);
       if(addingProof||mismatch)source=proposed;
+      const registeredInitialHead=!source.registeredInitialHead?proposed.registeredInitialHead:undefined;
       await writeFixed(join(current,'previous.json'),canonical({reviewSha256:revise,...(addingProof||mismatch?{source}:{}),
-        ...(environmentReview?{environmentReview}:{})}));
+        ...(environmentReview?{environmentReview}:{}),...(registeredInitialHead===undefined?{}:{registeredInitialHead})}));
+      if(registeredInitialHead!==undefined)source={...source,registeredInitialHead};
     }else if(versions.result.state!=='ready_to_retry')return {state:versions.result.state};
     if(environmentReview&&canonical(environmentReview)!==canonical(recheck))
       throw new Error('project_supplement_review_binding_changed');

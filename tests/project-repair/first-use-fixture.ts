@@ -2011,6 +2011,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const select=t.mock.method(ExtraCliSession.prototype,'select',async function(this:ExtraCliSession){
        originalPaths.push(this.directory);throw new Error('fixture_peer_failed_before_first_input');
      });
+     const existingPlanner=IssueImplementationControls.prototype.supplementPlanningInput;
+     const oldPlanner=!supplementEnvironment?t.mock.method(IssueImplementationControls.prototype,'supplementPlanningInput',
+       async function(this:IssueImplementationControls,...args:Parameters<typeof existingPlanner>){
+         const {registeredInitialHead:_,...original}=await existingPlanner.apply(this,args);
+         return original;
+       }):undefined;
      try{
        assert.equal((await ask('review-supplement',{requestId:id})).status,202);
        if(supplementEnvironment){
@@ -2019,13 +2025,14 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          assert.ok(originalPaths.length,'the registered Docker environment must reach the review despite the unusable current default');
        }
        await until(v=>v.supplements[0]?.original.planning?.state==='ready_to_retry');
-     }finally{select.mock.restore();}
+     }finally{select.mock.restore();oldPlanner?.mock.restore();}
      await reopen();
      assert.equal((await ask('review-supplement',{requestId:id})).status,202);
      const rejected=(await until(v=>v.supplements[0]?.original.planning?.state==='returned')).supplements[0];
      assert.equal(rejected.id,id);assert.equal(rejected.original.planning.canRevise,true);
      const reviewRoot=dirname(originalPaths[0]!),original=await readFile(join(reviewRoot,'request.json')),
        revision=revisionText,revise=rejected.original.planning.reviewSha256;
+     if(!supplementEnvironment)assert.doesNotMatch(JSON.parse(original.toString()).material.issue.body,/Registered starting commit for this work/);
      if(supplementEnvironment){
        const started=JSON.parse(await readFile(join(dirname(reviewRoot),'preparation','environment','observation.json'),'utf8'));
        assert.deepEqual(started.configuration,verification);
@@ -2055,6 +2062,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal((await ask('continue-supplements',{target:a.target})).status,202);
      const implemented=(await until(v=>v.supplements[0]?.original.successful)).supplements[0].original;
      const revisedRequest=JSON.parse(await readFile(join(dirname(reviewRoot),'requirement-2','review','request.json'),'utf8'));
+     const initialHead=a.done.execution.reports[0].H0;
+     assert.match(initialHead,/^[a-f0-9]{40}$/);
+     const baselineMarker='## Registered starting commit for this work\n\n';
+     assert.ok(revisedRequest.material.issue.body.includes(baselineMarker));
+     const recordedBaseline=JSON.parse(revisedRequest.material.issue.body.split(baselineMarker)[1].split('\n\n')[0]);
+     assert.deepEqual(recordedBaseline,{work:a.target,initialHead,reviewedHead:a.done.draft.delivery.H});
      assert.equal(implemented.requirementSha256,revisedRequest.material.issue.bodySha256);
      if(originalImage){
        assert.equal(await validationImage(a,id),originalImage);
@@ -2096,9 +2109,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        const [_scope,current,check,verify]=args,peer=currentAIChoice('verifier_impact');
        assert.ok(peer);assert.ok(current.verification?.imageId);
        const dir=join(base,current.input.requestId),shared=current.context?.kind==='shared';
-       const {verification:registered,...unbound}=current;
+       const {verification:registered,registeredInitialHead:_,...unbound}=current;
        if(shared)historicalVerification=registered;
-       const source=shared&&fault==='shared-legacy-no-config'?unbound:current;
+       const source=shared&&fault==='shared-legacy-no-config'?unbound:{...unbound,verification:registered};
        await mkdir(dir,{recursive:true,mode:0o700});
        await writeFile(join(dir,'request.json'),canonical(source),{mode:0o600,flag:'wx'});
        const assertCurrent=async()=>{check();await verify?.();check();};

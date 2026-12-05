@@ -1360,7 +1360,10 @@ export class IssueImplementationControls{
     if(ended)await this.checkEndedRepair(target,requestId,text,H,ended);
     const body=issue.body+(published?'\n\n## Requirements retained on the formally reviewed candidate\n'+formalRequirements(ended!):'');
     const criteria=source.criteria;
-    if(!criteria)throw new Error('project_supplement_review_binding_changed');
+    const registeredInitialHead=source.root.H0;
+    if(!criteria||!/^[a-f0-9]{40}$/.test(registeredInitialHead)||
+       source.rootRequest.workspaceRequest.candidate.H!==registeredInitialHead)
+      throw new Error('project_supplement_review_binding_changed');
     const {ordinaryTools}=await ordinaryTestPlan(source.request.workspaceRequest);
     const replaced=new Set(published?.ordinaryReplacements?.map(change=>change.ref));
     const definitions=ordinaryTools.flatMap(tool=>{
@@ -1368,7 +1371,7 @@ export class IssueImplementationControls{
       const ref=validationRef(tool);
       return prior&&!replaced.has(ref)?[{ref,...prior}]:[];
     });
-    return {previousValidations:{goal:criteria.goal,acceptance:criteria.acceptance,definitions},
+    return {registeredInitialHead,previousValidations:{goal:criteria.goal,acceptance:criteria.acceptance,definitions},
       input:supplementReviewInput(source.entry.repository,target,H,requestId,text,ended),
       source:{path:published?.workspace??source.latest.plan.workspace,H,repository:source.entry.repository},...(workflowPrompt?{workflowPrompt}:{}),
       verification:await supplementVerification(source.request.workspaceRequest,published,source.imageId),
