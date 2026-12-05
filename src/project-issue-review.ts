@@ -1017,54 +1017,67 @@ async function proveUnsentPeerReattachment(directory:string,request:ReviewReques
   assertCurrent();
   return {sha256:hash(canonical(files)),assertCurrent};
 }
-async function proveUnsentWriterConflict(directory:string,request:ReviewRequest,resume:EndedDeclinedPeerReview,
-    attempt:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>){
-  if(!await originalReviewWriterConflict(directory))throw new Error('project_issue_review_original_unknown');
+async function proveUnsentReviewerPreflight(directory:string,request:ReviewRequest,resume:EndedDeclinedPeerReview,
+    attempt:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,writerConflict:boolean){
   const files=issueReviewOriginalFiles(directory,request,[
     'previous.json','review-controller.json','review-controller-ended.json','review-diagnostic.json','correctness-launch-intent.json','minimality-launch-intent.json'
   ]);
   const controller=JSON.parse((await read(directory,'review-controller.json')).toString()),requestSha256=hash(attempt.request);
   const binding=JSON.parse((await read(join(resume.root,'correctness'),'binding.json')).toString());
   const workspace=await requireNativeReviewCheckout(resume.root,request,'correctness');
-  const sent=rows(await read(join(directory,'correctness'),'stdin.ndjson'));
+  const primary=join(directory,'correctness'),sent=rows(await read(primary,'stdin.ndjson'));
   const allowed=['initialize','initialized','account/read','config/read','account/rateLimits/read','model/list','thread/read','thread/resume'];
+  const last=sent.at(-1);
   if(!Number.isSafeInteger(controller.pid)||controller.pid<2||canonical(controller)!==canonical({requestSha256,pid:controller.pid})||
      (await read(directory,'review-controller-ended.json')).toString()!==canonical(controller)||
      (await read(directory,'correctness-launch-intent.json')).toString()!==canonical({requestSha256,seat:'correctness'})||
-     await exists(join(directory,'minimality-launch-intent.json'))||
-     binding.sessionId!==resume.correctnessSession||!sent.every(row=>allowed.includes(row.method))||
-     canonical(sent.at(-1)?.params)!==canonical({threadId:binding.threadId,cwd:workspace,excludeTurns:true}))
+     await exists(join(directory,'minimality-launch-intent.json'))||await exists(join(directory,'minimality'))||
+     binding.sessionId!==resume.correctnessSession||!sent.every(row=>allowed.includes(row.method)))
     throw new Error('project_issue_review_original_unknown');
+  if(writerConflict){
+    if(!await originalReviewWriterConflict(directory)||
+       canonical(last?.params)!==canonical({threadId:binding.threadId,cwd:workspace,excludeTurns:true}))
+      throw new Error('project_issue_review_original_unknown');
+  }else{
+    await checkCapture(primary);
+    const replies=rows(await read(primary,'stdout.ndjson')),terminal=replies.at(-1);
+    const process=JSON.parse((await read(primary,'process.json')).toString()),exit=JSON.parse((await read(primary,'exit.json')).toString());
+    const launch=JSON.parse((await read(primary,'launch.json')).toString());
+    if(last?.method!=='account/rateLimits/read'||canonical(last.params)!=='{}'||sent.some(row=>row.method==='thread/resume')||
+       terminal?.method||terminal?.id!==last.id||terminal.error?.code!==-32603||
+       terminal.error?.message!=='failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)'||
+       process.status!=='spawn_attempted'||!ownedProcessGroupEnded(process.pid)||exit.code!==0||exit.signal!==null||launch.cwd!==workspace)
+      throw new Error('project_issue_review_original_unknown');
+  }
   const assertCurrent=()=>{attempt.assertHistory();assertReviewCaptureFiles(directory,files);};
   assertCurrent();
   return {sha256:hash(canonical(files)),assertCurrent};
 }
 async function linkedReviewResumeAttempt<T extends EndedDeclinedPeerReview>(original:T,request:ReviewRequest){
   const base=originalReviewResume(original.root,original.reason);
-  let resume=original;
-  let writerRecheck=false;
+  let resume=original,preflightRechecked=false;
   for(let number=1;;number++){
     const directory=number===1?base:base+'-retry-'+number;
-    if(!await exists(directory))return {directory,resume,recorded:false,writerRecheck};
+    if(!await exists(directory))return {directory,resume,recorded:false,preflightRechecked};
     try{
       const attempt=await reviewAttempt(directory);
       const originals=issueReviewOriginalFiles(directory,request,['previous.json','review-diagnostic.json']);
       const ended=JSON.parse((await read(directory,'review-diagnostic.json')).toString());
       const initial=interruptedPeerInitial(original.reason);
-      const writerConflict=initial&&!writerRecheck&&ended.reason==='executor_rpc_error';
+      const preflightFailed=(initial||original.reason==='peer_unsent')&&!preflightRechecked&&ended.reason==='executor_rpc_error';
       if(!attempt||attempt.path!==directory||attempt.request.toString()!==canonical(request)||
          (await read(directory,'previous.json')).toString()!==resumeLink(resume)||
-         canonical(ended)!==canonical({requestSha256:hash(attempt.request),reason:writerConflict?'executor_rpc_error':'github_connection_unavailable'}))
-        return {directory,resume,recorded:true,writerRecheck};
-      const proof=writerConflict?await proveUnsentWriterConflict(directory,request,resume,attempt):
+         canonical(ended)!==canonical({requestSha256:hash(attempt.request),reason:preflightFailed?'executor_rpc_error':'github_connection_unavailable'}))
+        return {directory,resume,recorded:true,preflightRechecked};
+      const proof=preflightFailed?await proveUnsentReviewerPreflight(directory,request,resume,attempt,initial):
         initial?await proveUnsentPeerReattachment(directory,request,resume,attempt):
         attempt.proveUnstarted();
       const previous=resume;
       const assertCurrent=()=>{previous.assertCurrent();proof.assertCurrent();assertReviewCaptureFiles(directory,originals);};
       assertCurrent();
       resume={...previous,sha256:hash(canonical([previous.sha256,proof.sha256,originals])),assertCurrent};
-      if(writerConflict)writerRecheck=true;
-    }catch{return {directory,resume,recorded:true,writerRecheck};}
+      if(preflightFailed)preflightRechecked=true;
+    }catch{return {directory,resume,recorded:true,preflightRechecked};}
   }
 }
 async function readContinuedPeerExchange(directory:string,request:ReviewRequest,resume:PeerExchangeContinuation,
@@ -1152,9 +1165,10 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
     if(result.reason==='github_connection_unavailable'){
       const resume=await endedPeerInitial(original,request,'peer_unsent');
       if(resume){
-        const directory=originalReviewResume(resume.root,resume.reason);
-        if(!await exists(directory))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_initial_unsent'};
-        const first=await readReviewAttempt(directory,material,bindApproval,expectedKind,includeReworkFindings,resume);
+        const attempt=await linkedReviewResumeAttempt(resume,request);
+        if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:attempt.preflightRechecked?
+          'project_issue_review_rate_limit_read_retry_available':'project_issue_review_peer_initial_unsent'};
+        const first=await readReviewAttempt(attempt.directory,material,bindApproval,expectedKind,includeReworkFindings,attempt.resume);
         if(first?.state==='pending_or_unknown'){
           const format=await endedMalformedPeerInitial(request,resume);
           if(format){
@@ -1181,7 +1195,7 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
         if(!await exists(directory))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_interrupted_readback_available'};
         const resume=await verifyInterruptedPeerReadback(request,originalPeer);
         const attempt=await linkedReviewResumeAttempt(resume,request);
-        if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:attempt.writerRecheck?
+        if(!attempt.recorded)return {...result,state:'ready_to_retry',reason:attempt.preflightRechecked?
           'project_issue_review_original_writer_recheck_available':'project_issue_review_peer_interrupted_readback_available'};
         return await readReviewAttempt(attempt.directory,material,bindApproval,expectedKind,includeReworkFindings,attempt.resume)??result;
       }
@@ -1456,7 +1470,8 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
             await verify();admit();
             resume=await verifyInterruptedPeerReadback(request,originalPeer,true);
           }
-          const interrupted=interruptedPeerInitial(resume.reason)?await linkedReviewResumeAttempt(resume,request):undefined;
+          const interrupted=interruptedPeerInitial(resume.reason)||resume.reason==='peer_unsent'?
+            await linkedReviewResumeAttempt(resume,request):undefined;
           if(interrupted)resume=interrupted.resume;
           let directory=interrupted?.directory??originalReviewResume(resume.root,resume.reason);
           if(await exists(directory)){
