@@ -224,7 +224,7 @@ async function exchangeSources(directory:string,request:ReviewRequest,paths:stri
   return material;
 }
 
-async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2,observeRefusal=false,allowEmpty=false,resume?:{peerSession:string;reason:ResumeIssueReviewReason},interrupted?:'initial'|'exchange'){
+async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2,observeRefusal=false,allowEmpty=false,resume?:{peerSession:string;reason:ResumeIssueReviewReason},interrupted?:'initial'|'initial_timeout'|'exchange'){
   await checkCapture(directory);
   const boundaryPath=join(directory,'prompt-boundaries.ndjson');
   const [rawIn,rawOut,rawBoundaries,rawSession,rawExit]=await Promise.all([
@@ -258,7 +258,8 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
        request.peer.effort!==null&&selection.reportedEffort!==request.peer.effort)
       throw new Error('project_issue_review_peer_binding_changed');
     if(agy){
-      if(interrupted==='initial')initialInterruption=closedInterruptedPeer(sent,received,sessionId);
+      const initialInterrupted=interrupted==='initial'||interrupted==='initial_timeout';
+      if(initialInterrupted)initialInterruption=closedInterruptedPeer(sent,received,sessionId,interrupted==='initial_timeout');
       const identity=JSON.parse((await read(directory,'executable.json')).toString());
       const initialize=JSON.parse((await read(directory,'initialize.json')).toString());
       const initial=sent.filter(frame=>frame.method==='initialize'),replies=received.filter(frame=>!frame.method&&frame.id===initial[0]?.id);
@@ -268,7 +269,7 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
            sent.some(frame=>frame.method==='session/new'))||
          canonical(initialize)!==canonical(replies[0].result)||!capturedExternalExecutable(identity.externalSelection,request.peer.executable)||
          canonical(launch.executableSelection)!==canonical(identity.externalSelection)||!personalAntigravityTier(session)||
-         !(interrupted==='initial'?initialInterruption:
+         !(initialInterrupted?initialInterruption:
            interrupted==='exchange'?closedInterruptedExchange(sent,received,sessionId):agyClosedSession(sent,received,sessionId)))
         throw new Error('project_issue_review_peer_binding_changed');
       const selectorCount=request.peer.effort===null?1:2;
@@ -294,7 +295,7 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
           if(current&&current.currentValue!==value)throw new Error('project_issue_review_peer_binding_changed');
         }
       }
-      if(interrupted!=='initial')verifyAgyPermissionReplies(sent,received,sessionId);
+      if(!initialInterrupted)verifyAgyPermissionReplies(sent,received,sessionId);
     }else if(request.executionKind==='native_capture'){
       const observed=JSON.parse((await read(directory,'profile-observed.json')).toString());
       if(observed.modelAlias!==request.peer.model||request.peer.effort!==null&&observed.thinkingEffort!==request.peer.effort)
@@ -322,7 +323,7 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
   let previous=-1;
   const turns=[];
   for(const [index,prompt] of prompts.entries()){
-    const partialTurn=interrupted==='initial'||interrupted==='exchange'&&index===1;
+    const partialTurn=interrupted==='exchange'?index===1:!!interrupted;
     const matches=received.filter(item=>item.id===prompt.id&&!item.method),boundary=boundaries[index],end=partialTurn?received.length-1:received.indexOf(matches[0]);
     if(matches.length!==(partialTurn?0:1)||matches[0]?.error||prompt.params.sessionId!==sessionId||prompt.params.prompt?.length!==1||
       boundary.requestId!==prompt.id||boundary.requestSha256!==hash(JSON.stringify(prompt)+'\n')||
@@ -344,7 +345,7 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
     if(partialTurn){
       const partial=events.filter(row=>row.params?.update?.sessionUpdate==='agent_message_chunk')
         .map(row=>row.params.update.content?.text??'').join('');
-      if(interrupted==='initial'&&partial||interrupted==='exchange'&&!partial.trim())throw new Error('project_issue_review_peer_boundary_changed');
+      if(interrupted==='exchange'?!partial.trim():!!partial)throw new Error('project_issue_review_peer_boundary_changed');
       turns.push({input,final:'',interruptedWire:wireInput,partial});continue;
     }
     const result=matches[0].result;
@@ -357,7 +358,12 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
   return {sessionId,turns,company:independentPeerCompany(agy?'agy':'kimi'),initialInterruption};
 }
 
-function closedInterruptedPeer(sent:any[],received:any[],sessionId:string){
+function peerToolStatuses(events:any[]){
+  return new Map<string,string>(events.filter(row=>['tool_call','tool_call_update'].includes(row.params?.update?.sessionUpdate))
+    .map(row=>[row.params.update.toolCallId,row.params.update.status]));
+}
+
+function closedInterruptedPeer(sent:any[],received:any[],sessionId:string,rpcTimeout=false){
   const prompts=sent.filter(row=>row.method==='session/prompt');
   if(prompts.length!==1)return;
   const prompt=prompts[0],closeAt=sent.findIndex(row=>row.method==='session/close'),closes=sent.slice(closeAt);
@@ -371,15 +377,18 @@ function closedInterruptedPeer(sent:any[],received:any[],sessionId:string){
   if(!lastOffer)return;
   const permissions=agyPermissionTranscript(sent,received,sessionId);
   const pending=permissions.unanswered[0];
-  if(lastOffer===received.at(-2)&&permissions.unanswered.length===1&&pending?.id===lastOffer.id&&
+  if(!rpcTimeout&&lastOffer===received.at(-2)&&permissions.unanswered.length===1&&pending?.id===lastOffer.id&&
      lastOffer.params?.toolCall?.status==='pending')return 'permission_unanswered' as const;
   const approved=permissions.answered.at(-1);
   if(permissions.unanswered.length||!approved||approved.request.id!==lastOffer.id||!approved.accepted)return;
   const updates=received.slice(received.indexOf(lastOffer)+1).filter(row=>row.method==='session/update');
   const terminal=updates.findLast(row=>row.params?.update?.toolCallId===approved.request.toolCallId);
   if(terminal?.params.sessionId!==sessionId||terminal.params.update.sessionUpdate!=='tool_call_update'||
-     terminal.params.update.status!=='completed'||updates.some(row=>row.params?.update?.toolCallId&&
-       row.params.update.toolCallId!==approved.request.toolCallId))return;
+     terminal.params.update.status!=='completed')return;
+  // A timeout can arrive after further native reads. All observed tools
+  // must be settled and then reconciled against the original session load.
+  if(rpcTimeout?[...peerToolStatuses(received).values()].some(status=>!['completed','failed'].includes(status)):
+     updates.some(row=>row.params?.update?.toolCallId&&row.params.update.toolCallId!==approved.request.toolCallId))return;
   return 'command_completed' as const;
 }
 function closedInterruptedExchange(sent:any[],received:any[],sessionId:string){
@@ -684,7 +693,7 @@ async function readInterruptedPrimary(original:NonNullable<Awaited<ReturnType<ty
     sha256:hash(canonical([sealed.files,files.map(([name,digest])=>[name.slice(root.length+1),digest])])),assertCurrent};
 }
 async function endedPeerInitial(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,
-    request:ReviewRequest,reason:'peer_unsent'|'peer_format'|'peer_interrupted',primaryResume?:PrimaryReviewResume){
+    request:ReviewRequest,reason:'peer_unsent'|'peer_format'|'peer_interrupted',primaryResume?:PrimaryReviewResume,rpcTimeout=false){
   if(request.peer.tool!=='agy'||!request.agyLocalEvidence||!request.nativeReview||request.material.integration||request.material.orderedComposition)
     return null;
   try{
@@ -700,10 +709,14 @@ async function endedPeerInitial(original:NonNullable<Awaited<ReturnType<typeof r
     ])];
     const sealed=original.sealReturnedFiles(issueReviewOriginalFiles(original.path,request,extras));
     original.assertReturnedEnded(reason==='peer_interrupted');
+    if(rpcTimeout&&((await read(root,'review-diagnostic.json')).toString()!==
+       canonical({requestSha256:hash(original.request),reason:'executor_rpc_timeout'})||
+       !(await read(root,'review-controller-ended.json')).equals(await read(root,'review-controller.json'))))return null;
     const workspace=await requireClosedNativeReview(root,request,'correctness');
     const expectedPeerTurns=unsent?0:1;
     const [first,second]=await Promise.all([readRepairSession(primary),
-      peerCapture(peer,request,expectedPeerTurns,false,false,primaryResume,reason==='peer_interrupted'?'initial':undefined)]);
+      peerCapture(peer,request,expectedPeerTurns,false,false,primaryResume,
+        reason==='peer_interrupted'?(rpcTimeout?'initial_timeout':'initial'):undefined)]);
     const candidate=subject(request.material),initial=envelope(request,null),
       input=reviewWireInput(request,'correctness',primaryResume?primaryReviewContinuation(initial):initial);
     const inputs=JSON.parse((await read(primary,'inputs.json')).toString());
@@ -806,8 +819,7 @@ async function verifyInterruptedPeerReadback(request:ReviewRequest,
     .map(row=>row.params.update.content?.text??'').join('');
   const knownTools=new Set(captured.filter(row=>row.params?.update?.sessionUpdate==='tool_call')
     .map(row=>row.params.update.toolCallId));
-  const finalTools=new Map(captured.filter(row=>['tool_call','tool_call_update'].includes(row.params?.update?.sessionUpdate))
-    .map(row=>[row.params.update.toolCallId,row.params.update.status]));
+  const finalTools=peerToolStatuses(captured);
   const processEnded=ended.code===0&&ended.signal===null||ended.code===null&&['SIGTERM','SIGKILL'].includes(ended.signal);
   if(canonical(sent)!==canonical(requestFrames)||started.cwd!==workspace||started.command!==initial.command||
      canonical(started.args)!==canonical(initial.args)||canonical(started.executableSelection)!==canonical(initial.executableSelection)||
@@ -818,7 +830,7 @@ async function verifyInterruptedPeerReadback(request:ReviewRequest,
      updates.some(row=>Object.hasOwn(row,'id')||row.params.sessionId!==original.peerSession||
        row.params.update.sessionUpdate==='agent_message_chunk')||replayed!==original.interruptedWire||
      replayTools.some(tool=>!knownTools.has(tool.toolCallId)||!['completed','failed'].includes(tool.status))||
-     completedCommand&&(replayTools.length!==knownTools.size||new Set(replayTools.map(tool=>tool.toolCallId)).size!==knownTools.size||
+     completedCommand&&(finalTools.size!==knownTools.size||replayTools.length!==knownTools.size||new Set(replayTools.map(tool=>tool.toolCallId)).size!==knownTools.size||
        replayTools.some(tool=>finalTools.get(tool.toolCallId)!==tool.status))||
      !replayTools.some(tool=>tool.toolCallId===permission.toolCallId&&tool.status===(completedCommand?'completed':'failed')&&
        canonical(tool.rawInput)===canonical(offered.params.toolCall.rawInput)))
@@ -902,44 +914,54 @@ async function endedInitialAndPrimaryExchange(request:ReviewRequest,resume:Ended
 type PeerExchangeContinuation=EndedDeclinedPeerReview&{
   reason:'peer_exchange'|'peer_exchange_interrupted';peerInitial:FormalReview;primaryExchange:FormalReview
 };
-async function endedInterruptedExchange(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,request:ReviewRequest){
+async function endedInterruptedExchange(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,request:ReviewRequest,
+    retained?:EndedDeclinedPeerReview){
   if(request.peer.tool!=='agy'||!request.agyLocalEvidence||!request.nativeReview||request.material.integration||request.material.orderedComposition)
     return null;
   try{
-    const root=original.path,primary=join(root,'correctness'),peer=join(root,'minimality');
-    const sealed=original.sealReturnedFiles(issueReviewOriginalFiles(root,request,[
-      'review-controller.json','review-controller-ended.json','review-diagnostic.json','correctness-launch-intent.json','minimality-launch-intent.json'
+    const directory=original.path,root=retained?.root??directory,primary=join(directory,'correctness'),peer=join(directory,'minimality');
+    if(retained&&(retained.reason!=='peer_unsent'||original.request.toString()!==canonical(request)||
+       (await read(directory,'previous.json')).toString()!==resumeLink(retained)))return null;
+    const sealed=original.sealReturnedFiles(issueReviewOriginalFiles(directory,request,[
+      'review-controller.json','review-controller-ended.json','review-diagnostic.json','correctness-launch-intent.json','minimality-launch-intent.json',
+      ...(retained?['previous.json','correctness/implementation-resume.json','correctness/native-boundary-failure.json']:[])
     ]));
-    const controller=JSON.parse((await read(root,'review-controller.json')).toString()),requestSha256=hash(original.request);
+    const controller=JSON.parse((await read(directory,'review-controller.json')).toString()),requestSha256=hash(original.request);
+    const reason=retained?'executor_rpc_timeout':'project_supplement_original_target_changed';
     if(!Number.isSafeInteger(controller.pid)||canonical(controller)!==canonical({requestSha256,pid:controller.pid})||
-       (await read(root,'review-controller-ended.json')).toString()!==canonical(controller)||
-       (await read(root,'review-diagnostic.json')).toString()!==canonical({requestSha256,reason:'project_supplement_original_target_changed'}))return null;
+       (await read(directory,'review-controller-ended.json')).toString()!==canonical(controller)||
+       (await read(directory,'review-diagnostic.json')).toString()!==canonical({requestSha256,reason}))return null;
     for(const seat of ['correctness','minimality'])
-      if((await read(root,seat+'-launch-intent.json')).toString()!==canonical({requestSha256,seat}))return null;
+      if((await read(directory,seat+'-launch-intent.json')).toString()!==canonical({requestSha256,seat}))return null;
+    if(retained)original.assertReturnedEnded(true);
     const workspace=await requireClosedNativeReview(root,request,'correctness');
-    const [gpt,agy]=await Promise.all([readRepairSession(primary),peerCapture(peer,request,2,false,false,undefined,'exchange')]);
+    const [gpt,agy]=await Promise.all([readRepairSession(primary),peerCapture(peer,request,2,false,false,retained,'exchange')]);
     const material=request.material,candidate=subject(material),before=envelope(request,null);
     const inputs=JSON.parse((await read(primary,'inputs.json')).toString());
     if(gpt.binding.run!==root||gpt.binding.workspace!==workspace||gpt.binding.role!=='reviewer'||
        gpt.binding.inputManifestSha256!==requestSha256||gpt.binding.sessionId===agy.sessionId||
-       canonical(gpt.binding.candidate)!==canonical(candidate)||gpt.turns.length!==2||!gpt.turns.every(turn=>turn.final)||
+       gpt.binding.sourceKind!==request.executionKind||retained&&gpt.binding.sessionId!==retained.correctnessSession||
+       canonical(gpt.binding.candidate)!==canonical(candidate)||gpt.turns.length!==(retained?1:2)||!gpt.turns.every(turn=>turn.final)||
        agy.turns.length!==2||!agy.turns[1]?.interruptedWire||
        agy.turns[0]?.input!==reviewWireInput(request,'minimality',before))return null;
-    const correctness=parse(gpt.turns[0]!.final!.text,material),primaryExchange=parse(gpt.turns[1]!.final!.text,material);
+    const correctness=retained?.correctness??parse(gpt.turns[0]!.final!.text,material);
+    const primaryExchange=parse(gpt.turns.at(-1)!.final!.text,material);
     const peerInitial=parse(agy.turns[0].final,material);
     if(agy.turns[1].input!==reviewWireInput(request,'minimality',envelope(request,correctness))||
-       canonical(inputs)!==canonical([before,envelope(request,peerInitial)].map(input=>({
+       canonical(inputs)!==canonical([...(retained?[]:[before]),envelope(request,peerInitial)].map(input=>({
          input:reviewWireInput(request,'correctness',input),subjectCandidate:candidate,schema:formalReviewSchema}))))return null;
-    sealed.assertCurrent();
+    const assertCurrent=()=>{retained?.assertCurrent();sealed.assertCurrent();};
+    assertCurrent();
     return {root,correctness,correctnessSession:gpt.binding.sessionId,peerSession:agy.sessionId,
-      reason:'peer_exchange_interrupted' as const,sha256:hash(canonical(sealed.files)),assertCurrent:sealed.assertCurrent,
+      reason:'peer_exchange_interrupted' as const,sha256:hash(canonical(retained?[retained.sha256,sealed.files]:sealed.files)),assertCurrent,
+      peerCaptureDirectory:retained?peer:undefined,
       peerInitial,primaryExchange,initialText:agy.turns[0].final,partialText:agy.turns[1].partial!};
   }catch{return null;}
 }
 async function verifyInterruptedExchangeReadback(request:ReviewRequest,
     original:NonNullable<Awaited<ReturnType<typeof endedInterruptedExchange>>>,start=false):Promise<PeerExchangeContinuation>{
   const directory=join(original.root,'original-session-interrupted-exchange-readback');
-  const peer=join(original.root,'minimality'),workspace=await requireNativeReviewCheckout(original.root,request,'minimality');
+  const peer=original.peerCaptureDirectory??join(original.root,'minimality'),workspace=await requireNativeReviewCheckout(original.root,request,'minimality');
   const originalRequests=rows(await read(peer,'stdin.ndjson'));
   const prompts=originalRequests.filter(row=>row.method==='session/prompt').map(row=>row.params.prompt[0].text);
   const launch=JSON.parse((await read(peer,'launch.json')).toString());
@@ -980,6 +1002,13 @@ async function verifyInterruptedExchangeReadback(request:ReviewRequest,
   if(canonical(turns)!==canonical([
     {user:prompts[0],answer:original.initialText},{user:prompts[1],answer:original.partialText}
   ]))throw new Error('project_issue_review_original_unknown');
+  if(original.peerCaptureDirectory){
+    const sentTools=peerToolStatuses(rows(await read(peer,'stdout.ndjson')));
+    const loadedTools=peerToolStatuses(updates);
+    if(loadedTools.size!==sentTools.size||[...sentTools].some(([id,status])=>
+      !['completed','failed'].includes(status)||loadedTools.get(id)!==status))
+      throw new Error('project_issue_review_original_unknown');
+  }
   const files=names.map((name,index):[string,string]=>[name,hash(raws[index]!)]);
   const assertCurrent=()=>{original.assertCurrent();assertReviewCaptureFiles(directory,files);};
   assertCurrent();
@@ -1119,6 +1148,18 @@ async function readContinuedPeerExchange(directory:string,request:ReviewRequest,
     correctness:{sessionId:resume.correctnessSession,initial:resume.correctness,exchanged:first},
     minimality:{sessionId:resume.peerSession,initial:resume.peerInitial,exchanged:second,company:'Google' as const,model:request.peer.model}};
 }
+async function readInterruptedExchangeContinuation(request:ReviewRequest,
+  original:NonNullable<Awaited<ReturnType<typeof endedInterruptedExchange>>>,bindApproval?: (approval:IssueReviewApproval)=>void,
+  includeReworkFindings=false){
+  const issueBodySha256=request.material.issue.bodySha256;
+  const ready={state:'ready_to_retry' as const,issueBodySha256,reason:'project_issue_review_interrupted_exchange_readback_available'};
+  if(!await exists(originalReviewResume(original.root,original.reason)))return ready;
+  const resumed=await verifyInterruptedExchangeReadback(request,original);
+  const attempt=await linkedReviewResumeAttempt(resumed,request);
+  if(!attempt.recorded)return ready;
+  return readContinuedPeerExchange(attempt.directory,request,attempt.resume,bindApproval,includeReworkFindings)
+    .catch(()=>pendingReviewDiagnostic(attempt.directory,issueBodySha256));
+}
 function isAttachmentCorrection(request:ReviewRequest,corrected:ReviewRequest){
   const {nativeReview,...fixed}=corrected;
   const {nativeReview:original,...previous}=request;
@@ -1191,6 +1232,11 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
           'project_issue_review_rate_limit_read_retry_available':'project_issue_review_peer_initial_unsent'};
         const first=await readReviewAttempt(attempt.directory,material,bindApproval,expectedKind,includeReworkFindings,attempt.resume);
         if(first?.state==='pending_or_unknown'){
+          if(first.reason==='executor_rpc_timeout'){
+            const interrupted=await reviewAttempt(attempt.directory);
+            const exchange=interrupted&&await endedInterruptedExchange(interrupted,request,attempt.resume);
+            if(exchange)return await readInterruptedExchangeContinuation(request,exchange,bindApproval,includeReworkFindings);
+          }
           const format=await endedMalformedPeerInitial(request,resume);
           if(format){
             const corrected=originalReviewResume(format.root,format.reason);
@@ -1209,8 +1255,8 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
         return await readReviewAttempt(directory,material,bindApproval,expectedKind,includeReworkFindings,resume)??result;
       }
     }
-    if(result.reason==='project_supplement_original_target_changed'){
-      const originalPeer=await endedPeerInitial(original,request,'peer_interrupted');
+    if(result.reason==='project_supplement_original_target_changed'||result.reason==='executor_rpc_timeout'){
+      const originalPeer=await endedPeerInitial(original,request,'peer_interrupted',undefined,result.reason==='executor_rpc_timeout');
       if(originalPeer){
         const directory=originalReviewResume(originalPeer.root,originalPeer.reason);
         if(!await exists(directory))return {...result,state:'ready_to_retry',reason:'project_issue_review_peer_interrupted_readback_available'};
@@ -1221,15 +1267,7 @@ export async function readProjectIssueReview(directory:string,material:ReviewMat
         return await readReviewAttempt(attempt.directory,material,bindApproval,expectedKind,includeReworkFindings,attempt.resume)??result;
       }
       const originalExchange=await endedInterruptedExchange(original,request);
-      if(originalExchange){
-        const ready={...result,state:'ready_to_retry' as const,reason:'project_issue_review_interrupted_exchange_readback_available'};
-        if(!await exists(originalReviewResume(originalExchange.root,originalExchange.reason)))return ready;
-        const resumed=await verifyInterruptedExchangeReadback(request,originalExchange);
-        const attempt=await linkedReviewResumeAttempt(resumed,request);
-        if(!attempt.recorded)return ready;
-        return await readContinuedPeerExchange(attempt.directory,request,attempt.resume,bindApproval,includeReworkFindings)
-          .catch(()=>pendingReviewDiagnostic(attempt.directory,material.issue.bodySha256));
-      }
+      if(originalExchange)return await readInterruptedExchangeContinuation(request,originalExchange,bindApproval,includeReworkFindings);
     }
     if(result.reason==='external_cli_final_missing'){
       const resume=await endedDeclinedPeerReview(original,request);
@@ -1460,6 +1498,19 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
        captured.related&&canonical(captured.related)!==canonical(nativeReview.related)))throw new Error('project_issue_review_binding_changed');
     const request={...proposed,...(captured?{nativeReview:captured}:{}),
       ...((previous?previous.agyLocalEvidence:peer.tool==='agy')?{agyLocalEvidence:true as const}:{})};
+    const continueInterruptedExchange=async(exchange:NonNullable<Awaited<ReturnType<typeof endedInterruptedExchange>>>)=>{
+      await verify();admit();
+      const resumed=await verifyInterruptedExchangeReadback(request,exchange,true);
+      const attempt=await linkedReviewResumeAttempt(resumed,request);
+      if(attempt.recorded){
+        if((await readContinuedPeerExchange(attempt.directory,request,attempt.resume)).state==='returned')return;
+        throw new Error('project_issue_review_original_unknown');
+      }
+      await privateDirectory(attempt.directory,true);
+      await writeFixed(join(attempt.directory,'previous.json'),resumeLink(attempt.resume));
+      await writeFixed(join(attempt.directory,'request.json'),canonical(request));
+      await runContinuedPeerExchange(attempt.directory,request,attempt.resume,config,verify,admit,onPeer,dispatch,onNativeCommand);
+    };
     if(original){
       if(!original.request.equals(Buffer.from(canonical(request))))throw new Error('project_issue_review_binding_changed');
       const prior=await readReviewAttempt(original.path,material);
@@ -1495,9 +1546,9 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
       }
       const initialFailure=prior?.reason==='github_connection_unavailable'?'peer_unsent':
         prior?.reason==='project_issue_review_capture_unknown'?'peer_format':
-        prior?.reason==='project_supplement_original_target_changed'?'peer_interrupted':null;
+        prior?.reason==='project_supplement_original_target_changed'||prior?.reason==='executor_rpc_timeout'?'peer_interrupted':null;
       if(initialFailure){
-        const originalPeer=await endedPeerInitial(original,request,initialFailure);
+        const originalPeer=await endedPeerInitial(original,request,initialFailure,undefined,prior?.reason==='executor_rpc_timeout');
         if(originalPeer){
           let resume:EndedDeclinedPeerReview=originalPeer;
           if(initialFailure==='peer_interrupted'){
@@ -1509,7 +1560,13 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
           if(interrupted)resume=interrupted.resume;
           let directory=interrupted?.directory??originalReviewResume(resume.root,resume.reason);
           if(await exists(directory)){
-            if((await readReviewAttempt(directory,material,undefined,undefined,false,resume))?.state==='returned')return;
+            const observed=await readReviewAttempt(directory,material,undefined,undefined,false,resume);
+            if(observed?.state==='returned')return;
+            if(resume.reason==='peer_unsent'&&observed?.reason==='executor_rpc_timeout'){
+              const interrupted=await reviewAttempt(directory);
+              const exchange=interrupted&&await endedInterruptedExchange(interrupted,request,resume);
+              if(exchange)return continueInterruptedExchange(exchange);
+            }
             const format=resume.reason==='peer_unsent'?await endedMalformedPeerInitial(request,resume):null;
             if(!format)throw new Error('project_issue_review_original_unknown');
             resume=format;directory=originalReviewResume(resume.root,resume.reason);
@@ -1525,19 +1582,7 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
         }
         if(initialFailure==='peer_interrupted'){
           const exchange=await endedInterruptedExchange(original,request);
-          if(exchange){
-            await verify();admit();
-            const resumed=await verifyInterruptedExchangeReadback(request,exchange,true);
-            const attempt=await linkedReviewResumeAttempt(resumed,request);
-            if(attempt.recorded){
-              if((await readContinuedPeerExchange(attempt.directory,request,attempt.resume)).state==='returned')return;
-              throw new Error('project_issue_review_original_unknown');
-            }
-            await privateDirectory(attempt.directory,true);
-            await writeFixed(join(attempt.directory,'previous.json'),resumeLink(attempt.resume));
-            await writeFixed(join(attempt.directory,'request.json'),canonical(request));
-            return runContinuedPeerExchange(attempt.directory,request,attempt.resume,config,verify,admit,onPeer,dispatch,onNativeCommand);
-          }
+          if(exchange)return continueInterruptedExchange(exchange);
         }
       }
       if(prior?.reason==='external_cli_final_missing'){
