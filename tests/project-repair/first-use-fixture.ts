@@ -1913,6 +1913,11 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      if(issueNumber!==201)assert.equal((await post('/api/project-work/create',work)).status,200);
      const route='/api/project-work/'+work.requestId;
      assert.equal((await post(route+'/prepare',{goal:work.goal})).status,202);await wait(work.requestId,'prepared');await approveIssue(work.requestId);
+     if(sharedExpired&&issueNumber===202){
+       assert.equal((await post(route+'/recheck',{})).status,202);
+       await wait(work.requestId,'prepared');
+       assert.ok((await get(route)).value.draft.currentCheck);
+     }
      const draft=(await get(route)).value.draft;
      const started=await post(route+'/start',{version:draft.version,proposalSha256:draft.preparation.proposalDigest,projectDevelopment:true});
      assert.equal(started.status,202,JSON.stringify(started));
@@ -2343,6 +2348,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        try{
          const state=queue.issueImplementations().state(member.target.source,receipt.compiledRequest);
          assert.equal(state.plan.request.continuation.originalTarget.requestId,member.target.requestId);
+         assert.equal(state.plan.currentCheck,undefined);
+         if(member===b){
+           const original=queue.issueImplementations().state(member.target.source,member.target.requestId);
+           assert.ok(original.plan.currentCheck);
+           assert.throws(()=>assertWorkCurrent(original.plan.currentCheck),/project_work_current_check_expired/);
+         }
          for(const intent of [state.plan.implementIntent,state.plan.testIntent]){
            const reserved=queue.authority().reservedAction(intent);
            assert.notEqual(reserved.authorization,entry.authorization[reserved.request.action]);
