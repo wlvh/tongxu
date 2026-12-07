@@ -48,6 +48,11 @@ type Entry=ImplementationEntry;
 const supplementActions=['implement','test'] as const;
 type SupplementAction=typeof supplementActions[number];
 type ExactSupplementAction=Extract<OwnerProposal,{kind:'confirm_action'}>;
+export class SharedTestConfirmationRequired extends Error{
+  constructor(readonly proposal:ExactSupplementAction,readonly tree:string,readonly issue:number,readonly approve:()=>Promise<void>){
+    super('project_shared_supplement_test_owner_confirmation_required');
+  }
+}
 export type SupplementRenewal={source:string;requestId:string;operation:string;issue:number;title:string;
   requirement:string;requirementSha256:string;candidateH:string;actions:ExactSupplementAction[]};
 
@@ -985,7 +990,7 @@ export class IssueImplementationControls{
       const report=await readImplementationResult(state),bytes=await regular(fixed.path);
       if(report.tests?.passed!==true||hash(bytes)!==fixed.sha256)throw new Error('project_work_integration_preview_evidence_required');
       const project=JSON.parse(bytes.toString()).project as ProjectContract,base=q.tasks().definition(state.task);
-      const authority=q.authority(),authorization=fixed.authorization.test,profile=authority.configuration().profile;
+      const authority=q.authority(),originalAuthorization=fixed.authorization.test,profile=authority.configuration().profile;
       for(const member of members){
         if(!this.generated.has(member.source)||this.entry(member.source).store!==member.store)
           throw new Error('project_shared_supplement_binding_changed');
@@ -1013,6 +1018,36 @@ export class IssueImplementationControls{
         if(observed.head!==H)throw new Error('project_work_integration_commit_unverified');
         const {item}=q.tasks().observe(definition,observed),action:ActionRequest={...fixed.actions.test,
           item,target:input.target,candidate:{H,B:input.B,subjectSha256:null},...(sharedPlanSha256?{payloadSha256:sharedPlanSha256}:{})};
+        let authorization=originalAuthorization;
+        if(members.length){
+          const scope=authority.forScope(action.scopeId,{item,target:action.target});
+          const old=scope.requests.find(row=>row.proposalSha256===originalAuthorization);
+          if(old?.applied&&!old.revoked&&old.proposal.kind==='delegate'&&!ownerGrantInTime(old.proposal)){
+            const adoption=old.proposal.adoption;
+            const replacement=scope.requests.findLast(row=>row.applied&&row.proposal.kind==='confirm_action'&&
+              row.proposal.adoption===adoption&&row.proposal.performerRole==='implementer'&&
+              canonical(row.proposal.request)===canonical(action));
+            if(replacement?.proposal.kind==='confirm_action'&&!replacement.revoked&&ownerGrantInTime(replacement.proposal)){
+              authorization=replacement.proposalSha256;
+            }else{
+              if(scope.currentAdoption!==old.proposal.adoption||scope.controls.some(control=>
+                control.state==='stopped'&&control.control==='investment'))throw new Error('owner_action_stopped');
+              const minute=60000,expiresAt=new Date(Math.floor(Date.now()/minute)*minute+Math.min(profile.maxGrantDurationMs,60*minute)).toISOString();
+              const proposal:ExactSupplementAction={kind:'confirm_action',adoption:old.proposal.adoption,
+                performerRole:'implementer',request:action,expiresAt};
+              const tree=await git(workspace,['rev-parse',H+'^{tree}']);
+              const approve=async()=>{
+                await check();
+                const assertCurrent=()=>{admit();assertTaskObservationCurrentSync(definition,observed);};
+                assertCurrent();
+                if(!ownerGrantInTime(proposal))throw new Error('owner_authorization_expired');
+                await applyWorkOwnerProposal(entry.store,profile,proposal,'shared-test-'+hash(canonical(proposal)),
+                  join(entry.store,'shared-test-owner-confirmations'),assertCurrent);
+              };
+              throw new SharedTestConfirmationRequired(proposal,tree,state.issue,approve);
+            }
+          }
+        }
         let observations:OwnerObservation[]=[];
         const refresh=async()=>{
           admit();

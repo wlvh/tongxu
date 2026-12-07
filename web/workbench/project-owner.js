@@ -1,7 +1,19 @@
 const token=location.hash.slice(1);history.replaceState(null,'',location.pathname);const view=document.getElementById('preview'),status=document.getElementById('status'),approve=document.getElementById('approve'),decline=document.getElementById('decline');let pending=false;
 const decisionStatus={processing:'确认正在处理，请回原工作台核对。',approved:'本窗口已确认，请回原工作台查看原记录。',declined:'此次未批准，原提议保留。',unresolved:'确认结果仍待核。请回原工作台核对原记录。'};
 async function call(action){const r=await fetch('/api/project-owner'+action,{method:action?'POST':'GET',headers:{Authorization:'Owner '+token,...(action?{'Content-Type':'application/json'}:{})},...(action?{body:'{}'}:{})});const j=await r.json();if(!r.ok)throw new Error(j.error);return j;}
-call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.supplementRenewal){
+call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.sharedTestApproval){
+  document.querySelector('h1').textContent='确认这次组合验收测试';
+  document.getElementById('scope-description').textContent='确认后，同序会记录并核对一次组合验收测试许可。测试对象是下面这一个提交和固定的验证定义。';
+  approve.textContent='批准运行组合验收测试';
+  for(const [label,value] of [['项目',p.project],['Issue',p.issue],['原共同收件',p.group],
+    ['组合提交',p.candidate.H],['文件树',p.tree],['登记验证 SHA-256',p.validationSha256],
+    ['到期时间',new Date(p.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京时间）']]){
+    const title=document.createElement('h3'),text=document.createElement('pre');title.textContent=label;text.textContent=value;view.append(title,text);
+  }
+  approve.disabled=decline.disabled=j.used;
+  status.textContent=decisionStatus[j.decision]??'请核对这次测试的准确对象。';
+  return;
+}if(p.supplementRenewal){
   document.querySelector('h1').textContent='确认续办原补充';
   document.getElementById('scope-description').textContent='确认后，同序会用已登记的 GitHub 账号记录并核对这几项一次性许可。你可从原工作停止后续动作，也可撤销已登记的许可。';
   approve.textContent='批准并续办这些原补充';

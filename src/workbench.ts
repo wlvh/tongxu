@@ -3,7 +3,7 @@ import type {CompositionReviewAction} from './composition-review-controls.js';
 import {sameFormalPR,type FormalDeliveryContext,type FormalPRIdentity} from './formal-delivery-context.js';
 import {assertOrdinaryFormalWork,ordinaryFormalWork,storedDeliveryWork} from './formal-delivery-work.js';
 import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject,type ResolveFormalWork} from './formal-review-controls.js';
-import {IssueImplementationControls} from './issue-implementation-controls.js';
+import {SharedTestConfirmationRequired,IssueImplementationControls} from './issue-implementation-controls.js';
 import {ProjectChat,repairPredecessorMatches,type ProjectChatScope,type SupplementGroup,type SupplementTarget,type SupplementTargets} from './project-chat.js';
 import {ProjectWork} from './project-work.js';
 import {sameSupplementEnvironment,withSupplementContext,type SupplementEnvironmentReview,type SupplementVerification} from './project-supplement-planning.js';
@@ -1077,7 +1077,19 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         }
         if(url.pathname.endsWith('/verify-shared-supplement')){
           if(!exactKeys(body,['requestId']))throw new Error('project_supplement_invalid');
-          json(res,200,await chat.verifySupplementGroup(selection,body.requestId));return;
+          try{json(res,200,await chat.verifySupplementGroup(selection,body.requestId));}
+          catch(error){
+            if(!(error instanceof SharedTestConfirmationRequired))throw error;
+            const {proposal,tree,issue}=error,project=selection.repository.fullName;
+            const preview={sharedTestApproval:true,project,issue,group:body.requestId,
+              candidate:proposal.request.candidate,tree,validationSha256:proposal.request.payloadSha256,expiresAt:proposal.expiresAt};
+            const {expiresAt:_,...binding}=proposal;
+            json(res,202,await workOwner.requestSupplementRenewal(selection,body.requestId,hash(canonical(binding)),preview,async()=>{
+              await error.approve();
+              return chat.verifySupplementGroup(selection,body.requestId);
+            }));
+          }
+          return;
         }
         if(url.pathname.endsWith('/cancel-supplement')){if(!exactKeys(body,['requestId']))throw new Error('project_supplement_invalid');json(res,200,await chat.cancelSupplement(selection,body.requestId));return;}
         if(url.pathname.endsWith('/continue-supplements')){

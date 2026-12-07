@@ -2370,6 +2370,26 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.deepEqual(await readFile(f.trace),after);
      assert.equal(JSON.parse(await readFile(join(f.root,'work-owner-comments.json'),'utf8')).length,priorComments+4);
      t.diagnostic('two original receipts, four exact actions exercised, same work identities after cold reopen');
+     repository.defaultBranchRef.name='fixture';
+     await reopen();
+     const joint=await ask('verify-shared-supplement',{requestId:id});
+     assert.equal(joint.status,202,JSON.stringify(joint));
+     assert.equal(joint.value.waitingForOwner,true);
+     const pending=new URL(ownerURLs.at(-1)!);
+     const groupOwnerHeaders={Authorization:'Owner '+pending.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
+     const groupPreview=await fetch(url.origin+'/api/project-owner',{headers:groupOwnerHeaders}).then(res=>res.json()) as any;
+     assert.equal(groupPreview.preview.sharedTestApproval,true);
+     assert.equal(groupPreview.preview.group,id);
+     assert.match(groupPreview.preview.tree,/^[0-9a-f]{40}$/);
+     assert.match(groupPreview.preview.validationSha256,/^[0-9a-f]{64}$/);
+     const approved=await fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:groupOwnerHeaders,body:'{}'});
+     assert.equal(approved.status,202,JSON.stringify(await approved.clone().json()));
+     const groupResult=await approved.json() as any;
+     assert.equal(groupResult.result.state,'tested',JSON.stringify(groupResult));
+     assert.equal(groupResult.result.H,groupPreview.preview.candidate.H);
+     assert.equal(groupResult.result.T,groupPreview.preview.tree);
+     assert.deepEqual(await readFile(f.trace),after);
+     assert.equal(JSON.parse(await readFile(join(f.root,'work-owner-comments.json'),'utf8')).length,priorComments+5);
      return;
    }
    for(const target of [a.target,b.target])assert.equal((await ask('continue-supplements',{target})).status,202);
