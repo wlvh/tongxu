@@ -927,10 +927,11 @@ async function endedInterruptedExchange(original:NonNullable<Awaited<ReturnType<
       ...(retained?['previous.json','correctness/implementation-resume.json','correctness/native-boundary-failure.json']:[])
     ]));
     const controller=JSON.parse((await read(directory,'review-controller.json')).toString()),requestSha256=hash(original.request);
-    const reason=retained?'executor_rpc_timeout':'project_supplement_original_target_changed';
+    const diagnostic=(await read(directory,'review-diagnostic.json')).toString();
+    const rpcTimeout=diagnostic===canonical({requestSha256,reason:'executor_rpc_timeout'});
     if(!Number.isSafeInteger(controller.pid)||canonical(controller)!==canonical({requestSha256,pid:controller.pid})||
        (await read(directory,'review-controller-ended.json')).toString()!==canonical(controller)||
-       (await read(directory,'review-diagnostic.json')).toString()!==canonical({requestSha256,reason}))return null;
+       !rpcTimeout&&(retained||diagnostic!==canonical({requestSha256,reason:'project_supplement_original_target_changed'})))return null;
     for(const seat of ['correctness','minimality'])
       if((await read(directory,seat+'-launch-intent.json')).toString()!==canonical({requestSha256,seat}))return null;
     if(retained)original.assertReturnedEnded(true);
@@ -954,7 +955,7 @@ async function endedInterruptedExchange(original:NonNullable<Awaited<ReturnType<
     assertCurrent();
     return {root,correctness,correctnessSession:gpt.binding.sessionId,peerSession:agy.sessionId,
       reason:'peer_exchange_interrupted' as const,sha256:hash(canonical(retained?[retained.sha256,sealed.files]:sealed.files)),assertCurrent,
-      peerCaptureDirectory:retained?peer:undefined,
+      peerCaptureDirectory:retained?peer:undefined,rpcTimeout,
       peerInitial,primaryExchange,initialText:agy.turns[0].final,partialText:agy.turns[1].partial!};
   }catch{return null;}
 }
@@ -1002,7 +1003,7 @@ async function verifyInterruptedExchangeReadback(request:ReviewRequest,
   if(canonical(turns)!==canonical([
     {user:prompts[0],answer:original.initialText},{user:prompts[1],answer:original.partialText}
   ]))throw new Error('project_issue_review_original_unknown');
-  if(original.peerCaptureDirectory){
+  if(original.rpcTimeout){
     const sentTools=peerToolStatuses(rows(await read(peer,'stdout.ndjson')));
     const loadedTools=peerToolStatuses(updates);
     if(loadedTools.size!==sentTools.size||[...sentTools].some(([id,status])=>

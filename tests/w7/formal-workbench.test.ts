@@ -1963,19 +1963,23 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const scenario of ['approval','native-approval','native-agy','native-agy-refused','native-agy-invalid-initial','blockers','second-work','native-second-work'] as const)test({
+for(const scenario of ['approval','native-approval','native-agy','native-agy-refused','native-agy-invalid-initial','native-agy-exchange-timeout','native-agy-exchange-unsettled','blockers','second-work','native-second-work'] as const)test({
  approval:'Issue approval seals both original exchanges until the first-input check',
  'native-approval':'Issue approval reads both native reviews from separate exact checkouts',
  'native-agy':'Issue approval binds a selected Antigravity Gemini seat to its original exchange',
  'native-agy-refused':'Issue review reads the original Antigravity refusal and sends no second input',
  'native-agy-invalid-initial':'Issue review can correct a malformed original Google reply without replacing either seat',
+ 'native-agy-exchange-timeout':'A direct Issue review can resume only the original Google exchange after an RPC timeout',
+ 'native-agy-exchange-unsettled':'A direct Issue review sends no replacement exchange when Google tool readback disagrees',
  blockers:'Issue approval cannot drop an initial blocker in the exchange',
  'second-work':'Issue revision reads back the original review and findings of the second work',
  'native-second-work':'Issue revision uses native source and preserves the original review of the second work'
 }[scenario],async t=>{
  const secondWork=scenario==='second-work'||scenario==='native-second-work';
  const refused=scenario==='native-agy-refused',invalidInitial=scenario==='native-agy-invalid-initial';
- const google=scenario==='native-agy'||refused||invalidInitial;
+ const toolReadbackMismatch=scenario==='native-agy-exchange-unsettled';
+ const exchangeTimeout=scenario==='native-agy-exchange-timeout'||toolReadbackMismatch;
+ const google=scenario==='native-agy'||refused||invalidInitial||exchangeTimeout;
  const useNative=google||scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
@@ -2006,6 +2010,35 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
  if(invalidInitial)impact=impact.replace('sessionCapabilities:{close:{}}','sessionCapabilities:{close:{},resume:{}}')
    .replace('waiting={id:m.id,chunk:chunk(outputText)}',
      'waiting={id:m.id,chunk:chunk('+JSON.stringify('{"verdict":"PASS","report":"Unescaped "quote" in a report"}')+')}');
+ if(exchangeTimeout){
+   const history=join(f.root,'google-review-history.json');
+   impact=impact.replace('sessionCapabilities:{close:{}}','loadSession:true,sessionCapabilities:{close:{},resume:{}}')
+     .replace('let waiting;let session=',`const history=${JSON.stringify(history)};let reattached=false;let waiting;let session=`)
+     .replace('let result={};if(m.jsonrpc',`let result={};
+       if(m.method==='session/load'||m.method==='session/resume'){
+         const original=JSON.parse(fs.readFileSync(history,'utf8'));
+         if(m.params.sessionId!==original.session)throw Error('wrong fixture session');
+         session=original.session;reattached=true;
+         if(m.method==='session/load'){
+           if(${toolReadbackMismatch})original.updates.at(-1).params.update.status='in_progress';
+           for(const update of original.updates)emit(update);
+         }
+         emit({id:m.id,result:{sessionId:session,_meta:{antigravity:{tier:{id:'g1-ultra-lite-tier'}}},configOptions:options()}});
+         return;
+       }
+       if(m.jsonrpc`)
+     .replace('if(turn===1){\n       waiting=',`if(!reattached){
+       const state=turn===1?{session,updates:[]}:JSON.parse(fs.readFileSync(history,'utf8'));
+       const update=(sessionUpdate,text)=>({method:'session/update',params:{sessionId:session,update:{sessionUpdate,content:{type:'text',text}}}});
+       const answer=turn===1?outputText:'Incomplete exchange';
+       state.updates.push(update('user_message_chunk',input),update('agent_message_chunk',answer));
+       if(turn===2)state.updates.push({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call',toolCallId:'review-read-2',status:'completed'}}});
+       fs.writeFileSync(history,JSON.stringify(state));
+       if(turn===2){emit(chunk(answer));emit(state.updates.at(-1));return;}
+     }
+     if(turn===1&&!reattached){
+       waiting=`);
+ }
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
      "received=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1)),envelope=received.taskAndEvidence?.originalInput?JSON.parse(fs.readFileSync(received.taskAndEvidence.originalInput.path,'utf8')):received.taskAndEvidence??received")
@@ -2036,7 +2069,8 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
  const directory=work['issueReviewPath'](material);await mkdir(dirname(directory),{recursive:true});
  let commandControl:import('../../src/project-issue-review.js').IssueReviewCommandControl|undefined;
  const related=google?[{objects:f.entry.objects,H:f.live.candidate.B}]:undefined;
- const reviewing=runProjectIssueReview(directory,material,choice,f.n.config,async()=>{},()=>{},()=>{},()=>{},undefined,undefined,
+ const executor=exchangeTimeout?{...f.n.config,timeoutMs:1200}:f.n.config;
+ const reviewing=runProjectIssueReview(directory,material,choice,executor,async()=>{},()=>{},()=>{},()=>{},undefined,undefined,
    useNative?{objects:f.entry.objects,...(related?{related}:{}),
      ...(scenario==='native-approval'?{reachableHistory:true as const}:{})}:undefined,
    google?control=>{commandControl=control;}:undefined);
@@ -2074,6 +2108,42 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
    assert.deepEqual(await readFile(raw),original);
    assert.equal((await f.calls()).length,1);
    assert.equal((await peer.calls()).length,1);
+   return;
+ }
+ if(exchangeTimeout){
+   await assert.rejects(reviewing,/executor_rpc_timeout/);
+   const peerWire=join(directory,'minimality','stdout.ndjson'),originalPeer=await readFile(peerWire);
+   const primaryWire=join(directory,'correctness','stdout.ndjson'),originalPrimary=await readFile(primaryWire);
+   const originalInputs=await peer.calls();
+   assert.equal(originalInputs.length,2);
+   assert.equal((await f.calls()).length,2);
+   const cold=await readProjectIssueReview(directory,material);
+   assert.equal(cold?.state,'ready_to_retry',JSON.stringify(cold));
+   assert.equal(cold.reason,'project_issue_review_interrupted_exchange_readback_available');
+
+   const resume=()=>runProjectIssueReview(directory,material,choice,executor,async()=>{},()=>{},()=>{},()=>{},
+     undefined,undefined,{objects:f.entry.objects,...(related?{related}:{})},()=>{});
+   if(toolReadbackMismatch){
+     await assert.rejects(resume(),/project_issue_review_original_unknown/);
+     assert.equal((await f.calls()).length,2);
+     assert.equal((await peer.calls()).length,2);
+     assert.deepEqual(await readFile(peerWire),originalPeer);
+     assert.deepEqual(await readFile(primaryWire),originalPrimary);
+     return;
+   }
+   await resume();
+   const readback=await readProjectIssueReview(directory,material);
+   assert.equal(readback?.state,'returned',JSON.stringify(readback));
+   assert.equal(readback.approved,true);
+   assert.equal(readback.minimality.sessionId,originalInputs[0].session);
+   assert.equal((await f.calls()).length,2);
+   const peerInputs=await peer.calls();
+   assert.equal(peerInputs.length,3);
+   assert.ok(peerInputs.every(input=>input.session===originalInputs[0].session));
+   assert.deepEqual(await readFile(peerWire),originalPeer);
+   assert.deepEqual(await readFile(primaryWire),originalPrimary);
+   await resume();
+   assert.equal((await peer.calls()).length,3);
    return;
  }
  await reviewing;
