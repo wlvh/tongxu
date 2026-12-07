@@ -55,6 +55,12 @@ export async function readIntegrationGit(directory:string,step:GitStep){
   return {exit,stdout,stderr,artifacts,originals,successful};
 }
 export const integrationGitCaptureSha=(r:Awaited<ReturnType<typeof readIntegrationGit>>)=>hash(canonical(Object.fromEntries(Object.entries(r.originals).map(([name,b])=>[name,hash(b)]))));
+export async function readIntegrationGitLaunch(directory:string,step:GitStep){
+  const launch=await regular(join(directory,'launch.json'));
+  const input=await regular(join(directory,'stdin.bin'),64*1024*1024);
+  if(launch.toString()!==canonical(plan(step))||!input.equals(step.stdin))throw new Error('integration_git_capture_changed');
+  return {launchSha256:hash(launch),inputSha256:hash(input)};
+}
 export async function readIntegrationGitRefusal(directory:string,step:GitStep){
   const launch=await regular(join(directory,'launch.json')),input=await regular(join(directory,'stdin.bin'),64*1024*1024),raw=await regular(join(directory,'not-started.json')),refusal=JSON.parse(raw.toString());
   if(canonical(JSON.parse(launch.toString()))!==canonical(plan(step))||!input.equals(step.stdin)||refusal.spawnInvoked!==false||typeof refusal.reason!=='string'||await exists(join(directory,'process.json'))||await exists(join(directory,'exit.json')))throw new Error('integration_git_refusal_unverified');

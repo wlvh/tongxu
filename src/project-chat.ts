@@ -53,7 +53,7 @@ export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<Suppleme
     continuedMembers?(scope:ProjectChatScope,group:SupplementGroup):Promise<ContinuedSupplementMember[]>;
     review(scope:ProjectChatScope,group:SupplementGroup,anchor:SupplementGroup['members'][number],claim:()=>SupplementGroup,check:()=>void,
       readBindings:()=>SupplementMemberBinding[],revise?:string):Promise<Row>;
-    verify(scope:ProjectChatScope,group:SupplementGroup,results:Row[],check:()=>void):Promise<Row>;
+    verify(scope:ProjectChatScope,group:SupplementGroup,results:Row[],check:()=>void,reprepare?:string):Promise<Row>;
   };
 };
 const supplementTarget=(value:unknown):value is SupplementTarget=>exactKeys(value,['source','requestId','task','operation'])&&
@@ -469,7 +469,7 @@ export class ProjectChat{
       return {state:'continued',originalRequestId:group.id,continuedBy,newModelInputs:0};
     });
   }
-  async verifySupplementGroup(scope:ProjectChatScope,id:string){
+  async verifySupplementGroup(scope:ProjectChatScope,id:string,reprepare?:string){
     const group=chatId(id)?this.supplementGroup(scope,id):null;
     if(!group?.anchor||!this.supplements?.group)throw new Error('project_shared_supplement_review_required');
     const check=()=>this.checkGroup(scope,group);
@@ -477,7 +477,7 @@ export class ProjectChat{
     const results=await Promise.all(group.members.map(member=>this.supplements!.read(scope,member.target,
       (this.db.prepare('SELECT compiled FROM task_supplements WHERE id=?').get(member.id) as Row).compiled,group.text,member.id)));
     check();
-    return this.supplements.group.verify(scope,group,results,check);
+    return this.supplements.group.verify(scope,group,results,check,reprepare);
   }
   compiledRepairSupplements(scope:ProjectChatScope,target:SupplementTarget){
     return this.targetSupplements(scope,target).filter(row=>!row.cancelled&&row.compiled&&this.inRepairInbox(row.id))

@@ -8,7 +8,7 @@ import {currentWorkIssue,issueFactAppendix,matchesWorkIssue,workIssueFactView} f
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
 import {readProjectExplanation,registerProjectExplanation,executeProjectExplanation} from './project-delivery-explanation.js';
 import {projectModelTestResult,projectTestPlan} from './project-repair.js';
-import {integrationOriginals,previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
+import {inspectSharedPreparation,integrationOriginals,previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration,type WorkIntegrationCriteria,type WorkIntegrationPreviewInput} from './project-work-integration-preview.js';
 import {readReviewedSupplement,type SharedSupplementDecision,type SupplementReviewInput} from './project-supplement-review.js';
 import {currentAIChoice,currentAIPreferences,selectedProviderOptions} from './ai-settings.js';
 import {programNames} from './ai-programs.js';
@@ -32,6 +32,7 @@ import {exists,regular,processState,git,gitReadOnly} from './repair-workspace.js
 import {chatId} from './project-chat-contract.js';
 import {messageId} from './message-contract.js';
 import {QueueStore} from './queue-store.js';
+import {withQueueRepairLock} from './queue-repair.js';
 import {parseDockerConfig,type DockerConfig} from './docker-sandbox.js';
 import type {RepairConfig} from './repair.js';
 import {ProjectChat,type ProjectChatScope,type SupplementGroup,type SupplementTarget} from './project-chat.js';
@@ -258,15 +259,36 @@ export class ProjectWork{
     return {workId:d.id,version:d.version,issueBodySha256:d.issue.bodySha256,H:tested.H,shared,criteria:inputs.binding.criteria,
       source:{...inputs.binding,H,H0},integration:{tree:tested.T,evidenceSha256:hash(canonical(tested))}};
   }
-  async sharedSupplementCombination(scope:ProjectChatScope,decision:SharedSupplementDecision,members:CoveredMember[],verifyMembers?:()=>Promise<CoveredMember[]>){
+  private async sharedAttempt(inputs:ReturnType<ProjectWork['sharedIntegrationInputs']>,member:CoveredMember,reprepare?:string):
+    Promise<ReturnType<ProjectWork['sharedIntegrationInputs']>&{check?:()=>void}>{
+    const {directory,binding,bytes}=inputs,record=directory+'-reprepare.json';
+    const recorded=await exists(record);
+    if(!recorded&&reprepare===undefined)return inputs;
+    const original=await inspectSharedPreparation(directory,{...binding,H:member.H},bytes);
+    if(reprepare!==undefined&&reprepare!==original.sha256)throw new Error('project_shared_supplement_binding_changed');
+    const next=directory+'-reprepared',receipt=canonical({originalSha256:original.sha256,directory:next});
+    if(reprepare!==undefined)await writeFixed(record,receipt);
+    const capture=integrationOriginals(record,false);
+    if((await regular(record)).toString()!==receipt)throw new Error('project_shared_supplement_binding_changed');
+    const check=()=>{original.unchanged();capture();};
+    check();
+    return {...inputs,directory:next,testPlan:join(next,'shared-tests.json'),check};
+  }
+  async sharedPreparationFingerprint(scope:ProjectChatScope,decision:SharedSupplementDecision,members:CoveredMember[]){
+    const {directory,binding,bytes}=this.sharedIntegrationInputs(scope,decision,members);
+    if(await exists(directory+'-reprepare.json'))return undefined;
+    return (await inspectSharedPreparation(directory,{...binding,H:members[0]!.H},bytes).catch(()=>null))?.sha256;
+  }
+  async sharedSupplementCombination(scope:ProjectChatScope,decision:SharedSupplementDecision,members:CoveredMember[],verifyMembers?:()=>Promise<CoveredMember[]>,reprepare?:string){
     const {imageId}=await this.sharedEnvironment(decision);
-    const inputs=this.sharedIntegrationInputs(scope,decision,members);
-    const {resolved,repositories,baseRepository,authority,binding,directory,testPlan,testPlanSha256,bytes}=inputs,{B,target}=binding;
+    const original=this.sharedIntegrationInputs(scope,decision,members),{resolved,repositories,baseRepository,authority,binding,bytes}=original,{B,target}=binding;
     if(!verifyMembers){
+      const {directory,testPlan,check}=await this.sharedAttempt(original,members[0]!);
       if(!await exists(testPlan))return null;
       if(!(await regular(testPlan)).equals(Buffer.from(bytes)))throw new Error('project_shared_supplement_binding_changed');
       const combination=await sharedWorkIntegration(directory,binding,baseRepository,members);
       const result=await readWorkIntegrationValidation(combination.directory,combination.input,undefined,imageId);
+      check?.();
       return result?{...result,B}:combination.preview;
     }
     const admit=()=>{
@@ -284,27 +306,32 @@ export class ProjectWork{
       if(canonical(await verifyMembers())!==canonical(members))throw new Error('project_shared_supplement_binding_changed');
       admit();
     };
-    await check();await ensureWorkCommit({path:baseRepository,H:B,repository:scope.repository.fullName},
-      workAuthorityProfile(this.config.owner,scope,resolved[0]!.issue.number));
-    await mkdir(directory,{recursive:true,mode:0o700});
-    try{await writeFixed(testPlan,bytes);}
-    catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST'||!(await regular(testPlan)).equals(Buffer.from(bytes)))throw error;}
-    const combination=await sharedWorkIntegration(directory,binding,baseRepository,members,check);
-    if(combination.preview?.state!=='clean')return combination.preview;
-    const controls=await this.controls(scope,authority.source);
-    const result=await controls.testIntegration(authority.source,authority.requestId,{H:authority.authorityHead,B,target},check,admit,
-      effect=>this.store.withIntegrationStart(effect),async(project,authorize)=>{
-        const {plan}=await projectTestPlan(project);
-        if(plan.dependencyDirectory!==authority.dependencyDirectory||canonical(plan.executor)!==canonical(authority.executor))
-          throw new Error('project_shared_supplement_test_environment_changed');
-        return validateWorkIntegration(combination.directory,combination.input,{...project,testPlan,testPlanSha256},
-          check,(workspace,H)=>authorize(workspace,H,testPlanSha256),imageId);
-      },members);
-    if(result.state==='tested'||result.state==='failed'){
+    return withQueueRepairLock(original.planning,decision.group.id,async()=>{
       await check();
-      this.store.registerIntegration(scope,this.sharedReviewBinding(decision,members,inputs,result));
-    }
-    return {...result,B};
+      const inputs=await this.sharedAttempt(original,members[0]!,reprepare);
+      const {directory,testPlan,testPlanSha256}=inputs;
+      const checkAttempt=async()=>{await check();inputs.check?.();};
+      await ensureWorkCommit({path:baseRepository,H:B,repository:scope.repository.fullName},
+        workAuthorityProfile(this.config.owner,scope,resolved[0]!.issue.number));
+      await mkdir(directory,{recursive:true,mode:0o700});
+      await writeFixed(testPlan,bytes);
+      const combination=await sharedWorkIntegration(directory,binding,baseRepository,members,checkAttempt);
+      if(combination.preview?.state!=='clean')return combination.preview;
+      const controls=await this.controls(scope,authority.source);
+      const result=await controls.testIntegration(authority.source,authority.requestId,{H:authority.authorityHead,B,target},checkAttempt,()=>{admit();inputs.check?.();},
+        effect=>this.store.withIntegrationStart(effect),async(project,authorize)=>{
+          const {plan}=await projectTestPlan(project);
+          if(plan.dependencyDirectory!==authority.dependencyDirectory||canonical(plan.executor)!==canonical(authority.executor))
+            throw new Error('project_shared_supplement_test_environment_changed');
+          return validateWorkIntegration(combination.directory,combination.input,{...project,testPlan,testPlanSha256},
+            checkAttempt,(workspace,H)=>authorize(workspace,H,testPlanSha256),imageId);
+        },members);
+      if(result.state==='tested'||result.state==='failed'){
+        await checkAttempt();
+        this.store.registerIntegration(scope,this.sharedReviewBinding(decision,members,inputs,result));
+      }
+      return {...result,B};
+    });
   }
   private async checkedSharedIntegration(scope:ProjectChatScope,binding:FormalCombinationBinding){
     const {shared,integration,source}=binding;
@@ -325,7 +352,7 @@ export class ProjectWork{
     if(!decision||decision.inputSha256!==shared.decisionSha256||decision.reviewRun!==shared.reviewRun)
       throw new Error('project_shared_supplement_binding_changed');
     const {imageId}=await this.sharedEnvironment(decision);
-    const covered=await this.sharedMembers(scope,decision),inputs=this.sharedIntegrationInputs(currentScope,decision,covered);
+    const covered=await this.sharedMembers(scope,decision),inputs=await this.sharedAttempt(this.sharedIntegrationInputs(currentScope,decision,covered),covered[0]!);
     const steps=covered.map((_,i)=>integrationOriginals(join(inputs.directory,'member-'+(i+1)),i===covered.length-1));
     const plan=integrationOriginals(inputs.directory,false,['shared-tests.json']);
     if((await regular(inputs.testPlan)).toString()!==inputs.bytes)throw new Error('project_shared_supplement_binding_changed');
@@ -341,7 +368,7 @@ export class ProjectWork{
     const check=()=>{
       if(!this.readOnly&&!this.accepting)throw new Error('project_work_closing');
       this.assertIntegrationTarget?.(scope,source);
-      originalReceipt();originals();plan();
+      originalReceipt();originals();plan();inputs.check?.();
       for(const verify of [...members,...steps])verify();
     };
     check();

@@ -2372,9 +2372,34 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      t.diagnostic('two original receipts, four exact actions exercised, same work identities after cold reopen');
      repository.defaultBranchRef.name='fixture';
      await reopen();
-     const joint=await ask('verify-shared-supplement',{requestId:id});
+     const planning=join(config.root,'supplement-planning','supplement-'+id);
+     const sharedMembers=ProjectWork.prototype.sharedMembers;
+     const interrupted=t.mock.method(ProjectWork.prototype,'sharedMembers',async function(this:ProjectWork,...args:Parameters<typeof sharedMembers>){
+       const current=await sharedMembers.apply(this,args);
+       const attempt=(await readdir(planning)).find(name=>name.startsWith('combination-'));
+       if(args[1].group.id===id&&attempt&&await exists(join(planning,attempt,'member-1','init','launch.json')))
+         throw new Error('project_shared_supplement_binding_changed');
+       return current;
+     });
+     try{assert.equal((await ask('verify-shared-supplement',{requestId:id})).status,503);}
+     finally{interrupted.mock.restore();}
+     const first=(await readdir(planning)).find(name=>name.startsWith('combination-'))!;
+     const init=join(planning,first,'member-1','init');
+     // Simulate losing the controller before it could persist the refusal record.
+     await fsPromises.unlink(join(init,'not-started.json'));
+     const launch=await readFile(join(init,'launch.json'));
+     await reopen();
+     const interruptedState=await group();
+     assert.equal(interruptedState.validation.state,'pending_or_unknown');
+     assert.match(interruptedState.interruptedPreparation,/^[a-f0-9]{64}$/);
+     assert.equal((await ask('verify-shared-supplement',{requestId:id,reprepare:'0'.repeat(64)})).status,503);
+     assert.equal(await exists(join(planning,first+'-reprepared')),false);
+     const joint=await ask('verify-shared-supplement',{requestId:id,reprepare:interruptedState.interruptedPreparation});
      assert.equal(joint.status,202,JSON.stringify(joint));
      assert.equal(joint.value.waitingForOwner,true);
+     assert.deepEqual((await readdir(init)).sort(),['launch.json','stdin.bin']);
+     assert.deepEqual(await readFile(join(init,'launch.json')),launch);
+     assert.equal(await exists(join(planning,first+'-reprepared','member-2','validation','tests')),false);
      const pending=new URL(ownerURLs.at(-1)!);
      const groupOwnerHeaders={Authorization:'Owner '+pending.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
      const groupPreview=await fetch(url.origin+'/api/project-owner',{headers:groupOwnerHeaders}).then(res=>res.json()) as any;
@@ -2388,6 +2413,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.equal(groupResult.result.state,'tested',JSON.stringify(groupResult));
      assert.equal(groupResult.result.H,groupPreview.preview.candidate.H);
      assert.equal(groupResult.result.T,groupPreview.preview.tree);
+     assert.deepEqual((await group()).members.map((member:any)=>member.H),commits);
+     assert.equal((await group()).validation.H,groupResult.result.H);
      assert.deepEqual(await readFile(f.trace),after);
      assert.equal(JSON.parse(await readFile(join(f.root,'work-owner-comments.json'),'utf8')).length,priorComments+5);
      return;

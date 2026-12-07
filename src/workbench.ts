@@ -779,11 +779,13 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           try{
             const members=await work.sharedMembers(scope,decision),validation=await work.sharedSupplementCombination(scope,decision,members);
             const delivery=validation?.state==='tested'?await sharedDeliveryView(scope,group.id,validation.H).catch(()=>null):null;
+            const interruptedPreparation=validation?.state==='pending_or_unknown'?await work.sharedPreparationFingerprint(scope,decision,members):undefined;
             return {...value,members:group.members.map((member,index)=>({...member,H:members[index]!.H})),validation,delivery,
+              ...(interruptedPreparation?{interruptedPreparation}:{}),
               canVerify:!validation||['not_started','receipt_pending','clean'].includes(validation.state)||validation.state==='tested'&&!delivery};
           }catch(error){return {...value,reason:(error as Error).message};}
         },
-        async verify(scope,group,results,check){
+        async verify(scope,group,results,check,reprepare){
           const work=await openProjectWork(),planning=await work.sharedSupplementPlanning(group),decision=planning?.decision;
           if(!decision)throw new Error('project_shared_supplement_review_required');
           if(results.some((row,index)=>!row.successful||row.sharedDecisionSha256!==
@@ -795,7 +797,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               throw new Error('project_shared_supplement_binding_changed');
             const members=await work.sharedMembers(scope,decision);check();return members;
           };
-          return await work.sharedSupplementCombination(scope,decision,await current(),current)??{state:'pending_or_unknown'};
+          return await work.sharedSupplementCombination(scope,decision,await current(),current,reprepare)??{state:'pending_or_unknown'};
         }
       }}:{}),
       cancel:async(scope,target,id,text)=>{await(await openImplementation(scope,target.source)).cancelSupplement(target,id,text);}
@@ -1076,8 +1078,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           json(res,202,await withAI(()=>chat.reviewSupplementGroup(selection,body.requestId,body.member,body.revise)));return;
         }
         if(url.pathname.endsWith('/verify-shared-supplement')){
-          if(!exactKeys(body,['requestId']))throw new Error('project_supplement_invalid');
-          try{json(res,200,await chat.verifySupplementGroup(selection,body.requestId));}
+          if(!exactKeys(body,body?.reprepare===undefined?['requestId']:['requestId','reprepare'])||
+             body.reprepare!==undefined&&(typeof body.reprepare!=='string'||!/^[a-f0-9]{64}$/.test(body.reprepare)))throw new Error('project_supplement_invalid');
+          try{json(res,200,await chat.verifySupplementGroup(selection,body.requestId,body.reprepare));}
           catch(error){
             if(!(error instanceof SharedTestConfirmationRequired))throw error;
             const {proposal,tree,issue}=error,project=selection.repository.fullName;

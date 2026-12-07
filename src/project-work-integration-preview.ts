@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
 import {canonical} from './comparison.js';
-import {captureIntegrationGit,readIntegrationGit,readIntegrationGitRefusal,integrationGitCaptureSha,type GitStep} from './integration-git.js';
+import {captureIntegrationGit,readIntegrationGit,readIntegrationGitLaunch,readIntegrationGitRefusal,integrationGitCaptureSha,type GitStep} from './integration-git.js';
 import {inspectObjectSource} from './integration-objects.js';
 import {exists,regular,gitReadOnly,projectWorkspaceFileLimit,tree as workspaceTree,treeHash} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
@@ -282,6 +282,27 @@ export async function validateWorkIntegration(directory:string,input:WorkIntegra
 
 const previewInit=(directory:string):GitStep=>({cwd:join(directory,'objects.git'),
   args:['init','--bare','--object-format=sha1','--template='],stdin:Buffer.alloc(0)});
+
+/** Recognize an interrupted first preparation with no later stage or test to replay. */
+export async function inspectSharedPreparation(directory:string,input:WorkIntegrationPreviewInput,bytes:string){
+  const member=join(directory,'member-1'),init=join(member,'init'),step=previewInit(member);
+  const layout=[[directory,['member-1','shared-tests.json']],
+    [member,['init','objects.git','request.json']],[init,['launch.json','stdin.bin']],[step.cwd,[]]] as const;
+  for(const [path,expected] of layout){
+    await privateDirectory(path,false);
+    if(canonical((await readdir(path)).sort())!==canonical(expected))throw previewChanged();
+  }
+  const checkpoint=integrationOriginals(directory,false,['shared-tests.json','member-1']);
+  const unchanged=()=>{
+    for(const [path,expected] of layout)if(canonical(readdirSync(path).sort())!==canonical(expected))throw previewChanged();
+    checkpoint();
+  };
+  const request=await regular(join(member,'request.json')),tests=await regular(join(directory,'shared-tests.json'));
+  if(request.toString()!==canonical(input)||tests.toString()!==bytes)throw previewChanged();
+  const launch=await readIntegrationGitLaunch(init,step);
+  unchanged();
+  return {sha256:hash(canonical({directory,requestSha256:hash(request),testPlanSha256:hash(tests),launch})),unchanged};
+}
 const mergeStep=(directory:string,source:WorkIntegrationPreviewInput):GitStep=>({cwd:join(directory,'objects.git'),
   args:['merge-tree','--write-tree','--name-only','-z',source.B,source.H],stdin:Buffer.alloc(0),maxBytes:1024*1024});
 const previewWaiting=(input:WorkIntegrationPreviewInput)=>({state:'pending_or_unknown' as const,...input});
