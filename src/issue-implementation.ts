@@ -1,5 +1,5 @@
 import {implementationEditProfile,type EditProfile} from './repair-edits.js';
-import {implementationChoice,implementationPolicySource,implementationProjectFileToolsVersion,openExternalImplementation,readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
+import {implementationChoice,implementationPolicySource,implementationProjectFileToolsVersion,openExternalImplementation,readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI,type SupplementRecoveryReference} from './implementation-ai.js';
 import {selectedProviderOptions,type AIRuntimeChoice} from './ai-settings.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import {assertFirstSendFilesSync,checkFirstSendFiles,forgetEndedFirstSendReplacements,recordEndedFirstSendReplacement,ImplementationIssueSourceError,type FirstSendProof} from './implementation-first-send.js';
@@ -20,6 +20,7 @@ import type {ReviewedSupplement} from './project-supplement-review.js';
 import type {EndedRepairSupplement} from './project-chat.js';
 import type {ScopeBody} from './authority-contract.js';
 import type {RepairPlan} from './repair.js';
+import {assertEndedHostCurrent,requireEndedHostProof,type EndedHostFailureProof} from './implementation-readonly-failure.js';
 import {assertWorkCurrent} from './project-work-current.js';
 import type {CodexApiAccount} from './live-codex.js';
 
@@ -418,5 +419,79 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
     // Preserve the original error. An unsealed attempt stays unknown.
   }
   throw error;
+ }finally{await session?.close();}
+}
+
+/** A single further turn on the very same interrupted native session, with
+ * the original request, candidate base, checkout and permissions retained. */
+export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,request:ImplementationRequest,manifest:Row,
+  ref:SupplementRecoveryReference,input:string,external:ImplementationGate){
+ const {record,initial,current}=requireEndedHostProof(proof),plan=proof.plan as RepairPlan;
+ const operation=record.operationRoot,directory=join(operation,'supplement-recovery');
+ const native=request.nativeExecution,choice=implementationChoice(request,plan,manifest);
+ if(!native||choice&&choice.tool!=='codex'||!request.continuation?.amendment||request.continuation.endedRepair||
+    ref.proofSha256!==proof.proofSha256||ref.inputSha256!==hash(input)||ref.nativeDirectory!==join(directory,'native'))
+   throw new Error('implementation_supplement_recovery_binding_changed');
+ const {codexApiAccount}=await implementationBillingRoute(plan,request,choice);
+ const grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
+ validateProjectContract(plan.project!,grant);
+ await mkdir(directory,{mode:0o700});
+ let writer:RepairTools|undefined,lease:Awaited<ReturnType<typeof acquireWorkspace>>|undefined;
+ let session:BoundedCodexSession|undefined;
+ const refresh=async()=>{await external.refresh();if(await exists(join(operation,'revoked.json')))throw new Error('repair_revoked');};
+ const testGate={refresh,start:(effect:()=>void)=>external.check(effect),expectedImage:external.testImage};
+ const beforeTransport=()=>{
+   assertEndedHostCurrent(proof);
+   if(session?.sessionId!==ref.sessionId)throw new Error('implementation_supplement_recovery_session_changed');
+   lease=takeRetainedWorkspace(plan.workspace,proof.lease);
+   writer=new RepairTools(plan.workspace,directory,grant,lease,plan.nodeExecutable,structuredClone(current),plan.candidate.H,
+     async testDirectory=>projectModelTestResult(await testProject(plan.workspace,testDirectory,plan.project!,testGate)),
+     effect=>external.check(effect),refresh,undefined,undefined,initial,true);
+   writer.handoffVerifiedNativeCorrection(ref.sessionId,'resumed_implementer_session');
+ };
+ try{
+   assertEndedHostCurrent(proof);
+   session=await BoundedCodexSession.start({...selectedProviderOptions(choice,'codex',plan.codexExecutable),directory:ref.nativeDirectory,
+     operation,candidate:plan.candidate,role:'implementer',system:manifest.prompt.system,inputManifestSha256:manifest.inputManifestSha256,
+     scopeSource:plan.scopeSource,arrangementSource:'Continue one verified interrupted supplement in its original assigned checkout',
+     disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,
+     timeoutMs:ref.reportWaitMs,executionKind:plan.executionKind??'native_capture',
+     nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),resumeInterruptedFrom:ref.capture,
+       rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation',
+       ...(external.nativeCommandSession?{commandApproval:true}:{}),
+       ...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})},
+     beforeTurn:async()=>{await refresh();await external.refreshIssue?.();assertEndedHostCurrent(proof);},
+     beforeSendSync:()=>external.check(),
+     dispatchGate:send=>dispatchImplementation(external,send,beforeTransport)});
+   const codex=session;
+   external.nativeCommandSession?.(codex,async(digest,decision)=>{
+     await refresh();await external.refreshIssue?.();external.check(()=>codex.respondToCommandApproval(digest,decision));
+   });
+   const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H));
+   await session.close();session=undefined;
+   if(!writer||!lease||report.decision!=='implemented'||
+      !ownedProcessGroupEnded(JSON.parse((await regular(join(ref.nativeDirectory,'process.json'))).toString()).pid))
+     throw new Error('implementation_supplement_recovery_complete_report_required');
+   const capture=await readImplementationCapture(request,plan,manifest,ref.nativeDirectory,operation);
+   await verifyImplementationModel(request,plan,manifest,ref.nativeDirectory,false,ref);
+   if(capture.binding.sessionId!==ref.sessionId||capture.turns.length!==1||
+      canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(report))throw new Error('implementation_complete_capture_required');
+   const observed=await writer.observeEndedNativeChanges(),changed=writer.writableChanges(observed);
+   if(!changed.length)throw new Error('implementation_actual_change_and_tests_required');
+   const testsDirectory=join(directory,'post-repair'),tests=await testProject(plan.workspace,testsDirectory,plan.project!,testGate);
+   if(!tests.executionHealthy||!tests.passed)throw new Error('implementation_registered_tests_failed');
+   await mkdir(join(directory,'commit'),{mode:0o700});
+   const committed=await commitScopedCandidate(plan.workspace,directory,'commit',1,plan.candidate,observed,grant,writer,
+     'implement: finish original supplement for Issue #'+request.issue.number,'tongxu controlled implementation runner');
+   const testCandidateBinding=await bindProjectTestToCandidate(plan.workspace,committed.candidate,tests);
+   const diff=await gitReadOnly(plan.workspace,['diff','--no-ext-diff','--no-textconv','--binary',plan.project!.sourceCandidate.H,committed.candidate.H,'--']);
+   const result={status:'completed' as const,requestId:request.id,task:request.task,H0:plan.project!.sourceCandidate.H,H1:committed.candidate.H,
+     candidate:committed.candidate,changed,diff,treeSha256:treeHash(observed),testCandidateBinding,tests,testsDirectory,
+     modelTests:projectModelTestResult(tests),report,sessionId:ref.sessionId,completeCapture:true,newNativeContext:false,
+     nativeSessionResumed:true,supplementRecovery:ref,formalReview:false,published:false,userAccepted:false,
+     nativeRuntime:await readImplementationNativeRuntime(ref.nativeDirectory,native,request,plan,manifest)};
+   save(join(directory,'result.json'),result);writer.phase='closed';
+   await releaseWorkspace(plan.workspace,lease,'completed');
+   return result;
  }finally{await session?.close();}
 }

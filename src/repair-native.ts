@@ -37,6 +37,7 @@ export const boundedRoleDeveloperInstructions='Only the supplied role and fixed 
 export type InterruptedImplementationCapture={
   directory:string;history:string;files:Record<string,string>;
   issueReview?:true;
+  sameSupplement?:true;
 };
 export type NativeProjectExecution = {
   workspace: string;
@@ -368,7 +369,7 @@ export class BoundedCodexSession {
     const nativeResume=interruption?await interruptedImplementationThread(interruption):
       o.nativeProject?.resumeCompletedFrom?await completedNativeThread(o.nativeProject.resumeCompletedFrom,o.role):undefined;
     if(nativeResume&&(canonical(nativeResume.binding.candidate)!==canonical(o.candidate)||nativeResume.executable!==o.executable||
-      (interruption&&!interruption.issueReview?nativeResume.binding.run===o.operation||nativeResume.binding.workspace===o.nativeProject!.workspace:
+      (interruption&&!interruption.issueReview&&!interruption.sameSupplement?nativeResume.binding.run===o.operation||nativeResume.binding.workspace===o.nativeProject!.workspace:
         nativeResume.binding.run!==o.operation||nativeResume.binding.workspace!==o.nativeProject!.workspace||
         nativeResume.binding.inputManifestSha256!==o.inputManifestSha256||nativeResume.binding.scopeSource!==o.scopeSource)))
       throw new Error('native_resume_original_scope_changed');
@@ -880,12 +881,13 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   const reply=(id:number)=>replies.filter(m=>m.id===id&&!m.method);
   const scope=(b:ResultBinding)=>canonical({run:b.run,workspace:b.workspace,candidate:b.candidate,threadId:b.threadId,
     sessionId:b.sessionId,inputManifestSha256:b.inputManifestSha256,scopeSource:b.scopeSource});
-  const sameRun=link.interruption&&!link.interruption.issueReview?
+  const sameRun=link.interruption&&!link.interruption.issueReview&&!link.interruption.sameSupplement?
     original.binding.run!==binding.run&&original.binding.workspace!==binding.workspace&&original.binding.sessionId===binding.sessionId&&
     original.binding.threadId===binding.threadId&&canonical(original.binding.candidate)===canonical(binding.candidate):
     scope(original.binding)===scope(binding);
   if(original.proofSha256!==link.proofSha256||!sameRun||original.executable!==launch.command||
      link.interruption?.issueReview===true&&binding.role!=='reviewer'||
+     link.interruption?.sameSupplement===true&&binding.role!=='implementer'||
      sent.some(m=>m.method==='thread/start')||resumes.length!==1||resume.id!==binding.nativeResumeReplyId||
      resume.params?.threadId!==binding.threadId||resume.params?.cwd!==binding.workspace||resume.params?.excludeTurns!==true||
      histories.length!==2||histories[0].id>=resume.id||histories[1].id<=resume.id||

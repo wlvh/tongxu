@@ -388,12 +388,12 @@ export class RepairTools {
     const path=join(this.operation,'handoff-'+this.lease.generation+'-'+(++this.handoffSerial)+'.json');
     await writeFile(path,this.handoffContents(sessionId,sessionContinuity,treeHash(this.expected)),{flag:'wx',mode:0o600});this.phase='write';
   }
-  handoffVerifiedNativeCorrection(sessionId:string){
+  handoffVerifiedNativeCorrection(sessionId:string,continuity:'new_implementer_context'|'resumed_implementer_session'='new_implementer_context'){
     if(!this.nativeGitFiles||!this.grant.allowRepair||this.phase!=='read'||
        readFileSync(join(this.workspace,'.git','tongxu-writer.json'),'utf8')!==JSON.stringify(this.lease))
       throw new Error('implementation_write_handoff_changed');
     const path=join(this.operation,'handoff-'+this.lease.generation+'-'+(++this.handoffSerial)+'.json');
-    writeFileSync(path,this.handoffContents(sessionId,'new_implementer_context',treeHash(this.expected)),{flag:'wx',mode:0o600});
+    writeFileSync(path,this.handoffContents(sessionId,continuity,treeHash(this.expected)),{flag:'wx',mode:0o600});
     this.phase='write';
   }
   assertInitialImplementationHandoff(sessionId:string|undefined,retainedTree?:string){

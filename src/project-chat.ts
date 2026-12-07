@@ -47,7 +47,7 @@ type ContinuedSupplementMember={member:string;target:SupplementTarget;proofSha25
 type SupplementCoordination={anchor:string|null;continuedFrom?:string;continuedBy?:string;proofSha256?:string};
 export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<SupplementTargets>;
   registered(scope:ProjectChatScope,target:SupplementTarget):Promise<boolean>;
-  read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement,prepareOnly?:boolean):Promise<string|import('./issue-implementation-controls.js').SupplementRenewal>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
+  read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement,prepareOnly?:boolean,explicit?:boolean):Promise<string|import('./issue-implementation-controls.js').SupplementRenewal>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
   group?:{
     state(scope:ProjectChatScope,group:SupplementGroup,results:Row[]):Promise<Row>;
     continuedMembers?(scope:ProjectChatScope,group:SupplementGroup):Promise<ContinuedSupplementMember[]>;
@@ -701,7 +701,7 @@ export class ProjectChat{
         return true;
       }))break;
       const beforeRegistration=()=>{const current=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(row.id) as Row;if(!this.accepting||current.cancelled||current.compiled!==compiled)throw new Error('project_supplement_cancelled_or_changed');};
-      const prepared=await this.supplements.work(scope,target,compiled,this.supplementText(row),beforeRegistration,endedRepair,prepareOnly);
+      const prepared=await this.supplements.work(scope,target,compiled,this.supplementText(row),beforeRegistration,endedRepair,prepareOnly,explicit);
       if(typeof prepared!=='string')return {newModelInputs:0 as const,originalRequestsRetained:true,renewal:prepared};
       break;
     }

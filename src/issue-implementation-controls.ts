@@ -6,7 +6,7 @@ import type {ReviewedSupplement,SupplementReviewInput} from './project-supplemen
 import {retainedProjectAdditions} from './implementation-edits.js';
 import {readCodingWorkflowSource,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {readEndedReadonlyImplementationFailure,readEndedNativeImplementationFailure,endedNativeTimeout,readEndedProjectEditRejection,isRestartableHostFailure,recordedHostFailure,requireEndedHostProof,readEndedHostReport,isEndedHostFailure,observeReadonlyWorkspace,type EndedHostFailureProof} from './implementation-readonly-failure.js';
-import {captureImplementationAI,parseImplementationAI,readExternalImplementation,readExternalImplementationRefusal,readImplementationCapture,verifyImplementationModel,type ImplementationAI} from './implementation-ai.js';
+import {captureImplementationAI,parseImplementationAI,readExternalImplementation,readExternalImplementationRefusal,readImplementationCapture,readAcceptedNativeImplementation,verifyImplementationModel,type ImplementationAI,type SupplementRecoveryReference} from './implementation-ai.js';
 import {assertWorkCurrent,type CurrentCheckRef} from './project-work-current.js';
 import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidation} from './project-work-preparation.js';
 import {assertFixedWorkspaceSnapshot,observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
@@ -33,7 +33,7 @@ import {assertTaskObservationCurrentSync,observeTaskWorkspace} from './task-sour
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {withQueueRepairLock} from './queue-repair.js';
-import {prepareIssueImplementation,runIssueImplementation,runValidationCorrection,validationCorrectionInput,type ImplementationRequest,type RetainedNativeImplementation} from './issue-implementation.js';
+import {prepareIssueImplementation,runIssueImplementation,runNativeSupplementRecovery,runValidationCorrection,validationCorrectionInput,type ImplementationRequest,type RetainedNativeImplementation} from './issue-implementation.js';
 import {bindProjectTestToCandidate,validProjectOutputDirectories,type ProjectContract,type ProjectRequest} from './project-repair.js';
 import {parseDockerConfig,type DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
@@ -1552,8 +1552,13 @@ export class IssueImplementationControls{
       const continuation=request.continuation!,amendment=continuation.amendment;
       const planning=amendment&&!historical?await this.supplementReviewStatus?.(supplementReviewInput(entry.repository,
         target,supplementBase(continuation),compiled,text,continuation.endedRepair)):null;
-      let recipient:null|{role:string;work:string;sessionId:string}=null;
-      if(amendment&&(report||state.phase==='active_or_unknown'||state.validationFailure))try{
+      let recipient:null|{role:string;work:string;sessionId:string}=null,acceptedRequirement=false;
+      if(amendment&&report?.supplementRecovery){
+        const accepted=await readAcceptedNativeImplementation(state);
+        if(!accepted||accepted.sessionId!==report.sessionId)throw new Error('project_supplement_original_delivery_changed');
+        recipient={role:'implementer',work:target.source,sessionId:accepted.sessionId};
+        acceptedRequirement=report.report?.decision==='implemented';
+      }else if(amendment&&(report||state.phase==='active_or_unknown'||state.validationFailure))try{
         const failure=!report&&state.validationFailure?await readRecordedValidationFailure(state):null;
         const native=failure?.nativeDirectory??await validationResultCapture(report?state:
           {...state,result:state.firstInputContinuation?{firstInputContinuation:state.firstInputContinuation}:null});
@@ -1569,11 +1574,19 @@ export class IssueImplementationControls{
           if(canonical(input.taskAndEvidence.continuationEvidence)!==canonical(continuation))throw new Error('project_supplement_original_delivery_changed');
         }else if(canonical(input.request)!==canonical(report?.validationCorrection?request:expected))throw new Error('project_supplement_original_delivery_changed');
         recipient={role:'implementer',work:target.source,sessionId:capture.binding.sessionId};
+        const decision=JSON.parse(capture.turns.at(-1)?.final?.text??'null')?.decision;
+        acceptedRequirement=decision==='implemented'||decision==='no_change';
       }catch(error){if(report)throw error;}
+      if(amendment&&!recipient&&!historical){
+        const accepted=await readAcceptedNativeImplementation(state).catch(()=>null);
+        if(accepted)recipient={role:'implementer',work:target.source,sessionId:accepted.sessionId};
+      }
       const testedSupplement=amendment&&report?.tests?.passed===true&&report.tests.tools?.some((tool:Row)=>tool.id===supplementTestId(amendment)&&tool.exitCode===0);
       const environmentChanged=!!testedSupplement&&!historical&&testedImage!==(await this.predecessorVerification(q,continuation)).imageId;
       const coveringCandidate=testedSupplement&&!environmentChanged?provenHead(report):null;
-      const resumable=!!amendment&&!historical&&!state.stopped&&!this.active.has(target.source+':'+compiled)&&['registered','prepared'].includes(state.phase);
+      const recoveryAvailable=!historical&&this.canRecoverSupplement(state)&&!this.active.has(target.source+':'+compiled);
+      const resumable=!!amendment&&!historical&&!state.stopped&&!this.active.has(target.source+':'+compiled)&&
+        (['registered','prepared'].includes(state.phase)||recoveryAvailable);
       const successful=!historical&&(amendment?!!coveringCandidate:['completed','no_change'].includes(state.result?.status)&&!!report);
       const endedRepair=continuation.endedRepair;
       const approvalVerified=!!endedRepair&&!!amendment&&!historical&&'executionKind' in entry&&
@@ -1581,9 +1594,9 @@ export class IssueImplementationControls{
           await this.predecessorVerification(q,continuation)))===canonical(amendment);
       const ordinaryRepairSettled=approvalVerified&&successful&&!!recipient&&!this.active.has(target.source+':'+compiled)&&
         !await exists(join(state.plan.workspace,'.git','tongxu-writer.json'))&&state.plan.resourceRequests.every((resource:string)=>!!q.resources().settledOutcome(resource));
-      const adopted=!!amendment&&!!recipient&&(!endedRepair||approvalVerified);
+      const adopted=!!amendment&&!!recipient&&acceptedRequirement&&(!endedRepair||approvalVerified);
       const nativeSessionResumed=report?.nativeSessionResumed===true;
-      return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null,...(amendment.shared?{sharedDecisionSha256:amendment.shared.inputSha256}:{})}:{}),status:state.phase,reason:state.reason||(environmentChanged?'project_supplement_test_environment_changed':endedRepair&&!approvalVerified?'project_supplement_review_required':original.reason),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:!nativeSessionResumed,nativeSessionResumed,...(historical?{historical:true}:{})};
+      return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),...(recoveryAvailable?{recoveryAvailable:true}:{}),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null,...(amendment.shared?{sharedDecisionSha256:amendment.shared.inputSha256}:{})}:{}),status:state.phase,reason:state.reason||(environmentChanged?'project_supplement_test_environment_changed':endedRepair&&!approvalVerified?'project_supplement_review_required':original.reason),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:!nativeSessionResumed,nativeSessionResumed,...(historical?{historical:true}:{})};
     }finally{q.close();}
   }
   private async supplementMaterial(entry:Entry,source:{path:string;H:string},transitions:{before:string;after:string}[]){
@@ -1610,12 +1623,95 @@ export class IssueImplementationControls{
     if(!fallback)throw new Error('implementation_observation_material_missing');
     return [...surviving,fallback.path];
   }
-  async workSupplement(target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement,prepareOnly=false){
+  private canRecoverSupplement(state:Row){
+    const request=state.plan?.request;
+    return state.phase==='active_or_unknown'&&state.reason==='executor_wait_timeout'&&!state.stopped&&
+      !state.supplementRecovery&&!state.firstInputContinuation&&!state.validationFailure&&!!request?.nativeExecution&&
+      !!request.continuation?.amendment&&!request.continuation.endedRepair;
+  }
+  private async recoverSupplement(entry:Entry,id:string,before:()=>void){
+    const key=entry.id+':'+id;
+    if(this.active.has(key))return;
+    const work=(async()=>{
+      const q=await QueueStore.open(entry.store),records=q.issueImplementations();
+      try{
+        const original=records.state(entry.id,id);
+        return await withQueueRepairLock(entry.store,original.operation,async()=>{
+          const state=records.state(entry.id,id);
+          if(!this.canRecoverSupplement(state))throw new Error('implementation_supplement_recovery_binding_changed');
+          const fixed=state.plan,request=fixed.request as ImplementationRequest,continuation=request.continuation!;
+          const authority=q.authority(),profile=authority.configuration().profile;
+          const {authorization,missing}=this.supplementAuthority(q,entry,state);
+          if(missing.length)throw new Error('owner_authorization_expired');
+          const consent=this.definitionConsentBaseline(q,entry,state);
+          const refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
+          for(const sha of [...Object.values(authorization),...(consent?[consent]:[])])
+            for(const ref of authority.sourceRequests(sha))refs.set(ref.proposalSha256,ref);
+          let observations:OwnerObservation[]=[];
+          const refreshIssue=()=>this.readAdoptedIssue(entry.id,request.issue).then(()=>{});
+          const refresh=async()=>{
+            before();
+            if(!this.accepting||this.retired.has(entry.id))throw new Error('implementation_stopped');
+            await this.catalog(entry.id);
+            if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');
+            await this.verify();await refreshIssue();await this.checkSupplementPredecessor(entry,request,true);
+            const path=join(entry.store,'implementation-authority',randomUUID());
+            await mkdir(path,{recursive:true,mode:0o700});
+            observations=await Promise.all([...refs.values()].map(ref=>this.readImplementationOwner(profile,ref,path,true)));
+            before();records.check(entry.id,id,observations);
+          };
+          await refresh();
+          const verification=await this.checkSupplementApproval(entry,q,continuation);
+          const proof=await readEndedNativeImplementationFailure(state,{checkId:randomUUID(),generation:1,controllerReturned:true,supplementRecovery:true});
+          const manifestPath=join(fixed.operationRoot,'input-manifest.json');
+          const manifest=JSON.parse((await regular(manifestPath)).toString());
+          const input=canonical({
+            task:'Finish the previously received supplement in this same session. Preserve the retained work and use the original conversation for the requirement. Review the existing changes against that requirement, then return the complete implementation report. The host will run the approved registered validation and create the candidate from the result.',
+            receipt:id,requirementSha256:continuation.amendment!.inputSha256,
+            retained:{treeSha256:proof.record.treeSha256,changed:proof.record.changed},
+            project:{workspace:fixed.workspace,candidateH:proof.plan.candidate.H}
+          });
+          const files=Object.fromEntries([
+            ...['binding.json','launch.json','native-project.json','process.json','native-boundary-failure.json'].map(name=>join(proof.record.nativeDirectory,name)),
+            ...['process.json','stdin.ndjson','stdout.ndjson'].map(name=>join(proof.record.history,name))
+          ].map(path=>{const digest=proof.record.files[path];if(!isAuthorityDigest(digest))throw new Error('implementation_supplement_recovery_binding_changed');return [path,digest];}));
+          const ref:SupplementRecoveryReference={nativeDirectory:join(fixed.operationRoot,'supplement-recovery','native'),
+            inputSha256:hash(input),proofSha256:proof.proofSha256,sessionId:proof.record.sessionId,
+            reportWaitMs:Math.max(proof.plan.timeoutMs,600000),
+            capture:{directory:proof.record.nativeDirectory,history:proof.record.history,files,sameSupplement:true}};
+          before();records.prepareSupplementRecovery(entry.id,id,proof,ref,observations);
+          const accepting=()=>{before();if(!this.accepting||this.retired.has(entry.id))throw new Error('implementation_stopped');};
+          const result=await runNativeSupplementRecovery(proof,request,manifest,ref,input,{
+            refresh,refreshIssue,testImage:verification.imageId,unsent:()=>{},
+            check:(effect,shared)=>{accepting();this.checkImplementation(q,entry.id,id,observations,effect,shared);},
+            dispatch:()=>{accepting();records.dispatchSupplementRecovery(entry.id,id,proof,ref,observations);},
+            nativeCommandSession:(session,respond)=>this.nativeCommandSessions.set(key,{session,respond})
+          });
+          const completed=records.complete(entry.id,id,result);
+          q.tasks().observe(q.tasks().definition(state.task),await observeTaskWorkspace(q.tasks().definition(state.task)));
+          records.problem(entry.id,id,'');
+          return completed;
+        });
+      }catch(error){records.problem(entry.id,id,error instanceof Error?error.message:'implementation_supplement_recovery_failed');throw error;}
+      finally{this.nativeCommandSessions.delete(key);q.close();}
+    })();
+    this.active.set(key,work);
+    work.then(result=>{if(result.result?.status==='completed')return this.finished?.(result.plan.request.continuation.originalTarget);})
+      .catch(()=>{}).finally(()=>this.active.delete(key));
+  }
+  async workSupplement(target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement,prepareOnly=false,explicit=false){
     await this.catalog(target.source);await this.verify();if(this.retired.has(target.source))throw new Error('implementation_prepared_work_retired');const entry=this.entry(target.source),q=await QueueStore.open(entry.store);let existing:ImplementationRequest|undefined;
     try{if(q.issueImplementations().requests(target.source).some(r=>r.id===id))existing=q.issueImplementations().original(target.source,id);}finally{q.close();}
     if(existing){
       if(canonical(existing.continuation?.endedRepair??null)!==canonical(endedRepair??null))throw new Error('formal_repair_inbox_binding_changed');
       await this.boundSupplement(target,id,text);beforeRegistration();
+      const queue=await QueueStore.open(entry.store);
+      let recoverable=false;
+      try{recoverable=this.canRecoverSupplement(queue.issueImplementations().state(target.source,id));}finally{queue.close();}
+      if(recoverable){
+        if(explicit&&!prepareOnly)await this.recoverSupplement(entry,id,beforeRegistration);
+        return id;
+      }
       await this.prepareSelected(target.source,{requestId:id,issueNumber:existing.issue.number},{entry,continuation:existing.continuation!,beforeRegistration});
     }else{
       const source=await this.supplementSource(target);if(!source.ready)throw new Error(source.reason??'project_supplement_original_pending_or_unknown');

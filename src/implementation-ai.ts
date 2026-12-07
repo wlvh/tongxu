@@ -1,5 +1,5 @@
 import {implementationEditProfile} from './repair-edits.js';
-import {projectFileMovesVersion,projectRepairToolsFor,regular} from './repair-workspace.js';
+import {projectFileMovesVersion,projectRepairToolsFor,regular,exists} from './repair-workspace.js';
 import {captureRoleAI,currentAIPreferences,parseAIPreferences,type AIPreferenceSnapshot} from './ai-settings.js';
 import {canonical} from './comparison.js';
 import {join} from 'node:path';
@@ -12,10 +12,14 @@ import {openNativeClaudeProject,readNativeClaudeProject} from './live-claude-pro
 import {isAdditionalProgram} from './ai-programs.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {Candidate} from './live-codex.js';
-import {implementationOutputSchema,readRepairSession,verifyCapturedImplementationResume} from './repair-native.js';
+import {implementationOutputSchema,readRepairSession,verifyCapturedImplementationResume,type InterruptedImplementationCapture} from './repair-native.js';
 import {hash} from './snapshot.js';
+import {checkCapture} from './live-process.js';
 type Row=Record<string,any>;
 export type ImplementationAI=AIPreferenceSnapshot;
+export type SupplementRecoveryReference={nativeDirectory:string;proofSha256:string;inputSha256:string;
+  sessionId:string;capture:InterruptedImplementationCapture;reportWaitMs:number};
+
 export async function readImplementationNativeRuntime(directory:string,requested:string,request?:Row,plan?:Row,manifest?:Row){
  if(request&&plan&&manifest){
    const capture=await readExternalImplementation(request,plan,manifest,directory);
@@ -154,8 +158,47 @@ export async function readImplementationCapture(request:Row,plan:Row,manifest:Ro
  return {binding:{role:'implementer',run:operation,sessionId:native.sessionId,inputManifestSha256:manifest.inputManifestSha256},
    turns:[{final:{text:JSON.stringify(native.report)}}]};
 }
+/** The original acknowledgement proves delivery even when the implementation
+ * never returned a complete report. Approval and outcomes are checked by the
+ * original consumer, independently of this observation. */
+export async function readAcceptedNativeImplementation(state:Row){
+ const fixed=state.plan,request=fixed?.request,operation=fixed?.operationRoot;
+ if(!request?.nativeExecution||!request.continuation?.amendment||
+    !['active_or_unknown','returned'].includes(state.phase)||state.firstInputContinuation||request.retainedNative)return null;
+ const planBytes=await regular(fixed.path),plan=JSON.parse(planBytes.toString());
+ const read=async(path:string)=>JSON.parse((await regular(path,16*1024*1024)).toString());
+ const manifest=await read(join(operation,'input-manifest.json'));
+ const {inputManifestSha256,...material}=manifest;
+ if(hash(planBytes)!==fixed.sha256||manifest.planSha256!==fixed.sha256||
+    canonical(manifest.request)!==canonical(request)||hash(canonical(material))!==inputManifestSha256||
+    externalImplementationChoice(request,plan,manifest))return null;
+ const directory=join(operation,'implementer');
+ if(await exists(join(directory,'capture-status.json')))await checkCapture(directory);
+ const binding=await read(join(directory,'binding.json')),inputs=await read(join(directory,'inputs.json'));
+ if(binding.role!=='implementer'||binding.run!==operation||binding.workspace!==plan.workspace||
+    binding.inputManifestSha256!==inputManifestSha256||binding.sourceKind!==(plan.executionKind??'native_capture')||
+    canonical(binding.candidate)!==canonical(plan.candidate)||binding.turnIds.length!==1||inputs.length!==1||
+    binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))return null;
+ const frames=async(name:string)=>(await regular(join(directory,name),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
+ const sent=await frames('stdin.ndjson'),received=await frames('stdout.ndjson');
+ const starts=sent.filter(frame=>frame.method==='thread/start');
+ const prompts=sent.filter(frame=>frame.method==='turn/start');
+ const replies=(id:unknown)=>received.filter(frame=>!frame.method&&frame.id===id);
+ if(starts.length!==1||prompts.length!==1)return null;
+ const thread=replies(starts[0].id),turn=replies(prompts[0].id),input=inputs[0];
+ if(thread.length!==1||thread[0].error||thread[0].result?.thread?.id!==binding.threadId||
+    thread[0].result?.thread?.sessionId!==binding.sessionId||typeof binding.sessionId!=='string'||
+    prompts[0].params?.threadId!==binding.threadId||typeof input.input!=='string'||
+    canonical(prompts[0].params?.input)!==canonical([{type:'text',text:input.input}])||
+    canonical(input.subjectCandidate)!==canonical(plan.candidate)||
+    canonical(input.schema)!==canonical(implementationOutputSchema(plan.candidate.H))||
+    canonical(prompts[0].params.outputSchema)!==canonical(input.schema)||
+    turn.length!==1||turn[0].error||turn[0].result?.turn?.id!==binding.turnIds[0])return null;
+ await verifyImplementationModel(request,plan,manifest,directory);
+ return {sessionId:binding.sessionId as string};
+}
 /** Frozen settings are proved against original wire replies, never today's UI. */
-export async function verifyImplementationModel(request:Row,plan:Row,manifest:Row,directory:string,unsent=false){
+export async function verifyImplementationModel(request:Row,plan:Row,manifest:Row,directory:string,unsent=false,recovery?:SupplementRecoveryReference){
  const choice=implementationChoice(request,plan,manifest),tools=request.nativeExecution?[]:implementationTools(request,plan,manifest);
  if(externalImplementationChoice(request,plan,manifest)){
    if(unsent)throw new Error('implementation_native_acp_first_input_unverified');
@@ -173,11 +216,11 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
    const binding=await read('binding.json');
    const resumption=await read('implementation-resume.json');
    if(binding.nativeResumeReplyId!==resumes[0].id||
-      canonical(resumption.interruption??null)!==canonical(request.retainedNative?.capture??null))
+      canonical(resumption.interruption??null)!==canonical(recovery?.capture??request.retainedNative?.capture??null))
      throw new Error('implementation_native_execution_changed');
    await verifyCapturedImplementationResume(directory,binding,sent,await regular(join(directory,'stdout.ndjson'),16*1024*1024));
   }
-  if(request.retainedNative&&!resumes.length)throw new Error('implementation_native_execution_changed');
+  if((request.retainedNative||recovery)&&!resumes.length)throw new Error('implementation_native_execution_changed');
   const expected=request.nativeExecution==='inherit'?undefined:request.nativeExecution;
   const reply=received.filter(x=>!x.method&&x.id===start?.id);
   const configRequests=sent.filter(x=>x.method==='config/read'),accountRequests=sent.filter(x=>x.method==='account/read');
@@ -204,7 +247,16 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
     throw new Error('implementation_native_execution_changed');
   if(!unsent){
    const input=JSON.parse(turns[0].params.input[0].text);
-   nativeImplementationInput(input,request,plan,manifest);
+   if(recovery){
+     const binding=await read('binding.json');
+     if(binding.sessionId!==recovery.sessionId||recovery.nativeDirectory!==directory||
+        hash(canonical(input.taskAndEvidence))!==recovery.inputSha256||
+        input.rolePolicy?.source!==implementationPolicySource(request)||
+        input.rolePolicy?.text!==manifest.prompt.system||
+        input.taskAndEvidence?.receipt!==request.id||
+        input.taskAndEvidence?.requirementSha256!==request.continuation?.amendment?.inputSha256)
+       throw new Error('implementation_native_input_changed');
+   }else nativeImplementationInput(input,request,plan,manifest);
   }
  }else if(starts.length!==1||canonical(starts[0].params.dynamicTools)!==canonical(tools))throw new Error('implementation_edit_profile_changed');
  if(!choice)return tools;

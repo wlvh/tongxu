@@ -63,12 +63,17 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   throw new Error('implementation_validation_capture_changed');
  if(isEndedHostFailure(state.result.failureKind))return readEndedHostReport(state);
  if(state.result.completeCapture){
-  const root=state.plan.operationRoot,native=await validationResultCapture(state);
+  const root=state.plan.operationRoot,recovery=state.result.supplementRecovery;
+  if(recovery&&(canonical(recovery)!==canonical(state.supplementRecovery?.ref)||
+    recovery.nativeDirectory!==join(root,'supplement-recovery','native')||
+    recovery.sessionId!==state.result.sessionId||!state.result.nativeSessionResumed))
+    throw new Error('implementation_supplement_recovery_binding_changed');
+  const native=recovery?.nativeDirectory??await validationResultCapture(state);
   const manifest=JSON.parse((await regular(join(root,'input-manifest.json'))).toString()),{inputManifestSha256,...original}=manifest;
   const plan=JSON.parse((await regular(state.plan.path)).toString());
   const capture=await readImplementationCapture(state.plan.request,plan,manifest,native,root);
-  await verifyImplementationModel(state.plan.request,plan,manifest,native);await verifyImplementationEdits(state,plan,manifest,native);
-  if(state.result.validationCorrection||state.plan.request.retainedNative){
+  await verifyImplementationModel(state.plan.request,plan,manifest,native,false,recovery);await verifyImplementationEdits(state,plan,manifest,native);
+  if(recovery||state.result.validationCorrection||state.plan.request.retainedNative){
    const resumed='nativeResumeReplyId' in capture.binding&&capture.binding.nativeResumeReplyId!==undefined;
    if(resumed!==(state.result.nativeSessionResumed===true)||state.result.newNativeContext===resumed)
     throw new Error('implementation_validation_capture_changed');
@@ -88,7 +93,7 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');
   if((covered||state.result.status==='completed')&&manifest.request.workspaceRequest.projectFiles){
    try{
-    const postRepair=state.result.validationCorrection?join(root,'validation-correction','post-repair'):join(root,'attempt-1','post-repair-1');
+    const postRepair=recovery?join(root,'supplement-recovery','post-repair'):state.result.validationCorrection?join(root,'validation-correction','post-repair'):join(root,'attempt-1','post-repair-1');
     const validation=validationCallId===undefined
      ? await readFailedValidationTests(postRepair,plan,false)
      : await readLatestProjectToolValidation(state.result.validationCorrection?join(root,'validation-correction'):root,native,plan);

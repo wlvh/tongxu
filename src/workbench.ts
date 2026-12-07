@@ -607,7 +607,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(!repair.owned)return repair;
         return {...repair,canRequestReview:pending?.H1===repair.H1&&pending?.canRequestReview,planning:pending?.H1===repair.H1?pending?.planning:undefined};
       },
-      work:async(scope,target,id,text,before,endedRepair,prepareOnly)=>{
+      work:async(scope,target,id,text,before,endedRepair,prepareOnly,explicit)=>{
         const controls=await openImplementation(scope,target.source);
         if(!endedRepair){
           if((await formalForSupplement(scope,target))?.owned)throw new Error('formal_repair_supplement_waiting_checkpoint');
@@ -617,7 +617,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             if(!H1||!await controls.ordinarySupplementContainsRepair(target,H1,repair.repairedH))throw new Error(supplementLineagePending);
           }
         }
-        return controls.workSupplement(target,id,text,before,endedRepair,prepareOnly);
+        return controls.workSupplement(target,id,text,before,endedRepair,prepareOnly,explicit);
       },
       ...(p.projectWork?{review:async(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string)=>{
         const repair=await formalForSupplement(scope,target,id,text),ended=repair?.endedRepair;

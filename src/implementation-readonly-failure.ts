@@ -19,7 +19,7 @@ import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implemen
 import {exactKeys} from './authority-contract.js';
 import {assertRejectedEditInventory,checkRejectedProjectEdit,rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 type Row=Record<string,any>;
-export type EvidenceCheck={checkId:string;generation:number;controllerReturned:boolean;retained?:Row};
+export type EvidenceCheck={checkId:string;generation:number;controllerReturned:boolean;retained?:Row;supplementRecovery?:true};
 export type EndedHostFailureProof={record:Row;observation:Row;proofSha256:string;plan:Row;initial:Tree;current:Tree;lease:Lease;testClients:number[]};
 type TestResult={callId:string;passed:boolean;exitCode:number;toolsRequested:number};
 const issued=new WeakMap<object,string>(),json=async(path:string)=>JSON.parse((await regular(path,32*1024*1024)).toString());
@@ -344,7 +344,8 @@ function terminalNativeItems(items:Row[]){
  * reads history only, so this cannot consume another model input. */
 export async function readEndedNativeImplementationFailure(s:Row,options:EvidenceCheck):Promise<EndedHostFailureProof>{
  const fixed=s.plan,request=fixed?.request,op=fixed?.operationRoot;
- if(!fixed||!request?.nativeExecution||request.continuation||s.firstInputContinuation||s.validationFailure||
+ const ordinarySupplement=options.supplementRecovery&&request?.continuation?.amendment&&!request.continuation.endedRepair;
+ if(!fixed||!request?.nativeExecution||Boolean(request.continuation)!==Boolean(ordinarySupplement)||s.firstInputContinuation||s.validationFailure||
     s.reason!=='executor_wait_timeout'||!/^[0-9a-f-]{36}$/.test(options.checkId))fail('native_timeout_original_required');
  const {plan,manifest,initial,grant}=await readFirstSendMaterial(fixed);
  const workspace=plan.workspace,native=join(op,'implementer'),path=join(workspace,'.git','tongxu-writer.json');
