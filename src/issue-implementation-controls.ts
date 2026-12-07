@@ -800,7 +800,9 @@ export class IssueImplementationControls{
     const q=await QueueStore.open(entry.store);
     try{
       const original=q.issueImplementations().original(entry.id,entry.workRequestId);
-      const definition=await workValidationDefinition(entry,original);
+      // The completed predecessor contributes its frozen definition, while
+      // the supplement has its own reviewed plan and current dispatch checks.
+      const definition=await workValidationDefinition(entry,original,true);
       const {ordinaryTools}=await ordinaryTestPlan(state.plan.request.workspaceRequest);
       return {...definition,...(entry.testEnvironment||ordinaryTools.some(t=>t.id==='work-acceptance')?{}:{originalDefinitionStatus:'superseded_by_reviewed_revision'}),
         supplement:{...amendment.validation,requirementSha256:amendment.inputSha256,readOnly:true}};

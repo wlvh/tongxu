@@ -2299,7 +2299,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      await unrelated;
      const originalGrant=(await get('/api/project-work')).value.development;
      assert.ok(originalGrant?.expiresAt);
-     const Clock=Date,offset=Date.parse(originalGrant.expiresAt)-Clock.now()+1;
+     const historicalCheck=JSON.parse(await readFile(b.done.draft.currentCheck.path,'utf8'));
+     const Clock=Date,offset=Math.max(Date.parse(originalGrant.expiresAt),Date.parse(historicalCheck.expiresAt))-Clock.now()+1;
      assert.ok(offset>0);
      await writeFile(join(f.root,'work-owner-comments.json.clock'),String(offset));
      globalThis.Date=new Proxy(Clock,{
