@@ -4,7 +4,7 @@ import test from 'node:test';
 import childProcess from 'node:child_process';
 import {syncBuiltinESMExports} from 'node:module';
 import assert from 'node:assert/strict';
-import {cp,mkdtemp,mkdir,writeFile,readFile,rm,readdir,rename,symlink} from 'node:fs/promises';
+import {cp,mkdtemp,mkdir,writeFile,readFile,rm,readdir,rename,symlink,utimes} from 'node:fs/promises';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
@@ -21,7 +21,7 @@ import {readProjectExplanation,runProjectExplanation} from '../../src/project-de
 import {LiveProcess} from '../../src/live-process.js';
 import {BoundedCodexSession,implementationOutputSchema,nativeProjectInput,readRepairSession} from '../../src/repair-native.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
-import {previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
+import {integrationOriginals,previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
 import {ProjectWorkOwner} from '../../src/project-work-owner.js';
 import {parseWorkProposal} from '../../src/project-work-contract.js';
 import {nativePreparationInstructions,workPreparationSchema,workPreparationInstructions,workPreparationInstructionsV1,workPreparationInstructionsV2,workPreparationInstructionsV3,workPreparationVersion,parseWorkPreparationOutput} from '../../src/project-work-contract.js';
@@ -33,6 +33,20 @@ import type {AIRuntimeChoice} from '../../src/ai-settings.js';
 import {captureWorkBilling,sealWorkCurrent,assertWorkCurrent,assertCurrentAttemptEnded} from '../../src/project-work-current.js';
 import {fixture as repairFixture} from '../w5/repair-fixture.js';
 import {supplementPlanningDirectory,supplementPlanningStatus} from '../../src/project-supplement-planning.js';
+
+test('integration preparation accepts a metadata refresh but rejects changed bytes',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'tongxu-prepare-evidence-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const path=join(directory,'request.json');
+  await writeFile(path,'original');
+  const unchanged=integrationOriginals(directory,false,['request.json'],true);
+  const fixedTime=new Date('2001-01-01T00:00:00Z');
+  await utimes(path,fixedTime,fixedTime);
+  unchanged();
+  await writeFile(path,'modified');
+  await utimes(path,fixedTime,fixedTime);
+  assert.throws(unchanged,/project_work_integration_review_evidence_changed/);
+});
 import {readReviewedSupplement} from '../../src/project-supplement-review.js';
 import {IssueImplementationControls,supplementTestPlan} from '../../src/issue-implementation-controls.js';
 const scope={account:{id:1,login:'fixture'},repository:{id:2,nodeId:'REPO2',fullName:'fixture/project'}} as ProjectChatScope;

@@ -1,5 +1,5 @@
 import {mkdir,readdir,writeFile} from 'node:fs/promises';
-import {lstatSync,readdirSync} from 'node:fs';
+import {lstatSync,readFileSync,readdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {DatabaseSync} from 'node:sqlite';
@@ -22,13 +22,28 @@ const previewStageFile=(name:string,stage:PreviewStage)=>name===stage||name.star
 
 // Capture the original requests, receipts and tool output around their full
 // read. The final transport gate can then detect replacements synchronously.
-export function integrationOriginals(directory:string,validated:boolean,include?:readonly string[]){
+// During preparation, a metadata refresh triggers a new content check.
+export function integrationOriginals(directory:string,validated:boolean,include?:readonly string[],verifyBytes=false){
   const changed=()=>new Error('project_work_integration_review_evidence_changed');
+  const captures=new Map<string,{stamp:string;sha256:string}>();
   const read=(path:string,files:readonly string[]|null=null,depth=0):unknown=>{
     if(depth>20)throw changed();
     const stat=lstatSync(path,{bigint:true,throwIfNoEntry:false});
     if(!stat)return null;
-    if(stat.isFile()&&stat.nlink===1n)return [stat.ino,stat.dev,stat.size,stat.mtimeNs,stat.ctimeNs].map(String);
+    if(stat.isFile()&&stat.nlink===1n){
+      const stamp=[stat.ino,stat.dev,stat.size,stat.mtimeNs,stat.ctimeNs].map(String);
+      if(!verifyBytes)return stamp;
+      if(stat.size>64n*1024n*1024n)throw changed();
+      const key=stamp.join(':');
+      let capture=captures.get(path);
+      if(capture?.stamp!==key){
+        const bytes=readFileSync(path),after=lstatSync(path,{bigint:true});
+        if(BigInt(bytes.length)!==stat.size||[after.ino,after.dev,after.size,after.mtimeNs,after.ctimeNs].join(':')!==key)throw changed();
+        capture={stamp:key,sha256:hash(bytes)};
+        captures.set(path,capture);
+      }
+      return [stat.ino.toString(),stat.dev.toString(),stat.mode.toString(),stat.uid.toString(),stat.gid.toString(),capture.sha256];
+    }
     if(!stat.isDirectory())throw changed();
     const names=files??readdirSync(path).sort().filter(name=>depth
       ?!['worktree','candidate-checkout','work','.git'].includes(name)
@@ -292,7 +307,7 @@ export async function inspectSharedPreparation(directory:string,input:WorkIntegr
     await privateDirectory(path,false);
     if(canonical((await readdir(path)).sort())!==canonical(expected))throw previewChanged();
   }
-  const checkpoint=integrationOriginals(directory,false,['shared-tests.json','member-1']);
+  const checkpoint=integrationOriginals(directory,false,['shared-tests.json','member-1'],true);
   const unchanged=()=>{
     for(const [path,expected] of layout)if(canonical(readdirSync(path).sort())!==canonical(expected))throw previewChanged();
     checkpoint();
@@ -314,7 +329,7 @@ async function readPreviewGitAttempt(directory:string,stage:PreviewStage,step:Gi
   const name=(index:number)=>index===0?stage:stage+'-'+(index+1);
   const ordered=Array.from({length:names.size},(_,i)=>name(i));
   if(ordered.some(attempt=>!names.has(attempt)))throw previewChanged();
-  const assertOriginal=integrationOriginals(directory,false,ordered);
+  const assertOriginal=integrationOriginals(directory,false,ordered,true);
   let reason:string|undefined;
   for(const [index,attempt] of ordered.entries()){
     const path=join(directory,attempt);
@@ -354,7 +369,7 @@ async function startPreviewGit(directory:string,step:GitStep,
 
 async function readPreviewStages(directory:string,input:WorkIntegrationPreviewInput){
   await privateDirectory(directory,false);
-  const assertRequest=integrationOriginals(directory,false,['request.json']);
+  const assertRequest=integrationOriginals(directory,false,['request.json'],true);
   if((await regular(join(directory,'request.json'))).toString()!==canonical(input))throw previewChanged();
   const init=await readPreviewGitAttempt(directory,'init',previewInit(directory));
   const merge=await readPreviewGitAttempt(directory,'merge',mergeStep(directory,input));
@@ -369,7 +384,7 @@ async function previewAlternates(repositories:string[]){
 const alternatesFile='objects.git/objects/info/alternates';
 async function previewObjectCheckpoint(directory:string,repositories:string[]){
   const paths=[alternatesFile,'objects.git/HEAD','objects.git/config'];
-  const assertOriginal=integrationOriginals(directory,false,paths);
+  const assertOriginal=integrationOriginals(directory,false,paths,true);
   const [alternates]=await Promise.all(paths.map(path=>regular(join(directory,path))));
   if(alternates!.toString()!==await previewAlternates(repositories))throw previewChanged();
   assertOriginal();
@@ -474,7 +489,7 @@ export async function sharedWorkIntegration(directory:string,binding:Omit<WorkIn
       if(!assertObjects)return {preview:previewWaiting(input),input,directory:step};
       const names=(await readdir(step)).filter(name=>name==='request.json'||
         previewStageFile(name,'init')||previewStageFile(name,'merge'));
-      const assertPreview=integrationOriginals(step,false,names);
+      const assertPreview=integrationOriginals(step,false,names,true);
       capture=await startPreviewGit(step,command,attempt,async()=>{
         await check();
         if(canonical(await readWorkIntegrationPreview(step,input))!==canonical(preview))throw previewChanged();

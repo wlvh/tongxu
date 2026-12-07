@@ -268,7 +268,7 @@ export class ProjectWork{
     if(reprepare!==undefined&&reprepare!==original.sha256)throw new Error('project_shared_supplement_binding_changed');
     const next=directory+'-reprepared',receipt=canonical({originalSha256:original.sha256,directory:next});
     if(reprepare!==undefined)await writeFixed(record,receipt);
-    const capture=integrationOriginals(record,false);
+    const capture=integrationOriginals(record,false,undefined,true);
     if((await regular(record)).toString()!==receipt)throw new Error('project_shared_supplement_binding_changed');
     const check=()=>{original.unchanged();capture();};
     check();
