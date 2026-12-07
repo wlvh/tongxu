@@ -36,7 +36,11 @@ export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<
 type ValidationCorrectionGate=ImplementationGate&{beforeFirstInput():void;correctionBootstrapEnded(evidence:CorrectionBootstrapEvidence):void};
 async function implementationBillingRoute(plan:RepairPlan,request:ImplementationRequest,choice?:AIRuntimeChoice){
  const billing=plan.billing,age=Date.now()-Date.parse(billing?.observedAt);
- if(billing?.usageCreditsEnabled!==false||!Number.isFinite(age)||age< -60000||age>86400000||
+ // The original record fixes the subscription-only route. A continued Codex
+ // run observes the account and included usage again before sending any input.
+ const checksCurrentSubscription=billing?.mode==='existing_subscription_only'&&
+   !!request.continuation?.amendment&&(!choice||choice.tool==='codex');
+ if(billing?.usageCreditsEnabled!==false||!Number.isFinite(age)||age< -60000||age>86400000&&!checksCurrentSubscription||
     hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('implementation_billing_unavailable');
  if(billing.mode==='existing_subscription_only')return {accountRoute:'subscription' as const};
  if(billing.mode!=='selected_native_account'||!request.nativeExecution||

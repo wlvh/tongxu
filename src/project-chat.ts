@@ -47,7 +47,7 @@ type ContinuedSupplementMember={member:string;target:SupplementTarget;proofSha25
 type SupplementCoordination={anchor:string|null;continuedFrom?:string;continuedBy?:string;proofSha256?:string};
 export type SupplementConsumer={targets(scope:ProjectChatScope):Promise<SupplementTargets>;
   registered(scope:ProjectChatScope,target:SupplementTarget):Promise<boolean>;
-  read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement):Promise<string>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
+  read(scope:ProjectChatScope,target:SupplementTarget,compiled:string|null,text:string,receivedId?:string):Promise<Row>;work(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement,prepareOnly?:boolean):Promise<string|import('./issue-implementation-controls.js').SupplementRenewal>;review?(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string):Promise<Row>;cancel(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string):Promise<void>;
   group?:{
     state(scope:ProjectChatScope,group:SupplementGroup,results:Row[]):Promise<Row>;
     continuedMembers?(scope:ProjectChatScope,group:SupplementGroup):Promise<ContinuedSupplementMember[]>;
@@ -86,7 +86,7 @@ function savedSupplementGroup(db:DatabaseSync,scope:ProjectChatIdentity,id:strin
  * contracts remain authoritative; opening or replaying a chat never sends. */
 export class ProjectChat{
   private active=new Map<string,Active>();private accepting=true;private owner=randomUUID();
-  private supplementAdmissions=new Map<string,Promise<{newModelInputs:null;originalRequestsRetained:boolean}>>();
+  private supplementAdmissions=new Map<string,Promise<{newModelInputs:null|0;originalRequestsRetained:boolean;renewal?:import('./issue-implementation-controls.js').SupplementRenewal}>>();
   // Only admissions made in this process can start automatically. The row,
   // not this map, is authoritative for whether anything has been sent.
   private waiting=new Map<string,{scope:ProjectChatScope;preferences:AIPreferenceSnapshot|null;checking?:boolean}>();
@@ -645,7 +645,14 @@ export class ProjectChat{
       LEFT JOIN task_supplement_members m ON m.member=s.id LEFT JOIN task_supplement_groups g ON g.id=m.group_id
       WHERE c.account=? AND c.repository=? AND c.node_id=? AND s.target=? AND json_extract(g.coordination,'$.continuedBy') IS NULL ORDER BY s.rowid`).all(scope.account.id,scope.repository.id,scope.repository.nodeId,canonical(target)) as Row[];
   }
-  async processSupplements(scope:ProjectChatScope,target:SupplementTarget,explicit=false){
+  supplementConfirmationCheck(scope:ProjectChatScope,target:SupplementTarget,receipt:string){
+    return ()=>{
+      if(!this.accepting||!this.targetSupplements(scope,target).some(row=>
+        row.id===receipt&&!row.cancelled&&row.compiled==='supplement-'+receipt))
+        throw new Error('project_supplement_cancelled_or_changed');
+    };
+  }
+  async processSupplements(scope:ProjectChatScope,target:SupplementTarget,explicit=false,receipt?:string,prepareOnly=false){
     if(!this.accepting||!this.supplements)throw new Error('project_supplement_consumer_unavailable');
     const key=canonical([scope.account.id,scope.repository.id,scope.repository.nodeId,target]);
     // A completion callback and a user's Continue can both wake the same target.
@@ -653,18 +660,19 @@ export class ProjectChat{
     const previous=this.supplementAdmissions.get(key);
     const admission=(async()=>{
       await previous?.catch(()=>{});
-      return this.admitNextSupplement(scope,target,explicit);
+      return this.admitNextSupplement(scope,target,explicit,receipt,prepareOnly);
     })();
     this.supplementAdmissions.set(key,admission);
     try{return await admission;}
     finally{if(this.supplementAdmissions.get(key)===admission)this.supplementAdmissions.delete(key);}
   }
-  private async admitNextSupplement(scope:ProjectChatScope,target:SupplementTarget,explicit:boolean){
+  private async admitNextSupplement(scope:ProjectChatScope,target:SupplementTarget,explicit:boolean,receipt?:string,prepareOnly=false){
     if(!this.accepting||!this.supplements)throw new Error('project_supplement_consumer_unavailable');
     for(const row of this.targetSupplements(scope,target)){
       if(row.cancelled)continue;
       const state=await this.supplements.read(scope,target,row.compiled,this.supplementText(row),row.id);
       if(state.successful)continue;
+      if(receipt&&row.id!==receipt)break;
       if(row.compiled?!state.resumable:!state.ready)break;
       const endedRepair=state.endedRepair as EndedRepairSupplement|undefined;
       if((endedRepair||row.compiled&&this.inRepairInbox(row.id))&&(!endedRepair||!explicit))break;
@@ -693,7 +701,9 @@ export class ProjectChat{
         return true;
       }))break;
       const beforeRegistration=()=>{const current=this.db.prepare('SELECT * FROM task_supplements WHERE id=?').get(row.id) as Row;if(!this.accepting||current.cancelled||current.compiled!==compiled)throw new Error('project_supplement_cancelled_or_changed');};
-      await this.supplements.work(scope,target,compiled,this.supplementText(row),beforeRegistration,endedRepair);break;
+      const prepared=await this.supplements.work(scope,target,compiled,this.supplementText(row),beforeRegistration,endedRepair,prepareOnly);
+      if(typeof prepared!=='string')return {newModelInputs:0 as const,originalRequestsRetained:true,renewal:prepared};
+      break;
     }
     return {newModelInputs:null,originalRequestsRetained:true};
   }

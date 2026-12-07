@@ -1,7 +1,22 @@
 const token=location.hash.slice(1);history.replaceState(null,'',location.pathname);const view=document.getElementById('preview'),status=document.getElementById('status'),approve=document.getElementById('approve'),decline=document.getElementById('decline');let pending=false;
 const decisionStatus={processing:'确认正在处理，请回原工作台核对。',approved:'本窗口已确认，请回原工作台查看原记录。',declined:'此次未批准，原提议保留。',unresolved:'确认结果仍待核。请回原工作台核对原记录。'};
 async function call(action){const r=await fetch('/api/project-owner'+action,{method:action?'POST':'GET',headers:{Authorization:'Owner '+token,...(action?{'Content-Type':'application/json'}:{})},...(action?{body:'{}'}:{})});const j=await r.json();if(!r.ok)throw new Error(j.error);return j;}
-call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.formalScope||p.formalReception||p.formalRepair){
+call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.supplementRenewal){
+  document.querySelector('h1').textContent='确认续办原补充';
+  document.getElementById('scope-description').textContent='确认后，同序会用已登记的 GitHub 账号记录并核对这几项一次性许可。你可从原工作停止后续动作，也可撤销已登记的许可。';
+  approve.textContent='批准并续办这些原补充';
+  for(const work of p.works){
+    const heading=document.createElement('h2');heading.textContent='Issue #'+work.issue+' · '+work.title;view.append(heading);
+    for(const [label,value] of [['原工作',work.work],['原收件',work.receipt],['已审定要求',work.requirement],
+      ['实施起点',work.candidateH],['允许动作',work.actions.map(action=>({implement:'实施',test:'登记测试'}[action])).join('、')],
+      ['到期时间',new Date(work.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京时间）']]){
+      const title=document.createElement('h3'),text=document.createElement('pre');title.textContent=label;text.textContent=value;view.append(title,text);
+    }
+  }
+  approve.disabled=decline.disabled=j.used;
+  status.textContent=decisionStatus[j.decision]??'请核对每条原收件及本次许可。';
+  return;
+}if(p.formalScope||p.formalReception||p.formalRepair){
   document.querySelector('h1').textContent=p.formalScope?'核对并采用正式范围':p.formalRepair?'核对正式修复与测试权限':'核对正式接收权限';
   document.getElementById('scope-description').textContent=p.formalScope?'确认后，同序会用已登记的 GitHub 账号记录这份范围决定并读回原评论。正式审查、技术接收、发布、合入及本人验收各自沿原流程核对。':
     p.formalRepair?'确认后，同序会记录本范围内的实施与登记测试委托。原核实修复会话取得独立工作树写入责任后才可行动。':

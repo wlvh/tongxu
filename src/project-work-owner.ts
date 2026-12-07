@@ -6,7 +6,7 @@ import type {ProjectChatScope} from './project-chat.js';
 const exec=promisify(execFile);
 type WorkPayload={version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;purpose?:'validation'|'issue-revision';issueBodySha256?:string};
 type Confirmation={scope:ProjectChatScope;work:string;preview:unknown;expiresAt:number;decision:null|'processing'|'approved'|'declined'|'unresolved'}&
-  ({payload:WorkPayload;perform?:undefined}|{payload:{purpose:'formal-decision';proposalSha256:string};perform:()=>Promise<unknown>});
+  ({payload:WorkPayload;perform?:undefined}|{payload:{purpose:'formal-decision'|'supplement-renewal';proposalSha256:string};perform:()=>Promise<unknown>});
 /** Read access can request a local prompt, never receive its approval secret.
  * The short-lived, single-use capability goes only to the host's browser. */
 export class ProjectWorkOwner{
@@ -18,9 +18,12 @@ export class ProjectWorkOwner{
   requestFormalDecision(scope:ProjectChatScope,source:string,proposalSha256:string,preview:unknown,perform:()=>Promise<unknown>){
     return this.openRequest(scope,source,preview,{payload:{purpose:'formal-decision',proposalSha256},perform});
   }
+  requestSupplementRenewal(scope:ProjectChatScope,group:string,bindingSha256:string,preview:unknown,perform:()=>Promise<unknown>){
+    return this.openRequest(scope,group,preview,{payload:{purpose:'supplement-renewal',proposalSha256:bindingSha256},perform});
+  }
   private async openRequest(scope:ProjectChatScope,work:string,preview:unknown,binding:Pick<Extract<Confirmation,{perform:()=>Promise<unknown>}>, 'payload'|'perform'>|{payload:WorkPayload;perform?:undefined}){
     for(const [token,value] of this.pending)if(value.expiresAt<Date.now())this.pending.delete(token);
-    let token=[...this.pending].find(([,v])=>v.decision===null&&v.work===work&&v.scope.account.id===scope.account.id&&v.scope.repository.id===scope.repository.id&&v.scope.repository.nodeId===scope.repository.nodeId&&canonical(v.payload)===canonical(binding.payload)&&canonical(v.preview)===canonical(preview))?.[0];
+    let token=[...this.pending].find(([,v])=>v.decision===null&&v.work===work&&v.scope.account.id===scope.account.id&&v.scope.repository.id===scope.repository.id&&v.scope.repository.nodeId===scope.repository.nodeId&&canonical(v.payload)===canonical(binding.payload)&&(binding.payload.purpose==='supplement-renewal'||canonical(v.preview)===canonical(preview)))?.[0];
     if(!token){if(this.pending.size>=128)throw new Error('project_work_owner_windows_pending');token=randomBytes(32).toString('hex');this.pending.set(token,{...binding,scope:structuredClone(scope),work,preview:structuredClone(preview),expiresAt:Date.now()+10*60000,decision:null});}
     // Never return/log this URL to the read-only browser or model context.
     try{await this.open('http://'+this.host()+'/owner-confirmation#'+token);}catch{throw new Error('project_work_local_owner_window_unavailable');}

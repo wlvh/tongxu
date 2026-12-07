@@ -14,6 +14,7 @@ import {workValidationDefinition,definitionConsentContents,definitionScopeAllows
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
 import {readCodexCyberRefusal,type BoundedCodexSession,type NativeCommandDecision} from './repair-native.js';
 import {currentAIPreferences} from './ai-settings.js';
+import {applyWorkOwnerProposal} from './project-work-runtime.js';
 import {historicalWorkOriginals} from './formal-project-work-tests.js';
 import {mkdir,readdir,stat,writeFile} from 'node:fs/promises';
 import {join,resolve} from 'node:path';
@@ -25,7 +26,7 @@ import type {IssueExecutionFact} from './project-issue-facts.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {projectFilePath,regular,gitReadOnly as git,tree,treeHash,exists} from './repair-workspace.js';
 import {messageId} from './message-contract.js';
-import {exactKeys,isAuthorityDigest,type ActionRequest} from './authority-contract.js';
+import {exactKeys,isAuthorityDigest,ownerGrantInTime,type ActionRequest,type OwnerProposal} from './authority-contract.js';
 import {parseDevelopmentTask,developmentTaskId} from './task-contract.js';
 import {parseQueueContext,type QueueContext} from './queue-evidence.js';
 import {assertTaskObservationCurrentSync,observeTaskWorkspace} from './task-source.js';
@@ -44,6 +45,12 @@ import {implementationFormalCriteria,implementationResultHead as provenHead,read
 type Row=Record<string,any>;
 export type ImplementationEntry={id:string;repository:string;store:string;root:string;objects:string;H0:string;base:string;target:string;context:QueueContext;config:{path:string;sha256:string};allowedPaths:string[];materialPaths:string[];protectedPaths:string[];testPlan:string;testPlanSha256:string;expectedImage?:string;testEnvironment?:Pick<ProjectContract,'dependencyHash'|'generatedDirectories'>;approvedIssues:Array<{number:number;bodySha256:string;adjudication:string;goal:string;acceptance:string[]}>;authorization:{implement:string;test:string};budgets:Array<{action:'implement'|'test';ledgerId:string;resourceRef:string;unit:string;quantity:number}>;executionKind:'fixture'|'native_capture';demonstrationFixture:boolean;materialView?:'selected_files';projectFiles?:true;workflowPrompt?:CodingWorkflowPrompt;workRequestId?:string;issueReviewSha256?:string;currentCheck?:CurrentCheckRef;initialRepairRounds?:0};
 type Entry=ImplementationEntry;
+const supplementActions=['implement','test'] as const;
+type SupplementAction=typeof supplementActions[number];
+type ExactSupplementAction=Extract<OwnerProposal,{kind:'confirm_action'}>;
+export type SupplementRenewal={source:string;requestId:string;operation:string;issue:number;title:string;
+  requirement:string;requirementSha256:string;candidateH:string;actions:ExactSupplementAction[]};
+
 type ReadEntry=Pick<Entry,'id'|'repository'|'store'|'target'>;
 type CoveredCombinationMember={source:string;root:string;requestId:string;authorityHead:string;planSha256:string;store:string};
 type HistorySource={store:string;item:string};
@@ -437,6 +444,87 @@ export class IssueImplementationControls{
     if(this.active.has(key))return {id:requestId,controllerActive:true,duplicate:true};
     const work=this.execute(id,requestId,firstSend).then(async result=>{if(['completed','no_change'].includes(result?.result?.status)&&this.finished){const q=await QueueStore.open(this.entry(id).store);let target:SupplementTarget;try{const request=q.issueImplementations().original(id,requestId);target=request.continuation?.originalTarget??{source:id,requestId,task:request.task,operation:result.operation};}finally{q.close();}await this.finished(target);}return result;});this.active.set(key,work);work.catch(()=>{}).finally(()=>this.active.delete(key));return {id:requestId,controllerActive:true,registrationIsNotExecution:true};
   }
+  private supplementAuthority(q:QueueStore,entry:Entry,state:Row){
+    const fixed=state.plan,authorization={...fixed.authorization} as Record<SupplementAction,string>;
+    if(!fixed.request.continuation?.amendment||!entry.projectFiles||!this.generated.has(entry.id))
+      return {authorization,missing:[] as SupplementAction[]};
+    const authority=q.authority(),request=fixed.request as ImplementationRequest;
+    const current=authority.forScope(entry.context.scope.id,{item:request.task,target:entry.target});
+    const intents=authority.status().intents;
+    const missing:SupplementAction[]=[];
+    for(const kind of supplementActions){
+      const intent=kind==='implement'?fixed.implementIntent:fixed.testIntent;
+      const reserved=intents.find(row=>row.requestId===intent);
+      if(reserved){
+        if(reserved.role!=='implementer'||reserved.adoption!==request.adoptedScope.adoption||
+          canonical(reserved.request)!==canonical(fixed.actions[kind]))throw new Error('implementation_exact_authority_required');
+        authorization[kind]=reserved.authorization;continue;
+      }
+      const original=current.requests.find(row=>row.proposalSha256===authorization[kind]);
+      if(original?.proposal.kind!=='delegate'||!original.applied||original.revoked||ownerGrantInTime(original.proposal))continue;
+      if(current.currentAdoption!==request.adoptedScope.adoption)throw new Error('implementation_scope_adoption_changed');
+      if(current.controls.some(control=>control.state==='stopped'&&['investment','implementation'].includes(control.control)))
+        throw new Error('owner_action_stopped');
+      const exact=current.requests.findLast(row=>row.applied&&row.proposal.kind==='confirm_action'&&
+        row.proposal.adoption===request.adoptedScope.adoption&&row.proposal.performerRole==='implementer'&&
+        canonical(row.proposal.request)===canonical(fixed.actions[kind]));
+      if(exact?.proposal.kind==='confirm_action'&&!exact.revoked&&ownerGrantInTime(exact.proposal))
+        authorization[kind]=exact.proposalSha256;
+      else missing.push(kind);
+    }
+    return {authorization,missing};
+  }
+  private supplementRenewal(q:QueueStore,entry:Entry,id:string):SupplementRenewal|null{
+    const state=q.issueImplementations().state(entry.id,id),fixed=state.plan;
+    if(state.phase!=='prepared'||state.stopped||!fixed?.request.continuation?.amendment)return null;
+    const {missing}=this.supplementAuthority(q,entry,state);
+    if(!missing.length)return null;
+    const profile=q.authority().configuration().profile;
+    const {adoptedScope,continuation}=fixed.request as ImplementationRequest;
+    const now=Date.now(),minute=60000;
+    const expiresAt=new Date(Math.floor(now/minute)*minute+Math.min(profile.maxGrantDurationMs,60*minute)).toISOString();
+    const actions=missing.map((kind):ExactSupplementAction=>({kind:'confirm_action',adoption:adoptedScope.adoption,
+      performerRole:'implementer',request:fixed.actions[kind],expiresAt}));
+    return {source:entry.id,requestId:id,operation:state.operation,issue:state.issue,title:q.tasks().definition(state.task).title,
+      requirement:continuation!.amendment!.requirement,requirementSha256:continuation!.amendment!.inputSha256,
+      candidateH:fixed.request.workspaceRequest.candidate.H,actions};
+  }
+  async approveSupplementRenewal(renewal:SupplementRenewal,checkReceipt:()=>void){
+    const entry=this.entry(renewal.source);
+    const q=await QueueStore.open(entry.store);
+    try{
+      await withQueueRepairLock(entry.store,renewal.operation,async()=>{
+        const check=()=>{
+          checkReceipt();
+          const current=q.issueImplementations().state(renewal.source,renewal.requestId);
+          if(!this.accepting||this.retired.has(entry.id)||current.phase!=='prepared'||current.stopped||
+            current.operation!==renewal.operation)throw new Error('project_supplement_confirmation_changed');
+          const pending=this.supplementRenewal(q,entry,renewal.requestId);
+          const pendingActions=pending?.actions??[];
+          if(pending&&pending.operation!==renewal.operation||pendingActions.some(action=>
+            !renewal.actions.some(confirmed=>canonical(confirmed.request)===canonical(action.request)))||
+            renewal.actions.some(action=>!ownerGrantInTime(action)))throw new Error('project_supplement_confirmation_changed');
+        };
+        const state=q.issueImplementations().state(renewal.source,renewal.requestId);
+        if(!this.accepting||this.retired.has(entry.id)||state.phase!=='prepared'||state.stopped||state.operation!==renewal.operation||
+          state.plan.request.continuation?.amendment?.inputSha256!==renewal.requirementSha256)
+          throw new Error('project_supplement_confirmation_changed');
+        await this.catalog(entry.id);await this.verify();await this.readAdoptedIssue(entry.id,state.plan.request.issue);
+        await this.checkSupplementPredecessor(entry,state.plan.request,true);
+        await this.checkSupplementApproval(entry,q,state.plan.request.continuation);
+        const profile=q.authority().configuration().profile;
+        for(const action of renewal.actions){
+          const current=this.supplementRenewal(q,entry,renewal.requestId);
+          if(!current?.actions.some(item=>canonical(item.request)===canonical(action.request)))continue;
+          check();
+          const decision='supplement-renewal-'+hash(canonical(action));
+          await applyWorkOwnerProposal(entry.store,profile,action,decision,join(state.plan.request.workspaceRequest.executionRoot,'supplement-owner-confirmation'),check);
+        }
+        check();
+        if(this.supplementRenewal(q,entry,renewal.requestId))throw new Error('project_supplement_confirmation_changed');
+      });
+    }finally{q.close();}
+  }
   private async execute(id:string,requestId:string,firstSend=false){
     const entry=this.entry(id),q=await QueueStore.open(entry.store);let observations:OwnerObservation[]=[];
     let handoff:Awaited<ReturnType<IssueImplementationControls['openPublishedHandoff']>>;
@@ -444,6 +532,8 @@ export class IssueImplementationControls{
       const original=q.issueImplementations().state(id,requestId);if(original.result||(original.phase==='active_or_unknown'||original.validationFailure)&&!firstSend)return original;
       if(!original.plan)throw new Error('implementation_preparation_incomplete');const fixed=original.plan;
       return await withQueueRepairLock(entry.store,original.operation,async()=>{
+        const {authorization,missing}=this.supplementAuthority(q,entry,original);
+        if(missing.length)throw new Error('owner_authorization_expired');
         const continuation=fixed.request.continuation;
         const requiresIssueApproval=!continuation&&(!!entry.issueReviewSha256||!!entry.workRequestId&&!!entry.workflowPrompt);
         if(!continuation&&entry.issueReviewSha256!==fixed.request.issueReviewSha256)
@@ -457,7 +547,7 @@ export class IssueImplementationControls{
           if(this.retired.has(id))throw new Error('implementation_stopped');
           if(fixed.currentCheck)assertWorkCurrent(fixed.currentCheck);if(fixed.request.continuation)await this.checkSupplementPredecessor(entry,fixed.request,true,liveOperation?{liveOperation}:progress);await this.catalog(id);if(fixed.catalogSha256!==this.catalogHash(entry.id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
           const authority=q.authority(),profile=authority.configuration().profile,refs=new Map<string,ReturnType<typeof authority.sourceRequests>[number]>();
-          for(const authorization of [...Object.values(fixed.authorization),...(this.definitionConsentBaseline(q,entry,original)?[this.definitionConsentBaseline(q,entry,original)!]:[])] as string[])for(const ref of authority.sourceRequests(authorization))refs.set(ref.proposalSha256,ref);
+          for(const authorizationSha256 of [...Object.values(authorization),...(this.definitionConsentBaseline(q,entry,original)?[this.definitionConsentBaseline(q,entry,original)!]:[])] as string[])for(const ref of authority.sourceRequests(authorizationSha256))refs.set(ref.proposalSha256,ref);
           const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];
           for(const ref of refs.values())observations.push(await this.readImplementationOwner(profile,ref,root,!!fixed.request.nativeExecution));
           for(const resource of fixed.resourceRequests as string[]){let state:Row;try{state=q.resources().status(resource);}catch(error){if((error as Error).message==='original_resource_request_required')continue;throw error;}if(!['prepared_not_sent','refused'].includes(state.state))await resourceAction(entry.store,resource,'lookup','implementer');}
@@ -476,7 +566,7 @@ export class IssueImplementationControls{
           assertIssueApproval=await this.issueApproval(id,fixed.request,entry.executionKind);
         }
         if(!candidate){
-        authority.reserveAction(fixed.implementIntent,fixed.actions.implement,'implementer',fixed.authorization.implement,observations);authority.reserveAction(fixed.testIntent,fixed.actions.test,'implementer',fixed.authorization.test,observations);
+        authority.reserveAction(fixed.implementIntent,fixed.actions.implement,'implementer',authorization.implement,observations);authority.reserveAction(fixed.testIntent,fixed.actions.test,'implementer',authorization.test,observations);
         for(const request of fixed.resourceRequestDefinitions as Row[]){const prepared=await prepareResourceRequest(entry.store,Buffer.from(canonical(request)),'implementer');if(prepared.state==='prepared_not_sent')await resourceAction(entry.store,prepared.id,'claim','implementer');}
         }
         await refresh();
@@ -838,7 +928,7 @@ export class IssueImplementationControls{
       const refreshIssue=()=>this.readAdoptedIssue(id,request.issue).then(()=>{});
       const refresh=async()=>{if(!this.accepting)throw new Error('implementation_controller_closing');await this.catalog(id);if(current.plan.catalogSha256!==this.catalogHash(id))throw new Error('implementation_original_catalog_changed');await this.verify().catch(error=>implementationSourceReadError(error,'project'));await refreshIssue();
         if(continuation)await this.checkSupplementPredecessor(entry,request,true,progress);
-        const a=q.authority(),profile=a.configuration().profile,refs=new Map<string,ReturnType<typeof a.sourceRequests>[number]>(),s=q.issueImplementations().state(id,requestId);for(const auth of [...Object.values(current.plan.authorization),...(s.definitionConsent?[s.definitionConsent.baseline]:[])] as string[])for(const r of a.sourceRequests(auth))refs.set(r.proposalSha256,r);
+        const a=q.authority(),profile=a.configuration().profile,refs=new Map<string,ReturnType<typeof a.sourceRequests>[number]>(),s=q.issueImplementations().state(id,requestId);for(const auth of [...Object.values(this.supplementAuthority(q,entry,current).authorization),...(s.definitionConsent?[s.definitionConsent.baseline]:[])] as string[])for(const r of a.sourceRequests(auth))refs.set(r.proposalSha256,r);
         const root=join(entry.store,'implementation-authority',randomUUID());await mkdir(root,{recursive:true,mode:0o700});observations=[];for(const ref of refs.values())observations.push(await this.readImplementationOwner(profile,ref,root,!!request.nativeExecution));q.issueImplementations().check(id,requestId,observations);
       };
       await refresh();const definition=await this.readableDefinition(entry,q.issueImplementations().state(id,requestId),observations,true),input=validationCorrectionInput(p,current.plan.request,definition);await checkValidationWorkspace(p,true);await refresh();
@@ -1518,7 +1608,7 @@ export class IssueImplementationControls{
     if(!fallback)throw new Error('implementation_observation_material_missing');
     return [...surviving,fallback.path];
   }
-  async workSupplement(target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement){
+  async workSupplement(target:SupplementTarget,id:string,text:string,beforeRegistration:()=>void,endedRepair?:EndedRepairSupplement,prepareOnly=false){
     await this.catalog(target.source);await this.verify();if(this.retired.has(target.source))throw new Error('implementation_prepared_work_retired');const entry=this.entry(target.source),q=await QueueStore.open(entry.store);let existing:ImplementationRequest|undefined;
     try{if(q.issueImplementations().requests(target.source).some(r=>r.id===id))existing=q.issueImplementations().original(target.source,id);}finally{q.close();}
     if(existing){
@@ -1552,7 +1642,12 @@ export class IssueImplementationControls{
       await this.prepareSelected(target.source,{requestId:id,issueNumber:source.root.issue},{entry:{...entry,H0:H,objects,materialPaths},continuation,beforeRegistration});
     }
     await this.boundSupplement(target,id,text);
-    try{beforeRegistration();}catch(error){await this.cancelSupplement(target,id,text);throw error;}await this.begin(target.source,id);return id;
+    try{beforeRegistration();}catch(error){await this.cancelSupplement(target,id,text);throw error;}
+    const queue=await QueueStore.open(entry.store);let renewal;
+    try{renewal=this.supplementRenewal(queue,entry,id);}finally{queue.close();}
+    if(renewal)return renewal;
+    if(!prepareOnly)await this.begin(target.source,id);
+    return id;
   }
   async drain(){this.accepting=false;await Promise.allSettled(this.active.values());}
 }

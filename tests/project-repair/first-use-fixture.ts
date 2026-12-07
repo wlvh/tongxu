@@ -118,6 +118,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const registeredNoDelegation=fault==='project-new-file-first-without-delegation'||resumedPreparation||reusedGrantRestart||largeDeliveryExplanation;
  const registeredFirst=fault==='project-new-file-first-validation'||registeredNoDelegation,registeredBuild=fault==='project-new-file-registered-build';
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
+ const sharedExpired=fault==='shared-expired-grant';
  const sharedPreviewRecovery=fault==='shared-verification-recover-init';
  const sharedInstallation=fault==='shared-installation';
  const sharedRetag=fault==='shared-interface-retag';
@@ -125,7 +126,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const sharedEnvironmentMismatch=fault==='shared-work-environment-mismatch';
  const sharedLegacy=fault?.startsWith('shared-legacy-');
  const legacyBound=fault==='shared-legacy-bound-member',legacyRetry=fault==='shared-legacy-retry-review';
- const sharedCase=fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery||sharedEnvironmentMismatch||sharedRetag||sharedLegacy;
+ const sharedCase=sharedExpired||fault==='shared-interface-pass'||fault==='shared-interface-fail'||sharedInstallation||sharedPreviewRecovery||sharedEnvironmentMismatch||sharedRetag||sharedLegacy;
  const projectRepository=sharedInstallation?'wlvh/tongxu':'fixture/reception';
  const supplementEnvironment=fault==='supplement-work-environment';
  const legacySupplementEnvironment=fault==='supplement-legacy-environment';
@@ -489,7 +490,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  await writeFile(f.config.codexExecutable,code);
  const originals=join(f.root,'work-owner-comments.json'),gh=join(f.root,'work-owner.mjs');await writeFile(originals,'[]');
  const ghCode=`#!${process.execPath}\nimport fs from 'node:fs';const a=process.argv.slice(2),file=${JSON.stringify(originals)},rows=JSON.parse(fs.readFileSync(file,'utf8')),out=x=>console.log(JSON.stringify(x));const fault=fs.existsSync(file+'.fault')?JSON.parse(fs.readFileSync(file+'.fault','utf8')):null,p=a.find(x=>x.startsWith('repos/')),point=a.at(-1)==='user'?'adopt-user':p?.includes('/comments?')?(rows.length?'delegate-comments':'adopt-comments'):null;if(fault?.hold===point&&fs.existsSync(file+'.hold')){fs.writeFileSync(file+'.waiting','1');while(fs.existsSync(file+'.hold'))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);}if(a.includes('graphql')){const id=a.find(x=>x.startsWith('id=')).slice(3);out(rows.find(x=>x.comment.node_id===id).graph);}else if(a.at(-1)==='user')out({id:101});else{const p=a.find(x=>x.startsWith('repos/'));if(p.includes('/issues/comments/'))out(rows.find(x=>String(x.comment.id)===p.split('/').at(-1)).comment);else if(a.includes('POST')){const n=Number(p.split('/')[4]),id=7000000001+rows.length,node='IC_'+id,time=new Date().toISOString(),body=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1],'utf8')).body,url='https://github.com/fixture/reception/issues/'+n+'#issuecomment-'+id,comment={id,node_id:node,body,user:{id:101,type:'User'},created_at:time,updated_at:time,issue_url:'https://api.github.com/repos/fixture/reception/issues/'+n,html_url:url},graph={data:{viewer:{databaseId:101},node:{__typename:'IssueComment',id:node,fullDatabaseId:String(id),author:{__typename:'User',databaseId:101},editor:null,lastEditedAt:null,body,createdAt:time,updatedAt:time,url,issue:{number:n,repository:{nameWithOwner:'fixture/reception'}}}}};if(fault?.unknown){process.exit(17);}rows.push({comment,graph});fs.writeFileSync(file,JSON.stringify(rows));if(rows.length===fault?.lose){fs.unlinkSync(file+'.fault');process.exit(17);}out(comment);}else out(rows.filter(x=>x.comment.issue_url.endsWith('/'+Number(p.split('/')[4]))).map(x=>x.comment));}`;
- const publisher=expiredRestart||reusedGrantRestart?ghCode.replace('time=new Date().toISOString()',"time=new Date(Date.now()+Number(fs.existsSync(file+'.clock')?fs.readFileSync(file+'.clock','utf8'):0)).toISOString()"):issueRevisionCase?ghCode.replace("if(a.includes('graphql'))",`if(a.includes('PATCH')){
+ const publisher=expiredRestart||reusedGrantRestart||sharedExpired?ghCode.replace('time=new Date().toISOString()',"time=new Date(Date.now()+Number(fs.existsSync(file+'.clock')?fs.readFileSync(file+'.clock','utf8'):0)).toISOString()"):issueRevisionCase?ghCode.replace("if(a.includes('graphql'))",`if(a.includes('PATCH')){
    if(p!=='repos/fixture/reception/issues/204')throw Error('fixture_wrong_issue');
    const body=JSON.parse(fs.readFileSync(a[a.indexOf('--input')+1],'utf8')).body;
    fs.appendFileSync(file+'.patches','1\\n');fs.writeFileSync(file+'.issue204',body);process.exit(17);
@@ -2288,6 +2289,76 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      if(legacyBound)continue;
      assert.equal((await ask('review-supplement',{requestId:member.id})).status,202);
      await until(v=>v.supplements.find((row:any)=>row.id===member.id)?.original.ready);
+   }
+   if(sharedExpired){
+     await unrelated;
+     const originalGrant=(await get('/api/project-work')).value.development;
+     assert.ok(originalGrant?.expiresAt);
+     const Clock=Date,offset=Date.parse(originalGrant.expiresAt)-Clock.now()+1;
+     assert.ok(offset>0);
+     await writeFile(join(f.root,'work-owner-comments.json.clock'),String(offset));
+     globalThis.Date=new Proxy(Clock,{
+       get(target,key,receiver){return key==='now'?()=>Clock.now()+offset:Reflect.get(target,key,receiver);},
+       construct(target,args){return Reflect.construct(target,args.length?args:[Clock.now()+offset]);}
+     });
+     t.after(()=>{globalThis.Date=Clock;});
+     await reopen();
+     const before=await readFile(f.trace);
+     const open=async(target:typeof a.target)=>{
+       const response=await ask('continue-supplements',{target});
+       assert.equal(response.status,202,JSON.stringify(response));
+       assert.equal(response.value.waitingForOwner,true);
+       assert.equal(response.value.newModelInputs,0);
+       return new URL(ownerURLs.at(-1)!);
+     };
+     const firstWindow=await open(a.target);
+     const secondWindow=await open(b.target);
+     assert.ok(firstWindow.href===secondWindow.href,'both receipts must open the same pending confirmation');
+     const waiting=await until(v=>v.supplements.every((r:any)=>r.compiledRequest&&!r.original.dispatchRecorded));
+     assert.deepEqual(waiting.supplements.map((r:any)=>r.originalRequestId),[id,id]);
+     assert.deepEqual(await readFile(f.trace),before);
+     const priorComments=JSON.parse(await readFile(join(f.root,'work-owner-comments.json'),'utf8')).length;
+     await reopen();
+     assert.deepEqual(await readFile(f.trace),before);
+     const token=await open(a.target);
+     const ownerHeaders={Authorization:'Owner '+token.hash.slice(1),Origin:url.origin,'Content-Type':'application/json'};
+     const preview=await fetch(url.origin+'/api/project-owner',{headers:ownerHeaders}).then(res=>res.json()) as any;
+     assert.ok(preview.preview.supplementRenewal);
+     assert.deepEqual(preview.preview.works.map((w:any)=>w.issue).sort(),[201,202]);
+     assert.deepEqual(preview.preview.works.map((w:any)=>w.actions),[['implement','test'],['implement','test']]);
+     assert.deepEqual(preview.preview.works.map((w:any)=>w.receipt).sort(),waiting.supplements.map((r:any)=>r.id).sort());
+     assert.ok(preview.preview.works.every((w:any)=>Date.parse(w.expiresAt)>Date.now()));
+     const approve=async()=>fetch(url.origin+'/api/project-owner/approve',{method:'POST',headers:ownerHeaders,body:'{}'});
+     const result=await approve();
+     assert.equal(result.status,202,JSON.stringify(await result.clone().json()));
+     assert.equal((await result.json() as any).accepted,true);
+     assert.equal((await (await approve()).json() as any).duplicate,true);
+     const done=await until(v=>v.supplements.every((r:any)=>r.original.successful&&r.original.adopted));
+     const commits=done.supplements.map((r:any)=>r.original.coveringCandidate);
+     assert.ok(commits.every(Boolean));
+     for(const member of [a,b]){
+       const receipt=done.supplements.find((r:any)=>r.target.source===member.target.source);
+       const entry=JSON.parse(await readFile(member.done.draft.catalog.path,'utf8')).entries[0];
+       const queue=await QueueStore.open(entry.store);
+       try{
+         const state=queue.issueImplementations().state(member.target.source,receipt.compiledRequest);
+         assert.equal(state.plan.request.continuation.originalTarget.requestId,member.target.requestId);
+         for(const intent of [state.plan.implementIntent,state.plan.testIntent]){
+           const reserved=queue.authority().reservedAction(intent);
+           assert.notEqual(reserved.authorization,entry.authorization[reserved.request.action]);
+           const proof=queue.authority().inspectRecordedDecision(reserved.authorization);
+           assert.equal(proof.proposal.kind,'confirm_action');
+           assert.deepEqual(proof.proposal.request,reserved.request);
+         }
+       }finally{queue.close();}
+     }
+     const after=await readFile(f.trace);
+     await reopen();
+     for(const target of [a.target,b.target])assert.equal((await ask('continue-supplements',{target})).status,202);
+     assert.deepEqual(await readFile(f.trace),after);
+     assert.equal(JSON.parse(await readFile(join(f.root,'work-owner-comments.json'),'utf8')).length,priorComments+4);
+     t.diagnostic('two original receipts, four exact actions exercised, same work identities after cold reopen');
+     return;
    }
    for(const target of [a.target,b.target])assert.equal((await ask('continue-supplements',{target})).status,202);
    const covered=await until(v=>v.supplements.length===2&&v.supplements.every((row:any)=>row.original.successful&&row.original.coveringCandidate));

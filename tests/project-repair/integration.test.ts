@@ -540,6 +540,7 @@ test('ordinary Issue double review reads a sent first seat without sending eithe
 test('ordinary supplement double review retries zero inputs then revises the same receipt from both original reports',t=>firstUseProjectWork(t,'supplement-review-revision'));
 test('ordinary supplement planning and cold recovery use the original registered Docker image despite an unusable default',t=>firstUseProjectWork(t,'supplement-work-environment'));
 test('ordinary project chat can re-review the same completed legacy receipt in the originally registered work environment',t=>firstUseProjectWork(t,'supplement-legacy-environment'));
+test('ordinary shared supplement renews two expired receipts through one owner window',t=>firstUseProjectWork(t,'shared-expired-grant'));
 test('ordinary shared verification uses the reviewed image after an isolated Docker tag moves',t=>firstUseProjectWork(t,'shared-interface-retag'));
 test('ordinary shared supplement does not send when both members have passed in incompatible registered Docker images',t=>firstUseProjectWork(t,'shared-work-environment-mismatch'));
 for(const format of ['shared-legacy-no-config','shared-legacy-old-envelope','shared-legacy-bound-member','shared-legacy-retry-review'])
@@ -2032,7 +2033,7 @@ for(const action of ['stop','cancel'])test('saved supplement cannot continue an 
 test('cancelled received intent cannot race its compilation into a new dispatch',async t=>{
  const f=await implementationPage(t,false,'normal',true),id='prior-success';await f.post('prepare',{requestId:id,issueNumber:74});await f.post('start',{requestId:id});assert.equal((await f.settled(id)).status,'completed');
  const target=(await f.get('/api/project-secretary')).value.supplementTargets[0],{title,...identity}=target,requestId='55555555-5555-4555-8555-555555555555',conversationId='66666666-6666-4666-8666-666666666666';
- let entered!:()=>void,release!:()=>void,work!:Promise<string>;const entering=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r),original=IssueImplementationControls.prototype.workSupplement;
+ let entered!:()=>void,release!:()=>void,work!:ReturnType<IssueImplementationControls['workSupplement']>;const entering=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r),original=IssueImplementationControls.prototype.workSupplement;
  IssueImplementationControls.prototype.workSupplement=function(...args){work=(async()=>{entered();await gate;return original.apply(this,args);})();return work;};t.after(()=>{release();IssueImplementationControls.prototype.workSupplement=original;});
  const send=async(name:string,body:unknown)=>{const r=await fetch(f.url.origin+'/api/project-secretary/'+name,{method:'POST',headers:{...f.headers,Origin:f.url.origin,'Content-Type':'application/json'},body:JSON.stringify(body)});return {status:r.status,value:await r.json() as any};};
  const before=await readFile(f.project.trace);assert.equal((await send('supplement',{requestId,conversationId,target:identity,text:'该收件在编译前撤回。'})).status,202);await entering;
@@ -2044,7 +2045,7 @@ test('a supplement ID collision cannot start or cancel an unrelated ordinary pre
  const f=await implementationPage(t,false,'normal',true),id='collision-original';await f.post('prepare',{requestId:id,issueNumber:74});await f.post('start',{requestId:id});assert.equal((await f.settled(id)).status,'completed');
  const {title,...target}=(await f.get('/api/project-secretary')).value.supplementTargets[0],requestId='99999999-9999-4999-8999-999999999999',conversationId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',child='supplement-'+requestId;
  assert.equal((await f.post('prepare',{requestId:child,issueNumber:74})).status,200);const records=f.messages.q.issueImplementations(),before=records.state('implementation',child),request=records.original('implementation',child),trace=await readFile(f.project.trace);assert.equal(request.continuation,undefined);
- let entered!:()=>void,release!:()=>void,work!:Promise<string>;const entering=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r),original=IssueImplementationControls.prototype.workSupplement;
+ let entered!:()=>void,release!:()=>void,work!:ReturnType<IssueImplementationControls['workSupplement']>;const entering=new Promise<void>(r=>entered=r),gate=new Promise<void>(r=>release=r),original=IssueImplementationControls.prototype.workSupplement;
  IssueImplementationControls.prototype.workSupplement=function(...args){work=(async()=>{entered();await gate;return original.apply(this,args);})();return work;};t.after(()=>{release();IssueImplementationControls.prototype.workSupplement=original;});
  const body={requestId,conversationId,target,text:'This supplement belongs to A, never to the unrelated same-ID request.'};assert.equal((await supplementPost(f,'supplement',body)).status,202);await entering;
  const cancel=await supplementPost(f,'cancel-supplement',{requestId});assert.equal(cancel.status,503);assert.equal(cancel.value.error,'project_supplement_compiled_target_changed');

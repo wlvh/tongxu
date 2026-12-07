@@ -607,7 +607,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(!repair.owned)return repair;
         return {...repair,canRequestReview:pending?.H1===repair.H1&&pending?.canRequestReview,planning:pending?.H1===repair.H1?pending?.planning:undefined};
       },
-      work:async(scope,target,id,text,before,endedRepair)=>{
+      work:async(scope,target,id,text,before,endedRepair,prepareOnly)=>{
         const controls=await openImplementation(scope,target.source);
         if(!endedRepair){
           if((await formalForSupplement(scope,target))?.owned)throw new Error('formal_repair_supplement_waiting_checkpoint');
@@ -617,7 +617,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             if(!H1||!await controls.ordinarySupplementContainsRepair(target,H1,repair.repairedH))throw new Error(supplementLineagePending);
           }
         }
-        return controls.workSupplement(target,id,text,before,endedRepair);
+        return controls.workSupplement(target,id,text,before,endedRepair,prepareOnly);
       },
       ...(p.projectWork?{review:async(scope:ProjectChatScope,target:SupplementTarget,id:string,text:string,stillCurrent:()=>void,revise?:string)=>{
         const repair=await formalForSupplement(scope,target,id,text),ended=repair?.endedRepair;
@@ -1080,7 +1080,40 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           json(res,200,await chat.verifySupplementGroup(selection,body.requestId));return;
         }
         if(url.pathname.endsWith('/cancel-supplement')){if(!exactKeys(body,['requestId']))throw new Error('project_supplement_invalid');json(res,200,await chat.cancelSupplement(selection,body.requestId));return;}
-        if(url.pathname.endsWith('/continue-supplements')){if(!exactKeys(body,['target']))throw new Error('project_supplement_invalid');json(res,202,await withAI(()=>chat.processSupplements(selection,body.target,true)));return;}
+        if(url.pathname.endsWith('/continue-supplements')){
+          if(!exactKeys(body,['target']))throw new Error('project_supplement_invalid');
+          const result=await withAI(()=>chat.processSupplements(selection,body.target,true));
+          if(!result.renewal){json(res,202,result);return;}
+          const receipt=result.renewal.requestId.slice('supplement-'.length);
+          const group=await memberGroup(selection,receipt);
+          const targets=group?.members??[{id:receipt,target:body.target}];
+          const pending=await Promise.all(targets.map(async member=>{
+            const renewal=member.id===receipt?result.renewal:
+              (await withAI(()=>chat.processSupplements(selection,member.target,true,member.id,true))).renewal;
+            return renewal?{member,renewal}:null;
+          }));
+          const members=pending.filter((row):row is NonNullable<typeof row>=>row!==null);
+          const review={
+            supplementRenewal:true,project:selection.repository.fullName,group:group?.id??receipt,
+            works:members.map(({member,renewal})=>({
+              receipt:member.id,work:renewal.source,issue:renewal.issue,title:renewal.title,
+              candidateH:renewal.candidateH,requirement:renewal.requirement,requirementSha256:renewal.requirementSha256,
+              actions:renewal.actions.map(action=>action.request.action),expiresAt:renewal.actions[0]!.expiresAt
+            }))
+          };
+          const digest=hash(canonical(members.map(({renewal:{actions,...renewal}})=>({...renewal,
+            actions:actions.map(({expiresAt:_,...action})=>action)
+          }))));
+          const preview=await workOwner.requestSupplementRenewal(selection,review.group,digest,review,async()=>{
+            for(const {member,renewal} of members){
+              const controls=await openImplementation(selection,member.target.source);
+              await controls.approveSupplementRenewal(renewal,chat.supplementConfirmationCheck(selection,member.target,member.id));
+            }
+            await Promise.all(targets.map(member=>withProjectAI(selection,()=>chat.processSupplements(selection,member.target,true,member.id))));
+            return {originalRequestsRetained:true,receipts:targets.map(member=>member.id)};
+          });
+          json(res,202,{...preview,newModelInputs:0,originalRequestsRetained:true});return;
+        }
         if(url.pathname.endsWith('/continue-work')||url.pathname.endsWith('/cancel-work')||url.pathname.endsWith('/stop-work')){if(!exactKeys(body,['requestId']))throw new Error('project_work_request_invalid');json(res,200,url.pathname.endsWith('/cancel-work')?await chat.cancelWork(selection,body.requestId):url.pathname.endsWith('/stop-work')?await chat.stopWork(selection,body.requestId):await withAI(()=>chat.coordinateWork(selection,body.requestId)));return;}
         json(res,202,await withAI(()=>chat.begin(selection,body)));return;
       }

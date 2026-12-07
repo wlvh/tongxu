@@ -92,7 +92,7 @@ async function sendProjectChat(){
 }
 async function projectSupplementAction(action,body){
  const data=chatData(),epoch=gh.epoch,conversation=data?.conversationId;if(!data||data.submitting)return;data.submitting=true;data.error=null;renderProjectChat();
- try{const response=await workspaceFetch('/api/project-secretary/'+action,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'}),value=await response.json();if(!response.ok)throw new Error(value.error||'project_supplement_incomplete');await loadProjectChat();}
+ try{const response=await workspaceFetch('/api/project-secretary/'+action,{method:'POST',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json'},body:JSON.stringify(body),cache:'no-store'}),value=await response.json();if(!response.ok)throw new Error(value.error||'project_supplement_incomplete');await loadProjectChat();if(value.waitingForOwner&&epoch===gh.epoch&&conversation===data.conversationId)data.error='已打开本人确认窗口。批准后按原收件续办。';}
  catch(e){if(epoch===gh.epoch&&conversation===data.conversationId){const problem=chatError(e);await loadProjectChat();if(epoch===gh.epoch&&conversation===data.conversationId)data.error=problem;}}
  finally{data.submitting=false;if(epoch===gh.epoch&&conversation===data.conversationId)renderProjectChat();}
 }
