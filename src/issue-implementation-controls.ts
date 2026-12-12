@@ -149,7 +149,7 @@ export async function supplementTestPlan(original:OrdinaryTestSource,amendment:R
 // implementation originals. Only GET handlers create this scope. The
 // mutable task, workspace, receipt and integration checks run independently.
 type DisplayResult={report:Awaited<ReturnType<typeof readImplementationResult>>;image?:string;check:()=>void};
-type DisplayOriginals={results:Map<string,DisplayResult>;issues:Map<string,Promise<Row>>};
+type DisplayOriginals={selection?:()=>void;results:Map<string,DisplayResult>;issues:Map<string,Promise<Row>>};
 const displayedResults=new AsyncLocalStorage<DisplayOriginals>();
 export function readSupplementIssue(key:string,load:()=>Promise<Row>){
   const issues=displayedResults.getStore()?.issues;
@@ -158,13 +158,15 @@ export function readSupplementIssue(key:string,load:()=>Promise<Row>){
   if(!value){value=load();issues.set(key,value);}
   return value;
 }
-export async function withSupplementDisplay<T>(read:()=>Promise<T>){
+export async function withSupplementDisplay<T>(read:()=>Promise<T>,selection?:()=>void){
   const results=new Map<string,DisplayResult>(),issues=new Map<string,Promise<Row>>();
+  const display={results,issues,selection};
   try{
-    const view=await displayedResults.run({results,issues},read);
+    const view=await displayedResults.run(display,read);
+    selection?.();
     for(const result of results.values())result.check();
     return view;
-  }finally{results.clear();issues.clear();}
+  }finally{display.selection=undefined;results.clear();issues.clear();}
 }
 async function readSupplementResult(state:Row,observe:(image:string)=>void){
   const results=displayedResults.getStore()?.results;
@@ -1548,7 +1550,12 @@ export class IssueImplementationControls{
     return this.supplementReview?.(supplementReviewInput(entry.repository,target,H1,requestId,text,ended),entry.executionKind,verification)??null;
   }
   private async supplementSource(target:SupplementTarget,includeCriteria=false){
-    await this.catalog(target.source);await this.verify();const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
+    await this.catalog(target.source);
+    // The GET already confirmed the account and repository. Recheck that
+    // selection locally while reading receipts. Execution has no such scope.
+    const selection=displayedResults.getStore()?.selection;
+    if(selection)selection();else await this.verify();
+    const entry=this.entry(target.source),q=await QueueStore.open(entry.store);
     try{const records=q.issueImplementations(),root=records.state(entry.id,target.requestId),rootRequest=records.original(entry.id,target.requestId);if(root.task!==target.task||root.operation!==target.operation||rootRequest.continuation)throw new Error('project_supplement_original_target_changed');
       const family=records.requests(entry.id).filter(s=>(s.id===root.id||records.original(entry.id,s.id).continuation?.logicalOwner===root.task)&&s.result?.status!=='cancelled_unstarted'),last=family.at(-1)??root,latest=last.result?.status==='no_change'&&!provenHead(last.result)?family.findLast(s=>provenHead(s.result))??last:last,request=records.original(entry.id,latest.id);
       if(this.retired.has(entry.id)||root.stopped||latest.stopped||!provenHead(latest.result)||!latest.result?.completeCapture)return {entry,root,rootRequest,latest,request,ready:false,reason:latest.reason??(root.stopped||latest.stopped||this.retired.has(entry.id)?'implementation_stopped':latest.result?'project_supplement_requires_successful_commit':'project_supplement_original_pending_or_unknown')};

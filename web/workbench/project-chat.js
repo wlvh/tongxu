@@ -175,6 +175,10 @@ function appendSharedSupplement(host,group,receipts){
     host.append(row);
     return;
   }
+  if(group.evidenceUnavailable){
+    row.append(el('p','共同成果的本地原件未能核实，已保留登记记录。请检查原件。','github-error'));
+    host.append(row);return;
+  }
   appendSupplementReview(row,group.planning);
   for(const member of group.members??[]){
     if(!group.planning?.missingCandidateMembers?.includes(member.id))continue;
@@ -201,7 +205,14 @@ function appendSharedSupplement(host,group,receipts){
     else if(validation?.state==='pending_or_unknown')row.append(el('p','原组合验证待核。','small'));
     else if(!group.canVerify)row.append(el('p',group.reason?chatError(group.reason):'等待各项工作采用并验证同一约定。','small'));
     if(group.delivery){
-      const open=el('button','打开共同组合成果','outline');
+      const history=group.delivery.applicability&&group.delivery.applicability!=='current';
+      if(history){
+        const changed=group.delivery.applicability==='changed';
+        row.append(el('p',changed?'项目或要求已变化。这里保留原版本的验收结果。':'暂时无法连接 GitHub，尚未确认原成果是否适用于当前项目。','small'));
+        const retry=el('button','重新核对当前状态','outline');
+        retry.onclick=()=>loadProjectChat();row.append(retry);
+      }
+      const open=el('button',history?'查看历史成果':'打开共同组合成果','outline');
       open.onclick=()=>openProjectWork(null,group.delivery.workId);row.append(open);
     }
     if(group.canVerify){

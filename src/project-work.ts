@@ -200,12 +200,12 @@ export class ProjectWork{
   async sharedMembers(scope:ProjectChatScope,decision:SharedSupplementDecision){
     return this.coveredMembers(scope,decision,await this.checkedSharedPlanning(decision));
   }
-  private async coveredMembers(scope:ProjectChatScope,decision:SharedSupplementDecision,planning:Awaited<ReturnType<ProjectWork['checkedSharedPlanning']>>){
+  private async coveredMembers(scope:ProjectChatScope,decision:SharedSupplementDecision,planning:Awaited<ReturnType<ProjectWork['checkedSharedPlanning']>>,recordedIssues?:number[]){
     const selected=planning.verification;
-    const members=await Promise.all(decision.group.members.map(async member=>{
+    const members=await Promise.all(decision.group.members.map(async (member,index)=>{
       const controls=await this.controls(scope,member.target.source);
-      const {issue}=await controls.supplementMemberMaterial(member.target);
-      const repair=await this.sharedSource?.formalMember?.(scope,member.target,member.id,decision.group.text,issue.number);
+      const issue=recordedIssues?.[index]??(await controls.supplementMemberMaterial(member.target)).issue.number;
+      const repair=await this.sharedSource?.formalMember?.(scope,member.target,member.id,decision.group.text,issue);
       if(repair?.owned)throw new Error('project_shared_supplement_member_pending');
       const retained=planning?.environmentReview?.members.find(row=>row.id===member.id)?.retained;
       const adoptedDecision=retained?.decisionSha256??decision.inputSha256;
@@ -342,7 +342,22 @@ export class ProjectWork{
       throw new Error('project_shared_supplement_binding_changed');
     const originalReceipt=ProjectChat.sharedCombinationCheckpoint(this.sharedSource.root,scope,shared.group);
     const anchor=this.store.get(scope,binding.workId);
-    await this.checkIntegrationSource(scope,anchor,source);
+    // The remote observation controls applicability only. An execution
+    // still needs the current source before any handoff or other effect.
+    let applicability:'current'|'changed'|'unavailable'='current';
+    const drafts=display?shared.members.map(m=>this.store.get(scope,m.workId)):undefined;
+    const observe=(error:unknown)=>{
+      if(!display||!(error instanceof Error))throw error;
+      if(error.message==='project_work_integration_preview_changed')applicability='changed';
+      else if(['github_connection_unavailable','github_read_cancelled','github_cli_capabilities_unavailable',
+        'publication_http_timeout','publication_http_response_unknown'].includes(error.message)){
+        if(applicability!=='changed')applicability='unavailable';
+      }else throw error;
+    };
+    if(drafts){
+      if(scope.repository.defaultHead!==source.B||scope.repository.defaultBranch!==source.target)applicability='changed';
+      await Promise.all(drafts.map(d=>this.checkIntegrationSource(scope,d,source).catch(observe)));
+    }else await this.checkIntegrationSource(scope,anchor,source);
     const currentScope={...scope,repository:{...scope.repository,defaultHead:source.B,defaultBranch:source.target}};
     const members=(await Promise.all(shared.members.map(async({workId,result})=>{
       const controls=await this.controls(scope,result.source);
@@ -355,7 +370,7 @@ export class ProjectWork{
     if(!decision||decision.inputSha256!==shared.decisionSha256||decision.reviewRun!==shared.reviewRun||!reviewed.verification?.imageId)
       throw new Error('project_shared_supplement_binding_changed');
     const {imageId}=reviewed.verification;
-    const covered=await this.coveredMembers(scope,decision,{...reviewed,verification:{...reviewed.verification,imageId}}),inputs=await this.sharedAttempt(this.sharedIntegrationInputs(currentScope,decision,covered),covered[0]!);
+    const covered=await this.coveredMembers(scope,decision,{...reviewed,verification:{...reviewed.verification,imageId}},drafts?.map(d=>d.issue.number)),inputs=await this.sharedAttempt(this.sharedIntegrationInputs(currentScope,decision,covered),covered[0]!);
     const steps=covered.map((_,i)=>integrationOriginals(join(inputs.directory,'member-'+(i+1)),i===covered.length-1));
     const plan=integrationOriginals(inputs.directory,false,['shared-tests.json']);
     if((await regular(inputs.testPlan)).toString()!==inputs.bytes)throw new Error('project_shared_supplement_binding_changed');
@@ -370,29 +385,32 @@ export class ProjectWork{
       throw new Error('project_shared_supplement_binding_changed');
     const check=()=>{
       if(!this.readOnly&&!this.accepting)throw new Error('project_work_closing');
-      this.assertIntegrationTarget?.(scope,source);
+      try{this.assertIntegrationTarget?.(scope,source);}catch(error){observe(error);}
       originalReceipt();originals();plan();inputs.check?.();
       for(const verify of [...members,...steps])verify();
     };
     check();
-    return {check,test,reviewed,covered,stores:covered.map(member=>member.store),validation:{...verified,B:source.B},directory:combination.directory,anchor};
+    return {check,applicability:()=>applicability,test,reviewed,covered,stores:covered.map(member=>member.store),validation:{...verified,B:source.B},directory:combination.directory,anchor};
   }
-  private sharedReference(scope:ProjectChatScope,receipt:string,H?:string,workId?:string){
+  private sharedReference(scope:ProjectChatScope,receipt:string,H?:string,workId?:string,display=false){
     // Failed combinations remain available by their exact head, but cannot
     // compete with a registered success when opening the receipt. Multiple
     // plausible successes are still ambiguous and must not be chosen by order.
-    const candidates=this.store.sharedIntegrations(scope,receipt,H).filter(binding=>
-      (H!==undefined||binding.shared?.validation.passed===true)&&binding.source.B===scope.repository.defaultHead&&
-      binding.source.target===scope.repository.defaultBranch&&(!workId||binding.shared?.members.some(member=>member.workId===workId)));
+    const matches=this.store.sharedIntegrations(scope,receipt,H).filter(binding=>
+      (H!==undefined||binding.shared?.validation.passed===true)&&
+      (!workId||binding.shared?.members.some(member=>member.workId===workId)));
+    const current=matches.filter(binding=>binding.source.B===scope.repository.defaultHead&&
+      binding.source.target===scope.repository.defaultBranch);
+    const candidates=display&&!current.length?matches:current;
     if(candidates.length>1)throw new Error('project_shared_supplement_binding_changed');
     return candidates[0]??null;
   }
   async sharedDelivery(scope:ProjectChatScope,receipt:string,H?:string,workId?:string,display=false){
-    const binding=this.sharedReference(scope,receipt,H,workId);
+    const binding=this.sharedReference(scope,receipt,H,workId,display);
     if(!binding)return null;
-    const {anchor,validation,directory,reviewed,covered,check}=await this.checkedSharedIntegration(scope,binding,display);
+    const {anchor,validation,directory,reviewed,covered,check,applicability}=await this.checkedSharedIntegration(scope,binding,display);
     const path=this.explanationDirectory(anchor,binding.H,binding.source,undefined,undefined,directory);
-    return {binding,issue:anchor.issue,workflowRevision:anchor.preparation?.workflowPrompt?.revision,validation,reviewed,covered,check,
+    return {binding,issue:anchor.issue,workflowRevision:anchor.preparation?.workflowPrompt?.revision,validation,reviewed,covered,check,applicability,
       explanation:this.explanations.has(path)?{state:'running' as const,H:binding.H}:
         await this.readExplanation(anchor,binding.H,binding.source,undefined,undefined,binding.shared,directory)};
   }

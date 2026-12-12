@@ -2526,6 +2526,22 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        await assert.rejects(readFailedValidationTests(tests,plan,false),/implementation_validation_test_unknown/);
        assert.deepEqual(calls,[pids[0]]);
        assert.ok(history.mock.callCount()>=2);
+       for(const [reason,applicability] of [['github_connection_unavailable','unavailable'],
+         ['project_work_integration_preview_changed','changed']] as const){
+         const fault=t.mock.method(ProjectWork.prototype as any,'checkIntegrationSource',async()=>{throw Error(reason);});
+         try{
+           const old=await group(),detail=(await get(a.route)).value.sharedRequests.find((r:any)=>r.requestId===id);
+           assert.equal(old.canVerify,false);
+           assert.equal(old.validation.state,'tested');
+           for(const delivery of [old.delivery,detail.delivery]){
+             assert.equal(delivery.H,result.value.H);assert.equal(delivery.T,result.value.T);
+             assert.equal(delivery.applicability,applicability);
+             assert.equal(delivery.formalWork,null);
+           }
+           assert.deepEqual(await readFile(f.trace),originalModel);
+         }finally{fault.mock.restore();}
+       }
+       assert.equal((await group()).delivery.applicability,'current');
      }finally{history.mock.restore();occupied.mock.restore();inspect.mock.restore();}
      // Every GET must inspect the sealed originals again. A damaged probe
      // or tool cannot inherit the successful view from the previous GET.
@@ -2536,6 +2552,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        try{
          const damaged=await group();
          assert.equal(damaged.validation.state,'pending_or_unknown');
+         assert.ok(damaged.evidenceUnavailable&&!damaged.canVerify);
          assert.ok(!damaged.delivery);
        }finally{await writeFile(path,bytes);}
      }

@@ -182,12 +182,19 @@ function renderProjectWork(){
       const open=el('button',(receipt.cancelled?'已撤回的共同补充 ':'查看共同补充 ')+receipt.requestId,'outline');
       open.onclick=()=>chooseProjectConversation(receipt.conversationId);
       section.append(open);
+      if(receipt.evidenceUnavailable)section.append(el('p','共同成果的本地原件未能核实，已保留登记记录。','github-error'));
       const result=receipt.delivery;
       if(!result)continue;
       const shared=append(el('section',null,'collaboration'),el('h3','共同组合成果'),
         el('p','受测提交 '+result.H+' · 目标 '+result.target+' '+result.B,'small'),
         el('p','受测树 '+result.T+' · 登记计划 '+result.criteria.testPlanSha256,'small'));
-      if(result.formalWork){
+      const history=result.applicability&&result.applicability!=='current';
+      if(history){
+        shared.append(el('p',result.applicability==='changed'?'项目或要求已变化。显示历史验收结果。':'暂时无法连接 GitHub，显示历史验收结果。当前交付条件待核实。','small'));
+        const retry=el('button','重新核对当前状态','outline');
+        retry.onclick=()=>openProjectWork(null,item.id);shared.append(retry);
+      }
+      if(!history&&result.formalWork){
         shared.append(formalReviewPanel(result.formalWork.source,result.formalWork));
         const candidate=result.formalWork.candidate;
         const sources=new Set((state?.receptions||[]).filter(entry=>{
@@ -202,7 +209,7 @@ function renderProjectWork(){
       const explanation=result.explanation;
       if(explanation?.state==='returned')shared.append(el('div',explanation.report,'chat-text'));
       else if(explanation&&explanation.state!=='ready_to_retry')shared.append(projectExplanationStatus(explanation,true));
-      else if(!item.stopRequested){
+      else if(!history&&!item.stopRequested){
         if(explanation)shared.append(projectExplanationRetry(explanation));
         const explain=el('button',explanation?'接续共同成果解读':'解读共同成果','outline');explain.disabled=d.pending;
         explain.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/explain',
