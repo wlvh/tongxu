@@ -1,9 +1,9 @@
 import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {verifyImplementationEdits} from './implementation-edits.js';
 import {readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel} from './implementation-ai.js';
-import {readEndedHostReport,isEndedHostFailure} from './implementation-readonly-failure.js';
+import {endedNativeTimeout,readEndedHostReport,isEndedHostFailure} from './implementation-readonly-failure.js';
 import {assertFirstInputHistory} from './implementation-first-send.js';
-import {validationResultCapture,readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
+import {validationResultCapture,readFailedValidationTests,readLatestProjectToolValidation,verifyValidationFiles} from './implementation-validation.js';
 import {assertUnselectedGitUnchanged} from './repair-workspace.js';
 import {lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
@@ -49,6 +49,31 @@ export function implementationFormalCriteria(request:ImplementationRequest,task:
     requirementSha256:request.continuation?.amendment?.inputSha256??request.issue.bodySha256}};
 }
 
+// The resume link only lists the protocol files. The queue also sealed both
+// exits and stream captures before handing over the writer. Recheck those
+// originals without requiring today's checkout to match the pre-resume tree.
+async function verifySupplementRecovery(state:Row){
+ const recovery=state.result.supplementRecovery,prepared=state.supplementRecovery;
+ const proof=prepared?.proof,record=proof?.record,capture=recovery.capture;
+ if(state.phase!=='returned'||state.result.status!=='completed'||!state.result.nativeSessionResumed||
+    !record||record.failureKind!==endedNativeTimeout||hash(canonical(proof))!==recovery.proofSha256||
+    record.operationRoot!==state.plan.operationRoot||record.operation!==state.operation||
+    record.requestSha256!==state.requestSha256||record.planSha256!==state.plan.sha256||
+    record.sessionId!==state.result.sessionId||recovery.sessionId!==record.sessionId||
+    canonical(recovery)!==canonical(prepared.ref)||!capture?.sameSupplement||
+    capture.directory!==record.nativeDirectory||capture.history!==record.history||
+    recovery.nativeDirectory!==join(record.operationRoot,'supplement-recovery','native'))
+   throw new Error('implementation_supplement_recovery_binding_changed');
+ const files:Record<string,string>={};
+ for(const directory of [capture.directory,capture.history]){
+  for(const name of ['process.json','exit.json','capture-status.json','stdin.ndjson','stdout.ndjson','stderr.txt']){
+   const path=join(directory,name);
+   files[path]=record.files[path];
+  }
+ }
+ await verifyValidationFiles({files});
+}
+
 /** The original implementation result is checked against its actual ended
  * native capture. Its SQLite result remains authoritative; no new model runs. */
 export async function readImplementationResult(state:Row,inspectTestImage?:(imageId:string,capture:{directory:string;plan:{project:ProjectContract};tests:ReturnType<typeof projectModelTestResult>})=>void){
@@ -64,10 +89,7 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
  if(isEndedHostFailure(state.result.failureKind))return readEndedHostReport(state);
  if(state.result.completeCapture){
   const root=state.plan.operationRoot,recovery=state.result.supplementRecovery;
-  if(recovery&&(canonical(recovery)!==canonical(state.supplementRecovery?.ref)||
-    recovery.nativeDirectory!==join(root,'supplement-recovery','native')||
-    recovery.sessionId!==state.result.sessionId||!state.result.nativeSessionResumed))
-    throw new Error('implementation_supplement_recovery_binding_changed');
+  if(recovery)await verifySupplementRecovery(state);
   const native=recovery?.nativeDirectory??await validationResultCapture(state);
   const manifest=JSON.parse((await regular(join(root,'input-manifest.json'))).toString()),{inputManifestSha256,...original}=manifest;
   const plan=JSON.parse((await regular(state.plan.path)).toString());

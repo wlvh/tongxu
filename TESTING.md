@@ -29,6 +29,8 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 ## 1. Testing Philosophy
 
+`tests/w5/native-resume-history.test.ts` 用真实子进程占住样例中记载的旧进程组编号。读取已结束的实施记录时核对原退出回执、会话和封存摘要，编号被占用仍可读回。另用活跃写者验证续办在启动和派发前被拒绝，原写入权保留。该测试使用协议样例。实际工作台复核时，从原收件打开共同组合成果，刷新后核对两项采用记录、工作详情的提交和文件树，并比较读取前后的派发记录。
+
 条件交付入口沿 `test:coordination`、`test:integration` 和 `test:integration-member` 验证。`conditional-entry.test.ts` 覆盖正常 CLI、完整接收及下游实际消费、来源变化、原 W1/W2 保留和候选共用三批限额。`conditional-member-repair.test.ts` 覆盖原 RETURN 到成员 H1、真实隔离验证和重组、来源过期/失败/候选变化、正文更新后的组合复用与准确接收输入。`conditional-individual-repair.test.ts` 还覆盖准确 after.H 上的新 RETURN、同 H 新材料与任意外部 H 的当前等待、旧未知/损坏捕获/未核资源/工作区占用、原终态能力移除后查回及旧 task-only 记录。成员场景的 `current-parent` 覆盖成员H/manifest不变时父材料更新后的正常CLI修复、准确新父全文绑定、完整历史排除、未知/损坏拒绝、多当前父歧义，以及成员导入后按原修复绑定的精确历史终态查回。独立运输断言覆盖99前缀成员SHA与精确组合PR路径的区分。成员场景的 `second-round` 运行两轮真实修复、各自采集/自身 W2/重组/导入及组合自身接收，并断言新旧原操作和证据不串用。本人来源和账本由明确样例提供，运行报告分别记录实际 Git/Docker 与模型/远端样例范围。
 
 `tests/merge/formal-admission.test.ts` 的有序多 PR 接收场景需 `TONGXU_TEST_DOCKER_CONFIG`。它们沿实际 Git、登记 Docker 组合验证、`composition-cli import` 和固定 `receiver-cli run` 执行。同库与分库正例核实际发送中的四份完整原报告、每段受测提交和树、独立接收的原回执及重开零重发。来源、目标、成员版本、顺序或受审前缀变化，以及最后发送前已提交的停止均有零新输入反例；单成员通过仍不能代替组合。作者、模型和本人授权使用协议样例。

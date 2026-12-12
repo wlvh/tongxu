@@ -366,8 +366,8 @@ export class BoundedCodexSession {
   private async initialize() {
     const o = this.o;
     const interruption=o.nativeProject?.resumeInterruptedFrom;
-    const nativeResume=interruption?await interruptedImplementationThread(interruption):
-      o.nativeProject?.resumeCompletedFrom?await completedNativeThread(o.nativeProject.resumeCompletedFrom,o.role):undefined;
+    const nativeResume=interruption?await interruptedImplementationThread(interruption,'resume'):
+      o.nativeProject?.resumeCompletedFrom?await completedNativeThread(o.nativeProject.resumeCompletedFrom,o.role,'resume'):undefined;
     if(nativeResume&&(canonical(nativeResume.binding.candidate)!==canonical(o.candidate)||nativeResume.executable!==o.executable||
       (interruption&&!interruption.issueReview&&!interruption.sameSupplement?nativeResume.binding.run===o.operation||nativeResume.binding.workspace===o.nativeProject!.workspace:
         nativeResume.binding.run!==o.operation||nativeResume.binding.workspace!==o.nativeProject!.workspace||
@@ -795,18 +795,28 @@ function canonicalReplies(messages: any[], raw: Buffer, pairs: ReconciledToolCal
   if (requireAll && [...counts].some(([key, count]) => used.get(key) !== count)) throw new Error('controlled_response_missing');
   return canonical;
 }
-async function completedNativeThread(directory:string,role:ResultBinding['role']){
+// A PID can belong to an unrelated group after exit. Verify the original
+// exit when reading an implementation transcript. A new resume still needs
+// the live group check, including when a child outlives its leader.
+type ThreadUse='resume'|'implementation_history';
+async function originalProcessEnded(directory:string,pid:number,use:ThreadUse){
+  if(use==='resume')return ownedProcessGroupEnded(pid);
+  const exit=JSON.parse((await regular(join(directory,'exit.json'))).toString());
+  return Number.isSafeInteger(pid)&&pid>=2&&exit.code===0&&exit.signal===null&&Number.isFinite(Date.parse(exit.at));
+}
+async function completedNativeThread(directory:string,role:ResultBinding['role'],use:ThreadUse){
   const bytes=await regular(join(directory,'binding.json'));
   const binding:ResultBinding=JSON.parse(bytes.toString());
   const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
-  if(binding.role!==role||binding.turnIds.length!==1||!ownedProcessGroupEnded(process.pid))
+  if(binding.role!==role||binding.turnIds.length!==1||
+     !await originalProcessEnded(directory,process.pid,use))
     throw new Error('native_resume_original_not_complete');
   let interruptedReviewTurn:string|undefined;
   if(binding.nativeResumeReplyId!==undefined){
     if(role!=='reviewer')throw new Error('native_resume_original_not_complete');
     const link=JSON.parse((await regular(join(directory,'implementation-resume.json'))).toString());
     if(link.interruption?.issueReview!==true)throw new Error('native_resume_original_not_complete');
-    const first=await interruptedImplementationThread(link.interruption);
+    const first=await interruptedImplementationThread(link.interruption,'resume');
     interruptedReviewTurn=first.binding.turnIds[0];
   }
   const parsed=await readRepairSession(directory),receipt=await regular(join(directory,'completed.json'));
@@ -818,7 +828,7 @@ async function completedNativeThread(directory:string,role:ResultBinding['role']
   return {binding,executable:command as string,model,modelProvider,status:'completed' as const,interruptedReviewTurn,
     proofSha256:hash(canonical([hash(bytes),hash(receipt),hash(settings)]))};
 }
-async function interruptedImplementationThread(source:InterruptedImplementationCapture){
+async function interruptedImplementationThread(source:InterruptedImplementationCapture,use:ThreadUse){
   const {directory,history,files}=source,operation=dirname(directory);
   const review=source.issueReview===true,role=review?'reviewer':'implementer';
   if(resolve(directory)!==directory||directory!==join(operation,review?'correctness':'implementer')||resolve(history)!==history||
@@ -840,7 +850,8 @@ async function interruptedImplementationThread(source:InterruptedImplementationC
   const commands=sent.map(row=>row.method),lookup=sent[2],replies=received.filter(row=>!row.method&&row.id===lookup?.id);
   if(binding.role!==role||binding.run!==operation||binding.nativeResumeReplyId!==undefined||binding.turnIds.length!==1||
      working.workspace!==binding.workspace||working.billingRoute!=='chatgpt_subscription'||launch.cwd!==binding.workspace||
-     !ownedProcessGroupEnded(originalProcess.pid)||!ownedProcessGroupEnded(historyProcess.pid)||
+     !await originalProcessEnded(directory,originalProcess.pid,use)||
+     !await originalProcessEnded(history,historyProcess.pid,use)||
      canonical(boundary)!==canonical({reason:'executor_wait_timeout',stage:'turn_rejected',turnIds:binding.turnIds})||
      canonical(commands)!==canonical(['initialize','initialized','thread/read'])||
      canonical(lookup.params)!==canonical({threadId:binding.threadId,includeTurns:true})||replies.length!==1)
@@ -859,7 +870,7 @@ async function interruptedImplementationThread(source:InterruptedImplementationC
 }
 export async function verifyInterruptedIssueReview(source:InterruptedImplementationCapture){
   if(source.issueReview!==true)throw new Error('native_resume_requires_exact_owned_source');
-  await interruptedImplementationThread(source);
+  await interruptedImplementationThread(source,'resume');
 }
 function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string},workspace:string){
   const expected=original.interruptedReviewTurn?[[original.interruptedReviewTurn,'interrupted']]:[];
@@ -875,7 +886,9 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   const link=await read('implementation-resume.json');
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
-  const original=link.interruption?await interruptedImplementationThread(link.interruption):await completedNativeThread(link.source,binding.role);
+  const use=binding.role==='implementer'?'implementation_history':'resume';
+  const original=link.interruption?await interruptedImplementationThread(link.interruption,use):
+    await completedNativeThread(link.source,binding.role,use);
   const launch=await read('launch.json'),resumes=sent.filter(m=>m.method==='thread/resume'),resume=resumes[0];
   const histories=sent.filter(m=>m.method==='thread/read'),replies=raw.toString().trim().split('\n').map(s=>JSON.parse(s));
   const reply=(id:number)=>replies.filter(m=>m.id===id&&!m.method);
