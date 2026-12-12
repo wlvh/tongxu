@@ -52,6 +52,7 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
  if(plan.project.expectedImage!==undefined&&probe.connection?.imageId!==plan.project.expectedImage)
   throw new Error('project_work_test_image_changed');
  if(dockerTerminalEvidence(probeBytes,fixed.plan.executor!,probeDir)!=='ended'||!dockerClientClosed(probe,use)||probe.after?.State?.ExitCode!==0||probe.after.State.OOMKilled===true||probe.status!=='completed'||probe.exitCode!==0||probe.capture?.complete!==true||hash(await regular(join(probeDir,'stdout')))!==probe.capture.stdoutSha256||hash(await regular(join(probeDir,'stderr')))!==probe.capture.stderrSha256)throw new Error('implementation_validation_test_unknown');
+ const clients:number[]=[probe.clientPid];
  const originals:Array<{stdoutOriginal:LogOriginal;stderrOriginal:LogOriginal}>=[];
  let log:Buffer|undefined;
  for(const [i,t] of result.tools.entries()){
@@ -73,13 +74,14 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
    sampleSet=samples(value,ids,t.exitCode===0);
   }
   if(checkout&&r.paths?.work!==checkout||canonical(r.connection)!==canonical(probe.connection)||!dockerClientClosed(r,use)||r.after?.State?.OOMKilled===true||hash(raw)!==t.dockerRecordSha256||stdoutOriginal.sha256!==t.stdoutSha256||stderrOriginal.sha256!==t.stderrSha256||t.stdout!==stdout.slice(0,16000)||t.stderr!==stderr.slice(0,16000)||!t.inputUnchanged||!t.dependenciesUnchanged||canonical(t.sampleSet)!==canonical(sampleSet)||canonical(t.registeredSampleIds)!==canonical(ids)||t.id!==tool.id||canonical(t.argv)!==canonical(tool.argv)||!dockerEvidenceMatches(raw,fixed.plan.executor!,{run:frozen,stage:i,tool:t.id,head:result.H,tree:result.T,planHash:plan.project.testPlanSha256},{...t,dockerExecutionDirectory:'tool-'+i,stdout:stdoutOriginal,stderr:stderrOriginal},tool.timeoutMs))throw new Error('implementation_validation_test_unknown');
+  clients.push(r.clientPid);
   originals.push({stdoutOriginal,stderrOriginal});
   if(logSelection&&logSelection.tool===t.id)log=logSelection.stream==='stdout'?out:err;
  }
  if(result.passed!==(result.tools.length===fixed.plan.tools.length&&result.tools.every((t:any)=>t.exitCode===0&&t.status==='completed'&&(!t.sampleSet||t.sampleSet.complete&&t.sampleSet.samples.every((sample:any)=>sample.status==='ok'))))||result.sourceInput.frozenWorkingTreeSha256!==frozen||result.sourceInput.testedCommit!==result.H||result.sourceInput.testedTree!==result.T||result.sourceInput.sourceHeadTree!==await gitRead(plan.workspace,['rev-parse',plan.candidate.H+'^{tree}']))throw new Error('implementation_validation_test_unknown');
  const unexecutedTools=fixed.plan.tools.slice(result.tools.length).map(tool=>tool.id);
  for(let i=result.tools.length;i<fixed.plan.tools.length;i++)if(await exists(join(directory,'tool-'+i))||await exists(join(directory,'output',String(i))))throw new Error('implementation_validation_test_unknown');
- return {result,tested,controllerPid:intent.controllerPid,unexecutedTools,originals,log,imageId:probe.connection.imageId as string};
+ return {result,tested,controllerPid:intent.controllerPid,unexecutedTools,originals,clients,log,imageId:probe.connection.imageId as string};
 }
 
 /** Read after validating the native capture. Its tool order determines which

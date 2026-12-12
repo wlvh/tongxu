@@ -7,15 +7,15 @@ import {hash} from './snapshot.js';
 import {regular,exists,tree,treeHash,checkRepairIndex,gitReadOnly,processState,ownedProcessGroupEnded,changedWorkspacePaths,projectFilePath,missingProjectFile,type Tree,type Lease} from './repair-workspace.js';
 import {checkCapture,LiveProcess,newStage} from './live-process.js';
 import {checkConfig,disabledFeatures} from './live-codex.js';
-import {parseCodexResult,resultCliVersion} from './codex-results.js';
-import {boundedRoleDeveloperInstructions,implementationOutputSchema} from './repair-native.js';
+import {parseCodexResult,resultCliVersion,codexCommandApprovalMethod} from './codex-results.js';
+import {boundedRoleDeveloperInstructions,implementationOutputSchema,canonicalReplies} from './repair-native.js';
 import {readFirstSendBaseline,readFirstSendMaterial,implementationCaptureDirectory} from './implementation-first-send.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import {projectModelTestResult,projectTestPlan} from './project-repair.js';
 import {capturedExternalExecutable} from './external-executable.js';
 import {implementationChoice,implementationTools,verifyImplementationModel} from './implementation-ai.js';
 import {codexThreadChoice,codexTurnChoice,modelChoice,checkMetadataModelRequests} from './ai-execution.js';
-import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
+import {assertFixedWorkspaceSnapshot,readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import {exactKeys} from './authority-contract.js';
 import {assertRejectedEditInventory,checkRejectedProjectEdit,rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 type Row=Record<string,any>;
@@ -331,11 +331,36 @@ async function readEndedFailure(s:Row,options:EvidenceCheck,rejectedEdit:boolean
  const proof={record,observation:options.retained?.observation??observed,proofSha256:'',plan,initial,current:initial,lease,testClients};proof.proofSha256=hash(canonical({record:proof.record,observation:proof.observation}));immutable(proof);issued.set(proof,proof.proofSha256);return proof;
  }catch(error){const e=error as Error&{indexObservation?:Row};if(['repair_index_changed_during_observation','implementation_readonly_observation_changed'].includes(e.message)){let after:string|null=null;try{after=hash(await regular(join(fixed.workspace,'.git/index'),8*1024*1024));}catch{}e.indexObservation={before:indexBefore,after};}throw error;}
 }
-function terminalNativeItems(items:Row[]){
- const allowed=['userMessage','agentMessage','reasoning','commandExecution','fileChange'];
+// A tool answer can be complete even though the enclosing assistant turn
+// was interrupted. Match every call, reply and Docker receipt independently.
+// An earlier tested tree is evidence only for itself, never for later edits.
+async function interruptedTests(op:string,native:string,plan:Row,lease:Lease,binding:Row,pairs:Row[]){
+ const tests:TestResult[]=[],clients:number[]=[],turns=new Set<string>(binding.turnIds);
+ for(const pair of pairs){
+   const {method,params}=pair.request;
+   if(method===codexCommandApprovalMethod)continue; // validated by parseCodexResult
+   if(method!=='item/tool/call'||params.tool!=='tongxu_run_tests'||params.namespace!=null||
+      params.threadId!==binding.threadId||!turns.has(params.turnId)||canonical(params.arguments)!=='{}'||
+      tests.some(t=>t.callId===params.callId)||pair.response?.result?.success!==true)
+     fail('test_original_unverified');
+   const validation=await readLatestProjectToolValidation(op,native,plan,undefined,{pairs:[pair],turns});
+   if(validation.controllerPid!==lease.controllerPid||validation.callId!==params.callId)fail('test_original_unverified');
+   const {result}=validation;
+   clients.push(...validation.clients);
+   tests.push({callId:params.callId,passed:result.passed,exitCode:result.exit.code,toolsRequested:result.tools.length});
+ }
+ const calls=join(op,'calls'),paths=await exists(calls)?await readdir(calls):[];
+ if(canonical(paths.sort())!==canonical(tests.map(t=>t.callId+'.json').sort()))fail('test_original_unverified');
+ assertTestDirectories(await exists(join(op,'tests'))?await readdir(join(op,'tests')):null,tests);
+ return {tests,clients};
+}
+function terminalNativeItems(items:Row[],tests:TestResult[]){
+ const allowed=['userMessage','agentMessage','reasoning','commandExecution','fileChange','dynamicToolCall'];
  if(new Set(items.map(i=>i.id)).size!==items.length||items.some(i=>typeof i.id!=='string'||!allowed.includes(i.type)||
     i.type==='agentMessage'&&i.phase==='final_answer'||
     i.type==='fileChange'&&i.status!=='completed'||
+    i.type==='dynamicToolCall'&&(i.status!=='completed'||i.success!==true||i.tool!=='tongxu_run_tests'||
+      i.namespace!=null||canonical(i.arguments)!=='{}'||!tests.some(t=>t.callId===i.id))||
     i.type==='commandExecution'&&(!['completed','failed'].includes(i.status)||!Number.isSafeInteger(i.exitCode))))fail('native_turn_unresolved');
  return items.map(i=>({id:i.id,type:i.type,status:i.status,phase:i.phase,exitCode:i.exitCode})).sort((a,b)=>a.id.localeCompare(b.id));
 }
@@ -362,7 +387,7 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  if(exit.code!==0||exit.signal!==null||!ownedProcessGroupEnded(proc.pid)||await exists(join(native,'completed.json'))||
     boundary.reason!=='executor_wait_timeout'||boundary.stage!=='turn_rejected'||canonical(boundary.turnIds)!==canonical(binding.turnIds)||
     binding.role!=='implementer'||binding.run!==op||binding.workspace!==workspace||binding.inputManifestSha256!==manifest.inputManifestSha256||
-    canonical(binding.candidate)!==canonical(plan.candidate)||inputs.length!==1||binding.turnIds.length!==1||pairs.length||
+    canonical(binding.candidate)!==canonical(plan.candidate)||inputs.length!==1||binding.turnIds.length!==1||!Array.isArray(pairs)||
     binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))fail('capture_mismatch');
  const handoff=await json(join(op,'handoff-'+lease.generation+'-1.json')),retained=request.retainedNative;
  if(canonical(handoff)!==canonical({from:'trusted-preparer',to:binding.sessionId,
@@ -372,7 +397,10 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  await verifyImplementationModel(request,plan,manifest,native);
  const raw=await regular(join(native,'stdout.ndjson'),16*1024*1024),received=frames(raw),
    sent=frames(await regular(join(native,'stdin.ndjson'),16*1024*1024));
- if(canonical(sent)!==canonical(contract)||received.some(f=>f.method&&Object.hasOwn(f,'id'))||
+ const requests=received.filter(f=>f.method&&Object.hasOwn(f,'id'));
+ if(canonical(sent)!==canonical(contract)||canonical(canonicalReplies(sent,raw,pairs,true))!==canonical(contract)||
+    requests.some(f=>!['item/tool/call',codexCommandApprovalMethod].includes(f.method))||
+    pairs.some((pair:Row)=>!requests.some(f=>canonical(f)===canonical(pair.request)))||
     (await readdir(join(op,'attempt-1'))).length)fail('forbidden_effect');
  const input=sent.find(f=>f.method==='turn/start');
  if(input?.params?.threadId!==binding.threadId||canonical(input.params.input)!==canonical([{type:'text',text:inputs[0].input}])||
@@ -382,7 +410,8 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
     parsed.turns[0]?.final||parsed.turns[0]?.terminal)fail('native_turn_unresolved');
  const items=(method:string)=>received.filter(f=>f.method===method&&f.params?.threadId===binding.threadId&&
     f.params?.turnId===binding.turnIds[0]).map(f=>f.params.item);
- const completed=terminalNativeItems(items('item/completed'));
+ const {tests,clients}=await interruptedTests(op,native,plan,lease,binding,pairs);
+ const completed=terminalNativeItems(items('item/completed'),tests);
  if(canonical(items('item/started').map(i=>i.id).sort())!==canonical(completed.map(i=>i.id)))fail('native_turn_unresolved');
  const history=join(op,'native-timeout-read-'+options.checkId),params={threadId:binding.threadId,includeTurns:true};
  const initialize={clientInfo:{name:'tongxu-native-timeout-readback',version:'1.0.0'},capabilities:{experimentalApi:true}};
@@ -406,7 +435,7 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
     canonical(reads)!==canonical([{id:1,method:'initialize',params:initialize},{method:'initialized',params:{}},{id:2,method:'thread/read',params}])||
     replies.some(f=>f.method&&Object.hasOwn(f,'id'))||replies.filter(f=>!f.method&&f.id===2).length!==1||
     thread?.id!==binding.threadId||thread.cwd!==workspace||thread.turns.length!==(retained?2:1)||
-    turn.id!==binding.turnIds[0]||turn.status!=='interrupted'||canonical(terminalNativeItems(turn.items))!==canonical(completed))
+    turn.id!==binding.turnIds[0]||turn.status!=='interrupted'||canonical(terminalNativeItems(turn.items,tests))!==canonical(completed))
     fail('native_turn_unresolved');
  const indexSha256=hash(await regular(join(workspace,'.git','index'),8*1024*1024));
  const current=await tree(workspace,true,true),changed=changedWorkspacePaths(initial,current,grant);
@@ -417,11 +446,12 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  const record={schemaVersion:1,failureKind:endedNativeTimeout,operationRoot:op,operation:s.operation,
   requestSha256:s.requestSha256,planSha256:fixed.sha256,H0:grant.H,initialTreeSha256:treeHash(initial),
   treeSha256:treeHash(current),changed,nativeDirectory:native,history,sessionId:binding.sessionId,
-  nativeProcessPid:proc.pid,historyProcessPid:lookupPid,lease,files};
+  nativeProcessPid:proc.pid,historyProcessPid:lookupPid,lease,files,
+  ...(tests.length?{testToolCalls:tests.length,testToolResults:tests}:{})};
  const observation={checkId:options.checkId,generation:options.generation,indexSha256};
  if(options.retained&&(canonical(options.retained.record)!==canonical(record)||canonical(options.retained.observation)!==canonical(observation)))
   fail('original_changed');
- const proof={record,observation,plan,initial,current,lease,testClients:[],proofSha256:hash(canonical({record,observation}))};
+ const proof={record,observation,plan,initial,current,lease,testClients:clients,proofSha256:hash(canonical({record,observation}))};
  immutable(proof);issued.set(proof,proof.proofSha256);assertEndedHostCurrent(proof);return proof;
 }
 
@@ -431,6 +461,8 @@ export function assertEndedHostCurrent(proof:EndedHostFailureProof){
  if(proof.record.failureKind===rejectedEditKind)assertRejectedEditInventory(proof.record.operationRoot,proof.record.editInventory.helpers,proof.record.editInventory.modelSelection);
  for(const [path,sha] of Object.entries(proof.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)fail('original_changed');}
  if(proof.record.failureKind===endedNativeTimeout){
+  if(proof.record.testToolCalls)assertRetainedReadonlyTests(proof.record);
+  if(proof.testClients.some(pid=>processState(pid)!=='ended'))fail('child_active_or_unknown');
   if(!ownedProcessGroupEnded(proof.record.nativeProcessPid)||!ownedProcessGroupEnded(proof.record.historyProcessPid)||
      processState(proof.lease.controllerPid)!=='ended'&&proof.lease.controllerPid!==process.pid)fail('child_active_or_unknown');
   assertFixedWorkspaceSnapshot(proof.plan.workspace,proof.plan.candidate.H,proof.current,proof.observation.indexSha256,proof.lease,true);
@@ -462,7 +494,9 @@ export async function readEndedHostReport(s:Row){
  for(const [path,sha] of Object.entries(value.record.files) as Array<[string,string]>)if(hash(await regular(path,32*1024*1024))!==sha)fail('original_changed');
  if(result.failureKind===endedNativeTimeout)return {id:s.id,task:s.task,issue:s.issue,operation:s.operation,...result,
   reason:'executor_wait_timeout',changed:value.record.changed,originalExecutionRetained:true,
-  hostReport:'已读回原生实施回合的中断状态。原工作树及改动已保留，本次没有完整终稿或受测提交。'};
+  ...(value.record.testToolCalls?{testToolCalls:value.record.testToolCalls,testToolResults:value.record.testToolResults}:{}),
+  hostReport:'已核实原生实施中断，原工作树及改动已保留。'+
+    (value.record.testToolCalls?'已完成的登记测试记录已保留。':'')+'实施者尚未交回完整终稿。'};
  const {readToolCalls,testToolCalls,partialFinalAnswer}=value.record,testToolResults:TestResult[]=value.record.testToolResults??[];
  const failures=testToolResults.filter(t=>!t.passed).length;
  const tests=testToolCalls?`登记测试 ${testToolCalls} 次，其中 ${failures} 次未通过。原测试仅作为本次记录保留。`:'没有在本次实施中调用测试。';

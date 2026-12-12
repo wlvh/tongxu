@@ -489,7 +489,7 @@ export class IssueImplementationControls{
   private async beginSelected(id:string,requestId:string,firstSend:boolean){
     if(!this.accepting||!messageId(requestId))throw new Error('implementation_request_invalid');await this.catalog(id);this.entry(id);if(this.retired.has(id))throw new Error('implementation_prepared_work_retired');const key=id+':'+requestId;
     if(this.active.has(key))return {id:requestId,controllerActive:true,duplicate:true};
-    const work=this.execute(id,requestId,firstSend).then(async result=>{if(['completed','no_change'].includes(result?.result?.status)&&this.finished){const q=await QueueStore.open(this.entry(id).store);let target:SupplementTarget;try{const request=q.issueImplementations().original(id,requestId);target=request.continuation?.originalTarget??{source:id,requestId,task:request.task,operation:result.operation};}finally{q.close();}await this.finished(target);}return result;});this.active.set(key,work);work.catch(()=>{}).finally(()=>this.active.delete(key));return {id:requestId,controllerActive:true,registrationIsNotExecution:true};
+    const work=this.execute(id,requestId,firstSend).then(async result=>{if(['completed','no_change'].includes(result?.result?.status)&&this.finished){const q=await QueueStore.open(this.entry(id).store);let target:SupplementTarget;try{const request=q.issueImplementations().original(id,requestId);target=request.continuation?.originalTarget??{source:id,requestId,task:request.task,operation:result.operation};}finally{q.close();}await this.finished(target);}return result;});this.active.set(key,work);work.catch(()=>{}).finally(()=>{this.nativeCommandSessions.delete(key);this.active.delete(key);});return {id:requestId,controllerActive:true,registrationIsNotExecution:true};
   }
   private supplementAuthority(q:QueueStore,entry:Entry,state:Row){
     const fixed=state.plan,authorization={...fixed.authorization} as Record<SupplementAction,string>;
@@ -962,7 +962,7 @@ export class IssueImplementationControls{
   }finally{q.close();}}
   async correctValidation(id:string,requestId:string){
     if(!this.accepting||!messageId(requestId))throw new Error('implementation_request_invalid');await this.catalog(id);this.entry(id);if(this.retired.has(id))throw new Error('implementation_prepared_work_retired');const key=id+':'+requestId;if(this.active.has(key))return {id:requestId,controllerActive:true,duplicate:true};
-    const work=this.executeValidation(id,requestId).then(async s=>{if(s.result?.status==='completed'&&this.finished){const q=await QueueStore.open(this.entry(id).store);try{const r=q.issueImplementations().original(id,requestId);await this.finished(r.continuation?.originalTarget??{source:id,requestId,task:r.task,operation:s.operation});}finally{q.close();}}return s;});this.active.set(key,work);work.catch(()=>{}).finally(()=>this.active.delete(key));return {id:requestId,controllerActive:true,registrationIsNotExecution:true};
+    const work=this.executeValidation(id,requestId).then(async s=>{if(s.result?.status==='completed'&&this.finished){const q=await QueueStore.open(this.entry(id).store);try{const r=q.issueImplementations().original(id,requestId);await this.finished(r.continuation?.originalTarget??{source:id,requestId,task:r.task,operation:s.operation});}finally{q.close();}}return s;});this.active.set(key,work);work.catch(()=>{}).finally(()=>{this.nativeCommandSessions.delete(key);this.active.delete(key);});return {id:requestId,controllerActive:true,registrationIsNotExecution:true};
   }
   private async executeValidation(id:string,requestId:string){const entry=this.entry(id),q=await QueueStore.open(entry.store);
     let handoff:Awaited<ReturnType<IssueImplementationControls['openPublishedHandoff']>>;
@@ -991,6 +991,7 @@ export class IssueImplementationControls{
       records.startCorrectionBootstrap(id,requestId,p,bootstrap);
       const result=await runValidationCorrection(p,request,ref,input,current.firstInputContinuation,{
         refresh,refreshIssue,testImage,dispatchGate:handoff?.dispatch,unsent:()=>{},
+        nativeCommandSession:(session,respond)=>this.nativeCommandSessions.set(id+':'+requestId,{session,respond}),
         turnStarted:handoff?()=>{progress={liveOperation:current.operation};}:undefined,
         correctionBootstrapEnded:evidence=>records.endCorrectionBootstrap(id,requestId,bootstrap,evidence),
         check:(effect,shared)=>{

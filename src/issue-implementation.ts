@@ -54,6 +54,15 @@ async function implementationBillingRoute(plan:RepairPlan,request:Implementation
  if(choice?.tool==='codex'&&!current.codexApiAccount)throw new Error('project_work_billing_route_unverified');
  return {accountRoute:'existing_account' as const,codexApiAccount:current.codexApiAccount as CodexApiAccount|undefined};
 }
+// First implementation, test correction and interrupted supplements expose
+// the same one-shot decision. Recheck the original lease at the effect.
+function connectNativeCommands(codex:BoundedCodexSession,external:ImplementationGate,
+  writer:()=>void,refresh=()=>external.refresh()){
+  external.nativeCommandSession?.(codex,async(digest,decision)=>{
+    await refresh();await external.refreshIssue?.();
+    external.check(()=>{writer();codex.respondToCommandApproval(digest,decision);});
+  });
+}
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
   // Keep intent durable if transport or the following commit fails. A second
   // write transaction orders stops and revocations with the synchronous send.
@@ -202,10 +211,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
           ...(native!=='read-only'&&grant.projectFiles?{registeredTest:gate.registeredNativeTest.bind(gate)}:{}),checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(retained?{resumeInterruptedFrom:retained.capture}:{}),...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})}} :
         {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:beforeSend,dispatchGate});
       session=codex;
-      if(native)external.nativeCommandSession?.(codex,async(sha256,decision)=>{
-        await external.refresh();await external.refreshIssue?.();checkWriteHandoff();
-        external.check(()=>codex.respondToCommandApproval(sha256,decision));
-      });
+      if(native)connectNativeCommands(codex,external,checkWriteHandoff);
     }
     if(retainedTree)await gate.seedRetainedNativeChanges(retainedTree);
     await gate.handoff(session.sessionId,retained?'resumed_implementer_session':'new_implementer_context');
@@ -362,7 +368,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
     if(!native)return;
     if(!proof.lease)throw new Error('implementation_validation_writer_active_or_unknown');
     const lease=takeRetainedWorkspace(plan.workspace,proof.lease),gate=writerGate(lease);
-    gate.handoffVerifiedNativeCorrection(sessionId);
+    gate.handoffVerifiedNativeCorrection(sessionId,resumeCompletedFrom?'resumed_implementer_session':'new_implementer_context');
     writer=Promise.resolve({gate,lease});
   };
   const beforeTurn=async()=>{if(admit||native)await checkValidationWorkspace(proof,true);await refresh();await external.refreshIssue?.();};
@@ -382,11 +388,19 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
    ...(native?{toolResponseGate:effect=>external.check(effect),nativeProject:{workspace:plan.workspace,
      ...(native!=='read-only'&&projectFiles?{registeredTest:async(id:string,before:()=>void)=>(await getWriter()).gate.registeredNativeTest(id,before)}:{}),
      checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,
+     ...(external.nativeCommandSession?{commandApproval:true as const}:{}),
      ...(resumeCompletedFrom?{resumeCompletedFrom}:{}),...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})}}:{
      projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,
      gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)}}),
    beforeNativeLaunch:()=>{launchAttempted=true;},afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:()=>external.check(),dispatchGate});
   sessionId=session.sessionId;turnEntered=true;
+  if(native&&session instanceof BoundedCodexSession){
+    let current:RepairTools|undefined;
+    connectNativeCommands(session,external,()=>{
+      if(!current)throw new Error('implementation_validation_correction_not_admitted');
+      current.assertInitialImplementationHandoff(sessionId,record.treeSha256);
+    },async()=>{await refresh();current=(await getWriter()).gate;});
+  }
   const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H)),exercised=session.exercisedTools;await session.close();session=undefined;
   const {gate,lease}=await getWriter();
   await mkdir(join(directory,'commit'),{mode:0o700});
@@ -476,10 +490,10 @@ export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,re
      beforeTurn:async()=>{await refresh();await external.refreshIssue?.();assertEndedHostCurrent(proof);},
      beforeSendSync:()=>external.check(),
      dispatchGate:send=>dispatchImplementation(external,send,beforeTransport)});
-   const codex=session;
-   external.nativeCommandSession?.(codex,async(digest,decision)=>{
-     await refresh();await external.refreshIssue?.();external.check(()=>codex.respondToCommandApproval(digest,decision));
-   });
+   connectNativeCommands(session,external,()=>{
+     if(!writer)throw new Error('implementation_supplement_recovery_session_changed');
+     writer.assertInitialImplementationHandoff(ref.sessionId,record.treeSha256);
+   },refresh);
    const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H));
    await session.close();session=undefined;
    if(!writer||!lease||report.decision!=='implemented'||

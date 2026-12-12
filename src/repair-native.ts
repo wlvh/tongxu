@@ -375,8 +375,8 @@ export class BoundedCodexSession {
   private async initialize() {
     const o = this.o;
     const interruption=o.nativeProject?.resumeInterruptedFrom;
-    const nativeResume=interruption?await interruptedImplementationThread(interruption,'resume'):
-      o.nativeProject?.resumeCompletedFrom?await completedNativeThread(o.nativeProject.resumeCompletedFrom,o.role,'resume'):undefined;
+    const nativeResume=interruption?await interruptedImplementationThread(interruption,'resume',o.nativeProject?.apiAccount):
+      o.nativeProject?.resumeCompletedFrom?await completedNativeThread(o.nativeProject.resumeCompletedFrom,o.role,'resume',o.nativeProject.apiAccount):undefined;
     if(nativeResume&&(canonical(nativeResume.binding.candidate)!==canonical(o.candidate)||nativeResume.executable!==o.executable||
       (interruption&&!interruption.issueReview&&!interruption.sameSupplement?nativeResume.binding.run===o.operation||nativeResume.binding.workspace===o.nativeProject!.workspace:
         nativeResume.binding.run!==o.operation||nativeResume.binding.workspace!==o.nativeProject!.workspace||
@@ -799,7 +799,7 @@ export async function readOwnedCodexSession(directory:string,ancestors:string[]=
 /** Cache retransmission is delivery of the same response, not a new tool call.
  * Normalize only replies backed by identical reconciled server requests.
  * Old receipts intentionally retain their original canonical contract bytes. */
-function canonicalReplies(messages: any[], raw: Buffer, pairs: ReconciledToolCall[], requireAll: boolean) {
+export function canonicalReplies(messages: any[], raw: Buffer, pairs: ReconciledToolCall[], requireAll: boolean) {
   const counts = new Map<string, number>(), used = new Map<string, number>();
   for (const message of raw.toString().trim().split('\n').map(x => JSON.parse(x)).filter(m => (m.method==='item/tool/call'||m.method===codexCommandApprovalMethod) && 'id' in m)) {
     const pair = pairs.find(p => isDeepStrictEqual(p.request, message)); if (!pair) throw new Error('controlled_tool_request_unreconciled');
@@ -824,7 +824,14 @@ async function originalProcessEnded(directory:string,pid:number,use:ThreadUse){
   const exit=JSON.parse((await regular(join(directory,'exit.json'))).toString());
   return Number.isSafeInteger(pid)&&pid>=2&&exit.code===0&&exit.signal===null&&Number.isFinite(Date.parse(exit.at));
 }
-async function completedNativeThread(directory:string,role:ResultBinding['role'],use:ThreadUse){
+// Resume only the route the caller has already selected and revalidated.
+// A recorded API account is never permission to switch a subscription job.
+function sameNativeRoute(settings:any,role:ResultBinding['role'],expected?:CodexApiAccount){
+  if(!expected)return settings.billingRoute==='chatgpt_subscription'&&settings.apiAccount===undefined;
+  return role==='implementer'&&settings.billingRoute==='native_api_account'&&
+    settings.modelProvider===expected.provider&&canonical(settings.apiAccount)===canonical(expected);
+}
+async function completedNativeThread(directory:string,role:ResultBinding['role'],use:ThreadUse,expected?:CodexApiAccount){
   const bytes=await regular(join(directory,'binding.json'));
   const binding:ResultBinding=JSON.parse(bytes.toString());
   const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
@@ -833,22 +840,22 @@ async function completedNativeThread(directory:string,role:ResultBinding['role']
     throw new Error('native_resume_original_not_complete');
   let interruptedReviewTurn:string|undefined;
   if(binding.nativeResumeReplyId!==undefined){
-    if(role!=='reviewer')throw new Error('native_resume_original_not_complete');
     const link=JSON.parse((await regular(join(directory,'implementation-resume.json'))).toString());
-    if(link.interruption?.issueReview!==true)throw new Error('native_resume_original_not_complete');
-    const first=await interruptedImplementationThread(link.interruption,use);
+    if(!link.interruption||role!=='reviewer'&&role!=='implementer'||
+       (role==='reviewer')!==(link.interruption.issueReview===true))throw new Error('native_resume_original_not_complete');
+    const first=await interruptedImplementationThread(link.interruption,use,expected);
     interruptedReviewTurn=first.binding.turnIds[0];
   }
   const parsed=await readRepairSession(directory),receipt=await regular(join(directory,'completed.json'));
   const settings=await regular(join(directory,'native-project.json'));
-  const {workspace,billingRoute,model,modelProvider}=JSON.parse(settings.toString());
+  const route=JSON.parse(settings.toString()),{workspace,model,modelProvider}=route;
   const {command}=JSON.parse((await regular(join(directory,'launch.json'))).toString());
-  if(parsed.status!=='final_observed'||workspace!==binding.workspace||billingRoute!=='chatgpt_subscription')
+  if(parsed.status!=='final_observed'||workspace!==binding.workspace||!sameNativeRoute(route,role,expected))
     throw new Error('native_resume_original_not_complete');
   return {binding,executable:command as string,model,modelProvider,status:'completed' as const,interruptedReviewTurn,
     proofSha256:hash(canonical([hash(bytes),hash(receipt),hash(settings)]))};
 }
-async function interruptedImplementationThread(source:InterruptedImplementationCapture,use:ThreadUse){
+async function interruptedImplementationThread(source:InterruptedImplementationCapture,use:ThreadUse,expected?:CodexApiAccount){
   const {directory,history,files}=source,operation=dirname(directory);
   const review=source.issueReview===true,role=review?'reviewer':'implementer';
   if(resolve(directory)!==directory||directory!==join(operation,review?'correctness':'implementer')||resolve(history)!==history||
@@ -869,7 +876,7 @@ async function interruptedImplementationThread(source:InterruptedImplementationC
     frames(history,'stdin.ndjson'),frames(history,'stdout.ndjson')]);
   const commands=sent.map(row=>row.method),lookup=sent[2],replies=received.filter(row=>!row.method&&row.id===lookup?.id);
   if(binding.role!==role||binding.run!==operation||binding.nativeResumeReplyId!==undefined||binding.turnIds.length!==1||
-     working.workspace!==binding.workspace||working.billingRoute!=='chatgpt_subscription'||launch.cwd!==binding.workspace||
+     working.workspace!==binding.workspace||!sameNativeRoute(working,role,expected)||launch.cwd!==binding.workspace||
      !await originalProcessEnded(directory,originalProcess.pid,use)||
      !await originalProcessEnded(history,historyProcess.pid,use)||
      canonical(boundary)!==canonical({reason:'executor_wait_timeout',stage:'turn_rejected',turnIds:binding.turnIds})||
@@ -907,8 +914,11 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
   const use=binding.role==='implementer'||readingReviewHistory()?'history':'resume';
-  const original=link.interruption?await interruptedImplementationThread(link.interruption,use):
-    await completedNativeThread(link.source,binding.role,use);
+  const settings=await exists(join(directory,'native-project.json'))?await read('native-project.json'):undefined;
+  const expected=settings?.apiAccount;
+  if(settings&&!sameNativeRoute(settings,binding.role,expected))throw new Error('native_resume_original_scope_changed');
+  const original=link.interruption?await interruptedImplementationThread(link.interruption,use,expected):
+    await completedNativeThread(link.source,binding.role,use,expected);
   const launch=await read('launch.json'),resumes=sent.filter(m=>m.method==='thread/resume'),resume=resumes[0];
   const histories=sent.filter(m=>m.method==='thread/read'),replies=raw.toString().trim().split('\n').map(s=>JSON.parse(s));
   const reply=(id:number)=>replies.filter(m=>m.id===id&&!m.method);

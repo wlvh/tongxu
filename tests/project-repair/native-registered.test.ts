@@ -1,3 +1,8 @@
+import {randomUUID} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
+import {captureWorkBilling,sealWorkCurrent} from '../../src/project-work-current.js';
+import {assertEndedHostCurrent,readEndedNativeImplementationFailure} from '../../src/implementation-readonly-failure.js';
+import type {ImplementationGate} from '../../src/issue-implementation.js';
 import assert from 'node:assert/strict';
 import {readFile,writeFile,readdir,mkdir} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -9,7 +14,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t);
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -18,36 +23,88 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    issue:{number:1,body:'trim',bodySha256:hash('trim'),adjudication:'fixture'},nativeExecution:'inherit',
    workspaceRequest:{...f.request,executionRoot:root,allowedPaths:[],projectFiles:true,nativeWorkingTree:true,
      authorization:{...f.request.authorization,maxRepairRounds:1}}};
- const {plan,operation}=await prepareIssueImplementation(f.configPath,request,root);
- const sha=hash(await readFile(plan));
- let launches=0;
- const gate={async refresh(){},check(effect?:()=>void){effect?.();},unsent(){},beforeFirstInput(){},dispatch(){launches++;},correctionBootstrapEnded(){assert.fail();}};
- const state:any={phase:'returned',requestSha256:hash(canonical(request)),plan:{operationRoot:operation,request,path:plan,sha256:sha,workspace:join(root,'workspace')}};
- const script=await readFile(f.config.codexExecutable,'utf8');
+ const api=scenario==='api'||scenario==='changed-api';
+ const correction=['correction','still-failing','first-failure','permission','api','changed-api'].includes(scenario);
+ const endpoint=join(f.root,'account-endpoint');
+ let script=await readFile(f.config.codexExecutable,'utf8');
+ if(api){
+   await writeFile(endpoint,'https://api.example.test/v1');
+   script=script.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}")
+     .replace("model_provider:'openai'","model_provider:'openai',openai_base_url:fs.readFileSync("+JSON.stringify(endpoint)+",'utf8')");
+ }
+ if(scenario==='permission')script=script.replaceAll("approvalPolicy:'never'","approvalPolicy:'on-request'");
  const testCode=String.raw`
  const scenario='${scenario}',stored=trace+'.original';
  const report=()=>finish({candidateH:context.taskAndEvidence.project.candidateH,decision:'implemented',report:'Fixture registered test'});
  const edit=wrong=>fs.writeFileSync('src/normalize.mjs','export function normalizeLabel(value,fallback="'+(wrong?'Wrong':'Untitled')+'"){return value.trim() || fallback;}\n// native\n');
  if(m.method==='thread/read'||m.method==='thread/resume'){
    thread=JSON.parse(fs.readFileSync(stored,'utf8'));thread.ephemeral=false;
-   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:'completed'}];turn=1;
-   emit({id:m.id,result:{thread,model:'fixture',modelProvider:'openai',reasoningEffort:'high',cwd:thread.cwd,
-     sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:'never',instructionSources:[]}});return;
+   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:scenario==='timeout'?'interrupted':'completed',items:[]}];turn=1;
+   emit({id:m.id,result:{thread,model:${api?"'fixture-astra'":"'fixture'"},modelProvider:'openai',reasoningEffort:${api?"'max'":"'high'"},cwd:thread.cwd,
+     sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:scenario==='permission'?'on-request':'never',instructionSources:[]}});return;
  }
  if(m.method==='thread/start'&&(m.params.dynamicTools?.length!==1||m.params.dynamicTools[0].name!=='tongxu_run_tests'||m.params.sandbox!==undefined))throw Error('fixture_profile_changed');
+ if(!m.method&&m.id==='approval2'){
+   if(m.result.decision!=='accept')throw Error('fixture_wrong_command_decision');
+   edit(false);tool('tongxu_run_tests',{});return;
+ }
  if(!m.method&&stage==='tongxu_run_tests'&&m.result){
+   if(scenario==='timeout')return;
    if(scenario==='changed')fs.appendFileSync('src/normalize.mjs','// changed after test\n');
-   if((scenario==='correction'||scenario==='still-failing'||scenario==='first-failure')&&turn===1&&JSON.parse(m.result.contentItems[0].text).passed){edit(true);tool('tongxu_run_tests',{});return;}
+   if(${correction}&&turn===1&&JSON.parse(m.result.contentItems[0].text).passed){edit(true);tool('tongxu_run_tests',{});return;}
    report();return;
  }
  `;
  const marker="if(mode==='host-unavailable'&&turn===1)";
  assert.ok(script.includes(marker));
  await writeFile(f.config.codexExecutable,script.replace('const m=JSON.parse(line);','const m=JSON.parse(line);'+testCode)
-   .replace(marker,`if(context.taskAndEvidence?.project){if(turn===1)fs.writeFileSync(stored,JSON.stringify(thread));edit(scenario==='still-failing'&&turn===2);if(scenario==='no-proof')report();else tool('tongxu_run_tests',{});return;}`+marker));
- const run=()=>runIssueImplementation(plan,sha,request,operation,gate);
+   .replace(marker,`if(context.taskAndEvidence?.project){
+     if(turn===2&&scenario==='permission'){emit({id:'approval2',method:'item/commandExecution/requestApproval',
+       params:{threadId:thread.id,turnId:current,itemId:'check-node',command:'node --version',cwd:thread.cwd}});return;}
+     if(turn===1)fs.writeFileSync(stored,JSON.stringify(thread));edit(scenario==='still-failing'&&turn===2);if(scenario==='no-proof')report();else tool('tongxu_run_tests',{});return;}`+marker));
+ if(api){
+   const choice={tool:'codex' as const,executable:f.config.codexExecutable,model:'fixture-astra',effort:'max',resolvedModel:null,
+     role:'implementer' as const,project:{account:1,repository:2,nodeId:'REPO2'},settingsRevision:1,catalogObservedAt:new Date().toISOString()};
+   request.implementationAI={revision:1,scope:{account:{id:1},repository:{id:2,nodeId:'REPO2',fullName:'fixture/sample'}},roles:{implementer:choice}};
+   const metadataDirectory=join(f.root,'api'),obs=await captureWorkBilling(f.config,metadataDirectory,()=>{},choice);
+   const ref=await sealWorkCurrent(join(f.root,'route.json'),{metadataDirectory,implementationAI:request.implementationAI},obs.observedAt,86400000,[metadataDirectory]);
+   await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:30000,billing:{mode:'selected_native_account',
+     evidence:ref.path,evidenceSha256:ref.sha256,observedAt:obs.observedAt,usageCreditsEnabled:false}}));
+ }
+ if(scenario==='timeout')await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:10000}));
+ const {plan,operation}=await prepareIssueImplementation(f.configPath,request,root);
+ const sha=hash(await readFile(plan));
+ let launches=0;
+ const gate={async refresh(){},check(effect?:()=>void){effect?.();},unsent(){},beforeFirstInput(){},dispatch(){launches++;},correctionBootstrapEnded(){if(scenario!=='changed-api')assert.fail();}};
+ const state:any={phase:'returned',requestSha256:hash(canonical(request)),plan:{operationRoot:operation,request,path:plan,sha256:sha,workspace:join(root,'workspace')}};
+ const decisions:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>[]=[];
+ const entry={...gate,nativeCommandSession:(...args:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>)=>{decisions.push(args);}};
+ const run=()=>runIssueImplementation(plan,sha,request,operation,entry);
  let result:any;
- if(scenario==='correction'||scenario==='still-failing'||scenario==='first-failure'){
+ if(scenario==='timeout'){
+   await assert.rejects(run,/executor_wait_timeout/);
+   const options={controllerReturned:true,checkId:randomUUID(),generation:1};
+   const interrupted={...state,operation:randomUUID(),reason:'executor_wait_timeout',phase:'active_or_unknown'};
+   const proof=await readEndedNativeImplementationFailure(interrupted,options);
+   assert.equal(launches,1);
+   assert.equal(proof.record.testToolResults.length,1);assert.equal(proof.record.testToolResults[0].passed,true);
+   assert.deepEqual(proof.record.changed,['src/normalize.mjs']);
+   assert.ok(proof.testClients.length>=2);
+   const [client]=proof.testClients,kill=process.kill;
+   const active=t.mock.method(process,'kill',(pid:number,signal?:number|string)=>{
+     if(signal===0&&pid===client)return true;
+     return kill(pid,signal as NodeJS.Signals);
+   });
+   try{assert.throws(()=>assertEndedHostCurrent(proof),/child_active_or_unknown/);}finally{active.mock.restore();}
+   const retained=await readEndedNativeImplementationFailure(interrupted,{...options,retained:proof});
+   assert.equal(retained.proofSha256,proof.proofSha256);assert.equal(launches,1);
+   const file=join(operation,'tests','tool-'+proof.record.testToolResults[0].callId,'tool-0','stdout');
+   await writeFile(file,'altered');
+   assert.throws(()=>assertEndedHostCurrent(proof),/original_changed/);
+   await assert.rejects(readEndedNativeImplementationFailure(interrupted,{...options,retained:proof}));
+   return;
+ }
+ if(correction){
    await assert.rejects(run,/implementation_registered_tests_failed/);
    assert.equal((await readdir(join(operation,'tests'))).length,2);
    const failure=await observeValidationFailure(state);
@@ -67,7 +124,25 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    const input=validationCorrectionInput(failure,request,null);
    const ref={nativeDirectory:join(operation,'validation-correction','native'),failureSha256:hash(canonical(failure.record)),inputSha256:hash(input),definition:null};
    state.validationCorrection=ref;await mkdir(join(operation,'validation-correction'),{mode:0o700});
-   result=await runValidationCorrection(failure,request,ref,input,null,gate);
+   if(scenario==='changed-api'){
+     await writeFile(endpoint,'https://api.example.test/other');
+     await assert.rejects(runValidationCorrection(failure,request,ref,input,null,entry),/billing_route_unverified/);
+     assert.equal(launches,1);return;
+   }
+   const pending=runValidationCorrection(failure,request,ref,input,null,entry);
+   if(scenario==='permission'){
+     const until=Date.now()+12000;
+     while(!decisions[1]?.[0].currentCommandApproval()&&Date.now()<until)
+       await Promise.race([delay(20),pending.then(()=>assert.fail('missing approval'))]);
+     assert.equal(decisions.length,2);
+     const [session,submit]=decisions[1]!,command=session.currentCommandApproval()!;
+     assert.equal(command.command,'node --version');assert.equal(session.sessionId,failure.record.sessionId);
+     await assert.rejects(submit('0'.repeat(64),'accept'),/native_command_approval_changed/);
+     await submit(command.sha256,'accept');
+     assert.equal(session.currentCommandApproval(),null);
+   }
+   result=await pending;
+   if(api)assert.equal(result.nativeRuntime.billingRoute,'native_api_account');
    assert.equal(result.nativeSessionResumed,true);
    if(scenario==='still-failing'){
      assert.equal(result.status,'failed');assert.equal(result.H1,null);
@@ -77,8 +152,8 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    }
  }else result=await run();
  assert.equal(result.status,'completed');
- assert.equal(launches,scenario==='correction'?2:1);
- const corrected=scenario==='correction',parent=corrected?join(operation,'validation-correction'):operation;
+ assert.equal(launches,correction?2:1);
+ const corrected=correction,parent=corrected?join(operation,'validation-correction'):operation;
  const hostTest=scenario==='no-proof'||scenario==='changed';
  if(hostTest)assert.equal(result.projectValidationCallId,undefined);
  else{
