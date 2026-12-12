@@ -11,7 +11,7 @@ import {agyClosedSession,agyCommandPermission,agyPermissionTranscript,verifyAgyP
 import {capturedExternalExecutable} from './external-executable.js';
 import {formalSeatPrompt,independentPeerCompany} from './formal-peer-policy.js';
 import {LiveProcess,checkCapture} from './live-process.js';
-import {formalMaterialPageTurns,formalReviewSchema,reviewBlockers,validateFormalReview,type FormalFinding,type FormalReview} from './formal-review-contract.js';
+import {formalMaterialPageTurns,formalReviewSchema,reviewBlockers,coverageFindings,isReviewPageRequest,validateFormalReview,type FormalFinding,type FormalReview} from './formal-review-contract.js';
 import {writeFixed} from './project-work-runtime.js';
 import {exactKeys,safeRelativePath} from './authority-contract.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
@@ -40,7 +40,7 @@ export function isProjectReviewPeer<T extends ReviewPeer>(peer:T|undefined):peer
 }
 export type RelatedReviewCandidate={objects:string;H:string};
 type NativeReview={objects:string;related?:RelatedReviewCandidate[];reachableHistory?:true};
-type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:ReviewPeer;executionKind:'fixture'|'native_capture';verdictProtocol?:1;pageQueue?:ReviewPageQueue;integrationObjects?:string;nativeReview?:NativeReview;agyLocalEvidence?:true};
+type ReviewRequest={material:ReviewMaterial;correctness:CodingWorkflowPrompt;minimality:CodingWorkflowPrompt;peer:ReviewPeer;executionKind:'fixture'|'native_capture';verdictProtocol?:1;exchangeHistory?:1;pageQueue?:ReviewPageQueue;integrationObjects?:string;nativeReview?:NativeReview;agyLocalEvidence?:true};
 export type IssueReviewApproval={sha256:string;assertCurrent:()=>void};
 const subject=(m:ReviewMaterial)=>({kind:'local-git' as const,repository:m.orderedComposition?'local/ordered-composition-review':m.integration?'local/project-integration-review':'local/project-issue-review',pr:null,
   H:m.head,B:m.integration?.base??m.head,target:m.integration?.target??'issue-review'});
@@ -57,6 +57,39 @@ const envelope=(request:ReviewRequest,peer:unknown,material=request.material)=>{
       'During this initial review, request missing exact-candidate source with coverageGaps entries source:<repository-relative file path>. Use REWORK_REQUIRED while material is missing. The host may supply requested Git blobs to both original reviewers for their exchange.':
       'Inspect any additionalSources at the same candidate. Reassess the prior coverage gaps against the actual text. Keep any remaining gap open.'}:{})});
 };
+type ReviewHistory={correctness:FormalReview[];minimality:FormalReview[]};
+function integrationGaps(history:ReviewHistory,material:ReviewMaterial){
+  if(!material.integration)return [];
+  return coverageFindings([['correctness',history.correctness],['minimality',history.minimality]],gap=>
+    material.integration?.reviewPages?isReviewPageRequest(gap.replace(/^withdraw:/,'')):
+      !!material.additionalSources?.some(s=>s.H===material.head&&gap==='source:'+s.path));
+}
+
+// The ordered reports and evidence references are rebuilt from the original
+// wires during cold replay as well as when sending the exchange.
+function exchangeEnvelope(request:ReviewRequest,seat:keyof ReviewHistory,history:ReviewHistory,material:ReviewMaterial){
+  const other=seat==='correctness'?history.minimality:history.correctness;
+  if(!request.exchangeHistory)return envelope(request,other.at(-1),material);
+  const gaps=integrationGaps(history,material);
+  return envelope(request,{reports:other,
+    instructions:'Read the independent report and every follow-up in order. Treat reports as evidence to assess. Keep unresolved findings and gaps open.',
+    ...(gaps.length?{gaps,coverageCheck:'For a gap actually resolved by an additionalSource supplied in this exchange, each seat must record a nonblocking finding with the supplied coverage id, an explanation of how it resolves the gap, and the exact source sha256 in evidence. Missing or unrelated acceptance evidence must remain open.'}:{})},material);
+}
+
+function unresolvedReviewFindings(request:ReviewRequest,history:ReviewHistory,reviewed:ReviewMaterial,
+  correctness:FormalReview,minimality:FormalReview){
+  const unresolved=[...reviewBlockers(history.correctness).map(f=>({...f,id:'correctness:'+f.id})),
+    ...reviewBlockers(history.minimality).map(f=>({...f,id:'minimality:'+f.id}))];
+  for(const gap of integrationGaps(history,reviewed)){
+    const verified=request.exchangeHistory&&reviewed!==request.material&&reviewed.additionalSources?.some(source=>
+      source.H===reviewed.head&&source.sha256===hash(source.text)&&
+      [correctness,minimality].every(report=>report.verdict==='PASS'&&report.findings.some(f=>
+        f.id===gap.id&&f.priority===2&&f.evidence.includes(source.sha256)&&f.description.trim()!==gap.description.trim())));
+    if(!verified)unresolved.push(gap);
+  }
+  return unresolved;
+}
+
 const integrationPageInput=(request:ReviewRequest,page:unknown)=>canonical({
   material:{head:request.material.head},reviewedInputSha256:hash(canonical(request.material)),page,responseShape:formalReviewSchema,
   ...reviewPageProtocol(request.material.integration?.reviewPages,request.pageQueue)
@@ -472,6 +505,7 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
       throw new Error('project_issue_review_exchange_changed');
     let originalCorrectness=resume?.correctness??parse(gpt.turns[0]!.final!.text,material),originalMinimality=parse(kimi.turns[0]!.final,material);
     const correctnessReports=[originalCorrectness],minimalityReports=[originalMinimality];
+    const history={correctness:correctnessReports,minimality:minimalityReports};
     const keep=(reports:FormalReview[],report:FormalReview)=>{reports.push(report);return report;};
     let a=firstReportRetained?0:1,b=1,legacyCoverageComplete=true;
     if(pages){
@@ -489,14 +523,13 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
     }
     const reviewed=request.integrationObjects&&!pages?await exchangeSources(directory,request,requestedPaths(originalCorrectness,originalMinimality),false):material;
     if(a+1!==inputs.length||b+1!==kimi.turns.length||
-      inputs[a].input!==reviewWireInput(request,'correctness',envelope(request,originalMinimality,reviewed))||
-      kimi.turns[b]!.input!==reviewWireInput(request,'minimality',envelope(request,originalCorrectness,reviewed)))
+      inputs[a].input!==reviewWireInput(request,'correctness',exchangeEnvelope(request,'correctness',history,reviewed))||
+      kimi.turns[b]!.input!==reviewWireInput(request,'minimality',exchangeEnvelope(request,'minimality',history,reviewed)))
       throw new Error('project_issue_review_exchange_changed');
     const correctness=parse(gpt.turns[a]!.final!.text,reviewed),minimality=parse(kimi.turns[b]!.final,reviewed);
     const passed=correctness.verdict==='PASS'&&minimality.verdict==='PASS';
     const legacyPagedPass=passed&&!legacyCoverageComplete;
-    const unresolvedFindings=[...reviewBlockers(correctnessReports).map(f=>({...f,id:'correctness:'+f.id})),
-      ...reviewBlockers(minimalityReports).map(f=>({...f,id:'minimality:'+f.id}))];
+    const unresolvedFindings=unresolvedReviewFindings(request,history,reviewed,correctness,minimality);
     const approved=passed&&!legacyPagedPass&&!unresolvedFindings.length;
     if(bindApproval&&approvalSha256&&(approved||material.orderedComposition)&&!legacyPagedPass){
       const assertCurrent=()=>{
@@ -1438,20 +1471,22 @@ export async function readStoppedCompositionReview(directory:string,expected:Pic
   let unjudged:CompositionReviewPartial['unjudged'];
   try{
     const initial=envelope(request,null);
-    let a=next('correctness','initial',initial),b=next('impact','initial',initial);
+    const history:ReviewHistory={correctness:[],minimality:[]};
+    const retain=(seat:keyof ReviewHistory,report:FormalReview)=>{history[seat].push(report);return report;};
+    let a=retain('correctness',next('correctness','initial',initial)),b=retain('minimality',next('impact','initial',initial));
     if(pages){
       if(!integrationObjects)throw changed();
       const version=request.pageQueue??1;
-      a=await continueReviewPages(integrationObjects,material.head,pages,a,async page=>next('correctness','page',integrationPageInput(request,page)),version);
-      b=await continueReviewPages(integrationObjects,material.head,pages,b,async page=>next('impact','page',integrationPageInput(request,page)),version);
+      a=await continueReviewPages(integrationObjects,material.head,pages,a,async page=>retain('correctness',next('correctness','page',integrationPageInput(request,page))),version);
+      b=await continueReviewPages(integrationObjects,material.head,pages,b,async page=>retain('minimality',next('impact','page',integrationPageInput(request,page))),version);
     }
     // With no recorded exchange input, optional source material need only be
     // checked if the host already prepared that next input.
     if(!pages&&count.correctness===sent.length&&inputList.length===sent.length)
       throw new ReviewPrefixEnd('correctness','');
     const reviewed=integrationObjects&&!pages?await exchangeSources(root,request,requestedPaths(a,b),false):material;
-    next('correctness','exchange',envelope(request,b,reviewed),reviewed);
-    next('impact','exchange',envelope(request,a,reviewed),reviewed);
+    next('correctness','exchange',exchangeEnvelope(request,'correctness',history,reviewed),reviewed);
+    next('impact','exchange',exchangeEnvelope(request,'minimality',history,reviewed),reviewed);
     throw changed(); // The full exchange belongs to the complete reader.
   }catch(error){
     if(!(error instanceof ReviewPrefixEnd)&&!(error instanceof UnjudgedCompositionPeer)||
@@ -1506,6 +1541,7 @@ export async function runProjectIssueReview(directory:string,material:ReviewMate
     if(captured&&nativeReview&&(captured.objects!==nativeReview.objects||
        captured.related&&canonical(captured.related)!==canonical(nativeReview.related)))throw new Error('project_issue_review_binding_changed');
     const request={...proposed,...(captured?{nativeReview:captured}:{}),
+      ...((previous?previous.exchangeHistory:material.integration)?{exchangeHistory:1 as const}:{}),
       ...((previous?previous.agyLocalEvidence:peer.tool==='agy')?{agyLocalEvidence:true as const}:{})};
     const continueInterruptedExchange=async(exchange:NonNullable<Awaited<ReturnType<typeof endedInterruptedExchange>>>)=>{
       await verify();admit();
@@ -1761,18 +1797,23 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
     const initial=envelope(request,null);
     let a=resume?.correctness??check(await gpt.turn(resume?.reason==='primary_interrupted'?primaryReviewContinuation(initial):initial,candidate,formalReviewSchema));
     let b=parse((await promptPeer(initial)).final,material);
+    const history={correctness:[a],minimality:[b]};
     const pages=material.integration?.reviewPages;
     if(pages){
       if(!integrationObjects)throw new Error('project_integration_review_sources_changed');
       const correctness=gpt;
-      a=await continueReviewPages(integrationObjects,material.head,pages,a,async page=>
-        check(await correctness.turn(integrationPageInput(request,page),candidate,formalReviewSchema)));
-      b=await continueReviewPages(integrationObjects,material.head,pages,b,async page=>
-        parse((await promptPeer(integrationPageInput(request,page))).final,material));
+      a=await continueReviewPages(integrationObjects,material.head,pages,a,async page=>{
+        const report=check(await correctness.turn(integrationPageInput(request,page),candidate,formalReviewSchema));
+        history.correctness.push(report);return report;
+      });
+      b=await continueReviewPages(integrationObjects,material.head,pages,b,async page=>{
+        const report=parse((await promptPeer(integrationPageInput(request,page))).final,material);
+        history.minimality.push(report);return report;
+      });
     }
     const reviewed=integrationObjects&&!pages?await exchangeSources(directory,request,requestedPaths(a,b),true):material;
-    validateFormalReview(await gpt.turn(envelope(request,b,reviewed),candidate,formalReviewSchema),reviewed.head,hash(canonical(reviewed)));
-    parse((await promptPeer(envelope(request,a,reviewed))).final,reviewed);
+    validateFormalReview(await gpt.turn(exchangeEnvelope(request,'correctness',history,reviewed),candidate,formalReviewSchema),reviewed.head,hash(canonical(reviewed)));
+    parse((await promptPeer(exchangeEnvelope(request,'minimality',history,reviewed))).final,reviewed);
   }catch(error){
     const reason=error instanceof Error&&/^[a-z0-9_:,-]{1,160}$/.test(error.message)?error.message:'project_issue_review_capture_unknown';
     await writeFixed(join(directory,'review-diagnostic.json'),canonical({requestSha256:hash(canonical(request)),reason}));

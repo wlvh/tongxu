@@ -1967,6 +1967,68 @@ test('an explicit Google refusal closes its original composition and settles the
   await loop.drain();
 });
 
+// Use the real composition, both wire captures and the receiver admission
+// check. Only the reviewers and the receiving program are protocol fixtures.
+for(const mode of ['p1','paged-p1','gap','paged-gap','paged-early-gap','supplied-source','bad-source'] as const)
+test('composition exchange retains the first concern through reception '+mode,realCompositionDocker,async t=>{
+  const paged=mode.startsWith('paged-'),blocker=mode.endsWith('p1'),resolved=mode==='supplied-source';
+  const source=resolved||mode==='bad-source',gap='Missing the catalog test for the delivered reference';
+  const x=await ownCompositionReviewFixture(t,false,'normal',undefined,paged,true);
+  if(!blocker){
+    const original=await readFile(x.peer.binary,'utf8');
+    const start=original.indexOf('verdict:',original.indexOf("if(responseKind==='message')output={candidateH:envelope.material.head"));
+    const end=original.indexOf('ownerQuestions:[]};',start);
+    assert.ok(start>=0&&end>start);
+    const missing=mode==='paged-early-gap'?'turn===2':'envelope.peer===null';
+    const resolvedFinding=(input:string)=>`${input}.peer?.gaps?.map(g=>({id:g.id,priority:2,
+      description:'The submitted test directly checks both catalog entries.',
+      evidence:[${input}.material.additionalSources[0].sha256]}))??[]`;
+    const concerns=JSON.stringify([gap,...(source?['source:test.mjs']:[])]);
+    const answer=source?resolvedFinding('envelope'):'[]';
+    await writeFile(x.peer.binary,original.slice(0,start)+`verdict:${missing}?'REWORK_REQUIRED':'PASS',
+      report:${missing}?'Missing catalog coverage':'Review finished',
+      findings:${answer},coverageGaps:${missing}?${concerns}:[],`+original.slice(end));
+    if(source){
+      const path=x.f.delivery.n.config.codexExecutable,program=await readFile(path,'utf8');
+      const proof=resolvedFinding('context');
+      const revised=program.replace('findings:problem?',`findings:context.peer?(${resolved?proof:proof.replace('context.material.additionalSources[0].sha256',"'incorrect hash'")}):problem?`);
+      assert.notEqual(revised,program);
+      await writeFile(path,revised);
+    }
+  }
+  await x.authorize();
+  const loop=await x.refresh();
+  const result=await x.run('review'),expected=resolved?'pass':'needs_evidence';
+  assert.equal(result.state,expected);
+  const record=x.f.delivery.q.compositionReviewState(x.group.item,x.group.packetId)!.record;
+  assert.equal(!!record.material.integration?.reviewPages,paged);
+  const wire=async(seat:string)=>(await readFile(join(record.directory,seat,'stdin.ndjson'),'utf8')).trim().split('\n')
+    .map(row=>JSON.parse(row)).filter(frame=>['turn/start','session/prompt'].includes(frame.method))
+    .map(frame=>JSON.parse((frame.params.input??frame.params.prompt)[0].text));
+  const [a,b]=await Promise.all([wire('correctness'),wire('minimality')]);
+  for(const [own,other] of [[a,b],[b,a]] as const){
+    const reports=own.at(-1).peer.reports;
+    assert.equal(reports.length,other.length-1);
+    assert.ok(reports.every((report:{candidateH:string})=>report.candidateH===record.material.head));
+  }
+  const delivered=a.at(-1).peer.reports[mode==='paged-early-gap'?1:0];
+  assert.ok(blocker?delivered.findings.some((f:any)=>f.id==='missing-interface'):delivered.coverageGaps.includes(gap));
+  const before=await x.modelInputs(),reopened=await x.run('review-status');
+  assert.equal(reopened.state,expected);
+  assert.deepEqual(reopened.result,result.result);
+  assert.deepEqual(await x.modelInputs(),before);
+  if(resolved)await x.group.run();
+  else{
+    assert.ok(result.result.unresolvedFindings.some((f:any)=>f.id===(blocker?'minimality:missing-interface':'coverage:'+hash(gap))));
+    await assert.rejects(x.group.run,/formal_delivery_composition_review_required/);
+  }
+  const after=await x.modelInputs();
+  assert.deepEqual(after,{...before,receiver:resolved?1:0});
+  await loop.drain();
+  t.diagnostic(JSON.stringify({mode,paged,otherReports:a.at(-1).peer.reports.length,received:true,
+    state:result.state,reopened:reopened.state,receiver:after.receiver}));
+});
+
 for(const lost of [false,true])test('a group review with '+(lost?'a dropped initial blocker':'a blocking seat conclusion')+' settles its own resource and leaves reception waiting',realCompositionDocker,async t=>{
   const x=await ownCompositionReviewFixture(t,true,'normal',undefined,false,lost);
   await x.authorize();const loop=await x.refresh();

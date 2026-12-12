@@ -72,19 +72,22 @@ export function reviewBlockers(reports:readonly FormalReview[]):FormalFinding[]{
     return {...finding,id};
   });
 }
+// A later PASS cannot retract a real evidence gap. Page requests are
+// protocol messages, handled by the reader of the exact candidate.
+export function coverageFindings(seats:readonly (readonly [string,readonly FormalReview[]])[],
+  request=(gap:string)=>isReviewPageRequest(gap.replace(/^withdraw:/,''))){
+  const gaps=new Map<string,FormalFinding>();
+  for(const [seat,reports] of seats)for(const report of reports)for(const gap of report.coverageGaps){
+    if(request(gap)||gaps.has(gap))continue;
+    gaps.set(gap,{id:'coverage:'+hash(gap),priority:1,description:gap,evidence:[seat+' review '+hash(canonical(report))]});
+  }
+  return [...gaps.values()];
+}
+
 export function dualFormalBatch(candidate:FormalCandidate,correctness:FormalReview[],impact:FormalReview[],verifyCoverage=false){
   const findings=[...reviewBlockers(correctness).map(f=>({...f,id:'correctness:'+f.id})),
     ...reviewBlockers(impact).map(f=>({...f,id:'impact:'+f.id}))];
-  if(verifyCoverage){
-    const gaps=new Map<string,FormalFinding>();
-    for(const [seat,reports] of [['correctness',correctness],['impact',impact]] as const)
-      for(const report of reports)for(const gap of report.coverageGaps){
-        if(isReviewPageRequest(gap.replace(/^withdraw:/,''))||gaps.has(gap))continue;
-        gaps.set(gap,{id:'coverage:'+hash(gap),priority:1,description:gap,
-          evidence:[seat+' review '+hash(canonical(report))]});
-      }
-    findings.push(...gaps.values());
-  }
+  if(verifyCoverage)findings.push(...coverageFindings([['correctness',correctness],['impact',impact]]));
   return findings.length?formalBatch(candidate,{...correctness.at(-1)!,verdict:'REWORK_REQUIRED',findings,ownerQuestions:[]}):null;
 }
 export function validateFormalVerification(value:unknown,batch:ReturnType<typeof formalBatch>):FormalVerification{
