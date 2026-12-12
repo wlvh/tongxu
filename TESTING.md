@@ -31,6 +31,10 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 ### 共同成果、登记验证和正式审核
 
+- `normal shared verification resumes` 同时验证同一收件保留旧失败和已通过记录时的两处展示。通过记录仍须与当前成员、测试和受测树一致，按指定提交仍能独立检查另一次失败。
+- `normal dual formal review fix keeps` 分别模拟已结束的 Docker 环境探测、测试客户端编号被占用。修复者的补充收件和复审详情仍读出覆盖提交。实际执行和原件损坏的对照仍须拒绝。
+- `first use expired failure same-work zero-round restart` 验证首次测试失败后保留原失败并继续原工作。`tests/project-repair/native-registered.test.ts` 还覆盖原生工具首次失败直接结清、结清凭据被改动和同会话修正后仍失败三种情形。
+
 当两份初审均已交回，OpenAI 在补读差异时中断，`tests/w7/formal-workbench.test.ts` 的 `native formal material interruption` 用例通过原入口冷启动核清。核对 Google 的已结束会话、两席原报告及请求、所有已交回的补读轮次、原工作区和最后一次中断。若原线程仍在运行、缺少前轮记录或编号不符，保留占用。核清后只登记待补证并释放占用，不派发新输入，不把补读当成已交流。该用例使用模拟的原生协议。实际核对时还应比较前后原输入摘要与正式阶段数量。
 
 - `tests/project-repair/integration.test.ts` 的 `normal shared verification resumes after a proven preview init refusal` 用真实 Docker 检查冷开和工作详情。模拟环境探测与测试客户端的旧编号同时被占用，再分别损坏退出记录。读取已登记结果必须按原回执判断，未登记的执行仍需检查当前进程。同一次对话读取应只核对一次已登记的组合。下一次读取必须能发现损坏。

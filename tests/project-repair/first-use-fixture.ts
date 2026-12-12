@@ -2501,6 +2501,18 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        return kill(pid,signal as NodeJS.Signals);
      });
      const inspect=t.mock.method(ProjectWork.prototype,'sharedSupplementPlanning');
+     // A failed attempt and a later success share this receipt. Supply the
+     // earlier failure at the store boundary, retaining the actual success,
+     // work trees, validation originals and both HTTP consumers.
+     const references=ProjectWorkStore.prototype.sharedIntegrations;
+     const history=t.mock.method(ProjectWorkStore.prototype,'sharedIntegrations',function(this:ProjectWorkStore,...args:Parameters<typeof references>){
+       const rows=references.apply(this,args);
+       if(args[1]!==id||args[2]!==undefined||!rows[0]?.shared?.validation.passed)return rows;
+       const earlier=structuredClone(rows[0]);
+       earlier.H='a'.repeat(40);
+       earlier.shared!.validation.passed=false;
+       return [earlier,...rows];
+     });
      try{
        await reopen();
        const observed=await group();
@@ -2513,7 +2525,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
        assert.deepEqual(calls,[]);
        await assert.rejects(readFailedValidationTests(tests,plan,false),/implementation_validation_test_unknown/);
        assert.deepEqual(calls,[pids[0]]);
-     }finally{occupied.mock.restore();inspect.mock.restore();}
+       assert.ok(history.mock.callCount()>=2);
+     }finally{history.mock.restore();occupied.mock.restore();inspect.mock.restore();}
      // Every GET must inspect the sealed originals again. A damaged probe
      // or tool cannot inherit the successful view from the previous GET.
      for(const [index,path] of paths.entries()){

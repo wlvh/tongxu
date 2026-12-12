@@ -378,7 +378,11 @@ export class ProjectWork{
     return {check,test,reviewed,covered,stores:covered.map(member=>member.store),validation:{...verified,B:source.B},directory:combination.directory,anchor};
   }
   private sharedReference(scope:ProjectChatScope,receipt:string,H?:string,workId?:string){
-    const candidates=this.store.sharedIntegrations(scope,receipt,H).filter(binding=>binding.source.B===scope.repository.defaultHead&&
+    // Failed combinations remain available by their exact head, but cannot
+    // compete with a registered success when opening the receipt. Multiple
+    // plausible successes are still ambiguous and must not be chosen by order.
+    const candidates=this.store.sharedIntegrations(scope,receipt,H).filter(binding=>
+      (H!==undefined||binding.shared?.validation.passed===true)&&binding.source.B===scope.repository.defaultHead&&
       binding.source.target===scope.repository.defaultBranch&&(!workId||binding.shared?.members.some(member=>member.workId===workId)));
     if(candidates.length>1)throw new Error('project_shared_supplement_binding_changed');
     return candidates[0]??null;
