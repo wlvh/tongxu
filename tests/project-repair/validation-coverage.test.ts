@@ -54,10 +54,10 @@ for(const tested of [true,false])test('a no-change clarification binds only its 
  const stored=t.mock.method(QueueStore,'open',async()=>({issueImplementations:()=>records,close(){}} as unknown as QueueStore));
  try{
    let predecessorImage=originalImage;
-   const reader={readEntry:async()=>({entry:{store:'fixture',repository:'fixture/project'},historical:false}),
+   const reader=Object.assign(Object.create(IssueImplementationControls.prototype) as Pick<IssueImplementationControls,'readSupplement'>,{readEntry:async()=>({entry:{store:'fixture',repository:'fixture/project'},historical:false}),
      boundSupplement:async()=>request,supplementSource:async()=>({ready:true,reason:null}),
-     predecessorVerification:async()=>({imageId:predecessorImage}),active:new Map()};
-   const outcome=await IssueImplementationControls.prototype.readSupplement.call(reader as any,target,requestId,requirement);
+     predecessorVerification:async()=>({imageId:predecessorImage}),active:new Map()});
+   const outcome=await reader.readSupplement(target,requestId,requirement);
    assert.equal(outcome.delivered,true);assert.equal(outcome.adopted,true);
    assert.equal(outcome.coveringCandidate,tested?H:null);assert.equal(outcome.successful,tested);
    const visits:string[]=[];
@@ -68,7 +68,7 @@ for(const tested of [true,false])test('a no-change clarification binds only its 
    assert.deepEqual(visits,tested?[requestId,'next']:[requestId]);
    if(tested){
      predecessorImage='sha256:'+'b'.repeat(64);
-     const changed=await IssueImplementationControls.prototype.readSupplement.call(reader as any,target,requestId,requirement);
+     const changed=await reader.readSupplement(target,requestId,requirement);
      assert.equal(changed.coveringCandidate,null);
      assert.equal(changed.successful,false);
    }

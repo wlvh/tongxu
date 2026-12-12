@@ -9,7 +9,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t);
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -37,7 +37,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof']
  if(m.method==='thread/start'&&(m.params.dynamicTools?.length!==1||m.params.dynamicTools[0].name!=='tongxu_run_tests'||m.params.sandbox!==undefined))throw Error('fixture_profile_changed');
  if(!m.method&&stage==='tongxu_run_tests'&&m.result){
    if(scenario==='changed')fs.appendFileSync('src/normalize.mjs','// changed after test\n');
-   if((scenario==='correction'||scenario==='still-failing')&&turn===1&&JSON.parse(m.result.contentItems[0].text).passed){edit(true);tool('tongxu_run_tests',{});return;}
+   if((scenario==='correction'||scenario==='still-failing'||scenario==='first-failure')&&turn===1&&JSON.parse(m.result.contentItems[0].text).passed){edit(true);tool('tongxu_run_tests',{});return;}
    report();return;
  }
  `;
@@ -47,12 +47,23 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof']
    .replace(marker,`if(context.taskAndEvidence?.project){if(turn===1)fs.writeFileSync(stored,JSON.stringify(thread));edit(scenario==='still-failing'&&turn===2);if(scenario==='no-proof')report();else tool('tongxu_run_tests',{});return;}`+marker));
  const run=()=>runIssueImplementation(plan,sha,request,operation,gate);
  let result:any;
- if(scenario==='correction'||scenario==='still-failing'){
+ if(scenario==='correction'||scenario==='still-failing'||scenario==='first-failure'){
    await assert.rejects(run,/implementation_registered_tests_failed/);
    assert.equal((await readdir(join(operation,'tests'))).length,2);
    const failure=await observeValidationFailure(state);
    assert.equal(failure.record.tests.passed,false);
    state.validationFailure=failure.record;
+   if(scenario==='first-failure'){
+     const record=failure.record,receipt=join(record.testsDirectory,'result.json');
+     state.result={status:'failed',H1:null,report:record.report,sessionId:record.sessionId,completeCapture:true,
+       treeSha256:record.treeSha256,testsDirectory:record.testsDirectory,tests:JSON.parse(await readFile(receipt,'utf8')),
+       failureClosure:{failureSha256:hash(canonical(record)),lease:failure.lease,originalFilesPreserved:true,newModelRequests:0}};
+     assert.equal((await readImplementationResult(state)).tests.passed,false);
+     assert.equal(launches,1);
+     await writeFile(receipt,'{}');
+     await assert.rejects(readImplementationResult(state),/implementation_validation_original_changed/);
+     return;
+   }
    const input=validationCorrectionInput(failure,request,null);
    const ref={nativeDirectory:join(operation,'validation-correction','native'),failureSha256:hash(canonical(failure.record)),inputSha256:hash(input),definition:null};
    state.validationCorrection=ref;await mkdir(join(operation,'validation-correction'),{mode:0o700});

@@ -3,7 +3,7 @@ import {verifyImplementationEdits} from './implementation-edits.js';
 import {readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel} from './implementation-ai.js';
 import {endedNativeTimeout,readEndedHostReport,isEndedHostFailure} from './implementation-readonly-failure.js';
 import {assertFirstInputHistory} from './implementation-first-send.js';
-import {validationResultCapture,readFailedValidationTests,readLatestProjectToolValidation,verifyValidationFiles} from './implementation-validation.js';
+import {validationResultCapture,readRecordedValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,verifyValidationFiles} from './implementation-validation.js';
 import {assertUnselectedGitUnchanged} from './repair-workspace.js';
 import {lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
@@ -88,6 +88,16 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
     state.plan.request.workspaceRequest.projectFiles!==true||typeof validationCallId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(validationCallId)))
   throw new Error('implementation_validation_capture_changed');
  if(isEndedHostFailure(state.result.failureKind))return readEndedHostReport(state);
+ // Closing the initial failure does not create a correction session.
+ // Its queue record seals the entire original capture and the selected test.
+ const closedInitial=state.result.status==='failed'&&!state.result.validationCorrection;
+ if(closedInitial){
+  const failed=state.validationFailure;
+  if(!failed||!state.result.completeCapture||state.result.failureClosure?.failureSha256!==hash(canonical(failed))||
+     failed.testsDirectory!==state.result.testsDirectory||failed.treeSha256!==state.result.treeSha256)
+    throw new Error('implementation_validation_original_changed');
+  await readRecordedValidationFailure(state);
+ }
  if(state.result.completeCapture){
   const root=state.plan.operationRoot,recovery=state.result.supplementRecovery;
   if(recovery)await verifySupplementRecovery(state);
@@ -103,14 +113,15 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   }
   if(state.plan.request.nativeExecution){
    const observed=await readImplementationNativeRuntime(native,state.plan.request.nativeExecution,state.plan.request,plan,manifest);
-   const recorded=canonical(state.result.nativeRuntime);
-   if(recorded!==canonical(observed)){
+   // A first-failure closure stores the runtime in the sealed capture,
+   // without a second copy on the terminal result.
+   if(!(closedInitial&&state.result.nativeRuntime===undefined)&&canonical(state.result.nativeRuntime)!==canonical(observed)){
     // Earlier Codex subscription receipts omitted these two display fields.
     // The provider, approval policy and sandbox still have to match the capture.
     if(!('sandbox' in observed)||observed.billingRoute!=='chatgpt_subscription')
      throw new Error('implementation_native_execution_changed');
     const {networkAccess:_network,instructionSourceCount:_instructions,...legacy}=observed;
-    if(recorded!==canonical(legacy))throw new Error('implementation_native_execution_changed');
+    if(canonical(state.result.nativeRuntime)!==canonical(legacy))throw new Error('implementation_native_execution_changed');
    }
   }
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');
@@ -145,9 +156,11 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
  }
  if(state.result.status==='failed'){
   const p=JSON.parse((await regular(state.plan.path)).toString()),directory=state.result.testsDirectory;
-  const correction=join(state.plan.operationRoot,'validation-correction');
-  const t=directory===join(correction,'post-repair')?await readFailedValidationTests(directory,p,true,undefined,use):
-    await readLatestProjectToolValidation(correction,state.result.validationCorrection.nativeDirectory,p,undefined,undefined,use);
+  const root=state.plan.operationRoot,attempt=closedInitial?root:join(root,'validation-correction');
+  const post=join(attempt,closedInitial?'attempt-1/post-repair-1':'post-repair');
+  const native=closedInitial?state.validationFailure.nativeDirectory:state.result.validationCorrection.nativeDirectory;
+  const t=directory===post?await readFailedValidationTests(directory,p,true,undefined,use):
+    await readLatestProjectToolValidation(attempt,native,p,undefined,undefined,use);
   if(('directory' in t&&t.directory!==directory)||t.result.passed!==false||canonical(t.result)!==canonical(state.result.tests)||state.result.H1!==null)throw new Error('implementation_validation_capture_changed');
   inspectTestImage?.(t.imageId,{directory,plan:{project:p.project},tests:projectModelTestResult(t.result)});
  }
