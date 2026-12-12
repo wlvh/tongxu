@@ -11,7 +11,7 @@ import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
 import {capturedExternalExecutable,selectExternalExecutable,type ExternalExecutable} from './external-executable.js';
 import {codexCyberPolicyRefusal} from './repair-native.js';
-import {agyClosedPendingPrompt,agyClosedPromptTerminal,agyClosedSession,agyCommandPermission,agyPermissionTimedOut,agyPermissionTranscript} from './agy-permissions.js';
+import {agyClosedPendingPrompt,agyClosedPromptTerminal,agyClosedSession,agyCommandPermission,agyPermissionTimedOut,agyPermissionTranscript,verifyAgyPermissionReplies} from './agy-permissions.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
 
 type Lane=FormalCaptureGap['lanes'][number];
@@ -133,37 +133,54 @@ function capturedRead(directory:string,files:Lane['files']){
   };
 }
 
-function readEndedReviewOriginal(directory:string,files:Lane['files'],refused=false){
+function readEndedReviewOriginal(directory:string,files:Lane['files'],refused=false,count=1){
   const read=capturedRead(directory,files);
   const binding=JSON.parse(read('binding.json')),launch=JSON.parse(read('launch.json')),thread=JSON.parse(read('thread.json')).thread;
   const sent=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
   const received=read('stdout.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
-  const turns=sent.filter(row=>row.method==='turn/start'),start=turns[0],input=start?.params?.input?.[0]?.text;
-  const started=received.filter(row=>row.id===start?.id&&row.result?.turn?.id===binding.turnIds?.[0]);
-  const terminals=received.filter(row=>row.method==='turn/completed');
+  const turns=sent.filter(row=>row.method==='turn/start');
+  const ids=binding.turnIds;
+  if(!count||refused&&count!==1||!Array.isArray(ids)||ids.length!==count||turns.length!==count||
+     new Set(ids).size!==count||new Set(turns.map(t=>t.id)).size!==count)throw interruptedUnverified();
+  const inputs=turns.map((start,i)=>{
+    const input=start.params?.input?.[0]?.text;
+    if(typeof input!=='string'||start.params.input.length!==1||start.params.threadId!==binding.threadId||
+       received.filter(row=>row.id===start.id&&row.result?.turn?.id===ids[i]).length!==1)throw interruptedUnverified();
+    return hash(input);
+  });
+  const allTerminals=received.filter(row=>row.method==='turn/completed');
+  // Earlier completed turns belong to the same reviewer. Only the last
+  // turn may be interrupted. Never discard a report already returned.
+  for(let i=0;i<count-1;i++){
+    const params=allTerminals[i]?.params;
+    if(params?.threadId!==binding.threadId||params.turn?.id!==ids[i]||params.turn.status!=='completed')
+      throw interruptedUnverified();
+  }
+  const terminals=allTerminals.slice(count-1);
   const terminal=terminals[0],turn=terminal?.params?.turn;
-  const sameTerminal=terminals.length===1&&terminal.params?.threadId===binding.threadId&&turn?.id===binding.turnIds?.[0];
+  const sameTerminal=terminals.length===1&&terminal.params?.threadId===binding.threadId&&turn?.id===ids.at(-1);
   const items=[...(Array.isArray(turn?.items)?turn.items:[]),...received.flatMap(row=>
-    row.method==='item/started'||row.method==='item/completed'?[row.params?.item]:[])];
+    (row.method==='item/started'||row.method==='item/completed')&&(count===1||row.params?.turnId===ids.at(-1))?[row.params?.item]:[])];
   const final=items.some(item=>item?.type==='agentMessage'&&item.phase==='final_answer');
   const knownTerminal=refused?
     sameTerminal&&!!codexCyberPolicyRefusal(terminal,received)&&
       items.every(item=>['userMessage','reasoning','agentMessage'].includes(item?.type))&&
       !received.some(row=>row.method&&Object.hasOwn(row,'id')):
     !terminals.length||sameTerminal&&turn.status==='interrupted';
-  if(binding.role!=='reviewer'||binding.turnIds?.length!==1||thread?.id!==binding.threadId||thread.sessionId!==binding.sessionId||
+  if(binding.role!=='reviewer'||thread?.id!==binding.threadId||thread.sessionId!==binding.sessionId||
      thread.cwd!==binding.workspace||thread.ephemeral!==false||launch.cwd!==binding.workspace||
      !capturedExternalExecutable(launch.executableSelection,launch.command)||canonical(launch.args)!==canonical(lookupArgs)||
-     canonical(sent)!==canonical(JSON.parse(read('expected-requests.json')))||turns.length!==1||started.length!==1||
-     start.params.threadId!==binding.threadId||typeof input!=='string'||start.params.input.length!==1||
-     !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||!knownTerminal||terminal&&final)
+     canonical(sent)!==canonical(JSON.parse(read('expected-requests.json')))||
+     !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||!knownTerminal||final&&(count>1||terminal))
     throw interruptedUnverified();
-  return {binding,launch,inputSha256:hash(input)};
+  return {binding,launch,inputSha256:inputs.at(-1)!,inputs};
 }
 
-function checkEndedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string,refused=false){
-  const files=readCaptureGapOriginals(stage.directory,reviewOriginalFiles);
-  const {binding,launch,inputSha256}=readEndedReviewOriginal(stage.directory,files,refused);
+function checkEndedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string,refused=false,earlier:ReturnedStageCapture[]=[]){
+  const original=earlier[0]?.stage.directory??stage.directory;
+  const files=readCaptureGapOriginals(original,reviewOriginalFiles);
+  const {binding,launch,inputSha256,inputs}=readEndedReviewOriginal(original,files,refused,earlier.length+1);
+  if(earlier.length)checkMaterialPrefix(directory,stage,earlier,{role:'reviewer',sessionId:binding.sessionId,inputs,files});
   if(binding.run!==directory||binding.workspace!==workspace||launch.command!==executable||inputSha256!==stage.inputSha256||
      binding.inputManifestSha256!==stage.materialSha256||binding.candidate?.H!==stage.candidate.H||
      binding.candidate?.B!==stage.candidate.B||binding.candidate?.target!==stage.candidate.target||
@@ -177,7 +194,7 @@ function checkEndedFormalReview(directory:string,stage:FormalStage,workspace:str
       throw interruptedUnverified();
   }
   if(stage.role!=='reviewer'&&stage.role!=='verifier_impact')throw interruptedUnverified();
-  const lane:Lane={role:stage.role,sessionId:binding.sessionId,inputs:[inputSha256],files};
+  const lane:Lane={role:stage.role,sessionId:binding.sessionId,inputs,files};
   return {binding,launch,lane};
 }
 
@@ -189,6 +206,50 @@ function checkRetainedWire(earlier:ReturnedStageCapture[],sessionId:string,origi
       if(!old||!bytes||old.bytes>bytes.length||hash(bytes.subarray(0,old.bytes))!==old.sha256)throw interruptedUnverified();
     }
   }
+}
+
+// A read-only page can be interrupted after both seats returned their
+// initial reports. Keep the two closed wires, including every earlier
+// response prefix, rather than treating the last turn as a new session.
+export function checkMaterialPrefix(root:string,last:FormalStage,earlier:ReturnedStageCapture[],lane:Lane){
+  const prefix=last.key.split('/')[0]!;
+  const dir=join(root,prefix+'-correctness-initial');
+  if(!earlier.length||earlier[0]!.stage.directory!==dir||last.role!=='reviewer'||
+     last.key!==prefix+'/correctness-material-'+earlier.length||
+     lane.role!=='reviewer'||canonical(lane.inputs)!==canonical([...earlier.map(s=>s.stage.inputSha256),last.inputSha256]))
+    throw interruptedUnverified();
+  const read=capturedRead(dir,lane.files),binding=JSON.parse(read('binding.json'));
+  if(binding.run!==root||binding.sessionId!==lane.sessionId||binding.inputManifestSha256!==last.materialSha256||
+     earlier.some(({stage,proof},i)=>stage.role!=='reviewer'||stage.materialSha256!==last.materialSha256||
+       stage.key!==prefix+(i?'/correctness-material-'+i:'/correctness-initial')||
+       (proof.native as {turnId?:string}).turnId!==binding.turnIds[i]))
+    throw interruptedUnverified();
+  checkRetainedWire(earlier,binding.sessionId,{'stdin.ndjson':Buffer.from(read('stdin.ndjson')),
+    'stdout.ndjson':Buffer.from(read('stdout.ndjson'))});
+}
+
+export function retainReturnedAgyInitial(root:string,initial:ReturnedStageCapture):Lane{
+  const {stage,proof}=initial;
+  if(stage.role!=='verifier_impact'||!/^round-[1-9][0-9]*\/impact-initial$/.test(stage.key)||
+     stage.directory!==join(root,stage.key.replace('/','-')))throw interruptedUnverified();
+  const dir=stage.directory;
+  const files=readCaptureGapOriginals(dir,[...new Set([...closedCaptureFiles,...Object.keys(proof.originals)])],undefined,true);
+  const read=capturedRead(dir,files),sessionId=JSON.parse(read('session.json')).sessionId;
+  const sent=rpcFrames(read('stdin.ndjson')),received=rpcFrames(read('stdout.ndjson'));
+  const prompts=sent.filter(row=>row.method==='session/prompt'),prompt=prompts[0];
+  if(JSON.parse(read('profile.json')).tool!=='agy'||!ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||
+     prompts.length!==1||prompt.params?.sessionId!==sessionId||prompt.params.prompt?.length!==1||
+     hash(prompt.params.prompt[0].text)!==stage.inputSha256||
+     !agyClosedPromptTerminal(sent,received,sessionId,prompt.id,JSON.parse(read('exit.json'))))
+    throw interruptedUnverified();
+  verifyAgyPermissionReplies(sent,received,sessionId);
+  for(const [name,ref] of Object.entries(proof.originals)){
+    const bytes=Buffer.from(read(name));
+    if((!streams.includes(name)&&bytes.length!==ref.bytes)||bytes.length<ref.bytes||
+       hash(bytes.subarray(0,ref.bytes))!==ref.sha256)throw interruptedUnverified();
+  }
+  if(sessionId!==proof.native.sessionId)throw interruptedUnverified();
+  return {role:'verifier_impact',sessionId,inputs:[stage.inputSha256],files};
 }
 
 export function retainReturnedReviewLane(stage:FormalStage,proof:ReturnedStageCapture['proof'],earlier:ReturnedStageCapture[]=[]):Lane{
@@ -214,8 +275,8 @@ function sameReadbackExecutablePath(original:ExternalExecutable,reader:ExternalE
     reader.entrypoint===original.entrypoint&&reader.realpath===original.realpath;
 }
 
-export async function observeInterruptedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string){
-  const {binding,launch,lane}=checkEndedFormalReview(directory,stage,workspace,executable);
+export async function observeInterruptedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string,earlier:ReturnedStageCapture[]=[]){
+  const {binding,launch,lane}=checkEndedFormalReview(directory,stage,workspace,executable,false,earlier);
   // The installation may have updated in place after the original process
   // ended. The new process can look up the original thread, never prompt it.
   const selected=selectExternalExecutable(launch.command);
@@ -229,7 +290,7 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
     await reader.request('thread/read',{threadId:binding.threadId,includeTurns:true},12000);
   }finally{await reader.close();}
   const proof={name,files:readCaptureGapOriginals(location,closedCaptureFiles)};
-  verifyInterruptedReview(directory,stage.directory,lane,proof);
+  verifyInterruptedReview(directory,earlier[0]?.stage.directory??stage.directory,lane,proof);
   return {proof,lane};
 }
 
@@ -487,22 +548,23 @@ function verifyInterruptedReview(directory:string,original:string,lane:Lane,proo
      canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
      canonical(Object.keys(lane.files).sort())!==canonical([...reviewOriginalFiles].sort()))
     throw interruptedUnverified();
-  const {binding,launch,inputSha256}=readEndedReviewOriginal(original,lane.files);
+  const {binding,launch,inputs}=readEndedReviewOriginal(original,lane.files,false,lane.inputs.length);
   const lookup=join(directory,proof.name),files=readCaptureGapOriginals(lookup,closedCaptureFiles,proof.files);
   const read=capturedRead(lookup,files),readLaunch=JSON.parse(read('launch.json'));
   const sent=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
   const received=read('stdout.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
   const expected=[{id:1,method:'initialize',params:lookupInitialize},{method:'initialized',params:{}},
     {id:2,method:'thread/read',params:{threadId:binding.threadId,includeTurns:true}}];
-  const response=received.filter(row=>row.id===2),thread=response[0]?.result?.thread,turn=thread?.turns?.[0];
+  const response=received.filter(row=>row.id===2),thread=response[0]?.result?.thread,turn=thread?.turns?.at(-1);
   const allowed=new Set(['userMessage','reasoning','agentMessage','commandExecution']);
   if(!ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||binding.run!==directory||
-     lane.sessionId!==binding.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||
+     lane.sessionId!==binding.sessionId||canonical(lane.inputs)!==canonical(inputs)||
      canonical(sent)!==canonical(expected)||response.length!==1||readLaunch.command!==launch.command||
      readLaunch.cwd!==launch.cwd||canonical(readLaunch.args)!==canonical(launch.args)||
      !sameReadbackExecutablePath(launch.executableSelection,readLaunch.executableSelection)||thread?.id!==binding.threadId||
      thread.sessionId!==binding.sessionId||thread.cwd!==binding.workspace||thread.ephemeral!==false||
-     !['notLoaded','idle'].includes(thread.status?.type)||thread.turns.length!==1||turn?.id!==binding.turnIds[0]||
+     !['notLoaded','idle'].includes(thread.status?.type)||thread.turns.length!==inputs.length||
+     thread.turns.some((t:any,i:number)=>t.id!==binding.turnIds[i]||i<inputs.length-1&&t.status!=='completed')||
      turn.status!=='interrupted'||!Array.isArray(turn.items)||turn.items.some((item:any)=>
        !allowed.has(item.type)||item.type==='agentMessage'&&item.phase==='final_answer'||
        item.type==='commandExecution'&&(!['completed','failed'].includes(item.status)||!Number.isSafeInteger(item.exitCode))))
@@ -523,7 +585,9 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const name=lane.role==='reviewer'?'correctness':'impact';
       const original=join(directory,`round-${gap.round}-${name}-initial`);
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
-      const unresolvedLane=gap.unretainedStage===`round-${gap.round}/${name}-initial`;
+      const interruptedPage=name==='correctness'&&gap.reason==='formal_original_native_turn_interrupted'&&
+        !!gap.unretainedStage?.startsWith('round-'+gap.round+'/correctness-material-');
+      const unresolvedLane=interruptedPage||gap.unretainedStage===`round-${gap.round}/${name}-initial`;
       const agyInterruption=gap.reason==='formal_agy_permission_interrupted'||gap.reason==='formal_agy_prompt_interrupted'?gap.reason:null;
       const agyInterrupted=unresolvedLane&&agyInterruption;
       const agyWithoutJudgment=withoutJudgment&&(unresolvedLane||lateStage&&lane.role==='verifier_impact');

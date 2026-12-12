@@ -21,7 +21,7 @@ import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import {dualFormalBatch,sameFormalCandidate,validateFormalCandidate,validateFormalReview,validateFormalVerification,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {agyClosedSession} from './agy-permissions.js';
-import {proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
+import {proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,checkMaterialPrefix,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {formalPeerClosureKey,formalPeerCompany,formalPeerIsAgy,formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,verifyFormalAgyPeer,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
@@ -1024,6 +1024,7 @@ export class FormalReviews{
     const stopped=f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request);
     const waitingForInterruptedReview=last?.phase==='waiting'&&
       ['formal_candidate_no_longer_current','fresh_provider_owner_observation_required','fresh_exact_owner_source_required',
+        'authority_current_candidate_or_scope_mismatch','github_connection_unavailable','github_read_cancelled',
         'formal_controller_closing','executor_wait_timeout','formal_original_interrupted_review_unverified'].includes(last.detail?.reason);
     const [initial,peer]=roundStages;
     const primaryOnly=roundStages.length===1&&initial?.stage.key===roundPrefix+'correctness-initial'&&initial.dispatched&&!initial.returned;
@@ -1043,11 +1044,17 @@ export class FormalReviews{
     const canCheckAgyRefusal=waitingForAgyReply&&formatError==='native_model_refused';
     const canCheckInvalidAgy=waitingForAgyReply&&typeof formatError==='string'&&
       (['formal_agy_response_format_invalid','formal_agy_response_missing','external_cli_final_missing'].includes(formatError)||/^(Unexpected token |Unexpected end of JSON input)/.test(formatError));
-    const unresolved=primaryOnly?initial:nativePeer&&(!!f.request.peerMode||interruptedAgyPermission)?peer:null;
+    const lastPage=roundStages.at(-1);
+    const interruptedMaterial=roundStages.length>=3&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
+      initial?.stage.key===roundPrefix+'correctness-initial'&&peer?.stage.key===roundPrefix+'impact-initial'&&
+      roundStages.slice(0,-1).every(s=>s.dispatched&&s.returned)&&roundStages.slice(2).every((s,i)=>
+        s.stage.role==='reviewer'&&s.stage.key===roundPrefix+'correctness-material-'+(i+1))&&
+      lastPage?.dispatched&&!lastPage.returned;
+    const unresolved=primaryOnly?initial:interruptedMaterial?lastPage:nativePeer&&(!!f.request.peerMode||interruptedAgyPermission)?peer:null;
     const canCheckOriginalReview=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!unresolved&&
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
-    const canCheckRefusedReview=canCheckAgyRefusal||canCheckOriginalReview&&
+    const canCheckRefusedReview=canCheckAgyRefusal||!interruptedMaterial&&canCheckOriginalReview&&
       (last?.detail?.reason==='native_model_cyber_policy_refused'||
        !!lstatSync(join(unresolved!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
     const canCheckUnsentNativeReview=canCheckUnstarted&&!!f.request.nativePrimaryWorkspace&&!!initial&&
@@ -1236,7 +1243,23 @@ export class FormalReviews{
       const eligible=gap.reason==='native_model_cyber_policy_refused'?
         state.canCheckRefusedReview&&!gap.interruptedReadback:state.canCheckInterruptedReview&&!!gap.interruptedReadback;
       const endedStage=stages.find(s=>s.stage.key===gap.unretainedStage);
-      const completeLanes=endedStage?.stage.role==='verifier_impact'?['reviewer','verifier_impact']:['reviewer'];
+      const material=endedStage?.stage.key.startsWith(prefix+'correctness-material-');
+      if(material&&endedStage){
+        const retained=(role:'reviewer'|'verifier_impact')=>dispatched.filter(s=>s.stage.role===role&&s.returned)
+          .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
+        const peers=retained('verifier_impact'),earlier=retained('reviewer');
+        if(gap.reason!=='formal_original_native_turn_interrupted'||!formalPeerIsAgy(f.request)||!gap.lanes[0]||
+           peers.length!==1||canonical(retainReturnedAgyInitial(f.request.directory,peers[0]!))!==canonical(gap.lanes[1]))
+          throw new Error('formal_capture_gap_unbound');
+        checkMaterialPrefix(f.request.directory,endedStage.stage,earlier,gap.lanes[0]);
+        const stdin=readFileSync(join(earlier[0]!.stage.directory,'stdin.ndjson'));
+        for(const {stage} of [...earlier.slice(1),endedStage]){
+          const wire=originalCodexStageInput(stdin,stage);
+          if(wire?.taskAndEvidence?.originalInput)
+            attachedPrimaryReviewPage(stage,wire,readFileSync(join(stage.directory,primaryReviewPageFile)));
+        }
+      }
+      const completeLanes=material||endedStage?.stage.role==='verifier_impact'?['reviewer','verifier_impact']:['reviewer'];
       if(!eligible||!endedStage||!endedStage.dispatched||endedStage.returned||
          agyInterrupted&&(!formalPeerIsAgy(f.request)||endedStage.stage.role!=='verifier_impact')||
          gap.reason==='formal_agy_prompt_interrupted'&&f.request.agyLocalEvidence&&!gap.lanes[1]?.files['agy-review-input.json']||

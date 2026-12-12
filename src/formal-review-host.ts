@@ -18,7 +18,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
 import type {FormalReviews,FormalStage} from './formal-review-store.js';
-import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,readClosedAgyReplyWithoutJudgment,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
+import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,readClosedAgyReplyWithoutJudgment,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
@@ -348,6 +348,15 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const retained=(role:'reviewer'|'verifier_impact')=>stages
     .filter(s=>s.stage.role===role&&s.returned)
     .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
+  const earlier=!peer&&original.stage.key.includes('/correctness-material-')?retained('reviewer'):[];
+  const completedPeer=earlier.length?retained('verifier_impact')[0]:undefined;
+  if(earlier.length){
+   if(!completedPeer||!formalPeerIsAgy(this.request))throw new Error('formal_original_interrupted_review_unverified');
+   const peerWorkspace=join(this.directory,'round-'+this.round+'-impact-project-worktree');
+   if(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==this.request.candidate.H||
+      await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all']))
+     throw new Error('formal_native_peer_workspace_changed');
+  }
   const primary=peer?retained('reviewer'):[],prior=primary.pop();
   if(peer&&!prior)throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
@@ -358,11 +367,12 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    peer&&formalPeerIsAgy(this.request)?
    await observeInterruptedAgyPermission(this.directory,original.stage,workspace,executable,this.request.agyLocalEvidence):
    {reason:'formal_original_native_turn_interrupted' as const,
-    ...await observeInterruptedFormalReview(this.directory,original.stage,workspace,executable)};
+    ...await observeInterruptedFormalReview(this.directory,original.stage,workspace,executable,earlier)};
   const current=await this.verifyEndedReviewWorkspace();
   if(canonical(current)!==canonical(work))throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
-  const lanes=prior?[retainReturnedReviewLane(prior.stage,prior.proof,primary),gap.lane]:[gap.lane];
+  const lanes=prior?[retainReturnedReviewLane(prior.stage,prior.proof,primary),gap.lane]:
+    completedPeer?[gap.lane,retainReturnedAgyInitial(this.directory,completedPeer)]:[gap.lane];
   records.recordCaptureGap(this.operation,{round:this.round,reason:gap.reason,lanes,
    ...('attachment' in gap&&gap.attachment?{latePeerAttachment:gap.attachment}:{}),
    unretainedStage:original.stage.key,...('proof' in gap?{interruptedReadback:gap.proof}:{}),

@@ -2,7 +2,7 @@ import {FormalWorkCriteriaChanged,type FormalCombinationBinding} from '../../src
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdir,mkdtemp,rm,writeFile,readFile,rename,readdir,realpath} from 'node:fs/promises';
-import {writeFileSync} from 'node:fs';
+import {existsSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {runInNewContext} from 'node:vm';
@@ -275,6 +275,27 @@ test('dual verification can answer every finding from two valid reports',()=>{
  assert.equal(validateFormalVerification(result,batch).assessments.length,21);
  assert.throws(()=>validateFormalVerification({...result,assessments:assessments.slice(0,20)},batch),/formal_complete_batch_verification_required/);
 });
+
+async function pagedFormalProject(t:test.TestContext,sameDescription:boolean,count=5){
+   const workspace=await realpath(await mkdtemp(join(tmpdir(),'tongxu-blocking-page-')));
+   t.after(()=>rm(workspace,{recursive:true,force:true}));
+   await git(workspace,['init','--template=','--initial-branch=fixture']);
+   const commit=async(message:string)=>{
+     await git(workspace,['add','.']);
+     await git(workspace,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m',message]);
+     return git(workspace,['rev-parse','HEAD']);
+   };
+   await writeFile(join(workspace,'AGENTS.md'),'Keep the original project rules.');
+   await writeFile(join(workspace,'SOP.md'),'Run the registered project checks.');
+   if(sameDescription){
+     await writeFile(join(workspace,'sample.js'),'export const value=2;\n');
+     await writeFile(join(workspace,'test.mjs'),"import {value} from './sample.js'; if(value!==2) throw Error('fixture value');\n");
+   }
+   const B=await commit('fixture base'),text='A repeatable source line for the explicit paged review fixture.\n'.repeat(4200);
+   for(let i=0;i<count;i++)await writeFile(join(workspace,'sample-'+i+'.txt'),text);
+   const H=await commit('candidate material requiring pages');
+   return {workspace,H,B,issue:{number:72,body:'Preserve the explicit fixture material in the review.',url:'https://github.com/fixture/reception/issues/72'}};
+ }
 
 async function dualPrograms(t:test.TestContext,mode:string,executor?:DockerConfig,project?:Parameters<typeof formalFixture>[4],withLedger=false,ledgerMode='normal',ownerObservationAgeMs?:number){
  const f=await formalFixture(t,mode==='fix-clean'?'fix-owner':mode==='fix-late-approved'?'fix-no-change':mode.startsWith('fix')||mode==='replace-fix-wait'?'confirmed':mode==='refuted'?'refuted':'pass',mode==='replace-ended'||withLedger,false,project,mode==='replace-ended'?'timeout-first-capabilities':ledgerMode,ownerObservationAgeMs);
@@ -2570,27 +2591,7 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
    }};
  }
  if(docker&&alternateImage)testImage=await setupRetag(docker,alternateImage);
- let paged:Parameters<typeof formalFixture>[4];
- if(mode==='page-dropped'||reusedId){
-   const workspace=await realpath(await mkdtemp(join(tmpdir(),'tongxu-blocking-page-')));
-   t.after(()=>rm(workspace,{recursive:true,force:true}));
-   await git(workspace,['init','--template=','--initial-branch=fixture']);
-   const commit=async(message:string)=>{
-     await git(workspace,['add','.']);
-     await git(workspace,['-c','user.name=fixture','-c','user.email=fixture@localhost','commit','-m',message]);
-     return git(workspace,['rev-parse','HEAD']);
-   };
-   await writeFile(join(workspace,'AGENTS.md'),'Keep the original project rules.');
-   await writeFile(join(workspace,'SOP.md'),'Run the registered project checks.');
-   if(sameDescription){
-     await writeFile(join(workspace,'sample.js'),'export const value=2;\n');
-     await writeFile(join(workspace,'test.mjs'),"import {value} from './sample.js'; if(value!==2) throw Error('fixture value');\n");
-   }
-   const B=await commit('fixture base'),text='A repeatable source line for the explicit paged review fixture.\n'.repeat(4200);
-   for(let i=0;i<5;i++)await writeFile(join(workspace,'sample-'+i+'.txt'),text);
-   const H=await commit('candidate material requiring pages');
-   paged={workspace,H,B,issue:{number:72,body:'Preserve the explicit fixture material in the review.',url:'https://github.com/fixture/reception/issues/72'}};
- }
+ const paged=mode==='page-dropped'||reusedId?await pagedFormalProject(t,sameDescription):undefined;
  const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config??testImage?.executor,paged);
  const lost=mode==='initial-dropped'||mode==='page-dropped'||mode==='initial-refuted'||reusedId;
  if(lost){
@@ -3436,7 +3437,8 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+ mode==='page-interrupted'?'native formal material interruption preserves both reports and releases only after a matching thread lookup':
  mode==='primary-permission'?'formal Codex primary accepts a bound native command decision in the original review session':
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
  mode==='no-final'?'Antigravity with no final report closes without another input':
@@ -3453,9 +3455,11 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const unsent=mode==='unsent-peer'||unsentPrimary;
  const unsentReason=mode==='unsent-primary-usage'?'ordinary_usage_unavailable':'owner_original_source_unavailable';
  const primaryPermission=mode==='primary-permission';
- const permission=unsent||primaryPermission||['non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial'].includes(mode??'')?null:mode;
- const {f,peer}=await dualPrograms(t,'pass',unsent||primaryPermission?unusedDockerFixture:undefined,
-   undefined,mode==='expired-after-initial'||unsent);
+ const latePage=mode==='page-interrupted';
+ const permission=unsent||primaryPermission||latePage||['non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial'].includes(mode??'')?null:mode;
+ const {f,peer}=await dualPrograms(t,'pass',unsent||primaryPermission||latePage?unusedDockerFixture:undefined,
+   latePage?await pagedFormalProject(t,false,9):undefined,mode==='expired-after-initial'||unsent);
+ const history=join(f.root,'page-history.json');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
  if(permission==='owner-waits'||mode===null){
@@ -3497,7 +3501,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
      return refresh.apply(this,args);
    });
  }
- if(unsent||primaryPermission){
+ if(unsent||primaryPermission||latePage){
    const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],
      targets:[],actions:['implement','test'],paths:[],projectFiles:true,resourceRefs:[],
      expiresAt:new Date(Date.now()+3600000).toISOString()});
@@ -3531,10 +3535,25 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  }
  if(!('id'in m))return;let result={};`);
    }
+   if(latePage){
+     const file=JSON.stringify(history),original=QueueFormalRoundHost.prototype.effect;
+     code=code.replace("if(m.method==='thread/start')",`if(m.method==='thread/read'){
+       emit({id:m.id,result:{thread:JSON.parse(fs.readFileSync(${file},'utf8'))}});return;
+     }if(m.method==='thread/start')`)
+     .replace("if(mode==='host-unavailable'&&turn===1)",`if(turn===3){
+       const turns=[1,2,3].map(i=>({id:'fixture-turn-'+i,status:i===3?'inProgress':'completed',items:[]}));
+       fs.writeFileSync(${file},JSON.stringify({...thread,status:{type:'notLoaded'},turns}));return;
+     }if(mode==='host-unavailable'&&turn===1)`)
+     .replace("rl.on('line',","rl.on('close',()=>process.exit(0));rl.on('line',");
+     t.mock.method(QueueFormalRoundHost.prototype,'effect',function(this:QueueFormalRoundHost,...args:Parameters<typeof original>){
+       if(args[0].key.endsWith('correctness-material-2')&&existsSync(history))throw Error('authority_current_candidate_or_scope_mismatch');
+       return original.apply(this,args);
+     });
+   }
    await writeFile(executable,code);
    const register=FormalReviews.prototype.register,refresh=QueueFormalRoundHost.prototype.refresh;
    t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
-     args[2]={...args[2],nativePrimaryWorkspace:{},project:{...args[2].project,nativeWorkingTree:true}};
+     args[2]={...args[2],nativePrimaryWorkspace:{},...(latePage?{nativePrimaryLocalEvidence:'batched' as const}:{}),project:{...args[2].project,nativeWorkingTree:true}};
      return register.apply(this,args);
    });
    t.mock.method(QueueFormalRoundHost.prototype,'refresh',async function(this:QueueFormalRoundHost,...args:Parameters<typeof refresh>){
@@ -3596,6 +3615,42 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(latePage){
+   assert.equal(report.detail?.reason,'authority_current_candidate_or_scope_mismatch',JSON.stringify(report.detail));
+   assert.equal(report.canCheckInterruptedReview,true);
+   assert.deepEqual(report.stages.map((s:any)=>s.returned),[true,true,true,false]);
+   const before=[(await f.calls()).length,(await peer.calls()).length];
+   const thread=JSON.parse(await readFile(history,'utf8'));
+   await f.controls.drain();
+   f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+     undefined,undefined,()=>snapshot);
+   const check=async()=>{
+     await f.controls.begin(f.entry.id,prepared.operation);
+     const state=await ended(f,prepared.operation);
+     assert.deepEqual([(await f.calls()).length,(await peer.calls()).length],before);
+     assert.deepEqual(state.fullStages,report.fullStages);
+     return state;
+   };
+   const active=await check();
+   assert.equal(active.phase,'waiting');assert.ok(active.holdsTarget);
+   thread.turns[2].status='interrupted';
+   await writeFile(history,JSON.stringify({...thread,turns:thread.turns.slice(1)}));
+   assert.equal((await check()).holdsTarget,true);
+   await writeFile(history,JSON.stringify(thread));
+   const initial=f.q.formalReviews().state(prepared.operation).stages[0]!;
+   const bindingPath=join(initial.stage.directory,'binding.json'),saved=await readFile(bindingPath);
+   const edited=JSON.parse(saved.toString());edited.turnIds[0]='different-initial-turn';
+   await writeFile(bindingPath,canonical(edited));
+   try{assert.equal((await check()).holdsTarget,true);}finally{await writeFile(bindingPath,saved);}
+   const closed=await check();
+   assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
+   assert.equal(closed.result.reason,'formal_original_native_turn_interrupted');
+   assert.equal(closed.result.captureGap.unretainedStage,'round-1/correctness-material-2');
+   assert.equal(closed.holdsTarget,false);
+   assert.ok(closed.resourcesSettled);
+   assert.equal((await check()).phase,'needs_evidence');
+   return;
+ }
  if(unsentPrimary){
    assert.equal(report.phase,'waiting',JSON.stringify(report.detail));
    assert.equal(report.detail?.reason,unsentReason);
