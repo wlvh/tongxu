@@ -27,7 +27,7 @@ export async function verifyValidationFiles(record:Row){for(const [p,sha] of Obj
 // The client exit was observed before the final container inspection and
 // removal. A sealed result outlives the numeric PID. Reconciliation and
 // admission of new work also require that no live client can still write.
-type ValidationUse='execution'|'recorded';
+export type ValidationUse='execution'|'recorded';
 function dockerClientClosed(record:Row,use:ValidationUse){
  const {clientPid,clientExit,exitCode,finishedAt}=record;
  return Number.isSafeInteger(clientPid)&&clientPid>=2&&Number.isInteger(exitCode)&&

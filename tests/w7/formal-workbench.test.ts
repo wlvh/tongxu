@@ -3208,6 +3208,23 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
   assert.equal(followup.result.peerReview.verdict,'PASS');
   assert.equal(followup.material.sourceEvidence.adoptedProjectSupplements[0].originalRequestId,groupId);
   assert.equal(followup.material.sourceEvidence.supplementTests.candidate,fix.H1);
+  for(const name of ['runtime/probe','tool-0']){
+    const directory=fix.reviewFixRecord.supplementVerification.directory;
+    const run=JSON.parse(await readFile(join(directory,name,'execution.json'),'utf8'));
+    const kill=process.kill;
+    const owner=t.mock.method(process,'kill',function(pid:number,signal?:NodeJS.Signals|number){
+      if(pid===run.clientPid&&signal===0)return true;
+      return kill(pid,signal);
+    });
+    try{
+      const original=(await inbox()).find((item:any)=>item.target.source===a.source).original;
+      assert.equal(original.coveringCandidate,fix.H1);
+      const view=(await http('/api/formal-review-report/'+f.entry.id+'/'+checked.operation)).data;
+      assert.equal(view.phase,'pass');assert.equal(view.candidate.H,fix.H1);
+      const {readFailedValidationTests}=await import('../../src/implementation-validation.js');
+      await assert.rejects(readFailedValidationTests(directory,fix.reviewFixRecord.supplementVerification.plan,false));
+    }finally{owner.mock.restore();}
+  }
   const raw=join(fix.reviewFixRecord.supplementVerification.directory,'tool-0','stderr');
   await rename(raw,raw+'.fixture');
   try{

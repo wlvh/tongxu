@@ -7,7 +7,7 @@ import type {ReviewedSupplement} from './project-supplement-review.js';
 import type {ProjectContract} from './project-repair.js';
 import {projectTestPlan} from './project-repair.js';
 import {hash} from './snapshot.js';
-import {readFailedValidationTests} from './implementation-validation.js';
+import {readFailedValidationTests,type ValidationUse} from './implementation-validation.js';
 import type {ValidationFailureProof} from './implementation-validation.js';
 import type {FirstSendProof} from './implementation-first-send.js';
 import {sameSupplementEnvironment} from './project-supplement-planning.js';
@@ -54,8 +54,8 @@ export function formalRepairEnvironment(revisions:AdoptedRepairRevision[]){
   return expected;
 }
 
-export async function verifiedRepairSupplementTests(verification:Record<string,any>,H:string,revisions:AdoptedRepairRevision[]=[]){
-  const {result,imageId}=await readFailedValidationTests(verification.directory,verification.plan,false);
+export async function verifiedRepairSupplementTests(verification:Record<string,any>,H:string,revisions:AdoptedRepairRevision[]=[],use:ValidationUse='execution'){
+  const {result,imageId}=await readFailedValidationTests(verification.directory,verification.plan,false,undefined,use);
   const environment=revisions.flatMap(({revision})=>revision.validationEnvironment?[revision.validationEnvironment]:[]);
   if(!result.passed||verification.binding.candidate.H!==H||hash(canonical(result))!==verification.binding.testResultCanonicalSha256||
      environment.some(expected=>expected.imageId!==imageId||expected.imageId!==verification.plan.project.expectedImage))

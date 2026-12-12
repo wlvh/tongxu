@@ -4,7 +4,7 @@ import {hash} from './snapshot.js';
 import {regular} from './repair-workspace.js';
 import {parsePlan} from './verification.js';
 import {bindProjectTestToCandidate,projectModelTestResult,projectTestPlan,type ProjectContract} from './project-repair.js';
-import {readFailedValidationTests} from './implementation-validation.js';
+import {readFailedValidationTests,type ValidationUse} from './implementation-validation.js';
 import {ordinaryValidationId,validationRef} from './project-work-contract.js';
 import {join,dirname} from 'node:path';
 import type {AdoptedRepairRevision} from './formal-repair-inbox.js';
@@ -56,12 +56,12 @@ export async function effectiveFormalWorkTest(work:FormalWorkTest|null|undefined
 
 // The independent run must have seen the same Git-free checkout, pinned
 // dependencies, and mounts as the ordinary validation would have seen.
-export async function equivalentFormalWorkExecution(work:FormalWorkTest,proof:Pick<FormalWorkVerification,'directory'|'plan'>){
+export async function equivalentFormalWorkExecution(work:FormalWorkTest,proof:Pick<FormalWorkVerification,'directory'|'plan'>,use:ValidationUse='execution'){
   const {directory,plan}=proof,project=plan.project;
   if(work.testPlanSha256!==project.testPlanSha256||work.dependencyHash!==project.dependencyHash||
      !project.projectFiles||project.materialView||project.generatedDirectories.length)return undefined;
   assertFormalTestPlan(work,'formal_project_work_test_plan_changed');
-  const {result}=await readFailedValidationTests(directory,plan,false);
+  const {result}=await readFailedValidationTests(directory,plan,false,undefined,use);
   if(!result.passed||result.sourceInput.executionView!=='project_candidate_checkout'||result.sourceInput.gitMetadataMounted!==false)
     return undefined;
   const {dependencies}=await projectTestPlan(project);
@@ -99,7 +99,7 @@ export async function checkFormalWorkTests(independent:TestPlanRef,work:FormalWo
 }
 
 export async function verifiedFormalWorkTests(work:FormalWorkTest,proof:FormalWorkVerification|undefined,H:string,
-  revisions:AdoptedRepairRevision[]=[],workspace?:string,independent?:{testPlanSha256:string;dependencyHash?:string|null}){
+  revisions:AdoptedRepairRevision[]=[],workspace?:string,independent?:{testPlanSha256:string;dependencyHash?:string|null},use:ValidationUse='execution'){
   try{
     const root=dirname(workspace??proof?.plan.workspace??'.');
     const {test}=await effectiveFormalWorkTest(work,revisions,root);
@@ -113,7 +113,7 @@ export async function verifiedFormalWorkTests(work:FormalWorkTest,proof:FormalWo
        canonical(proof.plan.project.generatedDirectories)!==canonical(registered.generatedDirectories??[])||
        (proof.independent?independent?.testPlanSha256!==work.testPlanSha256:proof.plan.project.testPlan!==test.testPlan))
       throw new Error('formal_project_work_test_capture_changed');
-    const result=proof.independent?await equivalentFormalWorkExecution(work,proof):(await readFailedValidationTests(proof.directory,proof.plan,false)).result;
+    const result=proof.independent?await equivalentFormalWorkExecution(work,proof,use):(await readFailedValidationTests(proof.directory,proof.plan,false,undefined,use)).result;
     if(!result?.passed||canonical(projectModelTestResult(result))!==canonical(proof.tests)||
        canonical(await bindProjectTestToCandidate(proof.plan.workspace,proof.binding.candidate,result))!==canonical(proof.binding))
       throw new Error('formal_project_work_test_capture_changed');
