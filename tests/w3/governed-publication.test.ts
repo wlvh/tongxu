@@ -106,7 +106,7 @@ test('a revoked or differently scoped publication permission cannot claim resour
 });
 
 test('the actual prior publisher remains refused, while the exact new consumer can continue the unsent preview',{skip:!process.env.TONGXU_LEGACY_PUBLICATION_SOURCE},async t=>{
-  const old=await import(pathToFileURL(join(process.env.TONGXU_LEGACY_PUBLICATION_SOURCE!,'dist/src/publisher.js')).href),f=await governedPublicationFixture(t),legacy=join(f.root,'old-publication-plan.json'),{governance,...p}=f.p;await writeFile(legacy,JSON.stringify(p));
+  const old=await import(pathToFileURL(join(process.env.TONGXU_LEGACY_PUBLICATION_SOURCE!,'dist/src/publisher.js')).href),f=await governedPublicationFixture(t,'normal','normal',false,true),legacy=join(f.root,'old-publication-plan.json'),{governance,...p}=f.p;await writeFile(legacy,JSON.stringify(p));
   await assert.rejects(old.publication(legacy,'publish'),/authority_consumer_binding_required/);assert.equal((await f.remote()).posts.length,0);assert.equal(f.ledger.state().claims.length,0);
   await publication(f.pubPath,'prepare');const result=await publication(f.pubPath,'publish');assert.equal(result.status,'published_verified');assert.equal(result.resourcesSettled,true);assert.equal((await f.remote()).posts.length,2);
 });
