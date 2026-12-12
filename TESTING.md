@@ -29,6 +29,13 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 ## 1. Testing Philosophy
 
+### 共同成果、登记验证和正式审核
+
+- `tests/project-repair/integration.test.ts` 的 `normal shared verification resumes after a proven preview init refusal` 用真实 Docker 检查冷开和工作详情。模拟环境探测与测试客户端的旧编号同时被占用，再分别损坏退出记录。读取已登记结果必须按原回执判断，未登记的执行仍需检查当前进程。同一次对话读取应只核对一次已登记的组合。下一次读取必须能发现损坏。
+- `tests/project-repair/native-registered.test.ts` 通过本地 Codex 协议样例调用真实登记测试。分别覆盖普通完成、先通过再失败、原会话修正、修正仍失败、测试后改树和缺少登记证据。检查调用记录、容器原件和最终提交，并确认已覆盖的最终树没有重复生成宿主测试目录。
+- `tests/w5/formal-review-wait.test.ts` 检查每轮总时长、同一会话的调查进度和停滞。工作台双席样例还验证已保存的项目限制、命令许可等待及新旧报告。受控测试不证明两家模型在真实审核中都已交回报告。
+- W3 旧发布程序的三个升级用例需要 `TONGXU_LEGACY_PUBLICATION_SOURCE` 指向已构建的 `d9e3881`，`TONGXU_OLD_PUBLICATION_SOURCE` 指向已构建的 `6fe2ac8`。用旧程序能读的接收样例生成记录，后两例由旧程序自己产生发送原件。保留旧发布程序被拒绝、原进程存活时禁止结清、结束后只结清一次的断言。仅使用隔离的模拟远端。
+
 `tests/w5/native-resume-history.test.ts` 用真实子进程占住样例中记载的旧进程组编号。读取已结束的实施记录时核对原退出回执、会话和封存摘要，编号被占用仍可读回。另用活跃写者验证续办在启动和派发前被拒绝，原写入权保留。该测试使用协议样例。实际工作台复核时，从原收件打开共同组合成果，刷新后核对两项采用记录、工作详情的提交和文件树，并比较读取前后的派发记录。
 
 条件交付入口沿 `test:coordination`、`test:integration` 和 `test:integration-member` 验证。`conditional-entry.test.ts` 覆盖正常 CLI、完整接收及下游实际消费、来源变化、原 W1/W2 保留和候选共用三批限额。`conditional-member-repair.test.ts` 覆盖原 RETURN 到成员 H1、真实隔离验证和重组、来源过期/失败/候选变化、正文更新后的组合复用与准确接收输入。`conditional-individual-repair.test.ts` 还覆盖准确 after.H 上的新 RETURN、同 H 新材料与任意外部 H 的当前等待、旧未知/损坏捕获/未核资源/工作区占用、原终态能力移除后查回及旧 task-only 记录。成员场景的 `current-parent` 覆盖成员H/manifest不变时父材料更新后的正常CLI修复、准确新父全文绑定、完整历史排除、未知/损坏拒绝、多当前父歧义，以及成员导入后按原修复绑定的精确历史终态查回。独立运输断言覆盖99前缀成员SHA与精确组合PR路径的区分。成员场景的 `second-round` 运行两轮真实修复、各自采集/自身 W2/重组/导入及组合自身接收，并断言新旧原操作和证据不串用。本人来源和账本由明确样例提供，运行报告分别记录实际 Git/Docker 与模型/远端样例范围。

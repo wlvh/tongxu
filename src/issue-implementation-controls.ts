@@ -1,3 +1,6 @@
+import {AsyncLocalStorage} from 'node:async_hooks';
+import {readdirSync} from 'node:fs';
+import {integrationOriginals} from './project-work-integration-preview.js';
 import {DatabaseSync} from 'node:sqlite';
 import {rejectedEditKind,rejectedEditReason} from './implementation-rejected-edit.js';
 import {ordinaryValidationId,validationRef,type WorkProposal} from './project-work-contract.js';
@@ -140,6 +143,43 @@ export async function supplementTestPlan(original:OrdinaryTestSource,amendment:R
   }
   const executor=ordinarySupplementExecutor(ordinaryConfig,published);
   return canonical({...ordinaryConfig,executor,tools:[...tools,{id:supplementTestId(amendment),argv:[executor.node,'--input-type=module','--eval',amendment.validation.script],timeoutMs:30000}]});
+}
+
+// The conversation and the registered combination both need the same
+// implementation originals. Only GET handlers create this scope. The
+// mutable task, workspace, receipt and integration checks run independently.
+type DisplayResult={report:Awaited<ReturnType<typeof readImplementationResult>>;image?:string;check:()=>void};
+type DisplayOriginals={results:Map<string,DisplayResult>;issues:Map<string,Promise<Row>>};
+const displayedResults=new AsyncLocalStorage<DisplayOriginals>();
+export function readSupplementIssue(key:string,load:()=>Promise<Row>){
+  const issues=displayedResults.getStore()?.issues;
+  if(!issues)return load();
+  let value=issues.get(key);
+  if(!value){value=load();issues.set(key,value);}
+  return value;
+}
+export async function withSupplementDisplay<T>(read:()=>Promise<T>){
+  const results=new Map<string,DisplayResult>(),issues=new Map<string,Promise<Row>>();
+  try{
+    const view=await displayedResults.run({results,issues},read);
+    for(const result of results.values())result.check();
+    return view;
+  }finally{results.clear();issues.clear();}
+}
+async function readSupplementResult(state:Row,observe:(image:string)=>void){
+  const results=displayedResults.getStore()?.results;
+  if(!results||state.phase!=='returned'||!state.result?.completeCapture)return readImplementationResult(state,observe);
+  const key=hash(canonical(state)),existing=results.get(key);
+  if(existing){
+    if(existing.image)observe(existing.image);
+    return existing.report;
+  }
+  const root=state.plan.operationRoot;
+  const check=integrationOriginals(root,false,readdirSync(root));
+  let image:string|undefined;
+  const report=await readImplementationResult(state,id=>{image=id;observe(id);});
+  results.set(key,{report,image,check});
+  return report;
 }
 
 /** Trusted installation fixes the project, source, adopted Issue, tests and
@@ -1273,7 +1313,7 @@ export class IssueImplementationControls{
       if(target.source!==source||canonical(fixed)!==canonical(request)||rootRequest.continuation||root.task!==continuation.logicalOwner||root.task!==target.task||root.operation!==target.operation||request.id!==continuation.supplement.id||request.issue.number!==root.issue||request.workspaceRequest.candidate.H!==supplementBase(continuation)||request.workspaceRequest.objects!==(published?.workspace??parent.plan?.workspace)||parent.operation!==continuation.predecessor.operation||!provenHead(parent.result)||!parent.result.completeCapture||parent.result.H1!==continuation.predecessor.H1||parent.result.coveringCandidate!==continuation.predecessor.coveringCandidate||hash(canonical(parent.result))!==continuation.predecessor.resultSha256||parent.id!==root.id&&(parentRequest.continuation?.logicalOwner!==root.task||canonical(parentRequest.continuation.originalTarget)!==canonical(target)))throw new Error('project_supplement_predecessor_changed');
       if(ended&&!repairPredecessorMatches(ended,predecessorHead(continuation.predecessor)))throw new Error('formal_repair_supplement_current_base_required');
       let parentImage:string|undefined;
-      await readImplementationResult(parent,image=>{parentImage=image;});
+      await readSupplementResult(parent,image=>{parentImage=image;});
       if(current){
         if(ended){
           const family=records.requests(source).filter(row=>row.logicalOwner===root.task&&row.id!==request.id&&row.result?.status!=='cancelled_unstarted');
@@ -1295,7 +1335,7 @@ export class IssueImplementationControls{
     if(parent.operation!==predecessor.operation||hash(canonical(parent.result))!==predecessor.resultSha256)
       throw new Error('project_supplement_predecessor_changed');
     let imageId:string|undefined;
-    await readImplementationResult(parent,image=>{imageId=image;});
+    await readSupplementResult(parent,image=>{imageId=image;});
     const verification=await supplementVerification(records.original(source,parent.id).workspaceRequest,endedRepair?.published,imageId);
     if(!verification.imageId)throw new Error('project_supplement_test_environment_changed');
     return verification;
@@ -1431,7 +1471,7 @@ export class IssueImplementationControls{
     if(formal){
       if(formal.sharedDecisionSha256!==decisionSha256)throw new Error('project_shared_supplement_binding_changed');
     }else{
-      const state=await this.readSupplement(target,'supplement-'+receivedId,text,receivedId);
+      const state=await this.readSupplementFrom(target,'supplement-'+receivedId,text,receivedId,undefined,source);
       if(!state.successful||state.coveringCandidate!==H||state.sharedDecisionSha256!==decisionSha256||
          !source.latest.result.tests?.tools?.some((tool:Row)=>tool.id==='supplement-'+state.requirementSha256.slice(0,20)&&tool.exitCode===0))
         throw new Error('project_shared_supplement_member_pending');
@@ -1513,8 +1553,9 @@ export class IssueImplementationControls{
       const family=records.requests(entry.id).filter(s=>(s.id===root.id||records.original(entry.id,s.id).continuation?.logicalOwner===root.task)&&s.result?.status!=='cancelled_unstarted'),last=family.at(-1)??root,latest=last.result?.status==='no_change'&&!provenHead(last.result)?family.findLast(s=>provenHead(s.result))??last:last,request=records.original(entry.id,latest.id);
       if(this.retired.has(entry.id)||root.stopped||latest.stopped||!provenHead(latest.result)||!latest.result?.completeCapture)return {entry,root,rootRequest,latest,request,ready:false,reason:latest.reason??(root.stopped||latest.stopped||this.retired.has(entry.id)?'implementation_stopped':latest.result?'project_supplement_requires_successful_commit':'project_supplement_original_pending_or_unknown')};
       let imageId:string|undefined;
-      await readImplementationResult(latest,image=>{imageId=image;});
-      if(request.continuation?.amendment&&imageId!==(await this.predecessorVerification(q,request.continuation)).imageId)
+      const report=await readSupplementResult(latest,image=>{imageId=image;});
+      const predecessor=request.continuation?.amendment?await this.predecessorVerification(q,request.continuation):undefined;
+      if(predecessor&&imageId!==predecessor.imageId)
         return {entry,root,rootRequest,latest,request,ready:false,reason:'project_supplement_test_environment_changed'};
       for(const resource of latest.plan.resourceRequests as string[])if(!q.resources().settledOutcome(resource))return {entry,root,rootRequest,latest,request,ready:false,reason:'implementation_original_resources_unresolved'};
       const workspace=latest.plan.workspace,nativeLatest=!!latest.plan.request.nativeExecution;
@@ -1529,7 +1570,7 @@ export class IssueImplementationControls{
         }
         criteria={goal:current.goal,acceptance:current.acceptance,tools};
       }
-      return {entry,root,rootRequest,latest,request,ready:true,reason:null,criteria,imageId};
+      return {entry,root,rootRequest,latest,request,ready:true,reason:null,criteria,imageId,report,predecessor};
     }finally{q.close();}
   }
   async ordinarySupplementContainsRepair(target:SupplementTarget,H:string,repairedH:string){
@@ -1539,6 +1580,10 @@ export class IssueImplementationControls{
     return await git(source.latest.plan.workspace,['merge-base',repairedH,H]).catch(()=>null)===repairedH;
   }
   async readSupplement(target:SupplementTarget,compiled:string|null,text:string,receivedId?:string,ended?:EndedRepairSupplement):Promise<Row>{
+    return this.readSupplementFrom(target,compiled,text,receivedId,ended);
+  }
+  private async readSupplementFrom(target:SupplementTarget,compiled:string|null,text:string,receivedId?:string,
+    ended?:EndedRepairSupplement,checked?:Awaited<ReturnType<IssueImplementationControls['supplementSource']>>):Promise<Row>{
     if(!compiled){
       const original=await this.supplementSource(target);
       const H=provenHead(original.latest.result);
@@ -1574,17 +1619,23 @@ export class IssueImplementationControls{
         return {...pending,ready:false,resumable:pending.ready,unregistered:true,reason:pending.reason};
       }
       const request=await this.boundSupplement(target,compiled,text,entry);
-      let original:{ready:boolean;reason:string|null}={ready:false,reason:null};
-      if(!historical)try{original=await this.supplementSource(target);}catch(error){original={ready:false,reason:error instanceof Error?error.message:'project_supplement_original_pending_or_unknown'};}
+      let source=historical?undefined:checked,problem:string|undefined;
+      if(!historical&&!source)try{source=await this.supplementSource(target);}
+      catch(error){problem=error instanceof Error?error.message:'project_supplement_original_pending_or_unknown';}
       const state=q.issueImplementations().state(target.source,compiled);
       if(historical){
         const definition=q.tasks().definition(state.task);
         if(definition.repository.toLowerCase()!==entry.repository.toLowerCase()||definition.target!==entry.target||request.workspaceRequest.candidate.target!==entry.target)throw new Error('implementation_history_project_mismatch');
         if(!['completed','no_change'].includes(state.result?.status)||!state.result.completeCapture)throw new Error('implementation_history_incomplete');
       }
-      let testedImage:string|undefined;
-      const report=state.result?.completeCapture?await readImplementationResult(state,image=>{testedImage=image;}):null;
+      // Reuse only the exact returned request. A newer family member can
+      // legitimately be different from the receipt being displayed.
+      const same=source?.ready&&source.report&&state.phase==='returned'&&source.entry.store===entry.store&&
+        canonical(source.latest)===canonical(state)?source:undefined;
+      let testedImage=same?.imageId;
+      const report=same?.report??(state.result?.completeCapture?await readSupplementResult(state,image=>{testedImage=image;}):null);
       const continuation=request.continuation!,amendment=continuation.amendment;
+      const predecessor=()=>same?.predecessor??this.predecessorVerification(q,continuation);
       const planning=amendment&&!historical?await this.supplementReviewStatus?.(supplementReviewInput(entry.repository,
         target,supplementBase(continuation),compiled,text,continuation.endedRepair)):null;
       let recipient:null|{role:string;work:string;sessionId:string}=null,acceptedRequirement=false;
@@ -1617,7 +1668,7 @@ export class IssueImplementationControls{
         if(accepted)recipient={role:'implementer',work:target.source,sessionId:accepted.sessionId};
       }
       const testedSupplement=amendment&&report?.tests?.passed===true&&report.tests.tools?.some((tool:Row)=>tool.id===supplementTestId(amendment)&&tool.exitCode===0);
-      const environmentChanged=!!testedSupplement&&!historical&&testedImage!==(await this.predecessorVerification(q,continuation)).imageId;
+      const environmentChanged=!!testedSupplement&&!historical&&testedImage!==(await predecessor()).imageId;
       const coveringCandidate=testedSupplement&&!environmentChanged?provenHead(report):null;
       const recoveryAvailable=!historical&&this.canRecoverSupplement(state)&&!this.active.has(target.source+':'+compiled);
       const resumable=!!amendment&&!historical&&!state.stopped&&!this.active.has(target.source+':'+compiled)&&
@@ -1626,12 +1677,12 @@ export class IssueImplementationControls{
       const endedRepair=continuation.endedRepair;
       const approvalVerified=!!endedRepair&&!!amendment&&!historical&&'executionKind' in entry&&
         canonical(await this.reviewAmendment(entry as Entry,target,supplementBase(continuation),compiled,text,endedRepair,
-          await this.predecessorVerification(q,continuation)))===canonical(amendment);
+          await predecessor()))===canonical(amendment);
       const ordinaryRepairSettled=approvalVerified&&successful&&!!recipient&&!this.active.has(target.source+':'+compiled)&&
         !await exists(join(state.plan.workspace,'.git','tongxu-writer.json'))&&state.plan.resourceRequests.every((resource:string)=>!!q.resources().settledOutcome(resource));
       const adopted=!!amendment&&!!recipient&&acceptedRequirement&&(!endedRepair||approvalVerified);
       const nativeSessionResumed=report?.nativeSessionResumed===true;
-      return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),...(recoveryAvailable?{recoveryAvailable:true}:{}),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null,...(amendment.shared?{sharedDecisionSha256:amendment.shared.inputSha256}:{})}:{}),status:state.phase,reason:state.reason||(environmentChanged?'project_supplement_test_environment_changed':endedRepair&&!approvalVerified?'project_supplement_review_required':original.reason),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:!nativeSessionResumed,nativeSessionResumed,...(historical?{historical:true}:{})};
+      return {ready:false,resumable:resumable&&(!endedRepair||approvalVerified),...(recoveryAvailable?{recoveryAvailable:true}:{}),successful:endedRepair?ordinaryRepairSettled:successful,...(endedRepair?{endedRepair,ordinaryRepairSettled}:{}),...(planning?{planning}:{}),...(amendment?{issue:state.issue,delivered:!!recipient,recipient,adopted,dispatchRecorded:state.phase==='active_or_unknown'||!!report,requirementSha256:amendment.inputSha256,reviewRun:amendment.reviewRun,coveringCandidate:adopted?coveringCandidate:null,...(amendment.shared?{sharedDecisionSha256:amendment.shared.inputSha256}:{})}:{}),status:state.phase,reason:state.reason||(environmentChanged?'project_supplement_test_environment_changed':endedRepair&&!approvalVerified?'project_supplement_review_required':problem??source?.reason??null),operation:state.operation,task:state.task,H0:state.H0,H1:state.result?.H1??null,completeCapture:state.result?.completeCapture===true,report:report?.report??null,sessionId:report?.sessionId??null,newNativeContext:!nativeSessionResumed,nativeSessionResumed,...(historical?{historical:true}:{})};
     }finally{q.close();}
   }
   private async supplementMaterial(entry:Entry,source:{path:string;H:string},transitions:{before:string;after:string}[]){

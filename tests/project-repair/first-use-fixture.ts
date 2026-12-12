@@ -7,7 +7,7 @@ import {ProjectWork} from '../../src/project-work.js';
 import {IssueImplementations} from '../../src/issue-implementation-store.js';
 import {assertWorkCurrent} from '../../src/project-work-current.js';
 import {runValidationCorrection} from '../../src/issue-implementation.js';
-import {observeValidationFailure,checkValidationWorkspace} from '../../src/implementation-validation.js';
+import {observeValidationFailure,checkValidationWorkspace,readFailedValidationTests} from '../../src/implementation-validation.js';
 import {AuthorityRecords} from '../../src/authority-store.js';
 import {DockerRuntime,parseDockerConfig} from '../../src/docker-sandbox.js';
 import {ExtraCliSession} from '../../src/additional-cli.js';
@@ -2488,6 +2488,47 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const verified=await group();
    assert.equal(verified.validation.state,expected);
    assert.deepEqual(verified.members.map((row:any)=>row.H),members);
+   if(sharedPreviewRecovery){
+     const validation=dirname(checkout),tests=join(validation,'tests');
+     const plan=JSON.parse(await readFile(join(validation,'plan.json'),'utf8'));
+     const paths=['runtime/probe','tool-0'].map(name=>join(tests,name,'execution.json'));
+     const originals=await Promise.all(paths.map(path=>readFile(path)));
+     const pids=originals.map(bytes=>JSON.parse(bytes.toString()).clientPid);
+     const calls:number[]=[];
+     const kill=process.kill;
+     const occupied=t.mock.method(process,'kill',(pid:number,signal?:number|string)=>{
+       if(signal===0&&pids.includes(pid)){calls.push(pid);return true;}
+       return kill(pid,signal as NodeJS.Signals);
+     });
+     const inspect=t.mock.method(ProjectWork.prototype,'sharedSupplementPlanning');
+     try{
+       await reopen();
+       const observed=await group();
+       assert.equal(observed.validation.state,'tested');
+       assert.equal(observed.delivery.H,result.value.H);
+       assert.equal(inspect.mock.callCount(),1);
+       const receipt=(await get(a.route)).value.sharedRequests.find((r:any)=>r.requestId===id);
+       assert.equal(receipt.delivery.H,result.value.H);
+       assert.equal(receipt.delivery.T,result.value.T);
+       assert.deepEqual(calls,[]);
+       await assert.rejects(readFailedValidationTests(tests,plan,false),/implementation_validation_test_unknown/);
+       assert.deepEqual(calls,[pids[0]]);
+     }finally{occupied.mock.restore();inspect.mock.restore();}
+     // Every GET must inspect the sealed originals again. A damaged probe
+     // or tool cannot inherit the successful view from the previous GET.
+     for(const [index,path] of paths.entries()){
+       const bytes=originals[index]!;
+       const record=JSON.parse(bytes.toString());
+       await writeFile(path,JSON.stringify({...record,clientExit:null}));
+       try{
+         const damaged=await group();
+         assert.equal(damaged.validation.state,'pending_or_unknown');
+         assert.ok(!damaged.delivery);
+       }finally{await writeFile(path,bytes);}
+     }
+     assert.equal((await group()).delivery.H,result.value.H);
+     assert.deepEqual(await readFile(f.trace),originalModel);
+   }
    assert.deepEqual((await ask('verify-shared-supplement',{requestId:id})).value,result.value);
    assert.deepEqual(await readFile(f.trace),originalModel);
    if(legacyOriginals){

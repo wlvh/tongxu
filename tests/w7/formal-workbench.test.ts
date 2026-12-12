@@ -30,7 +30,7 @@ import {AISettings,withAIPreferences,type AIPreferenceSnapshot} from '../../src/
 import {ProjectWork} from '../../src/project-work.js';
 import type {ProjectWorkDraft} from '../../src/project-work-store.js';
 import {formalCombinationEvidence,readFormalMaterialPage,reviewPageProtocol} from '../../src/formal-review-material.js';
-import {readCombinationReview,readProjectIssueReview,runProjectIssueReview} from '../../src/project-issue-review.js';
+import {readCombinationReview,readProjectIssueReview,readRecordedRequirementReview,runProjectIssueReview} from '../../src/project-issue-review.js';
 import {readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {ExtraCliSession} from '../../src/additional-cli.js';
 import {IssueImplementationControls,supplementTestPlan} from '../../src/issue-implementation-controls.js';
@@ -2177,6 +2177,24 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
    return readProjectIssueReview(directory,material,value=>{approval=value;});
  };
  const current=await read();assert.equal(current?.state,'returned');
+ if(scenario==='native-agy'){
+   const groups=await Promise.all(['correctness','minimality'].map(async seat=>
+     -JSON.parse(await readFile(join(directory,seat,'process.json'),'utf8')).pid));
+   const kill=process.kill;
+   const occupied=t.mock.method(process,'kill',(pid:number,signal?:number|string)=>
+     signal===0&&groups.includes(pid)?true:kill(pid,signal as NodeJS.Signals));
+   try{
+     const [recorded,live]=await Promise.all([readRecordedRequirementReview(directory,material),read()]);
+     assert.deepEqual(recorded,current);
+     assert.notEqual(live?.state,'returned');
+     assert.equal(approval,undefined);
+     const path=join(directory,'minimality','exit.json'),exit=await readFile(path);
+     await writeFile(path,'{}');
+     try{assert.notEqual((await readRecordedRequirementReview(directory,material))?.state,'returned');}
+     finally{await writeFile(path,exit);}
+   }finally{occupied.mock.restore();}
+   assert.deepEqual(await read(),current);
+ }
  if(google){
    assert.equal(current.minimality.company,'Google');
    assert.equal(current.minimality.model,model);
@@ -3440,10 +3458,11 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    undefined,mode==='expired-after-initial'||unsent);
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
- if(permission==='owner-waits'){
+ if(permission==='owner-waits'||mode===null){
    const catalog=JSON.parse(await readFile(f.catalog,'utf8')),ref=catalog.entries[0].config;
    const config=JSON.parse(await readFile(ref.path,'utf8'));
-   config.timeoutMs=promptBudget;
+   config.timeoutMs=mode===null?45*60_000:promptBudget;
+   if(mode===null)config.reviewIdleTimeoutMs=15*60_000;
    const bytes=canonical(config);
    await writeFile(ref.path,bytes);
    ref.sha256=hash(bytes);
@@ -3550,6 +3569,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  snapshot.roles.formal_peer!.model=model;
  if(mode===null){
   snapshot.nativeExecution='read-only';
+  const [blocked]=await f.controls.state();
+  assert.ok(blocked&&'blockedReviewMode' in blocked&&blocked.blockedReviewMode==='read-only');
   await assert.rejects(f.controls.prepare(f.entry.id,'restricted-background-entry'),/project_review_native_restriction_unsupported/);
   assert.equal((await f.calls()).length,0);
   assert.equal((await peer.calls()).length,0);

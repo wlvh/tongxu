@@ -24,9 +24,20 @@ const json=async(p:string)=>JSON.parse((await regular(p,32*1024*1024)).toString(
 export type ValidationLogSelection={tool:string;stream:'stdout'|'stderr'};
 type LogOriginal={bytes:number;sha256:string;previewTruncated:boolean};
 export async function verifyValidationFiles(record:Row){for(const [p,sha] of Object.entries(record.files))if(hash(await regular(p,32*1024*1024))!==sha)throw new Error('implementation_validation_original_changed');}
+// The client exit was observed before the final container inspection and
+// removal. A sealed result outlives the numeric PID. Reconciliation and
+// admission of new work also require that no live client can still write.
+type ValidationUse='execution'|'recorded';
+function dockerClientClosed(record:Row,use:ValidationUse){
+ const {clientPid,clientExit,exitCode,finishedAt}=record;
+ return Number.isSafeInteger(clientPid)&&clientPid>=2&&Number.isInteger(exitCode)&&
+   (clientExit===0||clientExit===exitCode)&&Number.isFinite(Date.parse(finishedAt))&&
+   (use==='recorded'||processState(clientPid)==='ended');
+}
+
 /** A completed healthy failed test is distinct from a broken/unknown run.
  * This reads original Docker evidence only; it never launches/reconciles. */
-export async function readFailedValidationTests(directory:string,plan:Row,requireFailed=true,logSelection?:ValidationLogSelection){
+export async function readFailedValidationTests(directory:string,plan:Row,requireFailed=true,logSelection?:ValidationLogSelection,use:ValidationUse='execution'){
  const result=await json(join(directory,'result.json')),input=await json(join(directory,'input.json')),intent=await json(join(directory,'test-intent.json')),progress=await json(join(directory,'test-progress.json')),fixed=await projectTestPlan(plan.project),tested=await tree(join(directory,!plan.project.projectFiles&&plan.project.materialView?'material-work':'work'),true),frozen=treeHash(tested);
  const last=result.tools.at(-1);
  // The runner stops at the first failed command, so a rejected prefix can be complete evidence.
@@ -40,7 +51,7 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
  const probeDir=join(directory,'runtime/probe'),probeBytes=await regular(join(probeDir,'execution.json')),probe=JSON.parse(probeBytes.toString());
  if(plan.project.expectedImage!==undefined&&probe.connection?.imageId!==plan.project.expectedImage)
   throw new Error('project_work_test_image_changed');
- if(dockerTerminalEvidence(probeBytes,fixed.plan.executor!,probeDir)!=='ended'||processState(probe.clientPid)!=='ended'||probe.status!=='completed'||probe.exitCode!==0||probe.capture?.complete!==true||hash(await regular(join(probeDir,'stdout')))!==probe.capture.stdoutSha256||hash(await regular(join(probeDir,'stderr')))!==probe.capture.stderrSha256)throw new Error('implementation_validation_test_unknown');
+ if(dockerTerminalEvidence(probeBytes,fixed.plan.executor!,probeDir)!=='ended'||!dockerClientClosed(probe,use)||probe.after?.State?.ExitCode!==0||probe.after.State.OOMKilled===true||probe.status!=='completed'||probe.exitCode!==0||probe.capture?.complete!==true||hash(await regular(join(probeDir,'stdout')))!==probe.capture.stdoutSha256||hash(await regular(join(probeDir,'stderr')))!==probe.capture.stderrSha256)throw new Error('implementation_validation_test_unknown');
  const originals:Array<{stdoutOriginal:LogOriginal;stderrOriginal:LogOriginal}>=[];
  let log:Buffer|undefined;
  for(const [i,t] of result.tools.entries()){
@@ -61,7 +72,7 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
    try{if(material)value=JSON.parse(material.toString());}catch{/* Missing sample coverage matches the runner. */}
    sampleSet=samples(value,ids,t.exitCode===0);
   }
-  if(checkout&&r.paths?.work!==checkout||canonical(r.connection)!==canonical(probe.connection)||processState(r.clientPid)!=='ended'||r.after?.State?.OOMKilled===true||hash(raw)!==t.dockerRecordSha256||stdoutOriginal.sha256!==t.stdoutSha256||stderrOriginal.sha256!==t.stderrSha256||t.stdout!==stdout.slice(0,16000)||t.stderr!==stderr.slice(0,16000)||!t.inputUnchanged||!t.dependenciesUnchanged||canonical(t.sampleSet)!==canonical(sampleSet)||canonical(t.registeredSampleIds)!==canonical(ids)||t.id!==tool.id||canonical(t.argv)!==canonical(tool.argv)||!dockerEvidenceMatches(raw,fixed.plan.executor!,{run:frozen,stage:i,tool:t.id,head:result.H,tree:result.T,planHash:plan.project.testPlanSha256},{...t,dockerExecutionDirectory:'tool-'+i,stdout:stdoutOriginal,stderr:stderrOriginal},tool.timeoutMs))throw new Error('implementation_validation_test_unknown');
+  if(checkout&&r.paths?.work!==checkout||canonical(r.connection)!==canonical(probe.connection)||!dockerClientClosed(r,use)||r.after?.State?.OOMKilled===true||hash(raw)!==t.dockerRecordSha256||stdoutOriginal.sha256!==t.stdoutSha256||stderrOriginal.sha256!==t.stderrSha256||t.stdout!==stdout.slice(0,16000)||t.stderr!==stderr.slice(0,16000)||!t.inputUnchanged||!t.dependenciesUnchanged||canonical(t.sampleSet)!==canonical(sampleSet)||canonical(t.registeredSampleIds)!==canonical(ids)||t.id!==tool.id||canonical(t.argv)!==canonical(tool.argv)||!dockerEvidenceMatches(raw,fixed.plan.executor!,{run:frozen,stage:i,tool:t.id,head:result.H,tree:result.T,planHash:plan.project.testPlanSha256},{...t,dockerExecutionDirectory:'tool-'+i,stdout:stdoutOriginal,stderr:stderrOriginal},tool.timeoutMs))throw new Error('implementation_validation_test_unknown');
   originals.push({stdoutOriginal,stderrOriginal});
   if(logSelection&&logSelection.tool===t.id)log=logSelection.stream==='stdout'?out:err;
  }
@@ -74,7 +85,7 @@ export async function readFailedValidationTests(directory:string,plan:Row,requir
 /** Read after validating the native capture. Its tool order determines which
  * execution is current, even if an earlier execution of the same tree passed. */
 export async function readLatestProjectToolValidation(operation:string,native:string,plan:Row,logSelection?:ValidationLogSelection,
-  capture?:{pairs:Row[];turns:ReadonlySet<string>}){
+  capture?:{pairs:Row[];turns:ReadonlySet<string>},use:ValidationUse='execution'){
  const pairs:Row[]=capture?.pairs??await json(join(native,'reconciled-tools.json'));
  const executions=new Map<string,Row>();
  for(const item of pairs){
@@ -94,7 +105,7 @@ export async function readLatestProjectToolValidation(operation:string,native:st
  const receipt=await json(join(operation,'calls',callId+'.json'));
  const observed=JSON.parse(receipt.response.contentItems[0].text);
  const directory=join(operation,'tests','tool-'+callId);
- const validation=await readFailedValidationTests(directory,plan,false,logSelection);
+ const validation=await readFailedValidationTests(directory,plan,false,logSelection,use);
  if(receipt.request.callId!==callId||receipt.request.tool!=='tongxu_run_tests'||
     canonical(receipt.request.arguments)!==canonical(pair.request.params.arguments)||
     canonical(receipt.response)!==canonical(pair.response.result)||
@@ -177,13 +188,33 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  }
  const callNames=nativeProject&&!await exists(callsDirectory)?[]:await readdir(callsDirectory);
  const calls:Row[]=[];for(const n of callNames){if(!n.endsWith('.json'))throw new Error('implementation_validation_calls_unknown');const path=join(op,'calls',n),c=await json(path);if(!c.response||c.status==='write_registered')throw new Error('implementation_validation_calls_unknown');calls.push(c);}
- const pairs=acp?[]:await json(join(native,'reconciled-tools.json'));
- if(nativeProject&&(pairs.length||calls.length))throw new Error('implementation_validation_calls_unknown');
+ const all:Row[]=acp?[]:await json(join(native,'reconciled-tools.json'));
+ const pairs=nativeProject?all.filter(pair=>pair.request.method==='item/tool/call'):all;
+ if(nativeProject&&pairs.some(pair=>pair.request.params.tool!=='tongxu_run_tests'))
+   throw new Error('implementation_validation_calls_unknown');
+ if(nativeProject&&pairs.length&&!originalTest){
+   // A post-turn test is justified only after a different final snapshot.
+   const latest=await readLatestProjectToolValidation(op,native,plan);
+   if(treeHash(latest.tested)===treeHash(tests.tested))throw new Error('implementation_validation_calls_unknown');
+ }
  let expected=structuredClone(nativeProject?tests.tested:initial) as Tree;
  const inspected=new Set<string>(),testDirectories=new Set<string>();
  for(const pair of pairs){const c:Row|undefined=calls.find((c:Row)=>c.request.callId===pair.request.params.callId);if(!c||c.request.tool!==pair.request.params.tool||canonical(c.request.arguments)!==canonical(pair.request.params.arguments)||canonical(c.response)!==canonical(pair.response.result))throw new Error('implementation_validation_calls_unknown');
    if(inspected.has(c.request.callId)){if(projectFiles)continue;throw new Error('implementation_validation_calls_unknown');}
    inspected.add(c.request.callId);
+   if(nativeProject){
+    // Native edits need not appear as host calls. Each registered test
+    // proves its own snapshot. Only the last one can bind the failure.
+    if(!/^[A-Za-z0-9_-]{1,128}$/.test(c.request.callId)||canonical(c.request.arguments)!=='{}')
+      throw new Error('implementation_validation_calls_unknown');
+    const dir=join(op,'tests','tool-'+c.request.callId);
+    const original=await readFailedValidationTests(dir,plan,false);
+    if(c.afterTreeSha256!==treeHash(original.tested)||
+       canonical(JSON.parse(c.response.contentItems[0].text))!==canonical(projectModelTestResult(original.result)))
+      throw new Error('implementation_validation_calls_unknown');
+    testDirectories.add(dir);
+    continue;
+   }
    if(projectFiles){
     if(!tools.some(tool=>tool.name===c.request.tool))throw new Error('implementation_validation_calls_unknown');
     expected=replayImplementationWrite(expected,c.request,c,grant.allowedPaths,implementationEditProfile(fixed.request,plan,manifest),grant.projectFiles);
@@ -198,7 +229,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  const files:Record<string,string>={};let total=0;async function seal(p:string){for(const e of await readdir(p,{withFileTypes:true})){const path=join(p,e.name);if(e.isSymbolicLink())throw new Error('implementation_validation_unsafe_original');if(e.isDirectory())await seal(path);else{const b=await regular(path,32*1024*1024);if((total+=b.length)>128*1024*1024)throw new Error('implementation_validation_evidence_limit');files[path]=hash(b);}}}
  for(const p of [native,...(await exists(callsDirectory)?[callsDirectory]:[]),join(op,'attempt-1')])await seal(p);
  if(nativeProject)files[nativeWorkingTree]=hash(await regular(nativeWorkingTree));
- if(originalTest)for(const directory of testDirectories)await seal(directory);
+ if(originalTest||nativeProject)for(const directory of testDirectories)await seal(directory);
  for(const p of [failurePath,fixed.path,plan.grant,plan.project.testPlan,join(op,'input-manifest.json'),join(op,'initial-tree.json')])files[p]=hash(await regular(p,32*1024*1024));
  const lease=await exists(join(plan.workspace,'.git/tongxu-writer.json'))?await json(join(plan.workspace,'.git/tongxu-writer.json')):null;
  const record={schemaVersion:1,operationRoot:op,requestSha256:s.requestSha256,planSha256:fixed.sha256,inputManifestSha256,nativeDirectory:native,sessionId:capture.binding.sessionId,report,tests:projectModelTestResult(tests.result),testsDirectory,initialTreeSha256:treeHash(initial),treeSha256:treeHash(tests.tested),changed,controllerPid:tests.controllerPid,files};

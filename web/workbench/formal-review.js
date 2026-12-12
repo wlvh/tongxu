@@ -65,6 +65,8 @@ async function formalReport(entry,operation,expectedProject=formalProject()){if(
 function formalReviewPanel(source,work){const project=formalProject(),panel=el('section',null,'formal-review-panel'),data=formalData();if(!data.loaded){if(!data.loading)queueMicrotask(loadFormalReviews);return panel;}if(!data.available)return panel;const entries=data.entries.filter(e=>e.source===source&&(!work||e.id===work.entry));if(!entries.length)return panel;panel.append(el('h3','正式 PR 审核'));if(data.error)panel.append(el('p',data.error,'github-error'));for(const entry of entries){
   if(entry.problem){panel.append(el('p',formalReason(entry.problem),'github-error'));continue;}
   panel.append(el('p',entry.nextFormalPeer?entry.nextFormalPeer.label+' · '+entry.nextFormalPeer.company+' 第二席 · '+entry.nextFormalPeer.model+(entry.nextFormalPeer.effort?' / '+entry.nextFormalPeer.effort:'')+'。两席各自在原会话完整审核与交流。':entry.workflowContract==='coding-loop-v2'?'两席分别完整审核同一候选，随后在各自原会话交换。跨公司第二席可使用 Antigravity 或 Kimi。确证需要修复时由原 OpenAI 会话继续。':work?.workflowRevision?'按本工作固定的版本 '+work.workflowRevision.slice(0,7)+' 发起两席审核。实际席位见审核记录。':'沿原 Codex 审核和事实、影响核实流程处理本配置。','small'));
+  if(entry.blockedReviewMode)panel.append(el('p','新审核暂不能启动。当前第二席无法确认能落实项目'+
+    (entry.blockedReviewMode==='read-only'?'只读':'工作区写入')+'限制。已开启的审核仍沿用原配置。','github-error'));
   const sameTarget=r=>!work||(r.candidate.repository?.toLowerCase()===work.candidate.repository?.toLowerCase()&&r.candidate.target===work.candidate.target);
   const sameCandidate=r=>!!work&&sameTarget(r)&&['H','B','pr'].every(key=>r.candidate[key]===work.candidate[key]);
   const matches=r=>!work||sameCandidate(r)&&r.criteriaSha256===work.criteriaSha256;
@@ -74,7 +76,7 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
   if(work&&entry.queue)for(const other of data.entries)if(other.id!==entry.id&&other.queue===entry.queue)for(const r of other.requests)
     if(holdsCurrentTarget(r))requests.push({r,owner:other});
   const start=el('button','启动正式审核');
-  start.disabled=data.pending||requests.some(({r,owner})=>holdsCurrentTarget(r)||matches(r)&&open(r)&&!eagerSuccessor(owner,r)&&!verifierCloseout(owner,r));
+  start.disabled=!!entry.blockedReviewMode||data.pending||requests.some(({r,owner})=>holdsCurrentTarget(r)||matches(r)&&open(r)&&!eagerSuccessor(owner,r)&&!verifierCloseout(owner,r));
   start.onclick=()=>formalWork(entry.id,'prepare',undefined,project,work);panel.append(start);
   const formalPass=({r,owner})=>owner===entry&&matches(r)&&r.phase==='pass'&&!r.stopped&&!r.formalPeer&&
     r.projectCriteriaStatus!=='historical'&&r.projectCriteriaStatus!=='unknown';
@@ -97,6 +99,7 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
     const row=append(el('div',null,'report-row'),append(el('div'),el('strong',prefix+'第 '+r.round+' 轮 · '+phase+(r.formalPeer?' · '+r.formalPeer.label:r.formalPeerCompany?' · '+r.formalPeerCompany:'')),
       el('p',coordinates+(r.holdsTarget?' · 占用该目标分支':'')+(r.executionKind==='fixture'?' · 明确模型协议样例':'')+(reason?' · '+formalReason(reason):'')+
         (r.detail?.closeoutReason?' · '+formalReason(r.detail.closeoutReason):''),'small')));
+    if(r.reviewExecution)row.append(el('p','本轮首席启动时的设置 · '+({inherit:'沿用原生配置','read-only':'只读','workspace-write':'工作区写入'}[r.reviewExecution]),'small'));
     const command=r.nativeCommand;
     if(command&&r.controllerActive&&!r.stopped){
       const seat=command.seat==='correctness'?'首席':'第二席';

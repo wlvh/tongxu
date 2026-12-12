@@ -1,3 +1,4 @@
+import {formalReviewWait} from './formal-review-wait.js';
 import {join} from 'node:path';
 import {mkdir} from 'node:fs/promises';
 import {agyClosedSession} from './agy-permissions.js';
@@ -65,6 +66,7 @@ function verifyImpactBoundary(originals:Record<string,Buffer>,input:string,sessi
 
 export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts:DualReviewPrompts,readInbox?:ReadRepairInbox){
   const {material,config}=host,source=material.candidate;
+  const wait=formalReviewWait(config);
   const candidate={kind:'github-pr' as const,repository:source.repository,pr:source.pr,H:source.H,B:source.B,target:source.target};
   const key=(name:string)=>'round-'+host.round+'/'+name,kind=config.executionKind??'native_capture';
   const selected=host.aiSelections?.verifier_impact;
@@ -143,7 +145,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
         scopeSource:config.scopeSource,arrangementSource:'Formal review with the original reviewer retained through verification and authorized repair',
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
-        timeoutMs:config.timeoutMs,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
+        ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
         ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,
           ...nativePrimary,checkRunning:()=>host.effect(host.activeStage(),()=>{})}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
@@ -245,7 +247,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           ...selectedProviderOptions(selected,'codex',config.codexExecutable),
           directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
           scopeSource:config.scopeSource,disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
-          timeoutMs:config.timeoutMs,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
+          ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
           ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,commandApproval:true as const,...nativePrimary,
             checkRunning:()=>host.effect(host.activeStage(),()=>{})},arrangementSource:'Independent same-company emergency review in its own project checkout'}:{}),
           beforeTurn:async()=>{await host.refresh(stageForPeer());if(nativePeer)await workspaceCurrent();},beforeSendSync:()=>host.assertCombinationCurrent(),
@@ -298,7 +300,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         growth['prompt-boundaries.ndjson']=growth['prompt-boundaries.ndjson']!+512;
       }
       if(!captureFits('impact',growth,replyHeadroom*(reserveInput===undefined?1:2),attachmentBytes))throw new FormalCaptureBudgetExceeded();
-    },()=>host.refresh(stage),effect=>host.submit(stage,effect),nativePeer?()=>host.effect(stage,()=>{}):undefined);
+    },()=>host.refresh(stage),effect=>host.submit(stage,effect),nativePeer?()=>host.effect(stage,()=>{}):undefined,wait.reviewIdleTimeoutMs);
     if(nativePeer&&(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
        await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all'])))
       throw new Error('formal_original_impact_workspace_changed');

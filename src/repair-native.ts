@@ -1,3 +1,5 @@
+import {reviewProgress} from './formal-review-wait.js';
+import {readingReviewHistory,reviewGroupEnded} from './review-process-history.js';
 import {formalMaterialPageTurns} from './formal-review-contract.js';
 import {parseEditProfile,type EditProfile} from './repair-edits.js';
 import {projectChatToolsFor,projectChatInstructionsFor} from './project-chat-contract.js';
@@ -39,7 +41,11 @@ export type InterruptedImplementationCapture={
   issueReview?:true;
   sameSupplement?:true;
 };
+export const registeredValidationTools=projectRepairToolSpecs.filter(tool=>tool.name==='tongxu_run_tests');
 export type NativeProjectExecution = {
+  // Optional in addition to native commands. No edit or arbitrary command
+  // is accepted by this host route.
+  registeredTest?:(callId:string,beforeRegistration:()=>void)=>Promise<unknown>;
   workspace: string;
   restriction?: 'read-only' | 'workspace-write';
   checkRunning?: () => void;
@@ -57,6 +63,7 @@ export const nativeProjectInput=(system:string,input:string,source:'adopted_work
 });
 
 export type NativeOptions = {
+  reviewIdleTimeoutMs?:number;
   nativeProject?: NativeProjectExecution;
   aiModel?:AIModelChoice;
   editProfile?:EditProfile;
@@ -240,6 +247,8 @@ export class BoundedCodexSession {
     const nativeReviewer=o.nativeProject?.formalReview===true&&o.role==='reviewer'&&(o.candidate.kind==='github-pr'||localReview);
     const nativeExplanation=o.nativeProject?.deliveryExplanation===true&&o.role==='reviewer'&&o.candidate.kind==='local-git';
     const nativeIssueDraft=o.role==='reviewer'&&o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-draft';
+    if(o.nativeProject?.registeredTest&&(o.role!=='implementer'||o.candidate.repository!=='local/project-repair'||
+      o.nativeProject.restriction==='read-only'||!o.toolResponseGate))throw new Error('native_project_execution_binding_invalid');
     if (o.nativeProject && (o.role !== 'implementer'&&!nativePreparation&&!nativeReviewer&&!nativeExplanation&&!nativeIssueDraft ||
       o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||
       o.nativeProject.deliveryExplanation===true&&!nativeExplanation ||
@@ -433,6 +442,13 @@ export class BoundedCodexSession {
       // Wait for our already-submitted turn, never adopt an ID from the tool.
       if (this.pendingTurn) await this.pendingTurn;
       const p = m.params;
+      if(o.nativeProject?.registeredTest){
+        assertActiveTool(m);
+        if(!p||p.threadId!==this.binding.threadId||p.namespace!=null||p.tool!=='tongxu_run_tests'||
+           typeof p.callId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(p.callId)||canonical(p.arguments)!=='{}')
+          throw new Error('dynamic_tool_identity_or_permission_mismatch');
+        return o.nativeProject.registeredTest(p.callId,()=>assertActiveTool(m));
+      }
       if (!o.gate || this.boundaryFailure || !p || !this.activeTurn || !this.binding?.turnIds.includes(this.activeTurn) || p.threadId !== this.binding?.threadId || p.turnId !== this.activeTurn || p.namespace != null || !this.toolSpecs.some(x => x.name === p.tool)) throw new Error('dynamic_tool_identity_or_permission_mismatch');
       assertToolTurnOpen(this.rpc.events, m);
       if (this.toolHost) {
@@ -510,6 +526,7 @@ export class BoundedCodexSession {
         return resumed;
       })():o.nativeProject ? await this.request('thread/start', {
         ...codexThreadChoice(o.aiModel), cwd,
+        ...(o.nativeProject.registeredTest?{dynamicTools:registeredValidationTools}:{}),
         ...(o.nativeProject.restriction ? {sandbox: o.nativeProject.restriction} : {})
       }) : this.previous?await this.request('thread/resume',{threadId:this.previous.binding.threadId,cwd,approvalPolicy:'never',sandbox:'read-only',excludeTurns:true,runtimeWorkspaceRoots:[cwd]}):await this.request('thread/start', { ...codexThreadChoice(o.aiModel),cwd, ephemeral: !o.persistent, approvalPolicy: 'never', sandbox: 'read-only', baseInstructions: o.system,
         developerInstructions: o.projectSecretary?projectChatInstructionsFor(!!o.projectSecretaryWork):o.role === 'secretary' ? secretaryInstructions(!!o.secretaryContacts,!!o.secretaryQueueActions,!!o.secretaryReceptionReports,!!o.secretaryTaskSources) : boundedRoleDeveloperInstructions,
@@ -657,11 +674,14 @@ export class BoundedCodexSession {
     const currentTurn = this.activeTurn;
     const hostUnavailable = (m: any) => !!this.o.gate && m.method === 'warning' && /Code Mode is unavailable/.test(m.params?.message ?? '');
     let nextCheck=0;
-    const checkRunning=this.o.nativeProject?()=>{
+    const checkProgress=this.o.reviewIdleTimeoutMs?reviewProgress(this.rpc.events,
+      {threadId:this.binding.threadId,turnId:currentTurn},this.o.reviewIdleTimeoutMs):undefined;
+    const checkRunning=this.o.nativeProject||checkProgress?()=>{
       if(Date.now()<nextCheck)return;
       nextCheck=Date.now()+250;
       assertRepairNotRevoked(this.o.operation);
       this.o.nativeProject?.checkRunning?.();
+      checkProgress?.(!!this.pendingCommandApproval);
     }:undefined;
     const terminal = await this.rpc.waitFor(m => m.params?.threadId === this.binding.threadId && ((m.method === 'turn/completed' && m.params?.turn?.id === currentTurn) || hostUnavailable(m) || (!this.o.nativeProject?.commandApproval&&m.method === 'thread/status/changed' && m.params?.status?.activeFlags?.some((x: string) => x === 'waitingOnApproval' || x === 'waitingOnUserInput'))), this.o.timeoutMs, checkRunning);
     if(!this.o.control||terminal.method==='turn/completed')this.activeTurn = null;
@@ -798,7 +818,7 @@ function canonicalReplies(messages: any[], raw: Buffer, pairs: ReconciledToolCal
 // A PID can belong to an unrelated group after exit. Verify the original
 // exit when reading an implementation transcript. A new resume still needs
 // the live group check, including when a child outlives its leader.
-type ThreadUse='resume'|'implementation_history';
+type ThreadUse='resume'|'history';
 async function originalProcessEnded(directory:string,pid:number,use:ThreadUse){
   if(use==='resume')return ownedProcessGroupEnded(pid);
   const exit=JSON.parse((await regular(join(directory,'exit.json'))).toString());
@@ -816,7 +836,7 @@ async function completedNativeThread(directory:string,role:ResultBinding['role']
     if(role!=='reviewer')throw new Error('native_resume_original_not_complete');
     const link=JSON.parse((await regular(join(directory,'implementation-resume.json'))).toString());
     if(link.interruption?.issueReview!==true)throw new Error('native_resume_original_not_complete');
-    const first=await interruptedImplementationThread(link.interruption,'resume');
+    const first=await interruptedImplementationThread(link.interruption,use);
     interruptedReviewTurn=first.binding.turnIds[0];
   }
   const parsed=await readRepairSession(directory),receipt=await regular(join(directory,'completed.json'));
@@ -870,7 +890,7 @@ async function interruptedImplementationThread(source:InterruptedImplementationC
 }
 export async function verifyInterruptedIssueReview(source:InterruptedImplementationCapture){
   if(source.issueReview!==true)throw new Error('native_resume_requires_exact_owned_source');
-  await interruptedImplementationThread(source,'resume');
+  await interruptedImplementationThread(source,readingReviewHistory()?'history':'resume');
 }
 function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string},workspace:string){
   const expected=original.interruptedReviewTurn?[[original.interruptedReviewTurn,'interrupted']]:[];
@@ -886,7 +906,7 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   const link=await read('implementation-resume.json');
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
-  const use=binding.role==='implementer'?'implementation_history':'resume';
+  const use=binding.role==='implementer'||readingReviewHistory()?'history':'resume';
   const original=link.interruption?await interruptedImplementationThread(link.interruption,use):
     await completedNativeThread(link.source,binding.role,use);
   const launch=await read('launch.json'),resumes=sent.filter(m=>m.method==='thread/resume'),resume=resumes[0];
@@ -924,7 +944,7 @@ export async function readRepairSession(directory: string, stoppedComposition=fa
   if(reparseReviewResume&&(binding.role!=='reviewer'||binding.candidate?.repository!=='local/project-issue-review'||
     !Number.isSafeInteger(binding.nativeResumeReplyId)||await exists(join(directory,'completed.json'))||
     canonical(await read('native-boundary-failure.json'))!==canonical({reason:'invalid_result_binding',stage:'turn_rejected',turnIds:binding.turnIds})||
-    !ownedProcessGroupEnded((await read('process.json')).pid)))throw new Error('controlled_capture_integrity_failed');
+    !reviewGroupEnded((await read('process.json')).pid)))throw new Error('controlled_capture_integrity_failed');
   const receipt=stopped||reparseReviewResume?null:await read('completed.json');
   const raw = await readFile(join(directory, 'stdout.ndjson')), input = await readFile(join(directory, 'stdin.ndjson'));
   if (receipt?.toolTransportsSha256 && hash(await readFile(join(directory, 'native-tool-transports.json'))) !== receipt.toolTransportsSha256) throw new Error('controlled_tool_transport_changed');

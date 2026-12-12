@@ -150,3 +150,15 @@ test('workflow preview and cold readback show the verified merge alongside the o
   const saved=await report();assert.match(saved,/新建工作采用/);assert.match(saved,/安装提交 installation-sha/);assert.match(saved,/已核对受管合并/);
   state={activeRevision:revision,installationEvidence:null};assert.match(await report(),/候选安装依据待核/);
 });
+
+test('the review restriction preview follows the saved second seat and never switches providers',async()=>{
+  const source=await readFile(new URL('../../../web/workbench/ai-settings.js',import.meta.url),'utf8'),context:any={};
+  runInNewContext(source+'\nthis.notice=reviewLimitNotice;',context);
+  const data={choices:{formal_peer:{providerId:'google'}},catalog:[{id:'google',tool:'agy'},{id:'first',tool:'codex'}]};
+  assert.match(context.notice(data,'read-only'),/Antigravity.*只读.*派发前暂停/);
+  assert.match(context.notice(data,'workspace-write'),/工作区写入/);
+  assert.equal(context.notice(data,'inherit'),'');
+  assert.equal(data.choices.formal_peer.providerId,'google');
+  data.choices.formal_peer.providerId='first';
+  assert.equal(context.notice(data,'read-only'),'');
+});

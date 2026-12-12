@@ -5,7 +5,7 @@ import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {exists,regular,processState} from './repair-workspace.js';
 import {fixedGit,prepareWorkProposal,readWorkProposal,type FixedRepository} from './project-work-preparation.js';
-import {readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview,type IssueReviewCommandControl,type RelatedReviewCandidate,type ReviewMaterial} from './project-issue-review.js';
+import {readRecordedRequirementReview,readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview,type IssueReviewCommandControl,type RelatedReviewCandidate,type ReviewMaterial} from './project-issue-review.js';
 import {reviewAttempt} from './project-review-recovery.js';
 import {writeFixed} from './project-work-runtime.js';
 import {assertWorkEnvironmentEnded,prepareWorkEnvironment,readWorkEnvironment,type WorkEnvironment} from './project-work-environment.js';
@@ -136,8 +136,8 @@ function reviewedMaterial(source:SupplementPlanningSource,revision:Requirement,e
     ...(source.workflowPrompt&&source.workflowPrompt.revision!==firstCodingWorkflowRevision?{workflowRevision:source.workflowPrompt.revision}:{}),
     issue:{number:source.issue.number,body,bodySha256:hash(body),url:source.issue.url}}};
 };
-async function readRequirementReview(directory:string,reviewed:Omit<ReviewedVersion,'review'>){
-  const review=await readProjectIssueReview(directory,reviewed.material);
+async function readRequirementReview(directory:string,reviewed:Omit<ReviewedVersion,'review'>,history:boolean){
+  const review=await (history?readRecordedRequirementReview:readProjectIssueReview)(directory,reviewed.material);
   if(review?.state!=='returned')return {state:review?.state??(await exists(directory)?'pending_or_unknown' as const:'ready_to_retry' as const),
     ...(review?.reason?{reason:review.reason}:{}),...(review?.state==='refused'?{refusal:review.refusal}:{})};
   return {state:'returned' as const,...reviewed,review};
@@ -164,7 +164,7 @@ async function reviewEnvironment(directory:string,source:SupplementPlanningSourc
   return {...attempt,H,T,environment:null};
 }
 async function readVersion(directory:string,source:SupplementPlanningSource,verification?:DockerConfig,previous?:ReviewedVersion,
-  changedEnvironment=false,environmentReview?:SupplementEnvironmentReview){
+  changedEnvironment=false,environmentReview?:SupplementEnvironmentReview,recorded=false){
   const request=revisionSource(source,previous,changedEnvironment);
   const review=join(directory,'review');
   if(environmentReview&&previous&&(previous.review.approved||environmentReview.kind==='shared')){
@@ -172,7 +172,7 @@ async function readVersion(directory:string,source:SupplementPlanningSource,veri
       const {environment}=await reviewEnvironment(directory,source);
       if(!environment)return {state:await exists(review)?'pending_or_unknown' as const:'ready_to_retry' as const};
       return readRequirementReview(review,reviewedMaterial(request,previous.revision,environment,false,
-        environmentReview.kind==='shared'?environmentReview.members:undefined));
+        environmentReview.kind==='shared'?environmentReview.members:undefined),recorded);
     }catch{return {state:'pending_or_unknown' as const};}
   }
   const preparation=await preparationAttempt(directory),proposal=await readWorkProposal(preparation.path,request.source).catch(()=>null);
@@ -200,16 +200,16 @@ async function readVersion(directory:string,source:SupplementPlanningSource,veri
     const recorded=await recordedIssueReviewMaterial(review).catch(()=>null);
     if(canonical(recorded)===canonical(historical.material))reviewed=historical;
   }
-  return readRequirementReview(review,reviewed);
+  return readRequirementReview(review,reviewed,recorded);
 }
-async function requirementVersions(directory:string,source:SupplementPlanningSource,verification?:DockerConfig){
+async function requirementVersions(directory:string,source:SupplementPlanningSource,verification?:DockerConfig,recorded=false){
   const folders=(await readdir(directory)).filter(name=>name.startsWith('requirement-'));
   let path=directory,previous:ReviewedVersion|undefined,changedEnvironment=false,environmentReview:SupplementEnvironmentReview|undefined;
   const history:ReviewedVersion[]=[];
   for(let version=2;version<=folders.length+1;version++){
     const name='requirement-'+version;
     if(!folders.includes(name))throw new Error('project_supplement_review_binding_changed');
-    const observed=await legacyEnvironment(path,source),result=await readVersion(path,source,observed?.executor??verification,previous,changedEnvironment,environmentReview);
+    const observed=await legacyEnvironment(path,source),result=await readVersion(path,source,observed?.executor??verification,previous,changedEnvironment,environmentReview,recorded);
     if(result.state!=='returned')throw new Error('project_supplement_review_binding_changed');
     const next=join(directory,name);
     await privateDirectory(next,false);
@@ -233,14 +233,14 @@ async function requirementVersions(directory:string,source:SupplementPlanningSou
   }
   const observed=await legacyEnvironment(path,source);
   return {path,source,observed,changedEnvironment,environmentReview,previous,history,version:folders.length+1,
-    result:await readVersion(path,source,observed?.executor??verification,previous,changedEnvironment,environmentReview)};
+    result:await readVersion(path,source,observed?.executor??verification,previous,changedEnvironment,environmentReview,recorded)};
 }
-async function readPlanning(root:string,input:SupplementReviewInput,verification?:DockerConfig){
+async function readPlanning(root:string,input:SupplementReviewInput,verification?:DockerConfig,recorded=false){
   const directory=supplementPlanningDirectory(root,input),ref=join(directory,'request.json');
   if(!await exists(ref))return null;
   const request=JSON.parse((await regular(ref,1024*1024)).toString()) as SupplementPlanningSource;
   if(canonical(request.input)!==canonical(input))throw new Error('project_supplement_review_binding_changed');
-  return requirementVersions(directory,request,verification);
+  return requirementVersions(directory,request,verification,recorded);
 }
 /** Legacy attempts may have recorded an executor before the request included
  * it. Use the original candidate-local Docker launch for readback. */
@@ -310,7 +310,7 @@ function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlann
 }
 export async function supplementPlanningStatus(root:string,input:SupplementReviewInput,verification:DockerConfig,selected?:SupplementVerification,
   recheck?:SupplementEnvironmentReview){
-  const versions=await readPlanning(root,input,verification);
+  const versions=await readPlanning(root,input,verification,true);
   return versions?planningStatus(versions,selected,recheck):null;
 }
 function approvedRequirement(result:NonNullable<Awaited<ReturnType<typeof readPlanning>>>['result'],executionKind:string,shared?:SharedSupplementDecision):ReviewedSupplement|null{
@@ -335,7 +335,7 @@ export async function readPlannedSupplement(root:string,input:SupplementReviewIn
   const environment=planning.result.state==='returned'?planning.result.verification:undefined;
   return environment?.imageId?{...approved,validationEnvironment:{...environment,imageId:environment.imageId}}:null;
 }
-export async function readSharedSupplementPlanning(root:string,group:SupplementGroup,verification:DockerConfig,executionKind:string){
+export async function readSharedSupplementPlanning(root:string,group:SupplementGroup,verification:DockerConfig,executionKind:string,recorded=false){
   if(!group.anchor)return null;
   const requestId='supplement-'+group.id,path=join(supplementPlanningDirectory(root,{requestId}),'request.json');
   if(!await exists(path))return null;
@@ -344,7 +344,7 @@ export async function readSharedSupplementPlanning(root:string,group:SupplementG
      canonical(original.context.group)!==canonical(group)||
      canonical(group.members.find(member=>member.id===group.anchor)?.target)!==canonical(original.input.target))
     throw new Error('project_shared_supplement_binding_changed');
-  const versions=await requirementVersions(dirname(path),original,verification),status=planningStatus(versions);
+  const versions=await requirementVersions(dirname(path),original,verification,recorded),status=planningStatus(versions);
   const context=versions.source.context;
   const missingCandidateMembers=status.state==='awaiting_requirements'&&context?.kind==='shared'
     ?group.members.filter((_,index)=>context.material[index]?.head===null).map(member=>member.id):[];

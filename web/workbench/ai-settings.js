@@ -195,6 +195,16 @@ async function saveProjectExecution(mode){
   finally{page.saving=null;if(epoch===gh.epoch&&view==='ai-settings')render();}
 }
 
+function reviewLimitNotice(settings,mode){
+  if(mode==='inherit')return '';
+  const peer=settings.choices?.formal_peer??settings.choices?.verifier_impact;
+  const provider=settings.catalog?.find(row=>row.id===peer?.providerId);
+  if(!provider||provider.tool==='codex')return '';
+  const scope=mode==='read-only'?'只读':'工作区写入';
+  const reason=provider.tool==='agy'?'Antigravity 的终端限制无法证明全部文件操作都符合项目限制。':'当前第二席尚不能确认该限制会生效。';
+  return reason+'选择'+scope+'后，新发起的需求、共同补充和正式双审会在派发前暂停。已开始的任务保留原设置。';
+}
+
 function renderAISettings(){
   renderGithub();const page=aiPage(),root=el('div',null,'ai-settings');root.append(intro('AI 与角色设置','为 '+gh.selected.fullName+' 的不同角色选择调用程序、模型与推理强度。调用程序是本机的 Codex CLI、Claude Code CLI、Kimi Code CLI、Gemini CLI、OpenCode 等入口，负责发送问题和收取回答。'));
   const scan=el('button',page.loading?'正在读取本机工具…':'检测本机 AI','refresh');scan.type='button';scan.disabled=page.loading||!!page.saving;scan.onclick=()=>loadAISettings(true);root.append(scan);
@@ -213,6 +223,9 @@ function renderAISettings(){
   const save=el('button','保存执行设置','outline');save.type='button';save.disabled=mode.disabled;
   save.onclick=()=>saveProjectExecution(mode.value);
   execution.append(label,save,el('p','之后启动的编程工作和审核会读取此设置。所选程序无法落实手动限制时，工作台会在发送前显示原因。选择沿用原生配置时，实际权限由所选程序和运行环境决定。','small'));
+  const limit=el('p',null,'github-error');
+  const preview=()=>{limit.textContent=reviewLimitNotice(page.value,mode.value);limit.hidden=!limit.textContent;};
+  mode.onchange=preview;preview();execution.append(limit);
   root.append(execution);
   const workflow=el('button','查看编程工作流来源','outline');workflow.type='button';workflow.onclick=()=>openCodingWorkflowSource();root.append(workflow);
   const providers=page.value.catalog||[],list=el('details',null,'ai-provider-list');list.append(el('summary','本机调用程序 · '+providers.filter(p=>p.available).length+' 个可用入口 · '+providers.filter(p=>!p.available).length+' 个待处理（展开查看路径与版本）'));list.append(el('p','同一个程序的不同安装路径会分别列出；入口数量不代表模型数量。','small'));

@@ -347,6 +347,15 @@ export class RepairTools {
     await checkRepairIndex(this.workspace,this.operation,this.grant.projectFiles?this.writableChanges(current):this.grant.allowedPaths,current,this.indexView,false,!!this.grant.projectFiles);return current;
   }
   async observeEndedNativeChanges() {
+    return this.nativeSnapshot();
+  }
+  async registeredNativeTest(callId:string,beforeRegistration:()=>void){
+    await this.nativeSnapshot();
+    // Capture the current files under the existing lease. The final reader
+    // still requires an ended native process and an exact tree match.
+    return this.call({tool:'tongxu_run_tests',arguments:{},callId},beforeRegistration);
+  }
+  private async nativeSnapshot() {
     if (!this.nativeGitFiles || this.grant.profile !== 'project-v1' || this.phase !== 'write') throw new Error('native_project_write_not_owned');
     const current = await tree(this.workspace, true, true);
     this.writableChanges(current);

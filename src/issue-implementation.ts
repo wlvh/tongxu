@@ -101,6 +101,19 @@ export async function prepareIssueImplementation(config:string,request:Implement
   return {...prepared,request,kind:'tongxu-issue-implementation' as const};
 }
 
+// Only a real host-issued call can supply a registered result. Never
+// search older calls on failure. A proven test of another native tree is
+// still historical evidence, but the final files need their own test.
+async function currentValidation(operation:string,capture:string,plan:RepairPlan,current:Tree,native:boolean,
+  exercised:string[],expectedImage?:string){
+  if(!plan.project?.projectFiles||!exercised.includes('tongxu_run_tests'))return null;
+  const latest=await readLatestProjectToolValidation(operation,capture,plan);
+  if(expectedImage&&latest.imageId!==expectedImage)throw new Error('project_supplement_test_environment_changed');
+  if(treeHash(current)===treeHash(latest.tested))return latest;
+  if(!native)throw new Error('implementation_agent_did_not_test_current_tree');
+  return null;
+}
+
 /** One bounded, nonpersistent implementer turn. Uncertain or failed runs are
  * retained for inspection. Only a complete, unchanged input-only preparation
  * can continue its first dispatch; native/failed writer recovery is excluded. */
@@ -164,7 +177,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
   let projectValidationCallId:string|undefined,failedReplacement=false;
   const testGate={refresh:()=>external.refresh(),start:(effect:()=>void)=>external.check(effect),expectedImage:external.testImage};
   const gate=new RepairTools(plan.workspace,operation,grant,lease,plan.nodeExecutable,structuredClone(initial),plan.candidate.H,
-    async directory=>{const result=await testProject(plan.workspace,directory,plan.project!,testGate);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(result);},
+    async (directory,before)=>{const result=await testProject(plan.workspace,directory,plan.project!,{...testGate,start:effect=>testGate.start(()=>{before?.();return effect();})});if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(result);},
     effect=>external.check(effect),()=>external.refresh(),plan.project.materialView?{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]}:undefined,editProfile,initial,Boolean(native));
   try{
     const nativeDirectory=firstSend?.reference.nativeDirectory??join(operation,'implementer');
@@ -185,7 +198,8 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
         timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),beforeTurn,beforeSendSync:beforeSend,
         dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
     }else{
-      const codex=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(retained?{resumeInterruptedFrom:retained.capture}:{}),...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})}} :
+      const codex=await BoundedCodexSession.start({...selectedProviderOptions(selectedAI,'codex',plan.codexExecutable),directory:nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:prompt.system,inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:native?'Issue implementation in its assigned project checkout':'Explicit Issue implementation; one new bounded implementer context; no finding or native resume',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',...(native ? {toolResponseGate:effect=>external.check(effect),nativeProject:{workspace:plan.workspace,
+          ...(native!=='read-only'&&grant.projectFiles?{registeredTest:gate.registeredNativeTest.bind(gate)}:{}),checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(retained?{resumeInterruptedFrom:retained.capture}:{}),...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})}} :
         {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:beforeSend,dispatchGate});
       session=codex;
       if(native)external.nativeCommandSession?.(codex,async(sha256,decision)=>{
@@ -205,7 +219,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
           'Continue and verify the retained implementation in the assigned checkout. The host handles later GitHub actions separately.':
           'Implement and test the adopted Issue in the assigned checkout. The host handles any later GitHub operation through its own authorization.'},
       project: {workspace:plan.workspace, sourceCandidate:plan.project.sourceCandidate, candidateH:plan.candidate.H, protectedPaths:plan.project.protectedPaths},
-      validation: {definition:external.validationDefinition??null, purpose:'The host independently checks the registered definition against the resulting Git tree.'},
+      validation: {definition:external.validationDefinition??null, purpose:'Use normal project commands as needed. If tongxu_run_tests is offered, it runs the registered definition on the current files. The host verifies that result against the final tree or runs the missing test.'},
       ...(retained?{retainedImplementation:{changed:retained.changed,treeSha256:retained.treeSha256,originalOutcome:'interrupted'}}:{}),
       ...(request.continuation?{continuationEvidence:request.continuation,
         evidenceUse:'Original reports describe prior work. The adopted scope and its reviewed amendment define the current requirement.'}:{}),
@@ -223,10 +237,8 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
       candidate:plan.candidate,treeSha256:treeHash(current),changed,sessionId,inputManifestSha256,
       captureSha256:hash(await regular(join(nativeDirectory,'stdout.ndjson'),16*1024*1024))
     });
-    const validation=grant.projectFiles&&exercised.includes('tongxu_run_tests')?await readLatestProjectToolValidation(operation,nativeDirectory,plan):null;
+    const validation=await currentValidation(operation,nativeDirectory,plan,current,!!native,exercised,external.testImage);
     if(validation){
-      if(external.testImage&&validation.imageId!==external.testImage)throw new Error('project_supplement_test_environment_changed');
-      if(treeHash(current)!==treeHash(validation.tested))throw new Error('implementation_agent_did_not_test_current_tree');
       projectValidationCallId=validation.callId;
       if(report.decision!=='needs_owner'&&!validation.result.passed)throw new Error('implementation_registered_tests_failed');
     }
@@ -234,7 +246,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
       if(changed.length)throw new Error('implementation_report_change_mismatch');
       const status:'no_change'|'owner_decision_required'=report.decision==='no_change'?'no_change':'owner_decision_required';
       const amendment=request.continuation?.amendment;
-      const test=amendment&&status==='no_change'&&native
+      const test=amendment&&status==='no_change'&&native&&!validation
         ?await testProject(plan.workspace,join(operation,'attempt-1','post-repair-1'),plan.project,testGate)
         :validation?.result;
       if(native&&test&&(!test.passed||!test.executionHealthy))throw new Error('implementation_registered_tests_failed');
@@ -248,7 +260,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     const writes=grant.projectFiles?['tongxu_replace_file','tongxu_create_file','tongxu_delete_file','tongxu_rename_file']:['tongxu_replace_file'];
     if(!changed.length||!native&&(!['tongxu_read_file','tongxu_run_tests'].every(name=>exercised.includes(name))||!writes.some(name=>exercised.includes(name))))throw new Error('implementation_actual_change_and_tests_required');
     let tests;
-    if(grant.projectFiles&&!native){
+    if(grant.projectFiles&&(!native||validation)){
       if(!validation)throw new Error('implementation_actual_change_and_tests_required');
       tests=validation.result;
     }else tests=await testProject(plan.workspace,join(operation,'attempt-1','post-repair-1'),plan.project,testGate);
@@ -309,7 +321,7 @@ export function validationCorrectionInput(proof:ValidationFailureProof,request:I
   originalEvidence:{report:proof.record.report,failedTests:proof.record.tests,retainedPaths:proof.record.changed,retainedTreeSha256:proof.record.treeSha256},
   ...(request.continuation?{continuationEvidence:request.continuation,
     evidenceUse:'Original reports describe prior work. The adopted scope and its reviewed amendment define the current requirement.'}:{}),
-  validation:{definition,purpose:'Correct the retained implementation. The host independently tests the resulting Git tree against the registered definition.'},
+  validation:{definition,purpose:'Correct the retained implementation. When available, tongxu_run_tests checks the current files against the registered definition. The host verifies the final tree and supplies any missing test.'},
   result:{candidateH:proof.plan.candidate.H,purpose:'Report the actual change and commands run. Commit and publication are separate host actions.'}
  });
  if(request.workspaceRequest.projectFiles)return canonical({
@@ -335,7 +347,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   const choice=implementationChoice(request,plan,proof.manifest),{accountRoute,codexApiAccount}=await implementationBillingRoute(plan,request,choice);
   const editProfile=implementationEditProfile(request,plan,proof.manifest);
   const refresh=async()=>{await external.refresh();await verifyValidationFiles(record);if(await exists(join(operation,'revoked.json')))throw new Error('repair_revoked');};
-  const writerGate=(lease:Awaited<ReturnType<typeof acquireWorkspace>>)=>new RepairTools(plan.workspace,directory,grant,lease,plan.nodeExecutable,structuredClone(proof.current),plan.candidate.H,async d=>{const t=await testProject(plan.workspace,d,plan.project!,{refresh,start:effect=>external.check(effect),expectedImage:external.testImage});if(!t.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(t);},effect=>external.check(effect),refresh,projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]},editProfile,proof.initial,Boolean(native));
+  const writerGate=(lease:Awaited<ReturnType<typeof acquireWorkspace>>)=>new RepairTools(plan.workspace,directory,grant,lease,plan.nodeExecutable,structuredClone(proof.current),plan.candidate.H,async (d,before)=>{const t=await testProject(plan.workspace,d,plan.project!,{refresh,start:effect=>external.check(()=>{before?.();return effect();}),expectedImage:external.testImage});if(!t.executionHealthy)throw new Error('project_test_environment_or_capture_failed');return projectModelTestResult(t);},effect=>external.check(effect),refresh,projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project!.materialPaths,...plan.project!.protectedPaths]},editProfile,proof.initial,Boolean(native));
   const openWriter=async()=>{
    await admit?.();
    const lease=await acquireWorkspace(plan.workspace,operation,false,grant);
@@ -367,7 +379,9 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
       beforeTurn,beforeSendSync:()=>external.check(),
       dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
   }else session=await BoundedCodexSession.start({...selectedProviderOptions(choice,'codex',plan.codexExecutable),directory:reference.nativeDirectory,operation,candidate:plan.candidate,role:'implementer',system:proof.manifest.prompt.system,inputManifestSha256:proof.manifest.inputManifestSha256,scopeSource:plan.scopeSource,arrangementSource:'Explicit correction of the retained Issue implementation',disabledMcpServers:plan.disabledMcpServers,allowedInstructionSources:plan.allowedInstructionSources,timeoutMs:plan.timeoutMs,executionKind:plan.executionKind??'native_capture',
-   ...(native?{nativeProject:{workspace:plan.workspace,checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,
+   ...(native?{toolResponseGate:effect=>external.check(effect),nativeProject:{workspace:plan.workspace,
+     ...(native!=='read-only'&&projectFiles?{registeredTest:async(id:string,before:()=>void)=>(await getWriter()).gate.registeredNativeTest(id,before)}:{}),
+     checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,
      ...(resumeCompletedFrom?{resumeCompletedFrom}:{}),...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})}}:{
      projectRepair:true,...(projectFiles?{projectFiles:true,projectFileToolsVersion}:{}),editProfile,
      gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)}}),
@@ -381,9 +395,8 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   if(native&&!ownedProcessGroupEnded(JSON.parse((await regular(join(reference.nativeDirectory,'process.json'))).toString()).pid))
     throw new Error('implementation_native_process_group_active_or_unknown');
   const current=native?await gate.observeEndedNativeChanges():await gate.check(),changed=gate.writableChanges(current);
-  const latest=projectFiles&&!native?await readLatestProjectToolValidation(directory,reference.nativeDirectory,plan):null;
-  if(latest&&external.testImage&&latest.imageId!==external.testImage)throw new Error('project_supplement_test_environment_changed');
-  if(latest&&treeHash(latest.tested)!==treeHash(current))throw new Error('implementation_agent_did_not_test_current_tree');
+  const latest=await currentValidation(directory,reference.nativeDirectory,plan,current,!!native,exercised,external.testImage);
+  if(projectFiles&&!native&&!latest)throw new Error('implementation_actual_change_and_tests_required');
   const testsDirectory=latest?.directory??join(directory,'post-repair');
   const tests=latest?.result??await testProject(plan.workspace,testsDirectory,plan.project!,{refresh,start:effect=>external.check(effect),expectedImage:external.testImage});
   if(!tests.executionHealthy)throw new Error('project_test_environment_or_capture_failed');

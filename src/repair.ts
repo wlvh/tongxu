@@ -21,7 +21,7 @@ export type RepairConfig = {
   disabledMcpServers: string[]; allowedInstructionSources: Array<{ path: string; sha256: string }>;
   prompts: { fact: string; impact: string; reviewer: string };
   billing: { mode: 'existing_subscription_only' | 'selected_native_account'; evidence: string; evidenceSha256: string; observedAt: string; usageCreditsEnabled: false };
-  scopeSource: string; timeoutMs: number; executionKind?: 'native_capture' | 'fixture';
+  scopeSource: string; timeoutMs: number; reviewIdleTimeoutMs?:number; executionKind?: 'native_capture' | 'fixture';
 };
 export type RepairPlan = RepairConfig & {
   schemaVersion: 1; kind: 'tongxu-controlled-repair'; workspace: string; candidate: Candidate;

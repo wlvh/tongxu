@@ -138,7 +138,7 @@ async function readValidationSetup(directory:string,input:WorkIntegrationPreview
 }
 
 type ValidationSetup=Awaited<ReturnType<typeof readValidationSetup>>;
-async function readValidationTests(verification:string,{plan,binding,sealed}:ValidationSetup,startingFirstAttempt=false,expectedImage?:string){
+async function readValidationTests(verification:string,{plan,binding,sealed}:ValidationSetup,startingFirstAttempt=false,expectedImage?:string,readOnly=false){
   const files=new Set(await readdir(verification)),attempts=new Set<string>();
   for(const name of files){
     if(!/^tests(?:-|$)/.test(name))continue;
@@ -166,7 +166,7 @@ async function readValidationTests(verification:string,{plan,binding,sealed}:Val
     await privateDirectory(directory,false);
     if(await exists(join(directory,'result.json'))){
       if(!last)throw testsUnknown();
-      const original=await readFailedValidationTests(directory,plan,false);
+      const original=await readFailedValidationTests(directory,plan,false,undefined,readOnly&&hasReceipt?'recorded':'execution');
       const {H,T,input,planSha256,sourceTreeSha256}=binding;
       const captures=(await readdir(directory)).filter(path=>path.startsWith('tool-')).sort();
       const expected=Array.from({length:original.result.tools.length},(_,i)=>'tool-'+i).sort();
@@ -206,7 +206,7 @@ export async function readWorkIntegrationValidation(directory:string,input:WorkI
     const attempt=await validationAttempt(verification,candidateStep(directory,input,preview.tree));
     if(attempt.notStarted)return {state:'not_started' as const,B:input.B,reason:attempt.notStarted.reason};
     const setup=await readValidationSetup(directory,input,preview.tree,attempt.path);
-    const tests=await readValidationTests(verification,setup,false,expectedImage);
+    const tests=await readValidationTests(verification,setup,false,expectedImage,true);
     if(tests.kind==='unstarted')return {state:'not_started' as const,B:input.B,reason:tests.reason};
     if(tests.hasReceipt&&tests.result.state==='tested')onTested?.(setup.plan.project);
     return tests.hasReceipt?tests.result:{...tests.result,state:'receipt_pending' as const,outcome:tests.result.state};

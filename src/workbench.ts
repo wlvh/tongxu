@@ -3,7 +3,7 @@ import type {CompositionReviewAction} from './composition-review-controls.js';
 import {sameFormalPR,type FormalDeliveryContext,type FormalPRIdentity} from './formal-delivery-context.js';
 import {assertOrdinaryFormalWork,ordinaryFormalWork,storedDeliveryWork} from './formal-delivery-work.js';
 import {FormalReviewControls,type FormalSourceReader,type FormalWorkbenchProject,type ResolveFormalWork} from './formal-review-controls.js';
-import {SharedTestConfirmationRequired,IssueImplementationControls} from './issue-implementation-controls.js';
+import {SharedTestConfirmationRequired,IssueImplementationControls,withSupplementDisplay,readSupplementIssue} from './issue-implementation-controls.js';
 import {ProjectChat,repairPredecessorMatches,type ProjectChatScope,type SupplementGroup,type SupplementTarget,type SupplementTargets} from './project-chat.js';
 import {ProjectWork} from './project-work.js';
 import {sameSupplementEnvironment,withSupplementContext,type SupplementEnvironmentReview,type SupplementVerification} from './project-supplement-planning.js';
@@ -403,11 +403,17 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   };
   const implementations=new Map<string,Promise<IssueImplementationControls>>();
   const withProjectAI=<T>(scope:ProjectChatScope,fn:()=>T)=>ai?withAIPreferences(ai.snapshot(scope),fn):fn();
+  const projectIssue=async(scope:ProjectChatScope,number:number)=>{
+    const url=new URL('http://127.0.0.1/api/github/repositories/'+scope.repository.id+'/issues/'+number+'?account='+scope.account.id);
+    const result=await readSupplementIssue(url.href,()=>github!.read(url) as Promise<Row>);
+    github!.assertSelection(scope);
+    return result;
+  };
   const loadImplementation=async(scope:NonNullable<Awaited<ReturnType<GitHubProjects['confirmSelection']>>>)=>{
     if((!p.issueImplementation&&!p.projectWork)||!github)throw new Error('implementation_not_configured');
     const key=scope.account.id+':'+scope.repository.id;let selected=implementations.get(key);
     if(!selected){const ref=p.issueImplementation??await(await openProjectWork()).emptyCatalog();selected=IssueImplementationControls.load(ref.path,ref.sha256,scope.repository.fullName,async number=>{
-      const url=new URL('http://127.0.0.1/api/github/repositories/'+scope.repository.id+'/issues/'+number+'?account='+scope.account.id),result=await github.read(url) as Row;return result.item;
+      return (await projectIssue(scope,number)).item;
     },()=>verifyProject(scope),async():Promise<WorkbenchPlan['sources']>=>(await projectPlan(scope)).readOnlySources).then(controls=>{controls.onFinished(async target=>{
       if(closing)return;
       if(p.projectWork)await(await openProjectWork()).onFinished(scope,target);
@@ -440,7 +446,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
   const openProjectWork=():Promise<ProjectWork>=>{
     if(!p.projectWork||!github)throw new Error('project_work_not_configured');
     return projectWork??=ProjectWork.open(p.projectWork,async(scope,number)=>{
-      const result=await github.read(new URL('http://127.0.0.1/api/github/repositories/'+scope.repository.id+'/issues/'+number+'?account='+scope.account.id)) as Row;
+      const result=await projectIssue(scope,number);
       return {...result.item,defaultHead:result.repository.defaultHead,defaultBranch:result.repository.defaultBranch};
     },verifyProject,openImplementation,scope=>ai?.workflowRevision(scope),(scope,input)=>{
       github.assertSelection(scope);
@@ -505,8 +511,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
     return work.approvedSupplement(group,input,executionKind,verification,async()=>
       (await openImplementation(scope,input.target.source)).supplementMemberVerification(input.target),freezeEnvironment);
   };
-  const sharedDeliveryView=async(scope:ProjectChatScope,receipt:string,H?:string,workId?:string)=>{
-    const value=await (await openProjectWork()).sharedDelivery(scope,receipt,H,workId);
+  const sharedDeliveryView=async(scope:ProjectChatScope,value:Awaited<ReturnType<ProjectWork['sharedDelivery']>>)=>{
     if(!value)return null;
     const {binding,issue,workflowRevision,validation,explanation}=value;
     let formalWork=null;
@@ -517,6 +522,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(matched?.candidate.B===binding.source.B&&matched.candidate.target===binding.source.target)
         formalWork={...matched,projectWorkId:binding.workId,workflowRevision};
     }
+    value.check();
     return {workId:binding.workId,H:binding.H,B:binding.source.B,target:binding.source.target,T:validation.T,
       criteria:binding.criteria,formalWork,explanation};
   };
@@ -759,7 +765,14 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           return work.reviewSupplement(scope,withSupplementContext(base,{kind:'shared',group,material}),check,checkEnvironments,revise,undefined,related);
         },
         async state(scope,group,receipts){
-          const work=await openProjectWork(),planning=await work.sharedSupplementPlanning(group),decision=planning?.decision;
+          const work=await openProjectWork();
+          // A registered delivery already verifies its members, decision,
+          // tests and current binding. Share that proof only in this GET.
+          const registered=receipts.length===group.members.length&&receipts.every(row=>row.original.successful)
+            ?await work.sharedDelivery(scope,group.id,undefined,undefined,true).catch(()=>null):null;
+          if(registered&&canonical(registered.binding.shared?.group)!==canonical(group))
+            throw new Error('project_shared_supplement_binding_changed');
+          const planning=registered?.reviewed??await work.sharedSupplementPlanning(group),decision=planning?.decision;
           const historical=planning?.historicalDecision;
           const history=historical?{historicalDecision:{requirement:historical.requirement,acceptance:historical.acceptance,
             sha256:historical.inputSha256,reviewRun:historical.reviewRun}}:{};
@@ -777,8 +790,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
              (planning.environmentReview?.members.find(member=>member.id===row.id)?.retained?.decisionSha256??decision.inputSha256)))
             return value;
           try{
-            const members=await work.sharedMembers(scope,decision),validation=await work.sharedSupplementCombination(scope,decision,members);
-            const delivery=validation?.state==='tested'?await sharedDeliveryView(scope,group.id,validation.H).catch(()=>null):null;
+            const members=registered?.covered??await work.sharedMembers(scope,decision);
+            const validation=registered?.validation??await work.sharedSupplementCombination(scope,decision,members);
+            const delivery=registered?await sharedDeliveryView(scope,registered):null;
             const interruptedPreparation=validation?.state==='pending_or_unknown'?await work.sharedPreparationFingerprint(scope,decision,members):undefined;
             return {...value,members:group.members.map((member,index)=>({...member,H:members[index]!.H})),validation,delivery,
               ...(interruptedPreparation?{interruptedPreparation}:{}),
@@ -925,11 +939,11 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const reviews=result.resultStatus.current?await formalWork().catch(()=>({work:null,combined:null,linkedPRs:[],problem:'project_work_formal_source_unavailable'})):null;
             const originalShared=p.projectSecretary&&result.draft.source?
               await openProjectChat().then(chat=>chat.sharedWorkReceipts(selection,result.draft.source!,result.draft.requestId)).catch(()=>[]):[];
-            const sharedRequests=await Promise.all(originalShared.map(async receipt=>{
+            const sharedRequests=await withSupplementDisplay(()=>Promise.all(originalShared.map(async receipt=>{
               if(receipt.cancelled)return receipt;
-              const delivery=await sharedDeliveryView(selection,receipt.requestId,undefined,result.draft.id).catch(()=>null);
+              const delivery=await work.sharedDelivery(selection,receipt.requestId,undefined,result.draft.id,true).then(value=>sharedDeliveryView(selection,value)).catch(()=>null);
               return delivery?{...receipt,delivery}:receipt;
-            }));
+            })));
             const workBinding={projectWorkId:result.draft.id,workflowRevision:result.draft.preparation?.workflowPrompt?.revision};
             json(res,200,{...result,...(sharedRequests.length?{sharedRequests}:{}),formalWork:reviews?.work?{...reviews.work,...workBinding}:null,
               ...(reviews?{formalWorkProblem:reviews.problem,linkedPRs:reviews.linkedPRs}:{}),
@@ -1051,7 +1065,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         const chat=await openProjectChat(),conversation=/^\/api\/project-secretary\/conversations\/([0-9a-f-]{36})$/.exec(url.pathname);
         if(req.method==='GET'){
           if(url.pathname==='/api/project-secretary'){const settings=ai?.state(selection),choice=settings?.choices.secretary,provider=settings?.catalog.find(p=>p.id===choice?.providerId);json(res,200,{...await chat.list(selection),...(p.projectWork?{projectWorks:(await(await openProjectWork()).state(selection)).works}:{}),timeoutMs:p.projectSecretary.timeoutMs,aiDefault:ai?.defaultSecretary()??{tool:'codex',path:p.projectSecretary.codexExecutable,source:'project_secretary_startup',observed:null,observedAt:null},aiChoice:choice?{tool:provider?.tool??null,model:choice.model,resolvedModel:provider?.models.find(m=>m.id===choice.model)?.resolvedId??null,effort:choice.effort,configured:true}:null});}
-          else if(conversation)json(res,200,await chat.conversation(selection,conversation[1]!));else json(res,404,{error:'route_not_found'});return;
+          else if(conversation)json(res,200,await withSupplementDisplay(()=>chat.conversation(selection,conversation[1]!)));else json(res,404,{error:'route_not_found'});return;
         }
         if(req.method!=='POST'||!['/api/project-secretary/ask','/api/project-secretary/continue-question','/api/project-secretary/stop','/api/project-secretary/supplement','/api/project-secretary/associate-supplement','/api/project-secretary/cancel-supplement','/api/project-secretary/review-supplement','/api/project-secretary/review-shared-supplement','/api/project-secretary/verify-shared-supplement','/api/project-secretary/continue-supplements','/api/project-secretary/continue-work','/api/project-secretary/cancel-work','/api/project-secretary/stop-work'].includes(url.pathname)){json(res,405,{error:'project_chat_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}

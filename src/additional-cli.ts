@@ -1,3 +1,4 @@
+import {reviewProgress} from './formal-review-wait.js';
 /** Native ACP sessions for assigned project checkouts and compatibility
  * profiles for previously registered material-only sessions. */
 import {execFile} from 'node:child_process';
@@ -291,7 +292,7 @@ export class ExtraCliSession{
     const choice=this.choice??this.nativeDefault;
     if(choice)this.checkChoice(choice);
   }
-  async prompt(input:string,timeoutMs:number,beforeSendSync?:(growth:Record<string,number>)=>void,beforeDispatch?:()=>Promise<void>,dispatchGate?:<T>(effect:()=>T)=>T,checkRunning?:()=>void){
+  async prompt(input:string,timeoutMs:number,beforeSendSync?:(growth:Record<string,number>)=>void,beforeDispatch?:()=>Promise<void>,dispatchGate?:<T>(effect:()=>T)=>T,checkRunning?:()=>void,reviewIdleTimeoutMs?:number){
     for(const [p,sha]of Object.entries(this.profile.files))if(hash(await read(join(this.directory,p)))!==sha)throw Error('external_cli_profile_changed');
     await this.verifyProfile();await beforeDispatch?.();
     if(this.tool==='opencode'&&this.nativeWorkspace&&!this.fixture){
@@ -308,11 +309,12 @@ export class ExtraCliSession{
     let result;
     this.agyPromptActive=this.tool==='agy';
     try{
-      if(checkRunning){
+      if(checkRunning||reviewIdleTimeoutMs){
+        const checkProgress=reviewIdleTimeoutMs?reviewProgress(this.rpc.events,{sessionId:this.session.sessionId},reviewIdleTimeoutMs):undefined;
         let timer:NodeJS.Timeout|undefined,started=false;
         const stopped=new Promise<never>((_resolve,reject)=>{timer=setInterval(()=>{
           if(!started)return;
-          try{this.removeEndedAgyPermissions();checkRunning();}catch(error){reject(error);}
+          try{this.removeEndedAgyPermissions();checkRunning?.();checkProgress?.(this.agyPermissions.size>0);}catch(error){reject(error);}
         },250);});
         const gate=<T>(effect:()=>T)=>{const start=()=>{const value=effect();started=true;return value;};return dispatchGate?dispatchGate(start):start();};
         try{result=await Promise.race([stopped,send(gate)]);}finally{clearInterval(timer);}

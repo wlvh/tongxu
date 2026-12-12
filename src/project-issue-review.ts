@@ -1,8 +1,9 @@
+import {readReviewHistory,reviewGroupEnded} from './review-process-history.js';
 import {dirname,join} from 'node:path';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
-import {regular,exists,git,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout} from './repair-workspace.js';
+import {regular,exists,git,gitReadOnly,prepareNativeProjectCheckout} from './repair-workspace.js';
 import {readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {BoundedCodexSession,nativeProjectInput,projectIssueDraftSchema,readCodexCyberRefusal,readRepairSession,verifyInterruptedIssueReview,type InterruptedImplementationCapture} from './repair-native.js';
 import {acpOptions,checkAcpSessionEvents,ExtraCliSession,extraProfileFiles,googleAntigravityModel,parseAcpPrompt,personalAntigravityTier,readAgyRefusalText,retainKimiDataConfig} from './additional-cli.js';
@@ -116,7 +117,7 @@ const read=async(directory:string,name:string)=>regular(join(directory,name),16*
 async function requireClosedNativeReview(directory:string,request:{material:ReviewMaterial;nativeReview?:NativeReview},seat:CheckoutSeat){
   const workspace=await requireNativeReviewCheckout(directory,request,seat);
   const process=JSON.parse((await read(join(directory,seat),'process.json')).toString());
-  if(!ownedProcessGroupEnded(process.pid))throw new Error('project_issue_review_native_process_unresolved');
+  if(!reviewGroupEnded(process.pid))throw new Error('project_issue_review_native_process_unresolved');
   return workspace;
 }
 
@@ -242,7 +243,7 @@ async function peerCapture(directory:string,request:ReviewRequest,minimumTurns=2
   if(request.nativeReview){
     const checkoutRoot=resumeSession===undefined?dirname(directory):dirname(dirname(directory));
     const workspace=await requireNativeReviewCheckout(checkoutRoot,request,'minimality');
-    if(!ownedProcessGroupEnded(JSON.parse((await read(directory,'process.json')).toString()).pid))
+    if(!reviewGroupEnded(JSON.parse((await read(directory,'process.json')).toString()).pid))
       throw new Error('project_issue_review_native_process_unresolved');
     const profile=JSON.parse((await read(directory,'profile.json')).toString());
     const native=JSON.parse((await read(directory,'native-project.json')).toString());
@@ -453,7 +454,7 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
     const wire=rows(await read(join(directory,'correctness'),'stdin.ndjson')),starts=wire.filter(m=>m.method===(resume?'thread/resume':'thread/start')),turns=wire.filter(m=>m.method==='turn/start');
     const pages=material.integration?.reviewPages,maxTurns=pages?formalMaterialPageTurns+2:2;
     const nativeWorkspace=request.nativeReview?await requireNativeReviewCheckout(resume?.root??directory,request,'correctness'):null;
-    if(nativeWorkspace&&!ownedProcessGroupEnded(JSON.parse((await read(join(directory,'correctness'),'process.json')).toString()).pid))
+    if(nativeWorkspace&&!reviewGroupEnded(JSON.parse((await read(join(directory,'correctness'),'process.json')).toString()).pid))
       throw new Error('project_issue_review_native_process_unresolved');
     const correctStart=nativeWorkspace?starts[0]?.params.cwd===nativeWorkspace&&starts[0]?.params.baseInstructions===undefined&&
       gpt.binding.workspace===nativeWorkspace:starts[0]?.params.baseInstructions===request.correctness.system;
@@ -542,7 +543,7 @@ async function originalReviewWriterConflict(directory:string){
     !sent.some(row=>row.method==='thread/start'||row.method?.startsWith('turn/'))&&
     !terminal?.method&&terminal?.id===resume.id&&terminal.error?.code===-32600&&
     terminal.error.message==='thread '+threadId+' already has an active writer'&&
-    process.status==='spawn_attempted'&&ownedProcessGroupEnded(process.pid)&&exit.code===0&&exit.signal===null;
+    process.status==='spawn_attempted'&&reviewGroupEnded(process.pid)&&exit.code===0&&exit.signal===null;
 }
 
 async function endedInlineAgyReview(original:NonNullable<Awaited<ReturnType<typeof reviewAttempt>>>,request:ReviewRequest){
@@ -765,7 +766,7 @@ async function endedMalformedPeerInitial(request:ReviewRequest,original:EndedDec
     const binding=JSON.parse((await read(join(original.root,'correctness'),'binding.json')).toString());
     const diagnostic=JSON.parse((await read(directory,'review-diagnostic.json')).toString());
     if(canonical(diagnostic)!==canonical({requestSha256:hash(bytes),reason:'project_issue_review_capture_unknown'})||
-       process.status!=='spawn_attempted'||!ownedProcessGroupEnded(process.pid)||exit.code!==0||exit.signal!==null||
+       process.status!=='spawn_attempted'||!reviewGroupEnded(process.pid)||exit.code!==0||exit.signal!==null||
        sent.some(row=>row.method==='turn/start'||row.method==='thread/start')||
        sent.filter(row=>row.method==='thread/resume').length!==1||preexisting?.params?.threadId!==binding.threadId||
        binding.sessionId!==original.correctnessSession)return null;
@@ -823,7 +824,7 @@ async function verifyInterruptedPeerReadback(request:ReviewRequest,
   const processEnded=ended.code===0&&ended.signal===null||ended.code===null&&['SIGTERM','SIGKILL'].includes(ended.signal);
   if(canonical(sent)!==canonical(requestFrames)||started.cwd!==workspace||started.command!==initial.command||
      canonical(started.args)!==canonical(initial.args)||canonical(started.executableSelection)!==canonical(initial.executableSelection)||
-     !ownedProcessGroupEnded(JSON.parse(processMeta!.toString()).pid)||!processEnded||
+     !reviewGroupEnded(JSON.parse(processMeta!.toString()).pid)||!processEnded||
      received.length!==updates.length+responses.length||responses.length!==3||
      responses.some((row,index)=>row.id!==index+1||row.error)||responses[0].result?.agentInfo?.name!=='Antigravity ACP Server'||
      responses[1].result?.sessionId!==original.peerSession||canonical(responses[2].result)!=='{}'||
@@ -854,7 +855,7 @@ async function endedUnsupportedReviewRead(request:ReviewRequest,original:EndedDe
     await checkCapture(correctness);
     for(const seat of [peer,correctness]){
       const process=JSON.parse((await read(seat,'process.json')).toString()),exit=JSON.parse((await read(seat,'exit.json')).toString());
-      if(process.status!=='spawn_attempted'||!ownedProcessGroupEnded(process.pid)||exit.code!==0||exit.signal!==null)return null;
+      if(process.status!=='spawn_attempted'||!reviewGroupEnded(process.pid)||exit.code!==0||exit.signal!==null)return null;
     }
     const primary=rows(await read(correctness,'stdin.ndjson'));
     if(primary.some(row=>row.method==='turn/start'||row.method==='thread/start')||primary.filter(row=>row.method==='thread/resume').length!==1)return null;
@@ -985,7 +986,7 @@ async function verifyInterruptedExchangeReadback(request:ReviewRequest,
   const replies=received.filter(row=>!row.method),updates=received.filter(row=>row.method==='session/update');
   if(canonical(sent)!==canonical(methods.map(([method,params],index)=>({jsonrpc:'2.0',id:index+1,method,params})))||
      started.cwd!==workspace||started.command!==launch.command||canonical(started.executableSelection)!==canonical(launch.executableSelection)||
-     canonical(started.args)!==canonical(launch.args)||!ownedProcessGroupEnded(JSON.parse(processMeta!.toString()).pid)||
+     canonical(started.args)!==canonical(launch.args)||!reviewGroupEnded(JSON.parse(processMeta!.toString()).pid)||
      !(ended.code===0&&ended.signal===null||ended.code===null&&['SIGTERM','SIGKILL'].includes(ended.signal))||
      received.length!==updates.length+replies.length||replies.length!==3||replies.some((row,index)=>row.id!==index+1||row.error)||
      replies[0].result?.agentInfo?.name!=='Antigravity ACP Server'||!replies[0].result?.agentCapabilities?.loadSession||
@@ -1085,7 +1086,7 @@ async function proveUnsentReviewerPreflight(directory:string,request:ReviewReque
     if(last?.method!=='account/rateLimits/read'||canonical(last.params)!=='{}'||sent.some(row=>row.method==='thread/resume')||
        terminal?.method||terminal?.id!==last.id||terminal.error?.code!==-32603||
        terminal.error?.message!=='failed to fetch codex rate limits: error sending request for url (https://chatgpt.com/backend-api/wham/usage)'||
-       process.status!=='spawn_attempted'||!ownedProcessGroupEnded(process.pid)||exit.code!==0||exit.signal!==null||launch.cwd!==workspace)
+       process.status!=='spawn_attempted'||!reviewGroupEnded(process.pid)||exit.code!==0||exit.signal!==null||launch.cwd!==workspace)
       throw new Error('project_issue_review_original_unknown');
   }
   const assertCurrent=()=>{attempt.assertHistory();assertReviewCaptureFiles(directory,files);};
@@ -1186,6 +1187,13 @@ async function readIssueReviewRefusal(original:NonNullable<Awaited<ReturnType<ty
     return {company:'Google' as const,model:request.peer.model,message:refusal.message,inputSha256:refusal.inputSha256};
   }catch{return null;}
 }
+// This entry cannot bind an approval. A nonterminal result must go through
+// the normal live checks before the caller may offer any recovery action.
+export async function readRecordedRequirementReview(directory:string,material:ReviewMaterial){
+  const result=await readReviewHistory(()=>readProjectIssueReview(directory,material));
+  return result?.state==='returned'?result:readProjectIssueReview(directory,material);
+}
+
 export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind'],includeReworkFindings=false):Promise<ProjectIssueReviewRead>{
   try{
     const original=await reviewAttempt(directory);

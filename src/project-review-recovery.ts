@@ -1,3 +1,4 @@
+import {readingReviewHistory} from './review-process-history.js';
 import {lstatSync,readFileSync,readdirSync,realpathSync,writeFileSync} from 'node:fs';
 import {readdir} from 'node:fs/promises';
 import {dirname,join,relative} from 'node:path';
@@ -25,6 +26,7 @@ export function registerReviewController(directory:string,requestSha256:string){
 }
 
 function childrenEnded(pid:number){
+  if(readingReviewHistory())return Number.isSafeInteger(pid)&&pid>=2;
   if(processState(pid)!=='ended')return false;
   try{process.kill(-pid,0);return false;}
   catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}

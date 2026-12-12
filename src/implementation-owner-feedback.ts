@@ -78,6 +78,7 @@ async function verifySupplementRecovery(state:Row){
  * native capture. Its SQLite result remains authoritative; no new model runs. */
 export async function readImplementationResult(state:Row,inspectTestImage?:(imageId:string,capture:{directory:string;plan:{project:ProjectContract};tests:ReturnType<typeof projectModelTestResult>})=>void){
  if(!state.result)throw new Error('implementation_original_report_not_available');
+ const use=state.phase==='returned'?'recorded':'execution';
  const validationCallId=state.result.projectValidationCallId;
  const covered=state.result.coveringCandidate!==undefined;
  if(covered&&(!validationCallId&&!state.plan.request.nativeExecution||state.result.status!=='no_change'||state.result.H1!==null||
@@ -117,8 +118,8 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
    try{
     const postRepair=recovery?join(root,'supplement-recovery','post-repair'):state.result.validationCorrection?join(root,'validation-correction','post-repair'):join(root,'attempt-1','post-repair-1');
     const validation=validationCallId===undefined
-     ? await readFailedValidationTests(postRepair,plan,false)
-     : await readLatestProjectToolValidation(state.result.validationCorrection?join(root,'validation-correction'):root,native,plan);
+     ? await readFailedValidationTests(postRepair,plan,false,undefined,use)
+     : await readLatestProjectToolValidation(state.result.validationCorrection?join(root,'validation-correction'):root,native,plan,undefined,undefined,use);
     if(covered&&(plan.candidate.H!==state.H0||!validation.result.tools.some((tool:Row)=>tool.id==='supplement-'+manifest.request.continuation.amendment.inputSha256.slice(0,20)&&tool.exitCode===0)||
        canonical(await bindProjectTestToCandidate(plan.workspace,plan.candidate,validation.result))!==canonical(state.result.testCandidateBinding)))throw new Error('implementation_validation_capture_changed');
     if(validationCallId!==undefined&&(!('callId' in validation)||validation.callId!==validationCallId)||
@@ -135,7 +136,7 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   if(project.expectedImage){
    const plan=JSON.parse((await regular(state.plan.path)).toString()),root=state.plan.operationRoot;
    const directory=state.result.validationCorrection?join(root,'validation-correction','post-repair'):join(root,'attempt-1','post-repair-1');
-   const observed=await readFailedValidationTests(directory,plan,false);
+   const observed=await readFailedValidationTests(directory,plan,false,undefined,use);
    if(plan.project.expectedImage!==project.expectedImage||observed.imageId!==project.expectedImage||!observed.result.passed||
       canonical(observed.result)!==canonical(state.result.tests)||hash(canonical(observed.result))!==state.result.testCandidateBinding?.testResultCanonicalSha256)
     throw new Error('implementation_validation_capture_changed');
@@ -143,8 +144,11 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
   }
  }
  if(state.result.status==='failed'){
-  const p=JSON.parse((await regular(state.plan.path)).toString()),directory=state.result.testsDirectory,t=await readFailedValidationTests(directory,p);
-  if(canonical(t.result)!==canonical(state.result.tests)||state.result.H1!==null)throw new Error('implementation_validation_capture_changed');
+  const p=JSON.parse((await regular(state.plan.path)).toString()),directory=state.result.testsDirectory;
+  const correction=join(state.plan.operationRoot,'validation-correction');
+  const t=directory===join(correction,'post-repair')?await readFailedValidationTests(directory,p,true,undefined,use):
+    await readLatestProjectToolValidation(correction,state.result.validationCorrection.nativeDirectory,p,undefined,undefined,use);
+  if(('directory' in t&&t.directory!==directory)||t.result.passed!==false||canonical(t.result)!==canonical(state.result.tests)||state.result.H1!==null)throw new Error('implementation_validation_capture_changed');
   inspectTestImage?.(t.imageId,{directory,plan:{project:p.project},tests:projectModelTestResult(t.result)});
  }
  return {id:state.id,task:state.task,issue:state.issue,operation:state.operation,...state.result,...(state.validationFailure?{originalValidationFailure:{report:state.validationFailure.report,tests:state.validationFailure.tests,sessionId:state.validationFailure.sessionId}}:{})};

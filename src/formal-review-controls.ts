@@ -1,3 +1,4 @@
+import {formalReviewWait} from './formal-review-wait.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,retainReturnedReviewLane} from './formal-capture-gap.js';
 import type {FormalCaptureGap} from './formal-review-store.js';
@@ -171,6 +172,7 @@ export class FormalReviewControls{
   const nativeReviewClosed=r?.status==='needs_evidence'&&(!!r.expiredDualCloseoutSha256||!!r.unsentPeerCloseoutSha256||
     ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(s.captureGap?.reason));
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(formalPeerIsAgy(s.request)?{formalPeerCompany:'Google',formalPeerModel:s.request.aiSelections.verifier_impact.model}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
+   ...(s.request.nativePrimaryWorkspace?{reviewExecution:s.request.nativePrimaryWorkspace.restriction??'inherit'}:{}),
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
@@ -274,19 +276,22 @@ export class FormalReviewControls{
   try{
    const opened=q=await QueueStore.open(source.store);
    const all=q.formalReviews().forEntry(entry.id,true),parents=all.filter(s=>s.request.entry===entry.id);
-    let nextFormalPeer;
+    let nextFormalPeer,blockedReviewMode;
     if(entry.workflowContract&&this.readPreferences)try{
      const snapshot=this.readPreferences();
      const aiSelections=withAIPreferences(snapshot,()=>captureFormalReviewAI(snapshot.scope.repository.fullName));
      const peer=aiSelections.verifier_impact;
      if(peer){
-       if(selectFormalPeerMode(peer))nextFormalPeer=formalPeerSelection(peer);
+       const mode=selectFormalPeerMode(peer);
+       if(mode)nextFormalPeer=formalPeerSelection(peer);
        else if(peer.tool==='agy')nextFormalPeer={company:'Google',label:'跨公司正式审核',model:peer.model,effort:peer.effort,crossCompany:true};
+       if(snapshot.nativeExecution&&snapshot.nativeExecution!=='inherit'&&!mode)
+         blockedReviewMode=snapshot.nativeExecution;
      }
     }catch{/* The authoritative prepare reports any unavailable selection. */}
    const verifiers=all.filter(s=>s.request.candidateMaterialOnly&&
      parents.some(parent=>parent.operation===s.request.previousOperation)&&(s.holdsTarget||s.terminal?.result.status==='closed_unstarted'));
-    return {...base,problem:undefined,queue:hash(canonical(['formal-review-queue',q.directory])),...(nextFormalPeer?{nextFormalPeer}:{}),
+    return {...base,problem:undefined,queue:hash(canonical(['formal-review-queue',q.directory])),...(nextFormalPeer?{nextFormalPeer}:{}),...(blockedReviewMode?{blockedReviewMode}:{}),
      requests:await Promise.all([...parents,...verifiers].map(async s=>this.public(await this.criteriaView(opened,await this.currentView(opened,s)),opened)))};
   }catch(error){
    return {...base,requests:[],problem:error instanceof Error?error.message:'formal_original_state_unavailable'};
@@ -1058,7 +1063,8 @@ export class FormalReviewControls{
     const fixed=published.terminal?.result?.fix;
     if(!fixed||published.stopped||fixed.H1!==live.candidate.H||published.request.candidate.B!==live.candidate.B||published.request.candidate.target!==live.candidate.target)throw new Error('formal_new_candidate_requires_new_admission');
    }
-   const scopeAuthority=q.authority().forScope(current.context.scope.id,{item:selected.id,target:live.candidate.target}),adoption=scopeAuthority.currentAdoption;if(!adoption)throw new Error('formal_adopted_scope_required');const adopted=q.authority().inspectRecordedDecision(adoption),adoptedScope={adoption,proposal:adopted.proposal,source:adopted.source.sourceUrl},candidate={...live.candidate,requirementsSha256:hash(canonical({issue:live.issue,adoptedScope}))},configBytes=await regular(entry.config.path),config=JSON.parse(configBytes.toString());if(hash(configBytes)!==entry.config.sha256||!['fixture','native_capture',undefined].includes(config.executionKind)||!Number.isSafeInteger(config.timeoutMs)||config.timeoutMs<1000||config.timeoutMs>900000)throw new Error('formal_executor_configuration_invalid');
+   const scopeAuthority=q.authority().forScope(current.context.scope.id,{item:selected.id,target:live.candidate.target}),adoption=scopeAuthority.currentAdoption;if(!adoption)throw new Error('formal_adopted_scope_required');const adopted=q.authority().inspectRecordedDecision(adoption),adoptedScope={adoption,proposal:adopted.proposal,source:adopted.source.sourceUrl},candidate={...live.candidate,requirementsSha256:hash(canonical({issue:live.issue,adoptedScope}))},configBytes=await regular(entry.config.path),config=JSON.parse(configBytes.toString());if(hash(configBytes)!==entry.config.sha256||!['fixture','native_capture',undefined].includes(config.executionKind)||!dual&&config.timeoutMs>900000)throw new Error('formal_executor_configuration_invalid');
+   formalReviewWait(config);
    let sourceEvidence=live.evidence;
    if(sourceEvidence&&typeof sourceEvidence==='object'&&'compositionCoverage' in sourceEvidence){
     const {compositionCoverage:_supplied,...observed}=sourceEvidence;

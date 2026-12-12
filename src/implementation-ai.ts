@@ -12,7 +12,7 @@ import {openNativeClaudeProject,readNativeClaudeProject} from './live-claude-pro
 import {isAdditionalProgram} from './ai-programs.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {Candidate} from './live-codex.js';
-import {implementationOutputSchema,readRepairSession,verifyCapturedImplementationResume,type InterruptedImplementationCapture} from './repair-native.js';
+import {registeredValidationTools,implementationOutputSchema,readRepairSession,verifyCapturedImplementationResume,type InterruptedImplementationCapture} from './repair-native.js';
 import {hash} from './snapshot.js';
 import {checkCapture} from './live-process.js';
 type Row=Record<string,any>;
@@ -236,7 +236,9 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
      codexSubscriptionProvider(configReplies[0]?.result?.config,reply[0]?.result?.modelProvider);
   if(starts.length!==1||canonical(launch.args)!==canonical(['app-server','--listen','stdio://'])||
      launch.cwd!==plan.workspace||start.params.cwd!==plan.workspace||start.params.sandbox!==expected||
-     ['dynamicTools','environments','selectedCapabilityRoots','approvalPolicy','baseInstructions','developerInstructions'].some(key=>Object.hasOwn(start.params,key))||
+     Object.hasOwn(start.params,'dynamicTools')&&(start.method!=='thread/start'||expected==='read-only'||!plan.project?.projectFiles||
+       canonical(start.params.dynamicTools)!==canonical(registeredValidationTools))||
+     ['environments','selectedCapabilityRoots','approvalPolicy','baseInstructions','developerInstructions'].some(key=>Object.hasOwn(start.params,key))||
      turns.length!==(unsent?0:1)||turns.some(turn=>Object.hasOwn(turn.params,'approvalPolicy')||Object.hasOwn(turn.params,'sandboxPolicy'))||
      reply.length!==1||configRequests.length!==1||configReplies.length!==1||accountRequests.length!==1||accountReplies.length!==1||
      !routeCurrent||effective.workspace!==plan.workspace||

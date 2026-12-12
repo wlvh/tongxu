@@ -113,11 +113,11 @@ export class ProjectWork{
     return this.issueReviews.has(supplementPlanningDirectory(this.config.root,input))
       ?Promise.resolve({state:'running'}):supplementPlanningStatus(this.config.root,input,this.config.verification,selected,recheck);
   }
-  async sharedSupplementPlanning(group:SupplementGroup,executionKind?:string){
+  async sharedSupplementPlanning(group:SupplementGroup,executionKind?:string,recorded=false){
     const requestId='supplement-'+group.id;
     if(this.issueReviews.has(supplementPlanningDirectory(this.config.root,{requestId})))
       return {input:null,source:null,status:{state:'running' as const},decision:null,historicalDecision:null,environmentReview:undefined};
-    return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture');
+    return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture',recorded);
   }
   sharedPlanningActive(id:string){
     return this.issueReviews.has(supplementPlanningDirectory(this.config.root,{requestId:'supplement-'+id}));
@@ -198,7 +198,10 @@ export class ProjectWork{
     return (await this.checkedSharedPlanning(decision)).verification;
   }
   async sharedMembers(scope:ProjectChatScope,decision:SharedSupplementDecision){
-    const planning=await this.checkedSharedPlanning(decision),selected=planning.verification;
+    return this.coveredMembers(scope,decision,await this.checkedSharedPlanning(decision));
+  }
+  private async coveredMembers(scope:ProjectChatScope,decision:SharedSupplementDecision,planning:Awaited<ReturnType<ProjectWork['checkedSharedPlanning']>>){
+    const selected=planning.verification;
     const members=await Promise.all(decision.group.members.map(async member=>{
       const controls=await this.controls(scope,member.target.source);
       const {issue}=await controls.supplementMemberMaterial(member.target);
@@ -333,7 +336,7 @@ export class ProjectWork{
       return {...result,B};
     });
   }
-  private async checkedSharedIntegration(scope:ProjectChatScope,binding:FormalCombinationBinding){
+  private async checkedSharedIntegration(scope:ProjectChatScope,binding:FormalCombinationBinding,display=false){
     const {shared,integration,source}=binding;
     if(!shared||!integration||!this.sharedSource||!this.accepting||scope.repository.fullName!==source.repository)
       throw new Error('project_shared_supplement_binding_changed');
@@ -348,11 +351,11 @@ export class ProjectWork{
     const planning=supplementPlanningDirectory(this.config.root,{requestId:'supplement-'+shared.group.id});
     const originals=integrationOriginals(planning,false,(await readdir(planning)).filter(name=>
       name==='request.json'||name==='review'||name.startsWith('requirement-')||name.startsWith('preparation')));
-    const decision=(await this.sharedSupplementPlanning(shared.group))?.decision;
-    if(!decision||decision.inputSha256!==shared.decisionSha256||decision.reviewRun!==shared.reviewRun)
+    const reviewed=await this.sharedSupplementPlanning(shared.group,undefined,display),decision=reviewed?.decision;
+    if(!decision||decision.inputSha256!==shared.decisionSha256||decision.reviewRun!==shared.reviewRun||!reviewed.verification?.imageId)
       throw new Error('project_shared_supplement_binding_changed');
-    const {imageId}=await this.sharedEnvironment(decision);
-    const covered=await this.sharedMembers(scope,decision),inputs=await this.sharedAttempt(this.sharedIntegrationInputs(currentScope,decision,covered),covered[0]!);
+    const {imageId}=reviewed.verification;
+    const covered=await this.coveredMembers(scope,decision,{...reviewed,verification:{...reviewed.verification,imageId}}),inputs=await this.sharedAttempt(this.sharedIntegrationInputs(currentScope,decision,covered),covered[0]!);
     const steps=covered.map((_,i)=>integrationOriginals(join(inputs.directory,'member-'+(i+1)),i===covered.length-1));
     const plan=integrationOriginals(inputs.directory,false,['shared-tests.json']);
     if((await regular(inputs.testPlan)).toString()!==inputs.bytes)throw new Error('project_shared_supplement_binding_changed');
@@ -372,7 +375,7 @@ export class ProjectWork{
       for(const verify of [...members,...steps])verify();
     };
     check();
-    return {check,test,stores:covered.map(member=>member.store),validation:{...verified,B:source.B},directory:combination.directory,anchor};
+    return {check,test,reviewed,covered,stores:covered.map(member=>member.store),validation:{...verified,B:source.B},directory:combination.directory,anchor};
   }
   private sharedReference(scope:ProjectChatScope,receipt:string,H?:string,workId?:string){
     const candidates=this.store.sharedIntegrations(scope,receipt,H).filter(binding=>binding.source.B===scope.repository.defaultHead&&
@@ -380,12 +383,12 @@ export class ProjectWork{
     if(candidates.length>1)throw new Error('project_shared_supplement_binding_changed');
     return candidates[0]??null;
   }
-  async sharedDelivery(scope:ProjectChatScope,receipt:string,H?:string,workId?:string){
+  async sharedDelivery(scope:ProjectChatScope,receipt:string,H?:string,workId?:string,display=false){
     const binding=this.sharedReference(scope,receipt,H,workId);
     if(!binding)return null;
-    const {anchor,validation,directory}=await this.checkedSharedIntegration(scope,binding);
+    const {anchor,validation,directory,reviewed,covered,check}=await this.checkedSharedIntegration(scope,binding,display);
     const path=this.explanationDirectory(anchor,binding.H,binding.source,undefined,undefined,directory);
-    return {binding,issue:anchor.issue,workflowRevision:anchor.preparation?.workflowPrompt?.revision,validation,
+    return {binding,issue:anchor.issue,workflowRevision:anchor.preparation?.workflowPrompt?.revision,validation,reviewed,covered,check,
       explanation:this.explanations.has(path)?{state:'running' as const,H:binding.H}:
         await this.readExplanation(anchor,binding.H,binding.source,undefined,undefined,binding.shared,directory)};
   }
