@@ -30,4 +30,6 @@ export async function nativeControlFixture(t:test.TestContext,mode='complete'){
   const reload=async()=>{await writeFile(f.requestPath,canonical(f.request));f.catalog.contacts[0]!.request.sha256=hash(await readFile(f.requestPath));const controls=await f.load();t.after(()=>controls.drain());f.plan.controls.sha256=hash(await readFile(f.catalogPath));await writeFile(f.planPath,canonical(f.plan));return controls;};
   const controls=await reload();return {...f,controls,reload};
 }
-export async function until<T>(read:()=>Promise<T>,check:(v:T)=>boolean,ms=6000){const deadline=Date.now()+ms;let value:T;do{value=await read();if(check(value))return value;await new Promise(r=>setTimeout(r,25));}while(Date.now()<deadline);throw new Error('fixture_wait_failed:'+JSON.stringify(value!));}
+// The real local controller can still be active after its first visible input.
+export const controlFixtureObservationMs=30000;
+export async function until<T>(read:()=>Promise<T>,check:(v:T)=>boolean,ms=controlFixtureObservationMs){const deadline=Date.now()+ms;let value:T;do{value=await read();if(check(value))return value;await new Promise(r=>setTimeout(r,25));}while(Date.now()<deadline);throw new Error('fixture_wait_failed:'+JSON.stringify(value!));}

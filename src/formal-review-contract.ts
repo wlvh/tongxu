@@ -8,8 +8,14 @@ export type FormalFinding={id:string;priority:0|1|2;description:string;evidence:
 export type FormalReview={candidateH:string;reviewedInputSha256:string;verdict:'PASS'|'REWORK_REQUIRED'|'OWNER_DECISION_REQUIRED';report:string;findings:FormalFinding[];coverageGaps:string[];ownerQuestions:string[]};
 export type BatchAssessment={id:string;decision:'confirmed'|'refuted'|'needs_evidence';report:string;evidence:string[]};
 export type FormalVerification={candidateH:string;batchSha256:string;report:string;assessments:BatchAssessment[]};
+export const isReviewPageRequest=(gap:string)=>gap.startsWith('material:')||gap.startsWith('source:');
+export const isFormalCoverageFinding=(id:string)=>id.startsWith('coverage:');
 const text=(v:unknown,max=128000):v is string=>typeof v==='string'&&!!v.trim()&&v.length<=max&&!v.includes('\0');
 const strings=(v:unknown,max:number):v is string[]=>Array.isArray(v)&&v.length<=max&&v.every(s=>text(s,16000));
+export const formalMaterialPageTurns=48;
+const reviewFindingLimit=20;
+export const formalVerificationFindingLimit=2*reviewFindingLimit;
+const findingIdLimit=128;
 const object=(properties:Record<string,unknown>)=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
 const str={type:'string'},texts={type:'array',items:str};
 export const formalReviewSchema=object({candidateH:str,reviewedInputSha256:str,verdict:{type:'string',enum:['PASS','REWORK_REQUIRED','OWNER_DECISION_REQUIRED']},report:str,findings:{type:'array',items:object({id:str,priority:{type:'integer',enum:[0,1,2]},description:str,evidence:texts})},coverageGaps:texts,ownerQuestions:texts});
@@ -20,7 +26,7 @@ export function validateFormalCandidate(c:FormalCandidate){
 
 export function validateFormalReview(value:unknown,H:string,inputSha256:string):FormalReview{
   const r=value as FormalReview;
-  if(!exactKeys(r,['candidateH','reviewedInputSha256','verdict','report','findings','coverageGaps','ownerQuestions'])||r.candidateH!==H||r.reviewedInputSha256!==inputSha256||!isAuthorityDigest(inputSha256)||!['PASS','REWORK_REQUIRED','OWNER_DECISION_REQUIRED'].includes(r.verdict)||!text(r.report)||!Array.isArray(r.findings)||r.findings.length>20||r.findings.some(f=>!exactKeys(f,['id','priority','description','evidence'])||!text(f.id,128)||![0,1,2].includes(f.priority)||!text(f.description,16000)||!strings(f.evidence,20)||!f.evidence.length)||new Set(r.findings.map(f=>f.id)).size!==r.findings.length||!strings(r.coverageGaps,20)||!strings(r.ownerQuestions,20))throw new Error('formal_review_binding_or_report_invalid');
+  if(!exactKeys(r,['candidateH','reviewedInputSha256','verdict','report','findings','coverageGaps','ownerQuestions'])||r.candidateH!==H||r.reviewedInputSha256!==inputSha256||!isAuthorityDigest(inputSha256)||!['PASS','REWORK_REQUIRED','OWNER_DECISION_REQUIRED'].includes(r.verdict)||!text(r.report)||!Array.isArray(r.findings)||r.findings.length>reviewFindingLimit||r.findings.some(f=>!exactKeys(f,['id','priority','description','evidence'])||!text(f.id,findingIdLimit)||![0,1,2].includes(f.priority)||!text(f.description,16000)||!strings(f.evidence,20)||!f.evidence.length)||new Set(r.findings.map(f=>f.id)).size!==r.findings.length||!strings(r.coverageGaps,20)||!strings(r.ownerQuestions,20))throw new Error('formal_review_binding_or_report_invalid');
   if(r.verdict==='PASS'&&(r.findings.some(f=>f.priority<2)||r.coverageGaps.length||r.ownerQuestions.length))throw new Error('formal_pass_has_unresolved_work');
   if(r.verdict==='OWNER_DECISION_REQUIRED'&&!r.ownerQuestions.length)throw new Error('formal_owner_question_required');
   return structuredClone(r);
@@ -38,6 +44,49 @@ export function formalBatch(candidate:FormalCandidate,review:FormalReview){
   const findings=formalReviewNext(review).findings;if(!findings.length)throw new Error('formal_empty_batch_not_allowed');
   const value={candidate,reviewSha256:hash(canonical(review)),findings};return {...value,sha256:hash(canonical(value))};
 }
+/** A reused label and description can point to different evidence. Keep the
+ * original report bytes for a repeated finding so a complete old batch still verifies. */
+export function reviewBlockers(reports:readonly FormalReview[]):FormalFinding[]{
+  const findings=new Map<string,{claim:string;finding:FormalFinding}>();
+  const ids=new Set<string>();
+  for(const report of reports.toReversed())for(const finding of report.findings){
+    if(finding.priority>=2)continue;
+    ids.add(finding.id);
+    const claim=canonical([finding.id,finding.description]);
+    const key=canonical([claim,[...new Set(finding.evidence)].sort()]);
+    const later=findings.get(key);
+    if(!later||finding.priority<later.finding.priority)findings.set(key,{claim,finding});
+  }
+  const used=new Set<string>(),claims=new Set<string>();
+  return [...findings].map(([key,{claim,finding}])=>{
+    const aliasBasis=claims.has(claim)?key:claim;
+    claims.add(claim);
+    if(!used.has(finding.id)){
+      used.add(finding.id);
+      return finding;
+    }
+    const original='original-'+hash(aliasBasis);
+    let id=original;
+    for(let suffix=2;ids.has(id);suffix++)id=original+'-'+suffix;
+    ids.add(id);
+    return {...finding,id};
+  });
+}
+export function dualFormalBatch(candidate:FormalCandidate,correctness:FormalReview[],impact:FormalReview[],verifyCoverage=false){
+  const findings=[...reviewBlockers(correctness).map(f=>({...f,id:'correctness:'+f.id})),
+    ...reviewBlockers(impact).map(f=>({...f,id:'impact:'+f.id}))];
+  if(verifyCoverage){
+    const gaps=new Map<string,FormalFinding>();
+    for(const [seat,reports] of [['correctness',correctness],['impact',impact]] as const)
+      for(const report of reports)for(const gap of report.coverageGaps){
+        if(isReviewPageRequest(gap.replace(/^withdraw:/,''))||gaps.has(gap))continue;
+        gaps.set(gap,{id:'coverage:'+hash(gap),priority:1,description:gap,
+          evidence:[seat+' review '+hash(canonical(report))]});
+      }
+    findings.push(...gaps.values());
+  }
+  return findings.length?formalBatch(candidate,{...correctness.at(-1)!,verdict:'REWORK_REQUIRED',findings,ownerQuestions:[]}):null;
+}
 export function validateFormalVerification(value:unknown,batch:ReturnType<typeof formalBatch>):FormalVerification{
   const r=validateFormalVerificationReport(value,batch.candidate.H,batch.sha256);
   if(r.assessments.length!==batch.findings.length||r.assessments.some(a=>!batch.findings.some(f=>f.id===a.id)))throw new Error('formal_complete_batch_verification_required');
@@ -45,7 +94,7 @@ export function validateFormalVerification(value:unknown,batch:ReturnType<typeof
 }
 export function validateFormalVerificationReport(value:unknown,H:string,batchSha256:string):FormalVerification{
   const r=value as FormalVerification;
-  if(!exactKeys(r,['candidateH','batchSha256','report','assessments'])||r.candidateH!==H||r.batchSha256!==batchSha256||!isAuthorityDigest(batchSha256)||!text(r.report)||!Array.isArray(r.assessments)||r.assessments.length>20||new Set(r.assessments.map(a=>a.id)).size!==r.assessments.length||r.assessments.some(a=>!exactKeys(a,['id','decision','report','evidence'])||!text(a.id,128)||!['confirmed','refuted','needs_evidence'].includes(a.decision)||!text(a.report)||!strings(a.evidence,20)||a.decision!=='needs_evidence'&&!a.evidence.length))throw new Error('formal_complete_batch_verification_required');return structuredClone(r);
+  if(!exactKeys(r,['candidateH','batchSha256','report','assessments'])||r.candidateH!==H||r.batchSha256!==batchSha256||!isAuthorityDigest(batchSha256)||!text(r.report)||!Array.isArray(r.assessments)||r.assessments.length>formalVerificationFindingLimit||new Set(r.assessments.map(a=>a.id)).size!==r.assessments.length||r.assessments.some(a=>!exactKeys(a,['id','decision','report','evidence'])||!text(a.id,findingIdLimit+'correctness:'.length)||!['confirmed','refuted','needs_evidence'].includes(a.decision)||!text(a.report)||!strings(a.evidence,20)||a.decision!=='needs_evidence'&&!a.evidence.length))throw new Error('formal_complete_batch_verification_required');return structuredClone(r);
 }
 export function sameFormalCandidate(a:FormalCandidate,b:FormalCandidate){return canonical(a)===canonical(b);}
 export function formalDisagreements(fact:FormalVerification,impact:FormalVerification){
@@ -57,3 +106,4 @@ export function formalSynthesisNext(synthesis:FormalVerification,disagreements:s
   if(disagreements.length||synthesis.assessments.some(a=>a.decision==='needs_evidence'))return 'needs_evidence' as const;
   return synthesis.assessments.some(a=>a.decision==='confirmed')?'authorized_fix' as const:'reviewer_refutation_conclusion' as const;
 }
+export const parseFormalReportText=(raw:string)=>JSON.parse(/^\s*\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}\s*$/.exec(raw)?.[1]??raw);

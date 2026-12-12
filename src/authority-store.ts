@@ -1,11 +1,11 @@
 import {upgradeFormalPublicationGuard} from './publication-guards.js';
 import {queueFeatureVersion,setQueueFeatureVersion} from './queue-format.js';
-import {formalReviewResourceKey,formalResourceAdmission} from './formal-review-format.js';
+import {compositionReviewResourceAdmission,compositionReviewResourceKey,formalReviewResourceKey,formalResourceAdmission} from './formal-review-format.js';
 import type { DatabaseSync } from 'node:sqlite';
 import { canonical } from './comparison.js';
 import { hash } from './snapshot.js';
 import { now } from './contract.js';
-import { parseAuthorityProfile, parseOwnerProposal, parseActionRequest, scopeBodyHash, actionHash, roleCanRequest, ownerDecisionText, exactKeys, isAuthorityDigest, sharedAccountApprovalProjection, type AuthorityProfile, type PreparedProposal, type OwnerProposal, type AuthorityRole, type ActionRequest,type AuthorityCandidateSource,type DeliveryOutcomeProposal } from './authority-contract.js';
+import { parseAuthorityProfile, parseOwnerProposal, parseActionRequest, scopeBodyHash, actionHash, roleCanRequest, ownerDecisionText, exactKeys, isAuthorityDigest, ownerGrantInTime, sharedAccountApprovalProjection, type AuthorityProfile, type PreparedProposal, type OwnerProposal, type AuthorityRole, type ActionRequest,type AuthorityCandidateSource,type DeliveryOutcomeProposal } from './authority-contract.js';
 import { requireOwnerObservation,inspectStoredOwnerSource, type OwnerObservation } from './authority-source.js';
 import {installRecompositionTestGuards} from './recomposition-test-guards.js';
 import {publicationConsumerKey,legacyPublicationEffectGuard,governedPublicationEffectGuard,publicationGuardsCurrent,installPublicationGuards,overallConsumerKey,overallAdmission,expectedEffectGuard,installOverallResultGuard} from './publication-guards.js';
@@ -22,6 +22,7 @@ const receiverResourceGuard=`CREATE TRIGGER authority_receiver_resource_guard BE
 WHEN NEW.kind='resource_claim_dispatched' AND EXISTS(SELECT 1 FROM events p JOIN events a ON a.object='authority-intent:'||json_extract(p.data,'$.authorityIntent') AND a.kind='authority_action_reserved' WHERE p.kind='resource_request_prepared' AND p.object=NEW.object AND json_extract(a.data,'$.request.action')='receive')
 BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM events a JOIN events b ON b.kind='authority_receiver_bound' AND b.object=json_extract(NEW.data,'$.originalOperation') WHERE a.kind='member_resource_claim_admitted' AND a.object=NEW.object AND a.id=(SELECT MAX(id) FROM events) AND json_extract(a.data,'$.requestSha256')=json_extract(NEW.data,'$.requestSha256') AND json_extract(a.data,'$.operation')=json_extract(NEW.data,'$.originalOperation') AND json_extract(a.data,'$.receiverPlanSha256')=json_extract(b.data,'$.planSha256') AND json_extract(a.data,'$.receiverAuthorityIntent')=json_extract(b.data,'$.authorityIntent') AND EXISTS(SELECT 1 FROM json_each(b.data,'$.resourceRequests') WHERE value=json_extract(NEW.data,'$.requestSha256'))) THEN RAISE(ABORT,'receiver_resource_binding_required') END; END`;
 const formalReceiverResourceGuard=receiverResourceGuard.replace("THEN RAISE(ABORT,'receiver_resource_binding_required')","AND NOT "+formalResourceAdmission+" THEN RAISE(ABORT,'receiver_resource_binding_required')");
+const compositionReceiverResourceGuard=formalReceiverResourceGuard.replace("THEN RAISE(ABORT,'receiver_resource_binding_required')","AND NOT "+compositionReviewResourceAdmission+" THEN RAISE(ABORT,'receiver_resource_binding_required')");
 const ownerStopPredicate=`EXISTS(SELECT 1 FROM events a WHERE a.kind='authority_control_applied' AND a.object=NEW.scope AND json_extract(a.data,'$.control')=NEW.kind AND json_extract(a.data,'$.state')='stopped' AND NOT EXISTS(SELECT 1 FROM events b WHERE b.kind='authority_control_applied' AND b.object=a.object AND json_extract(b.data,'$.control')=NEW.kind AND b.id>a.id))`;
 const guards=[
   ...['INSERT','UPDATE'].map(verb=>({name:'authority_control_'+verb.toLowerCase(),sql:`CREATE TRIGGER authority_control_${verb.toLowerCase()} BEFORE ${verb} ON controls WHEN NEW.stopped=0 AND ${ownerStopPredicate} BEGIN SELECT RAISE(ABORT,'verified_owner_stop_requires_verified_resume'); END`})),
@@ -42,7 +43,23 @@ export class AuthorityRecords {
   private all(kind:string):Row[]{return (this.db.prepare('SELECT * FROM events WHERE kind=? ORDER BY id').all(kind) as Row[]).map(e=>({...e,data:JSON.parse(e.data)}));}
   private blob(b:Buffer){const h=hash(b);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(h,b);this.bytes(h);return h;}
   private bytes(h:string){const r=this.db.prepare('SELECT bytes FROM blobs WHERE hash=?').get(h) as Row;const b=r&&Buffer.from(r.bytes);if(!b||hash(b)!==h)throw new Error('authority_original_changed');return b;}
-  private mode(){const overall=this.db.prepare('SELECT value FROM meta WHERE key=?').get(overallConsumerKey) as Row|undefined;if(overall&&overall.value!==hash(overallAdmission))throw new Error('owner_overall_consumer_contract_changed');const publication=Boolean(this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(publicationConsumerKey));if(publication&&!publicationGuardsCurrent(this.db))throw new Error('owner_publication_consumer_contract_changed');const repair=this.db.prepare('SELECT value FROM meta WHERE key=?').get(repairConsumerKey) as Row|undefined,receiver=this.db.prepare('SELECT value FROM meta WHERE key=?').get(receiverConsumerKey) as Row|undefined;if(repair&&repair.value!==hash(governedRepairGuard))throw new Error('owner_repair_consumer_contract_changed');if(receiver&&receiver.value!==hash(admittedReceiver))throw new Error('owner_receiver_consumer_contract_changed');const formal=this.db.prepare('SELECT value FROM meta WHERE key=?').get(formalReviewResourceKey) as Row|undefined;if(formal&&(formal.value!==hash(formalReceiverResourceGuard)||!receiver))throw new Error('owner_formal_review_resource_guard_changed');if(receiver&&(this.db.prepare("SELECT sql FROM sqlite_schema WHERE name='authority_receiver_resource_guard'").get() as Row|undefined)?.sql!==(formal?formalReceiverResourceGuard:receiverResourceGuard))throw new Error('owner_receiver_resource_guard_changed');if(![12,13,14,15,16].includes(queueFeatureVersion(this.db))||!guards.every(g=>(this.db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(g.name) as Row)?.sql===(g.name==='authority_legacy_native_guard'?(receiver?governedReceiverGuard(Boolean(repair)):repair?governedRepairGuard:g.sql):g.name==='authority_legacy_effect_guard'?expectedEffectGuard(this.db,publication):g.sql)))throw new Error('owner_authority_not_enabled');}
+  private mode(){
+    const meta=(key:string)=>(this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as Row|undefined)?.value;
+    const overall=meta(overallConsumerKey),publication=Boolean(meta(publicationConsumerKey));
+    const repair=meta(repairConsumerKey),receiver=meta(receiverConsumerKey),formal=meta(formalReviewResourceKey),composition=meta(compositionReviewResourceKey);
+    if(overall&&overall!==hash(overallAdmission))throw new Error('owner_overall_consumer_contract_changed');
+    if(publication&&!publicationGuardsCurrent(this.db))throw new Error('owner_publication_consumer_contract_changed');
+    if(repair&&repair!==hash(governedRepairGuard))throw new Error('owner_repair_consumer_contract_changed');
+    if(receiver&&receiver!==hash(admittedReceiver))throw new Error('owner_receiver_consumer_contract_changed');
+    if(formal&&(formal!==hash(formalReceiverResourceGuard)||!receiver))throw new Error('owner_formal_review_resource_guard_changed');
+    if(composition&&(composition!==hash(compositionReceiverResourceGuard)||!formal))throw new Error('owner_composition_review_resource_guard_changed');
+    const resourceGuard=composition?compositionReceiverResourceGuard:formal?formalReceiverResourceGuard:receiverResourceGuard;
+    if(receiver&&(this.db.prepare("SELECT sql FROM sqlite_schema WHERE name='authority_receiver_resource_guard'").get() as Row|undefined)?.sql!==resourceGuard)
+      throw new Error('owner_receiver_resource_guard_changed');
+    if(![12,13,14,15,16].includes(queueFeatureVersion(this.db))||!guards.every(g=>(this.db.prepare('SELECT sql FROM sqlite_schema WHERE name=?').get(g.name) as Row)?.sql===
+      (g.name==='authority_legacy_native_guard'?(receiver?governedReceiverGuard(Boolean(repair)):repair?governedRepairGuard:g.sql):
+        g.name==='authority_legacy_effect_guard'?expectedEffectGuard(this.db,publication):g.sql)))throw new Error('owner_authority_not_enabled');
+  }
   private profile(){this.mode();const ref=(this.db.prepare('SELECT value FROM meta WHERE key=?').get(profileKey) as Row)?.value;if(!isAuthorityDigest(ref))throw new Error('owner_authority_profile_missing');const p=parseAuthorityProfile(this.bytes(ref));if(hash(canonical(p))!==ref)throw new Error('authority_profile_changed');return {profile:p,profileSha256:ref};}
   configure(raw:Buffer){return this.transaction(()=>{
     const p=parseAuthorityProfile(raw),encoded=Buffer.from(canonical(p)),profileSha256=hash(encoded),version=queueFeatureVersion(this.db);
@@ -77,6 +94,15 @@ export class AuthorityRecords {
     if(!this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(receiverConsumerKey))throw new Error('enable_governed_receiver_before_formal_review');
     if(this.db.prepare('SELECT 1 FROM claims').get()||this.db.prepare("SELECT 1 FROM operations WHERE status!='complete'").get())throw new Error('queue_has_active_or_unknown_operation');
     this.db.exec('DROP TRIGGER authority_receiver_resource_guard;'+formalReceiverResourceGuard+';');this.db.prepare('INSERT INTO meta VALUES(?,?)').run(formalReviewResourceKey,hash(formalReceiverResourceGuard));upgradeFormalPublicationGuard(this.db);this.event('authority_formal_review_consumer_enabled','authority-profile',{previousGuardSha256:this.blob(Buffer.from(receiverResourceGuard)),guardSha256:this.blob(Buffer.from(formalReceiverResourceGuard)),executionGranted:false});return {enabled:true,duplicate:false,executionGranted:false};
+  });}
+  enableCompositionReviewResources(){return this.transaction(()=>{
+    this.profile();if(this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(compositionReviewResourceKey))return;
+    if(!this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(formalReviewResourceKey))throw new Error('enable_formal_review_resources_before_composition');
+    if(this.db.prepare('SELECT 1 FROM claims').get()||this.db.prepare("SELECT 1 FROM operations WHERE status!='complete'").get())
+      throw new Error('queue_has_active_or_unknown_operation');
+    this.db.exec('DROP TRIGGER authority_receiver_resource_guard;'+compositionReceiverResourceGuard+';');
+    this.db.prepare('INSERT INTO meta VALUES(?,?)').run(compositionReviewResourceKey,hash(compositionReceiverResourceGuard));
+    this.event('authority_composition_review_consumer_enabled','authority-profile',{guardSha256:this.blob(Buffer.from(compositionReceiverResourceGuard)),executionGranted:false});
   });}
   enableGovernedPublication(){return this.transaction(()=>{
     this.profile();if(this.db.prepare('SELECT 1 FROM meta WHERE key=?').get(publicationConsumerKey)){installPublicationGuards(this.db);return {enabled:true,duplicate:true,executionGranted:false};}
@@ -126,7 +152,8 @@ export class AuthorityRecords {
     return {proposalSha256:sha,adoption:p.adoption,scopeId:a.proposal.scopeId,scopeVersion:a.proposal.scopeVersion,material,contentsAreNotAcceptance:true,permissionsGranted:false};
   });}
   forScope(scopeId:string,selection:{item:string;target:string}){return this.transaction(()=>{
-    const {profile}=this.profile(),current=this.currentScope(scopeId),requests=this.all('authority_proposal_prepared').flatMap(e=>{
+    const {profile}=this.profile(),latest=this.latestScope(scopeId);
+    const current=latest&&!this.revoked(latest.proposalSha256)?latest:null,requests=this.all('authority_proposal_prepared').flatMap(e=>{
       const p=this.prepared(e.data.proposalSha256),proposal=p.proposal;
       if(!['adopt_scope','accept_baseline','delegate','confirm_action','control','revoke'].includes(proposal.kind))return [];
       const selected=proposal.kind==='revoke'?this.decision(proposal.decision).proposal:proposal;
@@ -136,13 +163,14 @@ export class AuthorityRecords {
       const scope=selected.kind==='adopt_scope'?selected.scopeId:adoption?.kind==='adopt_scope'?adoption.scopeId:null;
       if(scope!==scopeId)return [];
       const applied=this.events('authority-decision:'+e.data.proposalSha256,'authority_decision_applied')[0]?.data;
-      return [{proposalSha256:e.data.proposalSha256,proposal,appliesTo:selected.kind==='delegate'?'selected_target':selected.kind==='confirm_action'?'selected_task':'whole_scope',createdAt:p.createdAt,applied:Boolean(applied),sourceUrl:applied?.source.sourceUrl??null,revoked:this.revoked(e.data.proposalSha256),ownerComment:ownerDecisionText(e.data.proposalSha256)}];
+      const appliesTo=selected.kind==='delegate'?(selected.projectFiles===true?'project_files':'selected_target'):selected.kind==='confirm_action'?'selected_task':'whole_scope';
+      return [{proposalSha256:e.data.proposalSha256,proposal,appliesTo,createdAt:p.createdAt,applied:Boolean(applied),sourceUrl:applied?.source.sourceUrl??null,revoked:this.revoked(e.data.proposalSha256),ownerComment:ownerDecisionText(e.data.proposalSha256)}];
     });
     const controls=(['implementation','investment','merge'] as const).map(control=>{
       const row=this.db.prepare('SELECT * FROM controls WHERE scope=? AND kind=?').get(scopeId,control) as Row|undefined,owner=this.events(scopeId,'authority_control_applied').filter(e=>e.data.control===control).at(-1)?.data;
       return {control,state:row?.stopped?'stopped' as const:'open' as const,revision:row?.revision??0,recorded:!!row,verifiedOwnerStop:owner?.state==='stopped',effectiveAt:row?.effective_at??null};
     });
-    return {scopeId,currentAdoption:current?.proposalSha256??null,currentScope:current?this.prepared(current.proposalSha256).proposal:null,controls,requests,repository:profile.repository,issue:profile.issue,executionKind:profile.executionKind,ownerDistinctFromExecutor:profile.ownerId!==profile.executorId,...sharedAccountApprovalProjection(profile),sourceFreshness:'recorded_only_recheck_before_action',permissionsGranted:false};
+    return {scopeId,latestAdoption:latest?.proposalSha256??null,currentAdoption:current?.proposalSha256??null,currentScope:current?this.prepared(current.proposalSha256).proposal:null,controls,requests,repository:profile.repository,issue:profile.issue,executionKind:profile.executionKind,ownerDistinctFromExecutor:profile.ownerId!==profile.executorId,...sharedAccountApprovalProjection(profile),sourceFreshness:'recorded_only_recheck_before_action',permissionsGranted:false};
   });}
   inspectRecordedDecision(sha:string){return this.transaction(()=>{
     const {profile}=this.profile(),d=this.decision(sha),{originalCommentSha256,originalEditorSha256,...saved}=d.source;
@@ -150,13 +178,26 @@ export class AuthorityRecords {
     if(d.proposalSha256!==sha||d.kind!==d.proposal.kind||d.executionKind!==profile.executionKind||canonical(saved)!==canonical(checked.source))throw new Error('authority_recorded_source_index_changed');
     return {proposalSha256:sha,proposal:d.proposal,source:checked.source,executionKind:d.executionKind,...sharedAccountApprovalProjection(profile),originalBytesVerified:true,freshForAction:false};
   });}
+  inspectAdoptionRevocation(scopeId:string){
+    return this.transaction(()=>{
+      const latest=this.latestScope(scopeId);
+      if(!latest)return null;
+      const recorded=this.events('authority-decision:'+latest.proposalSha256,'authority_revoked').find(e=>e.data.decision===latest.proposalSha256);
+      if(!recorded)return null;
+      const adoption=this.inspectRecordedDecision(latest.proposalSha256),revocation=this.inspectRecordedDecision(recorded.data.revocation);
+      if(adoption.proposal.kind!=='adopt_scope'||adoption.proposal.scopeId!==scopeId||
+         adoption.proposal.scopeVersion!==latest.scopeVersion||revocation.proposal.kind!=='revoke'||
+         revocation.proposal.decision!==adoption.proposalSha256)throw new Error('authority_recorded_revocation_changed');
+      return {latestAdoption:adoption.proposalSha256,revocation:revocation.proposalSha256,revocationSource:revocation.source.sourceUrl};
+    });
+  }
   private decision(sha:string){const e=this.events('authority-decision:'+sha,'authority_decision_applied')[0];if(!e)throw new Error('verified_owner_decision_missing');return {...e.data,proposal:this.prepared(sha).proposal};}
   private revoked(sha:string){return this.all('authority_revoked').some(e=>e.data.decision===sha);}
-  private currentScope(id:string){return this.events('authority-scope:'+id,'authority_scope_adopted').at(-1)?.data??null;}
-  private adoption(sha:string,current=true){const d=this.decision(sha);if(d.proposal.kind!=='adopt_scope'||this.revoked(sha)||(current&&this.currentScope(d.proposal.scopeId)?.proposalSha256!==sha))throw new Error('current_adopted_scope_required');return d;}
+  private latestScope(id:string){return this.events('authority-scope:'+id,'authority_scope_adopted').at(-1)?.data??null;}
+  private adoption(sha:string,current=true){const d=this.decision(sha);if(d.proposal.kind!=='adopt_scope'||this.revoked(sha)||(current&&this.latestScope(d.proposal.scopeId)?.proposalSha256!==sha))throw new Error('current_adopted_scope_required');return d;}
   private proposalContext(p:OwnerProposal){
     if(p.kind==='adopt_scope'){
-      const old=this.currentScope(p.scopeId);
+      const old=this.latestScope(p.scopeId);
       if((old?.proposalSha256??null)!==p.previousAdoption)throw new Error('owner_scope_previous_version_changed');
       if(this.events('authority-scope:'+p.scopeId,'authority_scope_adopted').some(e=>e.data.scopeVersion===p.scopeVersion))throw new Error('owner_scope_new_version_required');
     }else if(p.kind==='revoke'){this.decision(p.decision);}
@@ -169,8 +210,19 @@ export class AuthorityRecords {
   private observe(value:OwnerObservation){
     const {profile,profileSha256}=this.profile();requireOwnerObservation(value,profile,profileSha256,Date.now());
     const object='authority-comment:'+value.commentId,previous=this.events(object,'authority_source_observed').at(-1)?.data;
-    if(previous&&(Date.parse(value.updatedAt)<Date.parse(previous.updatedAt)||Date.parse(value.readAt)<Date.parse(previous.readAt)||value.updatedAt===previous.updatedAt&&value.sourceBodySha256!==previous.sourceBodySha256))throw new Error('owner_source_order_conflict');
-    const {commentRaw,graphRaw,...data}=value;
+    const {commentRaw,graphRaw,readAt,...facts}=value;
+    if(previous){
+      const {readAt:previousReadAt,originalCommentSha256:_comment,originalEditorSha256:_editor,...previousFacts}=previous;
+      if(Date.parse(value.updatedAt)<Date.parse(previous.updatedAt)||
+        value.updatedAt===previous.updatedAt&&value.sourceBodySha256!==previous.sourceBodySha256)
+        throw new Error('owner_source_order_conflict');
+      if(Date.parse(readAt)<Date.parse(previousReadAt)){
+        // Concurrent work can finish reading the same unchanged approval in a different order.
+        if(canonical(facts)!==canonical(previousFacts))throw new Error('owner_source_order_conflict');
+        return previous;
+      }
+    }
+    const data={...facts,readAt};
     const entry={...data,originalCommentSha256:this.blob(commentRaw),originalEditorSha256:this.blob(graphRaw)};
     if(!previous||canonical(entry)!==canonical(previous))this.event('authority_source_observed',object,entry);return entry;
   }
@@ -182,6 +234,7 @@ export class AuthorityRecords {
     const p=prepared.proposal;
     // Expiry is validated again at the actual adoption boundary, never extended.
     parseOwnerProposal(p,this.profile().profile,Date.now());this.proposalContext(p);
+    if(p.kind==='delegate'&&p.expiresAt===null)this.requireOpenWork(observation);
     if(p.kind==='delivery_outcome')this.freshDecision(p.adoption,dependencyObservations);
     const control=p.kind==='control'?{kind:p.control,state:p.state}:p.kind==='delivery_outcome'&&p.outcome==='stopped'?{kind:'investment',state:'stopped'}:null;
     if(control&&'adoption' in p){
@@ -204,7 +257,16 @@ export class AuthorityRecords {
     const values=observations.filter(o=>o.proposalSha256===sha&&o.commentId===d.source.commentId);
     if(values.length!==1)throw new Error('fresh_exact_owner_source_required');
     const source=this.observe(values[0]!);
-    if(source.semanticSha256!==d.source.semanticSha256)throw new Error('owner_decision_source_changed');return d;
+    if(source.semanticSha256!==d.source.semanticSha256)throw new Error('owner_decision_source_changed');
+    if(d.proposal.kind==='delegate'&&d.proposal.expiresAt===null)this.requireOpenWork(values[0]!);
+    return d;
+  }
+  private requireOpenWork(observation:OwnerObservation){
+    if(observation.issueState===undefined||observation.lastIssueCloseAt===undefined)
+      throw new Error('owner_issue_lifetime_unverified');
+    if(observation.issueState!=='OPEN'||observation.lastIssueCloseAt&&
+       Date.parse(observation.lastIssueCloseAt)>=Date.parse(observation.createdAt))
+      throw new Error('owner_delegated_work_ended');
   }
   private check(request:ActionRequest,role:AuthorityRole,authorization:string,observations:OwnerObservation[]){
     const {profile}=this.profile();parseActionRequest(request);
@@ -212,12 +274,13 @@ export class AuthorityRecords {
     if(request.repository.toLowerCase()!==profile.repository.toLowerCase())throw new Error('authority_repository_mismatch');
     const d=this.freshDecision(authorization,observations),p=d.proposal;
     if(!['confirm_action','delegate'].includes(p.kind))throw new Error('owner_action_authorization_required');
-    if(Date.parse(p.expiresAt)<=Date.now())throw new Error('owner_authorization_expired');
+    if(!ownerGrantInTime(p))throw new Error('owner_authorization_expired');
     const a=this.adoption(p.adoption),scope=a.proposal;this.freshDecision(p.adoption,observations);
     if(request.scopeId!==scope.scopeId||request.scopeVersion!==scope.scopeVersion||request.scopeBodySha256!==scopeBodyHash(scope.body))throw new Error('owner_request_scope_mismatch');
+    if(request.projectFiles&&request.formalWorkSha256&&(role!=='implementer'||p.kind!=='delegate'||!p.projectFiles))throw new Error('formal_project_delegation_required');
     if(p.kind==='confirm_action'&&(role!==p.performerRole||actionHash(request)!==actionHash(p.request)))throw new Error('owner_confirmation_exact_action_mismatch');
-    if(p.kind==='delegate'&&(!p.roles.includes(role)||!p.targets.includes(request.target)||!p.actions.includes(request.action)||request.paths.some(x=>!p.paths.includes(x))||request.resourceRefs.some(x=>!p.resourceRefs.includes(x))))throw new Error('owner_delegation_boundary_mismatch');
-    if(request.action==='implement'&&!request.paths.length)throw new Error('implementation_paths_required');
+    if(p.kind==='delegate'&&(!p.roles.includes(role)||!p.actions.includes(request.action)||p.projectFiles!==request.projectFiles||!p.projectFiles&&(!p.targets.includes(request.target)||request.paths.some(x=>!p.paths.includes(x)))||request.resourceRefs.some(x=>!p.resourceRefs.includes(x))))throw new Error('owner_delegation_boundary_mismatch');
+    if(request.action==='implement'&&!request.projectFiles&&!request.paths.length)throw new Error('implementation_paths_required');
     const stops=this.db.prepare('SELECT kind FROM controls WHERE scope=? AND stopped=1').all(scope.scopeId) as Row[];
     if(stops.some(s=>s.kind==='investment'||s.kind==='implementation'&&request.action==='implement'||s.kind==='merge'&&request.action==='merge'))throw new Error('owner_action_stopped');
     let binding:Row|null=null;

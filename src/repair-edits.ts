@@ -7,6 +7,27 @@ export function implementationEditProfile(request:any,plan:any,manifest?:any){
  const profile=parseEditProfile(request.editProfile);
  if(canonical(profile??null)!==canonical(plan.editProfile??null)||manifest&&canonical(profile??null)!==canonical(manifest.editProfile??null))throw new Error('implementation_edit_profile_changed');return profile;
 }
+type ProjectEditProblem='expected_sha256_required'|'expected_sha256_changed'|'literal_edit_anchor_not_unique'|'literal_edit_ranges_overlap';
+/** Called only after the host has verified the live project writer, path and source. */
+export function projectReplacement(args:any,before:Buffer,sha256:string,profile?:EditProfile):{text:string}|{problem:ProjectEditProblem}{
+ const hasEdits=Object.hasOwn(args,'edits');
+ const keys=Object.keys(args).filter(k=>k!=='expectedSha256').sort().join();
+ if(keys!=='path,text'&&(keys!=='edits,path'||!profile))throw new Error('literal_edit_arguments_invalid');
+ if(Buffer.byteLength(JSON.stringify(args))>(hasEdits?64*1024:2*1024*1024))throw new Error('literal_edit_arguments_limit');
+ if(typeof args.expectedSha256!=='string'||!/^[0-9a-f]{64}$/.test(args.expectedSha256))return {problem:'expected_sha256_required'};
+ if(args.expectedSha256!==sha256)return {problem:'expected_sha256_changed'};
+ try{return {text:replacementText(args,before,profile)};}
+ catch(error){
+  if(error instanceof Error&&(error.message==='literal_edit_anchor_not_unique'||error.message==='literal_edit_ranges_overlap'))return {problem:error.message};
+  throw error;
+ }
+}
+export function rejectedProjectEditReply(path:string,problem:ProjectEditProblem){
+ const nextStep=problem.startsWith('expected_sha256')
+  ? 'Read this file and pass its exact returned sha256 as expectedSha256 with the replacement.'
+  : 'Read the current file and choose unique, non-overlapping oldText anchors for the replacement.';
+ return {success:false,contentItems:[{type:'inputText',text:JSON.stringify({path,problem,nextStep})}]};
+}
 function utf8(text:unknown):asserts text is string {
  if(typeof text!=='string'||text.includes('\0')||Buffer.from(text).toString('utf8')!==text)throw new Error('literal_edit_invalid_utf8');
 }

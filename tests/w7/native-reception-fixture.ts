@@ -1,10 +1,10 @@
 import {writeFile} from 'node:fs/promises';
 /** Explicit local process double for publication tests. It
  * speaks the current capability/receipt contract; it never calls a model. */
-export async function nativeReceptionFixture(path:string,trace:string,options:{mode?:string;report?:string}={}){
+export async function nativeReceptionFixture(path:string,trace:string,options:{mode?:string;report?:string;version?:'2.1.304'}={}){
   await writeFile(path,`#!${process.execPath}
 import fs from 'node:fs';import readline from 'node:readline';
-const emit=x=>process.stdout.write(JSON.stringify(x)+'\\n'),version='99.9.0',args=process.argv.slice(2),session=args[args.indexOf('--session-id')+1],trace=${JSON.stringify(trace)},mode=${JSON.stringify(options.mode??'complete')};
+const emit=x=>process.stdout.write(JSON.stringify(x)+'\\n'),version=${JSON.stringify(options.version??'99.9.0')},args=process.argv.slice(2),session=args[args.indexOf('--session-id')+1],trace=${JSON.stringify(trace)},mode=${JSON.stringify(options.mode??'complete')};
 if(args.includes('--version')){console.log(version+' (Claude Code)');process.exit(0);}
 if(args.includes('--help')){console.log('--safe-mode --setting-sources --tools --permission-mode --strict-mcp-config --mcp-config --no-chrome --no-session-persistence --disable-slash-commands --output-format --verbose --system-prompt --input-format --replay-user-messages --session-id');process.exit(0);}
 if(args.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}

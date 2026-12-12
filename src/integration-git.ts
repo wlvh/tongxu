@@ -16,7 +16,23 @@ const file=async(path:string,value:unknown)=>writeFile(path,canonical(value),{fl
  * producer constructs args. No model or source report supplies a command. */
 export async function captureIntegrationGit(directory:string,step:GitStep,gate:<T>(effect:()=>T)=>T,prepare?:()=>Promise<void>){
   if(step.stdin.length>64*1024*1024)throw new Error('integration_git_input_limit');await privateDirectory(directory,true);const launch=plan(step);await writeFile(join(directory,'stdin.bin'),step.stdin,{flag:'wx',mode:0o600});await file(join(directory,'launch.json'),launch);
-  let spawned:ReturnType<typeof spawn>|undefined,gateError:string|null=null;try{await prepare?.();gate(()=>{spawned=spawn('/usr/bin/git',launch.args,{env:launch.environment,detached:true,stdio:['pipe','pipe','pipe']});return spawned;});}catch(e){if(!spawned){await file(join(directory,'not-started.json'),{reason:e instanceof Error?e.message:'integration_gate_refused',spawnInvoked:false});throw e;}gateError=e instanceof Error?e.message:'integration_gate_commit_failed';}if(!spawned)throw new Error('integration_git_not_started');const child=spawned;
+  let spawned:ReturnType<typeof spawn>|undefined,spawnInvoked=false,gateError:string|null=null;
+  try{
+    await prepare?.();
+    gate(()=>{
+      spawnInvoked=true;
+      spawned=spawn('/usr/bin/git',launch.args,{env:launch.environment,detached:true,stdio:['pipe','pipe','pipe']});
+      return spawned;
+    });
+  }catch(e){
+    if(!spawned){
+      // A thrown spawn leaves the launch outcome unverified.
+      if(!spawnInvoked)await file(join(directory,'not-started.json'),{reason:e instanceof Error?e.message:'integration_gate_refused',spawnInvoked:false});
+      throw e;
+    }
+    gateError=e instanceof Error?e.message:'integration_gate_commit_failed';
+  }
+  if(!spawned)throw new Error('integration_git_not_started');const child=spawned;
   const out:Buffer[]=[],err:Buffer[]=[];let bytes=0,limited=false,spawnError:string|null=null;
   const kill=()=>{if(child.pid)try{process.kill(-child.pid,'SIGKILL');}catch{}};
   const collect=(list:Buffer[]) =>(b:Buffer)=>{bytes+=b.length;if(bytes>launch.maxBytes){limited=true;kill();return;}list.push(Buffer.from(b));};
@@ -39,6 +55,12 @@ export async function readIntegrationGit(directory:string,step:GitStep){
   return {exit,stdout,stderr,artifacts,originals,successful};
 }
 export const integrationGitCaptureSha=(r:Awaited<ReturnType<typeof readIntegrationGit>>)=>hash(canonical(Object.fromEntries(Object.entries(r.originals).map(([name,b])=>[name,hash(b)]))));
+export async function readIntegrationGitLaunch(directory:string,step:GitStep){
+  const launch=await regular(join(directory,'launch.json'));
+  const input=await regular(join(directory,'stdin.bin'),64*1024*1024);
+  if(launch.toString()!==canonical(plan(step))||!input.equals(step.stdin))throw new Error('integration_git_capture_changed');
+  return {launchSha256:hash(launch),inputSha256:hash(input)};
+}
 export async function readIntegrationGitRefusal(directory:string,step:GitStep){
   const launch=await regular(join(directory,'launch.json')),input=await regular(join(directory,'stdin.bin'),64*1024*1024),raw=await regular(join(directory,'not-started.json')),refusal=JSON.parse(raw.toString());
   if(canonical(JSON.parse(launch.toString()))!==canonical(plan(step))||!input.equals(step.stdin)||refusal.spawnInvoked!==false||typeof refusal.reason!=='string'||await exists(join(directory,'process.json'))||await exists(join(directory,'exit.json')))throw new Error('integration_git_refusal_unverified');

@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { hash, privateDirectory } from './snapshot.js';
 import { canonical } from './comparison.js';
 import { authorityTime, exactKeys, isAuthorityDigest, parseAuthorityProfile, type AuthorityProfile } from './authority-contract.js';
@@ -11,9 +12,16 @@ export type OwnerObservation = {
   profileSha256:string; proposalSha256:string; commentId:number; sourceNodeId:string; issue:number; repository:string;
   authorId:number; editorId:number|null; executorId:number; createdAt:string; updatedAt:string; lastEditedAt:string|null; readAt:string;
   semanticSha256:string; sourceBodySha256:string; sourceUrl:string; executionKind:'github'|'fixture';
+  issueState?:'OPEN'|'CLOSED'; lastIssueCloseAt?:string|null;
   graphRaw:Buffer; commentRaw:Buffer;
 };
 const verifiedObservations=new WeakSet<object>();
+export function parseOwnerDecision(text:string,proposalSha256:string){
+  const body=text.trim(),fence=/^```(?:json)?\r?\n([\s\S]*)\r?\n```$/.exec(body);let decision:any;
+  try{decision=JSON.parse(fence?fence[1]!:body);}catch{throw new Error('owner_source_not_an_exact_decision');}
+  if(!exactKeys(decision,['schemaVersion','kind','proposalSha256','decision'])||decision.schemaVersion!==1||decision.kind!=='tongxu-owner-decision'||decision.proposalSha256!==proposalSha256||decision.decision!=='approve')throw new Error('owner_source_not_an_exact_decision');
+  return decision;
+}
 /** Only the bounded provider reader constructs observations. A serialized
  * verified flag is not authority. Author AND last-editor attribution matter. */
 function verifyOwnerObservation(profile:AuthorityProfile,profileSha256:string,proposalSha256:string,commentId:number,graphRaw:Buffer,commentRaw:Buffer,readAt:string):OwnerObservation {
@@ -28,10 +36,14 @@ function verifyOwnerObservation(profile:AuthorityProfile,profileSha256:string,pr
   if(node.lastEditedAt!==null&&!authorityTime(node.lastEditedAt))throw new Error('owner_editor_attribution_unavailable');
   if(node.editor!==null&&(node.editor?.__typename!=='User'||node.editor.databaseId!==profile.ownerId))throw new Error('owner_source_edited_by_another_identity');
   if(node.lastEditedAt!==null&&(node.editor===null||Date.parse(node.lastEditedAt)>Date.parse(node.updatedAt)||Date.parse(node.lastEditedAt)<Date.parse(node.createdAt)))throw new Error('owner_editor_attribution_unavailable');
-  const body=comment.body.trim(),fence=/^```(?:json)?\r?\n([\s\S]*)\r?\n```$/.exec(body);let decision:any;
-  try{decision=JSON.parse(fence?fence[1]!:body);}catch{throw new Error('owner_source_not_an_exact_decision');}
-  if(!exactKeys(decision,['schemaVersion','kind','proposalSha256','decision'])||decision.schemaVersion!==1||decision.kind!=='tongxu-owner-decision'||decision.proposalSha256!==proposalSha256||decision.decision!=='approve')throw new Error('owner_source_not_an_exact_decision');
-  const value=Object.freeze({profileSha256,proposalSha256,commentId,sourceNodeId:node.id as string,issue:profile.issue,repository:profile.repository,authorId:node.author.databaseId as number,editorId:node.editor?.databaseId??null,executorId:actor.databaseId as number,createdAt:comment.created_at as string,updatedAt:comment.updated_at as string,lastEditedAt:node.lastEditedAt as string|null,readAt,semanticSha256:hash(canonical(decision)),sourceBodySha256:hash(comment.body),sourceUrl:url,executionKind:profile.executionKind,graphRaw:Buffer.from(graphRaw),commentRaw:Buffer.from(commentRaw)});
+  const decision=parseOwnerDecision(comment.body,proposalSha256);
+  const issueState=node.issue?.state as 'OPEN'|'CLOSED'|undefined;
+  const closes=node.issue?.timelineItems?.nodes;
+  if(issueState!==undefined&&(!['OPEN','CLOSED'].includes(issueState)||!Array.isArray(closes)||closes.length>1||
+     closes.some(close=>!authorityTime(close?.createdAt)||Date.parse(close.createdAt)>Date.parse(readAt)+60000)))
+    throw new Error('owner_issue_lifetime_unverified');
+  const value=Object.freeze({profileSha256,proposalSha256,commentId,sourceNodeId:node.id as string,issue:profile.issue,repository:profile.repository,authorId:node.author.databaseId as number,editorId:node.editor?.databaseId??null,executorId:actor.databaseId as number,createdAt:comment.created_at as string,updatedAt:comment.updated_at as string,lastEditedAt:node.lastEditedAt as string|null,readAt,semanticSha256:hash(canonical(decision)),sourceBodySha256:hash(comment.body),sourceUrl:url,executionKind:profile.executionKind,
+    ...(issueState!==undefined?{issueState,lastIssueCloseAt:closes[0]?.createdAt??null}:{}),graphRaw:Buffer.from(graphRaw),commentRaw:Buffer.from(commentRaw)});
   verifiedObservations.add(value);return value;
 }
 
@@ -56,14 +68,28 @@ export const ownerCommentQuery=`query($id: ID!) {
       id fullDatabaseId body createdAt updatedAt lastEditedAt url
       author { __typename login ... on User { databaseId } }
       editor { __typename login ... on User { databaseId } }
-      issue { number repository { nameWithOwner } }
+      issue { number state repository { nameWithOwner }
+        timelineItems(last:1,itemTypes:[CLOSED_EVENT]) { nodes { ... on ClosedEvent { createdAt } } }
+      }
     }
   }
 }`;
 const exec=promisify(execFile);
+class OwnerSourceTransportFailure extends Error{
+  constructor(){super('owner_original_source_unavailable');}
+}
 /** This adapter has only two fixed reads. It accepts neither arbitrary queries
  * nor user supplied stdout, cookies, URLs or mutation flags. */
-export async function readOwnerSource(profile:AuthorityProfile,proposalSha256:string,commentId:number,evidenceDirectory:string):Promise<OwnerObservation> {
+export async function readOwnerSource(profile:AuthorityProfile,proposalSha256:string,commentId:number,evidenceDirectory:string,
+  retryDirectory?:()=>Promise<string>):Promise<OwnerObservation> {
+  try{return await readOwnerSourceOnce(profile,proposalSha256,commentId,evidenceDirectory);}
+  catch(error){
+    if(!(error instanceof OwnerSourceTransportFailure)||!retryDirectory)throw error;
+    await delay(1000);
+    return readOwnerSourceOnce(profile,proposalSha256,commentId,await retryDirectory());
+  }
+}
+async function readOwnerSourceOnce(profile:AuthorityProfile,proposalSha256:string,commentId:number,evidenceDirectory:string):Promise<OwnerObservation> {
   profile=parseAuthorityProfile(Buffer.from(canonical(profile)));
   if(!isAuthorityDigest(proposalSha256)||!Number.isSafeInteger(commentId)||commentId<=0)throw new Error('github_owner_read_identity_invalid');
   if(!isAbsolute(evidenceDirectory))throw new Error('owner_evidence_directory_must_be_absolute');
@@ -83,7 +109,15 @@ export async function readOwnerSource(profile:AuthorityProfile,proposalSha256:st
     await writeFile(join(evidenceDirectory,name+'-stdout.json'),stdout,{flag:'wx',mode:0o600});
     await writeFile(join(evidenceDirectory,name+'-stderr.txt'),stderr,{flag:'wx',mode:0o600});
     await writeFile(join(evidenceDirectory,name+'-exit.json'),JSON.stringify({exit,signal,finishedAt:new Date().toISOString()}),{flag:'wx',mode:0o600});
-    if(exit!==0||signal)throw new Error('owner_original_source_unavailable');
+    if(exit!==0||signal){
+      const diagnostic=stderr.toString();
+      const requestTarget=name==='comment-editor'?'Post "https://api.github.com/graphql"':
+        `Get "https://api.github.com/repos/${profile.repository}/issues/comments/${commentId}"`;
+      if(exit===1&&!signal&&!stdout.length&&(diagnostic.trim()===requestTarget+': EOF'||
+         /(?:TLS handshake timeout|^unexpected end of JSON input\s*$)/m.test(diagnostic)))
+        throw new OwnerSourceTransportFailure();
+      throw new Error('owner_original_source_unavailable');
+    }
     try{assertGhExecutableUnchanged(selected);}catch(e){await writeFile(join(evidenceDirectory,name+'-executable-changed.json'),canonical({reason:'gh_executable_changed_during_operation',phase:'after_process_exit',observationIssued:false}),{flag:'wx',mode:0o600});throw e;}return stdout;
   };
   const commentRaw=await run('comment',['api','--hostname','github.com','--method','GET','-H','Accept: application/vnd.github+json',`repos/${profile.repository}/issues/comments/${commentId}`]);

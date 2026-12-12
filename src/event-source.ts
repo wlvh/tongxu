@@ -1,5 +1,6 @@
 import { PublicationHttp,ordinaryFile } from './publication-http.js';
 import {join} from 'node:path';
+import {setTimeout as delay} from 'node:timers/promises';
 import { canonical } from './comparison.js';
 import { privateDirectory,hash } from './snapshot.js';
 import { shaPattern,validBranchRef } from './contract.js';
@@ -85,12 +86,21 @@ export async function readEventSource(profile:EventProfile,pr:number,directory:s
   await privateDirectory(directory,true);const records:SourceRead[]=[];let total=0,transportGap:string|null=null;
   const http=(H:string,target:string)=>new PublicationHttp(directory,p.ghExecutable,p.ghSha256,p.repository,pr,H,target,true,p.executionKind==='github'),root=`repos/${p.repository}`;
   const get=async(client:PublicationHttp,kind:string,endpoint:string,page=1)=>{
-    const reply=await client.request('GET',endpoint);total+=reply.body.length;if(total>maxBytes)throw new Error('event_source_aggregate_limit');
+    const reply=await client.request('GET',endpoint).catch(async error=>{
+      // Give each missing HTTP response one retry of the same read-only request.
+      // Both transport attempts are retained. The closing PR and target reads
+      // still have to agree with the opening pair before the result is current.
+      if(!(error instanceof Error)||!['publication_http_response_unknown','publication_http_timeout'].includes(error.message))throw error;
+      await delay(1000);
+      return client.request('GET',endpoint);
+    });
+    total+=reply.body.length;if(total>maxBytes)throw new Error('event_source_aggregate_limit');
     const record={kind,endpoint,page,status:reply.status,body:reply.body,headers:reply.headers,directory:reply.directory};records.push(record);
     const exit=JSON.parse((await ordinaryFile(join(reply.directory,'exit.json'),64*1024)).toString());if(exit.code!==0||exit.signal!==null||exit.failure!==null)throw new Error('event_source_process_failed');return record;
   };
   try{
-    const initial=http('0'.repeat(40),'source-read-placeholder'),first=decode(await get(initial,'pr',`${root}/pulls/${pr}`));
+    const initial=http('0'.repeat(40),'source-read-placeholder'),endpoint=`${root}/pulls/${pr}`;
+    const first=decode(await get(initial,'pr',endpoint));
     if(first.number!==pr||first.base?.repo?.id!==p.repositoryId||first.base.repo.full_name?.toLowerCase()!==p.repository.toLowerCase()||!shaPattern.test(first.head?.sha??'')||!validBranchRef(first.base?.ref))throw new Error('event_initial_candidate_invalid');
     const fixed=http(first.head.sha,first.base.ref),ref=`${root}/git/ref/heads/${encodeURIComponent(first.base.ref)}`;await get(fixed,'target',ref);
     for(const [kind,path] of [['comments',`issues/${pr}/comments`],['inline',`pulls/${pr}/comments`],['reviews',`pulls/${pr}/reviews`],['checks',`commits/${first.head.sha}/check-runs?filter=latest&`],['statuses',`commits/${first.head.sha}/statuses`]] as const){

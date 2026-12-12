@@ -1,7 +1,19 @@
+import {formalIntegrationStores} from './formal-integration-review.js';
 import {controlledSourceOperationMatches} from './resource-contract.js';
-import {exactKeys} from './authority-contract.js';
+import {actualMergeSubject,type ActualMergePacket} from './actual-merge-evidence.js';
+import {installRecompositionTestGuards} from './recomposition-test-guards.js';
+import {exactKeys,isAuthorityDigest,scopeBodyHash,type ScopeBody} from './authority-contract.js';
 import {registeredReceiverMetadata} from './receiver-metadata.js';
-import {FormalReviews} from './formal-review-store.js';
+import {FormalReviews,type FormalDeliveryCheckpoint,type FormalDeliveryReview} from './formal-review-store.js';
+import {compositionReviewReports,compositionReviewStores,requireReceiverFormalCheckpoint,type FormalCompositionReference,type FormalCompositionReview,type ReceiverFormalCheckpoint,type ReceiverFormalReview} from './formal-composition-delivery.js';
+import {assertCompositionGit,compositionGitProof,compositionPrefixes,sameCompositionGit,type CompositionGitOriginal} from './composition-git.js';
+import {compositionObservations,compositionVerification,matchesReviewedPrefix,reviewedCompositionCoverage,type CompositionObservations} from './composition-coverage.js';
+import {readCompositionReviewOriginal} from './composition-review.js';
+import {assertReviewCaptureFiles} from './project-review-recovery.js';
+import {compositionMemberWorkSha256,compositionReviewSourcesSha,compositionSourceBindings,compositionSourceStores,type CompositionReviewBasis,type CompositionReviewPartial,type CompositionReviewPlan,type CompositionReviewRecord,type CompositionReviewResult,type CompositionReviewSource,type CompositionReviewState} from './composition-review-contract.js';
+import {independentPeerCompany} from './formal-peer-policy.js';
+import {eventMaterialHash} from './event-source.js';
+import {validateFormalReview} from './formal-review-contract.js';
 import {IssueImplementations} from './issue-implementation-store.js';
 import type {ImplementationRequest} from './issue-implementation.js';
 import {parsePublicationPlan,publicationAuthorityPayloadSha} from './publication-contract.js';
@@ -29,7 +41,8 @@ import {RecompositionTestRecords,type RecompositionTestSource} from './recomposi
 import { DatabaseSync } from 'node:sqlite';
 import {withManagedRepairCapture,type ManagedRepairCapture} from './workspace-handoff-originals.js';
 import {repairContinuationContext,type RepairContinuation} from './repair-continuation-contract.js';
-import { lstat, writeFile, chmod } from 'node:fs/promises';
+import { writeFile, chmod } from 'node:fs/promises';
+import {lstatSync,realpathSync} from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { hash, privateDirectory } from './snapshot.js';
@@ -45,7 +58,7 @@ import { AuthorityRecords } from './authority-store.js';
 import type {OwnerObservation} from './authority-source.js';
 import { ResourceRecords, type ResourceOutcome } from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
-import { MergeRecords } from './merge-store.js';
+import { MergeRecords,type ManagedReleaseQuery } from './merge-store.js';
 import { EventRecords } from './event-store.js';
 import { SessionRecords } from './session-store.js';
 import { MessageRecords } from './message-store.js';
@@ -53,6 +66,10 @@ import { CoordinationRecords } from './coordination-store.js';
 import {parseCoordinationPlan,coordinationPlanId,type CoordinationPlan} from './coordination-contract.js';
 import { MessageResourceRecords } from './message-resource-store.js';
 import { TaskCandidateLinks } from './task-link-store.js';
+import {assertFormalDeliveryFile,sameFormalPR,type FormalDeliveryContext} from './formal-delivery-context.js';
+import {assertOrdinaryFormalWork,ordinaryCompositionWork,ordinaryFormalWork,type OrdinaryCompositionWork} from './formal-delivery-work.js';
+import {implementationFormalCriteria,implementationResultHead} from './implementation-owner-feedback.js';
+import type {FormalFrozenRequest} from './formal-review-host.js';
 import { observeTaskLinkSource,assertTaskLinkSourceCurrentSync } from './task-link-source.js';
 import { TaskInbox } from './task-inbox.js';
 import {TaskScopeFollowups} from './task-scope-followup-store.js';
@@ -64,8 +81,9 @@ import {LocalScopeControls} from './scope-controls.js';
 import {DeliveryRecords} from './delivery-store.js';
 import {DeliveryValidationRecords} from './delivery-validation-store.js';
 import {DeliveryAssessmentRecords} from './delivery-assessment-store.js';
+import {inspectIntegrationAcceptance} from './coding-workflow-source.js';
 import { inspectRolePrompt } from './role-prompts.js';
-import { currentEventSource,effectiveEventCandidate,storedEventMaterial } from './event-gates.js';
+import { currentEventSource,effectiveEventCandidate,storedEventMaterial,upgradeActualMergeEventGuards } from './event-gates.js';
 import {DeliveryWorkbenchRecords} from './delivery-workbench-store.js';
 import {OverallWorkbenchRecords} from './overall-workbench-store.js';
 import { rankQueue,parseQueuePreference,type RankItem,type SelectionHistory } from './event-contract.js';
@@ -143,12 +161,17 @@ export class QueueStore {
   }
   private publicationEffectCapabilities=new Map<string,{operation:string;stage:string}>();
   private activePublicationEffect:{operation:string;stage:string;directory:string;binding:Row}|null=null;
-  private constructor(readonly directory: string, private db: DatabaseSync) {}
+  private static databaseFileId(path:string){
+    const s=lstatSync(path,{bigint:true});
+    if(!s.isFile()||s.nlink!==1n||realpathSync(path)!==path)throw new Error('formal_delivery_source_changed');
+    return `${s.dev}:${s.ino}`;
+  }
+  private constructor(readonly directory: string, private db: DatabaseSync,private readonly databaseFile:string) {}
   static async create(directory: string, repository: string, seats = 2): Promise<QueueStore> {
     if (!repoPattern.test(repository) || !Number.isInteger(seats) || seats < 1 || seats > 8) throw new Error('invalid_queue_scope');
     await privateDirectory(directory, true);
     const path = join(directory, 'queue.sqlite'); await writeFile(path, '', { flag: 'wx', mode: 0o600 });
-    const db = new DatabaseSync(path); const q = new QueueStore(directory, db);
+    const file=QueueStore.databaseFileId(path), db = new DatabaseSync(path); const q = new QueueStore(directory, db,file);
     try {
       db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;');
       q.transaction(() => { db.exec(schema); db.prepare('INSERT INTO meta VALUES (?,?)').run('repository', repository.toLowerCase()); db.prepare('INSERT INTO meta VALUES (?,?)').run('seats', String(seats)); db.prepare('INSERT INTO meta VALUES (?,?)').run('mode', 'shadow'); });
@@ -158,9 +181,9 @@ export class QueueStore {
   static async open(directory: string): Promise<QueueStore> {
     return this.connect(directory, false);
   }
-  static async observe(directory: string, receiverMetadataFor: readonly string[] = [], invalidOutputFor: readonly string[] = [], collaborationFor: readonly string[] = []): Promise<Row> {
+  static async observe(directory: string, receiverMetadataFor: readonly string[] = [], invalidOutputFor: readonly string[] = [], collaborationFor: readonly string[] = [], selected?:readonly string[]): Promise<Row> {
     const q = await this.connect(directory, true);
-    try { return q.status(receiverMetadataFor,invalidOutputFor,collaborationFor); } finally { q.close(); }
+    try { return q.status(receiverMetadataFor,invalidOutputFor,collaborationFor,selected); } finally { q.close(); }
   }
   /** Read only the original queue/task repository binding. Project selection
    * must not initialize executors or inspect every other task's reports. */
@@ -171,6 +194,27 @@ export class QueueStore {
       for(const id of items){const candidate=parse(q.item(id),'candidate');if(candidate.repository?.toLowerCase()!==repository.toLowerCase())throw new Error('workbench_repository_mismatch');}
       return repository.toLowerCase() as string;
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  static async observeReceptionScope(directory:string,item:string){
+    const q=await this.connect(directory,true);
+    try{
+      q.db.exec('BEGIN');
+      const selected=q.item(item),candidate=parse(selected,'candidate');
+      if(candidate.kind==='development-task')return {anchor:null,individual:false,subjects:[]};
+      const anchor=q.formalDeliveryAnchor(item),packet=q.packet(selected.current_packet),summary=parse(packet,'summary');
+      const composition=(summary.composition??(summary.integration?q.integrationMaterial(packet,true)?.source.composition:null)) as Composition|undefined;
+      if(summary.integration&&!composition)throw new Error('formal_delivery_source_unavailable');
+      return {anchor,individual:!composition&&!summary.actualMerge,subjects:composition?currentMembers(composition):[anchor]};
+    }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  static async observeManagedRelease(directory:string,query:ManagedReleaseQuery){
+    const q=await this.connect(directory,true);
+    try{q.db.exec('BEGIN');return q.merges().releaseProof(query);}
+    finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  static async observeManagedReleaseCandidates(directory:string,commit:string){
+    const q=await this.connect(directory,true);
+    try{return q.merges().releaseCandidates(commit);}finally{q.close();}
   }
   /** Shared page/secretary reader. Operation identity is checked before any
    * original text is returned; the captured judgment is never rewritten. */
@@ -184,6 +228,82 @@ export class QueueStore {
         originalCandidate:e.manifest.candidate,scope:e.context.scope,arrangement:e.context.arrangement,packet:op.packet,currentPacket:item.current_packet,fingerprint:packet.fingerprint,manifestSha256:packet.manifest_hash,verificationSha256:packet.report_hash,inputSha256:receiver?.inputSha256,bindingHash:receiver?.bindingHash,materialMatchedAtReturn:r?.materialMatchedAtReturn,currentMaterialMatches:r?.currentMaterialMatches,
         supplement:material.supplement?{previousPacket:material.supplement.previousPacket,previousOperation:material.supplement.previousOperation,source:material.supplement.source,reason:material.supplement.reason,material:material.supplement.material}:null,sourceReferences:sources,productionActionAllowed:false}));
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  static async observeCompositionReview(directory:string,item:string,operation?:string){
+    const q=await this.connect(directory,true);
+    try{
+      q.db.exec('BEGIN');
+      const current=q.item(item).current_packet,packet=q.packet(current);
+      if(!parse(packet,'summary').composition&&!parse(packet,'summary').actualMerge)throw new Error('report_not_found');
+      const reports=q.db.prepare(`SELECT o.id AS operation,o.packet FROM operations o
+        JOIN events e ON e.object=o.id AND e.kind IN ('composition_review_returned','composition_review_closed_partial')
+        WHERE o.item=? ORDER BY e.id DESC LIMIT 64`).all(item) as Array<{operation:string;packet:number}>;
+      const report=operation?reports.find(r=>r.operation===operation):undefined;
+      if(operation&&!report)throw new Error('report_not_found');
+      const saved=report?q.compositionReviewState(item,report.packet):
+        q.holdingCompositionReview(item)??q.compositionReviewState(item,current);
+      if(operation&&!saved?.result&&!saved?.partial)throw new Error('report_not_found');
+      let state='waiting',reason:string|undefined,originalsVerified=false;
+      if(saved?.result&&(operation||!saved.stopped&&saved.result.approved)){
+        try{
+          const original=await readCompositionReviewOriginal(saved.record);
+          if(original&&canonical(original.result)===canonical(saved.result)){original.assertOriginals();originalsVerified=true;}
+        }catch{/* The saved reports stay readable even if the capture cannot be verified. */}
+      }
+      if(operation&&saved?.partial)try{
+        q.assertCompositionPartial(saved.record,saved.partial);
+        originalsVerified=true;
+      }catch{/* The historical first report remains readable. */}
+      if(saved?.stopped){
+        state='stopped';
+        if(saved.holdsTarget)reason='formal_composition_review_stop_settlement_pending';
+      }
+      else if(saved?.result&&saved.record.plan.packet!==current)state='historical';
+      else if(saved&&!saved.result)state='pending_or_unknown';
+      else if(saved?.result&&!saved.result.approved)state='needs_evidence';
+      else try{
+        if(saved&&!originalsVerified)throw new Error('formal_composition_review_originals_unavailable');
+        const authority=new AuthorityRecords(q.db,fn=>fn(),id=>q.authorityItem(id));
+        const configured=q.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get();
+        const executionKind=saved?.record.executionKind??(configured&&authority.configuration().profile.executionKind==='fixture'?'fixture':'native_capture');
+        const review=q.formalReceptionReview(item,current,executionKind);
+        if(!review)state='not_required';
+        else if(!('composition' in review))throw new Error('formal_delivery_composition_review_required');
+        else if('own' in review){
+          const basis=q.compositionReviewBasis(item,current,executionKind);
+          assertCompositionGit(basis.git,basis.composition);
+          state='pass';
+        }else{
+          if(review.git)assertCompositionGit(review.git.original,review.git.subject);
+          state='members_applicable';
+        }
+      }catch(error){
+        state=saved?'historical':'waiting';
+        reason=error instanceof Error&&/^[a-z_]+$/.test(error.message)?error.message:'formal_delivery_composition_review_required';
+      }
+      const status={state,reason,executionKind:saved?.record.executionKind,holdsTarget:saved?.holdsTarget??false,
+        sourceFreshness:'recorded_only_recheck_before_use' as const};
+      if(!operation)return {...status,packet:current,operation:saved?.record.operation??null,operationPacket:saved?.record.plan.packet??null,
+        stopped:saved?.stopped??false,reports};
+      const {record,result,partial}=saved!;
+      return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
+        originalsVerified,workSha256:record.workSha256,result,...(partial?{partialReview:partial.review,...(partial.turns?{partialTurns:partial.turns}:{})}:{})};
+    }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  static async observeCompositionReviewOwner(directory:string,item:string,prefix:string){
+    const q=await this.connect(directory,true);
+    try{q.db.exec('BEGIN');return q.compositionReviewOwner(item,prefix);}
+    finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+  }
+  compositionReviewOwner(item:string,prefix:string){
+    const read=()=>{
+      const selected=this.authorityItem(item),authority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id));
+      const owner=authority.forScope(selected.context.scope.id,{item,target:selected.candidate.targetRef});
+      const requests=owner.requests.filter(request=>request.proposal.kind==='confirm_action'&&
+        request.proposal.performerRole==='background'&&authority.proposal(request.proposalSha256).requestId.startsWith(prefix));
+      return {requests,adoption:owner.currentAdoption};
+    };
+    return this.db.isTransaction?read():this.transaction(read);
   }
   static async observeTaskEventSource(directory:string,itemId:string){
     const q=await this.connect(directory,true);
@@ -248,17 +368,22 @@ export class QueueStore {
   }
   private static async connect(directory: string, readOnly: boolean): Promise<QueueStore> {
     await privateDirectory(directory, false);
+    return this.connectStored(directory,readOnly);
+  }
+  private static connectStored(directory:string,readOnly:boolean){
+    const stat=lstatSync(directory);
+    if(!stat.isDirectory()||(stat.mode&0o077)||realpathSync(directory)!==directory)throw new Error('invalid_queue_storage');
     for (const name of ['queue.sqlite', 'queue.sqlite-wal', 'queue.sqlite-shm']) {
-      try { const st = await lstat(join(directory, name)); if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || (st.mode & 0o077)) throw new Error('invalid_queue_storage'); }
+      try { const st = lstatSync(join(directory, name)); if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || (st.mode & 0o077)) throw new Error('invalid_queue_storage'); }
       catch (e) { if (name === 'queue.sqlite' || (e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     }
-    const db = new DatabaseSync(join(directory, 'queue.sqlite'), { readOnly });
+    const path=join(directory,'queue.sqlite'), file=this.databaseFileId(path), db = new DatabaseSync(path, { readOnly });
     try {
       db.exec('PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;');
       if (readOnly) db.exec('PRAGMA query_only=ON;');
       const version = queueFeatureVersion(db);
       if (![3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(version) || (db.prepare("SELECT value FROM meta WHERE key='mode'").get() as Row)?.value !== 'shadow') throw new Error('unsupported_queue_schema_or_mode');
-      return new QueueStore(directory, db);
+      return new QueueStore(directory, db,file);
     } catch (e) { db.close(); throw e; }
   }
   close(): void { this.db.close(); }
@@ -347,9 +472,883 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private taskRecords(){return new TaskRecords(this.db,fn=>fn());}
   taskLinks(){return this.taskLinkRecords(fn=>this.transaction(fn));}
   private taskLinkRecords(transaction:<T>(f:()=>T)=>T){return new TaskCandidateLinks(this.db,transaction,this.taskRecords(),id=>{const item=this.item(id);if(parse(item,'candidate').kind==='development-task')throw new Error('task_link_requires_individual_pr_candidate');const packet=this.packet(item.current_packet),e=this.packetEvidence(packet);return {...this.authorityItem(id),manifestSha256:packet.manifest_hash,verificationSha256:packet.report_hash,collection:e.manifest,verification:e.report};});}
+  static ordinaryFormalTarget(store:string,source:string,requestId:string){
+    const q=this.connectStored(store,true);
+    try{
+      q.db.exec('BEGIN');
+      const records=q.issueImplementationRecords(fn=>fn()),root=records.findState(source,requestId);
+      if(!root?.operation)return null;
+      if(root.supplement)throw new Error('formal_original_project_work_changed');
+      const family=records.requests(source).filter(row=>row.logicalOwner===root.task);
+      const latest=family.findLast(row=>row.result?.status!=='cancelled_unstarted');
+      const criteria=latest?.result&&!latest.stopped&&implementationFormalCriteria(records.original(source,latest.id),
+        q.tasks().definition(latest.task),latest.result);
+      const tasks=new Set([root.task,...family.filter(row=>row.result?.completeCapture&&row.result.tests?.passed&&
+        ['completed','no_change'].includes(row.result.status)).map(row=>row.task)]);
+      const linkRecords=q.taskLinkRecords(fn=>fn());
+      return {target:{source,requestId,task:root.task,operation:root.operation},issue:root.issue,workflow:root.workflow,stopped:root.stopped,
+        catalogSha256:root.plan?.catalogSha256,settled:root.phase==='returned'&&family.every(row=>row.phase==='returned'),
+        ...(criteria?{coverage:{H:implementationResultHead(latest!.result!),criteria}}:{}),
+        links:[...tasks].flatMap(task=>linkRecords.state(task))};
+    }finally{q.close();}
+  }
   async refreshTaskLinkSource(id:string){this.taskLinks().configuration();const p=this.tasks().definition(id),source=await observeTaskLinkSource(p);this.transaction(()=>{this.taskRecords().observe(p,source.observation);this.taskLinkRecords(fn=>fn()).observe(source);});return source;}
   formalReviews(){return this.formalReviewRecords(fn=>this.transaction(fn));}
-  private formalReviewRecords(transaction:<T>(f:()=>T)=>T){return new FormalReviews(this.db,transaction,new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)),()=>this.resourceRecords(fn=>fn()),item=>this.authorityItem(item),(item,run)=>this.beginCurrent(item,run),id=>this.evaluateCurrent(id));}
+  formalDeliveryAnchor(item:string){
+    const c=parse(this.item(item),'candidate');
+    if(c.kind==='development-task'||!Number.isSafeInteger(c.pr))throw new Error('formal_delivery_source_unavailable');
+    return {repository:c.repository as string,pr:c.pr as number};
+  }
+  private assertFormalDeliveryAnchor(source:FormalDeliveryContext['sources'][number]){
+    if(!sameFormalPR(this.formalDeliveryAnchor(source.item),source))throw new Error('formal_delivery_source_changed');
+  }
+  formalDeliveryContexts(){
+    return (this.db.prepare("SELECT value FROM meta WHERE key LIKE 'formal-delivery-context:%'").all() as Row[])
+      .map(row=>JSON.parse(this.blob(row.value).toString()) as FormalDeliveryContext);
+  }
+  registerFormalDeliveryContext(context:FormalDeliveryContext){
+    return this.transaction(()=>{
+      const bytes=Buffer.from(canonical(context)),sha=hash(bytes);
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);
+      this.db.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value')
+        .run('formal-delivery-context:'+hash(context.plan.path),sha);
+    });
+  }
+  private formalDeliveryMembers(packet:Row){
+    const summary=parse(packet,'summary'),composition=summary.composition??(summary.integration?this.integrationMaterial(packet,false)?.source.composition:null);
+    return composition?currentMembers(composition):[];
+  }
+  private openFormalDeliverySource(source:FormalDeliveryContext['sources'][number]){
+    let other:QueueStore;
+    try{other=QueueStore.connectStored(source.store,true);}
+    catch{throw new Error('formal_delivery_source_unavailable');}
+    try{
+      other.db.exec('BEGIN');
+      other.assertFormalDeliveryAnchor(source);
+      return other;
+    }catch(error){
+      other.close();
+      if(error instanceof Error&&error.message==='formal_delivery_source_changed')throw error;
+      throw new Error('formal_delivery_source_unavailable',{cause:error});
+    }
+  }
+  formalDeliveryReview(item:string,packet:number,executionKind:string):FormalDeliveryReview|null{
+    return this.db.isTransaction?this.checkedFormalDeliveryReview(item,packet,executionKind):
+      this.transaction(()=>this.checkedFormalDeliveryReview(item,packet,executionKind));
+  }
+  private withFormalDeliveryEffect<T>(delivery:Pick<FormalDeliveryCheckpoint,'originStore'|'integrationStores'>|null|undefined,effect:(assertFiles:()=>void)=>T):T{
+    if(delivery?.integrationStores)return this.withFormalCompositionEffect(delivery.integrationStores,(_locked,assertFiles)=>effect(assertFiles));
+    const store=delivery?.originStore;
+    if(!store)return effect(()=>{});
+    if(store===this.directory||this.db.isTransaction)throw new Error('formal_delivery_source_lock_order');
+    let original:QueueStore;
+    try{original=QueueStore.connectStored(store,false);}
+    catch(error){throw new Error('formal_delivery_source_unavailable',{cause:error});}
+    // As in published repair handoff, take the formal queue before the
+    // consumer queue. The consumer rechecks the reference under both locks.
+    try{return original.transaction(()=>effect(()=>{}));}finally{original.close();}
+  }
+  private withFormalCompositionEffect<T>(stores:readonly string[],effect:(locked:ReadonlyMap<string,QueueStore>,assertFiles:()=>void)=>T,commit=true):T{
+    if(this.db.isTransaction)throw new Error('formal_delivery_source_lock_order');
+    const queues=new Map<string,QueueStore>();
+    try{
+      // Include the consumer in the same order so overlapping compositions
+      // never hold different first locks for the same set of queues.
+      for(const store of [...new Set([...stores,this.directory])].sort()){
+        try{
+          const q=store===this.directory?this:QueueStore.connectStored(store,false);
+          queues.set(store,q);
+          q.db.exec('BEGIN IMMEDIATE');
+        }catch(error){throw new Error('formal_delivery_source_unavailable',{cause:error});}
+      }
+      const result=effect(queues,()=>{
+        for(const q of queues.values())if(QueueStore.databaseFileId(join(q.directory,'queue.sqlite'))!==q.databaseFile)
+          throw new Error('formal_delivery_source_changed');
+      });
+      if(commit)this.db.exec('COMMIT');
+      return result;
+    }finally{
+      for(const q of [...queues.values()].reverse()){
+        if(q.db.isTransaction)q.db.exec('ROLLBACK');
+        if(q!==this)q.close();
+      }
+    }
+  }
+  static withWorkflowReleaseSources<T>(directory:string,stores:readonly string[],effect:(locked:ReadonlyMap<string,QueueStore>,assertFiles:()=>void)=>T){
+    const q=this.connectStored(directory,false);
+    try{return q.withFormalCompositionEffect(stores,effect,false);}finally{q.close();}
+  }
+  workflowReleaseSnapshot(entry:string,item:string,operation:string){
+    const read=()=>{
+      const records=this.formalReviewRecords(fn=>fn()),state=records.state(operation);
+      const row=this.item(item),packet=this.packet(row.current_packet),{context,report}=this.packetEvidence(packet);
+      const latest=records.latestEntryOperation(entry),result=state.terminal?.result;
+      const adoption=state.request.material.adoptedScope?.adoption;
+      const owner=adoption?new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id))
+        .forScope(context.scope.id,{item,target:state.request.candidate.target}):null;
+      const applicable=(!latest||latest===operation)&&!state.stopped&&!state.holdsTarget&&state.resourcesSettled&&
+        state.request.executionKind==='native_capture'&&!state.request.peerMode&&result?.status==='pass'&&!result.formalPeer&&
+        !row.observation_conflict&&(!owner||owner.currentAdoption===adoption);
+      const inputs={latest,request:state.requestSha256??hash(canonical(state.request)),terminal:hash(canonical(result??null)),packet:packet.id,
+        fingerprint:packet.fingerprint,report:packet.report_hash,adoption:owner?.currentAdoption,
+        sources:this.eventSourceStates(row).map(({registered,current,materialBound,state,index,profile,reason})=>({registered,current,materialBound,
+          candidate:state?.candidate,complete:state?.complete,material:index?.result?.semantic&&eventMaterialHash(index.result.semantic),profile,reason}))};
+      return {applicable,sha256:hash(canonical(inputs)),reportId:report.id};
+    };
+    return this.db.isTransaction?read():this.transaction(read);
+  }
+  private ordinaryDeliveryWork(context:FormalDeliveryContext,source:FormalDeliveryContext['sources'][number],candidate:Row,catalogBytes:Buffer){
+    if(!context.projectWork)return null;
+    const catalog=JSON.parse(catalogBytes.toString());
+    const entry=catalog.entries?.find((entry:Row)=>entry.id===source.entry&&entry.source===source.id);
+    if(!entry?.issue)throw new Error('formal_delivery_configuration_changed');
+    return ordinaryFormalWork(context.projectWork,{...source,H:candidate.H,B:candidate.B,target:candidate.targetRef},entry.issue);
+  }
+  private matchingFormalDeliverySources(contexts:FormalDeliveryContext[],subjects:Pick<Candidate,'repository'|'pr'>[]){
+    const matches=new Map<string,{source:FormalDeliveryContext['sources'][number];context:FormalDeliveryContext}>();
+    for(const context of contexts)for(const source of context.sources){
+      if(!subjects.some(subject=>sameFormalPR(subject,source)))continue;
+      const key=canonical(source),old=matches.get(key)?.context;
+      if(old&&canonical([old.catalog,old.projectWork??null,old.implementation??null])!==
+         canonical([context.catalog,context.projectWork??null,context.implementation??null]))
+        throw new Error('formal_delivery_source_ambiguous');
+      matches.set(key,{source,context});
+    }
+    if(contexts.some(context=>context.unresolved))throw new Error('formal_delivery_source_unavailable');
+    return [...matches.values()];
+  }
+  private compositionMemberItems(member:Composition['subject']['members'][number],scopeId:string){
+    const {candidate,manifestHash}=member;
+    const candidates=this.db.prepare(`SELECT i.* FROM items i JOIN packets p ON p.id=i.current_packet
+      WHERE p.manifest_hash=? AND json_type(p.summary,'$.composition') IS NULL AND json_type(p.summary,'$.integration') IS NULL`).all(manifestHash) as Row[];
+    return candidates.filter(row=>parse(row,'context').scope.id===scopeId&&sameFormalPR(parse(row,'candidate'),candidate));
+  }
+  private compositionMemberSource(member:Composition['subject']['members'][number],scopeId:string,executionKind:string,
+    issue:CompositionReviewSource['issue'],fallback?:string):CompositionReviewSource{
+    const {candidate,index}=member,exact=this.compositionMemberItems(member,scopeId);
+    if(exact.length>1||!exact.length&&fallback===undefined)throw new Error('formal_composition_review_member_source_required');
+    const anchor=exact[0]??this.item(fallback!),original=this.packet(anchor.current_packet);
+    this.packetEvidence(original);
+    const observation=currentEventSource(this.db,effectiveEventCandidate(candidate,anchor.latest_source_observation),anchor.id,original.id);
+    if(!observation.registered||!observation.current||!observation.materialBound||!observation.index?.result.semantic||
+       (observation.profile.executionKind==='fixture')!==(executionKind==='fixture'))
+      throw new Error('formal_composition_review_member_source_changed');
+    return {index,store:this.directory,item:anchor.id,packet:original.id,profile:observation.profile,issue,
+      materialSha256:eventMaterialHash(observation.index.result.semantic),knownPublished:observation.index.knownPublished??[]};
+  }
+  compositionReviewBasis(item:string,packet:number,executionKind:string,locked?:ReadonlyMap<string,QueueStore>):CompositionReviewBasis{
+    const read=():CompositionReviewBasis=>{
+      const selected=this.authorityItem(item),originalPacket=this.packet(packet),summary=parse(originalPacket,'summary');
+      const actual=this.actualMergeOriginal(originalPacket),composition=(actual?.composition??summary.composition) as Composition|undefined;
+      if(!composition||selected.packet!==packet||selected.subjectSha256!==(actual?null:composition.sha256)||!selected.current||!selected.evidenceComplete||
+         selected.prerequisites.length||!composition.subject.testedHead||selected.tree!==composition.subject.testedTree)
+        throw new Error('formal_composition_review_candidate_changed');
+      const {report}=this.packetEvidence(originalPacket),git=this.compositionGit(originalPacket.report_hash,composition);
+      if(report.schemaVersion!==2||!git)throw new Error('formal_composition_review_registered_verification_required');
+      const plan=JSON.parse(this.blob(report.planHash).toString());
+      const authority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id));
+      const scope=authority.forScope(selected.context.scope.id,{item,target:composition.subject.targetRef}).currentAdoption;
+      if(!scope)throw new Error('formal_adopted_scope_required');
+      if(actual){
+        const proposal=authority.inspectRecordedDecision(scope).proposal;
+        if(proposal.kind!=='adopt_scope'||scopeBodyHash(proposal.body)!==actual.actualMerge.scopeBodySha256)
+          throw new Error('actual_version_scope_mismatch');
+      }
+      const members=currentMembers(composition).map(c=>composition.subject.members.findLast(member=>member.candidate.pr===c.pr)!);
+      const matches=actual?[]:this.matchingFormalDeliverySources(this.formalDeliveryContexts(),members.map(member=>member.candidate));
+      const opened=new Map<string,QueueStore>([[this.directory,this]]);
+      try{
+        const sources=actual?[]:members.map(member=>{
+          const {candidate}=member,links=matches.filter(({source})=>sameFormalPR(source,candidate));
+          if(links.length>1)throw new Error('formal_delivery_source_ambiguous');
+          const link=links[0],store=link?.source.store??this.directory;
+          let origin=locked?.get(store)??opened.get(store),issue:CompositionReviewBasis['sources'][number]['issue']=null;
+          let work:OrdinaryCompositionWork|undefined;
+          if(locked&&!origin)throw new Error('formal_delivery_source_changed');
+          if(link){
+            assertFormalDeliveryFile(link.context.plan);
+            const bytes=assertFormalDeliveryFile(link.context.catalog),catalog=JSON.parse(bytes.toString());
+            const entry=catalog.entries.find((e:Row)=>e.id===link.source.entry&&e.source===link.source.id);
+            if(!entry?.issue)throw new Error('formal_delivery_configuration_changed');
+            const ref={number:entry.issue.number,bodySha256:entry.issue.bodySha256};
+            issue=ref;
+            work=ordinaryCompositionWork(link.context,this.ordinaryDeliveryWork(link.context,link.source,candidate,bytes),
+              {...candidate,target:candidate.targetRef},ref);
+            if(work&&locked&&!locked.has(work.store))throw new Error('formal_delivery_source_changed');
+            if(!origin){origin=this.openFormalDeliverySource(link.source);opened.set(store,origin);}
+            origin.assertFormalDeliveryAnchor(link.source);
+          }
+          origin??=this;
+          const scopeId=link?parse(origin.item(link.source.item),'context').scope.id:selected.context.scope.id;
+          return {...origin.compositionMemberSource(member,scopeId,executionKind,issue,link?undefined:item),...(work?{work}:{})};
+        });
+        if(!actual&&new Set(sources.map(s=>s.profile.repositoryId)).size!==1)throw new Error('formal_composition_review_repository_changed');
+        return {item,packet,fingerprint:selected.fingerprint,composition,git,context:selected.context,scope,sources,
+          ...(actual?{actualMerge:actual.actualMerge,actualMergeRepositoryId:actual.repositoryId}:{}),
+          verification:{planSha256:report.planHash,dependencySha256:report.dependencyHash,runtime:report.toolVersions,
+            registeredTools:plan.tools.map(({id,argv,timeoutMs,expectedSampleIds}:Row)=>({id,argv,timeoutMs,...(expectedSampleIds?{expectedSampleIds}:{})})),
+            stages:(report.stages as Row[]).map(s=>({index:s.index,tools:s.tools.map((t:Row)=>({id:t.id,exitCode:t.exitCode,
+              stdoutSha256:t.stdout.sha256,stderrSha256:t.stderr.sha256,sandboxSha256:t.sandbox.sha256,
+              ...(actual?{environment:JSON.parse(this.blob(t.sandbox.sha256).toString()).connection}:{}),
+              ...(t.result&&t.sampleSet?{structured:{sha256:t.result.sha256,observations:t.sampleSet}}:{})}))}))}};
+      }finally{
+        for(const q of opened.values())if(q!==this){if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+      }
+    };
+    return this.db.isTransaction?read():this.transaction(read);
+  }
+  compositionReviewState(item:string,packet:number):CompositionReviewState|null{
+    const op=this.db.prepare('SELECT * FROM operations WHERE item=? AND packet=?').get(item,packet) as Row|undefined;
+    if(!op)return null;
+    const rows=this.db.prepare("SELECT kind,data,observed_at FROM events WHERE object=? AND kind IN ('composition_review_registered','composition_review_returned','composition_review_stopped','composition_review_closed_unstarted','composition_review_closed_partial') ORDER BY id").all(op.id) as Row[];
+    const first=rows.find(row=>row.kind==='composition_review_registered');
+    if(!first)return null;
+    const registration=JSON.parse(first.data),record=JSON.parse(this.blob(registration.sha256).toString()) as CompositionReviewRecord;
+    if(record.plan.item!==item||record.plan.packet!==packet||record.operation!==op.id)throw new Error('formal_composition_review_original_changed');
+    if(canonical(registration)!==canonical(this.compositionReviewRegistration(record,registration.sha256)))
+      throw new Error('formal_composition_review_original_changed');
+    const last=rows.find(row=>row.kind==='composition_review_returned');
+    const closed=rows.find(row=>row.kind==='composition_review_closed_unstarted');
+    const partial=rows.find(row=>row.kind==='composition_review_closed_partial');
+    const operationResult=parse(op,'result');
+    const holdsTarget=op.status==='complete'&&operationResult?.status==='evaluated'&&!operationResult.receiver&&
+      !!this.db.prepare('SELECT 1 FROM claims WHERE target=? AND operation=? AND generation=?').get(op.target,op.id,op.generation);
+    return {record,stopped:rows.some(row=>row.kind==='composition_review_stopped'),
+      holdsTarget,...(closed?{unstarted:{at:closed.observed_at,originalsSha256:JSON.parse(closed.data).originalsSha256}}:{}),
+      ...(partial?{partial:JSON.parse(this.blob(JSON.parse(partial.data).sha256).toString()) as CompositionReviewPartial}:{}),
+      result:last?JSON.parse(this.blob(JSON.parse(last.data).sha256).toString()) as CompositionReviewResult:null};
+  }
+  holdingCompositionReview(item:string):CompositionReviewState|null{
+    const row=this.db.prepare(`SELECT o.packet FROM claims c JOIN operations o ON o.id=c.operation AND o.generation=c.generation
+      WHERE o.item=? AND o.status='complete' AND json_extract(o.result,'$.status')='evaluated' AND json_extract(o.result,'$.receiver') IS NULL
+      AND EXISTS (SELECT 1 FROM events e WHERE e.object=o.id AND e.kind='composition_review_registered')`).get(item) as Row|undefined;
+    if(!row)return null;
+    const state=this.compositionReviewState(item,row.packet);
+    if(!state?.holdsTarget)throw new Error('formal_composition_review_original_changed');
+    return state;
+  }
+  private compositionReviewRegistration(record:CompositionReviewRecord,sha256:string){
+    return {sha256,packet:record.plan.packet,authorityIntent:record.intent,planSha256:hash(canonical(record.plan)),
+      resourceRequests:record.resources.map(resourceRequestHash)};
+  }
+  preparedCompositionReviewPacket(plan:CompositionReviewPlan){
+    const current=this.packet(this.item(plan.item).current_packet),summary=parse(current,'summary');
+    const revision=summary.compositionReviewRequirements;
+    if(revision?.previousPacket!==plan.packet||(summary.composition?.sha256??this.actualMergeOriginal(current)?.composition.sha256)!==plan.subjectSha256||
+       canonical(revision.issue)!==canonical(plan.issue))return plan.packet;
+    const previous=this.packet(plan.packet);
+    return current.manifest_hash===previous.manifest_hash&&current.report_hash===previous.report_hash&&
+      current.context_hash===previous.context_hash?current.id as number:plan.packet;
+  }
+  reviseCompositionReviewRequirements(record:CompositionReviewRecord,basis:CompositionReviewBasis,issue:CompositionReviewPlan['issue'],retry:boolean){
+    return this.transaction(()=>{
+      const {item,packet}=record.plan,previous=this.compositionReviewState(item,packet);
+      if(!previous||canonical(previous.record)!==canonical(record)||!previous.result&&!previous.unstarted&&!previous.partial||
+         previous.holdsTarget||!this.compositionReviewResourcesSettled(previous))
+        throw new Error('formal_composition_review_original_active_or_unknown');
+      const {op}=this.receiverOperation(record.operation),original=this.packet(packet);
+      if(op.status!=='complete'||this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))
+        throw new Error('formal_composition_review_original_active_or_unknown');
+      const current=this.compositionReviewBasis(item,packet,record.executionKind);
+      const memberWorkSha256=compositionMemberWorkSha256(current.sources);
+      const changedWork=memberWorkSha256!==undefined&&memberWorkSha256!==record.memberWorkSha256;
+      const previousSources=record.material.orderedComposition?.sources as Array<{index:number;work?:{id:string}}>|undefined;
+      if(previous.partial)this.assertCompositionPartial(record,previous.partial);
+      const canRetry=retry&&!!(previous.unstarted||previous.result||previous.partial);
+      if(issue.number!==record.plan.issue.number||issue.bodySha256===record.plan.issue.bodySha256&&!changedWork&&!canRetry||
+         previousSources?.some(previous=>previous.work&&!current.sources.some(source=>source.index===previous.index&&source.work?.work.id===previous.work!.id))||
+         current.composition.sha256!==record.plan.subjectSha256||current.fingerprint!==basis.fingerprint||
+         compositionReviewSourcesSha(current)!==compositionReviewSourcesSha(basis))
+        throw new Error('formal_composition_review_requirements_changed');
+      // Only the effective requirements advance. Keep the original verification
+      // and both audit operations on their respective immutable packets.
+      const revision={previousPacket:packet,previousOperation:record.operation,issue,...(memberWorkSha256?{memberWorkSha256}:{})};
+      const summary={...parse(original,'summary'),baseFingerprint:this.basePacketFingerprint(original),compositionReviewRequirements:revision};
+      const fingerprint=hash(canonical({previous:original.fingerprint,compositionReviewRequirements:revision}));
+      const inserted=this.db.prepare(`INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at)
+        VALUES(?,?,?,?,?,?,?)`).run(item,fingerprint,original.manifest_hash,original.report_hash,original.context_hash,JSON.stringify(summary),now());
+      const next=Number(inserted.lastInsertRowid);
+      this.db.prepare('UPDATE items SET current_packet=? WHERE id=?').run(next,item);
+      this.rebindUnchangedSource(item);
+      this.event('composition_review_requirements_revised',item,{...revision,previousIssue:record.plan.issue,packet:next,verificationSha256:original.report_hash});
+      return this.item(item).current_packet as number;
+    });
+  }
+  private checkCompositionReview(record:CompositionReviewRecord,observations:OwnerObservation[],locked:ReadonlyMap<string,QueueStore>,held:boolean){
+    const {plan,operation,intent}=record,state=this.compositionReviewState(plan.item,plan.packet),op=this.receiverOperation(operation).op;
+    if(!state||canonical(state.record)!==canonical(record)||state.stopped||state.result||op.status!=='complete'||
+       !this.db.prepare('SELECT 1 FROM claims WHERE target=? AND operation=? AND generation=?').get(op.target,op.id,op.generation))
+      throw new Error('formal_composition_review_stopped_or_unresolved');
+    const basis=this.compositionReviewBasis(plan.item,plan.packet,record.executionKind,locked);
+    this.compositionReviewAuthority(record,basis,observations);
+    if(held)for(const resource of record.resources)this.resourceRecords(fn=>fn()).requireHeldForExecution(resourceRequestHash(resource),operation,intent);
+  }
+  private compositionReviewAuthority(record:CompositionReviewRecord,basis:CompositionReviewBasis,observations:OwnerObservation[]){
+    const authority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id)),action=authority.refreshReservedAction(record.intent,observations);
+    if(compositionReviewSourcesSha(basis)!==record.sourceSha256||basis.composition.sha256!==record.plan.subjectSha256||action.adoption!==basis.scope||
+       action.request.formalWorkSha256!==record.workSha256||action.request.action!=='receive'||action.request.item!==basis.item||
+       action.role!=='background'||action.request.paths.length||action.binding?.packet!==basis.packet||action.binding.fingerprint!==basis.fingerprint||
+       action.authorization!==record.plan.authorization||(action.executionKind==='fixture')!==(record.executionKind==='fixture')||
+       canonical([...action.request.resourceRefs].sort())!==canonical(record.resources.map(r=>r.resourceRef).sort())||
+       record.resources.some(r=>r.operation!==record.operation||r.authorityIntent!==record.intent||r.actionSha256!==action.requestSha256||r.role!==action.role))
+      throw new Error('formal_composition_review_exact_authority_required');
+    if(this.db.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get()&&!record.resources.length)
+      throw new Error('formal_resource_binding_required');
+  }
+  registerCompositionReview(record:CompositionReviewRecord,stores:string[],observations:OwnerObservation[],assertCurrent:()=>void){
+    return this.withFormalCompositionEffect(stores,(locked,assertFiles)=>{
+      const {plan,operation}=record,old=this.compositionReviewState(plan.item,plan.packet);
+      if(old){if(canonical(old.record)!==canonical(record))throw new Error('formal_composition_review_original_is_fixed');return old;}
+      const basis=this.compositionReviewBasis(plan.item,plan.packet,record.executionKind,locked);
+      const revision=parse(this.packet(plan.packet),'summary').compositionReviewRequirements;
+      if(revision&&revision.issue.number!==plan.issue.number||
+         record.memberWorkSha256!==compositionMemberWorkSha256(basis.sources))
+        throw new Error('formal_composition_review_requirements_changed');
+      const project=record.workbenchProject;
+      if(project&&(!Number.isSafeInteger(project.account)||project.account<1||
+         project.fullName.toLowerCase()!==basis.composition.subject.repository.toLowerCase()||
+         basis.sources.some(source=>source.profile.repositoryId!==project.repository)))
+        throw new Error('formal_composition_review_repository_changed');
+      this.compositionReviewAuthority(record,basis,observations);
+      const {op,result,receiver}=this.receiverOperation(operation);
+      if(op.item!==plan.item||op.packet!==plan.packet||op.status!=='complete'||receiver||result?.status!=='evaluated'||
+         this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('formal_composition_review_target_occupied');
+      const seats=Number((this.db.prepare("SELECT value FROM meta WHERE key='seats'").get() as Row).value);
+      if((this.db.prepare('SELECT COUNT(*) AS n FROM claims').get() as Row).n>=seats)throw new Error('reception_seats_full');
+      assertFiles();assertCurrent();
+      const bytes=Buffer.from(canonical(record)),sha256=hash(bytes);
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
+      this.db.prepare('INSERT INTO claims VALUES(?,?,?)').run(op.target,op.id,op.generation);
+      this.event('composition_review_registered',op.id,this.compositionReviewRegistration(record,sha256));
+      return this.compositionReviewState(plan.item,plan.packet)!;
+    });
+  }
+  compositionReviewEffect<T>(record:CompositionReviewRecord,stores:string[],observations:OwnerObservation[],seat:'correctness'|'impact',assertCurrent:()=>void,effect:()=>T):T{
+    return this.withFormalCompositionEffect(stores,(locked,assertFiles)=>{
+      this.checkCompositionReview(record,observations,locked,true);
+      assertFiles();assertCurrent();
+      this.event('composition_review_dispatched',record.operation,{seat,workSha256:record.workSha256});
+      return effect();
+    });
+  }
+  beginCompositionReviewCapture(record:CompositionReviewRecord){return this.transaction(()=>{
+    const state=this.compositionReviewState(record.plan.item,record.plan.packet);
+    if(!state?.holdsTarget||state.stopped||state.result||canonical(state.record)!==canonical(record))
+      throw new Error('formal_composition_review_stopped_or_unresolved');
+    if(!this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind='composition_review_capture_started'").get(record.operation))
+      this.event('composition_review_capture_started',record.operation,{workSha256:record.workSha256});
+  });}
+  originalCompositionReviewGit(record:CompositionReviewRecord){
+    const {packet,item,subjectSha256}=record.plan,original=this.packet(packet);
+    const composition=(parse(original,'summary').composition??this.actualMergeOriginal(original)?.composition) as Composition|undefined;
+    if(original.item!==item||!composition||composition.sha256!==subjectSha256||
+       canonical(composition.subject)!==canonical(record.material.orderedComposition?.subject))
+      throw new Error('formal_composition_review_original_changed');
+    this.packetEvidence(original);
+    const git=this.compositionGit(original.report_hash,composition);
+    if(!git||canonical(git.proof)!==canonical(record.material.orderedComposition?.git))
+      throw new Error('formal_composition_review_original_changed');
+    assertCompositionGit(git,composition);
+    return git.objects;
+  }
+  private assertCompositionPartial(record:CompositionReviewRecord,partial:CompositionReviewPartial){
+    this.originalCompositionReviewGit(record);
+    assertReviewCaptureFiles(record.directory,partial.files);
+  }
+  closePartialCompositionReview(record:CompositionReviewRecord,partial:CompositionReviewPartial,assertOriginals:()=>void){
+    return this.transaction(()=>{
+      const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
+      if(!state||!state.stopped&&!partial.unjudged||state.result||state.unstarted||canonical(state.record)!==canonical(record))
+        throw new Error('formal_composition_review_stopped_or_unresolved');
+      const dispatches=(this.db.prepare("SELECT data FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id").all(operation) as Row[])
+        .map(row=>JSON.parse(row.data));
+      const {review,materialSha256}=partial,turns=partial.turns??[{seat:'correctness',phase:'initial',materialSha256,review}];
+      const unjudged=partial.unjudged;
+      const expected=[...turns,...(unjudged?[unjudged]:[])].map(({seat})=>({seat,workSha256:record.workSha256}));
+      const onlyPrimary=!!unjudged&&turns.length===1;
+      if(canonical(dispatches)!==canonical(expected)||materialSha256!==hash(canonical(record.material))||
+         unjudged&&(plan.peer.tool!=='agy'||!partial.turns||unjudged.seat!=='impact'||unjudged.sessionId===review.sessionId||
+           !unjudged.sessionId||!isAuthorityDigest(unjudged.inputSha256)||!isAuthorityDigest(unjudged.rawSha256)||
+           !['native_model_refused','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(unjudged.reason)||
+           (unjudged.reason==='native_model_refused')!==!!unjudged.refusal||
+           !!unjudged.refusal&&hash(unjudged.refusal)!==unjudged.rawSha256)||
+         turns[0]?.seat!=='correctness'||turns[0].phase!=='initial'||turns[0].materialSha256!==materialSha256||
+         canonical(turns[0].review)!==canonical(review)||partial.turns&&!onlyPrimary&&(turns[1]?.seat!=='impact'||turns[1].phase!=='initial'||
+          turns[1].materialSha256!==materialSha256||turns[1].review.sessionId===review.sessionId)||
+         turns.filter(({phase})=>phase==='exchange').length>1||turns.some(turn=>
+           turn.review.company!==(turn.seat==='correctness'?'OpenAI':independentPeerCompany(plan.peer.tool))||!turn.review.sessionId||
+           turn.review.reportSha256!==hash(canonical(validateFormalReview(turn.review.report,record.material.head,turn.materialSha256)))))
+        throw new Error('formal_composition_review_original_changed');
+      assertOriginals();
+      this.assertCompositionPartial(record,partial);
+      if(state.partial){
+        if(canonical(state.partial)!==canonical(partial))throw new Error('formal_composition_review_original_changed');
+        return state;
+      }
+      this.receiverClaim(this.receiverOperation(operation).op);
+      const bytes=Buffer.from(canonical(partial)),sha256=hash(bytes);
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
+      this.event('composition_review_closed_partial',operation,{sha256});
+      return this.compositionReviewState(plan.item,plan.packet)!;
+    });
+  }
+  finishCompositionReview(record:CompositionReviewRecord,result:CompositionReviewResult,assertOriginals:()=>void){
+    return this.transaction(()=>{
+      const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
+      if(!state||state.unstarted||state.partial||canonical(state.record)!==canonical(record))throw new Error('formal_composition_review_original_changed');
+      if(state.result){if(canonical(state.result)!==canonical(result))throw new Error('formal_composition_review_original_changed');return state;}
+      const op=this.receiverOperation(operation).op;this.receiverClaim(op);
+      for(const seat of ['correctness','impact'])if((this.db.prepare("SELECT COUNT(*) AS n FROM events WHERE object=? AND kind='composition_review_dispatched' AND json_extract(data,'$.seat')=?").get(op.id,seat) as Row).n<2)
+        throw new Error('formal_composition_review_original_exchange_required');
+      const [correctness,impact]=result.reviews;
+      if(result.reviews.length!==2||correctness?.company!=='OpenAI'||impact?.company!==independentPeerCompany(plan.peer.tool)||correctness.sessionId===impact.sessionId||
+         !correctness.sessionId||!impact.sessionId||result.approved!==(result.reviews.every(seat=>seat.report.verdict==='PASS')&&!result.unresolvedFindings?.length))
+        throw new Error('formal_composition_review_original_exchange_required');
+      for(const seat of result.reviews)if(hash(canonical(validateFormalReview(seat.report,record.material.head,result.materialSha256)))!==seat.reportSha256)
+        throw new Error('formal_composition_review_original_changed');
+      assertOriginals();
+      const bytes=Buffer.from(canonical(result)),sha256=hash(bytes);
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);
+      this.event('composition_review_returned',op.id,{sha256});
+      return this.compositionReviewState(plan.item,plan.packet)!;
+    });
+  }
+  closeUnstartedCompositionReview(record:CompositionReviewRecord,proof?:{sha256:string;assertCurrent:()=>void}){return this.transaction(()=>{
+    const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
+    if(!state?.stopped||state.result||canonical(state.record)!==canonical(record)||
+       this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind='composition_review_dispatched'").get(operation))
+      throw new Error('formal_composition_review_stopped_or_unresolved');
+    if(proof)proof.assertCurrent();
+    else if(!record.captureStartRequired||lstatSync(record.directory,{throwIfNoEntry:false})||
+       this.db.prepare("SELECT 1 FROM events WHERE object=? AND kind='composition_review_capture_started'").get(operation))
+      throw new Error('formal_composition_review_stopped_or_unresolved');
+    const originalsSha256=proof?.sha256??null;
+    if(state.unstarted){
+      if(state.unstarted.originalsSha256!==originalsSha256)throw new Error('formal_composition_review_original_changed');
+      return state;
+    }
+    this.receiverClaim(this.receiverOperation(operation).op);
+    this.event('composition_review_closed_unstarted',operation,{originalsSha256});
+    return this.compositionReviewState(plan.item,plan.packet)!;
+  });}
+  private compositionReviewResourcesSettled(state:CompositionReviewState){
+    const {record,unstarted}=state,resources=this.resourceRecords(fn=>fn());
+    return record.resources.every(ref=>{
+      const id=resourceRequestHash(ref),original=resources.preparedStatus(id);
+      if(unstarted&&(!original||original.state==='prepared_not_sent'&&!original.claimAttempts))return true;
+      return !!original&&(resources.settledOutcome(id)||!!unstarted&&resources.unclaimedForCancellation(id,record.operation,record.intent,true));
+    });
+  }
+  releaseCompositionReview(record:CompositionReviewRecord,assertOriginals:()=>void){return this.transaction(()=>{
+    const {plan,operation}=record,state=this.compositionReviewState(plan.item,plan.packet);
+    if(!state||canonical(state.record)!==canonical(record)||!state.result&&!state.unstarted&&!state.partial)
+      throw new Error('formal_composition_review_original_changed');
+    if(!state.holdsTarget)return state;
+    if(!this.compositionReviewResourcesSettled(state))throw new Error('formal_composition_review_resource_unresolved');
+    assertOriginals();
+    if(state.partial)this.assertCompositionPartial(record,state.partial);
+    const {op}=this.receiverOperation(operation);
+    this.db.prepare('DELETE FROM claims WHERE operation=? AND generation=?').run(operation,op.generation);
+    return this.compositionReviewState(plan.item,plan.packet)!;
+  });}
+  stopCompositionReview(item:string,packet:number){return this.transaction(()=>{
+    const state=this.compositionReviewState(item,packet);
+    if(!state)throw new Error('formal_composition_review_original_required');
+    if(!state.stopped)this.event('composition_review_stopped',state.record.operation,{originalRetained:true});
+    return {operation:state.record.operation,stopped:true,originalRetained:true};
+  });}
+  formalReceptionReview(item:string,packet:number,executionKind:string,locked?:ReadonlyMap<string,QueueStore>):ReceiverFormalReview|null{
+    const read=()=>{
+      const current=this.packet(this.item(item).current_packet),composition=(parse(current,'summary').composition??this.actualMergeOriginal(current)?.composition) as Composition|undefined;
+      return composition?this.checkedFormalComposition(item,packet,executionKind,composition,locked):this.formalDeliveryReview(item,packet,executionKind);
+    };
+    return this.db.isTransaction?read():this.transaction(read);
+  }
+  actualMergeReviewSubject(item:string,packet:number){
+    const current=this.packet(this.item(item).current_packet);
+    if(current.id!==packet)throw new Error('formal_composition_review_candidate_changed');
+    const actual=this.actualMergeOriginal(current);
+    return actual&&{sha256:actual.composition.sha256,repositoryId:actual.repositoryId};
+  }
+  compositionReceptionSources(item:string,packet?:number){
+    return this.transaction(()=>{
+      const current=this.packet(this.item(item).current_packet);
+      if(packet!==undefined&&current.id!==packet)throw new Error('reception_material_changed_refresh_required');
+      const {context:task}=this.packetEvidence(current);
+      const summary=parse(current,'summary');
+      if(summary.actualMerge){
+        upgradeActualMergeEventGuards(this.db);
+        // The bounded poll, when configured, refreshes only this original PR.
+        return this.db.prepare("SELECT 1 FROM meta WHERE key='bounded_event_source_profile'").get()?null:[];
+      }
+      const integration=summary.integration?this.integrationMaterial(current,false):null;
+      const composition=(summary.composition??integration?.source.composition) as Composition|undefined;
+      if(!composition)return null;
+      const members=currentMembers(composition);
+      const subjects=integration?[...members,this.formalDeliveryAnchor(item)]:members;
+      const matches=this.matchingFormalDeliverySources(this.formalDeliveryContexts(),subjects);
+      const local={items:new Set([item]),prs:new Set(subjects.map(subject=>subject.pr))};
+      const selected=new Map([[this.directory,local]]);
+      for(const candidate of members){
+        if(matches.some(({source})=>sameFormalPR(source,candidate)))continue;
+        const member=composition.subject.members.findLast(member=>sameFormalPR(member.candidate,candidate))!;
+        const originals=this.compositionMemberItems(member,task.scope.id);
+        if(originals.length>1)throw new Error('formal_composition_review_member_source_required');
+        if(originals[0])local.items.add(originals[0].id);
+      }
+      for(const {source,context} of matches){
+        assertFormalDeliveryFile(context.plan);assertFormalDeliveryFile(context.catalog);
+        if(source.store===this.directory)this.assertFormalDeliveryAnchor(source);
+        else{
+          const q=this.openFormalDeliverySource(source);
+          try{q.assertFormalDeliveryAnchor(source);}finally{q.close();}
+        }
+        const entry=selected.get(source.store)??{items:new Set<string>(),prs:new Set<number>()};
+        entry.items.add(source.item);entry.prs.add(source.pr);
+        selected.set(source.store,entry);
+      }
+      return [...selected.keys()].sort().map(store=>{
+        const {items,prs}=selected.get(store)!;
+        return {store,items:[...items],prs:[...prs]};
+      });
+    });
+  }
+  memberCompositionObservations(item:string,packet:number,registeredPlan:string,scope:ScopeBody){
+    const saved=this.packet(packet),summary=parse(saved,'summary'),selected=this.item(item);
+    if(saved.item!==item||selected.current_packet!==packet||selected.observation_conflict||!summary.evidenceComplete||summary.composition||summary.integration)return;
+    const report=JSON.parse(this.blob(saved.report_hash).toString());
+    return compositionObservations(report,saved.report_hash,registeredPlan,scopeBodyHash(scope),sha=>this.blob(sha));
+  }
+  formalIntegrationBasis(item:string,packet:number,executionKind:string){
+    const read=()=>{
+      const selected=this.item(item),saved=this.packet(packet);
+      if(!parse(saved,'summary').integration)return null;
+      if(selected.current_packet!==packet||saved.item!==item)throw new Error('formal_delivery_review_required');
+      const material=this.integrationMaterial(saved,true);
+      if(!material)throw new Error('integration_candidate_link_required');
+      const composition=material.source.composition as Composition,subjects=currentMembers(composition);
+      const matches=this.matchingFormalDeliverySources(this.formalDeliveryContexts(),subjects);
+      const records=this.formalReviewRecords(fn=>fn()),opened=new Map<string,QueueStore>([[this.directory,this]]);
+      try{
+        const selectedMembers=subjects.flatMap<{candidate:Candidate;origin:QueueStore;scopeId:string;issue:CompositionReviewSource['issue'];
+          required:boolean;testPlanSha256:string|null;work?:OrdinaryCompositionWork}>(candidate=>{
+          const links=matches.filter(({source})=>sameFormalPR(source,candidate));
+          if(links.length>1)throw new Error('formal_delivery_source_ambiguous');
+          const link=links[0];
+          if(link){
+            const {source,context}=link, catalog=assertFormalDeliveryFile(context.catalog);
+            assertFormalDeliveryFile(context.plan);
+            const origin=opened.get(source.store)??this.openFormalDeliverySource(source);
+            opened.set(source.store,origin);origin.assertFormalDeliveryAnchor(source);
+            const ordinary=this.ordinaryDeliveryWork(context,source,candidate,catalog);
+            const entry=JSON.parse(catalog.toString()).entries?.find((entry:Row)=>entry.id===source.entry&&entry.source===source.id);
+            if(!entry?.issue)throw new Error('formal_delivery_configuration_changed');
+            const issue={number:entry.issue.number,bodySha256:entry.issue.bodySha256};
+            const work=ordinaryCompositionWork(context,ordinary,{...candidate,target:candidate.targetRef},issue);
+            return [{candidate,origin,scopeId:parse(origin.item(source.item),'context').scope.id,issue,work,
+              required:!!(source.required||ordinary?.workflowRevision||origin.formalReviewRecords(fn=>fn()).hasDualDeliveryReview(candidate)),
+              testPlanSha256:entry.repair?.testPlanSha256??null}];
+          }
+          if(!records.hasDualDeliveryReview(candidate))return [];
+          return [{candidate,origin:this,scopeId:material.source.context.scope.id,issue:null,required:true,testPlanSha256:null}];
+        });
+        if(!selectedMembers.some(member=>member.required))return null;
+        const sources=[],memberScopes=[];
+        for(const {candidate,origin,scopeId,issue,testPlanSha256,work} of selectedMembers){
+          const member=composition.subject.members.findLast(value=>sameFormalPR(value.candidate,candidate))!;
+          const source=origin.compositionMemberSource(member,scopeId,executionKind,issue);
+          const scope=new AuthorityRecords(origin.db,fn=>fn(),id=>origin.authorityItem(id));
+          const adoption=scope.forScope(scopeId,{item:source.item,target:candidate.targetRef}).currentAdoption;
+          const proposal=adoption&&scope.inspectRecordedDecision(adoption).proposal;
+          if(!proposal||proposal.kind!=='adopt_scope'||proposal.scopeVersion!==parse(origin.item(source.item),'context').scope.version)
+            throw new Error('formal_integration_member_scope_changed');
+          sources.push({...source,...(work?{work}:{})});
+          memberScopes.push({index:member.index,adoption,proposal,testPlanSha256});
+        }
+        const final=this.packetEvidence(saved),projection=(report:Row,verificationSha256:string)=>({verificationSha256,
+          planSha256:report.planHash,runtime:report.toolVersions,dependencySha256:report.dependencyHash,
+          stages:report.stages.map(({index,head,tree,status,tools}:Row)=>({index,head,tree,status,
+            tools:tools.map(({id,argv,exitCode,sampleSet,gaps}:Row)=>({id,argv,exitCode,...(sampleSet?{sampleSet}:{}),gaps}))}))});
+        const evidence={associationSha256:material.sha256,composition,memberScopes,
+          original:projection(material.source.report,material.source.reportSha256),
+          final:{candidate:final.manifest.candidate,tree:material.candidate.T,verification:projection(final.report,saved.report_hash)}};
+        const sha256=hash(canonical({evidence,sources:compositionSourceBindings(sources)}));
+        return {sha256,evidence,sources};
+      }finally{
+        for(const q of opened.values())if(q!==this){if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+      }
+    };
+    return this.db.isTransaction?read():this.transaction(read);
+  }
+  formalIntegrationStageEffect<T>(operation:string,key:string,observations:OwnerObservation[],expected:string,effect:()=>T,firstInput:boolean):T{
+    const {item,packet,request}=this.formalReviews().state(operation);
+    const current=()=>this.formalIntegrationBasis(item,packet,request.executionKind);
+    const basis=current();
+    if(!basis||basis.sha256!==expected)throw new Error('formal_integration_review_material_changed');
+    return this.withFormalCompositionEffect(compositionSourceStores(basis.sources),(_locked,assertFiles)=>{
+      if(current()?.sha256!==expected)throw new Error('formal_integration_review_material_changed');
+      return this.formalReviewRecords(fn=>fn()).effect(operation,key,observations,()=>{assertFiles();return effect();},firstInput);
+    });
+  }
+  private checkedFormalComposition(item:string,packet:number,executionKind:string,composition:Composition,locked?:ReadonlyMap<string,QueueStore>):FormalCompositionReview|null{
+    if(this.holdingCompositionReview(item))throw new Error('formal_delivery_composition_review_required');
+    const own=this.compositionReviewState(item,packet);
+    if(own){
+      const {record,result}=own;
+      if(own.stopped||own.holdsTarget||!result?.approved||record.executionKind!==executionKind)
+        throw new Error('formal_delivery_composition_review_required');
+      const basis=this.compositionReviewBasis(item,packet,executionKind,locked),git=basis.git.proof;
+      if(compositionReviewSourcesSha(basis)!==record.sourceSha256||record.plan.subjectSha256!==composition.sha256||
+         canonical(git)!==canonical(record.material.orderedComposition?.git)||
+         !this.compositionReviewResourcesSettled(own))
+        throw new Error('formal_composition_review_candidate_changed');
+      const {testedHead,testedTree}=composition.subject;
+      const reference:FormalCompositionReference={...(basis.actualMerge?{kind:'actual-merge-review' as const,
+        actualMerge:{commit:basis.actualMerge.commit,referenceSha256:basis.actualMerge.referenceSha256}}:{kind:'ordered-composition-review' as const}),subjectSha256:composition.sha256,packet,
+        verificationSha256:git.verificationSha256,testedHead:testedHead!,testedTree:testedTree!,prefixes:git.prefixes,git,
+        workflowRevision:record.plan.workflowRevision,workflowPackageSha256:record.workflowPackageSha256,
+        review:{workSha256:record.workSha256,originalsSha256:result.originalsSha256,materialSha256:result.materialSha256,sourceSha256:record.sourceSha256}};
+      return {composition:reference,own:{record,result},stores:compositionSourceStores(basis.sources)};
+    }
+    if(composition.subject.kind==='actual-merged-verification'||parse(this.packet(packet),'summary').compositionReviewRequirements)
+      throw new Error('formal_delivery_composition_review_required');
+    const {members,testedHead,testedTree}=composition.subject,contexts=this.formalDeliveryContexts();
+    const records=this.formalReviewRecords(fn=>fn()),matches=this.matchingFormalDeliverySources(contexts,members.map(member=>member.candidate));
+    const opened=new Map<string,QueueStore>([[this.directory,this]]);
+    try{
+      let required=members.some(member=>records.hasDualDeliveryReview(member.candidate));
+      const configured=matches.map(({source,context})=>{
+        assertFormalDeliveryFile(context.plan);
+        const catalog=assertFormalDeliveryFile(context.catalog),owner=locked?.get(source.store)??opened.get(source.store);
+        if(locked&&!owner)throw new Error('formal_delivery_source_changed');
+        const original=owner??this.openFormalDeliverySource(source);
+        if(!locked)opened.set(source.store,original);
+        original.assertFormalDeliveryAnchor(source);
+        const candidate=members.find(member=>sameFormalPR(member.candidate,source))!.candidate;
+        const ordinary=this.ordinaryDeliveryWork(context,source,candidate,catalog);
+        if(source.required||ordinary?.workflowRevision||original.formalReviewRecords(fn=>fn()).hasDualDeliveryReview(source))required=true;
+        return {source,context,original,ordinary,catalog};
+      });
+      if(!required)return null;
+      if(!this.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get())
+        throw new Error('formal_delivery_composition_authority_required');
+      if(new Set(members.map(member=>member.candidate.pr)).size!==members.length)
+        throw new Error('formal_delivery_composition_historical_member_requires_review');
+      const selected=this.authorityItem(item),groupPacket=this.packet(packet),{report}=this.packetEvidence(groupPacket);
+      if(selected.packet!==packet||selected.subjectSha256!==composition.sha256||!selected.current||!selected.evidenceComplete||
+         selected.prerequisites.length||!testedHead||!testedTree||selected.tree!==testedTree)
+        throw new Error('formal_delivery_review_required');
+      const needed=()=>new Error('formal_delivery_composition_review_required');
+      const prefixes=compositionPrefixes(composition,report.stages),git=this.compositionGit(groupPacket.report_hash,composition);
+      if(git&&git.proof.reuse!=='exact-reviewed-trees'&&git.proof.reuse!=='independent-deltas')throw needed();
+      const memberObservations:CompositionObservations[]=[];
+      let coveredScope:ScopeBody|undefined,groupObservations:CompositionObservations|undefined;
+      const exact=git?.proof.reuse!=='independent-deltas';
+      const groupVerification=exact?compositionVerification(report,sha=>this.blob(sha)):undefined;
+      if(exact&&!groupVerification)throw needed();
+      if(git?.proof.reuse==='independent-deltas'){
+        const authority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id));
+        const {currentScope}=authority.forScope(selected.context.scope.id,{item,target:composition.subject.targetRef});
+        if(currentScope?.kind!=='adopt_scope'||currentScope.scopeVersion!==selected.context.scope.version)throw needed();
+        coveredScope=currentScope.body;
+        groupObservations=compositionObservations(report,groupPacket.report_hash,report.planHash,scopeBodyHash(coveredScope),sha=>this.blob(sha));
+        if(!groupObservations)throw needed();
+      }
+      const proofs=members.map(member=>{
+        const {candidate,manifestHash,index}=member;
+        const sources=configured.filter(link=>sameFormalPR(link.source,candidate));
+        const link=sources[0],original=link?.original??this;
+        if(sources.length>1||original!==this&&records.hasDualDeliveryReview(candidate))
+          throw new Error('formal_delivery_source_ambiguous');
+        const scope=link?parse(original.item(link.source.item),'context').scope:selected.context.scope;
+        const standalone=original.db.prepare(`SELECT id,current_packet FROM items
+          WHERE lower(json_extract(candidate,'$.repository'))=? AND json_extract(candidate,'$.pr')=?
+          AND json_extract(candidate,'$.H')=? AND json_extract(candidate,'$.B')=? AND json_extract(candidate,'$.targetRef')=?
+          AND json_extract(context,'$.scope.id')=?`)
+          .all(candidate.repository.toLowerCase(),candidate.pr,candidate.H,candidate.B,candidate.targetRef,scope.id) as Row[];
+        const exact=standalone.filter(row=>{
+          const p=original.packet(row.current_packet),summary=parse(p,'summary');
+          return p.manifest_hash===manifestHash&&!summary.composition&&!summary.integration&&
+            canonical(parse(original.item(row.id),'context').scope)===canonical(scope);
+        });
+        if(exact.length!==1)throw new Error('formal_delivery_review_required');
+        const current=original.authorityItem(exact[0]!.id);
+        const proof=original.formalReviewRecords(fn=>fn()).deliveryReview(current,current.packet,executionKind,[]);
+        if(!proof||link&&proof.request.entry!==link.source.entry)throw new Error('formal_delivery_review_required');
+        assertOrdinaryFormalWork(link?.ordinary??null,proof.request as FormalFrozenRequest);
+        const memberReport=original.packetEvidence(original.packet(current.packet)).report;
+        if((git?.proof.members[index]?.tree??prefixes[index+1]!.tree)!==proof.reports.tree||proof.request.material.mergeBase!==candidate.B||
+           memberReport.dependencyHash!==report.dependencyHash)throw needed();
+        const registered=link&&JSON.parse(link.catalog.toString()).entries
+          .find((entry:Row)=>entry.id===link.source.entry&&entry.source===link.source.id)?.repair?.testPlanSha256;
+        if(link&&registered!==proof.request.project?.testPlanSha256)throw needed();
+        if(groupVerification){
+          const verified=compositionVerification(memberReport,sha=>original.blob(sha));
+          if(!verified||!matchesReviewedPrefix(groupVerification,verified,index))throw needed();
+        }
+        if(coveredScope){
+          if(!link)throw needed();
+          if(registered!==report.planHash||
+             proof.reports.scope.id!==selected.context.scope.id||proof.reports.scope.version!==selected.context.scope.version||
+             canonical(proof.reports.scope.body)!==canonical(coveredScope))throw needed();
+          const observed=original.memberCompositionObservations(current.item,current.packet,registered,coveredScope);
+          if(!observed||canonical(observed)!==canonical(proof.request.material.sourceEvidence?.compositionCoverage))throw needed();
+          memberObservations.push(observed);
+        }
+        const sourceSha256=hash(canonical({store:original.directory,item:current.item,packet:current.packet,
+          source:link?.source??null,files:link?[link.context.plan,link.context.catalog,link.context.projectWork??null,link.context.implementation??null]:[]}));
+        return {store:original.directory,sourceSha256,proof:link?
+          {...proof,origin:{store:original.directory,item:current.item,context:link.context}}:proof};
+      });
+      const {workflowRevision,workflowPackageSha256}=proofs[0]!.proof.reference;
+      if(proofs.some(({proof})=>proof.reference.workflowRevision!==workflowRevision||proof.reference.workflowPackageSha256!==workflowPackageSha256))
+        throw new Error('receiver_workflow_revision_mismatch');
+      const coverage=groupObservations&&reviewedCompositionCoverage(groupObservations,memberObservations);
+      if(groupObservations&&!coverage)throw needed();
+      const reference:FormalCompositionReference={kind:'ordered-member-review-reuse',subjectSha256:composition.sha256,packet,
+        verificationSha256:groupPacket.report_hash,testedHead,testedTree,prefixes,...(git?{git:git.proof}:{}),
+        ...(coverage?{coverage}:{}),
+        members:proofs.map(({sourceSha256,proof},index)=>({index,manifestSha256:members[index]!.manifestHash,sourceSha256,review:proof.reference})),
+        workflowRevision,workflowPackageSha256};
+      return {composition:reference,members:proofs,...(git?{git:{original:git,subject:composition}}:{})};
+    }finally{
+      for(const q of opened.values())if(q!==this){if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
+    }
+  }
+  private checkedFormalDeliveryReview(item:string,packet:number,executionKind:string):FormalDeliveryReview|null{
+    const review=this.individualFormalDeliveryReview(item,packet,executionKind);
+    const integration=this.formalIntegrationBasis(item,packet,executionKind);
+    if(!integration)return review;
+    if(!review||review.request.material.sourceEvidence?.integrationReview?.sha256!==integration.sha256||
+       review.request.project.testPlanSha256!==integration.evidence.final.verification.planSha256)
+      throw new Error('formal_delivery_review_required');
+    return {...review,integration,reference:{...review.reference,integrationReviewSha256:integration.sha256}};
+  }
+  private individualFormalDeliveryReview(item:string,packet:number,executionKind:string):FormalDeliveryReview|null{
+    const itemRow=this.item(item),candidate=parse(itemRow,'candidate');
+    if(candidate.kind==='development-task')return null;
+    const contexts=this.formalDeliveryContexts(),
+      registered=this.db.prepare("SELECT 1 FROM events WHERE kind='formal_review_registered' LIMIT 1").get();
+    if(!contexts.length&&!registered)return null;
+    const currentPacket=this.packet(itemRow.current_packet);
+    const members=parse(currentPacket,'summary').composition?this.formalDeliveryMembers(currentPacket):[],subjects=[candidate,...members];
+    const local=registered?this.formalReviewRecords(fn=>fn()).deliveryReview(this.authorityItem(item),packet,executionKind,members):null;
+    if(!contexts.length)return local;
+    const matches=this.matchingFormalDeliverySources(contexts,subjects);
+    if(!matches.length)return local;
+    if(members.length){
+      for(const {source,context} of matches){
+        assertFormalDeliveryFile(context.plan);
+        const catalog=assertFormalDeliveryFile(context.catalog);
+        const subject=subjects.find(subject=>sameFormalPR(subject,source))!;
+        if(source.required||this.ordinaryDeliveryWork(context,source,subject,catalog)?.workflowRevision)
+          throw new Error('formal_delivery_review_required');
+        if(source.store===this.directory){this.assertFormalDeliveryAnchor(source);continue;}
+        const other=this.openFormalDeliverySource(source);
+        try{
+          if(other.formalReviewRecords(fn=>fn()).hasDualDeliveryReview(source))throw new Error('formal_delivery_review_required');
+        }finally{other.close();}
+      }
+      return local;
+    }
+    if(matches.length!==1)throw new Error('formal_delivery_source_ambiguous');
+    const {source,context}=matches[0]!;
+    assertFormalDeliveryFile(context.plan);
+    const catalog=assertFormalDeliveryFile(context.catalog);
+    const ordinary=this.ordinaryDeliveryWork(context,source,candidate,catalog);
+    if(source.store===this.directory){
+      this.assertFormalDeliveryAnchor(source);
+      assertOrdinaryFormalWork(ordinary,local?.request as FormalFrozenRequest|undefined);
+      if(!local){
+        if(!source.required)return null;
+        throw new Error('formal_delivery_review_required');
+      }
+      if(local.request.entry!==source.entry)throw new Error('formal_delivery_source_changed');
+      return {...local,origin:{store:source.store,item,context}};
+    }
+    if(local)throw new Error('formal_delivery_source_ambiguous');
+    const current=this.authorityItem(item),c=current.candidate;
+    if(current.packet!==packet||current.subjectSha256!==null||!current.current||!current.evidenceComplete||current.prerequisites.length)
+      throw new Error('formal_delivery_review_required');
+    const other=this.openFormalDeliverySource(source);
+    try{
+      const records=other.formalReviewRecords(fn=>fn());
+      if(!source.required&&!ordinary?.workflowRevision&&!records.hasDualDeliveryReview(c))return null;
+      const matching=(other.db.prepare(`SELECT id FROM items WHERE
+        lower(json_extract(candidate,'$.repository'))=? AND json_extract(candidate,'$.pr')=?
+        AND json_extract(candidate,'$.H')=? AND json_extract(candidate,'$.B')=? AND json_extract(candidate,'$.targetRef')=?
+        AND json_extract(context,'$.scope.id')=?`)
+        .all(c.repository.toLowerCase(),c.pr,c.H,c.B,c.targetRef,current.context.scope.id) as Row[])
+        .map(row=>other.authorityItem(row.id)).filter(value=>canonical(value.context.scope)===canonical(current.context.scope));
+      if(matching.length!==1)throw new Error('formal_delivery_review_required');
+      const selected=matching[0]!;
+      // The other queue supplies the review only. This queue still owns
+      // the receiving/merging decision, its scope, and separate grants.
+      const proof=records.deliveryReview(selected,selected.packet,executionKind,[]);
+      if(!proof||proof.request.entry!==source.entry)throw new Error('formal_delivery_review_required');
+      if(selected.tree!==current.tree)
+        throw new Error(proof.request.projectCombination?.integration?'project_work_integration_review_evidence_changed':'formal_delivery_review_required');
+      assertOrdinaryFormalWork(ordinary,proof.request as FormalFrozenRequest);
+      const originAuthority=new AuthorityRecords(other.db,fn=>fn(),id=>other.authorityItem(id)),
+        deliveryAuthority=new AuthorityRecords(this.db,fn=>fn(),id=>this.authorityItem(id)),
+        originProfile=originAuthority.configuration().profile,deliveryProfile=deliveryAuthority.configuration().profile,
+        adoption=deliveryAuthority.forScope(current.context.scope.id,{item,target:c.targetRef}).currentAdoption;
+      if(!adoption||originProfile.ownerId!==deliveryProfile.ownerId||originProfile.issue!==deliveryProfile.issue||
+         originProfile.executionKind!==deliveryProfile.executionKind)
+        throw new Error('formal_delivery_reception_scope_changed');
+      const approved=deliveryAuthority.inspectRecordedDecision(adoption).proposal, reviewed=proof.request.material.adoptedScope.proposal;
+      if(approved.kind!=='adopt_scope'||approved.scopeId!==reviewed.scopeId||approved.scopeVersion!==reviewed.scopeVersion||
+         canonical(approved.body)!==canonical(reviewed.body))
+        throw new Error('formal_delivery_reception_scope_changed');
+      return {request:proof.request,reports:proof.reports,reference:{...proof.reference,adoption,packet,
+        sourceSha256:hash(canonical([source.store,selected.item,selected.packet,proof.reference.adoption]))},
+        origin:{store:source.store,item:selected.item,context}};
+    }catch(error){
+      if(error instanceof Error&&(/^formal_delivery_[a-z_]+$/.test(error.message)||
+         error.message==='project_work_integration_review_evidence_changed'))throw error;
+      throw new Error('formal_delivery_source_unavailable',{cause:error});
+    }finally{if(other.db.isTransaction)other.db.exec('ROLLBACK');other.close();}
+  }
+  closeFormalReviewForSourceChange(id:string,sequence:number,observation:import('./event-source.js').EventSourceObservation,expectedMaterialSha256:string){
+    return this.transaction(()=>{
+      const events=this.eventRecords(fn=>fn()),profile=events.configurationFor(observation.pr);
+      if(events.observe(observation.pr,sequence,observation).archived)
+        throw new Error('formal_closeout_stale_candidate_unverified');
+      const closed=this.formalReviewRecords(fn=>fn()).closeUnstarted(id,undefined,{observation,profile,expectedMaterialSha256});
+      events.reconcilePackets([closed.item],{operation:id,item:closed.item,packet:closed.packet});
+      return closed;
+    });
+  }
+  startFormalCandidateCloseoutForSourceChange(id:string,parent:string,planBytes:Buffer,sequence:number,observation:import('./event-source.js').EventSourceObservation){
+    return this.transaction(()=>{
+      const events=this.eventRecords(fn=>fn()),profile=events.configurationFor(observation.pr);
+      if(events.observe(observation.pr,sequence,observation).archived)
+        throw new Error('formal_closeout_stale_candidate_unverified');
+      return this.formalReviewRecords(fn=>fn()).startCandidateCloseout(id,parent,planBytes,undefined,{observation,profile});
+    });
+  }
+  finishFormalCandidateCloseout(id:string,check?:{sequence:number;observation:import('./event-source.js').EventSourceObservation}){
+    return this.transaction(()=>{
+      const events=this.eventRecords(fn=>fn());
+      const source=check&&{observation:check.observation,profile:events.configurationFor(check.observation.pr)};
+      if(check){
+        const current=events.source(check.observation.pr);
+        if(!current.complete||current.sequence!==check.sequence)
+          throw new Error('formal_closeout_source_binding_pending');
+        const retained=events.observe(check.observation.pr,check.sequence,check.observation);
+        if(!retained.duplicate||retained.archived)throw new Error('formal_closeout_source_binding_pending');
+      }
+      const closed=this.formalReviewRecords(fn=>fn()).finishCandidateCloseout(id,source);
+      if(closed.terminal?.result.stale?.materialPacket===closed.packet&&!closed.terminal.result.superseded){
+        const [binding]=events.reconcilePackets([closed.item],{operation:id,item:closed.item,packet:closed.packet}).items;
+        const current=this.authorityItem(closed.item);
+        if(!binding||binding.waiting||binding.packet===closed.packet||binding.packet!==current.packet||!current.current)
+          throw new Error('formal_closeout_source_binding_pending');
+      }
+      return closed;
+    });
+  }
+  private formalReviewRecords(transaction:<T>(f:()=>T)=>T){return new FormalReviews(this.db,transaction,new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)),()=>this.resourceRecords(fn=>fn()),item=>this.authorityItem(item),(item,run)=>this.beginCurrent(item,run),id=>this.evaluateCurrent(id),item=>this.rebindUnchangedSource(item));}
   issueImplementations(){return this.issueImplementationRecords(fn=>this.transaction(fn));}
   implementationOwnerSnapshot(target:import('./implementation-owner-feedback.js').ImplementationOwnerTarget):import('./implementation-owner-feedback.js').ImplementationOwnerSnapshot{
     const records=this.issueImplementationRecords(fn=>fn()),state=records.state(target.source,target.requestId),request=records.original(target.source,target.requestId),definition=this.taskRecords().definition(state.task);
@@ -497,13 +1496,21 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private authorityItem(id:string,source?:import('./authority-contract.js').AuthorityCandidateSource):Row {
     if(source)return this.memberSourceRecords().subject(id,source);
     const item=this.item(id),packet=this.packet(item.current_packet),evidence=this.packetEvidence(packet),summary=this.effectiveSummary(item,packet);
-    return {item:id,packet:item.current_packet,fingerprint:packet.fingerprint,candidate:evidence.manifest.candidate,context:evidence.context,subjectSha256:summary.composition?.sha256??null,current:!item.observation_conflict&&this.receiverCandidateCurrent(item),prerequisites:this.prerequisites(item),evidenceComplete:summary.evidenceComplete};
+    return {item:id,packet:item.current_packet,fingerprint:packet.fingerprint,candidate:evidence.manifest.candidate,context:evidence.context,subjectSha256:summary.composition?.sha256??null,current:!item.observation_conflict&&this.receiverCandidateCurrent(item),prerequisites:this.prerequisites(item),evidenceComplete:summary.evidenceComplete,tree:summary.tree};
   }
   authority(): AuthorityRecords { return new AuthorityRecords(this.db,fn=>this.transaction(fn),(id,source)=>this.authorityItem(id,source),{check:p=>this.deliveryRecords(fn=>fn()).checkOutcome(p),record:sha=>this.deliveryRecords(fn=>fn()).recordOutcome(sha)}); }
-  withOwnerTask<T>(item:string,scopeId:string,target:string,action:(a:AuthorityRecords)=>T):T{return this.transaction(()=>{
-    const selected=this.authorityItem(item);if(selected.context.scope.id!==scopeId||selected.candidate.targetRef!==target)throw new Error('owner_control_task_changed');
-    return action(new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)));
-  });}
+  withOwnerTask<T>(item:string,scopeId:string,target:string,action:(a:AuthorityRecords)=>T,currentWrite=false):T{
+    const run=()=>{
+      const selected=this.authorityItem(item);if(selected.context.scope.id!==scopeId||selected.candidate.targetRef!==target)throw new Error('owner_control_task_changed');
+      return action(new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source)));
+    };
+    if(!currentWrite)return this.transaction(run);
+    if(!this.db.isTransaction)throw new Error('owner_control_write_transaction_required');
+    return run();
+  }
+  withOriginalWorkSnapshot<T>(check:(implementation:IssueImplementations)=>T){
+    return this.transaction(()=>check(this.issueImplementationRecords(fn=>fn())));
+  }
   deliveries(){return this.deliveryRecords(fn=>this.transaction(fn));}
   private deliveryRecords(transaction:<T>(fn:()=>T)=>T):DeliveryRecords{const a=new AuthorityRecords(this.db,fn=>fn(),(id,source)=>this.authorityItem(id,source));return new DeliveryRecords(this.db,transaction,id=>this.authorityItem(id),sha=>a.inspectRecordedDecision(sha),sha=>this.deliveryValidationRecords(fn=>fn()).forBatch(sha),(sha,exclude)=>this.deliveryAssessmentRecords(fn=>fn()).forBatch(sha,exclude),members=>this.deliveryMemberReturns(members));}
   private deliveryMemberReturns(members:Row[]){
@@ -979,15 +1986,30 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         const implementation=!formal&&this.issueImplementationResource(action,request);
         if(action.request.action==='implement'&&!implementation&&!formal)this.memberRepairResourceGate(action,request);
         const receiver=formal&&action.request.action==='receive'?formal:action.request.action==='receive'&&this.db.prepare("SELECT 1 FROM meta WHERE key='owner_governed_receiver_v1'").get()?this.receiverResourceClaimGate(action,request):null;
+        if(action.request.action==='merge')this.managedMergeResourceGate(action,request);
         const candidateTest=!formal&&!implementation&&action.request.action==='test'&&action.request.payloadSha256&&this.candidateValidationRecords(fn=>fn()).handles(action)?this.candidateValidationRecords(fn=>fn()).resourceClaimGate(action,request):null;
         const test=!candidateTest&&!formal&&!implementation&&action.request.action==='test'&&action.request.payloadSha256?this.recompositionTestRecords(fn=>fn()).resourceClaimGate(action,request):null;
         const publication=!formal&&action.request.action==='publish'?this.publicationResourceClaimGate(action,request):null;
-        if(queueFormatVersion(this.db)>=20||receiver||test||candidateTest||publication){queueFeatureVersion(this.db);this.event('member_resource_claim_admitted','resource:'+resourceRequestHash(request),{operation:request.operation,requestSha256:resourceRequestHash(request),...(formal?{formalStageKey:formal.key,formalStageSha256:formal.planSha256,formalAuthorityIntent:formal.authorityIntent}:receiver?{receiverPlanSha256:receiver.planSha256,receiverAuthorityIntent:receiver.authorityIntent}:{}),...(test?{recompositionTestId:test.id,recompositionTestPlanSha256:test.planSha256}:{}),...(candidateTest?{candidateValidationId:candidateTest.id,candidateValidationRequestSha256:candidateTest.requestSha256}:{}),...(publication?{publicationBindingSha256:publication.bindingSha256}:{})});}
+        if(formal&&action.request.action==='test'&&action.request.payloadSha256)installRecompositionTestGuards(this.db);
+        if(queueFormatVersion(this.db)>=20||formal||receiver||test||candidateTest||publication){queueFeatureVersion(this.db);this.event('member_resource_claim_admitted','resource:'+resourceRequestHash(request),{operation:request.operation,requestSha256:resourceRequestHash(request),...(formal?{formalStageKey:formal.key,formalStageSha256:formal.planSha256,formalAuthorityIntent:formal.authorityIntent}:receiver?{receiverPlanSha256:receiver.planSha256,receiverAuthorityIntent:receiver.authorityIntent}:{}),...(test?{recompositionTestId:test.id,recompositionTestPlanSha256:test.planSha256}:{}),...(candidateTest?{candidateValidationId:candidateTest.id,candidateValidationRequestSha256:candidateTest.requestSha256}:{}),...(publication?{publicationBindingSha256:publication.bindingSha256}:{})});}
       }
     },(request,record,dispatch)=>{
       const action=a.reservedAction(request.authorityIntent);
       if(record.source==='verified_integration_candidate_test'||record.source==='verified_member_candidate_test'){const original=this.candidateValidationRecords(fn=>fn()).outcome(request.operation,action,'1970-01-01T00:00:00Z');if(original.source!==record.source||original.state!==record.outcome.state||hash(original.proof)!==record.outcome.evidenceSha256)throw new Error('candidate_validation_resource_outcome_changed');return;}
-      if(record.source==='verified_formal_review_capture'){const original=this.formalReviewRecords(fn=>fn()).outcome(request.operation,action);if(original.state!==record.outcome.state||hash(original.proof)!==record.outcome.evidenceSha256)throw new Error('formal_resource_original_outcome_changed');if(dispatch&&action.request.action==='publish')this.event('publication_resource_result_admitted','resource:'+resourceRequestHash(request),{originalOperation:request.operation,outcomeSha256:record.outcomeSha256,formalSource:true});return;}
+      if(record.source==='verified_composition_review_capture'){
+        const state=this.compositionReviewResource(action,request.operation);
+        if(!state)throw new Error('formal_composition_review_resource_binding_required');
+        const original=this.compositionReviewResourceOutcome(state,'1970-01-01T00:00:00Z',dispatch);
+        if(original.state!==record.outcome.state||hash(original.proof)!==record.outcome.evidenceSha256)
+          throw new Error('formal_composition_review_resource_outcome_changed');
+        return;
+      }
+      if(record.source==='verified_formal_review_capture'){
+        const formal=this.formalReviewRecords(fn=>fn()),original=formal.outcome(request.operation,action,dispatch);
+        if(dispatch&&formal.state(request.operation).candidateCancelling&&
+           !this.resourceRecords(fn=>fn()).currentHeldForCancellation(resourceRequestHash(request),request.operation,request.authorityIntent))
+          throw new Error('formal_original_resource_outcome_unknown');
+        if(original.state!==record.outcome.state||hash(original.proof)!==record.outcome.evidenceSha256)throw new Error('formal_resource_original_outcome_changed');if(dispatch&&action.request.action==='publish')this.event('publication_resource_result_admitted','resource:'+resourceRequestHash(request),{originalOperation:request.operation,outcomeSha256:record.outcomeSha256,formalSource:true});return;}
       if(record.source==='verified_overall_review_capture'){
         const original=this.overallForAction(request.operation,action.request.payloadSha256,action.requestId);if(!original)throw new Error('overall_original_action_binding_required');const proof=this.overallResourceOutcome(original,action,'1970-01-01T00:00:00Z');
         if(proof.state!==record.outcome.state||hash(proof.proof)!==record.outcome.evidenceSha256)throw new Error('overall_resource_original_outcome_changed');
@@ -996,14 +2018,50 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(action.request.action!=='publish')return;
       this.publicationOriginalProcessesEnded(request.operation);
       if(dispatch)this.event('publication_resource_result_admitted','resource:'+resourceRequestHash(request),{originalOperation:request.operation,outcomeSha256:record.outcomeSha256});
-    });
+    },(action,request)=>Boolean(this.compositionReviewResource(action,request.operation)?.record.resources
+      .some(ref=>resourceRequestHash(ref)===resourceRequestHash(request))));
   }
   private receiverResourceClaimGate(action:Row,request:ResourceRequest){
     const row=this.db.prepare("SELECT data FROM events WHERE kind='authority_receiver_bound' AND object=?").get(request.operation) as Row|undefined;if(!row)throw new Error('receiver_resource_binding_required');
     const b=JSON.parse(row.data),{op,receiver}=this.receiverOperation(request.operation),p=JSON.parse(this.blob(b.planSha256).toString());
-    if(receiver||op.status!=='complete'||b.packet!==op.packet||b.authorityIntent!==action.requestId||b.actionSha256!==action.requestSha256||!b.resourceRequests.includes(resourceRequestHash(request))||canonical(p.governance?.resourceRequests)!==canonical(b.resourceRequests))throw new Error('receiver_resource_binding_changed');this.receiverGate(op);return b;
+    if(receiver||op.status!=='complete'||b.packet!==op.packet||b.authorityIntent!==action.requestId||b.actionSha256!==action.requestSha256||!b.resourceRequests.includes(resourceRequestHash(request))||canonical(p.governance?.resourceRequests)!==canonical(b.resourceRequests))throw new Error('receiver_resource_binding_changed');this.receiverGate(op,p.executionKind);return b;
   }
-  private formalResource(action:Row,request:ResourceRequest){const op=this.db.prepare('SELECT result FROM operations WHERE id=?').get(request.operation) as Row|undefined;if(action.request.formalWorkSha256===undefined)return null;if(!op||!JSON.parse(op.result??'null')?.formalReview)throw new Error('formal_specific_consumer_required');return this.formalReviewRecords(fn=>fn()).resourceGate(action,request);}
+  private compositionReviewResource(action:Row,operation:string){
+    if(action.request.formalWorkSha256===undefined||action.request.action!=='receive'||!action.binding)return null;
+    const state=this.compositionReviewState(action.request.item,action.binding.packet),record=state?.record;
+    if(!record||record.intent!==action.requestId||record.operation!==operation||record.workSha256!==action.request.formalWorkSha256)return null;
+    return state;
+  }
+  private compositionReviewResourceOutcome(state:CompositionReviewState,claimedAt:string,assertOriginals=false):ResourceOutcome{
+    const {record,result,unstarted,partial}=state,first=this.db.prepare("SELECT observed_at FROM events WHERE object=? AND kind='composition_review_dispatched' ORDER BY id LIMIT 1").get(record.operation) as Row|undefined;
+    if(state.stopped&&unstarted&&!first&&!result&&Date.parse(unstarted.at)>=Date.parse(claimedAt))
+      return {state:'cancelled',source:'verified_composition_review_capture',executionKind:record.executionKind==='fixture'?'fixture':'external',
+        proof:Buffer.from(canonical({operation:record.operation,workSha256:record.workSha256,intent:record.intent,unstarted}))};
+    if((!result&&!partial)||!first||Date.parse(first.observed_at)<Date.parse(claimedAt))throw new Error('original_resource_execution_still_unknown');
+    if(partial){
+      if(assertOriginals)this.assertCompositionPartial(record,partial);
+      return {state:'failed',source:'verified_composition_review_capture',executionKind:record.executionKind==='fixture'?'fixture':'external',
+        proof:Buffer.from(canonical({operation:record.operation,workSha256:record.workSha256,intent:record.intent,partial}))};
+    }
+    return {state:'completed',source:'verified_composition_review_capture',executionKind:record.executionKind==='fixture'?'fixture':'external',
+      proof:Buffer.from(canonical({operation:record.operation,workSha256:record.workSha256,intent:record.intent,result}))};
+  }
+  private formalResource(action:Row,request:ResourceRequest){
+    if(action.request.formalWorkSha256===undefined)return null;
+    const state=this.compositionReviewResource(action,request.operation);
+    if(state){
+      const {record}=state;
+      if(state.stopped||state.result||state.partial||state.unstarted||
+         !record.resources.some(ref=>resourceRequestHash(ref)===resourceRequestHash(request)))
+        throw new Error('formal_composition_review_resource_binding_required');
+      const basis=this.compositionReviewBasis(record.plan.item,record.plan.packet,record.executionKind);
+      if(compositionReviewSourcesSha(basis)!==record.sourceSha256)throw new Error('formal_composition_review_candidate_changed');
+      return {key:'ordered-composition-review',planSha256:hash(canonical(record.plan)),authorityIntent:record.intent};
+    }
+    const op=this.db.prepare('SELECT result FROM operations WHERE id=?').get(request.operation) as Row|undefined;
+    if(!op||!JSON.parse(op.result??'null')?.formalReview)throw new Error('formal_specific_consumer_required');
+    return this.formalReviewRecords(fn=>fn()).resourceGate(action,request);
+  }
   private issueImplementationResource(action:Row,request:ResourceRequest){
     const op=this.db.prepare('SELECT result FROM operations WHERE id=?').get(request.operation) as Row|undefined;
     if(!['implement','test'].includes(action.request.action)||!op||!JSON.parse(op.result??'null')?.implementation)return null;
@@ -1024,12 +2082,46 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return new MergeRecords(this.db,fn=>this.transaction(fn),authority,(operation,current)=>{
       const r=this.reviewSource(operation,current),op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(operation) as Row;
       const summary=this.effectiveSummary(this.item(op.item),this.packet(op.packet));
-      if(current)this.integrationAdmission(op,'merging');return {...r,tree:summary.tree,evidenceComplete:summary.evidenceComplete};
-    },resources);
+      const formal=current?this.formalDeliveryReview(op.item,op.packet,r.receiver.executionKind):null;
+      if(formal){
+        const original=r.receiver.authorityIntent&&a.reservedAction(r.receiver.authorityIntent);
+        const received=r.receiver.formalReview;
+        if(original?.adoption!==formal.reference.adoption||original?.binding?.packet!==op.packet||
+           received?.integrationReviewSha256!==formal.reference.integrationReviewSha256||
+           (received?received.materialSha256!==formal.reference.materialSha256||
+             received.requirementsSha256!==formal.reference.requirementsSha256||
+             received.sourceSha256!==undefined&&received.sourceSha256!==formal.reference.sourceSha256:
+             formal.request.projectWork||formal.request.projectCombination))
+          throw new Error('formal_delivery_reception_scope_changed');
+      }
+      if(current)this.integrationAdmission(op,'merging');
+      return {...r,formal,tree:summary.tree,evidenceComplete:summary.evidenceComplete};
+    },resources,(item,packetId)=>{
+      const packet=this.packet(packetId);
+      if(packet.item!==item)throw new Error('managed_merge_original_binding_changed');
+      return this.packetEvidence(packet).report;
+    },(delivery,effect)=>this.withFormalDeliveryEffect(delivery,effect),(value,effect)=>
+      this.withFormalCompositionEffect([value.store],(locked,assertFiles)=>{
+        value.assertCurrent(locked.get(value.store)!);
+        assertFiles();
+        return effect();
+      }));
+  }
+  private managedMergeResourceGate(action:Row,request:ResourceRequest){
+    if(!action.binding||!this.formalDeliveryReview(action.request.item,action.binding.packet,
+      action.executionKind==='fixture'?'fixture':'native_capture'))return;
+    const {op,result}=this.receiverOperation(request.operation),merge=result?.merge;
+    const claim=this.db.prepare('SELECT * FROM claims WHERE target=?').get(op.target) as Row|undefined;
+    if(op.status!=='merging'||op.item!==action.request.item||op.packet!==action.binding.packet||
+       merge?.phase!=='resources_pending'||merge.authorityIntent!==request.authorityIntent||
+       !merge.resourceRequests.includes(resourceRequestHash(request))||!claim||claim.operation!==op.id||claim.generation!==op.generation)
+      throw new Error('managed_merge_unique_target_owner_required');
   }
   private resourceExecution(operation:string,action:Row,claimedAt:string):ResourceOutcome {
     const op=this.db.prepare('SELECT * FROM operations WHERE id=?').get(operation) as Row,result=parse(op,'result');
-    if(action.request.formalWorkSha256!==undefined)return this.formalReviewRecords(fn=>fn()).outcome(operation,action);
+    const group=this.compositionReviewResource(action,operation);
+    if(group)return this.compositionReviewResourceOutcome(group,claimedAt,true);
+    if(action.request.formalWorkSha256!==undefined)return this.formalReviewRecords(fn=>fn()).outcome(operation,action,true);
     if(!op||op.status!=='complete'||!controlledSourceOperationMatches(action,op)&&(op.item!==action.request.item||op.packet!==action.binding?.packet))throw new Error('original_resource_execution_still_unknown');
     if(result?.implementation&&['implement','test'].includes(action.request.action))return this.issueImplementationRecords(fn=>fn()).outcome(operation,action);
     const kind=action.request.action,stage=kind==='receive'?result?.receiver:kind==='implement'?result?.repair:kind==='merge'?result?.merge:null;
@@ -1081,12 +2173,12 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     return {state,source:'captured_managed_merge_result',executionKind:stage.executionKind,proof:Buffer.from(canonical({operation,authorityIntent:action.requestId,bindingHash:stage.bindingHash,phase:stage.phase,readbackSha256:stage.readback.sha256,attempts:stage.attempts}))};
   }
   requireUnprofiledConsumer(): void { if(this.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get())throw new Error('authority_consumer_binding_required'); }
-  requireReceiverEntry(id:string,plan?:Buffer): {governed:boolean;original:boolean} {
+  requireReceiverEntry(id:string,plan?:Buffer): {governed:boolean;original:boolean;packet:number} {
     const governed=Boolean(this.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get());
     const i=this.item(id),op=this.db.prepare('SELECT result FROM operations WHERE packet=?').get(i.current_packet) as Row|undefined;
     const original=Boolean(op&&parse(op,'result')?.receiver),g=plan?JSON.parse(plan.toString()).governance:undefined;
     if(!governed&&g!==undefined)throw new Error('receiver_authority_profile_missing');
-    if(governed&&!original&&!g)throw new Error('authority_consumer_binding_required');return {governed,original};
+    if(governed&&!original&&!g)throw new Error('authority_consumer_binding_required');return {governed,original,packet:i.current_packet};
   }
   private receiverAuthorization(op:Row,plan:Buffer,observations:OwnerObservation[],requireHeld:boolean){
     const p=JSON.parse(plan.toString()),g=p.governance,configured=Boolean(this.db.prepare("SELECT 1 FROM meta WHERE key='owner_authority_profile'").get());
@@ -1102,7 +2194,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   }
   receiverPreparedPlan(id:string):Buffer|undefined{const record=this.db.prepare("SELECT data FROM events WHERE kind='authority_receiver_bound' AND object=?").get(id) as Row|undefined;return record?this.blob(JSON.parse(record.data).planSha256):undefined;}
   receiverResourceAdmission(id:string,plan:Buffer,observations:OwnerObservation[]){return this.transaction(()=>{
-    const {op,receiver}=this.receiverOperation(id);if(receiver||op.status!=='complete')throw new Error('receiver_original_started_or_unknown');this.receiverGate(op);const b=this.receiverAuthorization(op,plan,observations,false);if(!b)return {governed:false,newModelInputs:0};
+    const {op,receiver}=this.receiverOperation(id);if(receiver||op.status!=='complete')throw new Error('receiver_original_started_or_unknown');this.receiverGate(op,JSON.parse(plan.toString()).executionKind);const b=this.receiverAuthorization(op,plan,observations,false);if(!b)return {governed:false,newModelInputs:0};
     const sql="CREATE UNIQUE INDEX receiver_authority_unique ON events(json_extract(data,'$.authorityIntent')) WHERE kind='authority_receiver_bound'",oldIndex=this.db.prepare("SELECT sql FROM sqlite_schema WHERE name='receiver_authority_unique'").get() as Row|undefined;if(oldIndex&&oldIndex.sql!==sql)throw new Error('receiver_authority_guard_changed');if(!oldIndex)this.db.exec(sql);
     const old=this.db.prepare("SELECT data FROM events WHERE kind='authority_receiver_bound' AND object=?").get(id) as Row|undefined;
     if(old&&canonical(JSON.parse(old.data))!==canonical(b))throw new Error('receiver_original_authority_binding_changed');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(plan),plan);if(!old)this.event('authority_receiver_bound',id,b);return {...b,newModelInputs:0};
@@ -1212,6 +2304,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     for (const ref of Object.values(receiver.blobs) as Row[]) this.blob(ref.sha256);
     this.blob(receiver.inputSha256); this.blob(receiver.systemSha256);
     if (requireCurrent && (item.current_packet !== op.packet || item.observation_conflict || !this.receiverCandidateCurrent(item) || !this.memberReceptionCurrent(item.id) || !this.integrationApplicability(op,receiver) || !this.pairedApplicability(op, receiver) || !this.effectiveSummary(item, packet).evidenceComplete || this.prerequisites(item).length)) throw new Error('queue_repair_source_no_longer_current');
+    if(requireCurrent)this.requireReceiverFormalReview(op,receiver);
     return { operation: id, packet: op.packet, receiver, candidate: evidence.manifest.candidate, context: evidence.context, result };
   }
   private supplementGuardInstalled(): boolean { return [['receiver_packet_material_guard', supplementGuard], ['receiver_supplement_lineage_guard', supplementLineageGuard]].every(([name, sql]) => (this.db.prepare("SELECT sql FROM sqlite_schema WHERE type='trigger' AND name=?").get(name!) as Row | undefined)?.sql === sql); }
@@ -1229,9 +2322,31 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private publicationCurrent(id:string){
     const state=this.publicationHistory(id),{op,receiver}=this.receiverOperation(id),item=this.item(op.item),packet=this.packet(op.packet),context=this.packetEvidence(packet).context;
     if(!state.prepared||op.status!=='complete'||receiver?.phase!=='returned'||receiver.executionKind!=='native_capture'||receiver.bindingHash!==state.prepared.bindingHash||item.current_packet!==op.packet||item.observation_conflict||!this.receiverCandidateCurrent(item)||!this.memberReceptionCurrent(item.id)||!this.integrationApplicability(op,receiver)||!this.effectiveSummary(item,packet).evidenceComplete)throw new Error('publication_source_no_longer_current');
+    this.requireReceiverFormalReview(op,receiver);
     if(this.prerequisites(item).length)throw new Error('publication_prerequisites_unmet');
     if((this.db.prepare("SELECT stopped FROM controls WHERE scope=? AND kind='investment'").get(context.scope.id) as Row|undefined)?.stopped)throw new Error('new_investment_stopped');
     if(this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target))throw new Error('target_occupied_or_unknown');return {state,op,receiver};
+  }
+  assertNewPublicationCurrent(id:string){return this.transaction(()=>{this.publicationCurrent(id);});}
+  private withPublicationReview<T>(id:string,effect:()=>T):T{
+    const {op,receiver}=this.receiverOperation(id),review=this.requireReceiverFormalReview(op,receiver);
+    const send=()=>{this.publicationCurrent(id);return effect();};
+    if(review&&'composition' in review)return this.withFormalCompositionEffect(compositionReviewStores(review),(locked,assertFiles)=>{
+      this.requireReceiverFormalReview(op,receiver,locked);
+      assertFiles();
+      return send();
+    });
+    const originStore=review?.origin?.store;
+    const integrationStores=review?.integration?formalIntegrationStores(review.integration,originStore??this.directory):undefined;
+    return this.withFormalDeliveryEffect({originStore:originStore===this.directory?undefined:originStore,integrationStores},
+      assertFiles=>{const dispatch=()=>{assertFiles();return send();};return this.db.isTransaction?dispatch():this.transaction(dispatch);});
+  }
+  publicationLegacyEffect(id:string,effect:()=>void){
+    const {op,receiver}=this.receiverOperation(id),review=this.requireReceiverFormalReview(op,receiver);
+    const origin=review&&'reference' in review?review.origin?.store:undefined;
+    // Legacy publication commits its intent before launching. Keep that
+    // recovery point and hold a distinct formal source through the send.
+    return this.withFormalDeliveryEffect({originStore:origin===this.directory?undefined:origin},()=>effect());
   }
   private publicationAuthorization(id:string,observations:OwnerObservation[],held:boolean){
     if(!publicationGuardsCurrent(this.db))throw new Error('governed_publication_not_enabled');
@@ -1267,7 +2382,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   });this.publicationEffectCapabilities.set(data.directory,{operation:id,stage});return result;}
   publicationEffect<T>(id:string,stage:'comment'|'status',directory:string,observations:OwnerObservation[],effect:()=>T):T{
     const capability=this.publicationEffectCapabilities.get(directory);if(!capability||capability.operation!==id||capability.stage!==stage)throw new Error('publication_live_preparation_required');this.publicationEffectCapabilities.delete(directory);let invoked=false;
-    try{return this.transaction(()=>{
+    try{return this.withPublicationReview(id,()=>{
       if(this.activePublicationEffect)throw new Error('publication_effect_already_active');const {state,binding}=this.publicationAuthorization(id,observations,true),prepared=state.pendingDispatches.find((x:Row)=>x.stage===stage&&x.directory===directory);
       if(!prepared||prepared.publicationBindingSha256!==binding.bindingSha256||state.pendingDispatches.length!==1)throw new Error('publication_original_dispatch_required');
       this.activePublicationEffect={operation:id,stage,directory,binding};try{invoked=true;const value=effect();if(value&&typeof (value as any).then==='function')throw new Error('publication_effect_must_be_synchronous');return value;}finally{this.activePublicationEffect=null;}
@@ -1356,6 +2471,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         if (!allowUnsentRevision || existing.events.some((e: Row) => ['intent','recovered_intent','dispatch_prepared'].includes(e.kind)) || this.publicationBinding(id)) throw new Error('publication_plan_or_result_changed');
       }
       if (op.status !== 'complete' || receiver?.phase !== 'returned' || receiver.executionKind !== 'native_capture') throw new Error('publication_requires_complete_native_judgment');
+      this.requireReceiverFormalReview(op,receiver);
       const body = JSON.parse(document.toString());
       if (body.operation !== id || body.inputSha256 !== receiver.inputSha256 || body.bindingHash !== receiver.bindingHash) throw new Error('publication_source_binding_mismatch');
       for (const b of [plan, document]) { this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(b), b); this.blob(hash(b)); }
@@ -1372,11 +2488,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if(governed&&['intent','started'].includes(kind)&&(!this.activePublicationEffect||this.activePublicationEffect.operation!==id||this.activePublicationEffect.stage!==stage))throw new Error('publication_actual_effect_required');
       if (kind === 'intent') {
         if(governed){const prepared=state.pendingDispatches.find((p:Row)=>p.directory===this.activePublicationEffect!.directory);if(!prepared||data.directory!==prepared.directory||data.requestSha256!==prepared.requestSha256||canonical(data.remotePreflight)!==canonical(prepared.remotePreflight)||!originals.request||hash(originals.request)!==prepared.blobs.request.sha256)throw new Error('publication_original_dispatch_changed');}
-        const { op, receiver } = this.receiverOperation(id), item = this.item(op.item), packet = this.packet(op.packet), context = this.packetEvidence(packet).context;
-        if (op.status !== 'complete' || receiver?.phase !== 'returned' || receiver.bindingHash !== state.prepared.bindingHash || item.current_packet !== op.packet || item.observation_conflict || !this.receiverCandidateCurrent(item) || !this.memberReceptionCurrent(item.id) || !this.integrationApplicability(op,receiver) || !this.effectiveSummary(item, packet).evidenceComplete) throw new Error('publication_source_no_longer_current');
-        if (this.prerequisites(item).length) throw new Error('publication_prerequisites_unmet');
-        if ((this.db.prepare("SELECT stopped FROM controls WHERE scope=? AND kind='investment'").get(context.scope.id) as Row | undefined)?.stopped) throw new Error('new_investment_stopped');
-        if (this.db.prepare('SELECT 1 FROM claims WHERE target=?').get(op.target)) throw new Error('target_occupied_or_unknown');
+        this.publicationCurrent(id);
         if (stage === 'status' && state.stages.comment.lastState !== 'verified') throw new Error('publication_detail_not_verified');
         if (prior.intent && (!retrySource?.trim() || retrySource.length > 2048 || !prior.response?.rejected || prior.lastState === 'verified' || prior.attempts >= 3)) throw new Error('publication_request_already_registered');
       } else if (!prior.intent && kind !== 'problem') throw new Error('publication_intent_required');
@@ -1481,10 +2593,73 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       this.event('receiver_supplement_registered', id, result);
       return { ...result, duplicate: false, currentPacket: packetId, modelDispatched: false };
   }
-  import(packet: Packet): Row {return this.importPacket(packet);}
-  importFormalCandidate(packet:Packet,operation:string):Row{return this.importPacket(packet,operation);}
-  private importPacket(packet:Packet,formalContinuation?:string):Row {
-    return this.transaction(() => {
+  import(packet: Packet): Row {
+    if(packet.summary.actualMerge)throw new Error('actual_merge_original_import_required');
+    return this.importPacket(packet);
+  }
+  importActualMerge(packet:Packet,objects:string,mergeObjects:string,reference:Buffer):Row{
+    if(packet.summary.composition||!packet.summary.evidenceComplete)throw new Error('actual_version_test_binding_mismatch');
+    const report=JSON.parse(packet.blobs.get(packet.reportHash)!.toString());
+    const {composition,actualMerge}=actualMergeSubject(reference,packet.candidate,packet.context,packet.manifestHash,report,mergeObjects);
+    const proof=compositionGitProof(objects,composition,compositionPrefixes(composition,report.stages),packet.reportHash);
+    const receipt:ActualMergePacket={referenceSha256:actualMerge.referenceSha256,objects,mergeObjects};
+    return this.transaction(()=>{
+      upgradeActualMergeEventGuards(this.db);
+      const blobs=new Map(packet.blobs).set(receipt.referenceSha256,reference);
+      const result=this.importPacket({...packet,blobs,fingerprint:hash(canonical([packet.fingerprint,receipt])),
+        summary:{...packet.summary,actualMerge:receipt}},undefined,fn=>fn());
+      const saved=this.packet(result.packet);
+      if(saved.report_hash!==packet.reportHash||canonical(parse(saved,'summary').actualMerge)!==canonical(receipt)||result.archived||result.observationConflict)
+        throw new Error('actual_version_test_binding_mismatch');
+      const bytes=Buffer.from(canonical({objects,proof})),sha=hash(bytes),key='composition-git:'+packet.reportHash;
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);
+      this.db.prepare('INSERT OR IGNORE INTO meta VALUES(?,?)').run(key,sha);
+      if((this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as Row).value!==sha)
+        throw new Error('formal_delivery_composition_git_original_is_fixed');
+      return {...result,subjectSha256:composition.sha256,verificationSha256:packet.reportHash};
+    });
+  }
+  private actualMergeOriginal(packet:Row){
+    const original=parse(packet,'summary').actualMerge as ActualMergePacket|undefined;
+    if(!original)return;
+    const {context,manifest,report}=this.packetEvidence(packet);
+    return actualMergeSubject(this.blob(original.referenceSha256),manifest.candidate,context,packet.manifest_hash,report,original.mergeObjects);
+  }
+  importComposition(packet:Packet,objects:string):Row{
+    const composition=packet.summary.composition;
+    if(!composition||!packet.summary.evidenceComplete)throw new Error('formal_delivery_composition_verification_changed');
+    const report=JSON.parse(packet.blobs.get(packet.reportHash)!.toString()),prefixes=compositionPrefixes(composition,report.stages);
+    const proof=compositionGitProof(objects,composition,prefixes,packet.reportHash),bytes=Buffer.from(canonical({objects,proof}));
+    return this.transaction(()=>{
+      const result=this.importPacket(packet,undefined,fn=>fn()),key='composition-git:'+packet.reportHash,sha=hash(bytes);
+      this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha,bytes);
+      this.db.prepare('INSERT OR IGNORE INTO meta VALUES(?,?)').run(key,sha);
+      const saved=(this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as Row).value;
+      if(saved!==sha){
+        const original=JSON.parse(this.blob(saved).toString()) as CompositionGitOriginal;
+        if(original.objects!==objects||!sameCompositionGit(original.proof,proof))throw new Error('formal_delivery_composition_git_original_is_fixed');
+      }
+      return result;
+    });
+  }
+  private compositionGit(reportSha256:string,composition:Composition):CompositionGitOriginal|undefined{
+    const saved=this.db.prepare('SELECT value FROM meta WHERE key=?').get('composition-git:'+reportSha256) as Row|undefined;
+    if(!saved)return undefined;
+    const original=JSON.parse(this.blob(saved.value).toString()) as CompositionGitOriginal;
+    if(original.proof.verificationSha256!==reportSha256||original.proof.subjectSha256!==composition.sha256)
+      throw new Error('formal_delivery_composition_verification_changed');
+    return original;
+  }
+  importFormalCandidate(packet:Packet,operation:string,result?:Row):Row{
+    return this.transaction(()=>{
+      if(result)this.formalReviewRecords(fn=>fn()).finish(operation,result);
+      const imported=this.importPacket(packet,operation,fn=>fn());
+      this.eventRecords(fn=>fn()).reconcilePackets([imported.item]);
+      return imported;
+    });
+  }
+  private importPacket(packet:Packet,formalContinuation?:string,transaction:<T>(fn:()=>T)=>T=fn=>this.transaction(fn)):Row {
+    return transaction(()=>{
       if ((this.db.prepare("SELECT value FROM meta WHERE key='repository'").get() as Row).value !== packet.candidate.repository.toLowerCase()) throw new Error('queue_repository_mismatch');
       if(packet.summary.composition){this.requireCompositionMode();if(canonical(composeSubject(JSON.parse(packet.blobs.get(packet.reportHash)!.toString()),h=>{const b=packet.blobs.get(h);if(!b)throw new Error('composition_original_missing');return b;}))!==canonical(packet.summary.composition))throw new Error('composition_import_changed');}
       const id = candidateKey(packet.candidate, packet.context,packet.summary.composition);
@@ -1493,8 +2668,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const item = this.item(id), previous = item.current_packet ? this.packet(item.current_packet) : undefined;
       const priorSummary = parse(previous, 'summary'), previousBase = previous ? this.basePacketFingerprint(previous) : undefined;
       const known = this.db.prepare('SELECT 1 FROM observations WHERE item=? AND manifest_hash=? AND report_hash=? AND context_hash=?').get(id, packet.manifestHash, packet.reportHash, packet.contextHash);
-      if (known) return { item: id, packet: item.current_packet, duplicate: true, currentPacket: item.current_packet, mode: 'shadow' };
-      this.db.prepare('INSERT INTO observations VALUES(?,?,?,?,?,?)').run(id, packet.fingerprint, packet.manifestHash, packet.reportHash, packet.contextHash, now());
+      const originalContinuation=formalContinuation!==undefined&&this.formalReviewRecords(fn=>fn()).candidateContinuation(formalContinuation,packet,item.current_packet,id);
+      if(originalContinuation&&item.observation_conflict)throw new Error('observation_order_conflict');
+      if (known&&(!originalContinuation||previous?.report_hash===packet.reportHash))
+        return { item: id, packet: item.current_packet, duplicate: true, currentPacket: item.current_packet, mode: 'shadow' };
+      if(!known)this.db.prepare('INSERT INTO observations VALUES(?,?,?,?,?,?)').run(id, packet.fingerprint, packet.manifestHash, packet.reportHash, packet.contextHash, now());
       const incoming = [packet.summary.observation, packet.summary.sourceObservation], watermark = [item.latest_observation, item.latest_source_observation];
       const order = incoming.map((value, i) => !value || !watermark[i] ? null : value < watermark[i] ? -1 : value > watermark[i] ? 1 : 0);
       // Conflict is a persistent state, not a property recomputed from the next pair.
@@ -1502,23 +2680,23 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       // Raw-byte novelty, equal times, new report IDs and one advancing dimension
       // cannot prove reconciliation. Keep raw hashes as evidence, not freshness.
       const jointlyNewer = incoming.every((value, i) => value && (!watermark[i] || value > watermark[i]));
-      const originalContinuation=formalContinuation!==undefined&&this.formalReviewRecords(fn=>fn()).candidateContinuation(formalContinuation,packet,item.current_packet);
       const conflict = !originalContinuation && Boolean(previous && (item.observation_conflict
         ? !jointlyNewer
         : order.includes(null) || (order.includes(-1) && order.includes(1)) || (order.every(n => n === 0) && previousBase !== packet.fingerprint)));
-      const older = Boolean(previous && !conflict && order.includes(-1));
+      const older = Boolean(previous && !originalContinuation && !conflict && order.includes(-1));
       const effectiveConflict = conflict;
       const maximum = incoming.map((value, i) => value && (!watermark[i] || value > watermark[i]) ? value : watermark[i] ?? null);
       this.db.prepare('UPDATE items SET latest_observation=?,latest_source_observation=?,observation_conflict=? WHERE id=?').run(maximum[0], maximum[1], effectiveConflict ? 1 : 0, id);
       // Deduplication is relative to the current state, not every fingerprint in history.
-      if (previous && previousBase === packet.fingerprint && !item.observation_conflict && !conflict) {
+      if (previous && previousBase === packet.fingerprint && !originalContinuation && !item.observation_conflict && !conflict) {
         this.event(older ? 'older_duplicate_archived' : 'duplicate_observation_recorded', id, { packet: previous.id, observation: packet.summary.observation, sourceObservation: packet.summary.sourceObservation });
         return { item: id, packet: previous.id, duplicate: true, archived: older, currentPacket: item.current_packet, mode: 'shadow' };
       }
       // A fresh W1/W2 observation of this same candidate must not erase received
       // supplementary originals or reset the candidate's registered call budget.
       const supplement = priorSummary?.supplement, correction = priorSummary?.correction,eventSources=priorSummary?.eventSources,integration=priorSummary?.integration,memberRefutation=priorSummary?.memberRefutation;
-      const inherited={...(supplement?{supplement}:{}),...(correction?{correction}:{}),...(eventSources?{eventSources}:{}),...(integration?{integration}:{}),...(memberRefutation?{memberRefutation}:{})};
+      const compositionReviewRequirements=packet.summary.composition&&priorSummary?.compositionReviewRequirements;
+      const inherited={...(supplement?{supplement}:{}),...(correction?{correction}:{}),...(eventSources?{eventSources}:{}),...(integration?{integration}:{}),...(memberRefutation?{memberRefutation}:{}),...(compositionReviewRequirements?{compositionReviewRequirements}:{})};
       const fingerprint = Object.keys(inherited).length ? hash(canonical({ base: packet.fingerprint,...inherited })) : packet.fingerprint;
       const summary = Object.keys(inherited).length ? { ...packet.summary, baseFingerprint: packet.fingerprint,...inherited } : packet.summary;
       const inserted = this.db.prepare('INSERT INTO packets(item,fingerprint,manifest_hash,report_hash,context_hash,summary,created_at) VALUES(?,?,?,?,?,?,?)').run(id, fingerprint, packet.manifestHash, packet.reportHash, packet.contextHash, JSON.stringify(summary), now());
@@ -1587,9 +2765,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       this.event('shadow_evaluation_started', operation, { item: id, packet: item.current_packet, generation });
       return { operation, generation, status: 'running', mode: 'shadow', next: 'evaluate_original_operation', externalActionSent: false };
   }
-  private schedulingCurrent(){
+  private schedulingCurrent(selected?:readonly string[]){
     if(!this.db.prepare("SELECT 1 FROM meta WHERE key='bounded_event_source_profile'").get())throw new Error('bounded_event_source_not_configured');
-    const all=this.db.prepare('SELECT * FROM items ORDER BY created_at,id').all() as Row[];
+    const all=selected?this.db.prepare('SELECT * FROM items WHERE id IN (SELECT value FROM json_each(?)) ORDER BY created_at,id').all(canonical(selected)) as Row[]:
+      this.db.prepare('SELECT * FROM items ORDER BY created_at,id').all() as Row[];
     if(all.length>256)throw new Error('bounded_event_queue_limit');
     const rows:RankItem[]=all.map(item=>{
       const packet=this.packet(item.current_packet),summary=this.effectiveSummary(item,packet),candidate=parse(item,'candidate') as Candidate,context=parse(item,'context') as QueueContext;
@@ -1627,7 +2806,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const history=(this.db.prepare("SELECT data FROM events WHERE kind='queue_ranked_evaluation_started' ORDER BY id DESC LIMIT 3").all() as Row[]).reverse().map(e=>parse(e,'data').history as SelectionHistory);
     return rankQueue(rows,history,Date.now());
   }
-  scheduling(){return this.transaction(()=>this.schedulingCurrent());}
+  scheduling(selected?:readonly string[]){return this.transaction(()=>this.schedulingCurrent(selected));}
   selectEvaluation(run:string):Row{
     if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(run))throw new Error('selection_run_reference_invalid');
     return this.transaction(()=>{
@@ -1667,7 +2846,7 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return { operation: id, ...result };
   }
   receiverEvidence(id: string): Row {
-    return this.transaction(() => {
+    const read=()=>{
       const { op } = this.receiverOperation(id), packet = this.packet(op.packet);
       const { context, manifest, report } = this.packetEvidence(packet);
       if(manifest.kind==='tongxu-development-task-source')throw new Error('development_task_requires_formal_candidate');
@@ -1688,7 +2867,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         ...(supplements.length ? { supplements } : {}),
         ...(this.pairedPrerequisite(op.item) ? { prerequisite: this.pairedPrerequisite(op.item) } : {}),
         sourceArtifactScope: 'W1 artifact index included; selected exact-H source and reports supplied separately. Unprovided artifacts are not reviewed.' };
-    });
+    };
+    return this.db.isTransaction?read():this.transaction(read);
   }
   registerPair(plan: Buffer, firstItem: string, secondItem: string, source: string): Row {
     return this.transaction(() => {
@@ -1786,16 +2966,19 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   }
   receiverState(id: string): Row {
     this.requireReceiverMode();
-    return this.transaction(() => {
+    const read=()=>{
       const { op, result, receiver } = this.receiverOperation(id);
       if (receiver) for (const ref of Object.values(receiver.blobs ?? {}) as Row[]) this.blob(ref.sha256);
       return { operation: id, status: op.status, result: this.currentReceiverResult(op, result), receiver, currentPacket: this.item(op.item).current_packet,
         ...(receiver ? { input: this.blob(receiver.inputSha256), system: this.blob(receiver.systemSha256), plan: this.blob(receiver.planSha256),...(receiver.promptAssemblySha256?{promptAssembly:this.blob(receiver.promptAssemblySha256)}:{}) } : {}) };
-    });
+    };
+    return this.db.isTransaction?read():this.transaction(read);
   }
-  private receiverGate(op: Row,planSha256?:string): void {
+  private receiverGate(op: Row,executionKind:string,planSha256?:string,locked?:ReadonlyMap<string,QueueStore>) {
     const item = this.item(op.item), packet = this.packet(op.packet), { context } = this.packetEvidence(packet);
-    if(parse(packet,'summary').composition)this.requireCompositionMode();
+    const ordinaryComposition=parse(packet,'summary').composition as Composition|undefined;
+    const composition=ordinaryComposition??this.actualMergeOriginal(packet)?.composition;
+    if(ordinaryComposition)this.requireCompositionMode();
     this.basePacketFingerprint(packet); this.pairedPrerequisite(op.item);this.memberRefutationEvidence(packet,true);
     if(!this.memberReceptionCurrent(item.id))throw new Error('member_return_requires_repair_or_refutation_reception');
     if (item.current_packet !== op.packet || item.observation_conflict || !this.effectiveSummary(item, packet).evidenceComplete || !this.receiverCandidateCurrent(item)) throw new Error('receiver_current_material_unverified');
@@ -1805,12 +2988,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     const version = queueFeatureVersion(this.db);
     if (version === 5) throw new Error('receiver_supplements_require_format6');
     if (version >= 6 && this.receiverDispatchCount(item.id) >= 3) throw new Error('receiver_three_batch_limit');
+    return composition?this.checkedFormalComposition(item.id,op.packet,executionKind,composition,locked):
+      this.formalDeliveryReview(item.id,op.packet,executionKind);
   }
   private receiverDispatchCount(item: string): number {
     return (this.db.prepare("SELECT COUNT(*) AS n FROM operations WHERE item=? AND json_extract(result,'$.receiver.dispatchRegisteredAt') IS NOT NULL").get(item) as Row).n;
   }
   /** Later phase of the same operation; no second queue or automatic retries. */
-  reserveReceiver(id: string, fixed: { plan: Buffer; input: Buffer; system: Buffer; promptAssembly?:Buffer;bindingHash: string; judgmentId: string; fingerprint: string; executionKind: string },observations:OwnerObservation[]=[]): Row {
+  reserveReceiver(id: string, fixed: { plan: Buffer; input: Buffer; system: Buffer; promptAssembly?:Buffer;bindingHash: string; judgmentId: string; fingerprint: string; executionKind: string },observations:OwnerObservation[]=[],delivery?:ReceiverFormalCheckpoint|null): Row {
     this.requireReceiverMode();
     if (!this.receiverGuardsInstalled()) throw new Error('receiver_storage_guards_missing_enable_when_idle');
     if (queueFeatureVersion(this.db) >= 6 && !this.supplementGuardInstalled()) throw new Error('receiver_supplement_guard_missing_enable_when_idle');
@@ -1821,7 +3006,8 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
         return { duplicate: true, receiver };
       }
       if (op.status !== 'complete' || result?.status !== 'evaluated' || this.packet(op.packet).fingerprint !== fixed.fingerprint) throw new Error('receiver_shadow_evaluation_required');
-      this.receiverGate(op,hash(fixed.plan));
+      const formal=this.receiverGate(op,fixed.executionKind,hash(fixed.plan));
+      requireReceiverFormalCheckpoint(formal,delivery);
       this.pairPlanCheck(op, hash(fixed.plan));
       const prerequisite = this.pairedPrerequisite(op.item);
       if (prerequisite && (prerequisite.executionKind !== fixed.executionKind || canonical(JSON.parse(fixed.input.toString()).data.evidence.prerequisite) !== canonical(prerequisite))) throw new Error('paired_input_prerequisite_mismatch');
@@ -1830,7 +3016,19 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if ((this.db.prepare('SELECT COUNT(*) AS n FROM claims').get() as Row).n >= seats) throw new Error('reception_seats_full');
       const generation = (this.db.prepare('SELECT COALESCE(MAX(generation),0) AS n FROM operations WHERE target=?').get(op.target) as Row).n + 1;
       for (const bytes of [fixed.plan, fixed.input, fixed.system]) this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(bytes), bytes);
-      if(fixed.promptAssembly){const assembly=JSON.parse(fixed.promptAssembly.toString());inspectRolePrompt(assembly,'receiver');if(assembly.system!==fixed.system.toString()||JSON.parse(fixed.input.toString()).binding.promptAssemblySha256!==hash(fixed.promptAssembly))throw new Error('receiver_prompt_assembly_binding_mismatch');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(fixed.promptAssembly),fixed.promptAssembly);}
+      const receiverPlan=JSON.parse(fixed.plan.toString());
+      const single=formal&&'reference' in formal?formal:null,group=formal&&'composition' in formal?formal:null;
+      const formalReview=single?.reference,formalComposition=group?.composition,workflow=formalReview??formalComposition;
+      const formalCompositionSha256=formalComposition?hash(canonical(formalComposition)):undefined;
+      if((workflow||receiverPlan.workflowRevision)&&!fixed.promptAssembly)throw new Error('receiver_frozen_workflow_required');
+      if(fixed.promptAssembly){const assembly=JSON.parse(fixed.promptAssembly.toString());
+        if(workflow||receiverPlan.workflowRevision!==undefined||receiverPlan.workflowPrompt!==undefined){
+          inspectIntegrationAcceptance(assembly);
+          if(workflow&&(workflow.workflowRevision!==assembly.revision||workflow.workflowPackageSha256!==assembly.packageSha256)||
+             receiverPlan.workflowRevision!==undefined&&(receiverPlan.workflowRevision!==assembly.revision||canonical(receiverPlan.workflowPrompt)!==canonical(assembly)))
+            throw new Error('receiver_workflow_prompt_changed');
+        }else inspectRolePrompt(assembly,'receiver');
+        if(assembly.system!==fixed.system.toString()||JSON.parse(fixed.input.toString()).binding.promptAssemblySha256!==hash(fixed.promptAssembly))throw new Error('receiver_prompt_assembly_binding_mismatch');this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(hash(fixed.promptAssembly),fixed.promptAssembly);}
       const composition=parse(this.packet(op.packet),'summary').composition as Composition|undefined;
       if(composition){this.requireCompositionMode();const input=JSON.parse(fixed.input.toString());if(input.binding.subjectSha256!==composition.sha256||canonical(input.binding.subject)!==canonical(composition.subject)||canonical(input.data.evidence.composition)!==canonical(composition))throw new Error('receiver_composition_input_mismatch');}
       const correction=parse(this.packet(op.packet),'summary').correction;
@@ -1838,11 +3036,21 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       const sourceEvents=(parse(this.packet(op.packet),'summary').eventSources??[]).map((r:Row)=>storedEventMaterial(this.db,r));
       if(this.eventSourceStates(this.item(op.item)).some(s=>s.registered)&&canonical(JSON.parse(fixed.input.toString()).data.evidence.sourceEvents)!==canonical(sourceEvents))throw new Error('receiver_event_source_input_mismatch');
       const integration=this.integrationMaterial(this.packet(op.packet),true,op.id),input=JSON.parse(fixed.input.toString());if(integration&&(input.binding.integrationSha256!==integration.sha256||input.binding.memberReturnEvidenceSha256!==integration.memberReturnEvidenceSha256||input.binding.memberRepairEvidenceSha256!==integration.memberRepairEvidenceSha256||canonical(input.data.evidence.integration)!==canonical(integration)))throw new Error('receiver_integration_input_mismatch');
+      if(canonical(input.data.formalReview??null)!==canonical(formalReview??null))throw new Error('formal_delivery_review_required');
+      const compositionInput=group&&delivery&&'composition' in delivery?
+        {reference:formalComposition,reports:compositionReviewReports(group),issueVersions:delivery.issueVersions}:null;
+      if(canonical(input.data.formalCompositionReview??null)!==canonical(compositionInput)||
+         input.binding.formalCompositionSha256!==formalCompositionSha256||
+         canonical(input.data.formalReviewReports??null)!==canonical(single?.reports??null)||
+         formal&&(input.binding.materialSha256!==hash(canonical(input.data))||fixed.bindingHash!==hash(canonical(input.binding))))
+        throw new Error('receiver_formal_review_input_binding_mismatch');
       const refutation=this.memberRefutationEvidence(this.packet(op.packet),true);if(refutation&&(input.binding.memberRefutationSha256!==refutation.sha256||canonical(input.data.evidence.memberRefutation)!==canonical(refutation)))throw new Error('member_refutation_input_mismatch');
       const governance=JSON.parse(fixed.plan.toString()).governance;
       const record = { ...(governance?{authorityIntent:governance.authorityIntent,resourceRequests:governance.resourceRequests}:{}),...(refutation?{memberRefutationSha256:refutation.sha256}:{}),judgmentId: fixed.judgmentId, bindingHash: fixed.bindingHash, contractVersion: 6, packetFingerprint: fixed.fingerprint, eventSourcePacket:op.packet,planSha256: hash(fixed.plan), inputSha256: hash(fixed.input), systemSha256: hash(fixed.system),
         ...(integration?{integrationSha256:integration.sha256,memberReturnEvidenceSha256:integration.memberReturnEvidenceSha256,...(integration.memberRepairEvidenceSha256?{memberRepairEvidenceSha256:integration.memberRepairEvidenceSha256}:{})}:{}),
         ...(fixed.promptAssembly?{promptAssemblySha256:hash(fixed.promptAssembly)}:{}),
+        ...(formalReview?{formalReview}:{}),
+        ...(formalComposition?{formalComposition,formalCompositionSha256}:{}),
         ...(correction ? { correctionSha256: correction.sha256, correctionOf: correction.previousOperation } : {}),
         ...(composition?{subject:composition.subject,subjectSha256:composition.sha256}:{}),
         ...(prerequisite ? { prerequisite } : {}), executionKind: fixed.executionKind, controllerPid: process.pid, controllerReturned: false, phase: 'reserved', registeredAt: now(), directory: join(this.directory, `receiver-${id}`) };
@@ -1852,17 +3060,33 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       return { duplicate: false, receiver: record };
     });
   }
-  private dispatchReceiver(id: string, bindingHash: string,observations:OwnerObservation[]): void {
+  private dispatchReceiver(id: string, bindingHash: string,observations:OwnerObservation[],delivery?:ReceiverFormalCheckpoint|null,locked?:ReadonlyMap<string,QueueStore>): void {
       if (!this.receiverGuardsInstalled()) throw new Error('receiver_storage_guards_missing_enable_when_idle');
       const { op, result, receiver } = this.receiverOperation(id);
       if (op.status !== 'receiving' || receiver?.phase !== 'reserved' || receiver.bindingHash !== bindingHash) throw new Error('receiver_dispatch_already_registered');
-      this.pairPlanCheck(op, receiver.planSha256); this.receiverGate(op); if (!this.pairedApplicability(op, receiver)) throw new Error('paired_prerequisite_changed_before_dispatch'); this.receiverClaim(op); receiver.phase = 'dispatch_registered'; receiver.dispatchRegisteredAt = now();
+      this.pairPlanCheck(op, receiver.planSha256);
+      const formal=this.receiverGate(op,receiver.executionKind,undefined,locked);
+      requireReceiverFormalCheckpoint(formal,delivery);
+      const single=formal&&'reference' in formal?formal.reference:null,group=formal&&'composition' in formal?formal.composition:null;
+      if(canonical(receiver.formalReview??null)!==canonical(single)||
+         canonical(receiver.formalComposition??null)!==canonical(group))throw new Error('formal_delivery_review_required');
+      if (!this.pairedApplicability(op, receiver)) throw new Error('paired_prerequisite_changed_before_dispatch'); this.receiverClaim(op); receiver.phase = 'dispatch_registered'; receiver.dispatchRegisteredAt = now();
       result.externalActionSent = receiver.executionKind === 'fixture' ? false : 'unknown'; result.externalActionKind = 'readonly_model_request'; result.externalProductionActionSent = false;
       this.integrationAdmission(op,'receiving',this.receiverAuthorityAdmission(op,receiver,this.blob(receiver.planSha256),observations),receiver.planSha256);this.db.prepare('UPDATE operations SET result=? WHERE id=?').run(JSON.stringify(result), id); this.event('receiver_dispatch_registered', id, { bindingHash });
   }
   receiverDispatch(id:string,bindingHash:string,observations:OwnerObservation[]=[]):void{this.transaction(()=>this.dispatchReceiver(id,bindingHash,observations));}
-  receiverEffect<T>(id:string,bindingHash:string,observations:OwnerObservation[],effect:()=>T):T{
-    return this.transaction(()=>{this.dispatchReceiver(id,bindingHash,observations);return effect();});
+  receiverEffect<T>(id:string,bindingHash:string,observations:OwnerObservation[],effect:()=>T,delivery?:ReceiverFormalCheckpoint|null):T{
+    if(delivery&&'composition' in delivery)return this.withFormalCompositionEffect(delivery.originStores,(locked,assertFiles)=>{
+      this.dispatchReceiver(id,bindingHash,observations,delivery,locked);
+      assertFiles();
+      return effect();
+    });
+    const send=(assertFiles:()=>void)=>{
+      this.dispatchReceiver(id,bindingHash,observations,delivery);
+      assertFiles();
+      return effect();
+    };
+    return this.withFormalDeliveryEffect(delivery,assertFiles=>this.db.isTransaction?send(assertFiles):this.transaction(()=>send(assertFiles)));
   }
   receiverControllerReturned(id: string): void {
     this.transaction(() => {
@@ -1881,6 +3105,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     if(!ignoreIntegration){try{this.integrationMaterial(this.packet(item.current_packet),true);}catch{return false;}}
     if(parse(item,'candidate').kind==='development-task'){this.taskRecords().current(item.id);return true;}
     if(this.eventSourceGaps(item).length)return false;
+    // The actual merge is immutable. Its original closed-PR receipt and W2
+    // tree, rather than another packet's open-PR watermark, fix this subject.
+    if(parse(this.packet(item.current_packet),'summary').actualMerge){
+      try{return !!this.actualMergeOriginal(this.packet(item.current_packet));}catch{return false;}
+    }
     const primary = parse(item, 'candidate') as Candidate, context = parse(item, 'context') as QueueContext;
     const composition=parse(this.packet(item.current_packet),'summary').composition as Composition|undefined;
     const effective=(c:Candidate,watermark:string|null)=>({...c,observedAt:(!c.observedAt||watermark&&watermark>c.observedAt)?watermark:c.observedAt});
@@ -1909,9 +3138,19 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     }
     return true;
   }
+  private requireReceiverFormalReview(op:Row,receiver:Row|undefined,locked?:ReadonlyMap<string,QueueStore>):ReceiverFormalReview|null{
+    if(!receiver?.formalComposition&&!receiver?.formalReview)return null;
+    const review=this.formalReceptionReview(op.item,op.packet,receiver.executionKind,locked);
+    if(!review||('composition' in review?canonical(review.composition)!==canonical(receiver.formalComposition):
+      canonical(review.reference)!==canonical(receiver.formalReview)))throw new Error('formal_delivery_review_required');
+    return review;
+  }
+  private receiverFormalCurrent(op:Row,receiver:Row){
+    try{this.requireReceiverFormalReview(op,receiver);return true;}catch{return false;}
+  }
   private currentReceiverResult(op: Row, result: Row | null): Row | null {
     if (!result?.receiver) return result;
-    const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,result.receiver) && this.pairedApplicability(op, result.receiver);
+    const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,result.receiver) && this.pairedApplicability(op, result.receiver)&&this.receiverFormalCurrent(op,result.receiver);
     return { ...result, receiver: { ...result.receiver, materialMatchedAtReturn: result.receiver.currentMaterialMatches, currentMaterialMatches: current },
       gaps: [...new Set([...result.gaps, ...(!current ? ['newer_material_requires_own_reception'] : [])])] };
   }
@@ -1922,13 +3161,13 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
       if (op.status === 'complete') return { operation: id, duplicate: true, ...this.currentReceiverResult(op, result) };
       if (op.status !== 'receiving' || (!judgment && !closeSource)) throw new Error('receiver_completion_unverified');
       this.receiverClaim(op); this.packetEvidence(this.packet(op.packet));
-      if (invalid && (judgment || closeSource !== 'verified_completed_invalid_judgment' || !['receiver_final_binding_or_judgment_invalid','receiver_invalid_json','receiver_prerequisite_not_consumed','receiver_integration_not_consumed','receiver_member_refutation_not_consumed'].includes(invalid.reason) || JSON.parse(originals['completed.json']?.toString() ?? '{}').finalText !== invalid.finalText || JSON.parse(originals['capture-status.json']?.toString() ?? '{}').status !== 'complete')) throw new Error('receiver_invalid_completion_proof_missing');
+      if (invalid && (judgment || closeSource !== 'verified_completed_invalid_judgment' || !['receiver_final_binding_or_judgment_invalid','receiver_invalid_json','receiver_prerequisite_not_consumed','receiver_integration_not_consumed','receiver_member_refutation_not_consumed','receiver_formal_composition_not_consumed'].includes(invalid.reason) || JSON.parse(originals['completed.json']?.toString() ?? '{}').finalText !== invalid.finalText || JSON.parse(originals['capture-status.json']?.toString() ?? '{}').status !== 'complete')) throw new Error('receiver_invalid_completion_proof_missing');
       if (invalid) originals = { ...originals, 'invalid-final.txt': Buffer.from(invalid.finalText) };
       const blobs: Record<string, Row> = {};
       for (const [name, bytes] of Object.entries(originals)) {
         const sha256 = hash(bytes); this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256, bytes); blobs[name] = { sha256, bytes: bytes.length };
       }
-      const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,receiver) && this.pairedApplicability(op, receiver);
+      const item = this.item(op.item), current = item.current_packet === op.packet && !item.observation_conflict && this.receiverCandidateCurrent(item) && this.memberReceptionCurrent(item.id) && this.integrationApplicability(op,receiver) && this.pairedApplicability(op, receiver)&&this.receiverFormalCurrent(op,receiver);
       const r = { ...receiver, phase: judgment ? 'returned' : 'closed_unresolved', finishedAt: now(), judgment, closeSource: closeSource ?? null, blobs,
         ...(invalid ? { invalidResult: { kind: 'completed_invalid_judgment', reason: invalid.reason, finalTextSha256: hash(invalid.finalText), executionCompleted: true, validJudgment: false } } : {}),
         currentMaterialMatches: current, newTaskSentOnRecovery: false };
@@ -1988,11 +3227,27 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   // Read only original, registered capture blobs inside the same status
   // transaction. Never probe today's executable or follow a recorded path.
   private receiverMetadata(receiver: Row | undefined): Row {return registeredReceiverMetadata(receiver,sha=>this.blob(sha));}
-  status(receiverMetadataFor: readonly string[] = [], invalidOutputFor: readonly string[] = [], collaborationFor: readonly string[] = []): Row {
+  candidateStatuses(candidate:Pick<Candidate,'repository'|'pr'|'H'|'targetRef'>&Partial<Pick<Candidate,'B'>>){
+    return this.transaction(()=>{
+      const rows=this.db.prepare(`SELECT * FROM items WHERE lower(json_extract(candidate,'$.repository'))=?
+        AND json_extract(candidate,'$.pr')=? AND json_extract(candidate,'$.H')=? AND json_extract(candidate,'$.targetRef')=?
+        AND (? IS NULL OR json_extract(candidate,'$.B')=?) ORDER BY created_at,id`)
+        .all(candidate.repository.toLowerCase(),candidate.pr,candidate.H,candidate.targetRef,candidate.B??null,candidate.B??null) as Row[];
+      return rows.map(item=>this.itemStatus(item));
+    });
+  }
+  status(receiverMetadataFor: readonly string[] = [], invalidOutputFor: readonly string[] = [], collaborationFor: readonly string[] = [], selected?:readonly string[]): Row {
     this.db.exec('BEGIN');
     try {
-      const publications = (this.db.prepare("SELECT DISTINCT object FROM events WHERE kind='publication_prepared' ORDER BY object").all() as Row[]).map(e => { const p = this.publicationHistory(e.object.slice(12)); return { operation: p.operation, publicationId: p.prepared.publicationId, comment: p.stages.comment.lastState ?? 'pending', status: p.stages.status.lastState ?? 'pending', githubState: p.document.status.state, judgment: p.document.judgment, materialDigest: p.document.materialDigest, commentReference: p.stages.comment.verified?.remote ?? null, recordedAt: p.stages.status.verified?.at ?? p.prepared.at, historicalReceiverResultUnmodified: true }; });
-      const result = { schemaVersion: queueFormatVersion(this.db), receiverEnabled: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(queueFeatureVersion(this.db)), mode: 'shadow', repository: (this.db.prepare("SELECT value FROM meta WHERE key='repository'").get() as Row).value, productionActionAllowed: false, publisher: 'explicit_result_publication', publications, independentReceiver: 'explicit_cli_requires_preflight', items: (this.db.prepare('SELECT * FROM items ORDER BY created_at,id').all() as Row[]).map(i => this.itemStatus(i)), controls: this.db.prepare('SELECT * FROM controls ORDER BY scope,kind').all(), claims: this.db.prepare('SELECT * FROM claims').all(), operations: (this.db.prepare('SELECT * FROM operations ORDER BY started_at,id').all() as Row[]).map(o => ({ ...o, result: this.currentReceiverResult(o, parse(o, 'result') ?? null), recovery: o.status === 'merging' ? 'merge_unknown_reconcile_original_operation' : o.status === 'repairing' ? 'repair_unknown_reconcile_original_operation' : o.status === 'receiving' ? 'receiver_unknown_reconcile_original_operation' : o.status === 'running' ? 'result_unknown_evaluate_original_operation' : null })), events: this.db.prepare('SELECT * FROM events ORDER BY id').all() };
+      const ids=selected===undefined?[]:[JSON.stringify(selected)];
+      const filter=selected===undefined?'':' IN (SELECT value FROM json_each(?))';
+      const items=(this.db.prepare('SELECT * FROM items'+(filter?' WHERE id'+filter:'')+' ORDER BY created_at,id').all(...ids) as Row[])
+        .map(item=>this.itemStatus(item));
+      const scopedOperations=this.db.prepare('SELECT * FROM operations'+(filter?' WHERE item'+filter:'')+' ORDER BY started_at,id').all(...ids) as Row[];
+      const publications = (this.db.prepare("SELECT DISTINCT object FROM events WHERE kind='publication_prepared'"+
+        (filter?" AND object IN (SELECT 'publication:'||id FROM operations WHERE item"+filter+")":"")+
+        " ORDER BY object").all(...ids) as Row[]).map(e => { const p = this.publicationHistory(e.object.slice(12)); return { operation: p.operation, publicationId: p.prepared.publicationId, comment: p.stages.comment.lastState ?? 'pending', status: p.stages.status.lastState ?? 'pending', githubState: p.document.status.state, judgment: p.document.judgment, materialDigest: p.document.materialDigest, commentReference: p.stages.comment.verified?.remote ?? null, recordedAt: p.stages.status.verified?.at ?? p.prepared.at, historicalReceiverResultUnmodified: true }; });
+      const result = { schemaVersion: queueFormatVersion(this.db), receiverEnabled: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].includes(queueFeatureVersion(this.db)), mode: 'shadow', repository: (this.db.prepare("SELECT value FROM meta WHERE key='repository'").get() as Row).value, productionActionAllowed: false, publisher: 'explicit_result_publication', publications, independentReceiver: 'explicit_cli_requires_preflight', items, controls: this.db.prepare('SELECT * FROM controls ORDER BY scope,kind').all(), claims: this.db.prepare('SELECT * FROM claims').all(), operations: scopedOperations.map(o => ({ ...o, result: this.currentReceiverResult(o, parse(o, 'result') ?? null), recovery: o.status === 'merging' ? 'merge_unknown_reconcile_original_operation' : o.status === 'repairing' ? 'repair_unknown_reconcile_original_operation' : o.status === 'receiving' ? 'receiver_unknown_reconcile_original_operation' : o.status === 'running' ? 'result_unknown_evaluate_original_operation' : null })), events: this.db.prepare('SELECT * FROM events ORDER BY id').all() };
       for (const operation of result.operations as Row[]) if (receiverMetadataFor.includes(operation.item)) Object.assign(operation, { nativeExecution: this.receiverMetadata(operation.result?.receiver) });
       for (const operation of result.operations as Row[]) if (invalidOutputFor.includes(operation.id) && operation.result?.receiver?.invalidResult) operation.invalidOutput = this.blob(operation.result.receiver.invalidResult.finalTextSha256).toString();
       const collaboration=Object.fromEntries(collaborationFor.map(id=>[id,this.collaborationView().state(id)]));

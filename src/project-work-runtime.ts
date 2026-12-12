@@ -1,31 +1,40 @@
 import {execFile} from 'node:child_process';
 import {promisify} from 'node:util';
-import {writeFile,mkdir,realpath,lstat,readdir} from 'node:fs/promises';
+import {writeFile,mkdir,realpath,lstat,readdir,mkdtemp} from 'node:fs/promises';
+import {lstatSync,readFileSync,readdirSync,realpathSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {homedir} from 'node:os';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,exists,git,mutateGit,safeEnv,processState} from './repair-workspace.js';
+import {regular,exists,git,gitReadOnly,mutateGit,safeEnv,processState} from './repair-workspace.js';
 import {parseAuthorityProfile,ownerDecisionText,type AuthorityProfile,type OwnerProposal} from './authority-contract.js';
-import {readOwnerSource} from './authority-source.js';
+import {parseOwnerDecision,readOwnerSource} from './authority-source.js';
 import {QueueStore} from './queue-store.js';
 import {selectGhExecutable,assertGhExecutableUnchanged} from './gh-executable.js';
 import {fixedGit,type FixedRepository} from './project-work-preparation.js';
 import type {ProjectChatScope} from './project-chat.js';
 const exec=promisify(execFile);
-export async function writeFixed(path:string,bytes:string){
-  if(await exists(path)){if(!(await regular(path,2*1024*1024)).equals(Buffer.from(bytes)))throw new Error('project_work_fixed_input_changed');}
+export async function writeFixed(path:string,bytes:string,maximum=2*1024*1024){
+  if(await exists(path)){if(!(await regular(path,maximum)).equals(Buffer.from(bytes)))throw new Error('project_work_fixed_input_changed');}
   else await writeFile(path,bytes,{flag:'wx',mode:0o600});
 }
 export async function verifyRepositoryPath(scope:ProjectChatScope,path:string){
   if(!path.startsWith('/'))throw new Error('project_work_repository_path_invalid');
-  let selected:string,remote:string;try{selected=await realpath(resolve(path));if(!(await lstat(selected)).isDirectory()||await git(selected,['rev-parse','--show-toplevel'])!==selected)throw new Error();remote=await git(selected,['config','--get','remote.origin.url']);}catch{throw new Error('project_work_repository_path_invalid');}
-  const match=/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/.exec(remote);
-  if(!match||match[1]!.toLowerCase()!==scope.repository.fullName.toLowerCase())throw new Error('project_work_repository_identity_mismatch');return selected;
+  let selected:string,remotes:string;
+  try{
+    selected=await realpath(resolve(path));
+    if(!(await lstat(selected)).isDirectory()||await gitReadOnly(selected,['rev-parse','--show-toplevel'])!==selected)throw new Error();
+    remotes=await gitReadOnly(selected,['config','--null','--get-regexp','^remote\\..*\\.url$']);
+  }catch{throw new Error('project_work_repository_path_invalid');}
+  const github=/^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?\/?$/;
+  const expected=scope.repository.fullName.toLowerCase();
+  const matches=remotes.split('\0').some(entry=>github.exec(entry.slice(entry.indexOf('\n')+1))?.[1]?.toLowerCase()===expected);
+  if(!matches)throw new Error('project_work_repository_identity_mismatch');
+  return selected;
 }
 /** Acquire only the selected immutable commit when absent. No checkout,
  * branch, index, FETCH_HEAD or remote configuration is changed. */
-export async function ensureWorkCommit(source:FixedRepository,profile:AuthorityProfile){
+export async function ensureWorkCommit(source:FixedRepository,profile:Pick<AuthorityProfile,'ghExecutable'|'ghSha256'>){
   const present=async()=>{try{return (await fixedGit(source,['rev-parse','--verify',source.H+'^{commit}'])).toString().trim()===source.H;}catch{return false;}};
   if(await present())return;
   if(!/^[\w.-]+\/[\w.-]+$/.test(source.repository)||!/^[a-f0-9]{40}$/.test(source.H))throw new Error('project_work_repository_commit_required');
@@ -48,7 +57,12 @@ export async function applyWorkOwnerProposal(store:string,profile:AuthorityProfi
     for(let page=1;page<=10;page++){
       const rows=await gh(['api','--hostname','github.com','--method','GET',`repos/${profile.repository}/issues/${profile.issue}/comments?per_page=100&page=${page}`]);
       if(!Array.isArray(rows))throw new Error('project_work_owner_comments_invalid');
-      for(const row of rows)if(row.body?.trim()===body.trim()&&row.user?.id===profile.ownerId){if(comment!==null&&comment!==row.id)throw new Error('project_work_owner_source_ambiguous');comment=row.id;}
+      for(const row of rows){
+        if(row.user?.id!==profile.ownerId||typeof row.body!=='string'||!Number.isSafeInteger(row.id))continue;
+        try{parseOwnerDecision(row.body,sha);}catch{continue;}
+        if(comment!==null&&comment!==row.id)throw new Error('project_work_owner_source_ambiguous');
+        comment=row.id;
+      }
       if(rows.length<100)break;if(page===10)throw new Error('project_work_owner_comments_incomplete');
     }
     if(comment===null){
@@ -56,7 +70,9 @@ export async function applyWorkOwnerProposal(store:string,profile:AuthorityProfi
       const viewer=await gh(['api','--hostname','github.com','user']);
       if(viewer.id!==profile.ownerId||viewer.id!==profile.executorId||!profile.sharedAccountApproval)throw new Error('project_work_owner_identity_not_configured');
       await writeFixed(join(directory,sha+'-body.json'),canonical({body}));
-      await writeFixed(intent,canonical({at:new Date().toISOString(),proposalSha256:sha,repository:profile.repository,issue:profile.issue,bodySha256:hash(body),automaticResend:false}));
+      beforePost();
+      try{await writeFile(intent,canonical({at:new Date().toISOString(),proposalSha256:sha,repository:profile.repository,issue:profile.issue,bodySha256:hash(body),automaticResend:false}),{flag:'wx',mode:0o600});}
+      catch(error){if((error as NodeJS.ErrnoException).code==='EEXIST')throw new Error('project_work_owner_source_unknown');throw error;}
       const row=await gh(['api','--hostname','github.com','--method','POST',`repos/${profile.repository}/issues/${profile.issue}/comments`,'--input',join(directory,sha+'-body.json')]);
       if(!Number.isSafeInteger(row.id)||row.body?.trim()!==body.trim())throw new Error('project_work_owner_source_unknown');comment=row.id;
     }
@@ -65,6 +81,114 @@ export async function applyWorkOwnerProposal(store:string,profile:AuthorityProfi
   const observation=await readOwnerSource(profile,sha,comment!,join(directory,'observation-'+sha+'-'+Date.now()));
   const result=await QueueStore.open(store);try{result.authority().apply(sha,observation);}finally{result.close();}
   return sha;
+}
+
+export type IssueRevisionIntent={repository:string;issue:number;previousBodySha256:string;bodySha256:string;automaticResend:false};
+export function issueRevisionIntentKind(bytes:string,expected:IssueRevisionIntent){
+  if(bytes===canonical(expected))return 'legacy';
+  if(bytes===canonical({...expected,dispatchFence:1}))return 'fenced';
+  throw new Error('project_issue_revision_original_changed');
+}
+
+/** Called under the same project work database write transaction as dispatch. */
+export function assertIssueRevisionUnsent(directory:string,expected:IssueRevisionIntent){
+  const existsAt=(path:string)=>{
+    try{lstatSync(path);return true;}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return false;throw error;}
+  };
+  if(realpathSync(directory)!==directory||!lstatSync(directory).isDirectory())
+    throw new Error('project_issue_revision_original_changed');
+  if(existsAt(join(directory,'publish-dispatch.json'))||
+     readdirSync(directory).some(name=>name.startsWith('publish-attempt-')&&existsAt(join(directory,name,'patch.json'))))
+    throw new Error('project_issue_revision_send_unknown');
+  const intent=join(directory,'publish-intent.json');
+  if(!existsAt(intent))return null;
+  const stat=lstatSync(intent);
+  if(!stat.isFile()||stat.nlink!==1||stat.size>4096||realpathSync(intent)!==intent)
+    throw new Error('project_issue_revision_original_changed');
+  const bytes=readFileSync(intent,'utf8');
+  if(issueRevisionIntentKind(bytes,expected)==='legacy')throw new Error('project_issue_revision_send_unknown');
+  return hash(bytes);
+}
+
+/** The exact intent persists across Owner retries. Only the synchronous
+ * dispatch fence permits PATCH. Older intents were themselves the fence. */
+export async function publishWorkIssueRevision(profile:AuthorityProfile,directory:string,previous:string,body:string,
+  observeBody:()=>Promise<string>,admit:()=>void,dispatchGate:(effect:()=>void)=>void=effect=>effect()){
+  const endpoint=`repos/${profile.repository}/issues/${profile.issue}`,intent=join(directory,'publish-intent.json'),
+    dispatch=join(directory,'publish-dispatch.json'),payload=join(directory,'publish-body.json');
+  const expected:IssueRevisionIntent={repository:profile.repository,issue:profile.issue,previousBodySha256:hash(previous),bodySha256:hash(body),automaticResend:false};
+  const intentBytes=canonical({...expected,dispatchFence:1});
+  const attempt=await mkdtemp(join(directory,'publish-attempt-'));
+  const retain=(name:string,value:unknown)=>writeFixed(join(attempt,name+'.json'),canonical(value));
+  const current=async(step:string)=>{
+    let observed:string;
+    try{observed=await observeBody();}
+    catch(error){
+      await retain(step,{state:'read_failed',reason:error instanceof Error?error.message:'issue_read_failed'});
+      throw error;
+    }
+    await retain(step,{state:'read_back',sha256:hash(observed),body:observed});
+    admit();
+    if(observed!==previous&&observed!==body)throw new Error('project_issue_revision_remote_changed');
+    return observed;
+  };
+  const reconcile=async()=>{
+    if(await current('readback')!==body)throw new Error('project_issue_revision_send_unknown');
+  };
+  if(await exists(intent)){
+    const kind=issueRevisionIntentKind((await regular(intent)).toString(),expected);
+    if(kind==='legacy'||await exists(dispatch)){await reconcile();return;}
+  }
+  if(await current('initial-read')===body)return;
+  const binary=await selectGhExecutable(profile.ghExecutable,profile.ghSha256);
+  const invoke=(args:string[])=>exec(binary.realpath,['api','--hostname','github.com',...args],{encoding:'utf8',timeout:30000,maxBuffer:2*1024*1024});
+  assertGhExecutableUnchanged(binary);
+  const viewerResponse=await invoke(['--method','GET','user']).catch(async error=>{
+    const failure=error as NodeJS.ErrnoException & {stdout?:string;stderr?:string};
+    await retain('viewer',{binary,state:'read_failed',code:failure.code??null,stdout:failure.stdout??null,stderr:failure.stderr??null});
+    throw error;
+  });
+  await retain('viewer',{binary,stdout:viewerResponse.stdout});
+  const viewer=JSON.parse(viewerResponse.stdout);
+  if(viewer.id!==profile.ownerId||viewer.id!==profile.executorId||!profile.sharedAccountApproval)
+    throw new Error('project_work_owner_identity_not_configured');
+  try{await writeFile(payload,canonical({body}),{flag:'wx',mode:0o600,flush:true});}
+  catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST'||(await regular(payload)).toString()!==canonical({body}))throw error;}
+  if(await current('prepared-read')===body)return;
+  try{await writeFile(intent,intentBytes,{flag:'wx',mode:0o600,flush:true});}
+  catch(error){
+    if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
+    if(issueRevisionIntentKind((await regular(intent)).toString(),expected)==='legacy'){await reconcile();return;}
+  }
+  if(await current('final-read')===body)return;
+  let sent:ReturnType<typeof invoke>|undefined;
+  try{
+    dispatchGate(()=>{
+      assertGhExecutableUnchanged(binary);
+      if(readFileSync(payload,'utf8')!==canonical({body})||readFileSync(intent,'utf8')!==intentBytes)
+        throw new Error('project_issue_revision_original_changed');
+      admit();
+      writeFileSync(dispatch,canonical({state:'dispatch_possible',intentSha256:hash(intentBytes),attempt,endpoint}),{flag:'wx',mode:0o600,flush:true});
+      sent=invoke(['--method','PATCH',endpoint,'--input',payload]);
+      // Keep the provider rejection observed even if finalizing the local
+      // transaction fails after the subprocess started.
+      void sent.catch(()=>{});
+    });
+  }catch(error){
+    if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;
+    await reconcile();return;
+  }
+  if(!sent)throw new Error('project_issue_revision_dispatch_not_started');
+  let response:Awaited<ReturnType<typeof invoke>>;
+  try{response=await sent;}
+  catch(error){
+    const failure=error as NodeJS.ErrnoException & {stdout?:string;stderr?:string};
+    await retain('patch',{state:'response_unknown',code:failure.code??null,stdout:failure.stdout??null,stderr:failure.stderr??null});
+    await reconcile();return;
+  }
+  await retain('patch',{state:'response_received',stdout:response.stdout,stderr:response.stderr});
+  await reconcile();
 }
 /** Import a complete committed result; never copy edited files into the user's
  * checkout. Both the repository ref and the separate result checkout are read

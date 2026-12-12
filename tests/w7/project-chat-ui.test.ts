@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {createContext,runInContext} from 'node:vm';
 import {randomUUID} from 'node:crypto';
+import {registerHooks} from 'node:module';
+
+// The frozen project acceptance runs this file directly as TypeScript in a
+// source-only checkout. Use the same review validator in that run and in dist.
+const sourceRun=import.meta.url.endsWith('.ts');
+const sourceRoot=new URL('../../src/',import.meta.url).href;
+const sourceImports=sourceRun?registerHooks({resolve(specifier,context,next){
+  if(context.parentURL&&specifier.startsWith('.')&&specifier.endsWith('.js')&&new URL(specifier,context.parentURL).href.startsWith(sourceRoot))
+    return next(specifier.slice(0,-3)+'.ts',context);
+  return next(specifier,context);
+}}):null;
+const {validateFormalReview}=await import('../../src/formal-review-contract.js').finally(()=>sourceImports?.deregister());
 
 async function page(){
   class Element{[key:string]:any;children:Element[]=[];dataset:Record<string,string>={};value='';textContent='';constructor(readonly tag:string){}append(...children:Element[]){for(const child of children)child.parentElement=this;this.children.push(...children);}replaceChildren(...children:Element[]){const detach=(n:Element)=>{if(n.id&&nodes.get(n.id)===n)nodes.delete(n.id);for(const c of n.children)detach(c);};for(const child of this.children)if(!children.includes(child))detach(child);this.children=[];this.append(...children);}setAttribute(k:string,v:string){this[k]=v;}set id(v:string){this.elementId=v;nodes.set(v,this);}get id(){return this.elementId??'';}focus(){document.activeElement=this;}setSelectionRange(start:number,end:number){this.selectionStart=start;this.selectionEnd=end;}}
@@ -10,12 +22,127 @@ async function page(){
   const document:any={activeElement:null,body:{classList:{toggle:()=>{}}}},timers=new Map<number,()=>unknown>();let sequence=0,mainRenders=0;const sends:Array<{path:string;options:any;resolve:(v:any)=>void}>=[];
   const context=createContext({crypto:{randomUUID},entryInfo:{githubProjects:true},gh:{account:{id:7},selected:{id:1,fullName:'fixture/project'},epoch:1},view:'github',key:'key',state:null,document,setTimeout:(fn:()=>unknown)=>{timers.set(++sequence,fn);return sequence;},clearTimeout:(id:number)=>timers.delete(id),githubErrors:{},rememberWorkbenchPosition:()=>{},forgetWorkbenchPosition:()=>{},readableReason:(x:any)=>x,date:(x:any)=>x,openSecretaryReport:()=>{},$:get,el:(tag:string,text?:string)=>Object.assign(new Element(tag),{textContent:text??''}),append:(e:Element,...items:Element[])=>{e.append(...items);return e;},intro:()=>new Element('intro'),renderGithub:()=>{mainRenders++;},api:(path:string)=>new Promise((resolve,reject)=>calls.push({path,resolve,reject})),render:()=>{mainRenders++;}});
   (context as any).workspaceFetch=(path:string,options:any)=>new Promise(resolve=>sends.push({path,options,resolve}));
-  runInContext(await readFile(new URL('../../../web/workbench/project-chat.js',import.meta.url),'utf8'),context);return {run:(s:string)=>runInContext(s,context),calls,sends,nodes,document,timers,mainRenders:()=>mainRenders,fireTimer:()=>{const [id,fn]=[...timers][0]!;timers.delete(id);return fn();}};
+  runInContext(await readFile(new URL(sourceRun?'../../web/workbench/project-chat.js':'../../../web/workbench/project-chat.js',import.meta.url),'utf8'),context);return {run:(s:string)=>runInContext(s,context),calls,sends,nodes,document,timers,mainRenders:()=>mainRenders,fireTimer:()=>{const [id,fn]=[...timers][0]!;timers.delete(id);return fn();}};
 }
 const A='aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',B='bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
 const list={available:true,conversations:[{id:A,title:'A'},{id:B,title:'B'}],busy:[],executionKind:'fixture'};
 const messages=(id:string)=>[{id:id+'-answer',question:'question '+id,status:'completed',answer:'answer '+id,receipt:{reportSha256:id},active:false}];
 const flush=()=>new Promise(r=>setImmediate(r));
+for(const asking of [[],['OpenAI'],['Moonshot'],['OpenAI','Moonshot']])test('supplement review displays exact Owner questions from '+(asking.join(' and ')||'neither company'),async()=>{
+  const p=await page(),H='a'.repeat(40),digest='b'.repeat(64),target={source:'A',requestId:A,task:'task-A',operation:A};
+  const question=(company:string)=>company+' asks whether the download deadline remains inclusive.';
+  const review=(company:string)=>{
+    const ownerQuestions=asking.includes(company)?[question(company)]:[];
+    return validateFormalReview({candidateH:H,reviewedInputSha256:digest,verdict:ownerQuestions.length?'OWNER_DECISION_REQUIRED':'PASS',
+      report:company+' final report',findings:[],coverageGaps:[],ownerQuestions},H,digest);
+  };
+  const planning={state:'returned',approved:!asking.length,openai:review('OpenAI'),moonshot:review('Moonshot')};
+  const supplement={id:B,target,text:'Adjust the download deadline',original:{planning,ready:!asking.length,adopted:false}};
+  p.run(`entryInfo.projectWork=true;Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,supplements:[supplement]})});renderProjectChat()`);
+  const row=p.nodes.get('project-chat-supplements')!.children[0]!;
+  const texts=(node:any):string[]=>[node.textContent,...node.children.flatMap(texts)];
+  for(const company of ['OpenAI','Moonshot']){
+    const asked=asking.includes(company),heading=company+' · '+(asked?'OWNER_DECISION_REQUIRED':'PASS');
+    const panel=row.children.find(node=>node.tag==='details'&&node.children[0]?.textContent===heading);
+    assert.ok(panel);
+    const content=texts(panel);
+    assert.ok(content.includes(company+' final report'));
+    assert.equal(content.includes('等待本人决定'),asked);
+    assert.equal(content.includes(question(company)),asked);
+    assert.ok(!content.includes(question(company==='OpenAI'?'Moonshot':'OpenAI')));
+  }
+  assert.equal(row.children.some(node=>node.textContent==='继续原补充'),!asking.length);
+  assert.ok(!texts(row).some(text=>text.includes('已采用需求')));
+  assert.deepEqual([p.calls.length,p.sends.length],[0,0]);
+});
+test('a delivered late supplement offers explicit ordinary continuation without showing adoption or coverage',async()=>{
+  const p=await page(),target={source:'A',requestId:A,task:'task-A',operation:A};
+  const row={id:B,target,text:'Late validated change',original:{formalRepair:true,completeCapture:true,delivered:true,adopted:false,
+    coveringCandidate:null,ready:true,endedRepair:{operation:A},recipient:{sessionId:'original-review'},issue:72,report:{report:'Original reply'}}};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,supplements:[row]})});renderProjectChat()`);
+  const children=p.nodes.get('project-chat-supplements')!.children[0]!.children;
+  assert.ok(children.some(el=>el.textContent.includes('original-review')));
+  assert.ok(children.some(el=>el.textContent==='Original reply'));
+  assert.equal(children.some(el=>/已采用需求|验证通过的候选/.test(el.textContent)),false);
+  assert.equal(p.sends.length,0);
+  const action=children.find(el=>el.textContent==='交回原实施并继续补充')!.onclick();
+  assert.equal(p.sends[0]!.path,'/api/project-secretary/continue-supplements');
+  assert.deepEqual(JSON.parse(p.sends[0]!.options.body),{target});
+  p.sends[0]!.resolve({ok:true,status:202,json:async()=>({})});await flush();
+  p.calls[0]!.resolve(list);await flush();p.calls[1]!.resolve({messages:[],supplements:[row]});await action;
+});
+test('a shared supplement exposes its own reviewed contract, exact revision action and separate joint result',async()=>{
+  const p=await page(),target={source:'A',requestId:A,task:'task-A',operation:A},revise='c'.repeat(64);
+  const receipt={id:B,target,originalRequestId:A,text:'The original group request',
+    original:{issue:72,H1:'a'.repeat(40),canRequestReview:true,planning:{state:'returned',canRevise:true,reviewSha256:revise}}};
+  const group={id:A,state:'awaiting_shared_review',members:[{id:B,target}]};
+  p.run(`entryInfo.projectWork=true;Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,
+    conversationId:A,supplements:[receipt],sharedSupplements:[group]})});renderProjectChat()`);
+  const buttons=()=>p.nodes.get('project-chat-supplements')!.children.flatMap(row=>row.children).filter(el=>el.tag==='button');
+  const finish=async(index:number,action:Promise<unknown>,projection:object)=>{
+    p.sends[index]!.resolve({ok:false,status:503,json:async()=>({error:'fixture'})});
+    await flush();p.calls[index*2]!.resolve(list);
+    await flush();p.calls[index*2+1]!.resolve({messages:[],supplements:[receipt],sharedSupplements:[projection]});
+    await action;
+  };
+  assert.equal(buttons().some(el=>el.textContent==='按原双审意见修订并重审'),false);
+  const begin=buttons().find(el=>el.textContent.includes('准备并审查共同约定'))!.onclick();
+  assert.equal(p.sends[0]!.path,'/api/project-secretary/review-shared-supplement');
+  assert.deepEqual(JSON.parse(p.sends[0]!.options.body),{requestId:A,member:B});
+  await finish(0,begin,group);
+  const accepted={...group,state:'reviewed',decision:{requirement:'Use the same report ID',acceptance:['Queued reports cannot download']},canVerify:true};
+  p.run(`chatData().sharedSupplements=[${JSON.stringify(accepted)}];renderProjectChat()`);
+  const revision=buttons().find(el=>el.textContent==='按原双审意见修订并重审')!.onclick();
+  assert.equal(p.sends[1]!.path,'/api/project-secretary/review-supplement');
+  assert.deepEqual(JSON.parse(p.sends[1]!.options.body),{requestId:B,revise});
+  await finish(1,revision,accepted);
+  const verify=buttons().find(el=>el.textContent==='验证各项工作的共同场景')!.onclick();
+  assert.equal(p.sends[2]!.path,'/api/project-secretary/verify-shared-supplement');
+  assert.deepEqual(JSON.parse(p.sends[2]!.options.body),{requestId:A});
+  await finish(2,verify,accepted);
+  p.run(`Object.assign(chatData().sharedSupplements[0],{validation:{state:'failed',H:'tested-head'},canVerify:false});renderProjectChat()`);
+  const groupText=p.nodes.get('project-chat-supplements')!.children[0]!.children.map(el=>el.textContent);
+  assert.ok(groupText.includes('组合登记测试失败：tested-head'));
+  assert.equal(buttons().some(el=>el.textContent==='验证各项工作的共同场景'),false);
+  const historical={...group,anchor:B,state:'returned',historicalDecision:{...accepted.decision,sha256:'old'},
+    planning:{state:'returned',environmentRecheck:true,canRevise:true,reviewSha256:revise}};
+  p.run(`chatData().sharedSupplements=[${JSON.stringify(historical)}];renderProjectChat()`);
+  const recheck=buttons().find(el=>el.textContent==='补审原共同约定的验证环境')!.onclick();
+  assert.equal(p.sends[3]!.path,'/api/project-secretary/review-shared-supplement');
+  assert.deepEqual(JSON.parse(p.sends[3]!.options.body),{requestId:A,member:B,revise});
+  await finish(3,recheck,historical);
+});
+test('a shared supplement review polls until its report returns even after all member receipts are complete',async()=>{
+  const p=await page(),receipt={id:B,target:{source:'A',requestId:A,task:'task-A',operation:A},originalRequestId:A,
+    text:'Keep the request visible',original:{completeCapture:true}};
+  const group={id:A,state:'running',members:[{id:B,target:receipt.target}],planning:{state:'running'}};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A})})`);
+  const load=p.run('loadProjectChat()');
+  p.calls[0]!.resolve(list);await flush();
+  p.calls[1]!.resolve({messages:[],supplements:[receipt],sharedSupplements:[group]});await load;
+  assert.equal(p.timers.size,1);
+  const poll=p.fireTimer();
+  p.calls[2]!.resolve(list);await flush();
+  p.calls[3]!.resolve({messages:[],supplements:[receipt],sharedSupplements:[{...group,state:'reviewed',planning:{state:'returned'}}]});
+  await poll;
+  assert.equal(p.run('chatData().sharedSupplements[0].planning.state'),'returned');
+  assert.equal(p.timers.size,0);
+  assert.equal(p.sends.length,0);
+});
+test('shared preparation identifies the member lacking a tested candidate without adopting the request',async()=>{
+  const p=await page(),id=randomUUID(),first=randomUUID(),second=randomUUID();
+  const a={source:'A',requestId:A,task:'task-A',operation:A},b={source:'B',requestId:B,task:'task-B',operation:B};
+  const members=[{id:first,target:a},{id:second,target:b}];
+  const group={id,state:'awaiting_requirements',members,planning:{state:'awaiting_requirements',missingCandidateMembers:[second]}};
+  const receipts=members.map(member=>({...member,originalRequestId:id,text:'Generate the report in the background',original:{issue:123}}));
+  p.run(`entryInfo.projectWork=true;Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,
+    conversationId:A,supplements:receipts,sharedSupplements:[group]})});renderProjectChat()`);
+  const children=p.nodes.get('project-chat-supplements')!.children[0]!.children;
+  assert.ok(children.some(el=>el.textContent==='Issue #123 · 收件分项 '+second+' · 准备时缺少受测候选'));
+  assert.ok(!children.some(el=>el.textContent.includes(first)));
+  assert.ok(!children.some(el=>el.textContent.includes('已采用共同约定')||el.tag==='button'));
+  assert.equal(p.sends.length,0);
+});
 test('the real conversation selector queues a new read and never paints a delayed A reply under B',async()=>{
   const p=await page();p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:messages(A)})});renderProjectChat()`);
   const pending=p.run('loadProjectChat()');p.calls[0]!.resolve(list);await flush();assert.ok(p.calls[1]!.path.endsWith(A));
@@ -43,6 +170,41 @@ test('active progress continues on another main page and while folded, without t
   p.run('setSecretaryOpen(false)');assert.match(p.nodes.get('secretary-toggle')!.textContent,/处理中/);const poll=p.fireTimer();p.calls[2]!.resolve(list);await flush();p.calls[3]!.resolve({messages:messages(A)});await poll;
   assert.equal(p.run('view'),'tasks');assert.equal(p.run('chatData().messages[0].status'),'completed');assert.equal(p.timers.size,0);p.run('setSecretaryOpen(true)');assert.equal(p.nodes.get('project-chat-send')!.disabled,false);assert.equal(p.mainRenders(),0);assert.ok(p.calls.every(c=>c.path.startsWith('/api/project-secretary')));
 });
+for(const settlesAs of ['completed','queued'])test('an in-flight queue check keeps reading until it settles as '+settlesAs,async()=>{
+  const p=await page(),queued={id:'queued',question:'saved question',status:'queued'},nextQuestion={conversationId:A,requestId:queued.id,checking:true};
+  p.run(`Object.assign(chatData(),${JSON.stringify({ready:true,initialLoaded:true,conversationId:A})})`);
+  const checking=p.run('loadProjectChat()');
+  p.calls[0]!.resolve({...list,nextQuestion});await flush();
+  p.calls[1]!.resolve({messages:[queued]});await checking;
+  assert.equal(p.timers.size,1);
+  const poll=p.fireTimer();
+  p.calls[2]!.resolve({...list,nextQuestion:settlesAs==='queued'?{...nextQuestion,checking:false}:null});await flush();
+  p.calls[3]!.resolve({messages:[settlesAs==='queued'?queued:{...queued,status:'completed',answer:'saved answer',receipt:{reportSha256:'fixture'}}]});
+  await poll;
+  assert.equal(p.run('chatData().messages[0].status'),settlesAs);
+  assert.equal(p.timers.size,0);
+  assert.equal(p.sends.length,0);
+});
+test('a stale withdrawal asks to withdraw only and reads back the running turn after a conflict',async()=>{
+  const p=await page(),message={id:'queued',question:'saved question',status:'queued'};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:[message]})});renderProjectChat()`);
+  const findButton=(text:string)=>p.nodes.get('project-chat-lines')!.children.flatMap(m=>m.children).find(el=>el.textContent===text);
+  const clicked=findButton('撤回待处理消息')!.onclick();
+  const withdrawal=p.sends[0]!;
+  assert.equal(withdrawal.path,'/api/project-secretary/stop');
+  assert.deepEqual(JSON.parse(withdrawal.options.body),{requestId:message.id,withdrawQueued:true});
+  withdrawal.resolve({status:409,ok:false,json:async()=>({error:'project_chat_withdrawal_state_changed'})});
+  await flush();p.calls[0]!.resolve({...list,busy:[{status:'running'}]});await flush();
+  p.calls[1]!.resolve({messages:[{...message,status:'running',active:true,owned:true}]});await clicked;
+  assert.match(p.nodes.get('project-chat-notice')!.textContent,/撤回没有停止本轮/);
+  assert.equal(findButton('撤回待处理消息'),undefined);
+  assert.equal(p.sends.length,1);
+  const stop=findButton('停止本轮')!.onclick();
+  assert.deepEqual(JSON.parse(p.sends[1]!.options.body),{requestId:message.id});
+  p.sends[1]!.resolve({ok:true,json:async()=>({stopRequested:true})});
+  await flush();p.calls[2]!.resolve(list);await flush();
+  p.calls[3]!.resolve({messages:[{...message,status:'interrupted',problem:'native_turn_interrupted'}]});await stop;
+});
 test('an interrupted owned turn is readable in the companion and never presented as a final answer',async()=>{
   const p=await page();p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:[{id:'stopped',question:'q',status:'interrupted',problem:'native_turn_interrupted',answer:null,active:false,owned:false}]})});renderProjectChat()`);
   const text=(e:any):string=>e.textContent+e.children.map(text).join('');const result=text(p.nodes.get('project-chat-lines'));assert.match(result,/本轮已中断，未形成完整回答/);assert.doesNotMatch(result,/native_turn_interrupted|停止本轮/);assert.equal(p.calls.length,0);
@@ -56,13 +218,136 @@ test('a late reply from another project cannot replace the visible conversation 
 test('a busy secretary keeps the bounded task supplement composer available and posts only a saved intent',async()=>{
  const p=await page(),target={source:'implementation',requestId:'original',task:'a'.repeat(64),operation:'12345678-1234-4234-8234-123456789abc'},receipt={id:'new',text:'保留原结果补充',target,cancelled:false,compiledRequest:null,original:{ready:false,reason:'project_supplement_original_pending_or_unknown'}};
  p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:[],busy:[{requestId:'secretary-busy',status:'running'}],supplementTargets:[{...target,title:'原任务A'}]})});renderProjectChat()`);
- assert.equal(p.nodes.get('project-chat-send')!.disabled,true);const choose=p.nodes.get('project-chat-recipient')!;choose.value=JSON.stringify(target);choose.onchange();assert.equal(p.nodes.get('project-chat-send')!.disabled,false);const input=p.nodes.get('project-chat-input')!;input.value=receipt.text;input.oninput();p.run('loadProjectChat=async()=>{}');const pending=p.run('sendProjectChat()');assert.equal(p.sends.length,1);assert.equal(p.sends[0]!.path,'/api/project-secretary/supplement');const body=JSON.parse(p.sends[0]!.options.body);assert.deepEqual(body.target,target);assert.equal(body.text,receipt.text);assert.equal(body.conversationId,A);assert.equal(Object.hasOwn(body,'parent'),false);p.sends[0]!.resolve({ok:true,json:async()=>({received:true,newModelInputs:0})});await pending;
+ assert.equal(p.nodes.get('project-chat-send')!.disabled,false);const choose=p.nodes.get('project-chat-recipient')!;choose.value=JSON.stringify(target);choose.onchange();assert.equal(p.nodes.get('project-chat-send')!.disabled,false);const input=p.nodes.get('project-chat-input')!;input.value=receipt.text;input.oninput();p.run('loadProjectChat=async()=>{}');const pending=p.run('sendProjectChat()');assert.equal(p.sends.length,1);assert.equal(p.sends[0]!.path,'/api/project-secretary/supplement');const body=JSON.parse(p.sends[0]!.options.body);assert.deepEqual(body.target,target);assert.equal(body.text,receipt.text);assert.equal(body.conversationId,A);assert.equal(Object.hasOwn(body,'parent'),false);p.sends[0]!.resolve({ok:true,json:async()=>({received:true,newModelInputs:0})});await pending;
  p.run(`chatData().supplements=[${JSON.stringify(receipt)}];renderProjectChat()`);assert.equal(p.nodes.get('project-chat-supplements')!.children[0]!.children[0]!.textContent,'补充已收件');assert.equal(p.mainRenders(),0);
 });
 
+test('a saved ordinary question can select two affected works while the secretary is busy',async()=>{
+  const p=await page(),targets=[{source:'work-a',requestId:A,task:'A',operation:A},{source:'work-b',requestId:B,task:'B',operation:B}];
+  p.document.createTextNode=(text:string)=>({textContent:text,children:[]});
+  const message={id:B,question:'  保留这条原话，再补充两项工作。\n',status:'queued',canAssociateSupplement:true};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:[message],
+    busy:[{requestId:A,status:'running'}],supplementTargets:targets.map((target,i)=>({...target,title:'工作 '+(i+1)}))})});renderProjectChat()`);
+  const control=()=>p.nodes.get('project-chat-lines')!.children[0]!.children.find(el=>el.tag==='details')!;
+  const button=()=>control().children.find(el=>el.tag==='button')!;
+  assert.equal(control().children[0]!.textContent,'关联受影响的工作');
+  assert.equal(button().disabled,true);
+  control().open=true;control().ontoggle();
+  for(const label of control().children.filter(el=>el.tag==='label')){
+    const input=label.children[0]!;input.checked=true;input.onchange();
+  }
+  p.run("chatData().messages[0].active=true;renderProjectChat();loadProjectChat=async()=>{}");
+  assert.equal(control().open,true);
+  assert.equal(button().disabled,false);
+  const save=button().onclick();
+  assert.equal(p.sends[0]!.path,'/api/project-secretary/associate-supplement');
+  assert.deepEqual(JSON.parse(p.sends[0]!.options.body),{requestId:B,targets});
+  p.sends[0]!.resolve({ok:true,json:async()=>({received:true,newModelInputs:0})});await save;
+  p.run('chatData().messages[0].canAssociateSupplement=false;renderProjectChat()');
+  assert.equal(control(),undefined);
+  assert.equal(p.sends.length,1);
+});
 
-test('selected approved work uses an explicit ask mode with fixed target and keeps busy work separate from saved supplements',async()=>{
- const p=await page(),target={source:'implementation',issueNumber:74};p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,messages:[],workOptions:[{...target,title:'Issue #74'}]})});renderProjectChat()`);const choose=p.nodes.get('project-chat-recipient')!;choose.value=JSON.stringify({kind:'project_work',target});choose.onchange();assert.equal(p.nodes.get('project-chat-send')!.textContent,'交给秘书办理');assert.match(p.nodes.get('project-chat-limit')!.textContent,/额外文字不增加权限/);const input=p.nodes.get('project-chat-input')!;input.value='保留这段完整原话并办理所选工作';input.oninput();p.run('loadProjectChat=async()=>{}');const pending=p.run('sendProjectChat()');assert.equal(p.sends[0]!.path,'/api/project-secretary/ask');const body=JSON.parse(p.sends[0]!.options.body);assert.deepEqual(body.workTarget,target);assert.equal(body.question,input.value);assert.equal(body.conversationId,A);p.sends[0]!.resolve({ok:true,json:async()=>({registered:true})});await pending;p.run("chatData().busy=[{status:'running'}];renderProjectChat()");assert.equal(p.nodes.get('project-chat-send')!.disabled,true);await p.run('sendProjectChat()');assert.equal(p.sends.length,1);
+
+
+test('S2 supplement readback preserves full original receipt IDs and cancellation identity', async () => {
+  const p = await page();
+  const legacyId = '12345678-1234-4234-8234-123456789ab1';
+  const sharedOriginalId = '12345678-1234-4234-8234-123456789ab2';
+  const partId = 'abcdef90-1234-4234-8234-123456789ab3';
+  const supplements = [
+    {id: legacyId, text: '旧单项原文', cancelled: false},
+    {id: partId, originalRequestId: sharedOriginalId, text: '共同原件的一条分项', cancelled: false},
+  ];
+  const readConversation = async (call: number) => {
+    assert.equal(p.calls[call]!.path, '/api/project-secretary');
+    p.calls[call]!.resolve(list);
+    await flush();
+    assert.equal(p.calls[call + 1]!.path, '/api/project-secretary/conversations/' + A);
+    p.calls[call + 1]!.resolve({messages: messages(A), supplements});
+  };
+  const cards = () => p.nodes.get('project-chat-supplements')!.children;
+  const text = (node: any): string => node.textContent + node.children.map(text).join('');
+  const checkCards = () => {
+    assert.equal(cards().length, 2);
+    assert.ok(cards()[0]!.children.some(node => node.textContent === '原收件编号：' + legacyId));
+    assert.ok(cards()[1]!.children.some(node => node.textContent === '原收件编号：' + sharedOriginalId));
+    assert.ok(!text(cards()[0]).includes(sharedOriginalId));
+    assert.ok(!text(cards()[1]).includes(legacyId));
+    assert.ok(!text(cards()[1]).includes(partId));
+    for (const card of cards()) assert.match(text(card), /收件不等于送达/);
+  };
+
+  // Open the ordinary conversation from an empty page, then view it again.
+  const before = p.sends.length;
+  let pending = p.run('loadProjectChat()');
+  await readConversation(0);
+  await pending;
+  checkCards();
+  assert.equal(p.sends.length, before);
+
+  pending = p.run('loadProjectChat()');
+  await readConversation(2);
+  await pending;
+  checkCards();
+  assert.equal(p.sends.length, before);
+
+  const cancel = cards()[1]!.children.find(node => node.tag === 'button' && node.textContent === '取消未发送补充');
+  assert.ok(cancel);
+  pending = cancel.onclick();
+  assert.equal(p.sends.length, before + 1);
+  const action = p.sends[before]!;
+  assert.equal(action.path, '/api/project-secretary/cancel-supplement');
+  assert.equal(action.options.method, 'POST');
+  assert.deepEqual(JSON.parse(action.options.body), {requestId: partId});
+
+  supplements[1]!.cancelled = true;
+  action.resolve({ok: true, json: async () => ({requestId: partId, cancelled: true, newModelInputs: 0})});
+  await flush();
+  await readConversation(4);
+  await pending;
+  assert.match(text(cards()[0]), /补充已收件/);
+  assert.match(text(cards()[1]), /补充已取消/);
+  assert.ok(cards()[1]!.children.some(node => node.textContent === '原收件编号：' + sharedOriginalId));
+  assert.equal(p.sends.length, before + 1);
+});
+
+test('selected approved work can be saved while busy and cold-read at the original request',async()=>{
+ const p=await page(),target={source:'implementation',issueNumber:74};
+ const previous={id:B,question:'Original request',status:'running',active:true};
+ const busyList={...list,busy:[{id:B,status:'running'}],workOptions:[{...target,title:'Issue #74'}]};
+ p.run(`Object.assign(chatData(),${JSON.stringify({...busyList,ready:true,initialLoaded:true,conversationId:A,messages:[previous]})});renderProjectChat()`);
+ const choose=p.nodes.get('project-chat-recipient')!;
+ choose.value=JSON.stringify({kind:'project_work',target});choose.onchange();
+ assert.equal(p.nodes.get('project-chat-send')!.disabled,false);
+ assert.match(p.nodes.get('project-chat-limit')!.textContent,/额外文字不增加权限/);
+ const input=p.nodes.get('project-chat-input')!,question='保留这段完整原话并办理所选工作';
+ input.value=question;input.oninput();
+ const pending=p.run('sendProjectChat()');
+ assert.equal(p.sends[0]!.path,'/api/project-secretary/ask');
+ const {requestId,...body}=JSON.parse(p.sends[0]!.options.body);
+ assert.deepEqual(body,{workTarget:target,question,conversationId:A,parent:B});
+ const queued={id:requestId,question,status:'queued',active:false};
+ const receipt={id:requestId,text:question,target,originalRequestId:requestId,original:null};
+ const detail={messages:[previous,queued],workRequests:[receipt]};
+ p.sends[0]!.resolve({ok:true,status:202,json:async()=>({requestId,status:'queued'})});
+ await flush();p.calls[0]!.resolve(busyList);
+ await flush();p.calls[1]!.resolve(detail);await pending;
+ assert.equal(input.value,'');
+ assert.equal(p.run('chatData().workRequests[0].id'),requestId);
+ assert.equal(p.run('chatData().messages[1].status'),'queued');
+ assert.equal(p.sends.length,1);
+
+ const cold=await page();
+ cold.run(`Object.assign(chatData(),${JSON.stringify({initialLoaded:true,conversationId:A})})`);
+ const reading=cold.run('loadProjectChat()');
+ cold.calls[0]!.resolve(busyList);await flush();
+ assert.equal(cold.calls[1]!.path,'/api/project-secretary/conversations/'+A);
+ cold.calls[1]!.resolve(detail);await reading;
+ assert.equal(cold.run('chatData().workRequests[0].id'),requestId);
+ assert.equal(cold.run('chatData().messages[1].id'),requestId);
+ assert.equal(cold.run('chatData().messages[1].status'),'queued');
+ assert.equal(cold.sends.length,0);
 });
 
 test('secretary answer completion cannot replace original work state or its unsettled complete report',async()=>{

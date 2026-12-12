@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -107,4 +108,32 @@ test('GitHub context names differing only in case are conflicting effective stat
     await f.change({ statuses: [{ ...original, id: original.id + 1, context: original.context.toUpperCase(), creator: { id: 999, login: 'other-publisher' }, state: 'failure' }, original] });
     const recovered = await publication(f.pubPath, 'reconcile'); assert.equal(recovered.status, 'publication_pending_or_unknown'); assert.equal(recovered.stages.status.problem.reason, 'remote_identity_or_content_conflict'); assert.equal((await f.remote()).posts.length, 2); assert.equal(await f.count(), 1);
   }
+});
+
+test('bodyless GET has no pipe, keeps its retained response and rejects real transport or parse failures',async t=>{
+ const root=await mkdtemp(join(await realpath(tmpdir()),'publication-get-'));
+ t.after(()=>rm(root,{recursive:true,force:true}));
+ const executable=join(root,'gh-fixture'),mode=join(root,'mode');
+ const code=`#!${process.execPath}
+import fs from 'node:fs';
+if(!fs.fstatSync(0).isCharacterDevice()||process.argv.includes('--input'))process.exit(90);
+const mode=fs.readFileSync(${JSON.stringify(mode)},'utf8');
+if(mode==='error')process.exit(2);
+if(mode==='broken'){process.stdout.write('not HTTP');}
+else process.stdout.write('HTTP/2 200 OK\\r\\ncontent-type: application/json\\r\\n\\r\\n{"ok":true}');
+`;
+ await writeFile(executable,code,{mode:0o700});
+ const captures=join(root,'captures');
+ await mkdir(captures,{mode:0o700});
+ const http=new PublicationHttp(captures,executable,hash(code),'fixture/reception',1,'a'.repeat(40),'main',true,false);
+ await writeFile(mode,'normal');
+ const result=await http.request('GET','repos/fixture/reception/pulls/1');
+ assert.equal(result.status,200);
+ assert.deepEqual(result.value,{ok:true});
+ assert.equal((await readFile(join(result.directory,'stdin.json'))).length,0);
+ assert.equal(JSON.parse((await readFile(join(result.directory,'submitted.json'))).toString()).bytes,0);
+ for(const failure of ['error','broken']){
+   await writeFile(mode,failure);
+   await assert.rejects(http.request('GET','repos/fixture/reception/pulls/1'),/publication_http_response_unknown/);
+ }
 });

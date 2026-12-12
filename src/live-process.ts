@@ -24,10 +24,13 @@ export async function executable(path: string, requirement: CliRequirement, exec
   const sha256=hash(await readFile(actual));
   cliVersion(version,requirement.tool);
   const capabilities=await probeCliCapabilities(actual,requirement,executionKind);
-  if('initialization'in capabilities&&capabilities.initialization.reportedVersion!==cliVersion(version,'claude'))throw new Error('executor_changed_during_capability_check');
+  if('initialization'in capabilities&&capabilities.initialization?.reportedVersion!==cliVersion(version,'claude'))throw new Error('executor_changed_during_capability_check');
   assertExternalExecutable(selected);
   return {path,realpath:actual,version,sha256,externalSelection:selected,selection:'configured-current-v1' as const,capabilities};
 }
+
+type PendingRequest={resolve:(result:any)=>void;reject:(error:Error)=>void;timer?:NodeJS.Timeout;
+  remainingMs:number;armedAt:number};
 
 /** A new owned process only. Raw bytes are durable before interpretation. Never retries. */
 export class LiveProcess {
@@ -41,11 +44,13 @@ export class LiveProcess {
   private sequence = 0;
   private serving = Promise.resolve();
   private closing = false;
-  private replies = new Map<string, { request: string; response: unknown }>();
+  private replies = new Map<string, { request: string; response: {id:unknown;result:unknown} }>();
   private acpRequests = new Set<number>();
   private acpResponses = new Set<number>();
-  private pending = new Map<number, { resolve: (x: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
-  constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex') {
+  private acpPrompt: number | undefined;
+  private acpHistory: {id:number;sessionId:string} | undefined;
+  private pending = new Map<number,PendingRequest>();
+  constructor(readonly directory: string, command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, private readonly onRequest?: (m: any) => Promise<unknown>, expected?:ExternalExecutable,private readonly protocol:'codex'|'acp'='codex',private readonly beforeToolReplay?:(result:unknown)=>void,private readonly toolResponse?:(request:any,response:any,replay:boolean,send:()=>void)=>void,private readonly requestMode?:'native-project',private readonly onNativeInteraction?:(request:any)=>boolean) {
     const selected=expected??selectExternalExecutable(command);
     if(selected.configuredPath!==command)throw new Error('external_executable_selection_mismatch');
     assertExternalExecutable(selected);
@@ -81,7 +86,24 @@ export class LiveProcess {
   }
   private receive(m: any) {
     this.events.push(m);
+    if(this.protocol==='acp'&&m?.method==='session/update'&&m.params?.update?.sessionUpdate==='agent_message_chunk'&&
+       this.acpPrompt===undefined&&(!this.acpHistory||this.acpHistory.sessionId!==m.params.sessionId)){
+      this.fail('external_cli_text_outside_prompt');return;
+    }
     if (typeof m?.method === 'string' && 'id' in m) {
+      if (this.requestMode === 'native-project' && nativeInteractionRequest(m)) {
+        if(this.onNativeInteraction?.(m))return;
+        save(join(this.directory, 'native-interaction-request.json'), m);
+        this.fail('native_platform_input_or_approval_required');
+        if(this.acpPrompt!==undefined){
+          const pending=this.pending.get(this.acpPrompt);
+          if(pending){
+            clearTimeout(pending.timer);this.pending.delete(this.acpPrompt);
+            pending.reject(new Error(this.failure!));
+          }
+        }
+        return;
+      }
       if(this.protocol==='acp'&&m.method==='session/request_permission'){
         this.send({id:m.id,result:{outcome:{outcome:'cancelled'}}});this.fail('external_cli_tool_request_denied');return;
       }
@@ -89,9 +111,15 @@ export class LiveProcess {
         this.serving = this.serving.then(async () => {
           if (this.closing || this.failure) throw new Error('executor_not_accepting_tools');
           const key = JSON.stringify(m.id), prior = this.replies.get(key), encoded = JSON.stringify(m);
-          if (prior) { if (prior.request !== encoded) throw new Error('conflicting_tool_request_id'); this.send(prior.response); return; }
-          const result = await this.onRequest!(m), response = { id: m.id, result };
-          this.replies.set(key, { request: encoded, response }); this.send(response);
+          if (prior && prior.request !== encoded) throw new Error('conflicting_tool_request_id');
+          const response = prior?.response ?? { id: m.id, result: await this.onRequest!(m) };
+          const send = () => {
+            if (prior) this.beforeToolReplay?.(response.result);
+            else this.replies.set(key, { request: encoded, response });
+            this.send(response);
+          };
+          if (this.toolResponse) this.toolResponse(m,response,!!prior,send);
+          else send();
         }).catch(e => { this.fail(e instanceof Error ? e.message : 'dynamic_tool_failed'); this.send({ id: m.id, error: { code: -32603, message: this.failure } }); });
         return;
       }
@@ -102,6 +130,8 @@ export class LiveProcess {
     if(this.protocol==='acp'&&!('method' in m)){
       if(m.jsonrpc!=='2.0'||!this.acpRequests.has(m.id)||this.acpResponses.has(m.id)||Object.hasOwn(m,'result')===Object.hasOwn(m,'error')){this.fail('external_cli_response_ambiguous');return;}
       this.acpResponses.add(m.id);
+      if(m.id===this.acpPrompt)this.acpPrompt=undefined;
+      if(m.id===this.acpHistory?.id)this.acpHistory=undefined;
     }
     if (p && !('method' in m)) { clearTimeout(p.timer); this.pending.delete(m.id); 'error' in m ? p.reject(new Error('executor_rpc_error')) : p.resolve(m.result); }
   }
@@ -111,31 +141,67 @@ export class LiveProcess {
   send(message: unknown) {
     const line = JSON.stringify(this.protocol==='acp'?{jsonrpc:'2.0',...(message as object)}:message) + '\n'; appendFileSync(join(this.directory, 'stdin.ndjson'), line); this.process.stdin.write(line);
   }
-  request(method: string, params: unknown, timeoutMs = 30_000, beforeSendSync?:()=>void,dispatchGate?:<T>(effect:()=>T)=>T): Promise<any> {
+  private armRequestTimeout(id:number,request:PendingRequest) {
+    request.armedAt=performance.now();
+    request.timer=setTimeout(()=>{this.pending.delete(id);request.reject(new Error('executor_rpc_timeout'));},request.remainingMs);
+  }
+  // An ACP prompt awaiting the person at the workbench is not consuming its
+  // active response budget. The controller continues to check stop and scope.
+  pauseAcpPromptTimeout(){
+    const request=this.acpPrompt===undefined?undefined:this.pending.get(this.acpPrompt);
+    if(!request?.timer)return;
+    clearTimeout(request.timer);
+    request.timer=undefined;
+    request.remainingMs=Math.max(1,request.remainingMs-(performance.now()-request.armedAt));
+  }
+  resumeAcpPromptTimeout(){
+    const id=this.acpPrompt,request=id===undefined?undefined:this.pending.get(id);
+    if(id!==undefined&&request&&!request.timer)this.armRequestTimeout(id,request);
+  }
+  request(method: string, params: unknown, timeoutMs = 30_000, beforeSendSync?:(growth:Record<string,number>)=>void,dispatchGate?:<T>(effect:()=>T)=>T): Promise<any> {
     if (this.failure || this.exit) throw new Error(this.failure ?? 'executor_closed');
+    if(this.acpHistory)throw new Error('external_cli_history_still_pending');
+    const historySession=this.protocol==='acp'&&method==='session/load'?
+      (params as {sessionId?:unknown}|null)?.sessionId:undefined;
+    if(this.protocol==='acp'&&method==='session/load'&&
+       (typeof historySession!=='string'||!historySession||this.acpPrompt!==undefined))
+      throw new Error('external_cli_history_binding_invalid');
     const id = ++this.sequence;
+    let boundary:string|undefined;
+    let growth:Record<string,number>={};
     if(this.protocol==='acp'&&method==='session/prompt'){
+      if(this.acpPrompt!==undefined)throw new Error('external_cli_prompt_still_pending');
       // Save the exact output prefix observed before this input. A prior turn's
       // terminal response cannot identify where the next input actually began.
       if(this.partial.length)throw new Error('external_cli_partial_before_input');
       const output=readFileSync(join(this.directory,'stdout.ndjson')),input=readFileSync(join(this.directory,'stdin.ndjson'));
-      const requestSha256=hash(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');
-      appendFileSync(join(this.directory,'prompt-boundaries.ndjson'),JSON.stringify({schemaVersion:1,requestId:id,requestSha256,stdoutBytes:output.length,stdoutSha256:hash(output),stdoutEvents:this.events.length,stdinBytes:input.length,stdinSha256:hash(input)})+'\n',{mode:0o600});
+      const request=JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n';
+      boundary=JSON.stringify({schemaVersion:1,requestId:id,requestSha256:hash(request),stdoutBytes:output.length,stdoutSha256:hash(output),stdoutEvents:this.events.length,stdinBytes:input.length,stdinSha256:hash(input)})+'\n';
+      growth={'stdin.ndjson':Buffer.byteLength(request),'prompt-boundaries.ndjson':Buffer.byteLength(boundary)};
     }
-    // No asynchronous work is permitted between this original authority/source
-    // check and the actual input write below.
-    beforeSendSync?.();
+    beforeSendSync?.(growth);
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error('executor_rpc_timeout')); }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });if(this.protocol==='acp')this.acpRequests.add(id);
-      try{const send=()=>this.send({id,method,params});if(dispatchGate)dispatchGate(send);else send();}
-      catch(error){clearTimeout(timer);this.pending.delete(id);reject(error);}
+      const request={resolve,reject,remainingMs:timeoutMs,armedAt:0} as PendingRequest;
+      this.pending.set(id,request);this.armRequestTimeout(id,request);
+      if(this.protocol==='acp')this.acpRequests.add(id);
+      const send=()=>{
+        // Record the prompt boundary only once the synchronous dispatch gate admits the write.
+        if(boundary!==undefined){
+          appendFileSync(join(this.directory,'prompt-boundaries.ndjson'),boundary,{mode:0o600});
+          this.acpPrompt=id;
+        }
+        if(typeof historySession==='string')this.acpHistory={id,sessionId:historySession};
+        this.send({id,method,params});
+      };
+      try{if(dispatchGate)dispatchGate(send);else send();}
+      catch(error){clearTimeout(request.timer);this.pending.delete(id);reject(error);}
     });
   }
   writeText(text: string) { appendFileSync(join(this.directory, 'stdin.ndjson'), text); this.process.stdin.end(text); }
-  async waitFor(predicate: (m: any) => boolean, timeoutMs: number) {
+  async waitFor(predicate: (m: any) => boolean, timeoutMs: number, check?:()=>void) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      check?.();
       const found = this.events.find(predicate); if (found) return found;
       if (this.failure || this.exit) throw new Error(this.failure ?? 'executor_closed_before_result');
       await new Promise(resolve => setTimeout(resolve, 25));
@@ -156,6 +222,11 @@ export class LiveProcess {
 }
 
 export async function newStage(path: string) { await privateDirectory(path, true); return path; }
+
+function nativeInteractionRequest(message: {method: string}) {
+  return message.method.endsWith('/requestApproval') ||
+    ['item/tool/requestUserInput', 'mcpServer/elicitation/request','session/request_permission'].includes(message.method);
+}
 
 /** A recorded transport rejection is not erased by an otherwise valid final.
  * Old completed executions remain readable, but missing legacy completion
