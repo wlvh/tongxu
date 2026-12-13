@@ -14,7 +14,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','timeout-declined','permission','api','changed-api','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t);
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -41,23 +41,34 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    script=script.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}")
      .replace("model_provider:'openai'",implicit?"model_provider:null":"model_provider:'openai',openai_base_url:fs.readFileSync("+JSON.stringify(endpoint)+",'utf8')");
  }
- if(scenario==='permission')script=script.replaceAll("approvalPolicy:'never'","approvalPolicy:'on-request'");
+ if(scenario==='permission'||scenario==='timeout-declined')script=script.replaceAll("approvalPolicy:'never'","approvalPolicy:'on-request'");
  const testCode=String.raw`
  const scenario='${scenario}',stored=trace+'.original';
+ const declined={type:'commandExecution',command:'touch declined-sample.txt',cwd:process.cwd(),id:'local-1',status:'declined',exitCode:null};
  const report=()=>finish({candidateH:context.taskAndEvidence.project.candidateH,decision:'implemented',report:'Fixture registered test'});
  const edit=wrong=>fs.writeFileSync('src/normalize.mjs','export function normalizeLabel(value,fallback="'+(wrong?'Wrong':'Untitled')+'"){return value.trim() || fallback;}\n// native\n');
  if(m.method==='thread/read'||m.method==='thread/resume'){
    thread=JSON.parse(fs.readFileSync(stored,'utf8'));thread.ephemeral=false;
-   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:${timeout}?'interrupted':'completed',items:[]}];turn=1;
+   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:${timeout}?'interrupted':'completed',items:scenario==='timeout-declined'?[declined]:[]}];turn=1;
    emit({id:m.id,result:{thread,model:${api&&!implicit?"'fixture-astra'":"'fixture'"},modelProvider:'openai',reasoningEffort:${api&&!implicit?"'max'":"'high'"},cwd:thread.cwd,
      sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:scenario==='permission'?'on-request':'never',instructionSources:[]}});return;
  }
  if(m.method==='thread/start'&&(m.params.dynamicTools?.length!==1||m.params.dynamicTools[0].name!=='tongxu_run_tests'||m.params.sandbox!==undefined))throw Error('fixture_profile_changed');
+ if(!m.method&&m.id===0){
+   if(m.result.decision!=='decline')throw Error('expected_decline');
+   emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:Date.now(),item:declined}});return;
+ }
  if(!m.method&&m.id==='approval2'){
    if(m.result.decision!=='accept')throw Error('fixture_wrong_command_decision');
    edit(false);tool('tongxu_run_tests',{});return;
  }
  if(!m.method&&stage==='tongxu_run_tests'&&m.result){
+   if(scenario==='timeout-declined'){
+     emit({method:'item/started',params:{threadId:thread.id,turnId:current,item:{...declined,status:'inProgress'}}});
+     emit({id:0,method:'item/commandExecution/requestApproval',params:{
+       threadId:thread.id,turnId:current,kind:'command',environmentId:'local',itemId:declined.id,
+       cwd:declined.cwd,command:declined.command,availableDecisions:['accept','cancel']}});return;
+   }
    if(${timeout})return;
    if(scenario==='changed')fs.appendFileSync('src/normalize.mjs','// changed after test\n');
    if(${correction}&&turn===1&&JSON.parse(m.result.contentItems[0].text).passed){edit(true);tool('tongxu_run_tests',{});return;}
@@ -122,7 +133,15 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    return;
  }
  if(timeout){
-   await assert.rejects(run,/executor_wait_timeout/);
+   const pending=run();
+   if(scenario==='timeout-declined'){
+     while(!decisions[0]?.[0].currentCommandApproval())await Promise.race([delay(20),pending]);
+     const [session,respond]=decisions[0]!,current=session.currentCommandApproval()!;
+     assert.ok(current.allowOnce);assert.equal(current.command,'touch declined-sample.txt');
+     await respond(current.sha256,'decline');
+     assert.equal(session.currentCommandApproval(),null);
+   }
+   await assert.rejects(pending,/executor_wait_timeout/);
    const options={controllerReturned:true,checkId:randomUUID(),generation:1};
    const interrupted={...state,operation:randomUUID(),reason:'executor_wait_timeout',phase:'active_or_unknown'};
    const proof=await readEndedNativeImplementationFailure(interrupted,options);

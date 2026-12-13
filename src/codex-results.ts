@@ -67,6 +67,53 @@ export function commandApprovalPair(pair:ReconciledToolCall,binding:ResultBindin
     p?.threadId===binding.threadId&&binding.turnIds.includes(p.turnId)&&object(response)&&
     Object.keys(response).length===1&&['accept','decline'].includes(response.decision);
 }
+// Current local app-server requests identify the local environment explicitly.
+// A request for a remote environment or a network grant is a different action.
+export function localCommandRequest(params:any){
+  return (params.environmentId==null||params.environmentId==='local')&&params.networkApprovalContext==null&&
+    (params.kind===undefined||params.kind==='command');
+}
+
+// A declined command never ran and has no exit code. The absence of an exit
+// code is only meaningful with a matching request, reply and terminal event.
+export function commandTerminals(binding:ResultBinding,sent:any[],received:any[]){
+  const commands=new Map<string,{start?:any;request?:any;end?:any;invalid?:boolean}>();
+  const replies=new Map<any,any>();
+  for(const row of sent)if(!row.method&&Object.hasOwn(row,'id'))
+    replies.set(row.id,replies.has(row.id)?null:row);
+  for(const row of received){
+    const p=row.params;
+    const request=row.method===codexCommandApprovalMethod;
+    if(!request&&(!['item/started','item/completed'].includes(row.method)||p?.item?.type!=='commandExecution'))continue;
+    const id=request?p?.itemId:p.item.id;
+    if(typeof id!=='string'||!id)continue;
+    const state=commands.get(id)??{};
+    if(p.threadId!==binding.threadId||!binding.turnIds.includes(p.turnId))state.invalid=true;
+    if(request){
+      if(!state.start||state.request||state.end)state.invalid=true;
+      state.request=row;
+    }else if(row.method==='item/started'){
+      if(state.start||state.end)state.invalid=true;
+      state.start=p;
+    }else{
+      if(!state.start||state.end)state.invalid=true;
+      state.end=p;
+    }
+    commands.set(id,state);
+  }
+  return (item:any,turnId:string)=>{
+    const state=commands.get(item.id),request=state?.request,p=request?.params;
+    const reply=request&&replies.get(request.id);
+    if(item.status!=='declined')return reply?.result?.decision!=='decline'&&
+      ['completed','failed'].includes(item.status)&&Number.isSafeInteger(item.exitCode);
+    if(!request||!reply||reply.error||reply.result?.decision!=='decline'||item.exitCode!==null||
+       !commandApprovalPair({request,response:reply},binding)||!localCommandRequest(p)||
+       !state?.start||!state.end||state.invalid||state.end.item.status!=='declined'||state.end.item.exitCode!==null||
+       typeof p.command!=='string'||!p.command||typeof p.cwd!=='string'||!isAbsolute(p.cwd))return false;
+    return p.turnId===turnId&&state.start.turnId===turnId&&state.end.turnId===turnId&&
+      [state.start.item,state.end.item,item].every(i=>i.command===p.command&&i.cwd===p.cwd);
+  };
+}
 export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconciled: ReconciledToolCall[] = [], sequence:{allowInterruptedPredecessors?:boolean}={}) {
   if(Object.keys(sequence).some(k=>k!=='allowInterruptedPredecessors')||sequence.allowInterruptedPredecessors!==undefined&&typeof sequence.allowInterruptedPredecessors!=='boolean')throw new Error('invalid_result_sequence_policy');
   validateBinding(binding);

@@ -17,7 +17,7 @@ import { execFile } from 'node:child_process';
 import {parseNativeControlRequest,type NativeControlRequest,type NativeControlReceipt,type NativeControlPolicy} from './native-control-contract.js';
 import {canonical} from './comparison.js';
 import { hash } from './snapshot.js';
-import { parseCodexResult, currentCodexProtocol, resultCliVersion, codexCommandApprovalMethod, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
+import { commandTerminals, localCommandRequest, parseCodexResult, currentCodexProtocol, resultCliVersion, codexCommandApprovalMethod, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
 import { disabledFeatures, checkConfig, codexAccountGeneration, codexApiAccount, codexSubscriptionProvider, type Candidate, type CodexApiAccount } from './live-codex.js';
 import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,ownedProcessGroupEnded,projectFileMovesVersion } from './repair-workspace.js';
@@ -310,7 +310,8 @@ export class BoundedCodexSession {
          event.method==='item/completed'&&event.params.turnId===p.turnId&&event.params.item?.id===p.itemId)))return null;
     const workspace=this.o.nativeProject?.workspace;
     return {sha256:hash(canonical(request)),command:p.command as string,cwd:p.cwd as string,reason:typeof p.reason==='string'?p.reason:null,
-      allowOnce:this.nativeCommandMayBeApproved&&!!workspace&&(p.cwd===workspace||p.cwd.startsWith(workspace+'/'))};
+      allowOnce:this.nativeCommandMayBeApproved&&!!workspace&&
+        (p.availableDecisions==null||Array.isArray(p.availableDecisions)&&p.availableDecisions.includes('accept'))&&(p.cwd===workspace||p.cwd.startsWith(workspace+'/'))};
   }
   respondToCommandApproval(sha256:string,decision:NativeCommandDecision){
     const active=this.currentCommandApproval(),request=this.pendingCommandApproval;
@@ -498,11 +499,17 @@ export class BoundedCodexSession {
       else effect();
     },o.nativeProject?'native-project':undefined,o.nativeProject?.commandApproval?request=>{
       const p=request.params;
-      if(request.method!==codexCommandApprovalMethod||!p||p.kind!==undefined&&p.kind!=='command'||typeof p.command!=='string'||!p.command.trim()||
+      if(request.method!==codexCommandApprovalMethod||!p||!localCommandRequest(p)||typeof p.command!=='string'||!p.command.trim()||
          typeof p.cwd!=='string'||resolve(p.cwd)!==p.cwd||typeof p.itemId!=='string'||!p.itemId||typeof p.turnId!=='string'||
          p.threadId!==this.binding?.threadId||!(typeof request.id==='string'&&request.id.length||Number.isSafeInteger(request.id))||
-         this.pendingCommandApproval||this.pairs.some(pair=>pair.request.id===request.id)||p.networkApprovalContext!=null||p.environmentId!=null)
+         this.pendingCommandApproval||this.pairs.some(pair=>pair.request.id===request.id))
         return false;
+      if(p.environmentId==='local'){
+        const started=this.rpc.events.filter(e=>e.method==='item/started'&&e.params?.threadId===p.threadId&&
+          e.params.turnId===p.turnId&&e.params.item?.id===p.itemId);
+        const item=started[0]?.params.item;
+        if(started.length!==1||item.type!=='commandExecution'||item.command!==p.command||item.cwd!==p.cwd)return false;
+      }
       this.pendingCommandApproval=request;
       return true;
     }:undefined);
@@ -882,7 +889,29 @@ async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{
     replies.length!==1||!replies[0].result?.thread)throw new Error('formal_resume_original_changed');
  return {thread:replies[0].result.thread,digest:hash(canonical(files.map(bytes=>hash(bytes)))),command:opened.command};
 }
-type FormalMessage={turnId:string;input:string;final:string|null;commands?:Array<{id:string;command:string}>;interruptedAnswer?:string};
+type FormalMessage={turnId:string;input:string;final:string|null;commands?:Array<{id:string;command:string;declinedIn?:string}>;interruptedAnswer?:string};
+
+// A negative reply does not authorize a command. Accept it in an
+// interrupted read-only transport only when both directions agree and
+// the original terminal command event is already present.
+function closedReviewCommands(binding:ResultBinding,raw:Buffer,sent:any[],received:any[],pairs:ReconciledToolCall[]){
+ const ended=commandTerminals(binding,sent,received);
+ const declined=new Map<string,string>();
+ const requests=received.filter(e=>e.method&&Object.hasOwn(e,'id'));
+ if(!Array.isArray(pairs)||requests.length!==pairs.length||
+     canonical(canonicalReplies(sent,raw,pairs,true))!==canonical(sent))
+   throw new Error('formal_review_interruption_unconfirmed');
+ for(const {request,response} of pairs){
+   const p=request.params;
+   const terminal=received.filter(e=>e.method==='item/completed'&&e.params?.turnId===p.turnId&&
+     e.params?.item?.type==='commandExecution'&&e.params.item.id===p.itemId);
+   if(request.method!==codexCommandApprovalMethod||response.result?.decision!=='decline'||
+      terminal.length!==1||!ended(terminal[0].params.item,p.turnId)||declined.has(p.itemId))
+     throw new Error('formal_review_interruption_unconfirmed');
+   declined.set(p.itemId,p.cwd);
+ }
+ return {ended,declined};
+}
 
 // A completed exchange cannot be inferred from a truncated capture. For a
 // confirmed interrupted turn retain its visible draft only as evidence. The
@@ -918,13 +947,14 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
  const previous=prior&&'previousMessages' in prior?prior.previousMessages:undefined;
  const settings=await value('native-project.json'),launch=await value('launch.json');
  if(!sameNativeRoute(settings,binding.role)||settings.workspace!==binding.workspace||link&&!previous)fail();
- const parsed=parseCodexResult(raw,binding,[]),count=binding.turnIds.length,inputs=await value('inputs.json');
+ const pairs=await value('reconciled-tools.json');
+ const {ended,declined}=closedReviewCommands(binding,raw,sent,received,pairs);
+ const parsed=parseCodexResult(raw,binding,pairs),count=binding.turnIds.length,inputs=await value('inputs.json');
  const last=parsed.turns.at(-1),turnId=binding.turnIds.at(-1)!;
  if(!count||turns.length!==count||parsed.turns.length!==count||parsed.status!=='unknown'||!last?.started||
     parsed.gaps.length||parsed.waiting.length||last.final||last.terminal||inputs.length!==count||
     await exists(join(directory,'turn-'+count+'-final.json'))||canonical(sent)!==canonical(await value('expected-requests.json'))||
-    canonical(await value('reconciled-tools.json'))!=='[]'||received.some(e=>e.method&&Object.hasOwn(e,'id')||
-      e.method==='turn/completed'&&e.params?.turn?.id===turnId))fail();
+    received.some(e=>e.method==='turn/completed'&&e.params?.turn?.id===turnId))fail();
  const messages:FormalMessage[]=[...previous??[]];
  for(const [i,turn] of parsed.turns.entries()){
    const text=inputs[i]?.input,request=turns[i],intent=await value('turn-'+(i+1)+'-intent.json');
@@ -941,11 +971,11 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    if(answers.length!==(truncated?1:0)||starts.some(a=>!['userMessage','agentMessage','commandExecution','reasoning','contextCompaction'].includes(a.type)))fail();
    const interruptedAnswer=truncated?events.filter(e=>e.method==='item/agentMessage/delta'&&e.params.itemId===answers[0].id)
      .map(e=>e.params.delta).join(''):undefined;
-   const commands=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command}));
+   const commands=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command,declinedIn:declined.get(id)}));
    if(truncated&&!interruptedAnswer||commands.some(c=>typeof c.id!=='string'||!c.id||typeof c.command!=='string')||
       new Set(commands.map(c=>c.id)).size!==commands.length||commands.some(c=>
      !events.some(e=>e.method==='item/completed'&&e.params.item.id===c.id&&e.params.item.command===c.command&&
-       ['completed','failed'].includes(e.params.item.status)&&Number.isSafeInteger(e.params.item.exitCode))))fail();
+       ended(e.params.item,turnId))))fail();
    messages.push({turnId,input:text,final:null,interruptedAnswer,commands});
  }
  return {binding,executable:launch.command,model:settings.model,modelProvider:settings.modelProvider,status:'interrupted',previousMessages:messages,
@@ -979,7 +1009,9 @@ export async function interruptedReviewPage(directory:string,use:ThreadUse):Prom
  const raw=await read('stdout.ndjson'),stdin=await read('stdin.ndjson');
  const frames=(b:Buffer)=>b.toString().trim().split('\n').map(line=>JSON.parse(line));
  const sent=frames(stdin),received=frames(raw),turns=sent.filter(f=>f.method==='turn/start');
- const parsed=parseCodexResult(raw,binding,[]);
+ const pairs=await value('reconciled-tools.json');
+ const {declined}=closedReviewCommands(binding,raw,sent,received,pairs);
+ const parsed=parseCodexResult(raw,binding,pairs);
  await verifyCapturedImplementationResume(directory,binding,sent,raw);
  const inputs=await value('inputs.json'),intent=await value('turn-1-intent.json'),text=inputs[0]?.input;
  const turnId=binding.turnIds[0]!;
@@ -988,13 +1020,13 @@ export async function interruptedReviewPage(directory:string,use:ThreadUse):Prom
     intent.inputSha256!==hash(text)||intent.status!=='send_registered'||turns.length!==1||
     canonical(turns[0].params.input)!==canonical([{type:'text',text}])||turns[0].params.threadId!==binding.threadId||
     received.filter(f=>!f.method&&f.id===turns[0].id&&f.result?.turn?.id===turnId).length!==1||
-    canonical(sent)!==canonical(await value('expected-requests.json'))||canonical(await value('reconciled-tools.json'))!=='[]'||
-    received.some(f=>f.method&&Object.hasOwn(f,'id')||f.method==='turn/completed'||
+    canonical(sent)!==canonical(await value('expected-requests.json'))||
+    received.some(f=>f.method==='turn/completed'||
       f.params?.item?.type==='fileChange'||f.params?.item?.type==='dynamicToolCall'))invalid();
  const commands=received.filter(f=>f.method==='item/started'&&f.params.item?.type==='commandExecution').map(f=>{
    const {id,command}=f.params.item;
    if(f.params.threadId!==binding.threadId||f.params.turnId!==turnId||typeof id!=='string'||!id||typeof command!=='string')invalid();
-   return {id,command};
+   return {id,command,declinedIn:declined.get(id)};
  });
  if(new Set(commands.map(c=>c.id)).size!==commands.length)invalid();
  return {binding,executable:first.executable,model:first.model,modelProvider:first.modelProvider,status:'interrupted',
@@ -1110,7 +1142,9 @@ function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;
         items.some(item=>!['userMessage','agentMessage','reasoning','commandExecution','contextCompaction'].includes(item.type))||
         items.filter(item=>item.type==='commandExecution').length!==previous.commands.length||
         previous.commands.some(command=>!items.some(item=>item.type==='commandExecution'&&item.id===command.id&&
-          item.command===command.command&&['completed','failed'].includes(item.status)&&Number.isSafeInteger(item.exitCode))));
+          item.command===command.command&&(command.declinedIn?
+            item.cwd===command.declinedIn&&item.status==='declined'&&item.exitCode===null:
+            ['completed','failed'].includes(item.status)&&Number.isSafeInteger(item.exitCode)))));
   }))throw new Error('native_resume_history_changed_or_active');
   if(!sameOwnedThread(thread,{...original.binding,workspace})||!Array.isArray(thread.turns)||
      canonical(thread.turns.map((turn:any)=>[turn.id,turn.status]))!==canonical(expected)||['active','systemError'].includes(thread.status?.type))
