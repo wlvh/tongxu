@@ -29,6 +29,12 @@ export const aiRoles=[
   {id:'acceptance',name:'接收与综合',need:'readonlyMessages',description:'解释证据与汇总结果；不替代本人接受'}
 ] as const;
 export type AIRole=typeof aiRoles[number]['id'];
+// Discovery can prove the CLI's native interface even when its account
+// cannot be matched to a supported charge route for new implementation.
+function implementationProblem(provider:AIProvider){
+  return provider.tool==='claude'&&provider.authentication==='existing_account'&&provider.capabilities.nativeProject?
+    'project_work_billing_route_unverified':undefined;
+}
 export function modelsForAIRole(provider:AIProvider,role:AIRole){
   if(provider.tool==='agy'&&role!=='formal_peer')return [];
   if(!provider.legacyModels||role==='implementer')return provider.models;
@@ -137,7 +143,7 @@ export class AISettings{
   }
   state(scope:AISettingsScope){return {defaults:{secretary:this.defaultSecretary()},roles:aiRoles.map(r=>({...r,...aiRoleUsage[r.id]})),catalog:this.catalog().map(provider=>{
     const {evidence,legacyModels,...p}=provider;
-    return {...p,capabilities:{...p.capabilities,formalPeerReports:supportsFormalPeer(p)},
+    return {...p,...(implementationProblem(provider)?{implementationProblem:implementationProblem(provider)}:{}),capabilities:{...p.capabilities,formalPeerReports:supportsFormalPeer(p)},
       ...(legacyModels||p.tool==='agy'?{modelsByRole:Object.fromEntries(aiRoles.map(role=>[role.id,modelsForAIRole(provider,role.id)]))}:{})};
   }),...this.prefs(scope),project:scope.repository,scanning:!!this.scanning,modelInputsFromDiscovery:0,appliesTo:'new_unstarted_runs',historicalRunsUnchanged:true};}
   async prompt(role:string,scope?:AISettingsScope){
@@ -355,7 +361,9 @@ export class AISettings{
     this.db.prepare('INSERT INTO changes(scope,revision,body,at) VALUES (?,?,?,?)').run(scopeKey(scope),revision,canonical(change),new Date().toISOString());
   }
   private resolveChoice(scope:AISettingsScope,role:AIRole,choice:AISettingChoice,revision:number):AIRuntimeChoice{
-    const provider=this.catalog().find(p=>p.id===choice.providerId);if(!provider?.available)throw new Error('ai_selected_provider_unavailable');if(provider.tool==='agy'&&role!=='formal_peer')throw new Error('ai_role_tools_not_supported');const need=aiRoles.find(r=>r.id===role)!.need;if(!(need==='formalPeerReports'?supportsFormalPeer(provider):provider.capabilities[need]||need==='nativeProject'&&provider.tool==='codex'&&provider.capabilities.scopedTools))throw new Error('ai_role_tools_not_supported');const model=requireModelChoice(modelsForAIRole(provider,role),{model:choice.model,effort:choice.effort});return {tool:provider.tool,executable:provider.path,model:choice.model,effort:choice.effort,resolvedModel:model.resolvedId,settingsRevision:revision,role,project:{account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId},catalogObservedAt:provider.observedAt};
+    const provider=this.catalog().find(p=>p.id===choice.providerId);if(!provider?.available)throw new Error('ai_selected_provider_unavailable');
+    if(role==='implementer'&&implementationProblem(provider))throw new Error(implementationProblem(provider));
+    if(provider.tool==='agy'&&role!=='formal_peer')throw new Error('ai_role_tools_not_supported');const need=aiRoles.find(r=>r.id===role)!.need;if(!(need==='formalPeerReports'?supportsFormalPeer(provider):provider.capabilities[need]||need==='nativeProject'&&provider.tool==='codex'&&provider.capabilities.scopedTools))throw new Error('ai_role_tools_not_supported');const model=requireModelChoice(modelsForAIRole(provider,role),{model:choice.model,effort:choice.effort});return {tool:provider.tool,executable:provider.path,model:choice.model,effort:choice.effort,resolvedModel:model.resolvedId,settingsRevision:revision,role,project:{account:scope.account.id,repository:scope.repository.id,nodeId:scope.repository.nodeId},catalogObservedAt:provider.observedAt};
   }
   snapshot(scope:AISettingsScope):AIPreferenceSnapshot{const p=this.prefs(scope),roles:AIPreferenceSnapshot['roles']={},errors:AIPreferenceSnapshot['errors']={};for(const [role,choice] of Object.entries(p.choices))try{roles[role as AIRole]=this.resolveChoice(scope,role as AIRole,choice,p.revision);}catch(e){errors[role as AIRole]=e instanceof Error?e.message:'ai_selected_provider_unavailable';}return {revision:p.revision,scope:structuredClone(scope),roles,errors,...(p.nativeExecution!=='inherit'?{nativeExecution:p.nativeExecution}:{})};}
   async close(){await this.scanning?.catch(()=>{});await Promise.allSettled([...this.workflowRequests.values()].map(r=>r.result));this.db.close();}

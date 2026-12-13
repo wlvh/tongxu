@@ -4,7 +4,7 @@ import {promisify} from 'node:util';
 import {canonical} from './comparison.js';
 import type {ProjectChatScope} from './project-chat.js';
 const exec=promisify(execFile);
-type WorkPayload={version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;purpose?:'validation'|'issue-revision';issueBodySha256?:string};
+type WorkPayload={version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;nativeExecution?:import('./ai-settings.js').ProjectExecutionPreference;purpose?:'validation'|'issue-revision';issueBodySha256?:string};
 type Confirmation={scope:ProjectChatScope;work:string;preview:unknown;expiresAt:number;decision:null|'processing'|'approved'|'declined'|'unresolved'}&
   ({payload:WorkPayload;perform?:undefined}|{payload:{purpose:'formal-decision'|'supplement-renewal';proposalSha256:string};perform:()=>Promise<unknown>});
 /** Read access can request a local prompt, never receive its approval secret.

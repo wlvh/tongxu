@@ -160,5 +160,6 @@ test('the review restriction preview follows the saved second seat and never swi
   assert.equal(context.notice(data,'inherit'),'');
   assert.equal(data.choices.formal_peer.providerId,'google');
   data.choices.formal_peer.providerId='first';
-  assert.equal(context.notice(data,'read-only'),'');
+  assert.match(context.notice(data,'read-only'),/组合审查和技术接收.*派发前暂停/);
+  assert.doesNotMatch(context.notice(data,'read-only'),/Antigravity|正式双审/);
 });

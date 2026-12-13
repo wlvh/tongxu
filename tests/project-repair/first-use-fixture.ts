@@ -645,7 +645,21 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    const project={...request,projectDevelopment:true};
    const confirmation=await work.confirmation(scope,id,project);
    assert.ok('projectDevelopment' in confirmation&&confirmation.projectDevelopment);
-   await work.start(scope,id,project,true);
+   assert.equal(confirmation.nativeExecution,'inherit');
+   if(fault==='preparation-large-file'){
+     const trace=await readFile(f.trace);
+     const restricted=await withAIPreferences({revision:1,scope,roles:{},nativeExecution:'read-only'},
+       ()=>work.confirmation(scope,id,project));
+     assert.ok('nativeExecution' in restricted&&restricted.nativeExecution==='read-only');
+     await assert.rejects(work.start(scope,id,{...project,nativeExecution:restricted.nativeExecution},true),
+       /project_work_execution_preference_changed/);
+     await assert.rejects(withAIPreferences({revision:2,scope,roles:{},nativeExecution:'workspace-write'},
+       ()=>work.start(scope,id,{...project,nativeExecution:confirmation.nativeExecution},true)),
+       /project_work_execution_preference_changed/);
+     assert.equal((await work.detail(scope,id)).draft.catalog,null);
+     assert.deepEqual(await readFile(f.trace),trace);
+   }
+   await work.start(scope,id,{...project,nativeExecution:confirmation.nativeExecution},true);
    if(fault==='project-development-failure'){
      const failed=await until(v=>v.validationFailure?.eligible===true),catalog=JSON.parse(await readFile(failed.draft.catalog!.path,'utf8'));
      const entry=catalog.entries[0],id=failed.draft.requestId,readState=async()=>{

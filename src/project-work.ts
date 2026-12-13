@@ -1934,7 +1934,8 @@ export class ProjectWork{
     const implementationModel=implementer?[programNames[implementer.tool as keyof typeof programNames],implementer.model,
       implementer.effort??'程序默认强度',...(current?.codexApiAccount?['已配置的 API 账号',current.codexApiAccount.serviceOrigin]:[])].join(' / ')+
       '（本次核对已固定）':'Codex CLI 默认模型与强度（实际发送时回报）';
-    return {active:undefined,alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel}:{}),...(d.restart?{restartNotice:d.restart.predecessor.resumeNative?'原失败已结清。将核对保留的文件，并在该工作的独立检出继续原 Codex 会话。':
+    const nativeExecution=b.projectDevelopment===true?currentAIPreferences()?.nativeExecution??'inherit':undefined;
+    return {active:undefined,...(nativeExecution?{nativeExecution}:{}),alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel}:{}),...(d.restart?{restartNotice:d.restart.predecessor.resumeNative?'原失败已结清。将核对保留的文件，并在该工作的独立检出继续原 Codex 会话。':
       '原失败已结清，原改动和报告保留；从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。'}:{}),expiresAt:new Date(expiresAt).toISOString(),project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:verified.proposal.goal,originalGoal:d.goal,acceptance:verified.proposal.acceptance,allowedPaths:verified.proposal.allowedPaths,validation:verified.proposal.validation.description,readableDefinition:{script:verified.proposal.validation.script,sha256:hash(verified.proposal.validation.script),notice:'同意后，这份准确验收定义会只读提供给原工作实施者；定义和测试计划不可修改。'},identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
   }
   private registeredStartGrant(scope:ProjectChatScope,draft:ProjectWorkDraft){
@@ -1965,8 +1966,13 @@ export class ProjectWork{
     this.currentGate(scope,draft);
   }
   async start(scope:ProjectChatScope,id:string,b:Row,ownerConfirmed=false){
-    if(!exactKeys(b,['version','proposalSha256',...(b.currentCheckSha256!==undefined?['currentCheckSha256']:[]),...(b.projectDevelopment===true?['projectDevelopment']:[])])||!Number.isSafeInteger(b.version)||!isAuthorityDigest(b.proposalSha256))throw new Error('project_work_confirmation_invalid');const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');this.checkRestartMode(scope,d,b.projectDevelopment===true,true);if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.currentCheck&&(b.currentCheckSha256!==d.currentCheck.sha256))throw new Error('project_work_current_check_changed');
+    if(!exactKeys(b,['version','proposalSha256',...(b.currentCheckSha256!==undefined?['currentCheckSha256']:[]),...(b.projectDevelopment===true?['projectDevelopment',...(b.nativeExecution!==undefined?['nativeExecution']:[])]:[])])||!Number.isSafeInteger(b.version)||!isAuthorityDigest(b.proposalSha256))throw new Error('project_work_confirmation_invalid');const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');this.checkRestartMode(scope,d,b.projectDevelopment===true,true);if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.currentCheck&&(b.currentCheckSha256!==d.currentCheck.sha256))throw new Error('project_work_current_check_changed');
     if(d.version!==b.version||!d.preparation?.proposal||hash(canonical(d.preparation.proposal))!==b.proposalSha256)throw new Error('project_work_preparation_changed');
+    // The local approval may have been left open while project settings
+    // changed. The workbench binds its preview, never a client-supplied mode.
+    if(!d.catalog&&b.projectDevelopment===true&&(ownerConfirmed||b.nativeExecution!==undefined)&&
+       (b.nativeExecution??'inherit')!==(currentAIPreferences()?.nativeExecution??'inherit'))
+      throw new Error('project_work_execution_preference_changed');
     return this.job(scope,id,async job=>{
       let draft=this.store.get(scope,id);if(draft.currentCheck)await this.unchanged(scope,draft);await this.verify(scope);this.checkRestartMode(scope,draft,b.projectDevelopment===true,true);
       if(draft.catalog){

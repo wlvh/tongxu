@@ -67,6 +67,16 @@ else{
   assert.equal(observation.capabilities.readonlyMessages,false);
   assert.equal(observation.capabilities.receptionReports,false);
   assert.equal(observation.authentication,'existing_account');
+  const settings=await AISettings.open({root:join(root,'settings'),configured:[{tool:'claude',path:exe}],disabledMcpServers:[]},
+    async(tool,path,directory)=>({...observation,tool,path,evidence:directory,id:hash(path),available:path===exe}));
+  try{
+    await settings.scan(scope());
+    const seen=settings.state(scope()).catalog.find(p=>p.path===exe)!;
+    assert.equal(seen.implementationProblem,'project_work_billing_route_unverified');
+    await assert.rejects(settings.change(scope(),{revision:0,role:'implementer',choice:{providerId:seen.id,model:'sonnet',effort:null}}),
+      /project_work_billing_route_unverified/);
+    assert.equal(settings.snapshot(scope()).roles.implementer,undefined);
+  }finally{await settings.close();}
   assert.deepEqual(observation.models.map(model=>model.id),['sonnet']);
   const inputs=(await readFile(trace,'utf8')).trim().split('\n').map(line=>JSON.parse(line));
   assert.equal(inputs.length,1);
