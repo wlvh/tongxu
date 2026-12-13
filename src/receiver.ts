@@ -67,9 +67,13 @@ export function parseReceiverPlan(bytes: Buffer): ReceiverPlan {
 }
 /** Called only when the normal entry creates a new plan. Reentry consumes its saved bytes. */
 export async function freezeReceiverWorkflow(p:ReceiverPlan,q:QueueStore,packet:number):Promise<ReceiverPlan>{
-  if(p.schemaVersion===2){
+  // A verified merge uses the single-PR plan schema but the exact
+  // composition review (and its tested Git head), not a member review.
+  const actual=p.schemaVersion===1&&q.actualMergeReviewSubject(p.item,packet);
+  if(p.schemaVersion===2||actual){
     const review=q.formalReceptionReview(p.item,packet,p.executionKind);
     const reviewed=review&&'composition' in review?review.composition:undefined;
+    if(actual&&reviewed?.kind!=='actual-merge-review')throw new Error('formal_delivery_composition_review_required');
     const frozen=await frozenReceiverWorkflow(p,reviewed);
     return reviewed&&frozen.executionKind==='native_capture'?{...frozen,nativeProject:true}:frozen;
   }
@@ -334,7 +338,13 @@ async function runFixedReception(bytes: Buffer,checkWork?:FormalDeliveryWorkChec
     q.requireReceiverMode();
     q.enableMemberRefutationSourceChecks(p.item);
     const entry=q.requireReceiverEntry(p.item,bytes),governance=receiverGovernance(q,p);
-    const checkDelivery=()=>checkFormalReception(q,p.item,entry.packet,p.executionKind,p.objects,checkWork);
+    const checkDelivery=async()=>{
+      const delivery=await checkFormalReception(q,p.item,entry.packet,p.executionKind,p.objects,checkWork);
+      if(delivery&&'composition' in delivery&&delivery.composition.kind==='actual-merge-review'&&
+         p.executionKind==='native_capture'&&!p.nativeProject)
+        throw new Error('receiver_native_project_binding_invalid');
+      return delivery;
+    };
     let delivery=entry.original?null:await checkDelivery();
     if(entry.governed&&!entry.original){q.authority().enableGovernedReceiver();await governance.refresh(false);}
     const begin = q.begin(p.item, 'independent-receiver'); if (begin.blocked) return begin;

@@ -28,7 +28,7 @@ import {ProjectWork,type FormalCombinationBinding} from '../../src/project-work.
 import {QueueStore} from '../../src/queue-store.js';
 import {checkFormalDelivery} from '../../src/formal-delivery.js';
 import {receiverMain} from '../../src/receiver-cli.js';
-import {runReception,type ReceiverPlan} from '../../src/receiver.js';
+import {freezeReceiverWorkflow,runReception,type ReceiverPlan} from '../../src/receiver.js';
 import {readPacket} from '../../src/queue-evidence.js';
 import {resourceAction} from '../../src/resource-claims.js';
 import {Snapshot,hash} from '../../src/snapshot.js';
@@ -1486,6 +1486,23 @@ for(const monitored of [false,true])test('actual managed merge closes once with 
   assert.equal(reviewed.review.state,'pass',JSON.stringify(reviewed));
   const report=await request('/api/composition-review-report/actual/'+reviewed.review.operation);
   assert.equal(report.originalsVerified,true);
+  // An actual merge keeps the single-PR receiver schema but its review
+  // belongs to the tested merge, not the source PR.
+  const template=JSON.parse(receptionPlan) as ReceiverPlan;
+  assert.equal(template.schemaVersion,1);
+  const fixed=await freezeReceiverWorkflow(template,q,imported.packet);
+  assert.equal(fixed.workflowRevision,review.workflowRevision);
+  const basis=q.formalReceptionReview(imported.item,imported.packet,'fixture');
+  assert.ok(basis&&'composition' in basis&&basis.composition.kind==='actual-merge-review');
+  assert.equal(basis.composition.testedTree,actual.actualTree);
+  const lookup=t.mock.method(q,'formalReceptionReview',()=>basis);
+  try{
+    const live=await freezeReceiverWorkflow({...template,executionKind:'native_capture'},q,imported.packet);
+    assert.equal(live.nativeProject,true);
+    assert.equal(live.workflowPrompt?.packageSha256,basis.composition.workflowPackageSha256);
+    await assert.rejects(freezeReceiverWorkflow({...template,workflowRevision:'0'.repeat(40)},q,imported.packet),/workflow_revision_mismatch/);
+  }finally{lookup.mock.restore();}
+
   await request(route+'/start',selected,202);
   const accepted=(await settle(s=>!s.reception.controllerActive)).reception;
   assert.equal(accepted.verdict,'ACCEPT_WITHIN_SCOPE',JSON.stringify(accepted));
