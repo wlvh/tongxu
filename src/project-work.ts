@@ -599,7 +599,9 @@ export class ProjectWork{
   private async issueDraftState(scope:ProjectChatScope){
     const pending=this.store.pendingIssuePublication(scope);
     const saved=this.store.issueProposal(scope,pending?.proposal);if(!saved)return null;
-    const state=this.issueProposals.has(join(this.issueDraftRoot(scope),saved.id))?{state:'running',requestId:saved.id}
+    const job=this.issueProposals.get(join(this.issueDraftRoot(scope),saved.id));
+    const nativeCommand=job&&!job.stop?job.session?.currentCommandApproval():null;
+    const state=job?{state:'running',requestId:saved.id,...(nativeCommand?{nativeCommand}:{})}
       :await readProjectIssueDraft(join(this.issueDraftRoot(scope),saved.id),saved.id,scope.repository.fullName);
     return {...(state??{state:'saved'}),requestId:saved.id,goal:saved.goal,publicationPending:!!pending,
       publicationAbandoned:this.store.issuePublicationAbandoned(scope,saved.id),publishedIssue:this.store.publishedIssueForProposal(scope,saved.id)};
@@ -971,7 +973,8 @@ export class ProjectWork{
     this.issueReviews.set(source.directory,job);
     job.promise=(async()=>{
       await runProjectIssueRevision(source.directory,source.input,config,verify,admit,session=>{job.session=session;},
-        nativeReview&&{...nativeReview,...(restriction&&restriction!=='inherit'?{restriction}:{})});
+        nativeReview&&{...nativeReview,...(restriction&&restriction!=='inherit'?{restriction}:{})},
+        control=>{job.nativeReview={kind:'issue',H:source.input.material.head,control};});
     })().catch(()=>{/* The original author request remains available for inspection. */}).finally(()=>this.issueReviews.delete(source.directory));
     return {state:'running'};
   }
@@ -2065,6 +2068,21 @@ export class ProjectWork{
       }
     }
     return {requests,reports,...(reportGaps.length?{reportGaps}:{})};
+  }
+  async answerDraftCommand(scope:ProjectChatScope,value:unknown){
+    const body=value as Row;
+    if(!exactKeys(body,['requestId','sha256','decision'])||!chatId(body.requestId)||
+       !isAuthorityDigest(body.sha256)||!['accept','decline'].includes(body.decision))
+      throw new Error('native_command_approval_changed');
+    const key=join(this.issueDraftRoot(scope),body.requestId),job=this.issueProposals.get(key),session=job?.session;
+    if(!job||!session||session.currentCommandApproval()?.sha256!==body.sha256)throw new Error('native_command_approval_changed');
+    await this.verify(scope);
+    const saved=this.store.issueProposal(scope,body.requestId);
+    if(!this.accepting||job.stop||this.issueProposals.get(key)!==job||session!==job.session||
+       !saved||saved.head!==session.executionBinding.candidate.H||session.executionBinding.run!==key)
+      throw new Error('native_command_approval_changed');
+    session.respondToCommandApproval(body.sha256,body.decision);
+    return {requestId:body.requestId,sha256:body.sha256,decision:body.decision};
   }
   async answerNativeCommand(scope:ProjectChatScope,id:string,value:unknown){
     const body=value as Row,d=this.store.get(scope,id);

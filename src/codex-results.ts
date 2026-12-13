@@ -40,7 +40,8 @@ export function validateBinding(x: any): ResultBinding {
     !(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&['local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository))))throw new Error('invalid_result_binding');
   if(Object.hasOwn(x,'nativeCommandApproval')&&(x.nativeCommandApproval!==true||x.protocol!=='codex-app-server/thread-turn-v1'||
     !(x.role==='implementer'&&x.candidate?.repository==='local/project-repair'||
-      x.role==='reviewer'&&x.candidate?.kind==='github-pr')))throw new Error('invalid_result_binding');
+      x.role==='reviewer'&&(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&
+        ['local/project-issue-draft','local/project-issue-review','local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository)))))throw new Error('invalid_result_binding');
   if(Object.hasOwn(x,'nativeResumeReplyId')&&(!Number.isSafeInteger(x.nativeResumeReplyId)||x.nativeResumeReplyId<1||
     x.protocol!=='codex-app-server/thread-turn-v1'||!((x.role==='implementer'&&x.candidate?.repository==='local/project-repair')||
       (x.role==='reviewer'&&x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-issue-review'))))

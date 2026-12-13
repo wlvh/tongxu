@@ -959,11 +959,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           return;
         }
         const action=/^\/api\/project-work\/([0-9a-f-]{36})\/(prepare|start|receive|continue-first-input|correct-validation|reconcile-validation|recheck|restart-failure|close-rejected-read|native-command|explain|review-issue|revise-issue|check-issue-facts|accept-issue-facts|publish-issue-revision|close-unsent-issue-revision|integration-preview|integration-verify|integration-review)$/.exec(url.pathname);
-        if(req.method!=='POST'||!action&&!['/api/project-work/settings','/api/project-work/create','/api/project-work/draft-issue','/api/project-work/issue-publication','/api/project-work/abandon-issue-publication'].includes(url.pathname)){json(res,405,{error:'project_work_route_not_allowed'});return;}
+        if(req.method!=='POST'||!action&&!['/api/project-work/settings','/api/project-work/create','/api/project-work/draft-issue','/api/project-work/draft-command','/api/project-work/issue-publication','/api/project-work/abandon-issue-publication'].includes(url.pathname)){json(res,405,{error:'project_work_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>16384)throw new Error('project_work_request_limit');chunks.push(Buffer.from(chunk));}
         const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
         if(url.pathname.endsWith('/settings'))json(res,200,await work.settings(selection,body));
+        else if(url.pathname.endsWith('/draft-command'))json(res,200,await work.answerDraftCommand(selection,body));
         else if(url.pathname.endsWith('/draft-issue'))json(res,202,await withAI(()=>work.draftIssue(selection,body)));
         else if(url.pathname.endsWith('/issue-publication'))json(res,200,await work.beginIssuePublication(selection,body));
         else if(url.pathname.endsWith('/abandon-issue-publication'))json(res,200,await work.abandonIssuePublication(selection,body));

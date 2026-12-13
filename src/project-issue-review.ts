@@ -225,7 +225,8 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
 }
 
 export async function runProjectIssueRevision(directory:string,input:RevisionInput,config:RepairConfig,
-  verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,nativeReview?:IssueRevisionNative){
+  verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,nativeReview?:IssueRevisionNative,
+  onNativeCommand?:(control:IssueReviewCommandControl)=>void){
   const author=(await readCodingWorkflowRevision(input.material.workflowRevision)).prompt('issue_author'),
     request={input,author,...(nativeReview?{nativeReview}:{})},candidate=subject(input.material);
   await verify();await privateDirectory(directory,true);await writeFixed(join(directory,'request.json'),canonical(request));
@@ -240,10 +241,18 @@ export async function runProjectIssueRevision(directory:string,input:RevisionInp
        await verify();if(workspace)await requireNativeReviewCheckout(directory,input,'author');
     },beforeSendSync:admit,
     ...(workspace?{nativeProject:{workspace,formalReview:true as const,checkRunning:admit,
+       ...(onNativeCommand?{commandApproval:true as const}:{}),
        ...(nativeReview?.restriction?{restriction:nativeReview.restriction}:{})},
        dispatchGate:(effect)=>{admit();return effect();}}:{})
   });
   onSession(session);
+  if(workspace)onNativeCommand?.({
+    current:()=>{const command=session.currentCommandApproval();return command?{...command,provider:'Codex'}:null;},
+    decide:async(sha256,decision)=>{
+      await verify();await requireNativeReviewCheckout(directory,input,'author');admit();
+      session.respondToCommandApproval(sha256,decision);
+    }
+  });
   try{await session.turn(canonical(input),candidate,projectIssueDraftSchema);}finally{await session.close();}
   if(workspace)await requireClosedNativeReview(directory,input,'author');
 }
@@ -1540,7 +1549,7 @@ export async function readCombinationReview(parent:string,material:ReviewMateria
 
 type ReviewDispatchGate=<T>(seat:'correctness'|'impact',effect:()=>T)=>T;
 export type IssueReviewCommandControl={
-  current:()=>ReturnType<ExtraCliSession['currentCommandApproval']>;
+  current:()=>ReturnType<ExtraCliSession['currentCommandApproval']>|(NonNullable<ReturnType<BoundedCodexSession['currentCommandApproval']>>&{provider:'Codex'});
   decide:(sha256:string,decision:AgyPermissionDecision)=>Promise<void>;
 };
 export async function runProjectIssueReview(directory:string,material:ReviewMaterial,peer:ReviewPeer,config:RepairConfig,verify:()=>Promise<void>,admit:()=>void,onSession:(session:BoundedCodexSession)=>void,onPeer:(stop:()=>Promise<void>)=>void,integrationObjects?:string,dispatch?:ReviewDispatchGate,nativeReview?:NativeReview,
@@ -1782,6 +1791,7 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
       timeoutMs:config.timeoutMs,executionKind:request.executionKind,beforeTurn:()=>beforeTurn('correctness'),beforeSendSync:admit,
       beforeNativeLaunch:beforeLaunch('correctness'),
       ...(correctWorkspace?{nativeProject:{workspace:correctWorkspace,formalReview:true as const,checkRunning:admit,
+        ...(onNativeCommand?{commandApproval:true as const}:{}),
         ...(resume&&'interruption' in resume?{resumeInterruptedFrom:resume.interruption}:
           resume?{resumeCompletedFrom:resume.retainedPrimary??join(resume.root,'correctness')}:{})},
         dispatchGate:send??((effect)=>{admit();return effect();})}:send?{dispatchGate:send}:{}),
@@ -1792,12 +1802,21 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
       request.executionKind==='fixture',false,beforeLaunch('minimality'),peerWorkspace,!!onNativeCommand,resume?.peerSession);
     const openedPeer=kimi;onPeer(()=>openedPeer.close());
     await kimi.select({model:peer.model,effort:peer.effort});
-    if(peer.tool==='agy')onNativeCommand?.({
-      current:()=>openedPeer.currentCommandApproval(),
+    const primary=gpt;
+    if(correctWorkspace||peer.tool==='agy')onNativeCommand?.({
+      current:()=>{
+        const pending=primary.currentCommandApproval();
+        if(pending)return {...pending,provider:'Codex' as const};
+        return peer.tool==='agy'?openedPeer.currentCommandApproval():null;
+      },
       decide:async(sha256,decision)=>{
-        await beforeTurn('minimality');
+        const correct=primary.currentCommandApproval();
+        if((correct??openedPeer.currentCommandApproval())?.sha256!==sha256)
+          throw new Error('native_command_approval_changed');
+        await beforeTurn(correct?'correctness':'minimality');
         admit();
-        openedPeer.respondToAgyCommand(sha256,decision);
+        if(correct)primary.respondToCommandApproval(sha256,decision);
+        else openedPeer.respondToAgyCommand(sha256,decision);
       }
     });
     const check=(result:unknown)=>validateFormalReview(result,material.head,hash(canonical(material)));

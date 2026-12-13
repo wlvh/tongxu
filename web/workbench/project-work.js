@@ -126,7 +126,25 @@ function renderProjectWork(){
   createProposal.onclick=()=>projectWorkAction(()=>projectWorkPost('/draft-issue',{requestId:d.issueProposalId??(d.issueProposalId=crypto.randomUUID()),goal:proposalGoal.value}));
   proposal.append(createProposal);
   if(d.issueDraftAvailable===false)proposal.append(el('p','启用编程工作流后可拟定新草案。已有草案和 GitHub Issue 仍可打开。','small'));
-  if(originalProposal?.state==='running')proposal.append(el('p','正在拟定 Issue 和验收计划。','small'));
+  if(originalProposal?.state==='running'){
+    proposal.append(el('p','正在拟定 Issue 和验收计划。','small'));
+    const command=originalProposal.nativeCommand;
+    if(command){
+      proposal.open=true;
+      proposal.append(el('h3','Codex 等待这条命令的决定'),el('pre',command.command),el('p',command.cwd,'small'));
+      if(command.reason)proposal.append(el('p',command.reason));
+      for(const [label,decision] of [['允许此命令一次','accept'],['拒绝此命令','decline']]){
+        if(decision==='accept'&&!command.allowOnce)continue;
+        const button=el('button',label);button.disabled=d.pending;
+        button.onclick=()=>projectWorkAction(()=>projectWorkPost('/draft-command',{requestId:originalProposal.requestId,sha256:command.sha256,decision}));
+        proposal.append(button);
+      }
+    }
+  }else if(originalProposal?.state==='refused'){
+    proposal.open=true;
+    proposal.append(el('h3',originalProposal.stage==='author'?'Issue 作者明确拒绝了本次请求':'验收计划拟定者明确拒绝了本次请求'),
+      el('pre',originalProposal.refusal.message||'原生程序未返回说明。'),el('p','原请求已保留，未自动重试。','small'));
+  }
   else if(originalProposal?.state==='ready'){
     proposal.append(el('h3',originalProposal.title),el('pre',originalProposal.body),el('p','草案已包含独立对话制定的验收计划，等待在 GitHub 提交并进行正式需求审核。','small'));
     const destination=new URL('https://github.com/'+gh.selected.fullName+'/issues/new');
@@ -349,7 +367,7 @@ function renderProjectWork(){
     const implementationCommand=current?.execution?.nativeCommand;
     const nativeCommands=[
       ...(implementationCommand?[{title:'Codex 正等待这条命令的决定',command:implementationCommand,requestId:current.execution.id}]:[]),
-      ...(d.detail.reviewCommands||[]).map(command=>({title:'Antigravity 正等待'+({issue:' Issue 审核',integration:'组合审核',supplement:'补充要求审核'}[command.kind])+'的命令决定',
+      ...(d.detail.reviewCommands||[]).map(command=>({title:(command.provider||'Antigravity')+' 正等待'+({issue:' Issue 审核',integration:'组合审核',supplement:'补充要求审核'}[command.kind])+'的命令决定',
         command,requestId:item.requestId,review:command.kind}))
     ];
     for(const {title,command,requestId,review} of item.stopRequested?[]:nativeCommands){

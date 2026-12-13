@@ -1,7 +1,7 @@
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {issueAcceptancePlanPrompt,readCodingWorkflowRevision} from './coding-workflow-source.js';
-import {BoundedCodexSession,projectIssueDraftSchema,deliveryExplanationSchema,deliveryExplanationOutputSchema,nativeProjectInput,readRepairSession} from './repair-native.js';
+import {BoundedCodexSession,projectIssueDraftSchema,deliveryExplanationSchema,deliveryExplanationOutputSchema,nativeProjectInput,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,prepareNativeProjectCheckout,regular} from './repair-workspace.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {writeFixed} from './project-work-runtime.js';
@@ -26,7 +26,7 @@ function acceptanceRequest(manifest:Manifest,author:{title:string;report:string}
   };
 }
 
-async function completed(directory:string,manifest:Manifest,stage:'author'|'plan',input:string,system:string,schema:unknown){
+async function completed(directory:string,manifest:Manifest,stage:'author'|'plan',input:string,system:string,schema:unknown,history=false){
   const native=join(directory,stage),capture=await readRepairSession(native);
   const read=async(name:string)=>(await regular(join(native,name),16*1024*1024)).toString();
   const wire=(await read('stdin.ndjson')).trim().split('\n').map(line=>JSON.parse(line)),starts=wire.filter(m=>m.method==='turn/start');
@@ -41,9 +41,14 @@ async function completed(directory:string,manifest:Manifest,stage:'author'|'plan
   if(recorded.length!==1)throw new Error('project_issue_draft_original_changed');
   if(nativeExecution){
     const workspace=stageWorkspace(directory,stage),params=recorded[0].params;
+    const process=JSON.parse(await read('process.json')),exit=JSON.parse(await read('exit.json'));
+    // The writer check applies before a live handoff. An archived draft
+    // is bound to the completed wire capture and that process's exit.
+    if(process.status!=='spawn_attempted'||!Number.isSafeInteger(process.pid)||process.pid<2||
+       !Number.isFinite(Date.parse(exit.at))||!history&&!ownedProcessGroupEnded(process.pid))
+      throw new Error('project_issue_draft_original_changed');
     if(!['inherit','read-only','workspace-write'].includes(nativeExecution)||capture.binding.workspace!==workspace||params.cwd!==workspace||
        params.baseInstructions!==undefined||params.sandbox!==(nativeExecution==='inherit'?undefined:nativeExecution)||
-       !ownedProcessGroupEnded(JSON.parse(await read('process.json')).pid)||
        await gitReadOnly(workspace,['rev-parse','HEAD'])!==manifest.draft.head)
       throw new Error('project_issue_draft_original_changed');
   }else if(recorded[0].params.baseInstructions!==system)throw new Error('project_issue_draft_original_changed');
@@ -59,9 +64,23 @@ export async function readProjectIssueDraft(directory:string,requestId:string,re
     const manifest=JSON.parse((await regular(join(directory,'manifest.json'),1024*1024)).toString()) as Manifest;
     const {draft,workflow}=manifest;
     if(draft.requestId!==requestId||draft.repository!==repository)throw new Error('project_issue_draft_original_changed');
-    const a=await completed(directory,manifest,'author',canonical(draft),workflow.author.system,projectIssueDraftSchema);
+    const refusal=async(stage:'author'|'plan',input:string,system:string)=>{
+      const root=join(directory,stage);
+      if(!manifest.nativeExecution||!await exists(join(root,'native-cyber-refusal.json')))return null;
+      const record=await readCodexCyberRefusal(root,{operation:directory,H:draft.head,subscription:true});
+      const binding=JSON.parse((await regular(join(root,'binding.json'))).toString());
+      if(binding.role!=='reviewer'||binding.workspace!==stageWorkspace(directory,stage)||
+         canonical(binding.candidate)!==canonical(candidate(draft))||binding.inputManifestSha256!==hash(canonical({manifest,stage,input}))||
+         record.inputSha256!==hash(nativeProjectInput(system,input)))throw new Error('project_issue_draft_original_changed');
+      return {requestId,state:'refused' as const,stage,refusal:record};
+    };
+    const stopped=await refusal('author',canonical(draft),workflow.author.system);
+    if(stopped)return stopped;
+    const a=await completed(directory,manifest,'author',canonical(draft),workflow.author.system,projectIssueDraftSchema,true);
     const plan=acceptanceRequest(manifest,a.report);
-    const b=await completed(directory,manifest,'plan',plan.input,workflow.plan,plan.schema);
+    const rejected=await refusal('plan',plan.input,workflow.plan);
+    if(rejected)return rejected;
+    const b=await completed(directory,manifest,'plan',plan.input,workflow.plan,plan.schema,true);
     if(a.sessionId===b.sessionId)throw new Error('project_issue_draft_planner_must_be_independent');
     const body=a.report.report+'\n\n## 用户视角验收计划\n\n'+b.report.report;
     return {requestId,state:'ready' as const,head:draft.head,originalGoal:draft.goal,title:a.report.title,body,bodySha256:hash(body),
@@ -84,7 +103,7 @@ export async function runProjectIssueDraft(directory:string,draft:Draft,config:R
       arrangementSource:'Read-only project Issue proposal or independent acceptance planning',disabledMcpServers:config.disabledMcpServers,
       allowedInstructionSources:config.allowedInstructionSources,timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',
       beforeTurn:check,beforeSendSync:beforeSend,
-      ...(native?{nativeProject:{workspace,checkRunning:beforeSend,
+      ...(native?{nativeProject:{workspace,commandApproval:true as const,checkRunning:beforeSend,
         ...(native.preference==='inherit'?{}:{restriction:native.preference})},
         dispatchGate:<T>(effect:()=>T)=>{beforeSend();return effect();}}:{})
     });

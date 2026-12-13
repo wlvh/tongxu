@@ -49,10 +49,10 @@ function compositionReviewPanel(task){
     };
     if(problem)panel.append(el('p',receptionReason(problem),'small'));
     if(active)panel.append(el('p','原组审请求正在办理。','small'));
-    if(nativeCommand?.allowOnce&&nativeCommand.operation===review.operation){
-      panel.append(el('p','第二审核席等待一次性原生许可。','small'),el('pre',nativeCommand.command),el('p',nativeCommand.cwd,'small'));
+    if(nativeCommand&&nativeCommand.operation===review.operation){
+      panel.append(el('p',nativeCommand.provider==='Codex'?'第一审核席等待一次性原生许可。':'第二审核席等待一次性原生许可。','small'),el('pre',nativeCommand.command),el('p',nativeCommand.cwd,'small'));
       const respond=decision=>({...base,operation:nativeCommand.operation,sha256:nativeCommand.sha256,decision});
-      action('允许此操作一次','command',()=>respond('accept'));
+      if(nativeCommand.allowOnce)action('允许此操作一次','command',()=>respond('accept'));
       action('拒绝此操作','command',()=>respond('decline'));
     }
     if(review.operation){

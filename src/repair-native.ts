@@ -91,6 +91,10 @@ export type NativeOptions = {
 export const findingSchema = {
   type: 'object', properties: { candidateH: { type: 'string' }, decision: { type: 'string', enum: ['confirmed', 'refuted', 'needs_owner', 'repaired', 'no_change'] }, report: { type: 'string' } }, required: ['candidateH', 'decision', 'report'], additionalProperties: false
 };
+// Only a supplementary repair turn may defer for missing evidence. Keep
+// the original finding schema unchanged for prior sessions and other roles.
+export const repairSupplementSchema={...findingSchema,properties:{...findingSchema.properties,
+  decision:{type:'string',enum:['repaired','no_change','needs_owner','needs_evidence']}}};
 export const implementationSchema = {
   type:'object',properties:{candidateH:{type:'string'},decision:{type:'string',enum:['implemented','no_change','needs_owner']},report:{type:'string'}},required:['candidateH','decision','report'],additionalProperties:false
 };
@@ -204,6 +208,12 @@ function validateNativeReport(report: any, candidate: Candidate, schema: unknown
     if(!report||Object.keys(report).sort().join()!=='candidateH,report'||report.candidateH!==candidate.H||typeof report.report!=='string'||!report.report.trim())throw new Error('invalid_delivery_explanation');
     return;
   }
+  if(isDeepStrictEqual(schema,repairSupplementSchema)){
+    if(report?.candidateH!==candidate.H||typeof report.report!=='string'||!report.report.trim()||
+       Object.keys(report).sort().join()!=='candidateH,decision,report'||!repairSupplementSchema.properties.decision.enum.includes(report.decision))
+      throw new Error('invalid_structured_judgment');
+    return;
+  }
   if(isDeepStrictEqual(schema,formalReviewSchema)){validateFormalReview(report,candidate.H,report?.reviewedInputSha256);return;}
   if(isDeepStrictEqual(schema,formalVerificationSchema)){validateFormalVerificationReport(report,candidate.H,report?.batchSha256);return;}
   if(isMessageReplySchema(schema)){
@@ -253,7 +263,7 @@ export class BoundedCodexSession {
       o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||
       o.nativeProject.deliveryExplanation===true&&!nativeExplanation ||
       o.nativeProject.commandApproval===true&&!(o.role==='implementer'&&o.candidate.repository==='local/project-repair'||
-        nativeReviewer&&o.candidate.kind==='github-pr') ||
+        nativeReviewer||nativeIssueDraft) ||
       o.nativeProject.apiAccount&&(o.role!=='implementer'||o.candidate.repository!=='local/project-repair') ||
       o.projectPreparation&&!nativePreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
       !o.arrangementSource || !o.dispatchGate || !o.beforeTurn ||

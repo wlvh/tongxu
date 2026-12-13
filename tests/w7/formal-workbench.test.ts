@@ -421,7 +421,7 @@ function rewriteFormalTerminal(db:DatabaseSync,operation:string,edit:(result:Rec
  db.prepare('UPDATE operations SET result=? WHERE id=?').run(canonical(stored),operation);
 }
 
-if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false,'read-only'] as const)test(
+if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false,'read-only','needs_owner','needs_evidence','changed-after-repair'] as const)test(
  passing==='read-only'?'a read-only formal reviewer returns confirmed findings without asking the same restricted session to write':
  'the original native formal reviewer edits its own checkout after handoff and the host tests its Git tree, passing='+passing,async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
@@ -439,6 +439,19 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false,'read-
    .replace("context.candidate??=context.material.candidate;","context= context.taskAndEvidence??context;context.candidate??=context.material.candidate;")
    .replace("if(m.params.outputSchema.properties.verdict){",
     "if(context.stage==='authorized-repair'){if(process.cwd()!==thread.cwd||!fs.existsSync('AGENTS.md'))throw Error('fixture_native_checkout_missing');fs.writeFileSync('sample.js','export const value="+(passing?4:3)+";\\n');finish({candidateH:context.candidate.H,decision:'repaired',report:'Native fixture change in the original reviewer session'});return;}if(m.params.outputSchema.properties.verdict){"));
+ const later=passing==='needs_owner'||passing==='needs_evidence'||passing==='changed-after-repair';
+ if(later){
+   const original=await readFile(nativePath,'utf8');
+   await writeFile(nativePath,original.replace("if(context.stage==='authorized-repair'){",
+     `if(context.checkpoint==='after-original-repair'){
+        if(!context.previousRepair||!context.projectSupplements.items.length)throw Error('missing original change');
+        ${passing==='changed-after-repair'?"fs.appendFileSync('sample.js','// additional edit');":''}
+        finish({candidateH:context.candidate.H,decision:'${passing==='needs_evidence'?passing:'needs_owner'}',report:'Follow-up depends on a business choice.'});return;
+     }if(context.stage==='authorized-repair'){`));
+   const requestId=randomUUID();
+   t.mock.method(QueueFormalRoundHost.prototype,'repairInbox',async (_read:unknown,checkpoint?:string)=>
+     checkpoint==='after-repair'?[{requestId,originalRequestId:requestId,text:'Change retention policy',receivedAt:new Date().toISOString()}]:[]);
+ }
  const register=FormalReviews.prototype.register;
  t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
    assert.equal(args[2].project.projectFiles,true);
@@ -456,6 +469,29 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false,'read-
  await waitFor(async()=>!(await controls.report(f.entry.id,prepared.operation)).controllerActive);
  let report=await controls.report(f.entry.id,prepared.operation);
  const operation=f.q.formalReviews().state(prepared.operation).request.directory;
+ if(later){
+   const ws=join(operation,'project','workspace');
+   assert.equal(await git(ws,['rev-parse','HEAD']),report.candidate.H);
+   assert.match(await readFile(join(ws,'sample.js'),'utf8'),/value=4/);
+   if(passing==='changed-after-repair'){
+     assert.equal(report.detail.reason,'formal_native_fix_report_change_mismatch');
+     assert.equal(report.holdsTarget,true);assert.equal(await exists(join(ws,'.git','tongxu-writer.json')),true);
+     return;
+   }
+   assert.equal(report.phase,passing==='needs_owner'?'owner_decision':'needs_evidence',JSON.stringify(report.detail));
+   assert.equal(report.result.report.decision,passing);
+   assert.equal(report.result.fix,undefined);
+   assert.equal(report.holdsTarget,false);
+   assert.equal(report.resourcesSettled,true);
+   assert.equal(await exists(join(ws,'.git','tongxu-writer.json')),false);
+   assert.equal(report.fullStages.at(-2)?.result.decision,'repaired');
+   assert.equal(report.fullStages.at(-1)?.key,'round-1/fix-supplement');
+   assert.deepEqual(report.result.preservedRepair.changedPaths,['sample.js']);
+   const calls=await f.calls();
+   assert.deepEqual((await controls.report(f.entry.id,prepared.operation)).result,report.result);
+   assert.deepEqual(await f.calls(),calls);
+   return;
+ }
  if(passing==='read-only'){
    assert.equal(report.phase,'needs_evidence',JSON.stringify(report.detail));
    assert.equal(report.result.reason,'formal_read_only_repair_unavailable');
@@ -2008,8 +2044,9 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const scenario of ['approval','native-approval','native-agy','native-agy-refused','native-agy-invalid-initial','native-agy-exchange-timeout','native-agy-exchange-unsettled','blockers','early-gap','early-owner','second-work','native-second-work'] as const)test({
+for(const scenario of ['approval','native-approval','native-primary-approval','native-agy','native-agy-refused','native-agy-invalid-initial','native-agy-exchange-timeout','native-agy-exchange-unsettled','blockers','early-gap','early-owner','second-work','native-second-work'] as const)test({
  approval:'Issue approval seals both original exchanges until the first-input check',
+ 'native-primary-approval':'Issue approval routes the first native reviewer command to the exact turn',
  'native-approval':'Issue approval reads both native reviews from separate exact checkouts',
  'native-agy':'Issue approval binds a selected Antigravity Gemini seat to its original exchange',
  'native-agy-refused':'Issue review reads the original Antigravity refusal and sends no second input',
@@ -2027,13 +2064,24 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
  const toolReadbackMismatch=scenario==='native-agy-exchange-unsettled';
  const exchangeTimeout=scenario==='native-agy-exchange-timeout'||toolReadbackMismatch;
  const google=scenario==='native-agy'||refused||invalidInitial||exchangeTimeout;
- const useNative=google||scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
+ const primaryApproval=scenario==='native-primary-approval';
+ const useNative=google||primaryApproval||scenario==='native-approval'||scenario==='native-second-work',originalBlocker=scenario==='blockers'||secondWork;
  const {f,peer}=await dualPrograms(t,'pass');
  const codex=await readFile(f.n.config.codexExecutable,'utf8');
  await writeFile(f.n.config.codexExecutable,codex.replace('context.candidate??=context.material.candidate;',
    'context=context.taskAndEvidence??context;context.candidate??={H:context.material.head};')
    .replace('reviewedInputSha256:context.material.sha256,verdict:','reviewedInputSha256:context.reviewedInputSha256,verdict:')
    .replace(/problem=!refutation[^;]+;/,originalBlocker?'problem=context.peer===null;':'$&'));
+ if(primaryApproval){
+   const exe=f.n.config.codexExecutable;
+   const code=await readFile(exe,'utf8');
+   await writeFile(exe,code.replace("approvalPolicy:'never'","approvalPolicy:'on-request'")
+     .replace("rl.on('line',","let pendingReview,approved=false;rl.on('line',")
+     .replace("const m=JSON.parse(line);","const m=JSON.parse(line);if(!m.method&&m.id==='review-once'){approved=true;finish(pendingReview);return;}")
+     .replace('const finish=(report)=>{',`const finish=(report)=>{
+       if(!approved){pendingReview=report;emit({id:'review-once',method:'item/commandExecution/requestApproval',
+         params:{threadId:thread.id,turnId:current,itemId:'check',command:'git status --short',cwd:thread.cwd}});return;}`));
+ }
  const originalImpact=await readFile(peer.binary,'utf8'),model=google?'gemini-4-neon':'fixture/model-next';
  let impact=google?originalImpact.replaceAll('fixture/model-a','gemini-4-hydrogen').replaceAll('fixture/model-next',model)
    .replace('agentInfo:{name:tool','agentInfo:{name:"Antigravity ACP Server"')
@@ -2129,11 +2177,12 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
  const reviewing=runProjectIssueReview(directory,material,choice,executor,async()=>{},()=>{},()=>{},()=>{},undefined,undefined,
    useNative?{objects:f.entry.objects,...(related?{related}:{}),
      ...(scenario==='native-approval'?{reachableHistory:true as const}:{})}:undefined,
-   google?control=>{commandControl=control;}:undefined);
- if(google){
+   google||primaryApproval?control=>{commandControl=control;}:undefined);
+ if(google||primaryApproval){
   await Promise.race([reviewing.then(()=>assert.fail('native command should wait for a decision')),
     waitFor(async()=>!!commandControl?.current())]);
   const command=commandControl!.current()!;
+  if(primaryApproval)assert.equal(Reflect.get(command,'provider'),'Codex');
   assert.equal(command.command,'git status --short');
   await assert.rejects(commandControl!.decide('0'.repeat(64),'accept'),/native_command_approval_changed/);
   await commandControl!.decide(command.sha256,'accept');

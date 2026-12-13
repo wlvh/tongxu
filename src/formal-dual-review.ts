@@ -7,7 +7,7 @@ import {continueReviewPages,FormalMaterialPageBudgetExceeded,primaryReviewPageFi
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,personalAntigravityTier,retainKimiDataConfig} from './additional-cli.js';
-import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,FormalCaptureBudgetExceeded,nativeCaptureFileLimit,nativeTurnCaptureLimit,nativeProjectInput,nativeProjectTurnCaptureFiles,readRepairSession} from './repair-native.js';
+import {BoundedCodexSession,codexTurnCaptureFiles,findingSchema,repairSupplementSchema,FormalCaptureBudgetExceeded,nativeCaptureFileLimit,nativeTurnCaptureLimit,nativeProjectInput,nativeProjectTurnCaptureFiles,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
@@ -594,13 +594,23 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     host.bindDualFixPeer(checkFixPeer);
     await original.gate.handoff(original.firstSessionId,'same_fact_verifier_session',checkFixPeer);
     let result=await capturePrompt('fix',input,findingSchema,original);
+    const indexDigest=async()=>hash(await gitReadOnly(original.gate.workspace,['ls-files','--stage','-z']));
+    let previousRepair:{treeSha256:string;indexSha256:string;changedPaths:string[];report:unknown}|undefined;
     if(result.report.decision==='repaired'){
       const latest=await host.repairInbox(readInbox,'after-repair',inbox);
       if(latest.length){
         revisions=await host.admitRepairRevisions([...inbox,...latest]);
+        if(nativePrimary){
+          const checkpoint=await original.gate.observeEndedNativeChanges();
+          const bytes=Buffer.from(JSON.stringify(checkpoint)),treeSha256=hash(bytes);
+          const changedPaths=original.gate.writableChanges(checkpoint);
+          host.q.formalReviews().retainEvidence(host.operation,new Map([[treeSha256,bytes]]));
+          previousRepair={treeSha256,indexSha256:await indexDigest(),changedPaths,report:result.report};
+        }
+        const schema=nativePrimary?repairSupplementSchema:findingSchema;
         const followup=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode,agy),stage:'authorized-repair',checkpoint:'after-original-repair',...fileScope,
-          material,batch,previousRepair:result.report,projectSupplements:supplements(latest),responseShape:findingSchema});
-        const next=await capturePrompt('fix-supplement',followup,findingSchema,original);
+          material,batch,previousRepair:result.report,...(previousRepair?{previousTreeSha256:previousRepair.treeSha256}:{}),projectSupplements:supplements(latest),responseShape:schema});
+        const next=await capturePrompt('fix-supplement',followup,schema,original);
         if(next.report.decision!=='no_change')result=next;
       }
     }
@@ -611,15 +621,19 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         if(!ownedProcessGroupEnded(JSON.parse((await regular(join(directory,'process.json'))).toString()).pid))
           throw new Error('formal_native_primary_process_group_active_or_unknown');
         const current=await original.gate.observeEndedNativeChanges();
-        if(original.gate.writableChanges(current).length)throw new Error('formal_native_fix_report_change_mismatch');
+        // A blocked follow-up cannot certify or discard the first turn's work.
+        // Close only if it left the exact checkpoint and its index intact.
+        if(previousRepair?hash(JSON.stringify(current))!==previousRepair.treeSha256||await indexDigest()!==previousRepair.indexSha256:
+          original.gate.writableChanges(current).length!==0)
+          throw new Error('formal_native_fix_report_change_mismatch');
       }
-      if(result.report.decision==='needs_owner'){
+      if(previousRepair||result.report.decision==='needs_owner'){
         await host.closeDual();checkFixPeer();
         const original=await readRepairSession(laneDirectory('correctness')),final=original.turns.at(-1)?.final;
         if(!final||canonical(JSON.parse(final.text))!==canonical(result.report))throw new Error('formal_dual_terminal_capture_changed');
       }
       await host.phaseEnded('fix');
-      return await host.finish({status:result.report.decision==='needs_owner'?'owner_decision':'needs_evidence',candidate:source,...batchResult,report:result.report});
+      return await host.finish({status:result.report.decision==='needs_owner'?'owner_decision':'needs_evidence',candidate:source,...batchResult,report:result.report,...(previousRepair?{preservedRepair:previousRepair}:{})});
     }
     const fixed=await host.commitFix(result.report,original,revisions);
     await host.closeDual();

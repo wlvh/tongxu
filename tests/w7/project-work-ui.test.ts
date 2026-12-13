@@ -714,3 +714,25 @@ test('newer unfinished execution leaves the old result as history and an exact e
  assert.ok(p.fetchCalls[0]!.path.endsWith('/receive'));assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),receipt);
  p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'project_work_result_receipt_changed'})});await action;
 });
+
+test('a pending Issue draft shows only its exact one-time command and never auto-accepts',async()=>{
+ const p=await workPage(),requestId='33333333-3333-4333-8333-333333333333',sha256=hash('issue-author');
+ p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
+ const issueProposal={requestId,state:'running',nativeCommand:{sha256,command:'git status --short',cwd:'/isolated/author',allowOnce:true}};
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({works:[],issueProposal})+");view='project-work';renderProjectWork();render=()=>{};");
+ const view=p.nodes.get('content');
+ assert.match(bodyText(view),/git status --short/);assert.equal(p.fetchCalls.length,0);
+ assert.ok(find(view,'拒绝此命令'));
+ const action=find(view,'允许此命令一次').onclick(),call=p.fetchCalls[0]!;
+ assert.equal(call.path,'/api/project-work/draft-command');
+ assert.deepEqual(JSON.parse(call.options.body),{requestId,sha256,decision:'accept'});
+ respond(p,0,{error:'native_command_approval_changed'},503);await action;
+});
+
+test('a refusal from the acceptance planner is visible without creating a replacement draft',async()=>{
+ const p=await workPage(),issueProposal={state:'refused',stage:'plan',refusal:{message:'Original planner refusal'}};
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({works:[],issueProposal})+");view='project-work';renderProjectWork();");
+ const content=p.nodes.get('content');
+ assert.match(bodyText(content),/Original planner refusal/);assert.match(bodyText(content),/验收计划拟定者/);
+ assert.equal(find(content,'在 GitHub 打开待提交的 Issue'),undefined);assert.equal(p.fetchCalls.length,0);
+});
