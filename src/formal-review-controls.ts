@@ -1,3 +1,4 @@
+import {OwnerSourceTransportFailure} from './authority-source.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,retainReturnedReviewLane} from './formal-capture-gap.js';
@@ -1209,13 +1210,17 @@ export class FormalReviewControls{
   const sourceInterval=Math.floor(host.q.events().configurationFor(pr).pollIntervalMs/2);
   const watch=(interval:number,read:()=>Promise<unknown>)=>{
    let timer:ReturnType<typeof setTimeout>|undefined,active:Promise<void>|undefined,finished=false;
-   const schedule=()=>{
+   const schedule=(delay=interval)=>{
     if(finished)return;
     timer=setTimeout(()=>{
      active=Promise.resolve().then(()=>{
       if(!host.q.formalReviews().state(host.operation).stopped)return read();
-     }).then(()=>{},()=>{}).finally(schedule);
-    },interval);
+     }).then(()=>schedule(),error=>{
+      // A full observation interval after the two failed GETs could consume
+      // the remaining grant freshness. Retry only the failed reader.
+      schedule(error instanceof OwnerSourceTransportFailure?Math.min(15000,Math.ceil(interval/4)):interval);
+     });
+    },delay);
     timer.unref();
    };
    schedule();

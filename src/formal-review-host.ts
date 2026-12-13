@@ -13,7 +13,7 @@ import {writeFixed} from './project-work-runtime.js';
 import {DockerRuntime} from './docker-sandbox.js';
 import {proveUnstartedHistoricalWork} from './formal-candidate-evidence.js';
 import {QueueStore} from './queue-store.js';
-import {readOwnerSource,type OwnerObservation} from './authority-source.js';
+import {OwnerSourceTransportFailure,readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
@@ -151,11 +151,14 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   return this.records().replaceEndedDual(this.operation,this.round,stages.map(s=>s.stage.key),ended,workspace,this.observations);
  }
  private observingOwner=new Map<string,Promise<void>>();
+ // Only observeSentReview can use these original observations. They keep
+ // their actual readAt, profile, grant and lifetime. No effect sees them.
+ private transportInterrupted=new Map<string,OwnerObservation>();
  ownerObservationInterval(){
   return Math.floor(this.q.authority().configuration().profile.maxObservationAgeMs/2);
  }
  async renewOwnerSources(){
-  if(this.observations.length)await this.sources(this.active?[this.active.authorization]:[]);
+  if(this.observations.length||this.transportInterrupted.size)await this.sources(this.active?[this.active.authorization]:[]);
  }
  private sources(additional:string[]){
   const grants=[...new Set([this.request.authorization.receive,...additional])].sort(),key=canonical(grants);
@@ -179,10 +182,17 @@ export class QueueFormalRoundHost implements FormalRoundHost{
      }:undefined)));
   const current=new Map(this.observations.map(observation=>[observation.proposalSha256,observation]));
   for(const [index,ref] of [...refs.values()].entries()){
-   const result=readings[index]!,prior=current.get(ref.proposalSha256);
+   const result=readings[index]!,id=ref.proposalSha256,prior=current.get(id)??this.transportInterrupted.get(id);
    if(result.status==='rejected'){
-    if(!prior||Date.parse(prior.readAt)<=started)current.delete(ref.proposalSha256);
-   }else if(!prior||Date.parse(prior.readAt)<=Date.parse(result.value.readAt))current.set(ref.proposalSha256,result.value);
+    if(prior&&Date.parse(prior.readAt)>started)continue;
+    current.delete(id);
+    if(result.reason instanceof OwnerSourceTransportFailure&&prior&&prior.commentId===ref.commentId)
+     this.transportInterrupted.set(id,prior);
+    else this.transportInterrupted.delete(id);
+   }else if(!prior||Date.parse(prior.readAt)<=Date.parse(result.value.readAt)){
+    this.transportInterrupted.delete(id);
+    current.set(id,result.value);
+   }
   }
   this.observations=[...current.values()];
   const failure=readings.find(result=>result.status==='rejected');
@@ -280,11 +290,13 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  observeReview(stage:FormalStage){
   try{this.effect(stage,()=>{});}
   catch(error){
-    if(!(error instanceof Error)||!['formal_candidate_no_longer_current','authority_current_candidate_or_scope_mismatch'].includes(error.message)||
-       !this.records().currentSource(this.request.item).observationPending||stage.role==='fix'||
-       (this.material.sourceEvidence as Row|undefined)?.integrationReview)throw error;
+    if(!(error instanceof Error)||stage.role==='fix'||(this.material.sourceEvidence as Row|undefined)?.integrationReview)throw error;
+    const ownerReadFailed=error.message==='fresh_exact_owner_source_required'&&this.transportInterrupted.size>0;
+    const sourcePending=['formal_candidate_no_longer_current','authority_current_candidate_or_scope_mismatch'].includes(error.message)&&
+       this.records().currentSource(this.request.item).observationPending;
+    if(!ownerReadFailed&&!sourcePending)throw error;
     this.accepting();this.assertCombinationCurrent();
-    this.records().observeSentReview(this.operation,stage.key,this.observations);
+    this.records().observeSentReview(this.operation,stage.key,[...this.observations,...this.transportInterrupted.values()]);
   }
  }
  effect<T>(stage:FormalStage,effect:()=>T,firstInput=false):T{

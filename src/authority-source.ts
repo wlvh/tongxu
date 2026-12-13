@@ -75,7 +75,7 @@ export const ownerCommentQuery=`query($id: ID!) {
   }
 }`;
 const exec=promisify(execFile);
-class OwnerSourceTransportFailure extends Error{
+export class OwnerSourceTransportFailure extends Error{
   constructor(){super('owner_original_source_unavailable');}
 }
 /** This adapter has only two fixed reads. It accepts neither arbitrary queries
@@ -110,11 +110,15 @@ async function readOwnerSourceOnce(profile:AuthorityProfile,proposalSha256:strin
     await writeFile(join(evidenceDirectory,name+'-stderr.txt'),stderr,{flag:'wx',mode:0o600});
     await writeFile(join(evidenceDirectory,name+'-exit.json'),JSON.stringify({exit,signal,finishedAt:new Date().toISOString()}),{flag:'wx',mode:0o600});
     if(exit!==0||signal){
-      const diagnostic=stderr.toString();
+      const diagnostic=stderr.toString().trim();
       const requestTarget=name==='comment-editor'?'Post "https://api.github.com/graphql"':
         `Get "https://api.github.com/repos/${profile.repository}/issues/comments/${commentId}"`;
-      if(exit===1&&!signal&&!stdout.length&&(diagnostic.trim()===requestTarget+': EOF'||
-         /(?:TLS handshake timeout|^unexpected end of JSON input\s*$)/m.test(diagnostic)))
+      // A stack trace or a response quoting a transport error is not proof
+      // that the fixed read itself failed in transit.
+      if(exit===1&&!signal&&!stdout.length&&[
+        requestTarget+': EOF',requestTarget+': net/http: TLS handshake timeout',
+        'net/http: TLS handshake timeout','unexpected end of JSON input'
+      ].includes(diagnostic))
         throw new OwnerSourceTransportFailure();
       throw new Error('owner_original_source_unavailable');
     }

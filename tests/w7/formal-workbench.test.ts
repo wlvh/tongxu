@@ -3651,6 +3651,19 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    const storage=f.q.formalReviews(),active=observing!,stage=active.activeStage();
    const original=storage.state(prepared.operation).stages;
    assert.deepEqual(original.map((s:any)=>!!s.returned),[true,true,true,false]);
+   const transport=mode==='gap-recovered'||mode==='gap-revoked';
+   if(transport){
+     // Two failed GETs for both the original adoption and receive grant.
+     await writeFile(f.owner.sourcePath,JSON.stringify({transport:'tls'}));
+     await assert.rejects(active.renewOwnerSources(),/owner_original_source_unavailable/);
+     active.observeReview(stage);
+     let effects=0;
+     assert.throws(()=>active.effect(stage,()=>effects++),/fresh_exact_owner_source_required/);
+     assert.equal(effects,0);
+     const expired=Date.now()+300001,clock=t.mock.method(Date,'now',()=>expired);
+     try{assert.throws(()=>active.observeReview(stage),/fresh_provider_owner_observation_required/);}
+     finally{clock.mock.restore();}
+   }
    const validity=Date.parse(f.q.events().status().subjects[0]!.validUntilAt);
    // Exact 12 December timeline. This poll started with 59,302 ms left,
    // its first attempt timed out after 60,426 ms, recovery took 91,597 ms.
@@ -3683,6 +3696,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    }
    if(mode==='gap-recovered'){
      assert.equal(storage.currentSource(f.item).current,true);
+     await writeFile(f.owner.sourcePath,JSON.stringify(f.owner.records));
+     await active.renewOwnerSources();
+     active.observeReview(stage);
      await writeFile(resumePage,'continue the existing turn');
    }else{
      const pending=await ended(f,prepared.operation);
@@ -3961,9 +3977,9 @@ async function emergencyReviewSettings(f:Awaited<ReturnType<typeof formalFixture
  return {snapshot,executable,model,project,catalogObservedAt};
 }
 
-for(const sourceChange of ['none','unchanged','moved','stopped','stopped-terminal','stopped-cli-updated','reader-active','owner-renewed','owner-removed','refused','peer-timeout'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
+for(const sourceChange of ['none','unchanged','moved','stopped','stopped-terminal','stopped-cli-updated','reader-active','owner-renewed','owner-transport','owner-removed','refused','peer-timeout'] as const)test('a native emergency Codex peer checks its original candidate: '+sourceChange,{skip:!process.env.TONGXU_TEST_DOCKER_CONFIG},async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
- const ownerScenario=sourceChange==='owner-renewed'||sourceChange==='owner-removed',ownerObservationAgeMs=ownerScenario?4500:undefined;
+ const ownerScenario=sourceChange==='owner-renewed'||sourceChange==='owner-removed',ownerObservationAgeMs=sourceChange==='owner-transport'?12000:ownerScenario?4500:undefined;
  const {f,peer}=await dualPrograms(t,'pass',executor,undefined,false,'normal',ownerObservationAgeMs);
  const {snapshot,executable}=await emergencyReviewSettings(f);
  const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],
@@ -4036,6 +4052,21 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
  f.controls=await FormalReviewControls.load(f.catalog,hash(bytes),f.sources,undefined,remote?undefined:async()=>f.live,
    undefined,undefined,()=>snapshot);
  t.after(()=>f.controls.drain());
+ let lostAt=0,restoredAt=0;
+ if(sourceChange==='owner-transport'){
+   const renew=QueueFormalRoundHost.prototype.renewOwnerSources;
+   t.mock.method(QueueFormalRoundHost.prototype,'renewOwnerSources',async function(this:QueueFormalRoundHost){
+     try{await renew.call(this);}
+     catch(error){
+       if(!lostAt&&(error as Error).message==='owner_original_source_unavailable'){
+         lostAt=Date.now();
+         await writeFile(f.owner.sourcePath,JSON.stringify(f.owner.records));
+       }
+       throw error;
+     }
+     if(lostAt)restoredAt=Date.now();
+   });
+ }
  const prepare=()=>f.controls.prepare(f.entry.id,'native-emergency-codex-peer');
  let prepared;
  if(sourceChange==='unchanged'){
@@ -4053,6 +4084,13 @@ for(const sourceChange of ['none','unchanged','moved','stopped','stopped-termina
  }
  if(stoppedScenario){
   assert.equal((await f.controls.stop(f.entry.id,prepared.operation)).stopped,true);
+ }else if(sourceChange==='owner-transport'){
+  await writeFile(f.owner.sourcePath,JSON.stringify({transport:'tls'}));
+  await waitFor(async()=>!!lostAt);
+  await waitFor(async()=>!!restoredAt);
+  assert.ok(restoredAt-lostAt<ownerObservationAgeMs!/2);
+  assert.equal((await f.calls()).length,1);
+  await writeFile(release,'original owner observations restored');
  }else if(sourceChange==='owner-renewed'){
   const hold=remote!.statePath+'.hold-pull';
   const directory=f.q.formalReviews().state(prepared.operation).request.directory;
