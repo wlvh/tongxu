@@ -421,7 +421,9 @@ function rewriteFormalTerminal(db:DatabaseSync,operation:string,edit:(result:Rec
  db.prepare('UPDATE operations SET result=? WHERE id=?').run(canonical(stored),operation);
 }
 
-if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false])test('the original native formal reviewer edits its own checkout after handoff and the host tests its Git tree, passing='+passing,async t=>{
+if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false,'read-only'] as const)test(
+ passing==='read-only'?'a read-only formal reviewer returns confirmed findings without asking the same restricted session to write':
+ 'the original native formal reviewer edits its own checkout after handoff and the host tests its Git tree, passing='+passing,async t=>{
  const executor=JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')) as DockerConfig;
  const {f,peer}=await dualPrograms(t,'fix-native',executor);
  const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],
@@ -440,7 +442,7 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false])test(
  const register=FormalReviews.prototype.register;
  t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
    assert.equal(args[2].project.projectFiles,true);
-   args[2]={...args[2],nativePrimaryWorkspace:{},project:{...args[2].project,nativeWorkingTree:true}};
+   args[2]={...args[2],nativePrimaryWorkspace:passing==='read-only'?{restriction:'read-only'}:{},project:{...args[2].project,nativeWorkingTree:true}};
    return register.apply(this,args);
  });
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
@@ -454,6 +456,16 @@ if(process.env.TONGXU_TEST_DOCKER_CONFIG)for(const passing of [true,false])test(
  await waitFor(async()=>!(await controls.report(f.entry.id,prepared.operation)).controllerActive);
  let report=await controls.report(f.entry.id,prepared.operation);
  const operation=f.q.formalReviews().state(prepared.operation).request.directory;
+ if(passing==='read-only'){
+   assert.equal(report.phase,'needs_evidence',JSON.stringify(report.detail));
+   assert.equal(report.result.reason,'formal_read_only_repair_unavailable');
+   assert.equal(report.holdsTarget,false);assert.equal(report.resourcesSettled,true);
+   assert.ok(report.result.synthesis.assessments.some((a:any)=>a.decision==='confirmed'));
+   assert.equal(report.fullStages.some((s:any)=>s.role==='fix'),false);
+   assert.equal(await git(join(operation,'project/workspace'),['rev-parse','HEAD']),report.candidate.H);
+   assert.equal(await exists(join(operation,'project/workspace/.git/tongxu-writer.json')),false);
+   return;
+ }
  if(!passing){
    const calls=await f.calls();
    assert.equal(report.canCloseEndedFix,true,JSON.stringify(report.detail));
@@ -4011,6 +4023,11 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    .filter(frame=>frame.method==='session/prompt');
  const wireText=prompts[0].params.prompt[0].text,wireInput=JSON.parse(wireText);
  assert.equal(wireInput.expectedResponse.candidateH,stateForAgy.request.candidate.H);
+ assert.equal(stateForAgy.request.agyResponseHeader,2);
+ for(const frame of prompts){
+   const {serialization}=JSON.parse(frame.params.prompt[0].text).expectedResponse;
+   assert.ok(JSON.parse(serialization.exampleString).includes('option="value"'));
+ }
  assert.equal(wireInput.expectedResponse.reviewedInputSha256,stateForAgy.request.material.sha256);
  const materialBytes=await readFile(wireInput.taskAndEvidence.originalInput.path);
  const materialInput=JSON.parse(materialBytes.toString());

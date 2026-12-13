@@ -369,9 +369,10 @@ export class FormalReviews{
   register(id:string,item:string,request:Row,expectedPacket?:number,explicit=false,checkHistoricalTest?: (old:Row)=>boolean,assertWork?:()=>void){return this.transaction(()=>{
     this.mode();if(!/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(id)||request.kind!=='tongxu-formal-pr-review'||request.item!==item||!isAuthorityDigest(request.workSha256))throw new Error('formal_request_invalid');
     const agy=formalPeerIsAgy(request);
-    if(request.agyLocalEvidence!==undefined&&(request.agyLocalEvidence!==true||!agy||request.agyResponseHeader!==true))
+    const header=request.agyResponseHeader===true||request.agyResponseHeader===2;
+    if(request.agyLocalEvidence!==undefined&&(request.agyLocalEvidence!==true||!agy||!header))
       throw new Error('formal_peer_selection_invalid');
-    if(request.agyResponseHeader!==undefined&&(request.agyResponseHeader!==true||!agy))
+    if(request.agyResponseHeader!==undefined&&(!header||!agy))
       throw new Error('formal_peer_selection_invalid');
     if(agy&&(!request.nativePeerWorkspace||!request.workflowReview||selectFormalPeerMode(request.aiSelections.verifier_impact)!==undefined))
       throw new Error('formal_peer_selection_invalid');

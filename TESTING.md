@@ -43,6 +43,10 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 - `normal dual formal review fix keeps` 分别模拟已结束的 Docker 环境探测、测试客户端编号被占用。修复者的补充收件和复审详情仍读出覆盖提交。实际执行和原件损坏的对照仍须拒绝。
 - `first use expired failure same-work zero-round restart` 验证首次测试失败后保留原失败并继续原工作。`tests/project-repair/native-registered.test.ts` 还覆盖原生工具首次失败直接结清、结清凭据被改动和同会话修正后仍失败三种情形。
 
+- 普通 Issue 与追加要求的初审意见也须保留。用 `Issue approval cannot drop` 核对实施前置凭据，用 `legacy supplement approval` 核对早期消息记录。初审提出的本人问题不能由作者代答。普通缺证可随修订送回作者。
+- `normal dual formal review native-fix` 核对修复会话直接改动文件、未改码和稍后发布三种交接。核实原会话、文件范围、已释放的写入权及对应测试。已采用的要求若未产生通过验证的提交，仍须明确选择继续，重新核对同一份已批准的要求。协议样例不能替代真实在途交接。
+- `a read-only formal reviewer` 检查只读限制下的两席核实结论。即使有写入委托也不向只读会话派发修复。Google 新输入附带 JSON 字符串转义示例，旧输入保持原样。格式错误的终稿只保留原文，不能计作有效报告或允许接收。
+
 当两份初审均已交回，OpenAI 在补读差异时中断，`tests/w7/formal-workbench.test.ts` 的 `native formal material interruption` 用例通过原入口冷启动核清。核对 Google 的已结束会话、两席原报告及请求、所有已交回的补读轮次、原工作区和最后一次中断。若原线程仍在运行、缺少前轮记录或编号不符，保留占用。核清后只登记待补证并释放占用，不派发新输入，不把补读当成已交流。该用例使用模拟的原生协议。实际核对时还应比较前后原输入摘要与正式阶段数量。
 
 - `tests/project-repair/integration.test.ts` 的 `normal shared verification resumes after a proven preview init refusal` 用真实 Docker 检查冷开和工作详情。模拟环境探测与测试客户端的旧编号同时被占用，再分别损坏退出记录。读取已登记结果必须按原回执判断，未登记的执行仍需检查当前进程。同一次对话读取应只核对一次已登记的组合。下一次读取必须能发现损坏。

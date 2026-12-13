@@ -203,6 +203,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       // Keep the response contract ahead of the potentially large evidence body.
       const response=host.request.agyResponseHeader?{
         instruction:'Return exactly one JSON object following this schema. Put readable explanations in the report field.',
+        ...(host.request.agyResponseHeader===2?{serialization:{
+          instruction:'Use valid JSON string escaping even inside Markdown code spans. Escape literal double quotes, backslashes and newlines. Before sending, verify the entire object can be parsed as JSON. Do not omit findings or evidence to fit the format.',
+          exampleString:JSON.stringify('A setting such as option="value" inside a report.')
+        }}:{}),
         candidateH:candidate.H,
         ...(taskAndEvidence.batch?{batchSha256:taskAndEvidence.batch.sha256}:{reviewedInputSha256:material.sha256}),
         schema:taskAndEvidence.responseShape
@@ -539,6 +543,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         ...batchResult,review:a,peerReview:b,reviewKey:key('correctness-final'),peerReviewKey:key('impact-final')
       });
     }
+    // A project restriction belongs to the original reviewer. A later
+    // grant cannot turn its read-only session into a writer.
+    if(nativePrimary?.restriction==='read-only')
+      return await finish('needs_evidence',{...batchResult,reason:'formal_read_only_repair_unavailable'});
     await host.phaseEnded('analysis');
     if(!gpt)throw new Error('formal_original_reviewer_context_not_owned');
     if(gpt.sessionId!==first.sessionId)throw new Error('formal_original_reviewer_context_changed');
