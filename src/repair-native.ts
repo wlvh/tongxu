@@ -938,7 +938,19 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    const events=received.filter(e=>e.params?.threadId===binding.threadId&&e.params?.turnId===turnId);
    const starts=events.filter(e=>e.method==='item/started').map(e=>e.params.item);
    const answers=starts.filter(a=>a.type==='agentMessage'&&a.phase==='final_answer');
-   if(answers.length!==(truncated?1:0)||starts.some(a=>!['userMessage','agentMessage','commandExecution','reasoning','contextCompaction'].includes(a.type)))fail();
+   if((truncated?answers.length!==1:answers.length>1)||starts.some(a=>!['userMessage','agentMessage','commandExecution','reasoning','contextCompaction'].includes(a.type)))fail();
+   // On loss of current authority a stream can stop mid-response. Keep
+   // the bytes in the sealed transcript. A completed JSON value, a second
+   // item or a final in either provider history cannot pass as a fragment.
+   if(!truncated&&answers.length){
+     const answer=answers[0],tail=received.slice(received.findIndex(e=>e.params?.item===answer)+1);
+     if(!answer.id||answer.text!==''||!tail.length||tail.some(e=>e.method!=='item/agentMessage/delta'||
+        e.params?.threadId!==binding.threadId||e.params.turnId!==turnId||e.params.itemId!==answer.id||
+        typeof e.params.delta!=='string'))fail();
+     const fragment=tail.map(e=>e.params.delta).join('');
+     if(!fragment)fail();
+     try{JSON.parse(fragment);fail();}catch(e){if(!(e instanceof SyntaxError))throw e;}
+   }
    const interruptedAnswer=truncated?events.filter(e=>e.method==='item/agentMessage/delta'&&e.params.itemId===answers[0].id)
      .map(e=>e.params.delta).join(''):undefined;
    const commands=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command}));
