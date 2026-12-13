@@ -123,7 +123,8 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   let finalTest=join(operation,'tests','formal-final'),callId:string|undefined;
   if(!await exists(finalTest)){
     if(!project?.projectFiles||project.generatedDirectories.length)unknown();
-    const native=join(request.directory,'round-'+round+'-correctness-initial');
+    const native=join(request.directory,'round-'+round+'-correctness-initial'+
+      (repaired.returned!.proof.originals['source-continuation.json']?'-continued':''));
     const pairs=await json(join(native,'reconciled-tools.json'),32*1024*1024);
     const turns=new Set<string>([repaired,followup].flatMap(s=>s?[s.returned!.proof.native.turnId]:[]));
     const latest=await readLatestProjectToolValidation(operation,native,plan,undefined,{pairs,turns});

@@ -45,7 +45,8 @@ export function validateBinding(x: any): ResultBinding {
         ['local/project-issue-draft','local/project-issue-review','local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository)))))throw new Error('invalid_result_binding');
   if(Object.hasOwn(x,'nativeResumeReplyId')&&(!Number.isSafeInteger(x.nativeResumeReplyId)||x.nativeResumeReplyId<1||
     x.protocol!=='codex-app-server/thread-turn-v1'||!((x.role==='implementer'&&x.candidate?.repository==='local/project-repair')||
-      (x.role==='reviewer'&&x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-issue-review'))))
+      (x.role==='reviewer'&&(x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-issue-review'||
+        x.candidate?.kind==='github-pr'&&x.formalMaterialPaging===true)))))
     throw new Error('invalid_result_binding');
   if (!Array.isArray(x.turnIds) || x.turnIds.length > 8+(x.formalMaterialPaging?formalMaterialPageTurns:0) || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
   const c = x.candidate;
@@ -86,12 +87,21 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
     const end = bytes.indexOf(10, offset);
     if (end < 0) { invalid('trailing_incomplete_frame'); break; }
     const line = bytes.subarray(offset, end); offset = end + 1;
-    if (line.length > 1024 * 1024) { invalid('result_frame_limit'); break; }
+    // In a resumed formal review, thread/read can return several MiB of
+    // completed investigation. Only the bound history reply gets this allowance.
+    const largeHistory=line.length>1024*1024;
+    if(largeHistory&&!(binding.nativeResumeReplyId&&binding.role==='reviewer'&&binding.candidate.kind==='github-pr')){
+      invalid('result_frame_limit');break;
+    }
     let m: any;
     try { const value = new TextDecoder('utf-8', { fatal: true }).decode(line); if (!value.trim()) continue; m = JSON.parse(value); }
     catch { invalid('invalid_result_json_or_utf8'); break; }
     frames++;
     if (!object(m)) { invalid('invalid_result_message'); continue; }
+    if(largeHistory&&(m.method||!Number.isSafeInteger(m.id)||m.result?.thread?.id!==binding.threadId||
+       m.result.thread.sessionId!==binding.sessionId||!Array.isArray(m.result.thread.turns))){
+      invalid('result_frame_limit');break;
+    }
     if (typeof m.method !== 'string') {
       // A verified resume reply establishes the root identity of this stream.
       // Only the new turn's native notifications can establish its result.

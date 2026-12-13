@@ -1,3 +1,4 @@
+import {originalReviewBeforePage} from './formal-review-resume.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import {join} from 'node:path';
 import {mkdir} from 'node:fs/promises';
@@ -91,7 +92,12 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   let lastCorrectness:unknown;
   let peerFinal:{input:string;sessionId:string;requestId:number;final:string}|undefined;
   let lastCodexPeer:unknown;
-  const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-'));
+  const continuation=host.dual.continuation??await originalReviewBeforePage(host);
+  if(continuation)host.dual.continuation=continuation;
+  const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-')+(continuation?'-continued':''));
+  const appendPrevious=(files:Record<string,Buffer>)=>{
+    if(continuation)files['source-continuation.json']=Buffer.from(canonical(continuation.summary));
+  };
   const impactFiles=()=>['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson','profile.json','executable.json','launch.json','process.json','initialize.json','session.json','selection.json',
     ...(nativePeer?['native-project.json']:Object.keys(kimi?.profile.files??extraProfileFiles('kimi',laneDirectory('impact'),prompts.impact.system))),
     ...(kind==='native_capture'&&!agy?['profile-observed.json']:[])];
@@ -137,22 +143,29 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const stage=await host.prepare(key(name),fix?'fix':'reviewer',wireInput,system,fix?'fix':'analysis');
     host.activate(stage);
     if(!gpt){
-      if(!initial||await exists(stage.directory))throw new Error('formal_original_reviewer_context_not_owned');
+      if(continuation){
+        if(stage.key!==continuation.summary.next||stage.inputSha256!==continuation.summary.inputSha256||
+           await exists(laneDirectory('correctness'))||await exists(laneDirectory('impact')))
+          throw new Error('formal_resume_original_changed');
+        await host.refreshReviewInput(stage,true);
+        await continuation.currentPeer();
+      }else if(!initial||await exists(stage.directory))throw new Error('formal_original_reviewer_context_not_owned');
       const readonly=nativePrimary?null:await host.reviewGate();
       const workspace=nativePrimary?await host.nativeReviewWorkspace():null;
       gpt=host.dual.gpt=await BoundedCodexSession.start({
         ...selectedProviderOptions(host.aiSelections?.reviewer,'codex',config.codexExecutable),
-        directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
+        directory:laneDirectory('correctness'),operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
         scopeSource:config.scopeSource,arrangementSource:'Formal review with the original reviewer retained through verification and authorized repair',
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
         ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
         ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,
-          ...nativePrimary,checkRunning:()=>host.observeReview(host.activeStage())}}:
+          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.initial}:{}),
+          checkRunning:()=>host.observeReview(host.activeStage())}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
           check:async()=>{await host.refresh(host.activeStage());},
           call:async(p,before)=>host.activeStage().role==='fix'?(await host.factGate()).call(p,before):readonly!.call(p,before)
         }}),
-        beforeTurn:async()=>{const active=host.activeStage();await host.refresh(active);
+        beforeTurn:async()=>{const active=host.activeStage();await host.refreshReviewInput(active);
           if(nativePrimary&&active.role!=='fix')await host.nativeReviewWorkspace();},
         beforeSendSync:()=>host.assertCombinationCurrent(),toolResponseGate:effect=>host.effect(host.activeStage(),effect),dispatchGate:effect=>host.submit(host.activeStage(),effect)
       });
@@ -186,6 +199,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const retained=await regular(pagePath,nativeCaptureFileLimit);
       if(!retained.equals(bytes))throw new Error('formal_primary_page_original_changed');
       capture.originals[primaryReviewPageFile]=retained;
+    }
+    if(continuation){
+      if(capture.binding.sessionId!==continuation.summary.primarySession)throw new Error('formal_original_reviewer_context_changed');
+      appendPrevious(capture.originals);
+      capture.originals['implementation-resume.json']=await regular(join(laneDirectory('correctness'),'implementation-resume.json'));
     }
     const native={company:'OpenAI',sessionId:capture.binding.sessionId,threadId:capture.binding.threadId,turnId:capture.turnId};
     host.record(stage,report,stageProof('reviewer',stage.inputSha256,stage.systemSha256,native),capture.originals);
@@ -276,14 +294,18 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       return {report,sessionId:native.sessionId};
     }
     if(!kimi){
-      if(name!=='impact-initial'||await exists(stage.directory))throw new Error('formal_original_impact_context_not_owned');
-      await host.refresh(stage);
+      if(continuation){
+        if(!agy||!nativePeer||!peerFinal||peerFinal.sessionId!==continuation.sessionId||await exists(laneDirectory('impact')))
+          throw new Error('formal_resume_original_changed');
+        await continuation.currentPeer();
+      }else if(name!=='impact-initial'||await exists(stage.directory))throw new Error('formal_original_impact_context_not_owned');
+      await host.refreshReviewInput(stage);
       if(nativePeer){
         if(!await exists(peerWorkspace))await prepareNativeProjectCheckout(peerWorkspace,host.request.project.objects,candidate.H,candidate.B);
         await workspaceCurrent();
-        await host.refresh(stage);
+        await host.refreshReviewInput(stage);
       }
-      kimi=await ExtraCliSession.open(agy?'agy':'kimi',selected.executable,stage.directory,system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined,agy);
+      kimi=await ExtraCliSession.open(agy?'agy':'kimi',selected.executable,laneDirectory('impact'),system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined,agy,continuation?.sessionId);
       try{await kimi.select({model:selected.model,effort:selected.effort});}
       catch(error){await kimi.close();throw error;}
       host.dual.kimi=kimi;
@@ -304,7 +326,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         growth['prompt-boundaries.ndjson']=growth['prompt-boundaries.ndjson']!+512;
       }
       if(!captureFits('impact',growth,replyHeadroom*(reserveInput===undefined?1:2),attachmentBytes))throw new FormalCaptureBudgetExceeded();
-    },()=>host.refresh(stage),effect=>host.submit(stage,effect),nativePeer?()=>host.observeReview(stage):undefined,wait.reviewIdleTimeoutMs);
+    },()=>host.refreshReviewInput(stage),effect=>host.submit(stage,effect),nativePeer?()=>host.observeReview(stage):undefined,wait.reviewIdleTimeoutMs);
     if(nativePeer&&(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
        await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all'])))
       throw new Error('formal_original_impact_workspace_changed');
@@ -333,6 +355,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       if(bytes+evidence.length>nativeTurnCaptureLimit)throw new FormalCaptureRetentionExceeded();
       originals['agy-review-input.json']=evidence;
     }
+    appendPrevious(originals);
     await retainKimiDataConfig(kimi.directory,kimi.profile,originals);
     verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer,agy);
     const native={company:agy?'Google':'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true,
@@ -372,7 +395,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
        captureFiles.slice(0,3).some(name=>hash(parts[name]!)!==status.files?.[name]))
       throw new Error('formal_original_impact_capture_unbound');
     checkAcpSessionEvents(frames(parts['stdout.ndjson']!),peerFinal.sessionId,nativePeer,agy);
-    for(const stage of stages.filter(s=>s.stage.key.startsWith(key('impact-'))&&s.returned)){
+    for(const stage of stages.filter(s=>s.stage.key.startsWith(key('impact-'))&&s.returned&&!continuation?.previousKeys.has(s.stage.key))){
       for(const name of ['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson',...Object.keys(data)]){
         const saved=stage.returned!.proof.originals[name],bytes=parts[name]??data[name]!;
         if(!saved||saved.bytes>bytes.length||hash(bytes.subarray(0,saved.bytes))!==saved.sha256)

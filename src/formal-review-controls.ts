@@ -177,6 +177,7 @@ export class FormalReviewControls{
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
+   canResumeReviewPage:!controllerActive&&s.canResumeReviewPage&&!this.hosts.get(s.operation)?.ownsDual(),
    canCloseExpiredDual:!controllerActive&&s.canCloseExpiredDual&&!this.hosts.get(s.operation)?.ownsDual(),canCloseUnsentPeer:!controllerActive&&s.canCloseUnsentPeer&&!this.hosts.get(s.operation)?.ownsDual(),canCloseSourceInterruptedReview:!controllerActive&&s.canCloseSourceInterruptedReview&&!this.hosts.get(s.operation)?.ownsDual(),canCheckRefusedReview:!controllerActive&&!s.terminal&&(s.canCheckRefusedReview||['native_model_cyber_policy_refused','native_model_refused'].includes(s.captureGap?.reason)),controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
  private async verifyHistoricalWork(q:QueueStore,s:Row,use:ValidationUse='execution'){
   const records=q.formalReviews(),request=s.request as FormalFrozenRequest,source=request.historicalWorkTestSource?records.state(request.historicalWorkTestSource):s;
@@ -493,7 +494,8 @@ export class FormalReviewControls{
    const round=s.executionRound,originalH=s.request.candidate.H,H=changed?result.fix.H1:originalH;
    if(!['round-'+round+'/fix',...(changed?['round-'+round+'/fix-supplement']:[])].includes(stage.stage.key))
      throw new Error('formal_repair_supplement_writer_unresolved');
-   const directory=join(s.request.directory,'round-'+round+'-correctness-initial');
+   const continued=stage.returned.proof.originals['source-continuation.json']?'-continued':'';
+   const directory=join(s.request.directory,'round-'+round+'-correctness-initial'+continued);
    const root=join(s.request.directory,round===s.request.round?'project':'project-round-'+round),workspace=join(root,'workspace'),operation=join(root,'operation');
    const json=async(path:string)=>JSON.parse((await regular(path,16*1024*1024)).toString());
    const process=await json(join(directory,'process.json')),capture=await readRepairSession(directory),native=stage.returned.proof.native;
@@ -593,7 +595,7 @@ export class FormalReviewControls{
      }
    }
    if(changed){
-     const peer=join(s.request.directory,'round-'+round+'-impact-initial');
+     const peer=join(s.request.directory,'round-'+round+'-impact-initial'+continued);
      await checkCapture(peer);
      const exit=await json(join(peer,'exit.json')),peerProcess=await json(join(peer,'process.json'));
      const lastPeer=s.stages.findLast((item:Row)=>item.stage.role==='verifier_impact'&&item.stage.key.startsWith('round-'+round+'/')&&item.returned);

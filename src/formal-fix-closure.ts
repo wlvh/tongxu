@@ -109,43 +109,50 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
   let revisions=request.material.sourceEvidence?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
   const turnImages=new Map<string,string>();
   for(const lane of ['correctness','impact'] as const){
-    const directory=join(request.directory,'round-'+round+'-'+lane+'-initial'),codex=lane==='correctness'||!!request.peerMode;
-    const laneStages=stages.filter(s=>(s.stage.role==='verifier_impact')===(lane==='impact'));
-    if(!laneStages.length||laneStages[0]!.stage.directory!==directory)unknown();
-    const names=[...captureFiles,...(codex?['completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
-    if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
-    const originals=readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request));
-    const wire:Record<string,Buffer>={};
-    for(const [name,ref] of Object.entries(originals)){
-      const path=join(directory,name);wire[name]=remember(path);
-      if(files[path]!==ref.sha256)unknown();
-    }
-    const inputs=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
-      .filter(frame=>frame.method===(codex?'turn/start':'session/prompt'))
-      .map(frame=>(codex?frame.params.input[0].text:frame.params.prompt[0].text) as string);
-    if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.stage.inputSha256)))unknown();
-    if(lane==='correctness')for(const [index,s] of laneStages.entries())if(s.stage.role==='fix'){
-      const input=JSON.parse(inputs[index]!),logical=request.nativePrimaryWorkspace?input.taskAndEvidence:input;
-      if(request.nativePrimaryWorkspace&&!ownedProcessGroupEnded(JSON.parse(wire['process.json']!.toString()).pid))unknown();
-      revisions=formalRepairRevisions(revisions,logical.projectSupplements?.items??[]);
-      const image=formalRepairEnvironment(revisions)?.imageId;
-      if(image)turnImages.set(s.returned!.proof.native.turnId,image);
-    }
-    for(const s of laneStages){
-      if(s.returned!.proof.native.sessionId!==laneStages[0]!.returned!.proof.native.sessionId)unknown();
-      for(const name of ['process.json','stdin.ndjson','stdout.ndjson']){
-        const ref=s.returned!.proof.originals[name],value=wire[name]!;
-        if(!ref||ref.bytes>value.length||hash(value.subarray(0,ref.bytes))!==ref.sha256)unknown();
+    const initial=join(request.directory,'round-'+round+'-'+lane+'-initial'),codex=lane==='correctness'||!!request.peerMode;
+    const all=stages.filter(s=>(s.stage.role==='verifier_impact')===(lane==='impact'));
+    if(!all.length||all[0]!.stage.directory!==initial)unknown();
+    const continued=(stage:typeof all[number])=>!!stage.returned!.proof.originals['source-continuation.json'];
+    const split=all.findIndex(continued);
+    if(split===0||split>0&&all.slice(split).some(s=>!continued(s)))unknown();
+    for(const [index,laneStages] of (split<0?[all]:[all.slice(0,split),all.slice(split)]).entries()){
+      const directory=index?initial+'-continued':initial,prior=split>0&&!index;
+      const names=[...captureFiles,...(codex?[prior?'native-boundary-failure.json':'completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
+      if(codex&&index)names.push('implementation-resume.json');
+      if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
+      const originals=readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request));
+      const wire:Record<string,Buffer>={};
+      for(const [name,ref] of Object.entries(originals)){
+        const path=join(directory,name);wire[name]=remember(path);
+        if(files[path]!==ref.sha256)unknown();
       }
-    }
-    if(codex){
-      const completed=await readRepairSession(directory);
-      if(completed.binding.run!==request.directory||completed.binding.inputManifestSha256!==request.material.sha256||
-         completed.binding.sessionId!==laneStages[0]!.returned!.proof.native.sessionId||completed.turns.length!==laneStages.length||
-         completed.turns.some((turn,i)=>{
-           const result=laneStages[i]!.returned!.result;
-           return !turn.final||canonical(JSON.parse(turn.final.text))!==canonical(lane==='impact'?result.report:result);
-         }))unknown();
+      const inputs=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
+        .filter(frame=>frame.method===(codex?'turn/start':'session/prompt'))
+        .map(frame=>(codex?frame.params.input[0].text:frame.params.prompt[0].text) as string);
+      if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.stage.inputSha256)))unknown();
+      if(lane==='correctness')for(const [index,s] of laneStages.entries())if(s.stage.role==='fix'){
+        const input=JSON.parse(inputs[index]!),logical=request.nativePrimaryWorkspace?input.taskAndEvidence:input;
+        if(request.nativePrimaryWorkspace&&!ownedProcessGroupEnded(JSON.parse(wire['process.json']!.toString()).pid))unknown();
+        revisions=formalRepairRevisions(revisions,logical.projectSupplements?.items??[]);
+        const image=formalRepairEnvironment(revisions)?.imageId;
+        if(image)turnImages.set(s.returned!.proof.native.turnId,image);
+      }
+      for(const s of laneStages){
+        if(s.returned!.proof.native.sessionId!==all[0]!.returned!.proof.native.sessionId)unknown();
+        for(const name of ['process.json','stdin.ndjson','stdout.ndjson']){
+          const ref=s.returned!.proof.originals[name],value=wire[name]!;
+          if(!ref||ref.bytes>value.length||hash(value.subarray(0,ref.bytes))!==ref.sha256)unknown();
+        }
+      }
+      if(codex&&!prior){
+        const completed=await readRepairSession(directory);
+        if(completed.binding.run!==request.directory||completed.binding.inputManifestSha256!==request.material.sha256||
+           completed.binding.sessionId!==laneStages[0]!.returned!.proof.native.sessionId||completed.turns.length!==laneStages.length||
+           completed.turns.some((turn,i)=>{
+             const result=laneStages[i]!.returned!.result;
+             return !turn.final||canonical(JSON.parse(turn.final.text))!==canonical(lane==='impact'?result.report:result);
+           }))unknown();
+      }
     }
   }
 
@@ -159,7 +166,8 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     inspected.add(directory);return validated;
   };
   const toolRoot=join(operation,'tests');
-  const pairs:Row[]=JSON.parse(fixedBytes(join(request.directory,'round-'+round+'-correctness-initial','reconciled-tools.json')).toString());
+  const primary='round-'+round+'-correctness-initial'+(last!.returned!.proof.originals['source-continuation.json']?'-continued':'');
+  const pairs:Row[]=JSON.parse(fixedBytes(join(request.directory,primary,'reconciled-tools.json')).toString());
   const calls=join(operation,'calls');
   if(present(calls)){
     scan(calls,new Set());

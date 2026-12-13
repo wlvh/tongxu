@@ -3591,7 +3591,8 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+ mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
  mode==='page-interrupted'?'native formal material interruption preserves both reports and releases only after a matching thread lookup':
@@ -3612,7 +3613,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const unsentReason=mode==='unsent-primary-usage'?'ordinary_usage_unavailable':'owner_original_source_unavailable';
  const primaryPermission=mode==='primary-permission'||mode==='page-refused';
  const deniedPage=mode==='page-refused'||mode==='page-active';
- const slow=!!mode?.startsWith('gap-'),latePage=deniedPage||mode==='page-interrupted'||slow;
+ const coldPage=!!mode?.startsWith('cold-'),beforePage=coldPage||mode==='gap-before-page';
+ let readFailures=0;
+ const slow=!beforePage&&!!mode?.startsWith('gap-'),latePage=deniedPage||mode==='page-interrupted'||slow||beforePage;
  const permission=unsent||primaryPermission||latePage||['non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial'].includes(mode??'')?null:mode;
  const {f,peer}=await dualPrograms(t,'pass',unsent||primaryPermission||latePage?unusedDockerFixture:undefined,
    latePage?await pagedFormalProject(t,false,9):undefined,mode==='expired-after-initial'||unsent,'normal',slow?300000:undefined);
@@ -3709,7 +3712,39 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  }
  if(!('id'in m))return;let result={};`);
    }
-   if(latePage){
+   if(coldPage){
+     code=code.replace("if(m.method==='thread/start')",`if(['thread/read','thread/resume'].includes(m.method)){
+       const base='../../round-1-correctness-initial/',get=file=>JSON.parse(fs.readFileSync(base+file+'.json','utf8'));
+       const saved=get('thread'),binding=get('binding'),inputs=get('inputs');
+       thread=saved.thread;turn=binding.turnIds.length;
+       const turns=binding.turnIds.map((id,i)=>({id,status:'completed',items:[
+        {type:'userMessage',content:[{type:'text',text:inputs[i].input}]},
+        {type:'agentMessage',phase:'final_answer',text:${mode==='cold-primary-changed'?"'different'":"get('turn-'+(i+1)+'-final').final.text"}}]}));
+       emit({id:m.id,result:m.method==='thread/resume'?saved:{thread:{...thread,turns,status:{type:'idle'}}}});return;
+     }if(m.method==='thread/start')`);
+     peerCode=peerCode.replace('sessionCapabilities:{close:{}}','sessionCapabilities:{close:{},resume:{},load:{}}')
+       .replace("if(m.method==='session/new'&&mode==='auth-required')",`if(m.method==='session/load'||m.method==='session/resume'){
+         const dir='../round-1-impact-initial/';
+         const original=JSON.parse(fs.readFileSync(dir+'session.json','utf8'));session=original.sessionId;
+         if(m.params.sessionId!==session)throw Error('not_original_session');
+         if(m.method==='session/load'){
+           const frames=file=>fs.readFileSync(dir+file+'.ndjson','utf8').trim().split(String.fromCharCode(10)).map(line=>JSON.parse(line));
+           const prompt=frames('stdin').find(x=>x.method==='session/prompt');
+           emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'user_message_chunk',content:prompt.params.prompt[0]}}});
+           for(const row of frames('stdout'))if(row.params?.update?.sessionUpdate==='agent_message_chunk'){
+             if(${mode==='cold-peer-changed'})row.params.update.content.text+='!';
+             emit(row);
+           }
+           result={};
+         }else{turn=1;result=original;}
+       }if(m.method==='session/new'&&mode==='auth-required')`);
+     const live=QueueFormalRoundHost.prototype.refreshReviewInput;
+     t.mock.method(QueueFormalRoundHost.prototype,'refreshReviewInput',async function(this:QueueFormalRoundHost,stage:Parameters<typeof live>[0]){
+       if(stage.key.endsWith('/correctness-material-2')&&readFailures++===0)throw Error('formal_live_source_incomplete');
+       return live.call(this,stage);
+     });
+   }
+   if(latePage&&!beforePage){
      const file=JSON.stringify(history),original=QueueFormalRoundHost.prototype.effect;
      code=code.replace("if(m.method==='thread/start')",`if(m.method==='thread/read'){
        emit({id:m.id,result:{thread:JSON.parse(fs.readFileSync(${file},'utf8'))}});return;
@@ -3744,6 +3779,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
      return register.apply(this,args);
    });
    t.mock.method(QueueFormalRoundHost.prototype,'refresh',async function(this:QueueFormalRoundHost,...args:Parameters<typeof refresh>){
+     if(mode==='gap-before-page'&&args[0]?.key.endsWith('/correctness-material-2')&&readFailures++===0)
+       throw Error('formal_live_source_incomplete');
      if(mode==='unsent-peer'&&args[0]?.key.endsWith('/impact-initial'))throw Error('source_tick_controller_active');
      if(unsentPrimary&&args[0]?.key.endsWith('/correctness-initial')&&
         await exists(join(args[0].directory,'thread.json')))throw Error(unsentReason);
@@ -3867,6 +3904,38 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(beforePage){
+   let restored=report;
+   if(coldPage){
+     assert.equal(report.phase,'waiting',JSON.stringify(report.detail));
+     assert.equal(report.detail?.reason,'formal_live_source_incomplete');
+     assert.deepEqual(report.stages.map((s:any)=>s.dispatched),[true,true,true,false]);
+     assert.equal(report.canResumeReviewPage,true);
+     assert.equal(report.ownsOriginalSessions,false);
+     const original=report.fullStages.slice(0,3);
+     await f.controls.drain();
+     f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+       undefined,undefined,()=>snapshot);
+     await f.controls.begin(f.entry.id,prepared.operation);
+     restored=await ended(f,prepared.operation);
+     assert.deepEqual(restored.fullStages.slice(0,3),original);
+     if(mode!=='cold-before-page'){
+       assert.equal(restored.phase,'waiting',JSON.stringify(restored.detail));
+       assert.equal(restored.detail.reason,mode==='cold-peer-changed'?'formal_resume_peer_history_changed':'native_resume_history_changed_or_active');
+       assert.equal((await f.calls()).length+(await peer.calls()).length,3);
+       assert.ok(restored.holdsTarget);
+       return;
+     }
+   }
+   assert.ok(readFailures>=1);
+   assert.equal(restored.phase,'pass',JSON.stringify(restored.detail));
+   assert.equal(restored.stages.filter((s:any)=>s.key.endsWith('-initial')).length,2);
+   assert.equal(restored.stages.filter((s:any)=>s.key.endsWith('-exchange')&&s.returned).length,2);
+   assert.equal(restored.stages.length,(await f.calls()).length+(await peer.calls()).length);
+   assert.equal(new Set(restored.fullStages.map((s:any)=>s.proof.native.sessionId)).size,2);
+   assert.equal((await f.controls.report(f.entry.id,prepared.operation)).phase,'pass');
+   return;
+ }
  if(slow){
    assert.equal(report.phase,'pass',JSON.stringify(report.detail));
    const stages=report.stages;

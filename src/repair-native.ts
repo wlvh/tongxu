@@ -277,7 +277,10 @@ export class BoundedCodexSession {
     if(o.persistent!==undefined&&(typeof o.persistent!=='boolean'||o.persistent&&(!o.control||o.gate)))throw new Error('native_persistence_requires_owned_no_tool_profile');
     if(o.resumeFrom!==undefined&&(!o.persistent||resolve(o.resumeFrom)!==o.resumeFrom))throw new Error('native_resume_requires_exact_owned_source');
     if(o.nativeProject?.resumeCompletedFrom!==undefined&&((o.role!=='implementer'&&!(o.role==='reviewer'&&o.nativeProject.formalReview&&
-      o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-review'))||
+      (o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-review'||
+       o.candidate.kind==='github-pr'&&o.formalMaterialPaging&&o.dispatchGate&&
+       /^round-[1-9]\d*-correctness-initial$/.test(o.nativeProject.resumeCompletedFrom.slice(o.operation.length+1))&&
+       o.directory===o.nativeProject.resumeCompletedFrom+'-continued')))||
       resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
       !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
       throw new Error('native_resume_requires_exact_owned_source');
@@ -850,6 +853,28 @@ async function completedNativeThread(directory:string,role:ResultBinding['role']
   const bytes=await regular(join(directory,'binding.json'));
   const binding:ResultBinding=JSON.parse(bytes.toString());
   const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
+  if(role==='reviewer'&&binding.role===role&&binding.candidate.kind==='github-pr'){
+    if(!binding.formalMaterialPaging||!binding.turnIds.length||binding.nativeResumeReplyId!==undefined||
+       !await originalProcessEnded(directory,process.pid,use)||await exists(join(directory,'completed.json')))
+      throw new Error('formal_resume_original_changed');
+    await checkCapture(directory);
+    const read=(file:string)=>regular(join(directory,file),nativeCaptureFileLimit);
+    const [input,output,exit,settings,launch,blocked,tools,expectedWire]=await Promise.all(
+      ['stdin.ndjson','stdout.ndjson','exit.json','native-project.json','launch.json','native-boundary-failure.json','reconciled-tools.json','expected-requests.json'].map(read));
+    const decode=(b:Buffer)=>JSON.parse(b.toString());
+    const ended=decode(exit!),route=decode(settings!),boundary=decode(blocked!),pairs=decode(tools!);
+    const sent=input!.toString().trim().split('\n').map(line=>JSON.parse(line)),turns=sent.filter(frame=>frame.method==='turn/start');
+    const parsed=parseCodexResult(output!,binding,pairs);
+    if(ended.code!==0||ended.signal!==null||!sameNativeRoute(route,role)||route.workspace!==binding.workspace||
+       boundary.reason!=='formal_live_source_incomplete'||boundary.stage!=='turn_rejected'||
+       canonical(boundary.turnIds)!==canonical(binding.turnIds)||turns.length!==binding.turnIds.length||
+       parsed.status!=='final_observed'||parsed.turns.some(t=>t.terminal!=='completed'||!t.final)||
+       !isDeepStrictEqual(canonicalReplies(sent,output!,pairs,true),canonicalReplies(decode(expectedWire!),output!,pairs,false)))
+      throw new Error('formal_resume_original_changed');
+    const previousMessages=parsed.turns.map((turn,i)=>({input:turns[i].params.input[0].text,final:turn.final!.text}));
+    return {binding,executable:decode(launch!).command as string,model:route.model,modelProvider:route.modelProvider,
+      status:'completed' as const,previousMessages,proofSha256:hash(canonical([bytes,input!,output!,exit!,settings!,launch!,blocked!,tools!,expectedWire!].map(b=>hash(b))))};
+  }
   if(binding.role!==role||binding.turnIds.length!==1||
      !await originalProcessEnded(directory,process.pid,use))
     throw new Error('native_resume_original_not_complete');
@@ -914,9 +939,17 @@ export async function verifyInterruptedIssueReview(source:InterruptedImplementat
   if(source.issueReview!==true)throw new Error('native_resume_requires_exact_owned_source');
   await interruptedImplementationThread(source,readingReviewHistory()?'history':'resume');
 }
-function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string},workspace:string){
+function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string;
+    previousMessages?:Array<{input:string;final:string}>},workspace:string){
   const expected=original.interruptedReviewTurn?[[original.interruptedReviewTurn,'interrupted']]:[];
-  expected.push([original.binding.turnIds[0]!,original.status]);
+  for(const id of original.binding.turnIds)expected.push([id,original.status]);
+  if(original.previousMessages?.some((previous,i)=>{
+    const items=thread?.turns?.[i]?.items;
+    if(!Array.isArray(items))return true;
+    const users=items.filter(item=>item.type==='userMessage'),finals=items.filter(item=>item.type==='agentMessage'&&item.phase==='final_answer');
+    return users.length!==1||users[0].content?.length!==1||users[0].content[0].text!==previous.input||
+      finals.length!==1||finals[0].text!==previous.final;
+  }))throw new Error('native_resume_history_changed_or_active');
   if(!sameOwnedThread(thread,{...original.binding,workspace})||!Array.isArray(thread.turns)||
      canonical(thread.turns.map((turn:any)=>[turn.id,turn.status]))!==canonical(expected)||['active','systemError'].includes(thread.status?.type))
     throw new Error('native_resume_history_changed_or_active');
@@ -928,6 +961,9 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   const link=await read('implementation-resume.json');
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
+  if(binding.candidate.kind==='github-pr'&&(link.interruption||directory!==link.source+'-continued'||
+     !/^round-[1-9]\d*-correctness-initial$/.test(link.source.slice(binding.run.length+1))))
+    throw new Error('formal_resume_original_changed');
   const use=binding.role==='implementer'||readingReviewHistory()?'history':'resume';
   const settings=await exists(join(directory,'native-project.json'))?await read('native-project.json'):undefined;
   const expected=settings?.apiAccount;

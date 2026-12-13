@@ -1,0 +1,100 @@
+import {join} from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {canonical} from './comparison.js';
+import {hash} from './snapshot.js';
+import {LiveProcess,checkCapture,newStage} from './live-process.js';
+import {agyClosedSession} from './agy-permissions.js';
+import {verifyFormalAgyPeer} from './formal-peer.js';
+import {exists,gitReadOnly,ownedProcessGroupEnded,regular} from './repair-workspace.js';
+import {nativeCaptureFileLimit} from './repair-native.js';
+import type {QueueFormalRoundHost} from './formal-review-host.js';
+import {primaryReviewPageFile} from './formal-review-material.js';
+
+const fail=():never=>{throw new Error('formal_resume_original_changed');};
+const frames=(b:Buffer)=>b.toString().trim().split('\n').map(line=>JSON.parse(line));
+
+export type ReviewContinuation=NonNullable<Awaited<ReturnType<typeof originalReviewBeforePage>>>;
+
+// The old transports are closed and immutable. Establish continuity from
+// the actual wire and the provider's own history before sending a new page.
+export async function originalReviewBeforePage(host:QueueFormalRoundHost){
+ const prior=await host.endedReviewBeforePage();
+ if(!prior)return null;
+ const {stages,ended}=prior,primary=stages[0]!,peer=stages[1]!,next=stages.at(-1)!;
+ const active=stages.slice(0,-1);
+ const initial=primary.stage.directory,impact=peer.stage.directory;
+ const get=(d:string,name:string)=>regular(join(d,name),nativeCaptureFileLimit);
+ const json=async(d:string,name:string)=>JSON.parse((await get(d,name)).toString());
+ const read=async(d:string)=>({input:await get(d,'stdin.ndjson'),output:await get(d,'stdout.ndjson')});
+ const original=await read(initial),other=await read(impact);
+ const turns=frames(original.input).filter(r=>r.method==='turn/start');
+ const binding=await json(initial,'binding.json'),boundary=await json(initial,'native-boundary-failure.json');
+ const returned=active.filter(s=>s.stage.role==='reviewer');
+ if(binding.run!==host.directory||binding.workspace!==prior.workspace!.workspace||
+    binding.inputManifestSha256!==host.material.sha256||!binding.formalMaterialPaging||
+    boundary.reason!=='formal_live_source_incomplete'||boundary.stage!=='turn_rejected'||
+    turns.length!==returned.length||binding.turnIds.length!==turns.length||
+    canonical(boundary.turnIds)!==canonical(binding.turnIds)||
+    await exists(join(initial,'turn-'+(turns.length+1)+'-intent.json')))fail();
+ const inputs=await json(initial,'inputs.json');
+ if(inputs.length!==turns.length)fail();
+ const primaryEvents=frames(original.output);
+ for(const [i,entry] of returned.entries()){
+   const {stage,returned:receipt}=entry,identity=receipt!.proof.native;
+   const input=turns[i].params?.input?.[0]?.text;
+   const finals=primaryEvents.filter(e=>e.method==='item/completed'&&e.params.threadId===binding.threadId&&
+     e.params.turnId===identity.turnId&&e.params.item.type==='agentMessage'&&e.params.item.phase==='final_answer');
+   if(identity.sessionId!==binding.sessionId||identity.threadId!==binding.threadId||identity.turnId!==binding.turnIds[i]||
+      stage.materialSha256!==host.material.sha256||inputs[i]?.input!==input||hash(input)!==stage.inputSha256||
+      finals.length!==1||canonical(JSON.parse(finals[0].params.item.text))!==canonical(receipt!.result))fail();
+   const page=receipt!.proof.originals[primaryReviewPageFile];
+   if(page&&hash(await get(stage.directory,primaryReviewPageFile))!==page.sha256)fail();
+ }
+ const last=returned.at(-1)!.returned!.proof.originals;
+ for(const name of ['binding.json','reconciled-tools.json','thread.json','native-project.json','inputs.json','launch.json','executable.json']){
+   if(hash(await get(initial,name))!==last[name]?.sha256)fail();
+ }
+ // After the last sealed reply only a usage observation is expected.
+ const wire=frames(original.input),tail=wire.slice(wire.findLastIndex(row=>row.method==='turn/start')+1);
+ if(tail.length!==1||tail[0].method!=='account/rateLimits/read'||
+    primaryEvents.filter(e=>!e.method&&e.id===tail[0].id&&e.result?.ordinaryUsageAllowed===true).length!==1)fail();
+ const record=peer.returned!,native=record.proof.native,sessionId=native.sessionId;
+ const sent=frames(other.input),received=frames(other.output),prompts=sent.filter(r=>r.method==='session/prompt');
+ const workspace=join(host.directory,'round-'+host.round+'-impact-project-worktree');
+ const currentPeer=async()=>{
+   if(await gitReadOnly(workspace,['rev-parse','HEAD'])!==host.request.candidate.H||
+      await gitReadOnly(workspace,['status','--porcelain','--untracked-files=all']))fail();
+ };
+ await currentPeer();
+ if(prompts.length!==1||!agyClosedSession(sent,received,sessionId))fail();
+ const captured:Record<string,Buffer>={};
+ for(const name of Object.keys(record.proof.originals)){
+    const b=await get(impact,name),ref=record.proof.originals[name];
+    if(!ref||hash(b.subarray(0,ref.bytes))!==ref.sha256)fail();
+    captured[name]=b;
+ }
+ captured['exit.json']=await get(impact,'exit.json');
+ verifyFormalAgyPeer(host.request,peer.stage,native,captured,record.result.finalText,true);
+ const launch=await json(impact,'launch.json');
+ const location=join(host.directory,'peer-history-'+randomUUID());
+ await newStage(location);
+ const reader=new LiveProcess(location,launch.command,launch.args,workspace,process.env,undefined,launch.executableSelection,'acp');
+ try{
+   await reader.request('initialize',sent[0].params,30000);
+   await reader.request('session/load',{sessionId,cwd:workspace,mcpServers:[]},60000);
+   await reader.request('session/close',{sessionId},30000);
+ }finally{await reader.close();}
+ await checkCapture(location);
+ const replay=await read(location),events=frames(replay.output),methods=frames(replay.input);
+ const updates=events.filter(e=>e.method==='session/update');
+ const chunks=(kind:string)=>updates.filter(u=>u.params.update.sessionUpdate===kind).map(u=>u.params.update.content?.text).join('');
+ if(!ownedProcessGroupEnded((await json(location,'process.json')).pid)||
+    canonical(methods.map(r=>r.method))!==canonical(['initialize','session/load','session/close'])||
+    !agyClosedSession(methods,events,sessionId)||updates.some(u=>u.params.sessionId!==sessionId)||
+    chunks('user_message_chunk')!==prompts[0].params.prompt[0].text||chunks('agent_message_chunk')!==record.result.finalText)
+    throw new Error('formal_resume_peer_history_changed');
+ await currentPeer();
+ const summary={head:host.request.candidate.H,operation:host.operation,ended,location,historySha256:hash(replay.output),
+   next:next.stage.key,inputSha256:next.stage.inputSha256,sessionId,primarySession:binding.sessionId};
+ return {initial,impact,sessionId,summary,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer};
+}

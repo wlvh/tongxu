@@ -3,7 +3,7 @@ import {selectedProviderOptions} from './ai-settings.js';
 import {assertRepairNotRevoked,readRejectedFormalReview,readRepairSession,type BoundedCodexSession} from './repair-native.js';
 import type {ExtraCliSession} from './additional-cli.js';
 import {checkCapture} from './live-process.js';
-import {mkdir,writeFile} from 'node:fs/promises';
+import {mkdir,readdir,writeFile} from 'node:fs/promises';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -40,7 +40,8 @@ export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:
  * atomic write passes the same authority/claim/source/stop consumers. */
 export class QueueFormalRoundHost implements FormalRoundHost{
  readonly directory:string;readonly round:number;readonly material:FormalRoundHost['material'];readonly config:FormalRoundHost['config'];readonly systems:FormalRoundHost['systems'];readonly aiSelections:Row;
- readonly dual:{gpt?:BoundedCodexSession;kimi?:ExtraCliSession;codexPeer?:BoundedCodexSession}={};
+ readonly dual:{gpt?:BoundedCodexSession;kimi?:ExtraCliSession;codexPeer?:BoundedCodexSession;
+   continuation?:import('./formal-review-resume.js').ReviewContinuation}={};
  private dualFixPeerCheck?:()=>void;
  private checkCombination?:(()=>void)&{workTest?:FormalWorkTest};
  private observations:OwnerObservation[]=[];private active?:FormalStage;private fact:OwnedFormalFact|null=null;private gate?:RepairTools;private plan?:RepairPlan;private readCalls=0;private readBytes=0;private tests=0;private projectPromise?:Promise<RepairTools>;
@@ -52,7 +53,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  ownsDual(){return !!(this.dual.gpt||this.dual.kimi||this.dual.codexPeer);}
  async closeDual(){
   const {gpt,kimi,codexPeer}=this.dual;
-  delete this.dual.gpt;delete this.dual.kimi;delete this.dual.codexPeer;
+  delete this.dual.gpt;delete this.dual.kimi;delete this.dual.codexPeer;delete this.dual.continuation;
   const closed=await Promise.allSettled([gpt?.close(),kimi?.close(),codexPeer?.close()]);
   for(const result of closed)if(result.status==='rejected')throw result.reason;
  }
@@ -122,6 +123,19 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   }
   const workspace=await this.verifyEndedReviewWorkspace();
   return {stages,ended,workspace};
+ }
+ // A sent turn must already have a returned report. A registered but
+ // unsent material page has an exact next input and no ambiguous effect.
+ async endedReviewBeforePage(){
+   if(this.ownsDual()||!this.request.nativePrimaryWorkspace||!this.request.nativePeerWorkspace||!formalPeerIsAgy(this.request))
+     return null;
+   const state=this.records().state(this.operation);
+   if(!state.canResumeReviewPage)return null;
+   await this.refreshReviewInput(this.roundStages(state).at(-1)!.stage,true);
+   const original=await this.observeEndedDual();
+   if(original.ended.length!==2||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
+   await (this.projectPlanPromise=this.prepareProjectPlan(true));
+   return original;
  }
  async closeEndedInitialReview(){
   const state=this.records().state(this.operation);
@@ -198,6 +212,40 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const failure=readings.find(result=>result.status==='rejected');
   if(failure?.status==='rejected')throw failure.reason;
  }
+ // A failed GET before an additional read has no send intent. Wait with
+ // the native sessions open. No previous observation can authorize a send.
+ async refreshReviewInput(stage:FormalStage,closed=false){
+   return this.waitForReviewSource(stage.key,stage,[],closed);
+ }
+ private async waitForReviewSource(key:string,stage?:FormalStage,additional:string[]=[],closed=false){
+   if(!this.request.workflowReview||stage?.role==='fix'||key.endsWith('-initial')||(!closed&&!this.ownsDual())||
+      !this.request.nativePrimaryWorkspace||!this.roundStages(this.records().state(this.operation)).some(s=>s.returned))
+     return this.refresh(stage,additional);
+   const deadline=Date.now()+this.config.timeoutMs;
+   let waiting=false;
+   for(;;){
+     try{
+       await this.refresh(stage,additional);
+       if(waiting&&stage&&!closed)this.activate(stage);
+       return;
+     }catch(error){
+       if(!(error instanceof Error)||Date.now()>=deadline)throw error;
+       const records=this.records(),state=records.state(this.operation),source=records.currentSource(this.request.item);
+       const network=['formal_live_source_incomplete','github_connection_unavailable','github_read_cancelled',
+         'source_tick_controller_active','publication_http_timeout'].includes(error.message);
+       const pendingSource=source.observationPending&&['formal_candidate_no_longer_current',
+         'authority_current_candidate_or_scope_mismatch'].includes(error.message);
+       if(!network&&!pendingSource||state.stopped||state.terminal||!source.current&&!source.observationPending)
+         throw error;
+       this.accepting();
+       const pending=this.roundStages(state).find(s=>s.stage.key===key);
+       if(stage&&!pending||pending?.dispatched||pending?.returned)throw error;
+       if(!waiting&&!closed)this.progress('waiting_for_source',{reason:error.message,stage:key,noNewInput:true});
+       waiting=true;
+       await new Promise(resolve=>setTimeout(resolve,Math.min(1000,Math.max(1,deadline-Date.now()))));
+     }
+   }
+ }
  async refresh(stage?:FormalStage,additional:string[]=[]){
   this.accepting();if(this.records().state(this.operation).stopped)throw new Error('formal_stopped');await this.live();this.records().check(this.operation);if(hash(await regular(this.request.configRef.path))!==this.request.configRef.sha256||canonical(JSON.parse((await regular(this.request.configRef.path)).toString()))!==canonical(this.config))throw new Error('formal_original_executor_config_changed');
   const billing=this.config.billing,age=Date.now()-Date.parse(billing?.observedAt);if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(age)||age < -60000||age>86400000||hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('formal_billing_boundary_unavailable');
@@ -245,7 +293,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    return stage;
   }
   const authorization=this.request.authorization[phase==='candidate'?'test':phase==='analysis'?'receive':'implement'];
-  await this.refresh(undefined,[authorization]);const action=this.action(phase,phase==='candidate',testPlanSha256),intent=this.intent(phase);const actorRole=action.projectFiles?'implementer':'background';this.q.authority().reserveAction(intent,action,actorRole,authorization,this.observations);
+  if(phase==='analysis')await this.waitForReviewSource(key,undefined,[authorization]);
+  else await this.refresh(undefined,[authorization]);
+  const action=this.action(phase,phase==='candidate',testPlanSha256),intent=this.intent(phase);const actorRole=action.projectFiles?'implementer':'background';this.q.authority().reserveAction(intent,action,actorRole,authorization,this.observations);
   const resources:ResourceRequest[]=this.request.budgets.filter(b=>b.phase===phase).map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:action.repository,operation:this.operation,authorityIntent:intent,role:actorRole,actionSha256:hash(canonical(action))}));
   const stage:FormalStage={key,role,candidate:this.request.candidate,inputSha256:hash(input),systemSha256:hash(system),materialSha256:this.material.sha256,actorRole,directory:join(this.directory,key.replace('/','-')),authorityIntent:intent,budgetIntent:intent,action,authorization,resources};
   this.records().prepareStage(this.operation,stage);
@@ -487,14 +537,15 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  factGate(){return this.projectPromise??=this.prepareProject();}
  private projectPlan(){return this.projectPlanPromise??=this.prepareProjectPlan();}
- private async prepareProjectPlan(){
+ private async prepareProjectPlan(continuing=false){
   const root=this.projectRoot(),request={...this.request.project,executionRoot:root},path=root+'-request.json';
   if(!await exists(path))await writeFile(path,canonical(request),{flag:'wx',mode:0o600});
   else if((await regular(path)).toString()!==canonical(request))throw new Error('formal_project_request_changed');
   await prepareProjectRepair(this.request.configRef.path,path,root,this.request.workflowReview&&request.formalProjectFileTools?'formal-project-fix':false);
   const plan=JSON.parse((await regular(join(root,'plan.json'))).toString()) as RepairPlan;
   const grant=JSON.parse((await regular(plan.grant)).toString()) as Grant,operation=join(root,'operation');
-  await privateDirectory(operation,true);
+  await privateDirectory(operation,!continuing);
+  if(continuing&&(await readdir(operation)).length)throw new Error('formal_resume_original_changed');
   this.plan=plan;
   const current=await tree(plan.workspace,true,request.nativeWorkingTree===true);
   if(treeHash(current)!==grant.treeSha256||await git(plan.workspace,['rev-parse','HEAD'])!==grant.H)
