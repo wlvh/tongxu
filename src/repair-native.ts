@@ -239,6 +239,7 @@ export class BoundedCodexSession {
   private activeTurn: string | null = null;
   private pendingTurn: Promise<any> | null = null;
   private pendingCommandApproval: any;
+  private checkedApiGeneration:string|null=null;
   private nativeCommandMayBeApproved=false;
   private contract: any[] = [];
   private requestId = 0;
@@ -524,6 +525,7 @@ export class BoundedCodexSession {
       if(apiAccount){
         if(canonical(codexApiAccount(account,config.config,generation))!==canonical(apiAccount))
           throw new Error('project_work_billing_route_unverified');
+        this.checkedApiGeneration=generation;
       }else if(account.account?.type!=='chatgpt')throw new Error('included_subscription_not_confirmed');
       if (!o.nativeProject) {
         checkConfig(config.config, !!o.gate);
@@ -667,7 +669,7 @@ export class BoundedCodexSession {
     await this.o.beforeTurn?.();
     assertRepairNotRevoked(this.o.operation);
     this.o.beforeSendSync?.();
-    if(this.o.nativeProject?.apiAccount&&this.o.nativeProject.apiAccount.accountSha256!==codexAccountGeneration())
+    if(this.o.nativeProject?.apiAccount&&(!this.checkedApiGeneration||this.checkedApiGeneration!==codexAccountGeneration()))
       throw new Error('project_work_billing_route_changed');
     assertExternalExecutable(this.selectedExecutable);
     // Keep the intent before dispatch. A different process can revoke even

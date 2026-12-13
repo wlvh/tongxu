@@ -74,11 +74,15 @@ export function codexApiAccount(account:any,config:any,generation:string|null):C
   const selected=config?.model_providers?.[route?.provider??'openai'];
   if(!route||!generation||generation!==codexAccountGeneration()||
      !['file',undefined,null].includes(config?.cli_auth_credentials_store)||
-     selected?.env_key&&!['OPENAI_API_KEY','CODEX_API_KEY'].includes(selected.env_key)||
+     selected?.env_key!=null&&(!['OPENAI_API_KEY','CODEX_API_KEY'].includes(selected.env_key)||!process.env[selected.env_key])||
      selected?.experimental_bearer_token||Object.keys({...selected?.http_headers,...selected?.env_http_headers})
        .some(name=>/^(authorization|x-api-key|openai-api-key|openai-organization|openai-project)$/i.test(name)))
     throw new Error('project_work_billing_route_unverified');
-  return {...route,accountSha256:generation};
+  // Both credentials can be present throughout a provider selection change.
+  // Bind the actual selector as well as the observed credential generation.
+  // Older unqualified proofs remain readable but cannot authorize a new input.
+  const accountSha256=hash(JSON.stringify(['codex-api-account-v2',selected?.env_key??null,generation]));
+  return {...route,accountSha256};
 }
 // Historical checks only use the sealed route. The CLI does not echo
 // OPENAI_BASE_URL in config/read, so retain its origin and complete URL hash.

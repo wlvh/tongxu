@@ -14,7 +14,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','timeout-declined','permission','api','changed-api','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','timeout-declined','permission','api','changed-api','changed-selection','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t);
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -24,9 +24,9 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    workspaceRequest:{...f.request,executionRoot:root,allowedPaths:[],projectFiles:true,nativeWorkingTree:true,
      authorization:{...f.request.authorization,maxRepairRounds:1}}};
  const timeout=scenario.startsWith('timeout'),moved=scenario.endsWith('-mv');
- const api=['api','changed-api','default-api','changed-account','no-fee'].includes(scenario),implicit=scenario==='default-api';
- const correction=['correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api','default-api','changed-account','no-fee'].includes(scenario);
- const endpoint=join(f.root,'account-endpoint');
+ const api=['api','changed-api','changed-selection','default-api','changed-account','no-fee'].includes(scenario),implicit=scenario==='default-api';
+ const correction=['correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api','changed-selection','default-api','changed-account','no-fee'].includes(scenario);
+ const endpoint=join(f.root,'account-endpoint'),selector=join(f.root,'selected-credential');
  let script=await readFile(f.config.codexExecutable,'utf8');
  if(api){
    const oldHome=process.env.CODEX_HOME,oldBase=process.env.OPENAI_BASE_URL;
@@ -38,6 +38,14 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    await writeFile(join(f.root,'auth.json'),'synthetic account A');
    if(implicit)process.env.OPENAI_BASE_URL='https://example.test/custom/private';
    await writeFile(endpoint,'https://api.example.test/v1');
+   if(scenario==='changed-selection'){
+     for(const k of ['OPENAI_API_KEY','CODEX_API_KEY']){
+       const prior=process.env[k];process.env[k]='fixture-'+randomUUID();
+       t.after(()=>{if(prior===undefined)delete process.env[k];else process.env[k]=prior;});
+     }
+     await writeFile(selector,'OPENAI_API_KEY');
+     script=script.replace("model_provider:'openai'", "model_providers:{openai:{env_key:fs.readFileSync("+JSON.stringify(selector)+",'utf8')}},model_provider:'openai'");
+   }
    script=script.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}")
      .replace("model_provider:'openai'",implicit?"model_provider:null":"model_provider:'openai',openai_base_url:fs.readFileSync("+JSON.stringify(endpoint)+",'utf8')");
  }
@@ -117,7 +125,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  const {plan,operation}=await prepareIssueImplementation(f.configPath,request,root);
  const sha=hash(await readFile(plan));
  let launches=0;
- const gate={async refresh(){},check(effect?:()=>void){effect?.();},unsent(){},beforeFirstInput(){},dispatch(){launches++;},correctionBootstrapEnded(){if(scenario!=='changed-api'&&scenario!=='changed-account')assert.fail();}};
+ const gate={async refresh(){},check(effect?:()=>void){effect?.();},unsent(){},beforeFirstInput(){},dispatch(){launches++;},correctionBootstrapEnded(){if(scenario!=='changed-api'&&scenario!=='changed-account'&&scenario!=='changed-selection')assert.fail();}};
  const state:any={phase:'returned',requestSha256:hash(canonical(request)),plan:{operationRoot:operation,request,path:plan,sha256:sha,workspace:join(root,'workspace')}};
  const decisions:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>[]=[];
  const entry={...gate,nativeCommandSession:(...args:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>)=>{decisions.push(args);}};
@@ -188,8 +196,9 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
      await assert.rejects(runValidationCorrection(failure,request,ref,input,null,entry),/billing_route_changed/);
      assert.equal(launches,1);return;
    }
-   if(scenario==='changed-api'){
-     await writeFile(endpoint,'https://api.example.test/other');
+   if(scenario==='changed-api'||scenario==='changed-selection'){
+     if(scenario==='changed-selection')await writeFile(selector,'CODEX_API_KEY');
+     else await writeFile(endpoint,'https://api.example.test/other');
      await assert.rejects(runValidationCorrection(failure,request,ref,input,null,entry),/billing_route_unverified/);
      assert.equal(launches,1);return;
    }

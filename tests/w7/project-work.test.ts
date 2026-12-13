@@ -308,6 +308,44 @@ for(const fault of ['account','usage','configuration'])test('current metadata re
   fault==='configuration'?/project_work_billing_route_unverified/:/ordinary_usage_unavailable/);
  assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
 });
+test('API fee reuse follows the selected key when both keys and the service stay present',async t=>{
+ const {codexAccountGeneration,codexApiAccount,recordedCodexApiAccount}=await import('../../src/live-codex.js');
+ const f=await repository(t),root=join(f.root,'billing');
+ for(const name of ['CODEX_HOME','OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL']){
+   const old=process.env[name];delete process.env[name];
+   t.after(()=>{if(old===undefined)delete process.env[name];else process.env[name]=old;});
+ }
+ process.env.CODEX_HOME=f.root;
+ process.env.OPENAI_API_KEY='synthetic-first';
+ process.env.CODEX_API_KEY='synthetic-second';
+ const account={account:{type:'apiKey'}},generation=codexAccountGeneration()!;
+ const config=(env_key:string|null)=>({model_provider:'fixture',model_providers:{fixture:{
+   base_url:'https://api.example.test/v1',env_key,requires_openai_auth:true}}});
+ const select=(key:string|null)=>codexApiAccount(account,config(key),generation)!;
+ const a=select('OPENAI_API_KEY'),b=select('CODEX_API_KEY'),automatic=select(null);
+ assert.equal(a.endpointSha256,b.endpointSha256);
+ assert.equal(new Set([a,b,automatic].map(x=>x.accountSha256)).size,3);
+ assert.ok(!canonical([a,b]).includes('synthetic-'));
+ const previous={...a,accountSha256:generation};
+ assert.deepEqual(recordedCodexApiAccount(account,config('OPENAI_API_KEY'),previous),previous);
+ const expiresAt=new Date(Date.now()+3600000).toISOString();
+ const authorization={work:randomUUID(),version:1,issue:1,expiresAt};
+ let store=await ProjectWorkStore.open(root);
+ store.reserveDevelopment(scope,authorization);
+ const grant=store.confirmDevelopment(scope,authorization,{adoption:hash('adopt'),delegation:hash('delegate')});
+ const preview=(value:typeof a)=>store.apiFeePreview(scope,grant,value,expiresAt);
+ store.authorizeApi(scope,grant,preview(a),hash('initial'),true);store.close();
+ store=await ProjectWorkStore.open(root);t.after(()=>store.close());
+ assert.ok(!preview(select('OPENAI_API_KEY')).needsConfirmation);
+ for(const value of [b,automatic]){
+   assert.equal(preview(value).needsConfirmation,true);
+   assert.throws(()=>store.authorizeApi(scope,grant,preview(value),hash('later'),false),/api_confirmation_required/);
+ }
+ store.authorizeApi(scope,grant,preview(b),hash('new-confirmation'),true);
+ assert.ok(!preview(b).needsConfirmation);assert.ok(preview(a).needsConfirmation);
+ delete process.env.CODEX_API_KEY;
+ assert.throws(()=>codexApiAccount(account,config('CODEX_API_KEY'),codexAccountGeneration()),/billing_route_unverified/);
+});
 test('API fees follow the exact project grant, account and full endpoint across reopening',async t=>{
   const f=await repository(t),root=join(f.root,'project'),expiresAt=new Date(Date.now()+86400000).toISOString();
   let store=await ProjectWorkStore.open(root);t.after(()=>store.close());
