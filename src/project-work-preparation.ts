@@ -42,7 +42,7 @@ export async function repositoryFiles(source:FixedRepository){
   const raw=(await fixedGit(source,['ls-tree','-r','-l','-z',source.H])).toString();
   return raw.split('\0').filter(Boolean).map(line=>{const m=/^([0-7]{6}) (blob|commit) ([a-f0-9]{40}) +([0-9-]+)\t(.+)$/.exec(line);if(!m)throw new Error('project_work_source_manifest_invalid');return {path:m[5]!,mode:m[1]!,object:m[3]!,bytes:Number(m[4])};});
 }
-function readable(path:string){return /^[A-Za-z0-9_.\/-]+$/.test(path)&&path.split('/').every(p=>p&&p!=='.'&&p!=='..'&&p!=='.git')&&!/(?:^|\/)(?:\.env(?:\..*)?|credentials|id_rsa|id_ed25519)(?:$|\/)|\.(?:pem|key|p12|pfx)$/i.test(path);}
+function readable(path:string){return projectFilePath(path)&&!/(?:^|\/)(?:\.env(?:\..*)?|credentials|id_rsa|id_ed25519)(?:$|\/)|\.(?:pem|key|p12|pfx)$/i.test(path);}
 type TrackedFile=Awaited<ReturnType<typeof repositoryFiles>>[number];
 const wholeFileLimit=256*1024,sliceLimit=64*1024;
 async function readTrackedBlob(source:FixedRepository,file:TrackedFile){

@@ -11,9 +11,12 @@ import type { Candidate } from './live-codex.js';
 import {parse} from 'acorn';
 
 const exec = promisify(execFile);
+// Both the old and new project trees may contribute every byte and a
+// prefix per line. Keep other Git reads on their original small budgets.
+const gitBuffer=(args:string[],normal:number)=>args[0]==='diff'?projectWorkspaceTreeLimit*5:normal;
 export const safeEnv = { PATH: '/usr/bin:/bin', LANG: 'en_US.UTF-8', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1' };
-export const git = async (cwd: string, args: string[]) => (await exec('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], { env: safeEnv, maxBuffer: 2 * 1024 * 1024 })).stdout.trim();
-export const gitReadOnly = async (cwd:string,args:string[]) => (await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',cwd,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},maxBuffer:8*1024*1024,timeout:15000})).stdout.trim();
+export const git = async (cwd: string, args: string[]) => (await exec('/usr/bin/git', ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-C', cwd, ...args], { env: safeEnv, maxBuffer: gitBuffer(args,2 * 1024 * 1024) })).stdout.trim();
+export const gitReadOnly = async (cwd:string,args:string[]) => (await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',cwd,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},maxBuffer:gitBuffer(args,8*1024*1024),timeout:15000})).stdout.trim();
 export async function prepareNativeProjectCheckout(workspace:string,source:string,H:string,B?:string){
   const commits=B!==undefined&&B!==H?[H,B]:[H];
   for(const commit of commits){
@@ -76,7 +79,9 @@ export async function tree(workspace: string, project = false, gitFiles = false)
         if (error.code !== 'ENOENT') throw error;
         return null;
       });
-      if (!st) continue;
+      // An unstaged file-to-directory replacement leaves the old name
+      // in the index. Its children have their own entries in ls-files.
+      if (!st||st.isDirectory()) continue;
       if (!st.isFile() || await realpath(full) !== full) throw new Error('unsafe_workspace_entry');
       await record(path, full, st);
     }
@@ -87,7 +92,7 @@ export async function tree(workspace: string, project = false, gitFiles = false)
     for (const name of (await readdir(join(workspace, sub))).sort()) {
       if (!sub && name === '.git') continue;
       const path = sub ? sub + '/' + name : name, full = join(workspace, path), st = await lstat(full);
-      if (st.isSymbolicLink() || !/^[A-Za-z0-9_.\/-]+$/.test(path)) throw new Error('unsafe_workspace_entry');
+      if (st.isSymbolicLink() || !(project?projectFilePath(path):/^[A-Za-z0-9_.\/-]+$/.test(path))) throw new Error('unsafe_workspace_entry');
       if (st.isDirectory()) await walk(path);
       else await record(path, full, st);
       if (Object.keys(result).length > (project ? 2048 : 30)) throw new Error('repair_workspace_limit');
@@ -99,18 +104,22 @@ export const treeHash = (t: Tree) => hash(JSON.stringify(t));
 export const missingProjectFile = (path:string) => ({path,unavailable:'not_regular_project_file'});
 export type ProjectFiles = {protectedPaths: string[]};
 export function projectFilePath(path:unknown):path is string {
-  return typeof path==='string'&&path.length<=512&&/^[A-Za-z0-9_.\/-]+$/.test(path)&&
-    path.split('/').every(part=>part&&part!=='.'&&part!=='..'&&!['.git','node_modules'].includes(part.toLowerCase()));
+  return typeof path==='string'&&path.length<=512&&path.split('/').every(part=>
+    part===part.trim()&&part!=='.'&&part!=='..'&&!['.git','node_modules'].includes(part.toLowerCase())&&
+    /^[\p{L}\p{M}\p{N}_. -]+$/u.test(part));
 }
 export function projectPathWritable(scope:ProjectFiles,path:unknown):path is string {
   return projectFilePath(path)&&!scope.protectedPaths.some(protectedPath=>{
-    const a=path.toLowerCase(),b=protectedPath.toLowerCase();
+    const a=path.normalize('NFC').toLowerCase(),b=protectedPath.normalize('NFC').toLowerCase();
     return a===b||a.startsWith(b+'/')||b.startsWith(a+'/');
   });
 }
 export function changedWorkspacePaths(before:Tree,after:Tree,grant:Grant){
   if(!grant.projectFiles)return scopeChanges(before,after,grant.allowedPaths);
-  const changed=[...new Set([...Object.keys(before),...Object.keys(after)])].filter(path=>before[path]?.sha256!==after[path]?.sha256||before[path]?.executable!==after[path]?.executable).sort();
+  // Git records only the owner execute bit. Preserve the full mode in
+  // the workspace evidence without treating group-only chmod as a commit.
+  const changed=[...new Set([...Object.keys(before),...Object.keys(after)])].filter(path=>
+    before[path]?.sha256!==after[path]?.sha256||((before[path]?.executable??0)&0o100)!==((after[path]?.executable??0)&0o100)).sort();
   if(changed.some(path=>!projectPathWritable(grant.projectFiles!,path)))throw new Error('out_of_scope_workspace_change');
   return changed;
 }
@@ -167,8 +176,8 @@ export async function checkRepairIndex(workspace:string,operation:string,allowed
   };
   const H=(await capture(['rev-parse','HEAD'])).toString().trim(),headRaw=await capture(['ls-tree','-r','-z',H]),indexRaw=await capture(['ls-files','--stage','-z']);
   const head=new Map<string,{mode:string;object:string}>(),staged=new Map<string,Array<{mode:string;object:string;stage:number}>>();
-  for(const row of headRaw.toString().split('\0').filter(Boolean)){const x=/^(100644|100755|120000) blob ([a-f0-9]{40})\t([A-Za-z0-9_.\/-]+)$/.exec(row);if(!x)throw new Error('repair_index_file_type_unsupported');head.set(x[3]!,{mode:x[1]!,object:x[2]!});}
-  for(const row of indexRaw.toString().split('\0').filter(Boolean)){const x=/^(100644|100755|120000) ([a-f0-9]{40}) ([0-3])\t([A-Za-z0-9_.\/-]+)$/.exec(row);if(!x)throw new Error('repair_index_file_type_unsupported');const list=staged.get(x[4]!)??[];list.push({mode:x[1]!,object:x[2]!,stage:Number(x[3])});staged.set(x[4]!,list);}
+  for(const row of headRaw.toString().split('\0').filter(Boolean)){const x=/^(100644|100755|120000) blob ([a-f0-9]{40})\t(.+)$/.exec(row);if(!x||!projectFilePath(x[3]))throw new Error('repair_index_file_type_unsupported');head.set(x[3]!,{mode:x[1]!,object:x[2]!});}
+  for(const row of indexRaw.toString().split('\0').filter(Boolean)){const x=/^(100644|100755|120000) ([a-f0-9]{40}) ([0-3])\t(.+)$/.exec(row);if(!x||!projectFilePath(x[4]))throw new Error('repair_index_file_type_unsupported');const list=staged.get(x[4]!)??[];list.push({mode:x[1]!,object:x[2]!,stage:Number(x[3])});staged.set(x[4]!,list);}
   // Only fixed selected_files plans may preserve an opaque, unselected link.
   // Never read its blob/target or materialize it in the selected workspace.
   for(const path of new Set([...head.keys(),...staged.keys()])){
@@ -562,7 +571,7 @@ export async function commitScopedCandidate(workspace:string,operation:string,at
     const staged=await gitReadOnly(workspace,['diff','--cached','--name-only','--no-renames','-z',grant.H,'--']);
     if(staged.split('\0').filter(Boolean).sort().join('\0')!==changed.join('\0'))
       throw new Error('project_changes_missing_from_git_index');
-    const diff=await git(workspace,['diff','--cached','--binary',grant.H,'--',...changed]);
+    const diff=await gitReadOnly(workspace,['diff','--cached','--no-ext-diff','--no-textconv','--binary',grant.H,'--',...changed]);
     if(!diff)throw new Error('project_changes_missing_from_git_index');
     save(join(operation,attempt,'commit-intent-'+round+'.json'),{parent:candidate.H,treeSha256:treeHash(current),changed,diffSha256:hash(diff)});
     await mutateGit(workspace,['-c','user.name='+author,'-c','user.email=runner@localhost','-c','commit.gpgSign=false','commit','-m',message],join(operation,attempt,'git-commit-'+round),effect=>gate.commitStart(effect));

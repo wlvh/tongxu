@@ -14,7 +14,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t);
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -67,6 +67,13 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
        if(scenario==='plain-mv')fs.renameSync('README.md','README.txt');
        else if(scenario.endsWith('-mv'))git('mv','README.md','README.txt');
        if(scenario==='git-rm')git('rm','README.md');
+       if(scenario==='unicode')git('mv','README.md','报表 说明.md');
+       if(scenario==='file-to-dir'){
+         fs.unlinkSync('README.md');fs.mkdirSync('README.md');fs.writeFileSync('README.md/note.txt','Usage');
+       }
+       if(scenario==='group-mode')fs.chmodSync('README.md',0o610);
+       if(scenario==='large-diff')for(let i=0;i<22;i++)
+         fs.writeFileSync('part-'+i+'.md',('sample line '+i+'\\n').repeat(30000));
        if(scenario==='staged-conflict'){git('add','src/normalize.mjs');edit(true);}
      }
      if(scenario==='no-proof')report();else tool('tongxu_run_tests',{});return;}`+marker));
@@ -174,6 +181,11 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    assert.deepEqual(await readdir(join(parent,'tests')),['tool-'+result.projectValidationCallId]);
  }
  assert.equal(await exists(join(parent,corrected?'post-repair':'attempt-1/post-repair-1')),hostTest);
+ if(scenario==='large-diff')assert.ok(Buffer.byteLength(result.diff)>8*1024*1024&&result.diff.includes('part-21.md'));
+ if(scenario==='unicode')assert.equal(await gitReadOnly(state.plan.workspace,['rev-parse',result.H1+':报表 说明.md']),
+   await gitReadOnly(state.plan.workspace,['rev-parse',result.H0+':README.md']));
+ if(scenario==='file-to-dir')assert.equal(await gitReadOnly(state.plan.workspace,['show',result.H1+':README.md/note.txt']),'Usage');
+ if(scenario==='group-mode')assert.deepEqual(result.changed,['src/normalize.mjs']);
  if(moved||scenario==='git-rm'){
    const workspace=state.plan.workspace;
    const files=(await gitReadOnly(workspace,['ls-tree','-r','--name-only',result.H1])).split('\n');

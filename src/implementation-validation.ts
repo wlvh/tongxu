@@ -407,7 +407,7 @@ export function assertFixedWorkspaceSnapshot(workspace:string,H:string,current:T
    for(const path of new Set(git(['ls-files','-z','--cached','--others','--exclude-standard']).split('\0').filter(Boolean))){
      if(!projectFilePath(path))throw new Error('implementation_validation_tree_changed');
      const full=join(workspace,path),s=lstatSync(full,{throwIfNoEntry:false});
-     if(s)verify(path,full,s);
+     if(s&&!s.isDirectory())verify(path,full,s);
    }
  }else{
    const walk=(sub:string)=>{for(const name of readdirSync(join(workspace,sub)).sort()){

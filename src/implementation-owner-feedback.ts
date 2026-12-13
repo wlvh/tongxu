@@ -182,7 +182,7 @@ function sourceTreeSync(definition:DevelopmentTask,nativeGitFiles=false):Tree{
  const walk=(sub:string)=>{for(const name of readdirSync(join(workspace,sub)).sort()){
   if(!sub&&name==='.git')continue;
   const path=sub?sub+'/'+name:name,full=join(workspace,path),s=lstatSync(full);
-  if(s.isSymbolicLink()||!/^[-A-Za-z0-9_.\/]+$/.test(path))throw new Error('owner_feedback_workspace_changed');
+  if(s.isSymbolicLink()||!projectFilePath(path))throw new Error('owner_feedback_workspace_changed');
   if(s.isDirectory())walk(path);
   else record(path,full,s);
  }};
@@ -190,7 +190,7 @@ function sourceTreeSync(definition:DevelopmentTask,nativeGitFiles=false):Tree{
    for(const path of new Set(taskGitReadSync(definition,['ls-files','-z','--cached','--others','--exclude-standard']).split('\0').filter(Boolean))){
      if(!projectFilePath(path))throw new Error('owner_feedback_workspace_changed');
      const full=join(workspace,path),s=lstatSync(full,{throwIfNoEntry:false});
-     if(s)record(path,full,s);
+     if(s&&!s.isDirectory())record(path,full,s);
    }
  }else walk('');
  if(Buffer.byteLength(JSON.stringify(result))>projectWorkspaceTreeLimit)throw new Error('owner_feedback_source_limit');

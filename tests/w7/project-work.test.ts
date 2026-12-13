@@ -11,7 +11,7 @@ import {randomUUID} from 'node:crypto';
 import {tmpdir} from 'node:os';
 import {Worker} from 'node:worker_threads';
 import {once} from 'node:events';
-import {git,gitReadOnly,exists,checkRepairIndex,tree} from '../../src/repair-workspace.js';
+import {git,gitReadOnly,exists,checkRepairIndex,tree,projectFilePath,projectPathWritable} from '../../src/repair-workspace.js';
 import {QueueStore} from '../../src/queue-store.js';
 import {hash} from '../../src/snapshot.js';
 import {canonical} from '../../src/comparison.js';
@@ -1620,4 +1620,13 @@ test('explicit new work on a published old Issue prepares with the currently ado
  assert.deepEqual(prepared.preparation?.workflowPrompt,nextPrompt);
  assert.deepEqual(f.store.get(scope,old.id).preparation?.workflowPrompt,old.preparation.workflowPrompt);
  assert.deepEqual(f.store.issueProposalAssociation(scope,live.number),association);
+});
+
+test('project file names keep Unicode paths within the same protection boundaries',()=>{
+  assert.equal(projectFilePath('资料/报表 说明.md'),true);
+  for(const path of ['../越界','资料/.git/config','资料/.GiT/HEAD','资料//空白','资料/../越界','资料/\u0000','资料/恶意\n脚本','资料/node_modules/a.js','资料/末尾空格 '])
+    assert.equal(projectFilePath(path),false,path);
+  const scope={protectedPaths:['文档/Résumé']};
+  assert.equal(projectPathWritable(scope,'文档/Re\u0301sume\u0301/test.js'),false);
+  assert.equal(projectPathWritable(scope,'文档/说明.md'),true);
 });
