@@ -1170,21 +1170,25 @@ export class FormalReviews{
       roundStages.length===2&&initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
       peer?.stage.key===roundPrefix+'impact-initial'&&!peer.dispatched&&!peer.returned&&
       !lstatSync(peer.stage.directory,{throwIfNoEntry:false})&&stages.every(s=>!s.dispatched||!!s.returned);
+    const priorReviewer=roundStages.slice(0,-1).findLast(s=>s.stage.role==='reviewer');
+    const closedBeforeReport=last?.phase==='waiting'&&['fresh_provider_owner_observation_required',
+      'fresh_exact_owner_source_required','executor_wait_timeout'].includes(last.detail?.reason);
+    const endedSegment=(name:string)=>!!initial&&!!priorReviewer&&!!lstatSync(join(reviewSegmentPath(
+      initial.stage.directory,reviewSegment(priorReviewer,roundStages)),name),{throwIfNoEntry:false})?.isFile();
     const canResumeExchange=holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
       !f.request.budgets.length&&f.request.nativePrimaryLocalEvidence==='batched'&&
-      last?.phase==='waiting'&&last.detail?.reason==='executor_output_limit'&&
+      (last?.phase==='waiting'&&last.detail?.reason==='executor_output_limit'||closedBeforeReport)&&
       initial?.stage.key===roundPrefix+'correctness-initial'&&peer?.stage.key===roundPrefix+'impact-initial'&&
       lastPage?.stage.key===roundPrefix+'correctness-exchange'&&lastPage.dispatched&&!lastPage.returned&&
       roundStages.slice(0,-1).every(s=>s.dispatched&&!!s.returned&&['reviewer','verifier_impact'].includes(s.stage.role))&&
       roundStages.slice(2,-1).every(s=>/^round-\d+\/(correctness|impact)-material-[1-9]\d*$/.test(s.stage.key))&&
       !f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===lastPage.stage.key)&&
-      !!lstatSync(join(initial.stage.directory+'-continued-continued','capture-failure.json'),{throwIfNoEntry:false})?.isFile();
-    // Only the owner observation expired. A new current observation, the
+      (last.detail?.reason==='executor_output_limit'?endedSegment('capture-failure.json'):endedSegment('native-boundary-failure.json'));
+    // A waiting deadline is not proof of interruption. A current observation, the
     // original candidate, both histories and the interrupted commands must
     // still be checked before the one permitted follow-up is registered.
     const verification=lastPage&&factStage(lastPage.stage.key);
-    const priorReviewer=roundStages.slice(0,-1).findLast(s=>s.stage.role==='reviewer');
     const followsVerification=()=>{
       if(!verification)return false;
       const {round,part}=verification;
@@ -1197,30 +1201,31 @@ export class FormalReviews{
     const canResumeVerification=holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
       !f.request.budgets.length&&f.request.nativePrimaryLocalEvidence==='batched'&&
-      last?.phase==='waiting'&&['fresh_provider_owner_observation_required','fresh_exact_owner_source_required'].includes(last.detail?.reason)&&
+      closedBeforeReport&&
       initial?.stage.key===roundPrefix+'correctness-initial'&&peer?.stage.key===roundPrefix+'impact-initial'&&
       !!verification&&lastPage!.stage.role==='reviewer'&&lastPage!.dispatched&&!lastPage!.returned&&
       !!priorReviewer&&followsVerification()&&
       roundStages.slice(0,-1).every(s=>s.dispatched&&!!s.returned&&['reviewer','verifier_impact'].includes(s.stage.role))&&
       !f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===lastPage!.stage.key)&&
-      !!lstatSync(join(reviewSegmentPath(initial.stage.directory,reviewSegment(priorReviewer,roundStages)),
-        'native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile();
+      endedSegment('native-boundary-failure.json');
     // No first judgment exists. A verified interruption can be completed
     // once in the original thread, before the other seat is ever sent.
     const canResumeInitial=canCheckInterruptedReview&&primaryOnly&&!stopped&&!canCheckRefusedReview&&
       !!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&!!f.request.material.reviewPages&&
       !f.request.budgets.length&&f.request.nativePrimaryLocalEvidence==='batched'&&
-      last?.phase==='waiting'&&['fresh_provider_owner_observation_required','fresh_exact_owner_source_required'].includes(last.detail?.reason)&&
+      closedBeforeReport&&
       !f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===initial.stage.key)&&
       !!lstatSync(join(initial.stage.directory,'native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile();
     const canResumeReviewPage=canResumeInitial||canResumeVerification||canResumeExchange||holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
       last?.phase==='waiting'&&!!lastPage&&!lastPage.returned&&(
         !lastPage.dispatched&&last.detail?.reason==='formal_live_source_incomplete'||
-        lastPage.dispatched&&last.detail?.reason==='formal_controller_closing'&&
+        lastPage.dispatched&&(closedBeforeReport||last.detail?.reason==='formal_controller_closing')&&
         !f.request.budgets.length&&f.request.nativePrimaryLocalEvidence==='batched'&&
         !f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===lastPage.stage.key)&&
-        !!lstatSync(join(initial!.stage.directory+'-continued','native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile())&&
+        (last.detail?.reason==='formal_controller_closing'?
+          !!initial&&!!lstatSync(join(initial.stage.directory+'-continued','native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile():
+          endedSegment('native-boundary-failure.json')))&&
       initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
       peer?.stage.key===roundPrefix+'impact-initial'&&!!peer.returned&&roundStages.length>=3&&
       roundStages.slice(0,-1).every(s=>s.dispatched&&!!s.returned)&&

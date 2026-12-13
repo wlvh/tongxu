@@ -190,11 +190,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom,bytes?.length??0)};
     const followup=interrupted&&continuation.first?canonical({
       phase:'continue-interrupted-initial',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
-      instructions:'The previous initial review was interrupted when the current authorization observation expired. Authorization and the exact candidate have been rechecked. Continue your independent initial review from the evidence and commands already in this thread. Preserve prior observations. Do not repeat completed experiments. Identify any incomplete test separately. Return your complete initial report under the original scope. You may still request missing material.',
+      instructions:'The previous initial review was interrupted before a complete report. Authorization and the exact candidate have been rechecked. Continue your independent initial review from the evidence and commands already in this thread. Preserve prior observations. Do not repeat completed experiments. Identify any incomplete test separately. Return your complete initial report under the original scope. You may still request missing material.',
       material:{candidate:source,sha256:material.sha256},responseShape:schema
     }):interrupted&&continuation.verification?canonical({
       phase:'continue-interrupted-verification',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
-      instructions:'The authorization observation expired during your previous verification. The host has checked it again. Continue the same verification in this thread. Use the original entire batch, other-seat input if any, and investigation. Return a complete assessment of every original ID, without repeating completed commands.',
+      instructions:'The previous verification was interrupted. The host has rechecked authority and the candidate. Continue the same verification in this thread. Use the original entire batch, other-seat input if any, and investigation. Return a complete assessment of every original ID, without repeating completed commands.',
       batchSha256:JSON.parse(logicalInput).batch.sha256,material:{candidate:source,sha256:material.sha256},responseShape:schema
     }):interrupted&&continuation.exchange?canonical({
       phase:'continue-interrupted-exchange',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,

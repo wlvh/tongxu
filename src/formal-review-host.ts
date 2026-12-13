@@ -127,7 +127,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
       throw new Error('formal_native_peer_process_group_active_or_unknown');
     const stdin=await regular(join(directory,'stdin.ndjson'),24*1024*1024),stdout=await regular(join(directory,'stdout.ndjson'),reviewOutputBytes);
     const pendingInOriginal=lane==='reviewer'&&(first||!!original.returned?.proof.followupSha256||
-      !!onlyInterruptedPage&&/\/fact-/.test(onlyInterruptedPage)&&
+      !!onlyInterruptedPage&&onlyInterruptedPage!=='verified-repair'&&
+      ['fresh_provider_owner_observation_required','fresh_exact_owner_source_required','executor_wait_timeout'].includes(state.detail?.reason)&&
       !stages.some(s=>s.stage.role===lane&&s.returned?.proof.originals['source-continuation.json']));
     if(stdin.toString().split('\n').filter(line=>line&&JSON.parse(line).method===method).length!==returned.length+Number(pendingInOriginal))throw new Error('formal_dual_replacement_dispatch_unresolved');
     for(const stage of returned){
@@ -175,7 +176,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
      return {...original,repair:null,first:capture};
    }
    await (this.projectPlanPromise=this.prepareProjectPlan(true));
-   return {...original,repair:null};
+   return {...original,repair:null,deadlineOrAuthority:['fresh_provider_owner_observation_required',
+     'fresh_exact_owner_source_required','executor_wait_timeout'].includes(state.detail?.reason)};
  }
  async closeEndedInitialReview(){
   const state=this.records().state(this.operation);

@@ -950,7 +950,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
  if(truncated){
    if(!link||status.status!=='failed'||status.failure!==stop.reason||(await value('capture-failure.json')).reason!==stop.reason)fail();
  }else{
-   if(!['fresh_provider_owner_observation_required','fresh_exact_owner_source_required'].includes(stop.reason))fail();
+   if(!['fresh_provider_owner_observation_required','fresh_exact_owner_source_required','executor_wait_timeout'].includes(stop.reason))fail();
    await checkCapture(directory);
  }
  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(await read(name))!==status.files?.[name])fail();

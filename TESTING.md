@@ -303,3 +303,5 @@ V4准备沿`tests/w5/implementation-native-profile.test.ts`核手写raw JSON正�
 `cold-mixed-test-recovery` 在实际登记测试的依赖挂载目录就绪时模拟中断。继续前核实原操作者退出、原修复报告和工作树、全部测试输入和 Git 准备退出记录，确认没有运行时请求。测试校验活动控制器、已有运行时或挂载目录出现内容时不再启动。原工作区的唯一写入交接不变，登记验证只运行一次，没有新增模型输入。另由 `readonly project inputs` 核对真实 Docker 中只读依赖、空目录回读及内容与符号链接拒绝。
 
 首席尚未交回初审时，`cold-initial` 在命令开始后模拟授权证明失效。先从原生程序独立读回已结束的命令，恢复原线程前后分别核对同一输入、同一回合、所有命令和终态，才能发送一次接续。第二席首次派发仍在独立初审完整返回后。`cold-initial-active`、`cold-initial-other`、`cold-initial-stopped` 分别保留命令未结束、原输入不同或用户已停的对照，均不得有新输入。
+
+`cold-initial-deadline` 在原首审接续后让补读超时。控制程序重开后要保留两席原报告并完成当前补读和交换。`cold-initial-deadline-changed` 改变原生回合的终态，必须保持未结且不再发送。期限届满本身不能证明原回合已中断。

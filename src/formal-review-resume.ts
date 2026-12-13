@@ -49,7 +49,8 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const priorPrimary=active.findLast(row=>row.stage.role==='reviewer')!;
  const priorPeer=active.findLast(row=>row.stage.role==='verifier_impact')!;
  const firstResumed=!!primary.returned?.proof.followupSha256;
- const lastPrimary=verification||exchange||repair||firstResumed?reviewSegment(priorPrimary,active):Number(next.dispatched);
+ const checkedInterruption=!repair&&next.dispatched&&'deadlineOrAuthority' in prior&&prior.deadlineOrAuthority;
+ const lastPrimary=checkedInterruption||exchange||repair||firstResumed?reviewSegment(priorPrimary,active):Number(next.dispatched);
  const lastPeer=reviewSegment(priorPeer,active);
  const primarySource=reviewSegmentPath(primary.stage.directory,lastPrimary);
  const peerDestination=reviewSegmentPath(peer.stage.directory,lastPeer+(repair?0:1));
@@ -68,7 +69,7 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const sealedInitial=!!repair&&lastPrimary===0;
  const binding=await json(initial,'binding.json'),boundary=sealedInitial?null:await json(initial,'native-boundary-failure.json');
  const returned=active.filter(s=>s.stage.role==='reviewer'&&!s.returned!.proof.originals['source-continuation.json']);
- const firstInterrupted=firstResumed||verification&&lastPrimary===0;
+ const firstInterrupted=firstResumed||checkedInterruption&&lastPrimary===0;
  if(binding.run!==host.directory||binding.workspace!==prior.workspace!.workspace||
     binding.inputManifestSha256!==host.material.sha256||!binding.formalMaterialPaging||
     !sealedInitial&&((!firstInterrupted&&boundary.reason!=='formal_live_source_incomplete')||boundary.stage!=='turn_rejected'||
@@ -107,9 +108,9 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  };
  await currentPeer();
  const expectedInputs:string[]=[],expectedReplies:string[]=[];
- if(exchange||verification||repair){
+ if(exchange||checkedInterruption||repair){
    const closed=repair?await closedFormalReviewThread(primarySource,'resume'):interrupted;
-   if(!closed||!repair&&exchange!==!!closed.previousMessages.at(-1)?.interruptedAnswer)fail();
+   if(!closed||!repair&&(exchange&&!checkedInterruption)!==!!closed.previousMessages.at(-1)?.interruptedAnswer)fail();
    const earlier=active.filter(row=>row.stage.role==='reviewer');
    const messages=closed!.previousMessages.filter(m=>m.final!==null);
    if(messages.length!==earlier.length)fail();
