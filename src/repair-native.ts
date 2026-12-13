@@ -1,3 +1,4 @@
+import {implementationFileBytes,implementationOutputBytes} from './implementation-capture.js';
 import {reviewProgress} from './formal-review-wait.js';
 import {readingReviewHistory,reviewGroupEnded} from './review-process-history.js';
 import {formalMaterialPageTurns} from './formal-review-contract.js';
@@ -114,7 +115,7 @@ export async function readCodexCyberRefusal(directory:string,expected:{operation
   await checkCapture(directory);
   const json=async(name:string)=>JSON.parse((await regular(join(directory,name),nativeCaptureFileLimit)).toString());
   const record=await json('native-cyber-refusal.json'),binding=await json('binding.json'),provider=await json('thread.json');
-  const wire=(await regular(join(directory,'stdout.ndjson'),nativeCaptureFileLimit)).toString().trim().split('\n').map(line=>JSON.parse(line));
+  const wire=(await regular(join(directory,'stdout.ndjson'),implementationOutputBytes)).toString().trim().split('\n').map(line=>JSON.parse(line));
   const sent=(await regular(join(directory,'stdin.ndjson'),nativeCaptureFileLimit)).toString().trim().split('\n').map(line=>JSON.parse(line));
   const threadRequests=sent.filter(frame=>frame.method==='thread/start'||frame.method==='thread/resume');
   const threadResponses=wire.filter(frame=>!frame.method&&frame.id===threadRequests[0]?.id);
@@ -499,6 +500,7 @@ export class BoundedCodexSession {
       this.pendingCommandApproval=request;
       return true;
     }:undefined);
+    if(o.nativeProject&&o.role==='implementer')this.rpc.useImplementationOutput();
     try {
       await this.request('initialize', { clientInfo: { name: o.readonlyMessage?'tongxu-owned-readonly-message':o.role === 'secretary' ? (o.secretaryContacts||o.secretaryQueueActions)?'tongxu-task-secretary':'tongxu-readonly-secretary' : 'tongxu-controlled-repair', version: '0.1.0' }, capabilities: { experimentalApi: true } });
       const notification = { method: 'initialized', params: {} }; this.contract.push(notification); save(join(o.directory, 'expected-requests.json'), this.contract); this.rpc.send(notification);
@@ -873,7 +875,7 @@ async function interruptedImplementationThread(source:InterruptedImplementationC
        !/^native-timeout-read-[0-9a-f-]{36}$/.test(history.slice(operation.length+1))))
     throw new Error('native_resume_requires_exact_owned_source');
   const read=async(root:string,name:string)=>{
-    const path=join(root,name),bytes=await regular(path,nativeCaptureFileLimit);
+    const path=join(root,name),bytes=await regular(path,implementationFileBytes(path,nativeCaptureFileLimit));
     if(hash(bytes)!==files?.[path])throw new Error('native_resume_original_scope_changed');
     return bytes.toString();
   };

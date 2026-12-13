@@ -1,3 +1,4 @@
+import {implementationFileBytes,implementationOutputBytes} from './implementation-capture.js';
 import {readdir,lstat} from 'node:fs/promises';
 import {readFileSync,lstatSync,realpathSync,readdirSync} from 'node:fs';
 import {createHash} from 'node:crypto';
@@ -22,7 +23,7 @@ type Row=Record<string,any>;
 export type EvidenceCheck={checkId:string;generation:number;controllerReturned:boolean;retained?:Row;supplementRecovery?:true};
 export type EndedHostFailureProof={record:Row;observation:Row;proofSha256:string;plan:Row;initial:Tree;current:Tree;lease:Lease;testClients:number[]};
 type TestResult={callId:string;passed:boolean;exitCode:number;toolsRequested:number};
-const issued=new WeakMap<object,string>(),json=async(path:string)=>JSON.parse((await regular(path,32*1024*1024)).toString());
+const issued=new WeakMap<object,string>(),json=async(path:string)=>JSON.parse((await regular(path,implementationFileBytes(path,32*1024*1024))).toString());
 const immutable=<T>(value:T):T=>{if(value&&typeof value==='object'&&!Object.isFrozen(value)){for(const v of Object.values(value))immutable(v);Object.freeze(value);}return value;};
 const fail=(reason:string):never=>{throw new Error('implementation_readonly_'+reason);};
 const rejectedReadReason='read_path_outside_material';
@@ -44,7 +45,7 @@ async function checkRejectedCapture(native:string,reason:string){
  if(!exactKeys(failure,['reason'])||failure.reason!==reason||!exactKeys(status,['status','failure','files'])||
     status.status!=='failed'||status.failure!==reason||!exactKeys(status.files,['stdin.ndjson','stdout.ndjson','stderr.txt']))fail('capture_mismatch');
  for(const file of Object.keys(status.files))
-  if(hash(await regular(join(native,file),16*1024*1024))!==status.files[file])fail('capture_mismatch');
+  if(hash(await regular(join(native,file),implementationFileBytes(file,16*1024*1024)))!==status.files[file])fail('capture_mismatch');
 }
 export function checkRejectedProjectReads(server:Row[],sent:Row[],items:Map<string,{start?:Row;end?:Row}>,initial:Tree,binding:Row){
  const replies=sent.filter(frame=>!frame.method);
@@ -95,7 +96,7 @@ function trailingPartialFinal(received:Row[],binding:Row){
  }
  return {index,evidence:{itemId:item.id,deltaCount:deltas.length}};
 }
-async function digests(directory:string){const files:Record<string,string>={};let total=0;const walk=async(d:string)=>{for(const e of await readdir(d,{withFileTypes:true})){const path=join(d,e.name);if(e.isSymbolicLink())fail('unsafe_original');if(e.isDirectory()){if(d===directory&&e.name==='failure-close')continue;await walk(path);}else{const b=await regular(path,32*1024*1024);if((total+=b.length)>128*1024*1024)fail('evidence_limit');files[path]=hash(b);}}};await walk(directory);return files;}
+async function digests(directory:string){const files:Record<string,string>={};let total=0;const walk=async(d:string)=>{for(const e of await readdir(d,{withFileTypes:true})){const path=join(d,e.name);if(e.isSymbolicLink())fail('unsafe_original');if(e.isDirectory()){if(d===directory&&e.name==='failure-close')continue;await walk(path);}else{const b=await regular(path,implementationFileBytes(path,32*1024*1024));if((total+=b.length)>128*1024*1024+implementationOutputBytes)fail('evidence_limit');files[path]=hash(b);}}};await walk(directory);return files;}
 async function childrenEnded(directory:string,dataDirectories:ReadonlySet<string>){
  if(await exists(join(directory,'launch.json'))){if(!await exists(join(directory,'process.json'))||processState((await json(join(directory,'process.json'))).pid)!=='ended')fail('child_active_or_unknown');}
  for(const e of await readdir(directory,{withFileTypes:true})){if(e.isSymbolicLink())fail('unsafe_original');const path=join(directory,e.name);if(e.isDirectory()&&e.name!=='failure-close'&&!dataDirectories.has(path))await childrenEnded(path,dataDirectories);}
@@ -256,7 +257,7 @@ async function readEndedFailure(s:Row,options:EvidenceCheck,rejectedEdit:boolean
  const retainedHandoffs=await historicalHandoffs(s,lease,grant);
  const names=await readdir(op),handoffName='handoff-'+lease.generation+'-1.json',allowed=new Set(['attempt-1','calls','failure.json','implementer','initial-tree.json','input-manifest.json',handoffName,...retainedHandoffs,...(project?['tests']:[]),...(s.firstInputContinuation?['first-input','ownership-history',...(project?['first-input-history']:[])]:[]),...(isHostReadonlyFailure(s.result?.failureKind)?['failure-close']:[])]);
  if(names.some(n=>!allowed.has(n))||!names.includes(handoffName))fail('forbidden_effect');const handoff=await json(join(op,handoffName));if(handoff.to!==binding.sessionId||handoff.sessionContinuity!=='new_implementer_context'||canonical(handoff.grant)!==canonical(grant)||canonical(handoff.lease)!==canonical(lease)||handoff.verifiedTreeSha256!==treeHash(initial)||handoff.backgroundCommands!=='none-active-in-managed-workspace')fail('handoff_changed');
- const sent=frames(await regular(join(native,'stdin.ndjson'),16*1024*1024)),received=frames(await regular(join(native,'stdout.ndjson'),16*1024*1024));if(canonical(failedCallback?sent.slice(0,contract.length):sent)!==canonical(contract)||rejectedRead&&contract.some((f:Row)=>!f.method)||
+ const sent=frames(await regular(join(native,'stdin.ndjson'),16*1024*1024)),received=frames(await regular(join(native,'stdout.ndjson'),implementationOutputBytes));if(canonical(failedCallback?sent.slice(0,contract.length):sent)!==canonical(contract)||rejectedRead&&contract.some((f:Row)=>!f.method)||
     rejectedEdit&&(sent.length!==contract.length+1||contract.filter((f:Row)=>!f.method).length!==pairs.length))fail('wire_changed');
  const requests=sent.filter(x=>x.method&&Object.hasOwn(x,'id')),server=received.filter(x=>x.method&&Object.hasOwn(x,'id')),reply=(request:Row)=>{const r=received.filter(x=>!x.method&&x.id===request?.id);if(r.length!==1||r[0].error||!Object.hasOwn(r[0],'result'))fail('reply_unknown');return r[0].result;};
  if(new Set(requests.map(x=>x.id)).size!==requests.length||received.some(x=>!x.method&&(!requests.some(r=>r.id===x.id)||Object.hasOwn(x,'error'))))fail('reply_unknown');requests.forEach(reply);checkMetadataModelRequests(sent);
@@ -321,7 +322,7 @@ async function readEndedFailure(s:Row,options:EvidenceCheck,rejectedEdit:boolean
  const editInventory=rejectedEdit?{helpers:[...new Set<number>(transports.flatMap((t:Row)=>t.observedHelperPids))].sort((a,b)=>a-b),modelSelection:!!model}:null;
  if(editInventory)assertRejectedEditInventory(op,editInventory.helpers,editInventory.modelSelection);
  if(testClients.some(pid=>processState(pid)!=='ended'))fail('child_active_or_unknown');
- await childrenEnded(op,testDataDirectories(testRoot,testToolResults,plan.project!.generatedDirectories));const parsed=parseCodexResult(await regular(join(native,'stdout.ndjson'),16*1024*1024),binding,pairs);const expectedGaps=failedCallback?['native_server_request_requires_reconciliation']:[];if(parsed.status!=='unknown'||canonical(parsed.gaps)!==canonical(expectedGaps)||parsed.waiting.length||parsed.turns.length!==1||parsed.turns[0]?.terminal||parsed.turns[0]?.final)fail('unknown_event');
+ await childrenEnded(op,testDataDirectories(testRoot,testToolResults,plan.project!.generatedDirectories));const parsed=parseCodexResult(await regular(join(native,'stdout.ndjson'),implementationOutputBytes),binding,pairs);const expectedGaps=failedCallback?['native_server_request_requires_reconciliation']:[];if(parsed.status!=='unknown'||canonical(parsed.gaps)!==canonical(expectedGaps)||parsed.waiting.length||parsed.turns.length!==1||parsed.turns[0]?.terminal||parsed.turns[0]?.final)fail('unknown_event');
  const observation=await observeReadonlyWorkspace(plan,initial,op);if(observation.indexSha256!==indexBefore)throw new Error('repair_index_changed_during_observation');rawPromises([grant,fixed.request,plan,manifest,managed],indexBefore);
  const files={...before,[join(executionRoot,'request.json')]:hash(requestBytes),[join(executionRoot,'config.json')]:hash(configBytes),[join(executionRoot,'preparation-intent.json')]:hash(await regular(join(executionRoot,'preparation-intent.json'))),[fixed.path]:hash(await regular(fixed.path)),[plan.grant]:hash(await regular(plan.grant)),[plan.project!.testPlan]:hash(await regular(plan.project!.testPlan)),[join(plan.workspace,'.git/tongxu-managed.json')]:hash(await regular(join(plan.workspace,'.git/tongxu-managed.json'))),[join(plan.workspace,'.git/config')]:hash(await regular(join(plan.workspace,'.git/config'))),...(baseline?{[join(plan.workspace,'.git/info/sparse-checkout')]:hash(await regular(join(plan.workspace,'.git/info/sparse-checkout'))),[join(baseline.directory,'result.json')]:hash(await regular(join(baseline.directory,'result.json')))}:{})};
  if(canonical(before)!==canonical(await digests(op)))fail('original_changed');if(indexBefore!==hash(await regular(join(plan.workspace,'.git/index'),8*1024*1024)))throw new Error('repair_index_changed_during_observation');
@@ -395,7 +396,7 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
     grant,lease,verifiedTreeSha256:retained?.treeSha256??treeHash(initial),backgroundCommands:'none-active-in-managed-workspace'}))fail('handoff_changed');
  await checkCapture(native);
  await verifyImplementationModel(request,plan,manifest,native);
- const raw=await regular(join(native,'stdout.ndjson'),16*1024*1024),received=frames(raw),
+ const raw=await regular(join(native,'stdout.ndjson'),implementationOutputBytes),received=frames(raw),
    sent=frames(await regular(join(native,'stdin.ndjson'),16*1024*1024));
  const requests=received.filter(f=>f.method&&Object.hasOwn(f,'id'));
  if(canonical(sent)!==canonical(contract)||canonical(canonicalReplies(sent,raw,pairs,true))!==canonical(contract)||
@@ -428,7 +429,7 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  await checkCapture(history);
  const lookup=await json(join(history,'launch.json')),lookupPid=(await json(join(history,'process.json'))).pid;
  const reads=frames(await regular(join(history,'stdin.ndjson'),16*1024*1024)),
-   replies=frames(await regular(join(history,'stdout.ndjson'),16*1024*1024));
+   replies=frames(await regular(join(history,'stdout.ndjson'),implementationOutputBytes));
  const thread=replies.find(f=>f.id===2&&!f.method)?.result?.thread,turn=thread?.turns?.at(-1);
  if(!ownedProcessGroupEnded(lookupPid)||lookup.cwd!==workspace||lookup.command!==launch.command||
     canonical(lookup.executableSelection)!==canonical(launch.executableSelection)||canonical(lookup.args)!==canonical(launch.args)||
@@ -442,7 +443,7 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  await checkRepairIndex(workspace,op,changed,current,undefined,'verify-matching',true);
  const files=await digests(op);
  for(const path of [fixed.path,plan.grant,plan.project.testPlan,join(workspace,'.git','tongxu-managed.json'),join(workspace,'.git','config')])
-  files[path]=hash(await regular(path,32*1024*1024));
+  files[path]=hash(await regular(path,implementationFileBytes(path,32*1024*1024)));
  const record={schemaVersion:1,failureKind:endedNativeTimeout,operationRoot:op,operation:s.operation,
   requestSha256:s.requestSha256,planSha256:fixed.sha256,H0:grant.H,initialTreeSha256:treeHash(initial),
   treeSha256:treeHash(current),changed,nativeDirectory:native,history,sessionId:binding.sessionId,
@@ -459,7 +460,7 @@ export function requireEndedHostProof(proof:EndedHostFailureProof){if(issued.get
 export function assertEndedHostCurrent(proof:EndedHostFailureProof){
  requireEndedHostProof(proof);
  if(proof.record.failureKind===rejectedEditKind)assertRejectedEditInventory(proof.record.operationRoot,proof.record.editInventory.helpers,proof.record.editInventory.modelSelection);
- for(const [path,sha] of Object.entries(proof.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)fail('original_changed');}
+ for(const [path,sha] of Object.entries(proof.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>implementationFileBytes(path,32*1024*1024)||realpathSync(path)!==path||hash(readFileSync(path))!==sha)fail('original_changed');}
  if(proof.record.failureKind===endedNativeTimeout){
   if(proof.record.testToolCalls)assertRetainedReadonlyTests(proof.record);
   if(proof.testClients.some(pid=>processState(pid)!=='ended'))fail('child_active_or_unknown');
@@ -491,7 +492,7 @@ export function assertEndedHostCurrent(proof:EndedHostFailureProof){
 /** Historical host evidence remains distinct from a complete model report. */
 export async function readEndedHostReport(s:Row){
  const value=recordedHostFailure(s),result=s.result;if(!value||!isEndedHostFailure(result?.failureKind)||value.record.failureKind!==result.failureKind||result.completeCapture!==false||result.report!==null||result.H1!==null||!result.hostEvidenceComplete||result.proofSha256!==value.proofSha256||hash(canonical({record:value.record,observation:value.observation}))!==value.proofSha256||value.record.requestSha256!==s.requestSha256||value.record.planSha256!==s.plan.sha256)fail('host_evidence_changed');
- for(const [path,sha] of Object.entries(value.record.files) as Array<[string,string]>)if(hash(await regular(path,32*1024*1024))!==sha)fail('original_changed');
+ for(const [path,sha] of Object.entries(value.record.files) as Array<[string,string]>)if(hash(await regular(path,implementationFileBytes(path,32*1024*1024)))!==sha)fail('original_changed');
  if(result.failureKind===endedNativeTimeout)return {id:s.id,task:s.task,issue:s.issue,operation:s.operation,...result,
   reason:'executor_wait_timeout',changed:value.record.changed,originalExecutionRetained:true,
   ...(value.record.testToolCalls?{testToolCalls:value.record.testToolCalls,testToolResults:value.record.testToolResults}:{}),

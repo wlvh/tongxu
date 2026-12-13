@@ -1,3 +1,4 @@
+import {implementationFileBytes} from './implementation-capture.js';
 import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {verifyImplementationEdits} from './implementation-edits.js';
 import {readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel} from './implementation-ai.js';
@@ -201,7 +202,7 @@ export function assertImplementationOwnerSourceSync(proof:ImplementationOwnerPro
  const p=proof.definition;
  if(taskGitReadSync(p,['rev-parse','--verify','HEAD^{commit}']).trim()!==proof.H||!absent(join(p.workspace,'.git','tongxu-writer.json'))||!absent(join(p.workspace,'.git','index.lock'))||treeHash(sourceTreeSync(p,proof.nativeGitFiles))!==proof.treeSha256)throw new Error('owner_feedback_source_no_longer_current');
  try{taskGitReadSync(p,['diff-index','--cached','--quiet',proof.H,'--']);}catch{throw new Error('owner_feedback_index_changed');}
- for(const f of proof.files){if(f.sha256===null){if(!absent(f.path))throw new Error('owner_feedback_original_capture_changed');continue;}const s=lstatSync(f.path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(f.path)!==f.path||hash(readFileSync(f.path))!==f.sha256)throw new Error('owner_feedback_original_capture_changed');}
+ for(const f of proof.files){if(f.sha256===null){if(!absent(f.path))throw new Error('owner_feedback_original_capture_changed');continue;}const s=lstatSync(f.path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>implementationFileBytes(f.path,32*1024*1024)||realpathSync(f.path)!==f.path||hash(readFileSync(f.path))!==f.sha256)throw new Error('owner_feedback_original_capture_changed');}
 }
 export function checkImplementationOwnerSnapshot(snapshot:ImplementationOwnerSnapshot,proof?:ImplementationOwnerProof){
  const {target:t,state:s,request:r}=snapshot;
@@ -225,7 +226,7 @@ export async function readImplementationOwnerProof(snapshot:ImplementationOwnerS
  const native=await validationResultCapture(s),names=['completed.json','binding.json','reconciled-tools.json','expected-requests.json','exit.json','stdout.ndjson','stdin.ndjson','stderr.txt','capture-status.json','capture-failure.json','native-tool-transports.json'];
  if(r.nativeExecution)names.push('launch.json','process.json','executable.json','native-project.json','profile.json','profile-observed.json','session.json','selection.json','prompt-boundaries.ndjson');
  if(s.firstInputContinuation||s.validationCorrection)names.push('inputs.json','thread.json','executable.json','effective-config.json','launch.json','process.json');
- const files:FileRef[]=[];for(const name of new Set(names)){const path=join(native,name);try{files.push({path,sha256:hash(await regular(path,32*1024*1024))});}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;files.push({path,sha256:null});}}
+ const files:FileRef[]=[];for(const name of new Set(names)){const path=join(native,name);try{files.push({path,sha256:hash(await regular(path,implementationFileBytes(path,32*1024*1024)))});}catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;files.push({path,sha256:null});}}
  for(const name of ['input-manifest.json','initial-tree.json']){const path=join(s.plan.operationRoot,name);files.push({path,sha256:hash(await regular(path,20*1024*1024))});}
  for(const [name,sha256] of Object.entries(s.firstInputContinuation?.proof.files??{}) as Array<[string,string]>)files.push({path:join(r.workspaceRequest.executionRoot,name),sha256});
  for(const [path,sha256] of Object.entries(s.validationFailure?.files??{}) as Array<[string,string]>)files.push({path,sha256});

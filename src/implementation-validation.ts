@@ -1,3 +1,4 @@
+import {implementationFileBytes,implementationOutputBytes} from './implementation-capture.js';
 import {inspectRolePrompt} from './role-prompts.js';
 import {implementationFirstInput} from './implementation-first-input.js';
 import type {RepairPlan} from './repair.js';
@@ -20,10 +21,10 @@ import {promisify} from 'node:util';
 import {safeEnv,projectRepairToolsFor} from './repair-workspace.js';
 type Row=Record<string,any>;
 const exec=promisify(execFile),gitRead=async(w:string,a:string[])=>(await exec('/usr/bin/git',['--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',w,...a],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:8*1024*1024})).stdout.trim();
-const json=async(p:string)=>JSON.parse((await regular(p,32*1024*1024)).toString());
+const json=async(p:string)=>JSON.parse((await regular(p,implementationFileBytes(p,32*1024*1024))).toString());
 export type ValidationLogSelection={tool:string;stream:'stdout'|'stderr'};
 type LogOriginal={bytes:number;sha256:string;previewTruncated:boolean};
-export async function verifyValidationFiles(record:Row){for(const [p,sha] of Object.entries(record.files))if(hash(await regular(p,32*1024*1024))!==sha)throw new Error('implementation_validation_original_changed');}
+export async function verifyValidationFiles(record:Row){for(const [p,sha] of Object.entries(record.files))if(hash(await regular(p,implementationFileBytes(p,32*1024*1024)))!==sha)throw new Error('implementation_validation_original_changed');}
 // The client exit was observed before the final container inspection and
 // removal. A sealed result outlives the numeric PID. Reconciliation and
 // admission of new work also require that no live client can still write.
@@ -185,7 +186,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
    const recorded=await json(nativeWorkingTree);
    if(plan.project.nativeWorkingTree!==true||canonical(recorded)!==canonical({
       candidate:plan.candidate,treeSha256:treeHash(tests.tested),changed,sessionId:capture.binding.sessionId,inputManifestSha256,
-      captureSha256:hash(await regular(join(native,'stdout.ndjson'),16*1024*1024))
+      captureSha256:hash(await regular(join(native,'stdout.ndjson'),implementationOutputBytes))
    }))throw new Error('implementation_validation_native_tree_changed');
  }
  const callNames=nativeProject&&!await exists(callsDirectory)?[]:await readdir(callsDirectory);
@@ -228,11 +229,11 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  if(inspected.size!==calls.length)throw new Error('implementation_validation_calls_unknown');
  if(treeHash(expected)!==treeHash(tests.tested))throw new Error('implementation_validation_unregistered_change');
  if((await readdir(join(op,'attempt-1'))).some(n=>n!=='post-repair-1')||await exists(join(op,'result.json')))throw new Error('implementation_validation_commit_or_result_exists');
- const files:Record<string,string>={};let total=0;async function seal(p:string){for(const e of await readdir(p,{withFileTypes:true})){const path=join(p,e.name);if(e.isSymbolicLink())throw new Error('implementation_validation_unsafe_original');if(e.isDirectory())await seal(path);else{const b=await regular(path,32*1024*1024);if((total+=b.length)>128*1024*1024)throw new Error('implementation_validation_evidence_limit');files[path]=hash(b);}}}
+ const files:Record<string,string>={};let total=0;async function seal(p:string){for(const e of await readdir(p,{withFileTypes:true})){const path=join(p,e.name);if(e.isSymbolicLink())throw new Error('implementation_validation_unsafe_original');if(e.isDirectory())await seal(path);else{const b=await regular(path,implementationFileBytes(path,32*1024*1024));if((total+=b.length)>128*1024*1024+implementationOutputBytes)throw new Error('implementation_validation_evidence_limit');files[path]=hash(b);}}}
  for(const p of [native,...(await exists(callsDirectory)?[callsDirectory]:[]),join(op,'attempt-1')])await seal(p);
  if(nativeProject)files[nativeWorkingTree]=hash(await regular(nativeWorkingTree));
  if(originalTest||nativeProject)for(const directory of testDirectories)await seal(directory);
- for(const p of [failurePath,fixed.path,plan.grant,plan.project.testPlan,join(op,'input-manifest.json'),join(op,'initial-tree.json')])files[p]=hash(await regular(p,32*1024*1024));
+ for(const p of [failurePath,fixed.path,plan.grant,plan.project.testPlan,join(op,'input-manifest.json'),join(op,'initial-tree.json')])files[p]=hash(await regular(p,implementationFileBytes(p,32*1024*1024)));
  const lease=await exists(join(plan.workspace,'.git/tongxu-writer.json'))?await json(join(plan.workspace,'.git/tongxu-writer.json')):null;
  const record={schemaVersion:1,operationRoot:op,requestSha256:s.requestSha256,planSha256:fixed.sha256,inputManifestSha256,nativeDirectory:native,sessionId:capture.binding.sessionId,report,tests:projectModelTestResult(tests.result),testsDirectory,initialTreeSha256:treeHash(initial),treeSha256:treeHash(tests.tested),changed,controllerPid:tests.controllerPid,files};
  if(s.validationFailure&&canonical(s.validationFailure)!==canonical(record))throw new Error('implementation_validation_original_changed');
@@ -422,7 +423,7 @@ export function assertFixedWorkspaceSnapshot(workspace:string,H:string,current:T
 }
 export function assertValidationClosure(p:ValidationFailureProof){
  requireValidationFailure(p);assertFixedWorkspaceSnapshot(p.plan.workspace,p.plan.candidate.H,p.current,closureReady.get(p)??'',p.lease,p.plan.project.nativeWorkingTree===true);
- for(const [path,sha] of Object.entries(p.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)throw new Error('implementation_validation_original_changed');}
+ for(const [path,sha] of Object.entries(p.record.files) as Array<[string,string]>){const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>implementationFileBytes(path,32*1024*1024)||realpathSync(path)!==path||hash(readFileSync(path))!==sha)throw new Error('implementation_validation_original_changed');}
 }
 
 /** Correction result readers verify both immutable original failure evidence

@@ -1,3 +1,4 @@
+import {implementationOutputBytes} from './implementation-capture.js';
 import {implementationEditProfile,type EditProfile} from './repair-edits.js';
 import {implementationChoice,implementationPolicySource,implementationProjectFileToolsVersion,openExternalImplementation,readImplementationCapture,readImplementationNativeRuntime,verifyImplementationModel,type ImplementationAI,type SupplementRecoveryReference} from './implementation-ai.js';
 import {selectedProviderOptions,type AIRuntimeChoice} from './ai-settings.js';
@@ -129,7 +130,7 @@ async function currentValidation(operation:string,capture:string,plan:RepairPlan
 export async function runIssueImplementation(planPath:string,expectedPlanSha256:string,request:ImplementationRequest,operation:string,external:ImplementationGate,firstSend?:{proof:FirstSendProof;reference:Row},retainedTree?:Tree){
   if(request.issueReviewSha256&&!external.beforeFirstInput)throw new Error('project_issue_review_approval_pending');
   const planBytes=await regular(planPath),plan=JSON.parse(planBytes.toString()) as RepairPlan;
-  if(!Number.isSafeInteger(plan.timeoutMs)||plan.timeoutMs<1000||plan.timeoutMs>900000||!['fixture','native_capture',undefined].includes(plan.executionKind)||!plan.scopeSource||hash(planBytes)!==expectedPlanSha256||plan.findings.length||!plan.project||plan.test!=='registered-project-tests-v1'||plan.project.priorReview||plan.project.queueOperation)throw new Error('issue_implementation_plan_changed');
+  if(!Number.isSafeInteger(plan.timeoutMs)||plan.timeoutMs<1000||plan.timeoutMs>(request.nativeExecution?2_147_483_647:900000)||!['fixture','native_capture',undefined].includes(plan.executionKind)||!plan.scopeSource||hash(planBytes)!==expectedPlanSha256||plan.findings.length||!plan.project||plan.test!=='registered-project-tests-v1'||plan.project.priorReview||plan.project.queueOperation)throw new Error('issue_implementation_plan_changed');
   const selectedAI=implementationChoice(request,plan),editProfile=implementationEditProfile(request,plan);
   const native = request.nativeExecution,retained=request.retainedNative;
   if(Boolean(retained)!==Boolean(retainedTree)||retained&&(firstSend||!native||selectedAI&&selectedAI.tool!=='codex'||
@@ -241,7 +242,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     const current=native?await gate.observeEndedNativeChanges():await gate.check(),changed=gate.writableChanges(current);
     if(native)save(join(operation,'native-working-tree.json'),{
       candidate:plan.candidate,treeSha256:treeHash(current),changed,sessionId,inputManifestSha256,
-      captureSha256:hash(await regular(join(nativeDirectory,'stdout.ndjson'),16*1024*1024))
+      captureSha256:hash(await regular(join(nativeDirectory,'stdout.ndjson'),implementationOutputBytes))
     });
     const validation=await currentValidation(operation,nativeDirectory,plan,current,!!native,exercised,external.testImage);
     if(validation){

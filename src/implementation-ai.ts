@@ -1,3 +1,4 @@
+import {implementationFileBytes,implementationOutputBytes} from './implementation-capture.js';
 import {implementationEditProfile} from './repair-edits.js';
 import {projectFileMovesVersion,projectRepairToolsFor,regular,exists} from './repair-workspace.js';
 import {captureRoleAI,currentAIPreferences,parseAIPreferences,type AIPreferenceSnapshot} from './ai-settings.js';
@@ -100,7 +101,7 @@ export async function openExternalImplementation(o:{choice:AIRuntimeChoice;works
  });
  if(o.choice.tool==='claude'){
    if(o.accountRoute!=='subscription')throw new Error('project_work_billing_route_unverified');
-   const session=await openNativeClaudeProject({...o,executable:o.choice.executable,choice:modelChoice(o.choice),
+   const session=await openNativeClaudeProject({...o,implementation:true,executable:o.choice.executable,choice:modelChoice(o.choice),
      resolvedModel:o.choice.resolvedModel,schema:implementationOutputSchema(o.candidateH)});
    return {...session,async turn(input:string,candidate:Candidate){
      return implementationAcpReport(await session.turn(envelope(input,candidate.H)),candidate.H);
@@ -109,6 +110,7 @@ export async function openExternalImplementation(o:{choice:AIRuntimeChoice;works
  if(!isAdditionalProgram(o.choice.tool))throw new Error('ai_selected_provider_not_supported_by_operation');
  const session=await ExtraCliSession.open(o.choice.tool,o.choice.executable,o.directory,o.system,o.executionKind==='fixture',false,undefined,o.workspace);
  try{
+   session.rpc.useImplementationOutput();
    if(session.profile.auth!==o.accountRoute)throw new Error('project_work_billing_route_unverified');
    await session.select(modelChoice(o.choice));
  }catch(error){await session.close();throw error;}
@@ -179,7 +181,7 @@ export async function readAcceptedNativeImplementation(state:Row){
     binding.inputManifestSha256!==inputManifestSha256||binding.sourceKind!==(plan.executionKind??'native_capture')||
     canonical(binding.candidate)!==canonical(plan.candidate)||binding.turnIds.length!==1||inputs.length!==1||
     binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))return null;
- const frames=async(name:string)=>(await regular(join(directory,name),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
+ const frames=async(name:string)=>(await regular(join(directory,name),implementationFileBytes(name,16*1024*1024))).toString().trim().split('\n').map(line=>JSON.parse(line));
  const sent=await frames('stdin.ndjson'),received=await frames('stdout.ndjson');
  const starts=sent.filter(frame=>frame.method==='thread/start');
  const prompts=sent.filter(frame=>frame.method==='turn/start');
@@ -205,7 +207,7 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
    await readExternalImplementation(request,plan,manifest,directory);
    return tools;
  }
- const read=async(name:string)=>JSON.parse((await regular(join(directory,name),16*1024*1024)).toString()),frames=async(name:string)=>(await regular(join(directory,name),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x));
+ const read=async(name:string)=>JSON.parse((await regular(join(directory,name),implementationFileBytes(name,16*1024*1024))).toString()),frames=async(name:string)=>(await regular(join(directory,name),implementationFileBytes(name,16*1024*1024))).toString().trim().split('\n').map(x=>JSON.parse(x));
  const sent=await frames('stdin.ndjson'),received=await frames('stdout.ndjson'),resumes=sent.filter(x=>x.method==='thread/resume'),
    starts=sent.filter(x=>x.method==='thread/start'||request.nativeExecution&&x.method==='thread/resume'),turns=sent.filter(x=>x.method==='turn/start');
  const selection=choice?await read('model-choice.json'):null,identity=choice?await read('executable.json'):null;
@@ -218,7 +220,7 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
    if(binding.nativeResumeReplyId!==resumes[0].id||
       canonical(resumption.interruption??null)!==canonical(recovery?.capture??request.retainedNative?.capture??null))
      throw new Error('implementation_native_execution_changed');
-   await verifyCapturedImplementationResume(directory,binding,sent,await regular(join(directory,'stdout.ndjson'),16*1024*1024));
+   await verifyCapturedImplementationResume(directory,binding,sent,await regular(join(directory,'stdout.ndjson'),implementationOutputBytes));
   }
   if((request.retainedNative||recovery)&&!resumes.length)throw new Error('implementation_native_execution_changed');
   const expected=request.nativeExecution==='inherit'?undefined:request.nativeExecution;

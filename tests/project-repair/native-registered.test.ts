@@ -14,7 +14,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t);
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -25,7 +25,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
      authorization:{...f.request.authorization,maxRepairRounds:1}}};
  const timeout=scenario.startsWith('timeout'),moved=scenario.endsWith('-mv');
  const api=scenario==='api'||scenario==='changed-api';
- const correction=['correction-mv','correction','still-failing','first-failure','permission','api','changed-api'].includes(scenario);
+ const correction=['correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api'].includes(scenario);
  const endpoint=join(f.root,'account-endpoint');
  let script=await readFile(f.config.codexExecutable,'utf8');
  if(api){
@@ -62,6 +62,9 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    .replace(marker,`if(context.taskAndEvidence?.project){
      if(turn===2&&scenario==='permission'){emit({id:'approval2',method:'item/commandExecution/requestApproval',
        params:{threadId:thread.id,turnId:current,itemId:'check-node',command:'node --version',cwd:thread.cwd}});return;}
+     if(scenario.endsWith('-output')){
+       for(let i=0;i<72;i++)emit({method:'account/rateLimits/updated',params:{sample:'x'.repeat(256*1024)}});
+     }
      if(turn===1)fs.writeFileSync(stored,JSON.stringify(thread));edit(scenario==='still-failing'&&turn===2);if(turn===1){
        const git=(...args)=>process.getBuiltinModule('child_process').execFileSync('/usr/bin/git',args);
        if(scenario==='plain-mv')fs.renameSync('README.md','README.txt');
@@ -86,6 +89,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:30000,billing:{mode:'selected_native_account',
      evidence:ref.path,evidenceSha256:ref.sha256,observedAt:obs.observedAt,usageCreditsEnabled:false}}));
  }
+ if(scenario==='long-wait')await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:2700000}));
  if(timeout)await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:10000}));
  const {plan,operation}=await prepareIssueImplementation(f.configPath,request,root);
  const sha=hash(await readFile(plan));
@@ -172,6 +176,8 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    }
  }else result=await run();
  assert.equal(result.status,'completed');
+ if(scenario==='long-wait')assert.equal(JSON.parse(await readFile(plan,'utf8')).timeoutMs,2700000);
+ if(scenario.endsWith('-output'))assert.ok((await readFile(join(operation,'implementer','stdout.ndjson'))).length>16*1024*1024);
  assert.equal(launches,correction?2:1);
  const corrected=correction,parent=corrected?join(operation,'validation-correction'):operation;
  const hostTest=scenario==='no-proof'||scenario==='changed';

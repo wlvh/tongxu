@@ -1,3 +1,4 @@
+import {implementationOutputBytes} from './implementation-capture.js';
 import {formalMaterialPageTurns} from './formal-review-contract.js';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -72,7 +73,8 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
     x.response?.id!==x.request?.id||!(x.request?.method==='item/tool/call'&&typeof x.response?.result?.success==='boolean'&&Array.isArray(x.response.result.contentItems)||commandApprovalPair(x,binding))))
     throw new Error('invalid_tool_reconciliation');
   const protocol = binding.protocol==='codex-app-server/thread-turn-v1'?{cliVersion:resultCliVersion(binding),turnRootId:true}:protocols[binding.protocol];
-  if (bytes.length > RESULT_BYTES) throw new Error('result_input_limit');
+  const implementation=binding.role==='implementer'&&binding.candidate.repository==='local/project-repair';
+  if (bytes.length > (implementation?implementationOutputBytes:RESULT_BYTES)) throw new Error('result_input_limit');
   const gaps = new Set<string>(), turns: TurnState[] = binding.turnIds.map(id => ({ id, started: false, terminal: null, final: null, errors: [] }));
   const starts = new Map<string, unknown>(), completions = new Map<string, unknown>(), items = new Map<string, any>();
   let sessionObserved = false, waiting: string[] = [], ignored = 0, frames = 0, offset = 0;

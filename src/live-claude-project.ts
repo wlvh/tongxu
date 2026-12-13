@@ -1,3 +1,4 @@
+import {implementationFileBytes} from './implementation-capture.js';
 import {execFile} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -62,7 +63,7 @@ export async function nativeClaudeProjectIdentity(executable:string,directory:st
  return identity;
 }
 
-type NativeClaudeOptions={directory:string;workspace:string;executable:string;choice?:AIModelChoice;
+type NativeClaudeOptions={implementation?:true;directory:string;workspace:string;executable:string;choice?:AIModelChoice;
  resolvedModel:string|null;schema:unknown;timeoutMs:number;beforeTurn():Promise<void>;beforeSendSync():void;
  checkRunning():void;dispatchGate<T>(effect:()=>T):T};
 export async function openNativeClaudeProject(o:NativeClaudeOptions){
@@ -71,6 +72,7 @@ export async function openNativeClaudeProject(o:NativeClaudeOptions){
  const runtime=new LiveProcess(o.directory,o.executable,argsFor(sessionId,o.choice,o.schema),o.workspace,process.env,
    undefined,identity.externalSelection);
  try{
+  if(o.implementation)runtime.useImplementationOutput();
   runtime.send(initialization);
   await runtime.waitFor(frame=>frame.type==='control_response'&&frame.response?.request_id===initialization.request_id,15000);
   const observed=nativeInitialization(runtime.events,identity.version,o.choice?.model);
@@ -135,7 +137,7 @@ function nativeClaudeTurn(events:any[],sessionId:string,request:any,choice:AIMod
 export async function readNativeClaudeProject(o:{directory:string;workspace:string;executable:string;choice?:AIModelChoice;resolvedModel:string|null;schema:unknown},
     outcome:'reply'|'refusal'='reply'){
  await checkCapture(o.directory);
- const read=(name:string)=>regular(join(o.directory,name),16*1024*1024);
+ const read=(name:string)=>regular(join(o.directory,name),implementationFileBytes(name,16*1024*1024));
  const json=async(name:string)=>JSON.parse((await read(name)).toString());
  const frames=async(name:string)=>(await read(name)).toString().trim().split('\n').map(line=>JSON.parse(line));
  const [wire,raw,identity,account,launch,exit,effective]=await Promise.all([frames('stdin.ndjson'),frames('stdout.ndjson'),

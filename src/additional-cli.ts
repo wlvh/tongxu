@@ -1,3 +1,4 @@
+import {implementationFileBytes} from './implementation-capture.js';
 import {reviewProgress} from './formal-review-wait.js';
 /** Native ACP sessions for assigned project checkouts and compatibility
  * profiles for previously registered material-only sessions. */
@@ -422,7 +423,7 @@ function acpPromptText(events:any[],sessionId:string,choice:AIModelChoice|undefi
 export async function readNativeAcpTurn(directory:string,workspace:string,tool:AdditionalProgram,executable:string,choice:AIModelChoice,
     outcome:'reply'|'refusal'='reply'){
   await checkCapture(directory);
-  const read=async(path:string)=>await regular(join(directory,path),16*1024*1024);
+  const read=async(path:string)=>await regular(join(directory,path),implementationFileBytes(path,16*1024*1024));
   const json=async(path:string)=>JSON.parse((await read(path)).toString());
   const frames=(bytes:Buffer)=>{
     const text=new TextDecoder('utf8',{fatal:true}).decode(bytes);
