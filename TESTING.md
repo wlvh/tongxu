@@ -47,6 +47,11 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 - `normal dual formal review native-fix` 核对修复会话直接改动文件、未改码和稍后发布三种交接。核实原会话、文件范围、已释放的写入权及对应测试。已采用的要求若未产生通过验证的提交，仍须明确选择继续，重新核对同一份已批准的要求。协议样例不能替代真实在途交接。
 - `a read-only formal reviewer` 检查只读限制下的两席核实结论。即使有写入委托也不向只读会话派发修复。Google 新输入附带 JSON 字符串转义示例，旧输入保持原样。格式错误的终稿只保留原文，不能计作有效报告或允许接收。
 
+- 用 `tests/w7/issue-draft-replay.test.ts` 区分已完成的草案、独立验收计划和仍有活跃写者的任务。用 `a material follow-up preserves` 核对审核者在补读时明确拒绝的原文和前三份报告。核清时不得增加输入，原命令缺终态时保留占用。
+- 用 `tests/project-repair/integration.test.ts` 的 `the workbench separately confirms API fees` 检查本人费用确认、项目委托与重开复用。该用例在写入计划后、实施输入前停止。用 `native-registered.test.ts` 的 `default-api`、`changed-account`、`changed-api` 和 `no-fee` 检查默认程序、修正、换账号、换路径和无授权。使用隔离的虚构账号，不访问付费服务。
+- `tests/w7/ai-settings.test.ts` 和 `tests/w7/project-work-ui.test.ts` 检查原程序发出的单次命令、原窗口、拒绝、撤回、重复答复和实际发送记录。协议样例不证明某个已安装程序会发出这类请求。
+- `native-registered.test.ts` 另核对中文和带空格的 Git 改名、文件改目录、文件执行位、大差异、较长等待配置和超过 16 MiB 的原始输出及修正回读。暂存内容与受测文件冲突时仍须保留两份内容并暂停。受管合并后的独立接收见 `tests/merge/formal-admission.test.ts` 的 `actual managed merge closes once`。
+
 当两份初审均已交回，OpenAI 在补读差异时中断，`tests/w7/formal-workbench.test.ts` 的 `native formal material interruption` 用例通过原入口冷启动核清。核对 Google 的已结束会话、两席原报告及请求、所有已交回的补读轮次、原工作区和最后一次中断。若原线程仍在运行、缺少前轮记录或编号不符，保留占用。核清后只登记待补证并释放占用，不派发新输入，不把补读当成已交流。该用例使用模拟的原生协议。实际核对时还应比较前后原输入摘要与正式阶段数量。
 
 - `tests/project-repair/integration.test.ts` 的 `normal shared verification resumes after a proven preview init refusal` 用真实 Docker 检查冷开和工作详情。模拟环境探测与测试客户端的旧编号同时被占用，再分别损坏退出记录。读取已登记结果必须按原回执判断，未登记的执行仍需检查当前进程。同一次对话读取应只核对一次已登记的组合。下一次读取必须能发现损坏。
