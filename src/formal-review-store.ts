@@ -1,4 +1,4 @@
-import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
+import {factStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {existsSync,lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import type {FormalCombinationBinding,FormalCriteriaStaleness} from './project-work.js';
@@ -183,19 +183,23 @@ export class FormalReviews{
     };
     const {batch}=dualReviewDecision(f.request,series('correctness'),series('impact'));
     if(!batch)throw new Error('formal_repair_scope_unverified');
-    const aggregate=(name:string,impact=false)=>combineVerification(batch,verificationParts(batch,get(name,impact).batchSha256)
-      .map(part=>get(name+part.suffix,impact)));
+    // One immutable partition applies to both reviewers and every round.
+    // Pre-partition reviews retain the digest of their single full report.
+    const parts=verificationParts(batch,get('fact-0').batchSha256);
+    const aggregate=(name:string,impact=false)=>combineVerification(batch,parts.map(part=>get(name+part.suffix,impact)));
     for(let n=0;n<rounds;n++){
       aggregate('fact-'+n);aggregate('impact-'+n,true);
     }
     const fact=aggregate('fact-'+rounds),peer=aggregate('impact-'+rounds,true);
     if(rounds<3&&(formalDisagreements(fact,peer).length||fact.assessments.some(a=>a.decision==='needs_evidence')))
       throw new Error('formal_repair_scope_unverified');
-    return {basis:verifiedRepairBasis(batch,fact,peer),fact,peer};
+    const lastKey=prefix+'impact-'+rounds+parts.at(-1)!.suffix;
+    return {basis:verifiedRepairBasis(batch,fact,peer),fact,peer,lastKey};
   }
   // Share this check between admission, the write transaction and cold
   // recovery. A proposed subset can narrow the unanimous set, never enlarge it.
-  checkedRepairScope(id:string){
+  checkedRepairScope(id:string){return this.checkedRepairDecision(id)?.scope;}
+  checkedRepairDecision(id:string){
     const f=this.fixed(id),prefix='round-'+this.executionRound(f)+'/';
     if(!f.request.workflowReview)return undefined;
     const rows=f.events.filter(e=>e.kind==='formal_review_stage_prepared'&&e.data.stage.key.startsWith(prefix))
@@ -212,7 +216,7 @@ export class FormalReviews{
       throw new Error('formal_repair_scope_unverified');
     const selected=verifiedRepairScope(basis,plan.returned.result);
     if(!selected.selected.length)throw new Error('formal_no_independent_repair');
-    return selected;
+    return {scope:selected,fact,peer,rounds};
   }
   openVerifiedRepair(id:string,observations:OwnerObservation[]){return this.transaction(()=>{
     const f=this.fixed(id),s=this.state(id),op=this.operation(id),result=s.terminal?.result;
@@ -1179,17 +1183,27 @@ export class FormalReviews{
     // Only the owner observation expired. A new current observation, the
     // original candidate, both histories and the interrupted commands must
     // still be checked before the one permitted follow-up is registered.
-    const verification=lastPage?.stage.key.match(/\/fact-([0-3])$/);
+    const verification=lastPage&&factStage(lastPage.stage.key);
+    const priorReviewer=roundStages.slice(0,-1).findLast(s=>s.stage.role==='reviewer');
+    const followsVerification=()=>{
+      if(!verification)return false;
+      const {round,part}=verification;
+      const previous=roundStages.at(-2)?.stage.key;
+      if(part>1)return previous===roundPrefix+'fact-'+round+(part===2?'':'-part-'+(part-1));
+      if(!round)return previous===roundPrefix+'impact-exchange';
+      const last=roundStages.findLast(s=>s.stage.key.startsWith(roundPrefix+'fact-'+(round-1)));
+      return !!last&&previous===last.stage.key.replace('/fact-','/impact-');
+    };
     const canResumeVerification=holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
       !f.request.budgets.length&&f.request.nativePrimaryLocalEvidence==='batched'&&
       last?.phase==='waiting'&&['fresh_provider_owner_observation_required','fresh_exact_owner_source_required'].includes(last.detail?.reason)&&
       initial?.stage.key===roundPrefix+'correctness-initial'&&peer?.stage.key===roundPrefix+'impact-initial'&&
       !!verification&&lastPage!.stage.role==='reviewer'&&lastPage!.dispatched&&!lastPage!.returned&&
-      roundStages.at(-2)?.stage.key===roundPrefix+(verification[1]==='0'?'impact-exchange':'impact-'+(Number(verification[1])-1))&&
+      !!priorReviewer&&followsVerification()&&
       roundStages.slice(0,-1).every(s=>s.dispatched&&!!s.returned&&['reviewer','verifier_impact'].includes(s.stage.role))&&
       !f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===lastPage!.stage.key)&&
-      !!lstatSync(join(reviewSegmentPath(initial.stage.directory,reviewSegment(roundStages.at(-3)!,roundStages)),
+      !!lstatSync(join(reviewSegmentPath(initial.stage.directory,reviewSegment(priorReviewer,roundStages)),
         'native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile();
     const canResumeReviewPage=canResumeVerification||canResumeExchange||holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
@@ -1215,10 +1229,10 @@ export class FormalReviews{
       f.request.nativePrimaryWorkspace.restriction!=='read-only'&&!f.request.budgets.length&&
       !!f.request.material.reviewPages&&stored?.result.status==='needs_evidence'&&!stored.result.recordedStatus&&
       !!stored.result.synthesis&&!stored.result.fix&&roundStages.every(s=>s.dispatched&&s.returned&&['reviewer','verifier_impact'].includes(s.stage.role))&&
-      roundStages.at(-1)?.stage.key===roundPrefix+'impact-'+stored.result.exchangeRounds&&
       (()=>{try{
-        const {basis}=this.verifiedBasis(f,stages,stored.result.exchangeRounds);
-        return !!basis.eligible.length&&!!basis.unresolved.length&&basis.batchSha256===stored.result.batchSha256;
+        const {basis,lastKey}=this.verifiedBasis(f,stages,stored.result.exchangeRounds);
+        return roundStages.at(-1)?.stage.key===lastKey&&!!basis.eligible.length&&!!basis.unresolved.length&&
+          basis.batchSha256===stored.result.batchSha256;
       }catch{return false;}})();
     const testDirectory=canReadFixOriginals&&typeof f.request.directory==='string'?join(f.request.directory,executionRound===f.request.round?'project':'project-round-'+executionRound,
       'operation/tests/formal-final'):null;
@@ -1340,7 +1354,7 @@ export class FormalReviews{
       const current=this.checkStageValue(id,key,observations),f=this.fixed(id);
       if(!current.dispatched||current.returned||current.stage.role!=='reviewer'||current.stage.action.action!=='receive'||
          current.stage.resources.length||!f.request.workflowReview||!f.request.nativePrimaryWorkspace||
-         !/^round-[1-9]\d*\/(?:correctness-(?:material-[1-9]\d*|exchange)|fact-[0-3])$/.test(key)||
+         !factStage(key)&&!/^round-[1-9]\d*\/correctness-(?:material-[1-9]\d*|exchange)$/.test(key)||
          proof.operation!==id||proof.key!==key||proof.inputSha256!==current.stage.inputSha256||
          f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===key))
         throw new Error('formal_original_sent_or_unknown_no_resend');
@@ -1353,7 +1367,7 @@ export class FormalReviews{
   returned(id:string,key:string,result:Row,proof:Row,originals:Record<string,Buffer>){return this.transaction(()=>{const refs:Row={};if(!Object.keys(originals).length||Object.keys(originals).length>20)throw new Error('formal_original_capture_required');for(const [name,bytes] of Object.entries(originals)){const sha256=hash(bytes);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);if(this.bytes(sha256).length!==bytes.length)throw new Error('formal_original_capture_changed');refs[name]={sha256,bytes:bytes.length};}proof={...proof,originals:refs};const s=this.stage(id,key),request=this.fixed(id).request;
     const role=s.stage.role==='fix'?(request.workflowReview?'reviewer':'verifier_fact'):s.stage.role;
     if(!s.dispatched||proof.inputSha256!==s.stage.inputSha256||proof.systemSha256!==s.stage.systemSha256||!sameFormalCandidate(proof.candidate,s.stage.candidate)||proof.completeCapture!==true||proof.role!==role||proof.executionKind!==request.executionKind)throw new Error('formal_complete_original_capture_required');
-    if(request.nativePrimaryLocalEvidence&&(/\/correctness-material-[1-9]\d*$/.test(key)||key.endsWith('/correctness-exchange')||/\/fact-[0-3]$/.test(key)&&proof.followupSha256)){
+    if(request.nativePrimaryLocalEvidence&&(/\/correctness-material-[1-9]\d*$/.test(key)||key.endsWith('/correctness-exchange')||factStage(key)&&proof.followupSha256)){
       const continued=this.fixed(id).events.find(e=>e.kind==='formal_review_page_continued'&&e.data.key===key)?.data;
       if(continued&&(proof.native?.sessionId!==continued.sessionId||proof.native?.turnId===continued.priorTurnId||
           proof.followupSha256!==continued.followupSha256||
@@ -1362,7 +1376,7 @@ export class FormalReviews{
       if(!continued&&proof.followupSha256!==undefined)throw new Error('formal_resume_original_changed');
       const saved=continued?originals['interrupted-stdin.ndjson']:originals['stdin.ndjson'];
       const input=originalCodexStageInput(saved!,s.stage);
-      if(/\/fact-[0-3]$/.test(key)){
+      if(factStage(key)){
         if(!continued||!input?.taskAndEvidence?.batch?.sha256||input.taskAndEvidence.batch.sha256!==result.batchSha256)
           throw new Error('formal_resume_original_changed');
       }else if(key.endsWith('/correctness-exchange')){

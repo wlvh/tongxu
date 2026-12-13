@@ -837,18 +837,17 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  // original returned tree. It has no model session or publishing path.
  async resumePreparedFixTest(){
   const state=this.records().state(this.operation),records=this.records();
-  const repairScope=records.checkedRepairScope(this.operation);
-  if(!repairScope||!state.canResumePreparedTest||this.ownsDual()||!this.allowsVerifiedRepair())
+  const decision=records.checkedRepairDecision(this.operation);
+  if(!decision||!state.canResumePreparedTest||this.ownsDual()||!this.allowsVerifiedRepair())
     throw new Error('formal_prepared_fix_required');
+  const {scope:repairScope,fact,peer,rounds:exchangeRounds}=decision;
   const inspected=await inspectPreparedFixTest(state);
   const {lease,grant,plan,workspace,operation,initial,current,stage,report,native,check}=inspected;
-  const prefix='round-'+this.round+'/',prior=this.roundStages(state);
+  const prefix='round-'+this.round+'/';
   const value=(key:string)=>records.stage(this.operation,prefix+key).returned!.result;
-  const exchangeRounds=prior.filter(s=>/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))).length;
   if(!records.originalStageInputIncludes(this.operation,stage.key,body=>body.stage==='authorized-repair'&&
       canonical(body.repairScope)===canonical(repairScope)&&body.batch?.sha256===repairScope.batchSha256&&
-      canonical(body.fact)===canonical(value('fact-'+exchangeRounds))&&
-      canonical(body.assessed)===canonical(value('impact-'+exchangeRounds).report)))
+      canonical(body.fact)===canonical(fact)&&canonical(body.assessed)===canonical(peer)))
     throw new Error('formal_repair_scope_unverified');
   this.plan=plan;
   this.active=stage;
@@ -870,7 +869,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     review:value('correctness-exchange'),peerReview:value('impact-exchange').report,
     reviewKey:prefix+'correctness-exchange',peerReviewKey:prefix+'impact-exchange',
     ...(this.material.reviewPages?{verifiedPageQueue:this.request.pageQueue??2}:{}),
-    repairScope,batchSha256:repairScope.batchSha256,exchangeRounds,synthesis:value('fact-'+exchangeRounds),fix});
+    repairScope,batchSha256:repairScope.batchSha256,exchangeRounds,synthesis:fact,fix});
  }
  async settleEndedFix(){
   const state=this.records().state(this.operation);

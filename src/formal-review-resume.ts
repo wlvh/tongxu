@@ -1,5 +1,5 @@
 import {reviewFileBytes} from './implementation-capture.js';
-import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
+import {factStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {canonical} from './comparison.js';
@@ -26,7 +26,7 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const repair=prior.repair;
  const active=repair?stages:stages.slice(0,-1);
  const exchange=next.stage.key.endsWith('/correctness-exchange');
- const verification=/\/fact-[0-3]$/.test(next.stage.key);
+ const verification=!!factStage(next.stage.key);
  const priorPrimary=active.findLast(row=>row.stage.role==='reviewer')!;
  const priorPeer=active.findLast(row=>row.stage.role==='verifier_impact')!;
  const lastPrimary=verification||exchange||repair?reviewSegment(priorPrimary,active):Number(next.dispatched);

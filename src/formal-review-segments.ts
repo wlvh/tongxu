@@ -18,3 +18,10 @@ export function reviewSegment(record:Stage,round:readonly Stage[]):number{
 export function reviewSegmentPath(initial:string,segment:number){
   return initial+'-continued'.repeat(segment);
 }
+
+// The first part has the historic name. A follow-up resumes only the
+// interrupted part, after the previous part or the peer's entire round.
+export function factStage(key:string){
+  const m=/^round-[1-9]\d*\/fact-([0-3])(?:-part-([2-4]))?$/.exec(key);
+  return m?{round:Number(m[1]),part:Number(m[2]??1)}:null;
+}
