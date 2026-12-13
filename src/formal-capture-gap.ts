@@ -409,7 +409,7 @@ export function readClosedAgyReplyWithoutJudgment(request:PeerRequest,stage:Form
 const agyNativeSubagent=(item:any)=>item.kind==='other'&&item.title==='Run invoke_subagent'&&
   ['completed','failed'].includes(item.status)&&Object.keys(item.rawInput??{}).sort().join()=== 'Prompt,Role,TypeName'&&
   Object.values(item.rawInput).every(value=>typeof value==='string'&&value.length>0);
-function readEndedAgyPermission(directory:string,files:Lane['files']){
+function readEndedAgyPermission(directory:string,files:Lane['files'],resumed?:string){
   const read=capturedRead(directory,files),launch=JSON.parse(read('launch.json'));
   const session=JSON.parse(read('session.json')),initialize=JSON.parse(read('initialize.json'));
   const profile=JSON.parse(read('profile.json')),identity=JSON.parse(read('executable.json'));
@@ -448,7 +448,9 @@ function readEndedAgyPermission(directory:string,files:Lane['files']){
      profile.tool!=='agy'||profile.auth!=='subscription'||canonical(profile.env)!=='{}'||canonical(profile.files)!=='{}'||
      nativeProject.tool!=='agy'||nativeProject.workspace!==launch.cwd||
      sent[0]?.method!=='initialize'||canonical(reply(sent[0].id))!==canonical(initialize)||
-     sent[1]?.method!=='session/new'||canonical(sent[1].params)!==canonical({cwd:launch.cwd,mcpServers:[]})||
+     sent[1]?.method!==(resumed?'session/resume':'session/new')||
+     resumed&&(!initialize.agentCapabilities?.sessionCapabilities?.resume||sessionId!==resumed)||
+     canonical(sent[1].params)!==canonical({cwd:launch.cwd,mcpServers:[],...(resumed?{sessionId:resumed}:{})})||
      canonical(reply(sent[1].id))!==canonical(session)||
      sent.slice(2,sent.indexOf(prompt)).some(frame=>frame.method!=='session/set_config_option'||frame.params?.sessionId!==sessionId)||
      sent.slice(sent.indexOf(prompt)+1,failed?undefined:-1).some(frame=>frame.method)||
@@ -488,6 +490,28 @@ function readEndedAgyPermission(directory:string,files:Lane['files']){
   }
   const reason:AgyInterruption=unanswered.length?'formal_agy_permission_interrupted':'formal_agy_prompt_interrupted';
   return {launch,sessionId,unanswered,answered,observedTools,initialize:sent[0].params,inputSha256:hash(text),reason};
+}
+
+// A later transport can contain exactly one cancelled material prompt. It
+// must have closed while awaiting a single never-answered command. Do not
+// use this proof for implementations, edits, new sessions or silent retries.
+export function cancelledAgyPage(directory:string,stage:FormalStage,workspace:string,executable:string,sessionId:string){
+  const files=readClosedCapture(directory,agyCaptureNames(false,false),undefined,'agy-closed');
+  const ended=readEndedAgyPermission(directory,files,sessionId);
+  const attachment=readReviewAttachment(stage.directory);
+  const raw=capturedRead(directory,files)('stdin.ndjson'),sent=rpcFrames(raw);
+  const prompt=sent.find(r=>r.method==='session/prompt'),input=prompt.params.prompt[0].text;
+  const ref=JSON.parse(input).taskAndEvidence?.originalInput,body=JSON.parse(attachment.content.toString());
+  const permission=ended.unanswered[0];
+  if(stage.role!=='verifier_impact'||!/^round-[1-9]\d*\/impact-material-[1-9]\d*$/.test(stage.key)||
+      !sessionId||ended.launch.cwd!==workspace||ended.launch.command!==executable||ended.inputSha256!==stage.inputSha256||
+      ended.answered.length||ended.unanswered.length!==1||!permission||permission.path!==undefined||
+      ended.observedTools.size!==1||!ended.observedTools.has(permission.toolCallId)||
+      !Number.isSafeInteger(prompt.id)||ref?.path!==join(stage.directory,agyInputAttachment)||
+      ref.sha256!==attachment.sha256||ref.bytes!==attachment.bytes||
+      body.phase!=='fixed-review-material'||body.material?.sha256!==stage.materialSha256)
+    throw interruptedUnverified();
+  return {input,requestId:prompt.id as number,permission,files,attachmentSha256:attachment.sha256};
 }
 
 export async function observeInterruptedAgyPermission(directory:string,stage:FormalStage,workspace:string,executable:string,attached=false){

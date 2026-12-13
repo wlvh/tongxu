@@ -1216,7 +1216,17 @@ export class FormalReviews{
       closedBeforeReport&&
       !f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===initial.stage.key)&&
       !!lstatSync(join(initial.stage.directory,'native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile();
-    const canResumeReviewPage=canResumeInitial||canResumeVerification||canResumeExchange||holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
+    const canResumePeerPage=holdsTarget&&!stopped&&!stored&&!captureGap&&closedBeforeReport&&!!f.request.workflowReview&&
+      !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
+      !!f.request.agyLocalEvidence&&!f.request.budgets.length&&f.request.nativePrimaryLocalEvidence==='batched'&&
+      initial?.stage.key===roundPrefix+'correctness-initial'&&peer?.stage.key===roundPrefix+'impact-initial'&&
+      lastPage?.stage.key===roundPrefix+'impact-material-1'&&lastPage.stage.role==='verifier_impact'&&
+      lastPage.dispatched&&!lastPage.returned&&!!priorReviewer&&reviewSegment(priorReviewer,roundStages)>0&&
+      roundStages.slice(0,-1).every(s=>s.dispatched&&!!s.returned)&&
+      roundStages.slice(2,-1).every((s,i)=>s.stage.key===roundPrefix+'correctness-material-'+(i+1))&&
+      !f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===lastPage.stage.key)&&
+      !!lstatSync(join(peer.stage.directory+'-continued','exit.json'),{throwIfNoEntry:false})?.isFile();
+    const canResumeReviewPage=canResumePeerPage||canResumeInitial||canResumeVerification||canResumeExchange||holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
       last?.phase==='waiting'&&!!lastPage&&!lastPage.returned&&(
         !lastPage.dispatched&&last.detail?.reason==='formal_live_source_incomplete'||
@@ -1365,9 +1375,11 @@ export class FormalReviews{
     checkPageContinuation(proof);
     return this.transaction(()=>{
       const current=this.checkStageValue(id,key,observations),f=this.fixed(id);
-      if(!current.dispatched||current.returned||current.stage.role!=='reviewer'||current.stage.action.action!=='receive'||
+      const peer=proof.seat==='impact'&&current.stage.role==='verifier_impact'&&formalPeerIsAgy(f.request)&&
+        !!f.request.agyLocalEvidence&&key.endsWith('/impact-material-1');
+      if(!current.dispatched||current.returned||!peer&&current.stage.role!=='reviewer'||current.stage.action.action!=='receive'||
          current.stage.resources.length||!f.request.workflowReview||!f.request.nativePrimaryWorkspace||
-         !factStage(key)&&!/^round-[1-9]\d*\/correctness-(?:initial|material-[1-9]\d*|exchange)$/.test(key)||
+         !peer&&!factStage(key)&&!/^round-[1-9]\d*\/correctness-(?:initial|material-[1-9]\d*|exchange)$/.test(key)||
          proof.operation!==id||proof.key!==key||proof.inputSha256!==current.stage.inputSha256||
          f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===key))
         throw new Error('formal_original_sent_or_unknown_no_resend');
@@ -1403,7 +1415,15 @@ export class FormalReviews{
       if(!formalPeerNative(request,proof.native)||!request.peerMode&&!refs['prompt-boundaries.ndjson'])
         throw new Error('formal_original_impact_capture_unbound');
       if(formalPeerIsAgy(request)){
-        verifyFormalAgyPeer(request,s.stage,proof.native,originals,result.finalText);
+        const continued=this.fixed(id).events.find(e=>e.kind==='formal_review_page_continued'&&e.data.key===key)?.data;
+        if(continued&&(continued.seat!=='impact'||proof.native.sessionId!==continued.sessionId||
+           proof.followupSha256!==continued.followupSha256||!originals['interrupted-stdin.ndjson']||
+           !originals['interrupted-stdin.ndjson'].toString().trimEnd().split('\n').some(line=>{
+             const m=JSON.parse(line);
+             return m.method==='session/prompt'&&m.params.sessionId===continued.sessionId&&
+               hash(m.params.prompt[0].text)===s.stage.inputSha256;
+           }))||!continued&&proof.followupSha256!==undefined)throw new Error('formal_resume_original_changed');
+        verifyFormalAgyPeer(request,continued?{...s.stage,inputSha256:continued.followupSha256}:s.stage,proof.native,originals,result.finalText);
         const prefix='round-'+this.executionRound(this.fixed(id))+'/',primary=this.stage(id,prefix+'correctness-initial').returned?.proof.native;
         const first=key===prefix+'impact-initial'?proof.native:this.stage(id,prefix+'impact-initial').returned?.proof.native;
         if(!primary||!first||proof.native.sessionId===primary.sessionId||proof.native.sessionId!==first.sessionId)

@@ -1,4 +1,4 @@
-import {originalReviewBeforePage,confirmPageContinuation} from './formal-review-resume.js';
+import {originalReviewBeforePage,confirmPeerContinuation,confirmPageContinuation} from './formal-review-resume.js';
 import {reviewFileBytes,reviewExtraBytes} from './implementation-capture.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import {join} from 'node:path';
@@ -155,9 +155,16 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     host.activate(stage);
     if(!gpt){
       if(continuation){
-        if(stage.key!==continuation.summary.next||!continuation.repair&&stage.inputSha256!==continuation.summary.inputSha256||
-           await exists(laneDirectory('correctness'))||!continuation.repair&&await exists(laneDirectory('impact')))
-          throw new Error('formal_resume_original_changed');
+        const afterPeer='aborted' in continuation&&!!continuation.aborted;
+        if(afterPeer){
+          const page=host.q.formalReviews().stage(host.operation,continuation.summary.next);
+          if(name!=='correctness-exchange'||!page.returned?.proof.followupSha256||
+             page.stage.inputSha256!==continuation.summary.inputSha256||
+             page.returned.proof.native.sessionId!==continuation.sessionId||!kimi)
+            throw new Error('formal_resume_original_changed');
+        }else if(stage.key!==continuation.summary.next||!continuation.repair&&stage.inputSha256!==continuation.summary.inputSha256||
+            !continuation.repair&&await exists(laneDirectory('impact')))throw new Error('formal_resume_original_changed');
+        if(await exists(laneDirectory('correctness')))throw new Error('formal_resume_original_changed');
         await host.refreshReviewInput(stage,true);
         await continuation.currentPeer();
       }else if(!initial||await exists(stage.directory))throw new Error('formal_original_reviewer_context_not_owned');
@@ -279,7 +286,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const wireInput=envelope(input,originalInput);
     const reservedOriginal=reserveInput===undefined?undefined:fileText(reserveInput);
     const attachmentBytes=Math.max(Buffer.byteLength(originalInput??''),Buffer.byteLength(reservedOriginal??''));
-    const old=await host.original(key(name),wireInput,system);
+    const resumePage=continuation&&'aborted' in continuation&&continuation.aborted&&continuation.summary.next===key(name)?continuation:null;
+    const old=resumePage?null:await host.original(key(name),wireInput,system);
     if(old){
       if(contingency){lastCodexPeer=old.report;return {report:parse(old.report),sessionId:old.sessionId as string};}
       peerFinal={input:wireInput,sessionId:old.sessionId,requestId:old.requestId,final:old.finalText};
@@ -353,6 +361,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       await writeFixed(evidencePath,originalInput,nativeCaptureFileLimit);
     }
     input=wireInput;
+    if(resumePage){
+      const envelope=JSON.parse(wireInput);
+      if(resumePage.aborted!.input!==wireInput||!originalInput||resumePage.aborted!.attachmentSha256!==hash(originalInput))
+        throw new Error('formal_resume_original_changed');
+      input=canonical({...envelope,taskAndEvidence:{...envelope.taskAndEvidence,phase:'continue-interrupted-material',
+        originalInputSha256:hash(wireInput),instructions:'Continue only this cancelled material page in your existing review session. Read the saved originalInput attachment. The previous unanswered permission was not granted. Do not assume it ran or repeat any completed command. Report new findings and outstanding requests only, under the original rules.'}});
+      host.pageContinuation=await confirmPeerContinuation(resumePage,laneDirectory('impact'),peer.session.sessionId,hash(input));
+    }
     const {final,requestId}=await peer.prompt(input,config.timeoutMs,growth=>{
       if(reserveInput!==undefined){
         const exchange={jsonrpc:'2.0',id:Number.MAX_SAFE_INTEGER,method:'session/prompt',
@@ -395,7 +411,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer,agy);
     const native={company:agy?'Google':'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true,
       ...(agy?{tool:'agy',effort:selected.effort,billingRoute:'google_ai_subscription',subscriptionTier:personalAntigravityTier(peer.session)}:{})};
-    host.record(stage,{finalText:final,report},stageProof('verifier_impact',stage.inputSha256,stage.systemSha256,native),originals);
+    if(resumePage)originals['interrupted-stdin.ndjson']=await regular(join(laneDirectory('impact').slice(0,-'-continued'.length),'stdin.ndjson'),nativeCaptureFileLimit);
+    host.record(stage,{finalText:final,report},{...stageProof('verifier_impact',stage.inputSha256,stage.systemSha256,native),
+      ...(resumePage?{followupSha256:hash(input)}:{})},originals);
     return {report,sessionId};
   };
   const stageForPeer=()=>host.activeStage();

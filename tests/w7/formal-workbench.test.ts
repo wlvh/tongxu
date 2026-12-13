@@ -3606,7 +3606,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-initial','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split']:[]),'cold-verification','cold-verification-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-initial','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split']:[]),'cold-verification','cold-verification-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
@@ -3632,6 +3632,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const mixed=!!mode?.startsWith('cold-mixed'),resumeMixed=!!mode?.startsWith('cold-mixed-reopen');
  const interruptedKey='/fact-0'+(split?'-part-2':'');
  const coldPage=!!mode?.startsWith('cold-'),beforePage=coldPage||mode==='gap-before-page';
+ const peerCancelled=!!mode?.startsWith('cold-peer-page');
  const firstInterrupted=!!mode?.startsWith('cold-initial');
  const pageDeadline=!!mode?.startsWith('cold-initial-deadline');
  const interruptedFact=!!mode?.startsWith('cold-verification');
@@ -3777,6 +3778,34 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          }else{turn=1;result=original;}
        }if(m.method==='session/new'&&mode==='auth-required')`);
    }
+   if(peerCancelled){
+     const path=history+'.peer-cancel';
+     peerCode=peerCode.replace('agentCapabilities:{sessionCapabilities:', 'agentCapabilities:{loadSession:true,sessionCapabilities:')
+       .replace("if(mode==='partial')return;",`if(envelope.phase==='fixed-review-material'&&!fs.existsSync(${JSON.stringify(path)})){
+         const call={sessionUpdate:'tool_call',toolCallId:'cancelled-command',kind:'execute',status:'pending',rawInput:{CommandLine:'git status --short'}};
+         emit({method:'session/update',params:{sessionId:session,update:call}});
+         emit({method:'session/request_permission',id:'pending-1',params:{sessionId:session,toolCall:call,
+           options:[{optionId:'allow',kind:'allow_once'},{optionId:'deny',kind:'reject_once'}]}});
+         fs.writeFileSync(${JSON.stringify(path)},JSON.stringify(call));globalThis.incomplete=m.id;return;
+       }`)
+       .replace('if(!m.method)return;',`if(m.method==='session/close'&&globalThis.incomplete){
+         emit({id:m.id,result:{}});emit({id:globalThis.incomplete,result:{stopReason:'cancelled'}});return;
+       }if(!m.method)return;`)
+       .replace('for(const row of read(\'stdout\'))if(row.params?.update?.sessionUpdate===\'agent_message_chunk\')emit(row);',`
+       if(fs.existsSync(${JSON.stringify(path)})){
+         const call=JSON.parse(fs.readFileSync(${JSON.stringify(path)},'utf8'));
+         if(${mode==='cold-peer-page-mismatch'})call.rawInput.CommandLine='other';
+         emit({method:'session/update',params:{sessionId:session,update:{...call,
+           status:${mode==='cold-peer-page-active'?"'in_progress'":"'failed'"},rawOutput:{output:''}}}});
+       }`);
+     const observe=QueueFormalRoundHost.prototype.observeReview;
+     t.mock.method(QueueFormalRoundHost.prototype,'observeReview',function(this:QueueFormalRoundHost,stage:Parameters<typeof observe>[0]){
+       if(existsSync(path)&&!existsSync(path+'.noticed')){
+         writeFileSync(path+'.noticed','expired');throw Error('fresh_provider_owner_observation_required');
+       }
+       return observe.call(this,stage);
+     });
+   }
    if(firstInterrupted){
      // The last command was started but its terminal never reached the local
      // stream. The lookup and both history reads must independently agree.
@@ -3864,7 +3893,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            ]});
          }
        }
-       if(${resumeMixed}&&fs.existsSync(base.slice(0,-1)+'-continued/completed.json')){
+       if(${resumeMixed||peerCancelled}&&fs.existsSync(base.slice(0,-1)+'-continued/completed.json')){
          const file=base.slice(0,-1)+'-continued/',json=n=>JSON.parse(fs.readFileSync(file+n+'.json','utf8'));
          for(const [i,id] of json('binding').turnIds.entries()){
            turn++;
@@ -4180,6 +4209,29 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
      await f.controls.begin(f.entry.id,prepared.operation);
      restored=await ended(f,prepared.operation);
      assert.deepEqual(restored.fullStages.slice(0,3),original);
+     if(peerCancelled){
+       assert.equal(restored.detail?.reason,'fresh_provider_owner_observation_required',JSON.stringify(restored.detail));
+       assert.ok(restored.canResumeReviewPage);assert.equal(restored.stages.at(-1).key,'round-1/impact-material-1');
+       const saved=restored.fullStages.slice(0,-1),inputs=(await f.calls()).length+(await peer.calls()).length;
+       await f.controls.drain();
+       f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+         undefined,undefined,()=>snapshot);
+       await f.controls.begin(f.entry.id,prepared.operation);
+       restored=await ended(f,prepared.operation);
+       assert.deepEqual(restored.fullStages.slice(0,saved.length),saved);
+       if(mode!=='cold-peer-page'){
+         assert.equal(restored.phase,'waiting');
+         assert.equal((await f.calls()).length+(await peer.calls()).length,inputs);
+       }else{
+         assert.equal(restored.phase,'pass',JSON.stringify(restored.detail));
+         const completed=restored.fullStages[saved.length];
+         assert.ok(completed.proof.followupSha256);
+         assert.equal(completed.proof.native.sessionId,saved[1].proof.native.sessionId);
+         assert.equal(restored.stages.length+1,(await f.calls()).length+(await peer.calls()).length);
+         assert.equal((await f.controls.report(f.entry.id,prepared.operation)).phase,'pass');
+       }
+       return;
+     }
      if(mixed){
        if(testResume){
          assert.equal(restored.detail?.reason,'unsafe_workspace_entry',JSON.stringify(restored.detail));
