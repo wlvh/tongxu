@@ -3454,7 +3454,8 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+ mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-interrupted'?'native formal material interruption preserves both reports and releases only after a matching thread lookup':
  mode==='primary-permission'?'formal Codex primary accepts a bound native command decision in the original review session':
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
@@ -3472,10 +3473,24 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const unsent=mode==='unsent-peer'||unsentPrimary;
  const unsentReason=mode==='unsent-primary-usage'?'ordinary_usage_unavailable':'owner_original_source_unavailable';
  const primaryPermission=mode==='primary-permission';
- const latePage=mode==='page-interrupted';
+ const slow=!!mode?.startsWith('gap-'),latePage=mode==='page-interrupted'||slow;
  const permission=unsent||primaryPermission||latePage||['non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial'].includes(mode??'')?null:mode;
  const {f,peer}=await dualPrograms(t,'pass',unsent||primaryPermission||latePage?unusedDockerFixture:undefined,
-   latePage?await pagedFormalProject(t,false,9):undefined,mode==='expired-after-initial'||unsent);
+   latePage?await pagedFormalProject(t,false,9):undefined,mode==='expired-after-initial'||unsent,'normal',slow?300000:undefined);
+ const resumePage=join(f.root,'resume-page');
+ let observing:QueueFormalRoundHost|undefined;
+ let remote:Awaited<ReturnType<typeof import('../events/source-fixture.js')['sourceFixture']>>|undefined;
+ if(slow){
+   const {sourceFixture}=await import('../events/source-fixture.js');
+   const {sourceTick}=await import('../../src/event-tick.js');
+   remote=await sourceFixture(t,f.live.candidate.repository,true);
+   const {H,B,target,repository}=f.live.candidate,{issue}=f.live;
+   await remote.change({H,B,target,related:{['repos/'+repository+'/issues/'+issue.number]:{
+     number:issue.number,body:issue.body,html_url:issue.url
+   }}});
+   f.q.events().configure(Buffer.from(canonical({...remote.profile,pollIntervalMs:60000})));
+   await sourceTick(f.store);
+ }
  const history=join(f.root,'page-history.json');
  const model='gemini-4-neon',repository=f.live.candidate.repository;
  const promptBudget=2000;
@@ -3562,8 +3577,13 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        fs.writeFileSync(${file},JSON.stringify({...thread,status:{type:'notLoaded'},turns}));return;
      }if(mode==='host-unavailable'&&turn===1)`)
      .replace("rl.on('line',","rl.on('close',()=>process.exit(0));rl.on('line',");
+     if(slow){
+       code=code.replace('if(turn===3){','if(false&&turn===3){').replace(/finishReview=r=>[^;]+;/,
+         'finishReview=r=>{if(turn!==3)return finish(r);fs.writeFileSync('+file+',current);const resume=()=>{if(fs.existsSync('+JSON.stringify(resumePage)+'))finish(r);else setTimeout(resume,10);};resume();};');
+     }
      t.mock.method(QueueFormalRoundHost.prototype,'effect',function(this:QueueFormalRoundHost,...args:Parameters<typeof original>){
-       if(args[0].key.endsWith('correctness-material-2')&&existsSync(history))throw Error('authority_current_candidate_or_scope_mismatch');
+       if(slow)observing=this;
+       if(!slow&&args[0].key.endsWith('correctness-material-2')&&existsSync(history))throw Error('authority_current_candidate_or_scope_mismatch');
        return original.apply(this,args);
      });
    }
@@ -3614,6 +3634,55 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  }
  const prepared=await f.controls.prepare(f.entry.id,'formal-google-original');
  await f.controls.begin(f.entry.id,prepared.operation);
+ if(slow&&remote){
+   await waitFor(()=>exists(history));
+   const storage=f.q.formalReviews(),active=observing!,stage=active.activeStage();
+   const original=storage.state(prepared.operation).stages;
+   assert.deepEqual(original.map((s:any)=>!!s.returned),[true,true,true,false]);
+   const validity=Date.parse(f.q.events().status().subjects[0]!.validUntilAt);
+   // Exact 12 December timeline. This poll started with 59,302 ms left,
+   // its first attempt timed out after 60,426 ms, recovery took 91,597 ms.
+   const started=validity-59302;
+   const events=f.q.events(),pr=f.live.candidate.pr;
+   const poll=events.beginPoll(pr,join(f.store,'source-poll-'+pr+'-'+randomUUID()),true);
+   assert.ok(poll.started);
+   for(const now of [started+60426,validity+12643,validity+32286]){
+     const time=t.mock.method(Date,'now',()=>now);
+     try{
+       assert.equal(storage.currentSource(f.item).current,false);
+       assert.equal(storage.currentSource(f.item).observationPending,true);
+       active.observeReview(stage);
+       let writes=0;
+       assert.throws(()=>active.effect(stage,()=>{writes++;}),/candidate_no_longer_current/);
+       assert.equal(writes,0);
+     }finally{time.mock.restore();}
+   }
+   const {readEventSource}=await import('../../src/event-source.js');
+   if(mode==='gap-stop')await f.controls.stop(f.entry.id,prepared.operation);
+   if(mode==='gap-revoked')await f.owner.adopt({kind:'revoke',decision:f.entry.authorization.receive});
+   if(mode==='gap-moved')await remote.change({H:'d'.repeat(40)});
+   if(mode==='gap-moved'||mode==='gap-recovered'){
+     const observed=await readEventSource(events.configuration(),pr,poll.directory,poll.knownPublished);
+     assert.equal(observed.result.complete,true);
+     events.observe(pr,poll.sequence,observed);
+     events.reconcilePackets([f.item]);
+     assert.equal(storage.currentSource(f.item).current,mode==='gap-recovered');
+     assert.ok(!storage.currentSource(f.item).observationPending);
+   }
+   if(mode==='gap-recovered'){
+     assert.equal(storage.currentSource(f.item).current,true);
+     await writeFile(resumePage,'continue the existing turn');
+   }else{
+     const pending=await ended(f,prepared.operation);
+     assert.equal(pending.phase,'waiting');
+     assert.equal(pending.detail.reason,mode==='gap-moved'?'formal_candidate_no_longer_current':
+       mode==='gap-revoked'?'owner_decision_revoked':'formal_original_execution_stopped_or_unknown');
+     assert.deepEqual(pending.stages.map((s:any)=>s.returned),[true,true,true,false]);
+     assert.equal(pending.stages.length,4);
+     t.diagnostic(JSON.stringify({mode,reason:pending.detail?.reason,priorReports:3,newInputs:0}));
+     return;
+   }
+ }
  if(permission||primaryPermission){
   const get=async()=>(await f.controls.report(f.entry.id,prepared.operation)).nativeCommand;
   await waitFor(async()=>!!await get());
@@ -3632,6 +3701,17 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(slow){
+   assert.equal(report.phase,'pass',JSON.stringify(report.detail));
+   const stages=report.stages;
+   assert.equal(stages.filter((s:any)=>s.key.endsWith('-initial')).length,2);
+   assert.equal(stages.filter((s:any)=>s.key.endsWith('-exchange')&&s.returned).length,2);
+   assert.equal(stages.filter((s:any)=>s.key.endsWith('correctness-material-2')&&s.returned).length,1);
+   assert.equal(new Set(stages.map((s:any)=>s.key)).size,stages.length);
+   assert.equal((await f.calls()).length+(await peer.calls()).length,stages.length);
+   t.diagnostic(JSON.stringify({mode,firstReports:2,overlapGapMs:32287,exchangeCompleted:true,stages:stages.length}));
+   return;
+ }
  if(latePage){
    assert.equal(report.detail?.reason,'authority_current_candidate_or_scope_mismatch',JSON.stringify(report.detail));
    assert.equal(report.canCheckInterruptedReview,true);

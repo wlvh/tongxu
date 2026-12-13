@@ -147,7 +147,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
         ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
         ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,
-          ...nativePrimary,checkRunning:()=>host.effect(host.activeStage(),()=>{})}}:
+          ...nativePrimary,checkRunning:()=>host.observeReview(host.activeStage())}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
           check:async()=>{await host.refresh(host.activeStage());},
           call:async(p,before)=>host.activeStage().role==='fix'?(await host.factGate()).call(p,before):readonly!.call(p,before)
@@ -249,7 +249,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           scopeSource:config.scopeSource,disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
           ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
           ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,commandApproval:true as const,...nativePrimary,
-            checkRunning:()=>host.effect(host.activeStage(),()=>{})},arrangementSource:'Independent same-company emergency review in its own project checkout'}:{}),
+            checkRunning:()=>host.observeReview(host.activeStage())},arrangementSource:'Independent same-company emergency review in its own project checkout'}:{}),
           beforeTurn:async()=>{await host.refresh(stageForPeer());if(nativePeer)await workspaceCurrent();},beforeSendSync:()=>host.assertCombinationCurrent(),
           dispatchGate:effect=>host.submit(stageForPeer(),effect)
         });
@@ -300,7 +300,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         growth['prompt-boundaries.ndjson']=growth['prompt-boundaries.ndjson']!+512;
       }
       if(!captureFits('impact',growth,replyHeadroom*(reserveInput===undefined?1:2),attachmentBytes))throw new FormalCaptureBudgetExceeded();
-    },()=>host.refresh(stage),effect=>host.submit(stage,effect),nativePeer?()=>host.effect(stage,()=>{}):undefined,wait.reviewIdleTimeoutMs);
+    },()=>host.refresh(stage),effect=>host.submit(stage,effect),nativePeer?()=>host.observeReview(stage):undefined,wait.reviewIdleTimeoutMs);
     if(nativePeer&&(await gitReadOnly(peerWorkspace,['rev-parse','HEAD'])!==candidate.H||
        await gitReadOnly(peerWorkspace,['status','--porcelain','--untracked-files=all'])))
       throw new Error('formal_original_impact_workspace_changed');

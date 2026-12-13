@@ -1147,13 +1147,14 @@ export class FormalReviews{
     this.event('stage_prepared',id,{stage,planSha256:hash(canonical(stage)),resourceRequests:stage.resources.map(resourceRequestHash)});
     return this.stage(id,stage.key);
   });}
-  check(id:string,observations?:OwnerObservation[]){
+  check(id:string,observations?:OwnerObservation[]){return this.checkOperation(id,observations,false);}
+  private checkOperation(id:string,observations:OwnerObservation[]|undefined,monitor:boolean){
     this.mode();const f=this.fixed(id),op=this.operation(id),claim=this.db.prepare('SELECT * FROM claims WHERE operation=?').get(id) as Row|undefined;
     if(f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request)||
        f.events.some(e=>e.kind==='formal_review_terminal'||e.kind==='formal_review_capture_gap'||e.kind==='formal_review_candidate_cancelled')||
        op.status!=='running'||!claim||claim.generation!==op.generation)throw new Error('formal_original_execution_stopped_or_unknown');
     const source=this.source(f.registration.item);
-    if(!source.current||source.prerequisites.length||source.packet!==op.packet||source.candidate.H!==f.request.candidate.H||
+    if(!source.current&&!(monitor&&source.observationPending)||source.prerequisites.length||source.packet!==op.packet||source.candidate.H!==f.request.candidate.H||
        source.candidate.B!==f.request.candidate.B||source.candidate.targetRef!==f.request.candidate.target)
       throw new Error('formal_candidate_no_longer_current');
     assertIntegrationMaterial(f.request,source);
@@ -1163,10 +1164,20 @@ export class FormalReviews{
     return f;
   }
   checkStage(id:string,key:string,observations:OwnerObservation[],effect?:()=>void){return this.transaction(()=>this.checkStageValue(id,key,observations,effect));}
-  private checkStageValue(id:string,key:string,observations:OwnerObservation[],effect?:()=>void){
-    const f=this.check(id);
+  // No callback, submission or write capability is exposed by this check.
+  observeSentReview(id:string,key:string,observations:OwnerObservation[]){
+    this.transaction(()=>{this.checkStageValue(id,key,observations,undefined,true);});
+  }
+  private checkStageValue(id:string,key:string,observations:OwnerObservation[],effect?:()=>void,monitor=false){
+    const f=this.checkOperation(id,undefined,monitor);
     if(f.request.workflowReview&&!key.startsWith('round-'+this.executionRound(f)+'/'))throw new Error('formal_original_round_replaced');
-    const s=this.stage(id,key),action=this.authority.refreshReservedAction(s.stage.authorityIntent,observations);if(s.returned&&s.stage.role!=='fix'||f.events.some(e=>e.kind==='formal_review_resource_phase_completed'&&e.data.authorityIntent===s.stage.budgetIntent)||canonical(action.request)!==canonical(s.stage.action)||action.authorization!==s.stage.authorization||action.role!==s.stage.actorRole||(action.executionKind==='fixture')!==(f.request.executionKind==='fixture'))throw new Error('formal_exact_stage_authority_required');for(const request of s.stage.resources)this.resources().requireHeldForExecution(resourceRequestHash(request),id,s.stage.budgetIntent);effect?.();return s;
+    const s=this.stage(id,key);
+    if(monitor&&(!f.request.workflowReview||!s.dispatched||s.returned||effect||
+       !['reviewer','verifier_impact'].includes(s.stage.role)||s.stage.action.action!=='receive'))
+      throw new Error('formal_original_sent_review_required');
+    const action=monitor?this.authority.observeReservedReview(s.stage.authorityIntent,observations):
+      this.authority.refreshReservedAction(s.stage.authorityIntent,observations);
+    if(s.returned&&s.stage.role!=='fix'||f.events.some(e=>e.kind==='formal_review_resource_phase_completed'&&e.data.authorityIntent===s.stage.budgetIntent)||canonical(action.request)!==canonical(s.stage.action)||action.authorization!==s.stage.authorization||action.role!==s.stage.actorRole||(action.executionKind==='fixture')!==(f.request.executionKind==='fixture'))throw new Error('formal_exact_stage_authority_required');for(const request of s.stage.resources)this.resources().requireHeldForExecution(resourceRequestHash(request),id,s.stage.budgetIntent);effect?.();return s;
   }
   dispatched(id:string,key:string,observations:OwnerObservation[]){return this.transaction(()=>{const s=this.checkStageValue(id,key,observations);if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');this.event('stage_dispatched',id,{key,inputSha256:s.stage.inputSha256});return this.stage(id,key);});}
   effect<T>(id:string,key:string,observations:OwnerObservation[],effect:()=>T,firstInput=false):T{return this.transaction(()=>{const s=this.checkStageValue(id,key,observations);if(firstInput){if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');this.event('stage_dispatched',id,{key,inputSha256:s.stage.inputSha256});}return effect();});}

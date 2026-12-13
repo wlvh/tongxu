@@ -268,7 +268,7 @@ export class AuthorityRecords {
        Date.parse(observation.lastIssueCloseAt)>=Date.parse(observation.createdAt))
       throw new Error('owner_delegated_work_ended');
   }
-  private check(request:ActionRequest,role:AuthorityRole,authorization:string,observations:OwnerObservation[]){
+  private check(request:ActionRequest,role:AuthorityRole,authorization:string,observations:OwnerObservation[],monitor=false){
     const {profile}=this.profile();parseActionRequest(request);
     if(!roleCanRequest(role,request.action))throw new Error('trusted_role_cannot_request_action');
     if(request.repository.toLowerCase()!==profile.repository.toLowerCase())throw new Error('authority_repository_mismatch');
@@ -286,7 +286,8 @@ export class AuthorityRecords {
     let binding:Row|null=null;
     if(request.item!==null){
       if(request.candidateSource&&role!=='background')throw new Error('authority_candidate_source_role_invalid');binding=this.currentItem(request.item,request.candidateSource);if(request.candidateSource&&canonical(binding.candidateSource)!==canonical(request.candidateSource))throw new Error('authority_candidate_source_binding_required');const c=binding.candidate,context=binding.context;
-      if(!binding.current||c.repository.toLowerCase()!==request.repository.toLowerCase()||c.targetRef!==request.target||c.H!==request.candidate?.H||c.B!==request.candidate?.B||(binding.subjectSha256??null)!==request.candidate?.subjectSha256||context.scope.id!==scope.scopeId||context.scope.version!==scope.scopeVersion)throw new Error('authority_current_candidate_or_scope_mismatch');
+      const observing=monitor&&binding.observationPending===true&&request.action==='receive'&&role==='background';
+      if(!binding.current&&!observing||c.repository.toLowerCase()!==request.repository.toLowerCase()||c.targetRef!==request.target||c.H!==request.candidate?.H||c.B!==request.candidate?.B||(binding.subjectSha256??null)!==request.candidate?.subjectSha256||context.scope.id!==scope.scopeId||context.scope.version!==scope.scopeVersion)throw new Error('authority_current_candidate_or_scope_mismatch');
       // Coordination can record how to unblock an exact candidate. It grants
       // no implementation/receive/merge permission while prerequisites wait.
       if(binding.prerequisites.length&&request.action!=='coordinate')throw new Error('authority_prerequisites_unmet');
@@ -313,11 +314,17 @@ export class AuthorityRecords {
   reservedAction(requestId:string){return this.transaction(()=>{
     this.profile();const old=this.events('authority-intent:'+requestId,'authority_action_reserved')[0];if(!old)throw new Error('authority_original_intent_missing');return old.data;
   });}
-  refreshReservedAction(requestId:string,observations:OwnerObservation[]){return this.transaction(()=>{
+  refreshReservedAction(requestId:string,observations:OwnerObservation[]){return this.reserved(requestId,observations,false);}
+  observeReservedReview(requestId:string,observations:OwnerObservation[]){
+    const {request,role,authorization,executionKind}=this.reserved(requestId,observations,true);
+    if(role!=='background'||request.action!=='receive')throw new Error('formal_exact_stage_authority_required');
+    return {request,role,authorization,executionKind};
+  }
+  private reserved(requestId:string,observations:OwnerObservation[],monitor:boolean){return this.transaction(()=>{
     this.profile();const old=this.events('authority-intent:'+requestId,'authority_action_reserved')[0];if(!old)throw new Error('authority_original_intent_missing');
     // Rechecking an original reservation is not a second reservation. Consumers
     // still bind the original operation and cannot infer an unknown was unsent.
-    const current=this.check(old.data.request,old.data.role,old.data.authorization,observations);
+    const current=this.check(old.data.request,old.data.role,old.data.authorization,observations,monitor);
     if(current.binding?.packet!==old.data.binding?.packet||current.binding?.fingerprint!==old.data.binding?.fingerprint)throw new Error('authority_reserved_material_changed');
     return {...current,requestId,state:old.data.state};
   });}

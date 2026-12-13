@@ -86,10 +86,29 @@ export function currentEventSource(db:DatabaseSync,c:Pick<Candidate,'repository'
         });
       bound=true;
     }
-    const current=s.complete===true&&index?.result.complete===true&&index.profileSha256===hash(canonical(p))&&
+    const same=index?.result.complete===true&&index.profileSha256===hash(canonical(p))&&
       canonical(index.result.candidate)===canonical(observed)&&matches&&observed.H===c.H&&observed.targetRef===c.targetRef&&
-      Date.parse(s.validUntilAt)>=Date.now()&&(!c.observedAt||Date.parse(index.observedAt)>=Date.parse(c.observedAt));
-    return {registered:true,current:Boolean(current),materialBound:Boolean(current&&bound),state:s,index,profile:p,reason:!s.complete?'source_unavailable_or_not_observed':!current?'source_candidate_changed_or_expired':item&&packet&&!bound?'new_source_material_requires_binding':null};
+      (!c.observedAt||Date.parse(index.observedAt)>=Date.parse(c.observedAt));
+    const current=s.complete===true&&same&&Date.parse(s.validUntilAt)>=Date.now();
+    // Only the already bound, unchanged candidate can wait for a fresh
+    // observation. A partial response that shows target movement also fences it.
+    let observationPending=false;
+    if(!current&&bound&&!selected&&s.lastGoodProjectionSha256&&Number.isFinite(Date.parse(s.validUntilAt))){
+      const previous=JSON.parse(bytes(db,s.lastGoodProjectionSha256).toString()),last=previous.result.candidate;
+      const priorMatches=previous.profileSha256===hash(canonical(p))&&previous.result.complete&&last?.state==='open'&&
+        last.H===c.H&&last.B===c.B&&last.targetRef===c.targetRef&&
+        (!c.observedAt||Date.parse(previous.observedAt)>=Date.parse(c.observedAt));
+      const partial=s.complete===false&&index?.result.complete===false&&index.profileSha256===previous.profileSha256&&
+        index.records.every((entry:Row)=>{
+          if(!['pr','target'].includes(entry.kind))return true;
+          if(entry.status!==200)return entry.status>=500;
+          const value=JSON.parse(bytes(db,entry.sha256).toString());
+          return entry.kind==='pr'?value.state==='open'&&value.head?.sha===c.H&&value.base?.ref===c.targetRef&&
+            value.number===c.pr&&value.base?.repo?.id===p.repositoryId:value.object?.sha===c.B;
+        });
+      observationPending=!!priorMatches&&(same&&s.projectionSha256===s.lastGoodProjectionSha256||partial);
+    }
+    return {registered:true,current:Boolean(current),materialBound:Boolean(current&&bound),...(observationPending?{observationPending:true}:{}),state:s,index,profile:p,reason:!s.complete?'source_unavailable_or_not_observed':!current?'source_candidate_changed_or_expired':item&&packet&&!bound?'new_source_material_requires_binding':null};
   }catch(e){return {registered:true,current:false,materialBound:false,reason:e instanceof Error?e.message:'event_source_unknown'};}
 }
 /** Derive the comparison baseline from intact original W1 responses, never

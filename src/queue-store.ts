@@ -1496,7 +1496,10 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   private authorityItem(id:string,source?:import('./authority-contract.js').AuthorityCandidateSource):Row {
     if(source)return this.memberSourceRecords().subject(id,source);
     const item=this.item(id),packet=this.packet(item.current_packet),evidence=this.packetEvidence(packet),summary=this.effectiveSummary(item,packet);
-    return {item:id,packet:item.current_packet,fingerprint:packet.fingerprint,candidate:evidence.manifest.candidate,context:evidence.context,subjectSha256:summary.composition?.sha256??null,current:!item.observation_conflict&&this.receiverCandidateCurrent(item),prerequisites:this.prerequisites(item),evidenceComplete:summary.evidenceComplete,tree:summary.tree};
+    const current=!item.observation_conflict&&this.receiverCandidateCurrent(item);
+    const observationPending=!current&&!item.observation_conflict&&!summary.composition&&!summary.actualMerge&&
+      this.eventSourceStates(item)[0]?.observationPending===true&&this.receiverCandidateCurrent(item,false,true);
+    return {item:id,packet:item.current_packet,fingerprint:packet.fingerprint,candidate:evidence.manifest.candidate,context:evidence.context,subjectSha256:summary.composition?.sha256??null,current,...(observationPending?{observationPending:true}:{}),prerequisites:this.prerequisites(item),evidenceComplete:summary.evidenceComplete,tree:summary.tree};
   }
   authority(): AuthorityRecords { return new AuthorityRecords(this.db,fn=>this.transaction(fn),(id,source)=>this.authorityItem(id,source),{check:p=>this.deliveryRecords(fn=>fn()).checkOutcome(p),record:sha=>this.deliveryRecords(fn=>fn()).recordOutcome(sha)}); }
   withOwnerTask<T>(item:string,scopeId:string,target:string,action:(a:AuthorityRecords)=>T,currentWrite=false):T{
@@ -3101,10 +3104,11 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
   }
   private eventSourceStates(item:Row):Row[]{if(parse(item,'candidate').kind==='development-task')return [];const composition=parse(this.packet(item.current_packet),'summary').composition;return (composition?currentMembers(composition):[parse(item,'candidate')]).map((c:Candidate)=>currentEventSource(this.db,effectiveEventCandidate(c,item.latest_source_observation),item.id,item.current_packet));}
   private eventSourceGaps(item:Row):string[]{return this.eventSourceStates(item).filter(s=>s.registered&&(!s.current||!s.materialBound)).map(s=>s.reason??'current_event_source_and_material_required');}
-  private receiverCandidateCurrent(item: Row,ignoreIntegration=false): boolean {
+  private receiverCandidateCurrent(item: Row,ignoreIntegration=false,observingSentReview=false): boolean {
     if(!ignoreIntegration){try{this.integrationMaterial(this.packet(item.current_packet),true);}catch{return false;}}
     if(parse(item,'candidate').kind==='development-task'){this.taskRecords().current(item.id);return true;}
-    if(this.eventSourceGaps(item).length)return false;
+    if(this.eventSourceStates(item).some(s=>s.registered&&(!s.current||!s.materialBound)&&
+        !(observingSentReview&&s.observationPending)))return false;
     // The actual merge is immutable. Its original closed-PR receipt and W2
     // tree, rather than another packet's open-PR watermark, fix this subject.
     if(parse(this.packet(item.current_packet),'summary').actualMerge){

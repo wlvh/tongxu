@@ -275,6 +275,18 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if((this.request.projectCombination||this.refreshCombination)&&!this.checkCombination)throw new Error('formal_original_project_work_changed');
   this.checkCombination?.();
  }
+ // Only a dispatched reviewer may continue reading its frozen input
+ // during a transient source gap. All new effects still go through effect().
+ observeReview(stage:FormalStage){
+  try{this.effect(stage,()=>{});}
+  catch(error){
+    if(!(error instanceof Error)||!['formal_candidate_no_longer_current','authority_current_candidate_or_scope_mismatch'].includes(error.message)||
+       !this.records().currentSource(this.request.item).observationPending||stage.role==='fix'||
+       (this.material.sourceEvidence as Row|undefined)?.integrationReview)throw error;
+    this.accepting();this.assertCombinationCurrent();
+    this.records().observeSentReview(this.operation,stage.key,this.observations);
+  }
+ }
  effect<T>(stage:FormalStage,effect:()=>T,firstInput=false):T{
   this.accepting();
   const send=()=>{
