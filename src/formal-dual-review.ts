@@ -134,7 +134,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   let attemptedStage:string|undefined;
   const stageProof=(role:string,inputSha256:string,systemSha256:string,native:unknown)=>({
     role,inputSha256,systemSha256,candidate:source,completeCapture:true,executionKind:kind,native,
-    ...(continuation?{captureSegment:role==='verifier_impact'?continuation.peerSegment:continuation.primarySegment}:{})
+    ...(continuation&&!(continuation.first&&role==='verifier_impact')?{captureSegment:role==='verifier_impact'?continuation.peerSegment:continuation.primarySegment}:{})
   });
   const capturePrompt=async(name:string,input:string,schema:unknown,fix?:OwnedFormalFact,reserveInput?:string)=>{
     const attach=host.request.nativePrimaryLocalEvidence&&/^correctness-material-[1-9]\d*$/.test(name);
@@ -188,7 +188,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     attemptedStage=key(name);
     const captureBudget={reserveInput:reserveInput===undefined?undefined:primaryWire(reserveInput),
       accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom,bytes?.length??0)};
-    const followup=interrupted&&continuation.verification?canonical({
+    const followup=interrupted&&continuation.first?canonical({
+      phase:'continue-interrupted-initial',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
+      instructions:'The previous initial review was interrupted when the current authorization observation expired. Authorization and the exact candidate have been rechecked. Continue your independent initial review from the evidence and commands already in this thread. Preserve prior observations. Do not repeat completed experiments. Identify any incomplete test separately. Return your complete initial report under the original scope. You may still request missing material.',
+      material:{candidate:source,sha256:material.sha256},responseShape:schema
+    }):interrupted&&continuation.verification?canonical({
       phase:'continue-interrupted-verification',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
       instructions:'The authorization observation expired during your previous verification. The host has checked it again. Continue the same verification in this thread. Use the original entire batch, other-seat input if any, and investigation. Return a complete assessment of every original ID, without repeating completed commands.',
       batchSha256:JSON.parse(logicalInput).batch.sha256,material:{candidate:source,sha256:material.sha256},responseShape:schema
@@ -324,7 +328,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       return {report,sessionId:native.sessionId};
     }
     if(!kimi){
-      if(continuation){
+      if(continuation&&!continuation.first){
         if(!agy||!nativePeer||!peerFinal||peerFinal.sessionId!==continuation.sessionId||await exists(laneDirectory('impact')))
           throw new Error('formal_resume_original_changed');
         await continuation.currentPeer();
@@ -386,7 +390,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       if(bytes+evidence.length>nativeTurnCaptureLimit+outputReserve)throw new FormalCaptureRetentionExceeded();
       originals['agy-review-input.json']=evidence;
     }
-    appendPrevious(originals);
+    if(!continuation?.first)appendPrevious(originals);
     await retainKimiDataConfig(kimi.directory,kimi.profile,originals);
     verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer,agy);
     const native={company:agy?'Google':'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true,

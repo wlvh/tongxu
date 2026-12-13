@@ -998,10 +998,17 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    const interruptedAnswer=truncated?events.filter(e=>e.method==='item/agentMessage/delta'&&e.params.itemId===answers[0].id)
      .map(e=>e.params.delta).join(''):undefined;
    const commands=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command,declinedIn:declined.get(id)}));
+   // A sleep can cut the local wire before the original command's exit.
+   // Only an interrupted first review may defer an absent terminal to the
+   // separate closed-thread lookup and the two native history reads. A local
+   // conflicting terminal is never overridden by a later observation.
+   const first=!link&&!truncated&&count===1;
    if(truncated&&!interruptedAnswer||commands.some(c=>typeof c.id!=='string'||!c.id||typeof c.command!=='string')||
-      new Set(commands.map(c=>c.id)).size!==commands.length||commands.some(c=>
-     !events.some(e=>e.method==='item/completed'&&e.params.item.id===c.id&&e.params.item.command===c.command&&
-       ended(e.params.item,turnId))))fail();
+      new Set(commands.map(c=>c.id)).size!==commands.length||commands.some(c=>{
+        const terminal=events.filter(e=>e.method==='item/completed'&&e.params.item.id===c.id);
+        if(!terminal.length)return !first||!!c.declinedIn;
+        return terminal.length!==1||terminal[0].params.item.command!==c.command||!ended(terminal[0].params.item,turnId);
+      }))fail();
    messages.push({turnId,input:text,final:null,interruptedAnswer,commands});
  }
  return {binding,executable:launch.command,model:settings.model,modelProvider:settings.modelProvider,status:'interrupted',previousMessages:messages,

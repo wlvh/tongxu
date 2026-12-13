@@ -102,7 +102,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  private async observeEndedDual(onlyInterruptedPage?:string){
   const state=this.records().state(this.operation);
   const stages=this.roundStages(state);
-  if(!state.request.workflowReview||this.ownsDual()||!stages.some(s=>s.returned)||
+  const first=stages.length===1&&!!onlyInterruptedPage&&onlyInterruptedPage.endsWith('/correctness-initial')&&
+    stages[0]!.stage.key===onlyInterruptedPage&&stages[0]!.dispatched&&!stages[0]!.returned;
+  if(!state.request.workflowReview||this.ownsDual()||!first&&!stages.some(s=>s.returned)||
      stages.some(s=>s.dispatched&&(!s.returned&&s.stage.key!==onlyInterruptedPage||s.stage.role==='fix')))throw new Error('formal_dual_replacement_not_verified');
   const ended=[];
   for(const [initial,lane,method] of [
@@ -124,8 +126,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     if(lane==='verifier_impact'&&this.request.nativePeerWorkspace&&!ownedProcessGroupEnded(process.pid))
       throw new Error('formal_native_peer_process_group_active_or_unknown');
     const stdin=await regular(join(directory,'stdin.ndjson'),24*1024*1024),stdout=await regular(join(directory,'stdout.ndjson'),reviewOutputBytes);
-    const pendingInOriginal=lane==='reviewer'&&!!onlyInterruptedPage&&/\/fact-/.test(onlyInterruptedPage)&&
-      !stages.some(s=>s.stage.role===lane&&s.returned?.proof.originals['source-continuation.json']);
+    const pendingInOriginal=lane==='reviewer'&&(first||!!original.returned?.proof.followupSha256||
+      !!onlyInterruptedPage&&/\/fact-/.test(onlyInterruptedPage)&&
+      !stages.some(s=>s.stage.role===lane&&s.returned?.proof.originals['source-continuation.json']));
     if(stdin.toString().split('\n').filter(line=>line&&JSON.parse(line).method===method).length!==returned.length+Number(pendingInOriginal))throw new Error('formal_dual_replacement_dispatch_unresolved');
     for(const stage of returned){
       const originals=stage.returned!.proof.originals;
@@ -162,7 +165,15 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    await this.refreshReviewInput(this.roundStages(state).at(-1)!.stage,true);
    const last=this.roundStages(state).at(-1)!;
    const original=await this.observeEndedDual(last.dispatched?last.stage.key:undefined);
-   if(original.ended.length!==2||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
+   const first=last.stage.key.endsWith('/correctness-initial');
+   if(original.ended.length!==(first?1:2)||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
+   if(first){
+     const executable=this.aiSelections.reviewer?.executable??this.config.codexExecutable;
+     const capture=await observeInterruptedFormalReview(this.directory,last.stage,original.workspace.workspace,executable);
+     await this.refreshReviewInput(last.stage,true);
+     await (this.projectPlanPromise=this.prepareProjectPlan(true));
+     return {...original,repair:null,first:capture};
+   }
    await (this.projectPlanPromise=this.prepareProjectPlan(true));
    return {...original,repair:null};
  }

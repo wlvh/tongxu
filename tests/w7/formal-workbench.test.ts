@@ -3606,7 +3606,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split']:[]),'cold-verification','cold-verification-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-initial','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split']:[]),'cold-verification','cold-verification-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
@@ -3632,6 +3632,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const mixed=!!mode?.startsWith('cold-mixed'),resumeMixed=!!mode?.startsWith('cold-mixed-reopen');
  const interruptedKey='/fact-0'+(split?'-part-2':'');
  const coldPage=!!mode?.startsWith('cold-'),beforePage=coldPage||mode==='gap-before-page';
+ const firstInterrupted=!!mode?.startsWith('cold-initial');
  const interruptedFact=!!mode?.startsWith('cold-verification');
  const closedExchange=interruptedFact||mode==='cold-output-limit'||mode==='cold-output-changed';
  const closedDuringPage=closedExchange||mode==='cold-submitted'||mode==='cold-command-busy'||mode==='cold-terminal-changed';
@@ -3750,7 +3751,32 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  }
  if(!('id'in m))return;let result={};`);
    }
-   if(coldPage){
+   if(firstInterrupted){
+     // The last command was started but its terminal never reached the local
+     // stream. The lookup and both history reads must independently agree.
+     code=code.replace("if(m.method==='thread/start')",`if(['thread/read','thread/resume'].includes(m.method)){
+       const base='../../round-1-correctness-initial/',get=file=>JSON.parse(fs.readFileSync(base+file+'.json','utf8'));
+       const saved=get('thread'),binding=get('binding'),inputs=get('inputs');
+       thread=saved.thread;turn=1;
+       const turnId=binding.turnIds[0],item=JSON.parse(fs.readFileSync(${JSON.stringify(history)},'utf8'));
+       const prior={id:turnId,status:'interrupted',items:[
+         {type:'userMessage',content:[{type:'text',text:${mode==='cold-initial-other'?"'other input'":"inputs[0].input"}}]},
+         {...item,status:${mode==='cold-initial-active'?"'inProgress'":"'failed'"},exitCode:-1}]};
+       emit({id:m.id,result:m.method==='thread/resume'?saved:{thread:{...thread,turns:[prior],status:{type:'idle'}}}});return;
+     }if(m.method==='thread/start')`)
+     .replace("if(mode==='host-unavailable'&&turn===1)",`if(turn===1){
+       const item={type:'commandExecution',command:'git status --short',id:'first-command',status:'inProgress'};
+       emit({method:'item/started',params:{threadId:thread.id,turnId:current,item}});
+       fs.writeFileSync(${JSON.stringify(history)},JSON.stringify(item));return;
+     }
+     if(turn===2&&context.phase!=='continue-interrupted-initial')throw Error('repeated_initial');
+     if(mode==='host-unavailable'&&turn===1)`);
+     const observe=QueueFormalRoundHost.prototype.observeReview;let paused=false;
+     t.mock.method(QueueFormalRoundHost.prototype,'observeReview',function(this:QueueFormalRoundHost,stage:Parameters<typeof observe>[0]){
+       if(!paused&&existsSync(history)){paused=true;throw Error('fresh_provider_owner_observation_required');}
+       return observe.call(this,stage);
+     });
+   }else if(coldPage){
      const limitHistory=history+'.exchange',factHistory=history+'.verification';
      if(mixed){
        peerCode=peerCode.replace("verdict:'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[]",
@@ -4070,6 +4096,40 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(firstInterrupted){
+   assert.equal(report.detail?.reason,'fresh_provider_owner_observation_required');
+   assert.ok(report.canResumeReviewPage);assert.equal(report.canCheckInterruptedReview,false);
+   assert.equal((await f.calls()).length,1);assert.equal((await peer.calls()).length,0);
+   const original=f.q.formalReviews().state(prepared.operation).stages[0]!.stage;
+   const stdin=join(original.directory,'stdin.ndjson'),input=await readFile(stdin);
+   await f.controls.drain();
+   f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+     undefined,undefined,()=>snapshot);
+   if(mode==='cold-initial-stopped'){
+     await f.controls.stop(f.entry.id,prepared.operation);
+     assert.equal((await f.controls.report(f.entry.id,prepared.operation)).canResumeReviewPage,false);
+   }else{
+     await f.controls.begin(f.entry.id,prepared.operation);
+     const restored=await ended(f,prepared.operation);
+     if(mode==='cold-initial'){
+       assert.equal(restored.phase,'pass',JSON.stringify(restored.detail));
+       assert.equal(restored.fullStages[0].proof.inputSha256,original.inputSha256);
+       assert.ok(restored.fullStages[0].proof.followupSha256);
+       assert.equal(restored.stages.filter((s:any)=>s.key.endsWith('-initial')&&s.returned).length,2);
+       assert.equal(restored.stages.filter((s:any)=>s.key.endsWith('-exchange')&&s.returned).length,2);
+       assert.equal(new Set(restored.fullStages.map((s:any)=>s.proof.native.sessionId)).size,2);
+       assert.equal(restored.stages.length+1,(await f.calls()).length+(await peer.calls()).length);
+       assert.equal((await f.controls.report(f.entry.id,prepared.operation)).phase,'pass');
+     }else{
+       assert.equal(restored.phase,'waiting');assert.ok(restored.holdsTarget);
+     }
+   }
+   if(mode!=='cold-initial'){
+     assert.equal((await f.calls()).length,1);assert.equal((await peer.calls()).length,0);
+   }
+   assert.deepEqual(await readFile(stdin),input);
+   return;
+ }
  if(beforePage){
    let restored=report;
    if(coldPage){

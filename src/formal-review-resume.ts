@@ -24,12 +24,32 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  if(!prior)return null;
  const {stages,ended}=prior,primary=stages[0]!,peer=stages[1]!,next=stages.at(-1)!;
  const repair=prior.repair;
+ if('first' in prior&&prior.first){
+   const initial=primary.stage.directory,impact=join(host.directory,'round-'+host.round+'-impact-initial');
+   const history=await interruptedReviewPage(initial,'resume'),{binding}=history;
+   if(stages.length!==1||!primary.dispatched||primary.returned||binding.run!==host.directory||
+      binding.workspace!==prior.workspace!.workspace||binding.sessionId!==prior.first.lane.sessionId||
+      binding.inputManifestSha256!==host.material.sha256||binding.candidate.H!==host.request.candidate.H||
+      history.previousMessages.length!==1||history.previousMessages[0]!.final!==null||
+      hash(history.previousMessages[0]!.input)!==primary.stage.inputSha256)fail();
+   const currentPeer=async()=>{
+     if(await exists(impact)||await exists(join(host.directory,'round-'+host.round+'-impact-project-worktree')))fail();
+   };
+   await currentPeer();
+   const summary={head:host.request.candidate.H,operation:host.operation,ended,next:primary.stage.key,
+     inputSha256:primary.stage.inputSha256,primarySession:binding.sessionId,firstReadback:prior.first.proof};
+   return {initial,impact,summary,sessionId:undefined,exchange:false,verification:false,primarySource:initial,
+     peerDestination:impact,repair:null,primarySegment:1,peerSegment:0,interrupted:{
+       turnId:binding.turnIds[0]!,sessionId:binding.sessionId,proofSha256:history.proofSha256
+     },previousKeys:new Set<string>(),currentPeer,first:true as const};
+ }
  const active=repair?stages:stages.slice(0,-1);
  const exchange=next.stage.key.endsWith('/correctness-exchange');
  const verification=!!factStage(next.stage.key);
  const priorPrimary=active.findLast(row=>row.stage.role==='reviewer')!;
  const priorPeer=active.findLast(row=>row.stage.role==='verifier_impact')!;
- const lastPrimary=verification||exchange||repair?reviewSegment(priorPrimary,active):Number(next.dispatched);
+ const firstResumed=!!primary.returned?.proof.followupSha256;
+ const lastPrimary=verification||exchange||repair||firstResumed?reviewSegment(priorPrimary,active):Number(next.dispatched);
  const lastPeer=reviewSegment(priorPeer,active);
  const primarySource=reviewSegmentPath(primary.stage.directory,lastPrimary);
  const peerDestination=reviewSegmentPath(peer.stage.directory,lastPeer+(repair?0:1));
@@ -48,7 +68,7 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const sealedInitial=!!repair&&lastPrimary===0;
  const binding=await json(initial,'binding.json'),boundary=sealedInitial?null:await json(initial,'native-boundary-failure.json');
  const returned=active.filter(s=>s.stage.role==='reviewer'&&!s.returned!.proof.originals['source-continuation.json']);
- const firstInterrupted=verification&&lastPrimary===0;
+ const firstInterrupted=firstResumed||verification&&lastPrimary===0;
  if(binding.run!==host.directory||binding.workspace!==prior.workspace!.workspace||
     binding.inputManifestSha256!==host.material.sha256||!binding.formalMaterialPaging||
     !sealedInitial&&((!firstInterrupted&&boundary.reason!=='formal_live_source_incomplete')||boundary.stage!=='turn_rejected'||
@@ -157,7 +177,7 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const summary={head:host.request.candidate.H,operation:host.operation,ended,location,historySha256:hash(replay.output),
    next:repair?'round-'+host.round+'/repair-scope':next.stage.key,inputSha256:repair?repair.priorResultSha256:next.stage.inputSha256,
    sessionId,primarySession:binding.sessionId};
- return {initial,impact,sessionId,summary,exchange,verification,primarySource,peerDestination,repair,
+ return {initial,impact,sessionId,summary,exchange,verification,primarySource,peerDestination,repair,first:false as const,
    primarySegment:lastPrimary+1,peerSegment:lastPeer+1,interrupted:interrupted?{
    turnId:interrupted.binding.turnIds.at(-1)!,sessionId:interrupted.binding.sessionId,proofSha256:interrupted.proofSha256
  }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer};

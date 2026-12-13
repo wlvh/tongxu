@@ -114,10 +114,13 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
     if(!all.length||all[0]!.stage.directory!==initial)unknown();
     const position=(stage:typeof all[number])=>reviewSegment(stage,all);
     const sections=[...new Set(all.map(position))].map(index=>all.filter(stage=>position(stage)===index));
-    if(!sections[0]?.length||position(all[0]!)!==0||sections.flat().some((stage,i)=>stage!==all[i]))unknown();
+    const firstInterrupted=lane==='correctness'&&position(all[0]!)===1&&!!all[0]!.returned?.proof.followupSha256;
+    if(!sections[0]?.length||!firstInterrupted&&position(all[0]!)!==0||sections.flat().some((stage,i)=>stage!==all[i]))unknown();
+    // An interrupted first transport has one input but no returned stage.
+    if(firstInterrupted)sections.unshift([]);
     for(const [index,laneStages] of sections.entries()){
       const previous=sections[index+1]?.[0],prior=!!previous;
-      const segment=position(laneStages[0]!);
+      const segment=laneStages.length?position(laneStages[0]!):0;
       const directory=reviewSegmentPath(initial,segment);
       const interrupted=codex&&prior&&!!previous!.returned!.proof.followupSha256&&position(previous!)===segment+1;
       const complete=codex&&present(join(directory,'completed.json'));
