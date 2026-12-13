@@ -350,7 +350,10 @@ export class IssueImplementations {
        recovery&&(!result.nativeSessionResumed||result.sessionId!==recovery.sessionId))
       throw new Error('implementation_supplement_recovery_binding_changed');
     const continuation=f.events.find(e=>e.kind==='issue_implementation_first_input')?.data;if(canonical(result.firstInputContinuation??null)!==canonical(continuation??null))throw new Error('implementation_first_send_capture_changed');
-    const correction=f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data;if(canonical(result.validationCorrection??null)!==canonical(correction??null)||result.status==='failed'&&(!correction||result.H1!==null))throw new Error('implementation_validation_capture_changed');
+    const correction=f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data;if(canonical(result.validationCorrection??null)!==canonical(correction??null)||result.status==='failed'&&(!correction&&!recovery||result.H1!==null)||
+      recovery&&(!['completed','failed','no_change'].includes(result.status)||!result.tests?.executionHealthy||
+        result.tests.testPlanSha256!==f.request.workspaceRequest.testPlanSha256||result.tests.candidateTreeSha256!==result.treeSha256||
+        result.tests.passed!==(result.status!=='failed')||result.status==='no_change'&&result.coveringCandidate!==result.H0))throw new Error('implementation_validation_capture_changed');
     const resultSha256=this.blob(result);this.event('terminal',this.key(source,id),{operation:f.selected!.operation,resultSha256});
     this.updateOperation(f.selected!.operation,{...this.operation(f.selected!.operation),phase:'returned',resultSha256,controllerReturned:true},true);return this.state(source,id);
   });}

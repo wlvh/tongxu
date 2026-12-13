@@ -1,10 +1,10 @@
-import { mkdir, writeFile, chmod, readdir, realpath, lstat, readFile, unlink } from 'node:fs/promises';
+import { mkdir, writeFile, chmod, readdir, realpath, lstat, readFile, unlink, rmdir } from 'node:fs/promises';
 import { join, resolve,dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { hash, privateDirectory } from './snapshot.js';
 import { save } from './live-process.js';
-import { git, gitReadOnly, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, projectFileMovesVersion, projectWorkspaceFileLimit, type Grant, type Tree } from './repair-workspace.js';
+import { git, gitReadOnly, projectFilePath, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, projectFileMovesVersion, projectWorkspaceFileLimit, type Grant, type Tree } from './repair-workspace.js';
 import { parsePlan, fingerprint } from './verification.js';
 import { validateDependencies, dependencyDigest } from './sandbox.js';
 import { DockerRuntime, reconcileDocker,type DockerStartGate } from './docker-sandbox.js';
@@ -14,7 +14,7 @@ import type { RepairConfig, RepairPlan } from './repair.js';
 
 const digest = /^[a-f0-9]{64}$/, commit = /^[a-f0-9]{40}$/;
 const relative = (p: unknown): p is string => typeof p === 'string' && p.length <= 512 && /^[A-Za-z0-9_.\/-]+$/.test(p) && p.split('/').every(x => x && x !== '.' && x !== '..' && !['.git', 'node_modules'].includes(x));
-const paths = (p: unknown, max: number): p is string[] => Array.isArray(p) && p.length > 0 && p.length <= max && p.every(relative) && new Set(p).size === p.length;
+const paths = (p: unknown, max: number, project=false): p is string[] => Array.isArray(p) && p.length > 0 && p.length <= max && p.every(project?projectFilePath:relative) && new Set(p).size === p.length;
 export type ProjectContract = {
   sourceCandidate: Candidate; materialPaths: string[]; protectedPaths: string[]; contract: string;
   testPlan: string; testPlanSha256: string; dependencyHash: string | null; generatedDirectories: string[];
@@ -52,8 +52,8 @@ export function validateProjectContract(p: ProjectContract, grant: Grant) {
   if(p.projectFiles!==undefined&&(p.projectFiles!==true||p.materialView||p.priorReview||p.queueOperation||
     !grant.projectFiles||!Array.isArray(grant.allowedPaths)||grant.allowedPaths.length||canonical(grant.projectFiles.protectedPaths)!==canonical(p.protectedPaths)))throw new Error('invalid_project_file_scope');
   if(!p.projectFiles&&grant.projectFiles)throw new Error('invalid_project_file_scope');
-  const validProtection=Array.isArray(p.protectedPaths)&&(p.protectedPaths.length===0||paths(p.protectedPaths,128));
-  if (!paths(p.materialPaths, 64) || !validProtection || (!p.projectFiles&&!paths(grant.allowedPaths, 32)) || grant.profile !== 'project-v1' || JSON.stringify(grant.materialPaths) !== JSON.stringify(p.materialPaths) || grant.allowedPaths.some(x => !p.materialPaths.includes(x) || p.protectedPaths.includes(x)) || typeof p.contract !== 'string' || !p.contract.trim() || p.contract.length > 16000 || !digest.test(p.testPlanSha256) || p.dependencyHash !== null && !digest.test(p.dependencyHash)) throw new Error('invalid_project_repair_scope');
+  const validProtection=Array.isArray(p.protectedPaths)&&(p.protectedPaths.length===0||paths(p.protectedPaths,128,p.projectFiles));
+  if (!paths(p.materialPaths, 64,p.projectFiles) || !validProtection || (!p.projectFiles&&!paths(grant.allowedPaths, 32)) || grant.profile !== 'project-v1' || JSON.stringify(grant.materialPaths) !== JSON.stringify(p.materialPaths) || grant.allowedPaths.some(x => !p.materialPaths.includes(x) || p.protectedPaths.includes(x)) || typeof p.contract !== 'string' || !p.contract.trim() || p.contract.length > 16000 || !digest.test(p.testPlanSha256) || p.dependencyHash !== null && !digest.test(p.dependencyHash)) throw new Error('invalid_project_repair_scope');
   if (!validProjectOutputDirectories(p.generatedDirectories)) throw new Error('invalid_project_output_directories');
   if (p.priorReview && (!digest.test(p.priorReview.bindingHash) || !digest.test(p.priorReview.inputSha256) || typeof p.priorReview.report !== 'string' || Buffer.byteLength(JSON.stringify(p.priorReview)) > 192 * 1024)) throw new Error('invalid_project_prior_review');
   if (p.queueOperation && (resolve(p.queueOperation.store) !== p.queueOperation.store || (p.queueOperation.sourceReviewOperation??p.queueOperation.operation) !== p.priorReview?.operation || (p.queueOperation.sourceReviewOperation!==undefined||p.queueOperation.memberReturnSha256!==undefined||p.priorReview?.integrationMember!==undefined)&&(!/^[a-f0-9-]{36}$/.test(p.queueOperation.sourceReviewOperation??'')||!digest.test(p.queueOperation.memberReturnSha256??'')||!p.priorReview?.integrationMember))) throw new Error('invalid_project_queue_binding');
@@ -227,10 +227,25 @@ export async function testProject(workspace: string, directory: string, p: Proje
   await selectMaterialView(work,p,setupGit);
   await setupGit(['fetch', '--no-tags', '--no-recurse-submodules', workspace, await git(workspace, ['rev-parse', 'HEAD'])]);
   await setupGit(['checkout', '--detach', 'FETCH_HEAD']);
+  const indexedAdditions:string[]=[];
   if(p.projectFiles){
     const checkout=await tree(work,true);
+    if(p.nativeWorkingTree){
+      const indexed=new Set((await gitReadOnly(workspace,['ls-files','--cached','-z'])).split('\0'));
+      for(const path of Object.keys(current)){
+        if(!Object.hasOwn(checkout,path)&&indexed.has(path))indexedAdditions.push(path);
+      }
+    }
     for(const path of Object.keys(checkout)){
-      if(!Object.hasOwn(current,path))await unlink(join(work,path));
+      if(Object.hasOwn(current,path))continue;
+      const file=join(work,path);
+      await unlink(file);
+      for(let parent=dirname(file);parent!==work;parent=dirname(parent)){
+        try{await rmdir(parent);}catch(error){
+          if((error as NodeJS.ErrnoException).code!=='ENOTEMPTY')throw error;
+          break;
+        }
+      }
     }
   }
   const directories=new Set([work]);
@@ -253,7 +268,12 @@ export async function testProject(workspace: string, directory: string, p: Proje
     await writeFile(file,bytes,{mode:0o600});
     await chmod(file,0o600|(entry.executable??0));
   }
-  await setupGit(['add', '--all']); await setupGit(['-c', 'user.name=Tongxu fixed test input', '-c', 'user.email=tests@localhost', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'fixed project test input']);
+  await setupGit(['add', '--all']);
+  // git mv may have registered a destination matching .gitignore. Preserve
+  // only actual index members. The candidate blob/mode checks below still apply.
+  for(let i=0;i<indexedAdditions.length;i+=64)
+    await setupGit(['--literal-pathspecs','add','--force','--',...indexedAdditions.slice(i,i+64)]);
+  await setupGit(['-c', 'user.name=Tongxu fixed test input', '-c', 'user.email=tests@localhost', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'fixed project test input']);
   const H=await git(work,['rev-parse','HEAD']),T=await git(work,['rev-parse','HEAD^{tree}']);
   const tracked=new Map((await gitReadOnly(work,['ls-tree','-r','-z',H])).split('\0').filter(Boolean).map(row=>{
     const tab=row.indexOf('\t');

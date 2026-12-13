@@ -98,6 +98,7 @@ export async function retainKimiDataConfig(directory:string,profile:ExtraProfile
   originals[kimiDataConfig]=source;
 }
 export const extraProfileArgs=(tool:AdditionalProgram,directory:string)=>tool==='gemini'?['--acp','--admin-policy',join(directory,'deny-tools.toml'),'--extensions']:tool==='opencode'?['--pure','acp']:['acp'];
+const nativeInitializeParams=()=>({protocolVersion:1,clientInfo:{name:'tongxu-native',version:'0.1.0'},clientCapabilities:{}});
 export const extraInitializeParams=()=>({protocolVersion:1,clientInfo:{name:'tongxu-readonly',version:'0.1.0'},clientCapabilities:{fs:{readTextFile:true,writeTextFile:true},terminal:true}});
 export function extraProfileFiles(tool:AdditionalProgram,directory:string,system:string):Record<string,string>{
   if(tool==='agy')throw Error('agy_native_project_required');
@@ -234,7 +235,7 @@ export class ExtraCliSession{
           self.rpc.pauseAcpPromptTimeout();
           return true;
         }:undefined);
-      self.initial=await self.rpc.request('initialize',extraInitializeParams());
+      self.initial=await self.rpc.request('initialize',nativeWorkspace&&tool!=='agy'?nativeInitializeParams():extraInitializeParams());
       if(self.initial?.protocolVersion!==1||typeof self.initial.agentInfo?.name!=='string'||
          tool==='agy'&&self.initial.agentInfo.name!=='Antigravity ACP Server')throw Error('external_cli_acp_capability_missing');
       save(join(directory,'initialize.json'),self.initial);
@@ -474,7 +475,7 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
   };
   for(const request of sent)response(request);
   checkAcpSessionEvents(received.filter(r=>r.method!=='session/request_permission'),session.sessionId,true);
-  if(!word(session.sessionId)||canonical(sent[0].params)!==canonical(extraInitializeParams())||
+  if(!word(session.sessionId)||![nativeInitializeParams(),extraInitializeParams()].some(p=>canonical(sent[0].params)===canonical(p))||
      canonical(sent[1].params)!==canonical({cwd:workspace,mcpServers:[]})||
      canonical(response(sent[1]).result)!==canonical(session))
     throw Error('external_cli_initialize_changed');

@@ -175,12 +175,12 @@ function renderProjectWork(){
     }
   }else if(originalProposal)proposal.append(el('p','原草案请求已保存，完整结果待核。','small'));
   page.append(proposal);
-  const choose=append(el('section',null,'panel'),el('h2','选择一项 Issue 工作')),number=el('input');number.id='work-issue';number.type='number';number.min='1';number.value=d.issue;number.oninput=()=>{d.issue=number.value;};choose.append(append(el('label','Issue 编号'),number));
+  const choose=append(el('section',null,'panel'),el('h2','选择一项 Issue 工作')),number=el('input');number.id='work-issue';number.type='number';number.min='1';number.value=d.issue;number.oninput=()=>{if(d.issue!==number.value)d.createId=crypto.randomUUID();d.issue=number.value;};choose.append(append(el('label','Issue 编号'),number));
   const openWork=(label,issueProposalId)=>{
     const button=el('button',label);button.disabled=d.pending;
     button.onclick=()=>projectWorkAction(async(x,current)=>{
       const chat=chatData(),conversationId=chat?.conversationId||crypto.randomUUID();
-      const work=await projectWorkPost('/create',{requestId:x.createId,conversationId,issueNumber:Number(x.issue),goal:x.newWork?'':x.goal,newWork:x.newWork,...(issueProposalId?{issueProposalId}:{})});
+      const work=await projectWorkPost('/create',{requestId:x.createId,conversationId,issueNumber:Number(x.issue),goal:issueProposalId?originalProposal.goal:x.newWork||x.detail&&x.detail.draft.issue.number!==Number(x.issue)?'':x.goal,newWork:x.newWork,...(issueProposalId?{issueProposalId}:{})});
       if(!current())return;
       x.selected=work.id;x.newWork=false;x.createId=crypto.randomUUID();x.goalEdited=false;
       if(chat&&chat.conversationId!==work.conversationId)chooseProjectConversation(work.conversationId);
@@ -197,7 +197,7 @@ function renderProjectWork(){
     for(const choice of d.detail.issueProposalChoices||[]){
       const attach=el('button','确认原草案：'+choice.goal,'outline');attach.disabled=d.pending||active;
       attach.onclick=()=>projectWorkAction(()=>projectWorkPost('/create',{requestId:crypto.randomUUID(),conversationId:item.conversationId,
-        issueNumber:item.issue.number,goal:item.goal,newWork:false,issueProposalId:choice.id}));
+        issueNumber:item.issue.number,goal:choice.goal,newWork:false,issueProposalId:choice.id}));
       section.append(attach);
     }
     if(item.issueReviewRequired&&!d.detail.issueAcceptancePlan&&!item.catalog&&!item.stopRequested)
@@ -305,7 +305,18 @@ function renderProjectWork(){
       section.append(projectReviewRefusal(issueReview));
     }else if(issueReview){
       section.append(el('p',issueReview.state==='ready_to_retry'?
-        issueReview.reason==='project_issue_review_attachment_required'?'原第二席报告收到的材料被截断，原件已保存。可用完整材料继续本版审查。':'两席均已核实未发送审查输入，可继续本版审查。':
+        !issueReview.reason?'两席均已核实未发送审查输入，可继续本版审查。':({
+          project_issue_review_attachment_required:'第二席收到的材料被截断，原件已保存。可用完整材料继续本版审查。',
+          project_issue_review_primary_timeout_readback_available:'首席初审超时，第二席尚未收到输入。可核对首席原会话后接续。',
+          project_issue_review_peer_initial_unsent:'首席初审已保留，第二席尚未收到输入。可继续第二席初审。',
+          project_issue_review_peer_format_recovery_available:'第二席已返回报告，格式无法解析。可在原会话补正格式。',
+          project_issue_review_interrupted_exchange_readback_available:'两席已完成初审，第二席的交换回复中断。可核对原件后继续交换。',
+          project_issue_review_peer_exchange_available:'首席的交换意见已保存，可继续第二席交换。',
+          project_issue_review_peer_interrupted_readback_available:'第二席初审已中断，可先核对原会话后接续。',
+          project_issue_review_original_resume_available:'第二席未交回报告，可核对原命令和会话后接续。',
+          project_issue_review_read_resume_available:'第二席的附件读取许可未得到答复，可接续原会话。',
+          project_issue_review_original_writer_recheck_available:'原会话仍被占用，可重新核对写入权。'
+        }[issueReview.reason]||'原审查记录已保留，请核对发送进度后接续。'):
         issueReview.state==='running'?'正在进行本版 Issue 的独立审查和交流。':'本版 Issue 的原审查保留，完整结论待核。','small'));
       if(issueReview.reason==='formal_pass_has_unresolved_work')
         section.append(el('p','原审查的通过结论和它列出的未解决项冲突。需要核实该审查结论。','github-error'));
@@ -367,10 +378,10 @@ function renderProjectWork(){
     }
     if(current?.execution?.status==='failed')section.append(el('p',current.execution.failureKind==='ended_project_edit_rejected_before_registration'?'实施者尝试替换文件时缺少原摘要，宿主在登记写入前拒绝了该次调用。原文件已核实，尚无成功提交。':current.execution.failureKind==='ended_project_read_rejection'?'本次项目读取被拒绝，已核实原执行结束，文件保持原提交。':current.execution.failureKind==='ended_readonly_timeout'?'本次实施超时已结束。没有完整模型报告、改动或成功提交。':current.execution.failureKind==='ended_native_implementation_timeout'?'原生实施已中断，现场已保留。当前没有完整实施报告或受测提交。':'登记验证明确失败。完整报告与原改动保留，未生成成功提交。','github-error'));
     if(current?.execution?.reason&&!active)section.append(el('p',projectWorkError(current.execution.reason),'github-error'));
-    const implementationCommand=current?.execution?.nativeCommand;
     const nativeCommands=[
-      ...(implementationCommand?[{title:(implementationCommand.provider||'Codex')+' 正等待这条命令的决定',command:implementationCommand,requestId:current.execution.id}]:[]),
-      ...(d.detail.reviewCommands||[]).map(command=>({title:(command.provider||'Antigravity')+' 正等待'+({issue:' Issue 审核',integration:'组合审核',supplement:'补充要求审核'}[command.kind])+'的命令决定',
+      ...(d.detail.execution?.requests||[]).filter(r=>r.controllerActive&&r.nativeCommand).map(r=>({
+        title:(r.nativeCommand.provider||'Codex')+' 正等待这条命令的决定',command:r.nativeCommand,requestId:r.id})),
+      ...(d.detail.reviewCommands||[]).map(command=>({title:(command.provider||'Antigravity')+' 正等待'+({issue:' Issue 审核',integration:'组合审核',supplement:'补充要求审核',preparation:'工程准备',explanation:'交付解读'}[command.kind])+'的命令决定',
         command,requestId:item.requestId,review:command.kind}))
     ];
     for(const {title,command,requestId,review} of item.stopRequested?[]:nativeCommands){
@@ -422,7 +433,7 @@ function renderProjectWork(){
       section.append(recovery);
     }
     if(item.catalog&&!item.stopRequested&&!active&&['registered','prepared'].includes(current?.execution?.phase)){const resume=el('button','继续原工作');resume.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/start',{version:item.version,proposalSha256:item.preparation.proposalSha256||item.preparation.proposalDigest,...(item.projectDevelopment?{projectDevelopment:true}:{})}));section.append(resume);}
-    if(current?.active||current?.ownsIssueReview||current?.execution?.controllerActive||!item.stopRequested&&d.detail.integrationReview?.state==='running'){const stop=el('button','停止这项工作的后续动作','outline');stop.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/stop',{}));section.append(stop);}
+    if(current?.active||current?.ownsIssueReview||current?.execution?.controllerActive||!item.stopRequested&&(d.detail.integrationReview?.state==='running'||d.detail.ownsExplanation||d.detail.ownsExplanation===undefined&&d.detail.explanation?.state==='running')){const stop=el('button','停止这项工作的后续动作','outline');stop.onclick=()=>projectWorkAction(()=>projectWorkPost('/'+item.id+'/stop',{}));section.append(stop);}
     const receipt=resultStatus?.receipt;
     if(receipt||(current?.stage||item.stage)==='waiting_return'){
       const receive=el('button','继续接回原成果');receive.disabled=d.pending;
@@ -549,7 +560,10 @@ function renderProjectWork(){
     for(const gap of reportGaps)section.append(el('p','验证原件待核'+(gap.H1?' · '+gap.H1:'')+'，当前无法确认注册测试通过。','github-error'));
     for(const result of d.detail.execution?.reports||[]){
       const report=append(el('details',null,'panel'),el('summary',(result.requestId===item.requestId?'原实施':'原任务补充')+(result.hostEvidenceComplete?' · 宿主失败证据（无完整模型报告）':' · 完整报告与实际改动')));
-      if(result.nativeSessionResumed)report.append(el('p','验证修正在原 Codex 会话中完成。','small'));
+      if(result.nativeSessionResumed||result.newNativeContext){
+        const action=result.validationCorrection?'验证修正':result.supplementRecovery?'补充实施接续':'实施';
+        report.append(el('p',action+(result.nativeSessionResumed?'沿用原 Codex 会话':'使用新原生会话')+(result.sessionId?' · '+result.sessionId:''),'small'));
+      }
       append(report,el('div',result.hostReport||result.report?.report||'','chat-text'),el('pre',result.diff||''),el('p',result.tests?'实际注册测试：'+(result.tests.passed?'通过':'未通过'):'本记录没有成功测试声明'));
       section.append(report);
     }

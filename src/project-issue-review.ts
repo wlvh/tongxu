@@ -1249,9 +1249,10 @@ async function readIssueReviewRefusal(original:NonNullable<Awaited<ReturnType<ty
 }
 // This entry cannot bind an approval. A nonterminal result must go through
 // the normal live checks before the caller may offer any recovery action.
-export async function readRecordedRequirementReview(directory:string,material:ReviewMaterial){
-  const result=await readReviewHistory(()=>readProjectIssueReview(directory,material));
-  return result?.state==='returned'?result:readProjectIssueReview(directory,material);
+export async function readRecordedRequirementReview(directory:string,material:ReviewMaterial,includeReworkFindings=false){
+  const read=()=>readProjectIssueReview(directory,material,undefined,undefined,includeReworkFindings);
+  const result=await readReviewHistory(read);
+  return result?.state==='returned'?result:read();
 }
 
 export async function readProjectIssueReview(directory:string,material:ReviewMaterial,bindApproval?:(approval:IssueReviewApproval)=>void,expectedKind?:ReviewRequest['executionKind'],includeReworkFindings=false):Promise<ProjectIssueReviewRead>{

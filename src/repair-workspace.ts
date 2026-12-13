@@ -76,7 +76,7 @@ export async function tree(workspace: string, project = false, gitFiles = false)
       if (!projectFilePath(path)) throw new Error('unsafe_workspace_entry');
       const full = join(workspace, path);
       const st = await lstat(full).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
+        if (error.code !== 'ENOENT'&&error.code!=='ENOTDIR') throw error;
         return null;
       });
       // An unstaged file-to-directory replacement leaves the old name
@@ -103,10 +103,20 @@ export async function tree(workspace: string, project = false, gitFiles = false)
 export const treeHash = (t: Tree) => hash(JSON.stringify(t));
 export const missingProjectFile = (path:string) => ({path,unavailable:'not_regular_project_file'});
 export type ProjectFiles = {protectedPaths: string[]};
+// A cached descendant may now be hidden by a regular file at its parent.
+export function indexedFileStat(full:string){
+  try{
+    const stat=lstatSync(full,{throwIfNoEntry:false});
+    return stat?.isDirectory()?undefined:stat;
+  }catch(error){
+    if((error as NodeJS.ErrnoException).code==='ENOTDIR')return undefined;
+    throw error;
+  }
+}
 export function projectFilePath(path:unknown):path is string {
   return typeof path==='string'&&path.length<=512&&path.split('/').every(part=>
     part===part.trim()&&part!=='.'&&part!=='..'&&!['.git','node_modules'].includes(part.toLowerCase())&&
-    /^[\p{L}\p{M}\p{N}_. -]+$/u.test(part));
+    /^[\p{L}\p{M}\p{N}_. @()\[\]-]+$/u.test(part));
 }
 export function projectPathWritable(scope:ProjectFiles,path:unknown):path is string {
   return projectFilePath(path)&&!scope.protectedPaths.some(protectedPath=>{
@@ -392,7 +402,11 @@ export class RepairTools {
         const value=retained[path];
         if(!value)continue;
         const file=this.projectFileTarget(path),temporary=file+'.tongxu-retained-'+randomUUID();
-        writeFileSync(temporary,value.text,{flag:'wx',mode:0o600|(value.executable??0)});
+        // Legacy text decoding consumed a leading UTF-8 BOM. Only restore
+        // it when both the recorded byte count and the original digest agree.
+        const bytes=Buffer.from((Buffer.byteLength(value.text)+3===value.bytes?'\uFEFF':'')+value.text);
+        if(bytes.length!==value.bytes||hash(bytes)!==value.sha256)throw new Error('implementation_retained_native_tree_changed');
+        writeFileSync(temporary,bytes,{flag:'wx',mode:0o600|(value.executable??0)});
         renameSync(temporary,file);
       }
     });
@@ -416,11 +430,11 @@ export class RepairTools {
     writeFileSync(path,this.handoffContents(sessionId,continuity,treeHash(this.expected)),{flag:'wx',mode:0o600});
     this.phase='write';
   }
-  assertInitialImplementationHandoff(sessionId:string|undefined,retainedTree?:string){
+  assertInitialImplementationHandoff(sessionId:string|undefined,retainedTree?:string,continuity:ImplementationHandoff='resumed_implementer_session'){
     if(!sessionId||this.phase!=='write'||this.handoffSerial!==1)throw new Error('implementation_write_handoff_changed');
     const receipt=join(this.operation,'handoff-'+this.lease.generation+'-1.json');
     const lock=join(this.workspace,'.git','tongxu-writer.json');
-    const expected=retainedTree?this.handoffContents(sessionId,'resumed_implementer_session',retainedTree):
+    const expected=retainedTree?this.handoffContents(sessionId,continuity,retainedTree):
       this.handoffContents(sessionId,'new_implementer_context',this.grant.treeSha256);
     for(const [file,bytes] of [[receipt,expected],[lock,JSON.stringify(this.lease)]] as const){
       const stat=lstatSync(file,{throwIfNoEntry:false});
@@ -566,7 +580,7 @@ export async function commitScopedCandidate(workspace:string,operation:string,at
     const removed=changed.filter(path=>!current[path]);
     const tracked=new Set(removed.length?(await gitReadOnly(workspace,['ls-files','--cached','-z','--',...removed])).split('\0'):[]);
     const pending=changed.filter(path=>current[path]||tracked.has(path));
-    if(pending.length)await mutateGit(workspace,['add','--all','--',...pending],join(operation,attempt,'git-add-'+round),effect=>gate.commitStart(effect));
+    if(pending.length)await mutateGit(workspace,['--literal-pathspecs','add','--all','--',...pending],join(operation,attempt,'git-add-'+round),effect=>gate.commitStart(effect));
     await gate.check();
     const staged=await gitReadOnly(workspace,['diff','--cached','--name-only','--no-renames','-z',grant.H,'--']);
     if(staged.split('\0').filter(Boolean).sort().join('\0')!==changed.join('\0'))

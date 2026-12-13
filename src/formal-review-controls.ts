@@ -1172,7 +1172,7 @@ export class FormalReviewControls{
     historicalInput={historicalWorkRevalidation:true};
     const old=records.requests(selected.id).find(s=>s.packet===current.packet);
     if(old?.terminal&&old.request.entry===id&&old.request.historicalWorkRevalidation&&
-       changedFormalPeer(old.request,{candidate,workflowReview,aiSelections})&&
+       changedFormalPeer(old.request,{candidate,workflowReview,aiSelections,...nativePrimary})&&
        (old.request.historicalWorkTestSource||old.stages.some((s:Row)=>s.stage.role==='test'))){
      if(old.stopped||!old.resourcesSettled||old.request.previousOperation!==published?.operation||
         canonical(old.request.projectCombination)!==canonical(projectCombination)||

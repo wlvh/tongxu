@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {exactKeys} from './authority-contract.js';
 import {hash,privateDirectory} from './snapshot.js';
-import {regular,exists,processState,treeHash,git,ownedProcessGroupEnded,projectFilePath,orderedProjectTree,type Tree} from './repair-workspace.js';
+import {regular,exists,processState,treeHash,git,ownedProcessGroupEnded,projectFilePath,indexedFileStat,orderedProjectTree,type Tree} from './repair-workspace.js';
 import {assertFixedWorkspaceSnapshot} from './implementation-validation.js';
 import {assertRejectedEditInventory,rejectedEditKind} from './implementation-rejected-edit.js';
 import {assertRetainedReadonlyTests,endedNativeTimeout,hostFailureCheckKind,isRestartableHostFailure} from './implementation-readonly-failure.js';
@@ -25,7 +25,7 @@ export type CurrentCheckRef={path:string;sha256:string};
 type Row=Record<string,any>;
 const read=(path:string)=>{const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path)throw new Error('project_work_current_check_changed');return readFileSync(path);};
 const frames=(path:string)=>read(path).toString().trim().split('\n').filter(Boolean).map(x=>JSON.parse(x));
-function predecessor(value:Row){
+function predecessor(value:Row,live:boolean){
  const p=value.binding.predecessor;if(!p)return;const q=new DatabaseSync(join(p.store,'queue.sqlite'),{readOnly:true});
  try{
   const key='issue-implementation:'+hash(canonical([p.source,p.requestId])),events=q.prepare('SELECT kind,data FROM events WHERE object=? ORDER BY id').all(key).map((x:any)=>({kind:x.kind,data:JSON.parse(x.data).value}));
@@ -54,11 +54,11 @@ function predecessor(value:Row){
     if(treeHash(initial)!==proof.record.initialTreeSha256)throw new Error('project_work_restart_predecessor_changed');
     if(native){
       const {nativeProcessPid,historyProcessPid,changed,treeSha256}=proof.record;
-      if(!ownedProcessGroupEnded(nativeProcessPid)||!ownedProcessGroupEnded(historyProcessPid)||
+      if(live&&(!ownedProcessGroupEnded(nativeProcessPid)||!ownedProcessGroupEnded(historyProcessPid))||
          !Array.isArray(changed)||changed.some(p=>!projectFilePath(p)))throw new Error('project_work_restart_predecessor_changed');
       const retained={...initial};
       for(const path of changed){
-        const file=join(fixed.plan.workspace,path),stat=lstatSync(file,{throwIfNoEntry:false});
+        const file=join(fixed.plan.workspace,path),stat=indexedFileStat(file);
         if(!stat){delete retained[path];continue;}
         const bytes=read(file);
         retained[path]={sha256:hash(bytes),bytes:bytes.length,text:new TextDecoder('utf8',{fatal:true}).decode(bytes),executable:stat.mode&0o111};
@@ -104,7 +104,7 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
      sent.some(s=>!methods.includes(s.method))||sent[0]?.method!=='initialize'||sent[1]?.method!=='session/new'||
      !sent.some(s=>['session/set_model','session/set_config_option'].includes(s.method))||
      !sent.every(s=>received.filter(r=>!r.method&&r.id===s.id&&!r.error).length===1)||
-     exit.code!==0||exit.signal!==null||!ownedProcessGroupEnded(process.pid)||!Number.isFinite(Date.parse(exit.at))||
+     exit.code!==0||exit.signal!==null||live&&!ownedProcessGroupEnded(process.pid)||!Number.isFinite(Date.parse(exit.at))||
      status.status!=='complete'||status.failure!==null)
     throw new Error('project_work_billing_metadata_invalid');
   for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(read(join(native,name)))!==status.files?.[name])throw new Error('project_work_current_check_changed');
@@ -120,6 +120,8 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
  const receipt=join(directory,'api-account.json');
  const saved=existsSync(receipt)?JSON.parse(read(receipt).toString()):undefined;
  const apiAccount=recordedCodexApiAccount(replies[1],config,saved);
+ if(live&&!apiAccount&&['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'].some(k=>process.env[k]))
+   throw new Error('project_work_billing_route_changed');
  if(live&&apiAccount&&(!saved?.accountSha256||
     canonical(codexApiAccount(replies[1],config,codexAccountGeneration()))!==canonical(saved)))
    throw new Error('project_work_billing_route_changed');
@@ -203,7 +205,7 @@ export function assertWorkCurrent(ref:CurrentCheckRef,binding?:Row,historical=fa
  if(value.schemaVersion!==1||value.kind!=='tongxu-project-work-current-check'||binding&&canonical(value.binding)!==canonical(binding)||!Number.isSafeInteger(value.duration)||value.duration<1000||value.duration>86400000||!Number.isFinite(Date.parse(value.observedAt))||Date.parse(value.observedAt)>Date.now()+60000||Date.parse(value.expiresAt)!==Date.parse(value.observedAt)+value.duration||!historical&&Date.parse(value.expiresAt)<=Date.now())throw new Error('project_work_current_check_expired');
  for(const [path,sha] of Object.entries(value.files) as Array<[string,string]>)if(hash(read(path))!==sha)throw new Error('project_work_current_check_changed');
  if(value.binding.queueDirectory&&existsSync(join(value.binding.queueDirectory,'queue.sqlite'))){const q=new DatabaseSync(join(value.binding.queueDirectory,'queue.sqlite'),{readOnly:true});try{if(q.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');}finally{q.close();}}
- predecessor(value);
+ predecessor(value,!historical);
  const receipt=join(value.binding.metadataDirectory,'api-account.json');
  if(existsSync(receipt)&&!value.files[receipt])throw new Error('project_work_current_check_changed');
  const observed=metadata(value.binding.metadataDirectory,!historical,value.binding.implementationAI?.roles.implementer);if(observed.observedAt!==value.observedAt)throw new Error('project_work_billing_metadata_invalid');

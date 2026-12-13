@@ -13,7 +13,7 @@ import {openNativeClaudeProject,readNativeClaudeProject} from './live-claude-pro
 import {isAdditionalProgram} from './ai-programs.js';
 import type {AIRuntimeChoice} from './ai-settings.js';
 import type {Candidate} from './live-codex.js';
-import {registeredValidationTools,implementationOutputSchema,readRepairSession,verifyCapturedImplementationResume,type InterruptedImplementationCapture} from './repair-native.js';
+import {assertRepairNotRevoked,registeredValidationTools,implementationOutputSchema,readRepairSession,verifyCapturedImplementationResume,type InterruptedImplementationCapture} from './repair-native.js';
 import {hash} from './snapshot.js';
 import {checkCapture} from './live-process.js';
 type Row=Record<string,any>;
@@ -92,6 +92,8 @@ export async function openExternalImplementation(o:{commandApproval?:boolean;cho
   accountRoute:'subscription'|'existing_account';
   operation:string;inputManifestSha256:string;checkRunning():void;timeoutMs:number;
   beforeTurn():Promise<void>;beforeSendSync():void;dispatchGate<T>(effect:()=>T):T}){
+ const checkRunning=()=>{assertRepairNotRevoked(o.operation);o.checkRunning();};
+ const dispatchGate=<T>(send:()=>T)=>o.dispatchGate(()=>{assertRepairNotRevoked(o.operation);return send();});
  const envelope=(input:string,H:string)=>JSON.stringify({
    rolePolicy:{source:o.rolePolicySource,text:o.system},
    taskAndEvidence:JSON.parse(input),
@@ -101,7 +103,9 @@ export async function openExternalImplementation(o:{commandApproval?:boolean;cho
  });
  if(o.choice.tool==='claude'){
    if(o.accountRoute!=='subscription')throw new Error('project_work_billing_route_unverified');
-   const session=await openNativeClaudeProject({...o,implementation:true,executable:o.choice.executable,choice:modelChoice(o.choice),
+   const session=await openNativeClaudeProject({...o,checkRunning,dispatchGate,implementation:true,
+     // The command reply is already inside the implementation queue transaction.
+     checkCommand:()=>assertRepairNotRevoked(o.operation),executable:o.choice.executable,choice:modelChoice(o.choice),
      resolvedModel:o.choice.resolvedModel,schema:implementationOutputSchema(o.candidateH)});
    return {...session,async turn(input:string,candidate:Candidate){
      return implementationAcpReport(await session.turn(envelope(input,candidate.H)),candidate.H);
@@ -123,7 +127,7 @@ export async function openExternalImplementation(o:{commandApproval?:boolean;cho
    },
    respondToCommandApproval:(digest:string,decision:'accept'|'decline')=>session.respondToAgyCommand(digest,decision),
    async turn(input:string,candidate:Candidate){
-     const result=await session.prompt(envelope(input,candidate.H),o.timeoutMs,o.beforeSendSync,o.beforeTurn,o.dispatchGate,o.checkRunning);
+     const result=await session.prompt(envelope(input,candidate.H),o.timeoutMs,o.beforeSendSync,o.beforeTurn,dispatchGate,checkRunning);
      return implementationAcpReport(result.final,candidate.H);
    }
  };

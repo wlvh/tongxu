@@ -79,7 +79,7 @@ export async function controlCompositionReview(q:QueueStore,c:Context,action:Com
   };
   const gateFor=(plan:CompositionReviewPlan)=>({refresh:fixed,checkBasis,project:c.project,onNativeCommand:c.onNativeCommand,admit:()=>{
     admit();assertFixed();
-    if(action==='start'||action==='resume')c.checkDispatch?.();
+    if(action==='start')c.checkDispatch?.();
     if(q.formalReviews().currentSource(source.item).packet!==plan.packet)throw new Error('formal_composition_review_candidate_changed');
   }});
   if(action==='resume'){

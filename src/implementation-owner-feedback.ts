@@ -12,7 +12,7 @@ import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {exactKeys,isAuthorityDigest} from './authority-contract.js';
 import {messageId} from './message-contract.js';
-import {regular,tree,treeHash,orderedProjectTree,projectFilePath,projectWorkspaceFileLimit,projectWorkspaceTreeLimit,type Tree} from './repair-workspace.js';
+import {regular,tree,treeHash,orderedProjectTree,indexedFileStat,projectFilePath,projectWorkspaceFileLimit,projectWorkspaceTreeLimit,type Tree} from './repair-workspace.js';
 import {observeTaskWorkspace,taskGitReadSync,type TaskObservation} from './task-source.js';
 import type {DevelopmentTask} from './task-contract.js';
 import type {ImplementationRequest} from './issue-implementation.js';
@@ -56,7 +56,8 @@ export function implementationFormalCriteria(request:ImplementationRequest,task:
 async function verifySupplementRecovery(state:Row){
  const recovery=state.result.supplementRecovery,prepared=state.supplementRecovery;
  const proof=prepared?.proof,record=proof?.record,capture=recovery.capture;
- if(state.phase!=='returned'||state.result.status!=='completed'||!state.result.nativeSessionResumed||
+ if(state.phase!=='returned'||!['completed','failed','no_change'].includes(state.result.status)||!state.result.nativeSessionResumed||
+    state.result.status==='no_change'&&state.result.coveringCandidate!==state.H0||
     !record||record.failureKind!==endedNativeTimeout||hash(canonical(proof))!==recovery.proofSha256||
     record.operationRoot!==state.plan.operationRoot||record.operation!==state.operation||
     record.requestSha256!==state.requestSha256||record.planSha256!==state.plan.sha256||
@@ -91,7 +92,7 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
  if(isEndedHostFailure(state.result.failureKind))return readEndedHostReport(state);
  // Closing the initial failure does not create a correction session.
  // Its queue record seals the entire original capture and the selected test.
- const closedInitial=state.result.status==='failed'&&!state.result.validationCorrection;
+ const closedInitial=state.result.status==='failed'&&!state.result.validationCorrection&&!state.result.supplementRecovery;
  if(closedInitial){
   const failed=state.validationFailure;
   if(!failed||!state.result.completeCapture||state.result.failureClosure?.failureSha256!==hash(canonical(failed))||
@@ -126,12 +127,23 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
    }
   }
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');
+  if(recovery){
+   const post=join(root,'supplement-recovery','post-repair');
+   const prior=state.supplementRecovery.proof.record.testToolResults?.at(-1);
+   if(state.result.treeSha256!==state.result.tests?.candidateTreeSha256||
+      state.result.report.decision!==(state.result.changed.length?'implemented':'no_change')||
+      state.result.testsDirectory!==post&&(!prior||state.result.testsDirectory!==join(root,'tests','tool-'+prior.callId)||
+        state.result.tests.sourceInput.gitMetadataMounted!==false||
+        state.result.status!=='failed'&&validationCallId!==prior.callId)||
+      state.result.testsDirectory===post&&validationCallId!==undefined)
+     throw new Error('implementation_validation_capture_changed');
+  }
   if((covered||state.result.status==='completed')&&manifest.request.workspaceRequest.projectFiles){
    try{
     const postRepair=recovery?join(root,'supplement-recovery','post-repair'):state.result.validationCorrection?join(root,'validation-correction','post-repair'):join(root,'attempt-1','post-repair-1');
     const validation=validationCallId===undefined
      ? await readFailedValidationTests(postRepair,plan,false,undefined,use)
-     : await readLatestProjectToolValidation(state.result.validationCorrection?join(root,'validation-correction'):root,native,plan,undefined,undefined,use);
+     : await readLatestProjectToolValidation(state.result.validationCorrection?join(root,'validation-correction'):root,recovery?.capture.directory??native,plan,undefined,undefined,use);
     if(covered&&(plan.candidate.H!==state.H0||!validation.result.tools.some((tool:Row)=>tool.id==='supplement-'+manifest.request.continuation.amendment.inputSha256.slice(0,20)&&tool.exitCode===0)||
        canonical(await bindProjectTestToCandidate(plan.workspace,plan.candidate,validation.result))!==canonical(state.result.testCandidateBinding)))throw new Error('implementation_validation_capture_changed');
     if(validationCallId!==undefined&&(!('callId' in validation)||validation.callId!==validationCallId)||
@@ -157,9 +169,10 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
  }
  if(state.result.status==='failed'){
   const p=JSON.parse((await regular(state.plan.path)).toString()),directory=state.result.testsDirectory;
-  const root=state.plan.operationRoot,attempt=closedInitial?root:join(root,'validation-correction');
-  const post=join(attempt,closedInitial?'attempt-1/post-repair-1':'post-repair');
-  const native=closedInitial?state.validationFailure.nativeDirectory:state.result.validationCorrection.nativeDirectory;
+  const root=state.plan.operationRoot,recovery=state.result.supplementRecovery;
+  const attempt=closedInitial||recovery?root:join(root,'validation-correction');
+  const post=join(attempt,recovery?'supplement-recovery/post-repair':closedInitial?'attempt-1/post-repair-1':'post-repair');
+  const native=recovery?.capture.directory??(closedInitial?state.validationFailure.nativeDirectory:state.result.validationCorrection.nativeDirectory);
   const t=directory===post?await readFailedValidationTests(directory,p,true,undefined,use):
     await readLatestProjectToolValidation(attempt,native,p,undefined,undefined,use);
   if(('directory' in t&&t.directory!==directory)||t.result.passed!==false||canonical(t.result)!==canonical(state.result.tests)||state.result.H1!==null)throw new Error('implementation_validation_capture_changed');
@@ -190,8 +203,8 @@ function sourceTreeSync(definition:DevelopmentTask,nativeGitFiles=false):Tree{
  if(nativeGitFiles){
    for(const path of new Set(taskGitReadSync(definition,['ls-files','-z','--cached','--others','--exclude-standard']).split('\0').filter(Boolean))){
      if(!projectFilePath(path))throw new Error('owner_feedback_workspace_changed');
-     const full=join(workspace,path),s=lstatSync(full,{throwIfNoEntry:false});
-     if(s&&!s.isDirectory())record(path,full,s);
+     const full=join(workspace,path),s=indexedFileStat(full);
+     if(s)record(path,full,s);
    }
  }else walk('');
  if(Buffer.byteLength(JSON.stringify(result))>projectWorkspaceTreeLimit)throw new Error('owner_feedback_source_limit');

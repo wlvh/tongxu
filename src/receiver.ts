@@ -77,7 +77,8 @@ export async function freezeReceiverWorkflow(p:ReceiverPlan,q:QueueStore,packet:
     const frozen=await frozenReceiverWorkflow(p,reviewed);
     return reviewed&&frozen.executionKind==='native_capture'?{...frozen,nativeProject:true}:frozen;
   }
-  const frozen=await frozenReceiverWorkflow(p,q.formalReviews().receiverWorkflow(p.item,packet));
+  const review=q.formalDeliveryReview(p.item,packet,p.executionKind);
+  const frozen=await frozenReceiverWorkflow(p,review?.reference);
   return frozen.executionKind==='native_capture'&&frozen.workflowPrompt
     ?{...frozen,nativeProject:true}:frozen;
 }
@@ -101,7 +102,11 @@ async function prepare(p: ReceiverPlan, q: QueueStore, operation: string,deliver
   if(evidence.composition?(p.schemaVersion!==2||p.memberSources!.length!==evidence.composition.subject.members.length||p.memberSources!.some((m:any,i:number)=>m.manifestHash!==evidence.composition.subject.members[i].manifestHash)):p.schemaVersion!==1)throw new Error('receiver_subject_plan_mismatch');
   const sources = [];
   const testedMerge=delivery&&'composition' in delivery&&delivery.composition.kind==='actual-merge-review'?delivery.composition.testedHead:null;
-  const selections=evidence.composition?p.memberSources!.flatMap(m=>m.sourcePaths.map(path=>({path,H:evidence.composition.subject.members[m.index].candidate.H,memberIndex:m.index,manifestHash:m.manifestHash}))):p.sourcePaths.map(path=>({path,H:testedMerge??candidate.H}));
+  const tested=p.nativeProject&&!evidence.composition&&!testedMerge?
+    testedReceiverHead(evidence,delivery&&'reference' in delivery?delivery.reports.tree:undefined):null;
+  if(tested&&await gitReadOnly(p.objects,['rev-parse',tested.H+'^{tree}'])!==tested.tree)
+    throw new Error('receiver_native_project_source_changed');
+  const selections=evidence.composition?p.memberSources!.flatMap(m=>m.sourcePaths.map(path=>({path,H:evidence.composition.subject.members[m.index].candidate.H,memberIndex:m.index,manifestHash:m.manifestHash}))):p.sourcePaths.map(path=>({path,H:testedMerge??tested?.H??candidate.H}));
   for (const selected of selections) {
     const r = await exec('/usr/bin/git', ['--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', 'show', `${selected.H}:${selected.path}`], { cwd: p.objects, encoding: 'buffer', maxBuffer: 2 * 1024 * 1024, timeout: 10000, env: { PATH: '/usr/bin:/bin', HOME: p.objects, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
     sources.push({ ...selected, sha256: hash(r.stdout), text: new TextDecoder('utf8', { fatal: true }).decode(r.stdout) });
@@ -175,9 +180,17 @@ function nativeReceiverSchema(input:Record<string,any>){
   return {type:'object',properties,required:Object.keys(properties),additionalProperties:false};
 }
 function nativeReceiverWorkspace(stage:string){return resolve(stage,'..','native-worktree');}
+function testedReceiverHead(evidence:any,reviewedTree?:string){
+  const stage=evidence.report?.stages?.at(-1),candidate=evidence.manifest.candidate;
+  if(!stage||stage.inputHead!==candidate.H||stage.parent!==candidate.B||
+     !/^[a-f0-9]{40}$/.test(stage.head)||!/^[a-f0-9]{40}$/.test(stage.tree)||
+     reviewedTree!==undefined&&stage.tree!==reviewedTree)
+    throw new Error('receiver_native_project_binding_invalid');
+  return {H:stage.head as string,tree:stage.tree as string};
+}
 function nativeReceiverHead(input:any){
   const composition=input.data.formalCompositionReview?.reference;
-  return composition?{H:composition.testedHead as string,tree:composition.testedTree as string}:{H:input.binding.candidate.H as string};
+  return composition?{H:composition.testedHead as string,tree:composition.testedTree as string}:testedReceiverHead(input.data.evidence,input.data.formalReviewReports?.tree);
 }
 async function checkNativeReceiverWorkspace(stage:string,{H,tree}:ReturnType<typeof nativeReceiverHead>){
   const workspace=nativeReceiverWorkspace(stage);
@@ -340,7 +353,7 @@ async function runFixedReception(bytes: Buffer,checkWork?:FormalDeliveryWorkChec
     const entry=q.requireReceiverEntry(p.item,bytes),governance=receiverGovernance(q,p);
     const checkDelivery=async()=>{
       const delivery=await checkFormalReception(q,p.item,entry.packet,p.executionKind,p.objects,checkWork);
-      if(delivery&&'composition' in delivery&&delivery.composition.kind==='actual-merge-review'&&
+      if(delivery&&('reference' in delivery||delivery.composition.kind==='actual-merge-review')&&
          p.executionKind==='native_capture'&&!p.nativeProject)
         throw new Error('receiver_native_project_binding_invalid');
       return delivery;

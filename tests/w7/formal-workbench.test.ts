@@ -1501,8 +1501,9 @@ for(const effect of ['write','test start'])test('work-associated formal repair f
 });
 
 for(const scenario of ['short-3','short-7','attached-primary','attached-batched','attached-batched-open-coverage',
- 'attached-batched-verified-coverage','native-fits','native-overflow','acp-fits','acp-overflow']){
- const coverage=scenario.endsWith('-coverage'),verifiedCoverage=scenario==='attached-batched-verified-coverage';
+ 'attached-batched-verified-coverage','attached-batched-split-coverage','native-fits','native-overflow','acp-fits','acp-overflow']){
+ const split=scenario==='attached-batched-split-coverage';
+ const coverage=scenario.endsWith('-coverage'),verifiedCoverage=split||scenario==='attached-batched-verified-coverage';
  const batched=scenario.startsWith('attached-batched'),attached=batched||scenario==='attached-primary';
  const acp=scenario.startsWith('acp'),long=!scenario.startsWith('short')&&!attached,over=scenario.endsWith('overflow');
  const requestedFiles=scenario==='short-7'||over?7:scenario==='native-fits'?1:3;
@@ -1558,6 +1559,11 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
      .replace("coverageGaps:incomplete?['Fixture missing caller evidence']:[]","coverageGaps:"+requests);
    if(attached)code=code.replace('context.candidate??=context.material.candidate;',
      'context=context.taskAndEvidence??context;if(context.originalInput){context=JSON.parse(fs.readFileSync(context.originalInput.path,"utf8"));}context.candidate??=context.material.candidate;');
+   if(split){
+     code=code.replace('const finish=(report)=>{',`const finish=(report)=>{
+       if(report.verdict&&turn<=3)report={...report,verdict:'REWORK_REQUIRED',
+         findings:Array.from({length:17},(_,i)=>({id:'item-'+turn+'-'+i,priority:1,description:'Finding '+i,evidence:['SOP.md']}))};`);
+   }
    if(verifiedCoverage){
      code=code.replace("decision,report:'Fixture code/test evidence'","decision:'refuted',report:'Fixture code/test evidence'");
      await writeFile(peer.binary,(await readFile(peer.binary,'utf8'))
@@ -1658,7 +1664,13 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
    assert.ok(sent.every(stage=>stage.returned));
    if(coverage){
      const verification=inputs[0]!.find(input=>Array.isArray(input.batch?.findings));
-     assert.deepEqual(verification.batch.findings.map((finding:{id:string;description:string})=>[finding.id,finding.description]),
+     if(split){
+       const parts=inputs[0]!.filter(input=>input.verificationPart);
+       assert.deepEqual(parts.map(p=>p.batch.findings.length),[40,12,40,12]);
+       assert.ok(parts.every(p=>p.verificationPart.batchSha256===report.result.batchSha256));
+       assert.equal(new Set(report.result.synthesis.assessments.map((a:{id:string})=>a.id)).size,52);
+       assert.ok(report.result.synthesis.assessments.some((a:{id:string})=>a.id==='coverage:'+hash(earlierGap)));
+     }else assert.deepEqual(verification.batch.findings.map((finding:{id:string;description:string})=>[finding.id,finding.description]),
        [['coverage:'+hash(earlierGap),earlierGap]]);
      assert.equal(report.result.synthesis.assessments[0].decision,verifiedCoverage?'refuted':'confirmed');
      assert.ok(!sent.some(stage=>stage.key.endsWith('/fix')));

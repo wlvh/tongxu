@@ -118,6 +118,33 @@ export function dualReviewDecision(request:{candidate:FormalCandidate;material:{
     return {hold:'needs_evidence' as const};
   return {batch:dualFormalBatch(request.candidate,correctness,impact,request.verifyReviewCoverage===true)};
 }
+type VerificationBatch=ReturnType<typeof formalBatch>;
+// Keep the original digest in every part's identity. Old single-part requests
+// and stage names stay byte compatible. Each model reply still has a 40 item cap.
+export const formalVerificationParts=4;
+export const extraVerificationTurns=(formalVerificationParts-1)*4;
+export function verificationParts(batch:VerificationBatch){
+  const count=Math.ceil(batch.findings.length/formalVerificationFindingLimit);
+  if(!count||count>formalVerificationParts)throw new Error('formal_dual_blocking_findings_limit');
+  return Array.from({length:count},(_,index)=>{
+    if(count===1)return {batch,suffix:'',parent:undefined};
+    const parent={batchSha256:batch.sha256,total:batch.findings.length,index:index+1,count};
+    const start=index*formalVerificationFindingLimit;
+    const value={candidate:batch.candidate,reviewSha256:hash(canonical(parent)),
+      findings:batch.findings.slice(start,start+formalVerificationFindingLimit)};
+    return {batch:{...value,sha256:hash(canonical(value))},suffix:index?'-part-'+(index+1):'',parent};
+  });
+}
+export function combineVerification(batch:VerificationBatch,replies:unknown[]):FormalVerification{
+  const parts=verificationParts(batch);
+  if(parts.length!==replies.length)throw new Error('formal_complete_batch_verification_required');
+  const verified=parts.map((part,i)=>validateFormalVerification(replies[i],part.batch));
+  if(verified.length===1)return verified[0]!;
+  const assessments=verified.flatMap(v=>v.assessments);
+  if(new Set(assessments.map(a=>a.id)).size!==batch.findings.length)throw new Error('formal_complete_batch_verification_required');
+  return {candidateH:batch.candidate.H,batchSha256:batch.sha256,assessments,
+    report:verified.map((v,i)=>'Part '+(i+1)+' '+hash(canonical(v))).join('\n')};
+}
 export function validateFormalVerification(value:unknown,batch:ReturnType<typeof formalBatch>):FormalVerification{
   const r=validateFormalVerificationReport(value,batch.candidate.H,batch.sha256);
   if(r.assessments.length!==batch.findings.length||r.assessments.some(a=>!batch.findings.some(f=>f.id===a.id)))throw new Error('formal_complete_batch_verification_required');

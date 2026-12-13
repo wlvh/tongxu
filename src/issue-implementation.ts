@@ -14,7 +14,7 @@ import {hash,privateDirectory} from './snapshot.js';
 import {save} from './live-process.js';
 import {assembleRolePrompt} from './role-prompts.js';
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
-import {BoundedCodexSession,implementationOutputSchema,type InterruptedImplementationCapture,type NativeCommandDecision} from './repair-native.js';
+import {assertRepairNotRevoked,BoundedCodexSession,implementationOutputSchema,type InterruptedImplementationCapture,type NativeCommandDecision} from './repair-native.js';
 import {prepareProjectRepair,validateProjectContract,projectTestPlan,projectMaterial,projectModelTestResult,testProject,bindProjectTestToCandidate,type ProjectRequest} from './project-repair.js';
 import {regular,exists,git,gitReadOnly,tree,treeHash,changedWorkspacePaths,acquireWorkspace,releaseWorkspace,takeRetainedWorkspace,RepairTools,commitScopedCandidate,assertUnselectedGitUnchanged,projectFileMovesVersion,ownedProcessGroupEnded,type Grant,type Tree} from './repair-workspace.js';
 import type {ReviewedSupplement} from './project-supplement-review.js';
@@ -65,11 +65,11 @@ async function implementationBillingRoute(plan:RepairPlan,request:Implementation
 }
 // First implementation, test correction and interrupted supplements expose
 // the same one-shot decision. Recheck the original lease at the effect.
-function connectNativeCommands(session:ImplementationCommandSession,external:ImplementationGate,
+function connectNativeCommands(session:ImplementationCommandSession,external:ImplementationGate,operation:string,
   writer:()=>void,refresh=()=>external.refresh()){
   external.nativeCommandSession?.(session,async(digest,decision)=>{
     await refresh();await external.refreshIssue?.();
-    external.check(()=>{writer();session.respondToCommandApproval(digest,decision);});
+    external.check(()=>{writer();assertRepairNotRevoked(operation);session.respondToCommandApproval(digest,decision);});
   });
 }
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
@@ -221,7 +221,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
         {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:beforeSend,dispatchGate});
       session=codex;
     }
-    if(native)connectNativeCommands(session,external,checkWriteHandoff);
+    if(native)connectNativeCommands(session,external,operation,checkWriteHandoff);
     if(retainedTree)await gate.seedRetainedNativeChanges(retainedTree);
     await gate.handoff(session.sessionId,retained?'resumed_implementer_session':'new_implementer_context');
     // This report belongs to its original H0. A test tool may also identify a
@@ -405,9 +405,9 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   sessionId=session.sessionId;turnEntered=true;
   if(native){
     let current:RepairTools|undefined;
-    connectNativeCommands(session,external,()=>{
+    connectNativeCommands(session,external,operation,()=>{
       if(!current)throw new Error('implementation_validation_correction_not_admitted');
-      current.assertInitialImplementationHandoff(sessionId,record.treeSha256);
+      current.assertInitialImplementationHandoff(sessionId,record.treeSha256,resumeCompletedFrom?'resumed_implementer_session':'new_implementer_context');
     },async()=>{await refresh();current=(await getWriter()).gate;});
   }
   const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H)),exercised=session.exercisedTools;await session.close();session=undefined;
@@ -499,13 +499,13 @@ export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,re
      beforeTurn:async()=>{await refresh();await external.refreshIssue?.();assertEndedHostCurrent(proof);},
      beforeSendSync:()=>external.check(),
      dispatchGate:send=>dispatchImplementation(external,send,beforeTransport)});
-   connectNativeCommands(session,external,()=>{
+   connectNativeCommands(session,external,operation,()=>{
      if(!writer)throw new Error('implementation_supplement_recovery_session_changed');
      writer.assertInitialImplementationHandoff(ref.sessionId,record.treeSha256);
    },refresh);
    const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H));
    await session.close();session=undefined;
-   if(!writer||!lease||report.decision!=='implemented'||
+   if(!writer||!lease||!['implemented','no_change'].includes(report.decision)||
       !ownedProcessGroupEnded(JSON.parse((await regular(join(ref.nativeDirectory,'process.json'))).toString()).pid))
      throw new Error('implementation_supplement_recovery_complete_report_required');
    const capture=await readImplementationCapture(request,plan,manifest,ref.nativeDirectory,operation);
@@ -513,19 +513,44 @@ export async function runNativeSupplementRecovery(proof:EndedHostFailureProof,re
    if(capture.binding.sessionId!==ref.sessionId||capture.turns.length!==1||
       canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(report))throw new Error('implementation_complete_capture_required');
    const observed=await writer.observeEndedNativeChanges(),changed=writer.writableChanges(observed);
-   if(!changed.length)throw new Error('implementation_actual_change_and_tests_required');
-   const testsDirectory=join(directory,'post-repair'),tests=await testProject(plan.workspace,testsDirectory,plan.project!,testGate);
-   if(!tests.executionHealthy||!tests.passed)throw new Error('implementation_registered_tests_failed');
+   const unchanged=report.decision==='no_change';
+   if(unchanged!==!changed.length)throw new Error('implementation_report_change_mismatch');
+   // The original capture was sealed in tool order. The resume has no test
+   // tool, so only the last verified original call could still be current.
+   const last=record.testToolResults?.at(-1);
+   const prior=last&&external.testImage?await readLatestProjectToolValidation(operation,record.nativeDirectory,plan):null;
+   if(prior&&prior.callId!==last.callId)throw new Error('implementation_validation_calls_unknown');
+   const reuse=prior&&prior.imageId===external.testImage&&treeHash(prior.tested)===treeHash(observed)&&
+     prior.result.sourceInput.executionView==='project_candidate_checkout'&&prior.result.sourceInput.gitMetadataMounted===false?prior:null;
+   const testsDirectory=reuse?.directory??join(directory,'post-repair');
+   const tests=reuse?.result??await testProject(plan.workspace,testsDirectory,plan.project!,testGate);
+   if(!tests.executionHealthy)throw new Error('project_test_environment_or_capture_failed');
+   const common={requestId:request.id,task:request.task,H0:plan.project!.sourceCandidate.H,
+     changed,treeSha256:treeHash(observed),tests,testsDirectory,
+     modelTests:projectModelTestResult(tests),report,sessionId:ref.sessionId,completeCapture:true,newNativeContext:false,
+     nativeSessionResumed:true,supplementRecovery:ref,formalReview:false,published:false,userAccepted:false,
+     nativeRuntime:await readImplementationNativeRuntime(ref.nativeDirectory,native,request,plan,manifest)};
+   if(!tests.passed||unchanged){
+     const evidence=await readFailedValidationTests(testsDirectory,plan,false);
+     if(treeHash(evidence.tested)!==common.treeSha256||canonical(evidence.result)!==canonical(tests)||
+        external.testImage&&evidence.imageId!==external.testImage)throw new Error('implementation_validation_capture_changed');
+     if(tests.passed&&!tests.tools.some((t:Row)=>t.id==='supplement-'+request.continuation!.amendment!.inputSha256.slice(0,20)&&t.exitCode===0))
+       throw new Error('implementation_validation_capture_changed');
+     const result=tests.passed?{...common,status:'no_change' as const,H1:null,coveringCandidate:plan.candidate.H,
+       ...(reuse?{projectValidationCallId:reuse.callId}:{}),testCandidateBinding:await bindProjectTestToCandidate(plan.workspace,plan.candidate,tests)}:
+       {...common,status:'failed' as const,H1:null,validationFailed:true};
+     await writer.check();
+     save(join(directory,'result.json'),result);writer.phase='closed';
+     await releaseWorkspace(plan.workspace,lease,result.status);
+     return result;
+   }
    await mkdir(join(directory,'commit'),{mode:0o700});
    const committed=await commitScopedCandidate(plan.workspace,directory,'commit',1,plan.candidate,observed,grant,writer,
      'implement: finish original supplement for Issue #'+request.issue.number,'tongxu controlled implementation runner');
    const testCandidateBinding=await bindProjectTestToCandidate(plan.workspace,committed.candidate,tests);
    const diff=await gitReadOnly(plan.workspace,['diff','--no-ext-diff','--no-textconv','--binary',plan.project!.sourceCandidate.H,committed.candidate.H,'--']);
-   const result={status:'completed' as const,requestId:request.id,task:request.task,H0:plan.project!.sourceCandidate.H,H1:committed.candidate.H,
-     candidate:committed.candidate,changed,diff,treeSha256:treeHash(observed),testCandidateBinding,tests,testsDirectory,
-     modelTests:projectModelTestResult(tests),report,sessionId:ref.sessionId,completeCapture:true,newNativeContext:false,
-     nativeSessionResumed:true,supplementRecovery:ref,formalReview:false,published:false,userAccepted:false,
-     nativeRuntime:await readImplementationNativeRuntime(ref.nativeDirectory,native,request,plan,manifest)};
+   const result={...common,status:'completed' as const,H1:committed.candidate.H,candidate:committed.candidate,diff,
+     ...(reuse?{projectValidationCallId:reuse.callId}:{}),testCandidateBinding};
    save(join(directory,'result.json'),result);writer.phase='closed';
    await releaseWorkspace(plan.workspace,lease,'completed');
    return result;

@@ -259,6 +259,7 @@ export class QueueStore {
         if(saved.holdsTarget)reason='formal_composition_review_stop_settlement_pending';
       }
       else if(saved?.result&&saved.record.plan.packet!==current)state='historical';
+      else if(saved?.partial?.unjudged){state='needs_evidence';reason=saved.partial.unjudged.reason;}
       else if(saved&&!saved.result)state='pending_or_unknown';
       else if(saved?.result&&!saved.result.approved)state='needs_evidence';
       else try{
@@ -287,7 +288,7 @@ export class QueueStore {
         stopped:saved?.stopped??false,reports};
       const {record,result,partial}=saved!;
       return {...status,operation,packet:record.plan.packet,subject:record.material.orderedComposition!.subject,
-        originalsVerified,workSha256:record.workSha256,result,...(partial?{partialReview:partial.review,...(partial.turns?{partialTurns:partial.turns}:{})}:{})};
+        originalsVerified,workSha256:record.workSha256,result,...(partial?{partialReview:partial.review,...(partial.unjudged?{partialUnjudged:partial.unjudged}:{}),...(partial.turns?{partialTurns:partial.turns}:{})}:{})};
     }finally{if(q.db.isTransaction)q.db.exec('ROLLBACK');q.close();}
   }
   static async observeCompositionReviewOwner(directory:string,item:string,prefix:string){

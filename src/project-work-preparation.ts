@@ -317,7 +317,7 @@ export async function prepareWorkProposal(o:{source:FixedRepository;issue:unknow
     }
     const beforeSend=()=>{assertRunning();previous.assertCurrent();};
     session=await BoundedCodexSession.start({executable:choice?.executable??o.config.codexExecutable,...(choice?{aiModel:modelChoice(choice)}:{}),directory:join(o.directory,'native'),operation:o.directory,candidate,role:'verifier_fact',
-      ...(native?{projectPreparation:'native-project' as const,nativeProject:{workspace,checkRunning:assertRunning,
+      ...(native?{projectPreparation:'native-project' as const,nativeProject:{workspace,commandApproval:true as const,checkRunning:assertRunning,
         ...(!workflowPrompt?{rolePolicySource:'tongxu_project_preparation' as const}:{}),...(restriction&&restriction!=='inherit'?{restriction}:{})},
         dispatchGate:<T>(effect:()=>T)=>{beforeSend();return effect();}}:{projectPreparation:'file-search' as const,gate}),
       system,inputManifestSha256:hash(bytes),scopeSource:'User requested engineering preparation for '+o.source.repository,arrangementSource:'Engineering investigation and proposal for the exact project and Issue',disabledMcpServers:o.config.disabledMcpServers,allowedInstructionSources:o.config.allowedInstructionSources,timeoutMs:o.config.timeoutMs,executionKind:o.config.executionKind??'native_capture',beforeTurn:checkSource,beforePreparationComplete:checkSource,afterTurnStarted:()=>{turnStarted=performance.now();},beforeSendSync:beforeSend});o.onSession(session);

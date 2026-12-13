@@ -47,7 +47,7 @@ test('an active native command is shown without sending until its exact action i
  p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
  const request={id,phase:'active_or_unknown',controllerActive:true,nativeCommand:{sha256,provider:'OpenCode',allowOnce:true,
    command:'node --test file.test.mjs',cwd:'/isolated/worktree',reason:'The original native reason'}};
- p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[{...summary,execution:request}],
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[{...summary,execution:{id,phase:request.phase,controllerActive:true}}],
    detail:{...detail,draft,execution:{requests:[request],reports:[]}}})+
    ");view='project-work';renderProjectWork();render=()=>{};");
  assert.equal(p.fetchCalls.filter(call=>call.options.method==='POST').length,0);
@@ -60,20 +60,21 @@ test('an active native command is shown without sending until its exact action i
  respond(p,0,{error:'native_command_approval_changed'},503);await action;
  assert.match(p.run('projectWorkData().actionError'),/原命令请求已经结束或发生变化/);
 });
-test('Antigravity command decisions identify the active project review',async()=>{
+for(const [kind,provider,label] of [['issue','Antigravity',' Issue 审核'],['preparation','Codex','工程准备'],['explanation','Codex','交付解读']])
+test('command decisions identify the active project role '+kind,async()=>{
  const p=await workPage(),requestId='issue-review-request',sha256='d'.repeat(64),H='a'.repeat(40);
  p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
- const reviewCommands=[{kind:'issue',H,sha256,allowOnce:true,command:'git status --short',cwd:'/isolated/review'}];
+ const reviewCommands=[{kind,provider,H,sha256,allowOnce:true,command:'git status --short',cwd:'/isolated/review'}];
  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[summary],
    detail:{...detail,draft:{...detail.draft,requestId},reviewCommands}})+
    ");view='project-work';renderProjectWork();render=()=>{};");
  const view=p.nodes.get('content');
- assert.match(bodyText(view),/Antigravity 正等待 Issue 审核的命令决定/);
+ assert.ok(bodyText(view).includes(provider+' 正等待'+label+'的命令决定'));
  assert.match(bodyText(view),new RegExp(H));
  assert.equal(p.fetchCalls.length,0);
  const action=find(view,'拒绝此命令').onclick(),call=p.fetchCalls[0]!;
  assert.equal(call.path,'/api/project-work/'+summary.id+'/native-command');
- assert.deepEqual(JSON.parse(call.options.body),{requestId,sha256,decision:'decline',review:'issue'});
+ assert.deepEqual(JSON.parse(call.options.body),{requestId,sha256,decision:'decline',review:kind});
  respond(p,0,{error:'native_command_approval_changed'},503);await action;
 });
 test('empty project offers a usable start path and an Issue detail opens the same saved work without a POST',async()=>{
@@ -82,6 +83,19 @@ test('empty project offers a usable start path and an Issue detail opens the sam
   p.calls[0]!.resolve({repository:{fullName:'fixture/repo1'},item:{number:201,body:'original issue',url:'https://github.com/fixture/repo1/issues/201'}});await pending;
   const button=find(p.nodes.get('report-meta'),'交给同序准备');assert.ok(button);button.onclick();assert.equal(p.run('view'),'project-work');assert.equal(p.run('projectWorkData().selected'),summary.id);assert.equal(p.fetchCalls.length,1);assert.equal(p.fetchCalls[0]!.options.method,undefined);
   p.fetchCalls[0]!.resolve({ok:true,status:200,json:async()=>list});await flush();p.fetchCalls[1]!.resolve({ok:true,status:200,json:async()=>detail});await flush();assert.equal(p.fetchCalls.filter(c=>c.options.method==='POST').length,0);
+});
+test('typing another Issue number does not submit the selected work goal',async()=>{
+  const p=await workPage();
+  p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
+  p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[summary],issue:'201',goal:detail.draft.goal,detail})+
+    ");view='project-work';renderProjectWork();render=()=>{};");
+  const content=p.nodes.get('content');
+  const byId=(node:any):any=>node.id==='work-issue'?node:(node.children??[]).map(byId).find(Boolean);
+  const input=byId(content);input.value='202';input.oninput();
+  const action=find(content,'保存或打开这项工作').onclick();
+  const body=JSON.parse(p.fetchCalls[0]!.options.body);
+  assert.equal(body.issueNumber,202);assert.equal(body.goal,'');
+  respond(p,0,{error:'fixture'},503);await action;
 });
 test('double create uses one request, and a late create reply cannot select a conversation after an ABA project switch',async()=>{
   const p=await workPage();p.run("projectWorkData().issue='201';projectWorkData().goal='keep this';view='project-work';renderProjectWork();render=()=>{};");
@@ -180,6 +194,11 @@ test('Issue review displays the execution kind and offers a new review after a m
  const mismatch=render({executionKind:'fixture',state:'returned',approved:false,historicalApproval:true,requiredExecutionKind:'native_capture'});
  assert.match(texts(mismatch),/协议样例已交换并通过/);assert.ok(find(mismatch,'对这版 Issue 发起双公司审查'));assert.equal(p.fetchCalls.length,0);
  assert.equal(find(render({state:'pending_or_unknown'}),'继续原 Issue 双公司审查'),undefined);
+ for(const [reason,expected] of [['project_issue_review_peer_format_recovery_available',/已返回报告/],
+   ['project_issue_review_interrupted_exchange_readback_available',/交换回复中断/]] as const){
+   const text=bodyText(render({state:'ready_to_retry',reason}));
+   assert.match(text,expected);assert.doesNotMatch(text,/两席均已核实未发送/);
+ }
  const retry=find(render({state:'ready_to_retry'}),'继续原 Issue 双公司审查');
  assert.ok(retry);
  const action=retry.onclick();

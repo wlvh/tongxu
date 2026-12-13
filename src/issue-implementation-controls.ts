@@ -906,7 +906,9 @@ export class IssueImplementationControls{
     const release=await json(join(operation,'ownership-history',generation+'-released.json'));
     const retained=await json(join(operation,'ownership-history',generation+'-lock.json'));
     if(lease?.generation!==generation||lease.operation!==operation||lease.status!=='held'||handoff.to!==result.sessionId||
-       handoff.sessionContinuity!=='new_implementer_context'||handoff.verifiedTreeSha256!==s.validationFailure.treeSha256||canonical(handoff.grant)!==canonical(await json(plan.grant))||
+       handoff.sessionContinuity!==(result.nativeSessionResumed?'resumed_implementer_session':'new_implementer_context')||
+       !!result.nativeSessionResumed!==(!!s.plan.request.nativeExecution&&(s.plan.request.implementationAI?.roles.implementer?.tool??'codex')==='codex')||
+       handoff.verifiedTreeSha256!==s.validationFailure.treeSha256||canonical(handoff.grant)!==canonical(await json(plan.grant))||
        release.outcome!==result.status||!Number.isFinite(Date.parse(release.at))||canonical(release.lease)!==canonical(lease)||canonical(retained)!==canonical(lease))
       throw new Error('implementation_validation_recovery_writer_changed');
     await readImplementationResult({...s,result});
@@ -1267,9 +1269,17 @@ export class IssueImplementationControls{
     let refusal=null;
     if(state.plan&&['native_model_cyber_policy_refused','native_model_refused'].includes(state.reason)){
       const fixed=state.plan,correction=state.validationCorrection,first=state.firstInputContinuation;
-      const native=correction?.nativeDirectory??first?.nativeDirectory??join(fixed.operationRoot,'implementer');
+      const recovery=state.supplementRecovery?.ref;
+      const native=recovery?.nativeDirectory??correction?.nativeDirectory??first?.nativeDirectory??join(fixed.operationRoot,'implementer');
       try{
         if(state.reason==='native_model_cyber_policy_refused'){
+          if(recovery){
+            const planBytes=await regular(fixed.path),manifest=JSON.parse((await regular(join(fixed.operationRoot,'input-manifest.json'))).toString());
+            if(native!==join(fixed.operationRoot,'supplement-recovery','native')||hash(planBytes)!==fixed.sha256||
+               manifest.planSha256!==fixed.sha256||hash(canonical(state.supplementRecovery.proof))!==recovery.proofSha256)
+              throw new Error('implementation_supplement_recovery_binding_changed');
+            await verifyImplementationModel(fixed.request,JSON.parse(planBytes.toString()),manifest,native,false,recovery);
+          }
           refusal=await readCodexCyberRefusal(native,{operation:fixed.operationRoot,H:state.H0});
         }else{
           const [planBytes,manifestBytes]=await Promise.all([regular(fixed.path),regular(join(fixed.operationRoot,'input-manifest.json'))]);
@@ -1657,7 +1667,7 @@ export class IssueImplementationControls{
         const accepted=await readAcceptedNativeImplementation(state);
         if(!accepted||accepted.sessionId!==report.sessionId)throw new Error('project_supplement_original_delivery_changed');
         recipient={role:'implementer',work:target.source,sessionId:accepted.sessionId};
-        acceptedRequirement=report.report?.decision==='implemented';
+        acceptedRequirement=['implemented','no_change'].includes(report.report?.decision);
       }else if(amendment&&(report||state.phase==='active_or_unknown'||state.validationFailure))try{
         const failure=!report&&state.validationFailure?await readRecordedValidationFailure(state):null;
         const native=failure?.nativeDirectory??await validationResultCapture(report?state:

@@ -12,7 +12,7 @@ import { executable, LiveProcess, newStage, save, checkCapture } from './live-pr
 
 export type Candidate = ResultBinding['candidate'];
 export type CodexApiAccount={provider:string;serviceOrigin:string;endpointSha256:string;
-  accountSha256?:string;environmentEndpoint?:true};
+  accountSha256?:string;credentialEnv?:'OPENAI_API_KEY'|'CODEX_API_KEY';environmentEndpoint?:true};
 export type CodexTask = {
   aiModel?:AIModelChoice;
   executable: string; directory: string; system: string; inputs: string[];
@@ -44,7 +44,9 @@ export function codexSubscriptionProvider(config: any, provider: unknown): provi
 // account/read identifies apiKey, not an account number. Never read the
 // login file. A different login-file generation or explicit credential
 // selection must invalidate the previous approval even at the same URL.
-export function codexAccountGeneration(){
+export function codexAccountGeneration(selected?:CodexApiAccount['credentialEnv']){
+  if(selected)return ['OPENAI_API_KEY','CODEX_API_KEY'].includes(selected)&&process.env[selected]?.trim()
+    ?hash(selected+'\0'+process.env[selected]):null;
   const file=resolve(process.env.CODEX_HOME||join(homedir(),'.codex'),'auth.json');
   let stat;
   try{stat=lstatSync(file,{throwIfNoEntry:false,bigint:true});}catch{return null;}
@@ -78,6 +80,16 @@ export function codexApiAccount(account:any,config:any,generation:string|null):C
      selected?.experimental_bearer_token||Object.keys({...selected?.http_headers,...selected?.env_http_headers})
        .some(name=>/^(authorization|x-api-key|openai-api-key|openai-organization|openai-project)$/i.test(name)))
     throw new Error('project_work_billing_route_unverified');
+  const key=selected?.env_key;
+  if(key!=null){
+    const accountSha256=codexAccountGeneration(key);
+    if(!key||!accountSha256||selected.requires_openai_auth===true)throw new Error('project_work_billing_route_unverified');
+    return {...route,credentialEnv:key,accountSha256};
+  }
+  // Without an explicit selection the CLI cannot disambiguate multiple sources.
+  const keys=['OPENAI_API_KEY','CODEX_API_KEY'].filter(k=>process.env[k]);
+  if(keys.length>1||keys.length&&lstatSync(resolve(process.env.CODEX_HOME||join(homedir(),'.codex'),'auth.json'),{throwIfNoEntry:false}))
+    throw new Error('project_work_billing_route_unverified');
   return {...route,accountSha256:generation};
 }
 // Historical checks only use the sealed route. The CLI does not echo
@@ -85,6 +97,9 @@ export function codexApiAccount(account:any,config:any,generation:string|null):C
 export function recordedCodexApiAccount(account:any,config:any,saved?:CodexApiAccount):CodexApiAccount|null{
   if(!saved)return codexApiRoute(account,config);
   const route=codexApiRoute(account,config,saved.environmentEndpoint?saved.serviceOrigin:undefined);
+  if(saved.credentialEnv!==undefined&&(!['OPENAI_API_KEY','CODEX_API_KEY'].includes(saved.credentialEnv)||
+     config?.model_providers?.[saved.provider]?.env_key!==saved.credentialEnv))
+    throw new Error('project_work_billing_route_unverified');
   if(!route||saved.provider!==route.provider||saved.environmentEndpoint!==route.environmentEndpoint||
      !/^[a-f0-9]{64}$/.test(saved.endpointSha256)||saved.accountSha256!==undefined&&!/^[a-f0-9]{64}$/.test(saved.accountSha256)||
      saved.serviceOrigin!==route.serviceOrigin||!saved.environmentEndpoint&&saved.endpointSha256!==route.endpointSha256)

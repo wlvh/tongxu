@@ -137,7 +137,8 @@ function reviewedMaterial(source:SupplementPlanningSource,revision:Requirement,e
     issue:{number:source.issue.number,body,bodySha256:hash(body),url:source.issue.url}}};
 };
 async function readRequirementReview(directory:string,reviewed:Omit<ReviewedVersion,'review'>,history:boolean){
-  const review=await (history?readRecordedRequirementReview:readProjectIssueReview)(directory,reviewed.material);
+  const review=history?await readRecordedRequirementReview(directory,reviewed.material,true):
+    await readProjectIssueReview(directory,reviewed.material,undefined,undefined,true);
   if(review?.state!=='returned')return {state:review?.state??(await exists(directory)?'pending_or_unknown' as const:'ready_to_retry' as const),
     ...(review?.reason?{reason:review.reason}:{}),...(review?.state==='refused'?{refusal:review.refusal}:{})};
   return {state:'returned' as const,...reviewed,review};

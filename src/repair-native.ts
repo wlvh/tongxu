@@ -1,7 +1,7 @@
 import {implementationFileBytes,implementationOutputBytes} from './implementation-capture.js';
 import {reviewProgress} from './formal-review-wait.js';
 import {readingReviewHistory,reviewGroupEnded} from './review-process-history.js';
-import {formalMaterialPageTurns} from './formal-review-contract.js';
+import {formalMaterialPageTurns,extraVerificationTurns} from './formal-review-contract.js';
 import {parseEditProfile,type EditProfile} from './repair-edits.js';
 import {projectChatToolsFor,projectChatInstructionsFor} from './project-chat-contract.js';
 import {preparationToolsFor,workPreparationInstructions,workPreparationVersion,workPreparationSchema,preparationSchemaFamily,isWorkPreparationSchema,parseWorkPreparationOutput} from './project-work-contract.js';
@@ -264,7 +264,7 @@ export class BoundedCodexSession {
       o.nativeProject.formalReview===true&&!nativeReviewer || o.gate || o.projectRepair ||
       o.nativeProject.deliveryExplanation===true&&!nativeExplanation ||
       o.nativeProject.commandApproval===true&&!(o.role==='implementer'&&o.candidate.repository==='local/project-repair'||
-        nativeReviewer||nativeIssueDraft) ||
+        nativeReviewer||nativeIssueDraft||nativePreparation||nativeExplanation) ||
       o.nativeProject.apiAccount&&(o.role!=='implementer'||o.candidate.repository!=='local/project-repair') ||
       o.projectPreparation&&!nativePreparation || o.projectFiles || o.persistent || o.readonlyMessage ||
       !o.arrangementSource || !o.dispatchGate || !o.beforeTurn ||
@@ -307,6 +307,16 @@ export class BoundedCodexSession {
     const workspace=this.o.nativeProject?.workspace;
     return {sha256:hash(canonical(request)),command:p.command as string,cwd:p.cwd as string,reason:typeof p.reason==='string'?p.reason:null,
       allowOnce:this.nativeCommandMayBeApproved&&!!workspace&&(p.cwd===workspace||p.cwd.startsWith(workspace+'/'))};
+  }
+  async answerProjectCommand(sha256:string,decision:NativeCommandDecision,admit:()=>void){
+    const native=this.o.nativeProject;
+    if(!native?.commandApproval||!(native.deliveryExplanation||this.o.projectPreparation==='native-project')||
+       this.currentCommandApproval()?.sha256!==sha256)throw new Error('native_command_approval_changed');
+    await this.o.beforeTurn!();
+    native.checkRunning?.();
+    if(this.o.projectPreparation)this.o.beforeSendSync?.();
+    admit();
+    this.respondToCommandApproval(sha256,decision);
   }
   respondToCommandApproval(sha256:string,decision:NativeCommandDecision){
     const active=this.currentCommandApproval(),request=this.pendingCommandApproval;
@@ -639,7 +649,8 @@ export class BoundedCodexSession {
     if ((this.o.role==='implementer')!==isImplementationOutputSchema(schema,candidate.H))throw new Error('native_implementation_output_profile_mismatch');
     const expectedSecretarySchema = this.o.projectSecretary ? projectSecretarySchema : secretarySchema;
     if (this.o.role === 'secretary' ? schema !== expectedSecretarySchema : isSecretaryOutputSchema(schema)) throw new Error('native_role_output_schema_mismatch');
-    const turnLimit=8+(this.o.role==='reviewer'&&this.o.formalMaterialPaging?formalMaterialPageTurns:0);
+    const turnLimit=8+(this.o.role==='reviewer'&&this.o.formalMaterialPaging?formalMaterialPageTurns:0)+
+      (this.o.role==='reviewer'&&this.o.candidate.kind==='github-pr'?extraVerificationTurns:0);
     if (this.closed || this.boundaryFailure || this.binding.turnIds.length >= turnLimit) throw new Error('native_turn_budget_or_closed');
     if(this.activeTurn||this.pendingTurn)throw new Error('native_turn_already_active');
     if (await exists(join(this.o.operation, 'revoked.json'))) throw new Error('repair_revoked');
@@ -651,7 +662,7 @@ export class BoundedCodexSession {
     await this.o.beforeTurn?.();
     assertRepairNotRevoked(this.o.operation);
     this.o.beforeSendSync?.();
-    if(this.o.nativeProject?.apiAccount&&this.o.nativeProject.apiAccount.accountSha256!==codexAccountGeneration())
+    if(this.o.nativeProject?.apiAccount&&this.o.nativeProject.apiAccount.accountSha256!==codexAccountGeneration(this.o.nativeProject.apiAccount.credentialEnv))
       throw new Error('project_work_billing_route_changed');
     assertExternalExecutable(this.selectedExecutable);
     // Keep the intent before dispatch. A different process can revoke even

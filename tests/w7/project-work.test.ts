@@ -308,6 +308,23 @@ for(const fault of ['account','usage','configuration'])test('current metadata re
   fault==='configuration'?/project_work_billing_route_unverified/:/ordinary_usage_unavailable/);
  assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
 });
+test('API confirmation binds the selected credential even when both keys are present',async t=>{
+  const {codexApiAccount,codexAccountGeneration}=await import('../../src/live-codex.js');
+  for(const key of ['OPENAI_API_KEY','CODEX_API_KEY']){
+    const old=process.env[key];process.env[key]='fixture-'+key;
+    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  const account=(env_key:string)=>codexApiAccount({account:{type:'apiKey'}},
+    {model_provider:'fixture',model_providers:{fixture:{env_key,base_url:'https://example.test/v1'}}},codexAccountGeneration())!;
+  const first=account('OPENAI_API_KEY'),second=account('CODEX_API_KEY');
+  assert.notEqual(first.accountSha256,second.accountSha256);
+  process.env.CODEX_API_KEY='rotated';
+  assert.deepEqual(first,account('OPENAI_API_KEY'));
+  assert.notEqual(second.accountSha256,account('CODEX_API_KEY').accountSha256);
+  delete process.env.CODEX_API_KEY;
+  assert.throws(()=>account('CODEX_API_KEY'),/billing_route_unverified/);
+});
+
 test('API fees follow the exact project grant, account and full endpoint across reopening',async t=>{
   const f=await repository(t),root=join(f.root,'project'),expiresAt=new Date(Date.now()+86400000).toISOString();
   let store=await ProjectWorkStore.open(root);t.after(()=>store.close());

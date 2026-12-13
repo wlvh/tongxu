@@ -94,7 +94,7 @@ function verifyClaudeCommands(wire:any[],events:any[],sessionId:string){
 }
 type NativeClaudeOptions={implementation?:true;commandApproval?:boolean;directory:string;workspace:string;executable:string;choice?:AIModelChoice;
  resolvedModel:string|null;schema:unknown;timeoutMs:number;beforeTurn():Promise<void>;beforeSendSync():void;
- checkRunning():void;dispatchGate<T>(effect:()=>T):T};
+ checkCommand?():void;checkRunning():void;dispatchGate<T>(effect:()=>T):T};
 export async function openNativeClaudeProject(o:NativeClaudeOptions){
  await newStage(o.directory);
  const identity=await nativeClaudeProjectIdentity(o.executable,o.directory,o.workspace),sessionId=randomUUID();
@@ -128,7 +128,7 @@ export async function openNativeClaudeProject(o:NativeClaudeOptions){
     const command=current();
     if(!command||command.sha256!==sha256||!['accept','decline'].includes(decision)||
        realpathSync(o.workspace)!==o.workspace)throw new Error('native_command_approval_changed');
-    o.checkRunning();
+    (o.checkCommand??o.checkRunning)();
     const reply=command.reply(decision==='accept');
     answered.add(command.id);wire.push(reply);runtime.send(reply);
   },

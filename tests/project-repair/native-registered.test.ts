@@ -14,8 +14,8 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
- const f=await implementationProject(t);
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','brackets','ignored-target','dir-to-file','staged-dir-to-file','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+ const f=await implementationProject(t,undefined,scenario.endsWith('dir-to-file'));
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
  const request:ImplementationRequest={schemaVersion:1,kind:'tongxu-issue-implementation',id:'native',task:hash('task'),
@@ -81,6 +81,16 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
        if(scenario==='unicode')git('mv','README.md','报表 说明.md');
        if(scenario==='file-to-dir'){
          fs.unlinkSync('README.md');fs.mkdirSync('README.md');fs.writeFileSync('README.md/note.txt','Usage');
+       }
+       if(scenario==='brackets'){
+         fs.mkdirSync('app/[id]',{recursive:true});git('mv','README.md','app/[id]/报表 说明.md');
+       }
+       if(scenario==='ignored-target'){
+         fs.writeFileSync('.gitignore','*.txt');git('mv','README.md','README.txt');
+       }
+       if(scenario.endsWith('dir-to-file')){
+         fs.unlinkSync('obsolete/helper.mjs');fs.rmdirSync('obsolete');fs.writeFileSync('obsolete','Usage');
+         if(scenario==='staged-dir-to-file')git('add','--all');
        }
        if(scenario==='group-mode')fs.chmodSync('README.md',0o610);
        if(scenario==='large-diff')for(let i=0;i<22;i++)
@@ -212,6 +222,12 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  if(scenario==='unicode')assert.equal(await gitReadOnly(state.plan.workspace,['rev-parse',result.H1+':报表 说明.md']),
    await gitReadOnly(state.plan.workspace,['rev-parse',result.H0+':README.md']));
  if(scenario==='file-to-dir')assert.equal(await gitReadOnly(state.plan.workspace,['show',result.H1+':README.md/note.txt']),'Usage');
+ if(scenario==='brackets'||scenario==='ignored-target'){
+   const path=scenario==='brackets'?'app/[id]/报表 说明.md':'README.txt';
+   assert.equal(await gitReadOnly(state.plan.workspace,['rev-parse',result.H1+':'+path]),
+     await gitReadOnly(state.plan.workspace,['rev-parse',result.H0+':README.md']));
+ }
+ if(scenario.endsWith('dir-to-file'))assert.equal(await gitReadOnly(state.plan.workspace,['show',result.H1+':obsolete']),'Usage');
  if(scenario==='group-mode')assert.deepEqual(result.changed,['src/normalize.mjs']);
  if(moved||scenario==='git-rm'){
    const workspace=state.plan.workspace;

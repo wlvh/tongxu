@@ -19,7 +19,7 @@ import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerClosureKey,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
-import {parseFormalReportText as jsonReport,dualReviewDecision,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {parseFormalReportText as jsonReport,dualReviewDecision,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationParts,verificationParts,combineVerification,formalVerificationSchema,type FormalVerification,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
@@ -508,26 +508,37 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const {hold,batch}=dualReviewDecision(host.request,correctnessReports,impactReports);
     if(hold)return await finish(hold,verdicts);
     if(!batch)return await finish(reviews.every(r=>r.verdict==='PASS')?'pass':'needs_evidence',verdicts);
-    if(batch.findings.length>formalVerificationFindingLimit)return await finish('needs_evidence',{...verdicts,reason:'formal_dual_blocking_findings_limit'});
-    const hasCoverageFindings=batch.findings.some(f=>isFormalCoverageFinding(f.id));
-    const evidence=(prompt:CodingWorkflowPrompt,other:unknown)=>jsonInput({
-      instructions:formalSeatPrompt(prompt.system,peerMode,agy),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},
-      ...(hasCoverageFindings?{
-        coverageInstructions:'For a coverage finding, refuted means the earlier evidence gap has been closed. Cite the exact candidate-bound evidence that closes it. Confirm an unresolved gap or return needs_evidence if you cannot establish the outcome.'
-      }:{}),
-      material,batch,other,responseShape:formalVerificationSchema
-    });
-    const verification=(value:unknown)=>validateFormalVerification(value,batch);
-    let fact=verification((await capturePrompt('fact-0',evidence(prompts.fact,null),formalVerificationSchema)).report);
-    let assessed=verification((await captureImpact('impact-0',evidence(prompts.verificationImpact,null),verification)).report);
-    let rounds=0;
+    if(batch.findings.length>formalVerificationFindingLimit*formalVerificationParts)
+      return await finish('needs_evidence',{...verdicts,reason:'formal_dual_blocking_findings_limit'});
+    const segments=verificationParts(batch);
+    const verify=async(lane:'fact'|'impact',round:number,previous?:FormalVerification[])=>{
+      const prompt=lane==='fact'?prompts.fact:prompts.verificationImpact;
+      const replies:FormalVerification[]=[];
+      for(const part of segments){
+        const name=lane+'-'+round+part.suffix;
+        const input=jsonInput({
+          instructions:formalSeatPrompt(prompt.system,peerMode,agy),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},
+          ...(batch.findings.some(f=>isFormalCoverageFinding(f.id))?{
+            coverageInstructions:'For a coverage finding, refuted means the earlier evidence gap has been closed. Cite the exact candidate-bound evidence that closes it. Confirm an unresolved gap or return needs_evidence if you cannot establish the outcome.'
+          }:{}),
+          material,batch:part.batch,...(part.parent?{verificationPart:part.parent}:{}),
+          other:previous?.[replies.length]??null,responseShape:formalVerificationSchema
+        });
+        const check=(value:unknown)=>validateFormalVerification(value,part.batch);
+        const turn=lane==='fact'?await capturePrompt(name,input,formalVerificationSchema):await captureImpact(name,input,check);
+        replies.push(check(turn.report));
+      }
+      return {replies,full:combineVerification(batch,replies)};
+    };
+    let a=await verify('fact',0),b=await verify('impact',0),rounds=0;
     for(let round=1;round<=3;round++){
-      const previous={fact,assessed};
-      fact=verification((await capturePrompt('fact-'+round,evidence(prompts.fact,previous.assessed),formalVerificationSchema)).report);
-      assessed=verification((await captureImpact('impact-'+round,evidence(prompts.verificationImpact,previous.fact),verification)).report);
+      const previous=a;
+      a=await verify('fact',round,b.replies);
+      b=await verify('impact',round,previous.replies);
       rounds=round;
-      if(!formalDisagreements(fact,assessed).length&&fact.assessments.every(a=>a.decision!=='needs_evidence'))break;
+      if(!formalDisagreements(a.full,b.full).length&&a.full.assessments.every(v=>v.decision!=='needs_evidence'))break;
     }
+    const fact=a.full,assessed=b.full;
     const batchResult={...verdicts,batchSha256:batch.sha256,exchangeRounds:rounds,synthesis:fact};
     if(formalDisagreements(fact,assessed).length||fact.assessments.some(a=>a.decision==='needs_evidence'))return await finish('needs_evidence',batchResult);
     if(fact.assessments.some(a=>isFormalCoverageFinding(a.id)&&a.decision==='confirmed'))
@@ -609,7 +620,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         }
         const schema=nativePrimary?repairSupplementSchema:findingSchema;
         const followup=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode,agy),stage:'authorized-repair',checkpoint:'after-original-repair',...fileScope,
-          material,batch,previousRepair:result.report,...(previousRepair?{previousTreeSha256:previousRepair.treeSha256}:{}),projectSupplements:supplements(latest),responseShape:schema});
+          material,batch,previousRepair:result.report,...(previousRepair?{previousTreeSha256:previousRepair.treeSha256,previousIndexSha256:previousRepair.indexSha256}:{}),projectSupplements:supplements(latest),responseShape:schema});
         const next=await capturePrompt('fix-supplement',followup,schema,original);
         if(next.report.decision!=='no_change')result=next;
       }

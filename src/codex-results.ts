@@ -1,5 +1,5 @@
 import {implementationOutputBytes} from './implementation-capture.js';
-import {formalMaterialPageTurns} from './formal-review-contract.js';
+import {formalMaterialPageTurns,extraVerificationTurns} from './formal-review-contract.js';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath, writeFile } from 'node:fs/promises';
@@ -41,13 +41,14 @@ export function validateBinding(x: any): ResultBinding {
     !(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&['local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository))))throw new Error('invalid_result_binding');
   if(Object.hasOwn(x,'nativeCommandApproval')&&(x.nativeCommandApproval!==true||x.protocol!=='codex-app-server/thread-turn-v1'||
     !(x.role==='implementer'&&x.candidate?.repository==='local/project-repair'||
+      x.role==='verifier_fact'&&x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-work-preparation'||
       x.role==='reviewer'&&(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&
-        ['local/project-issue-draft','local/project-issue-review','local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository)))))throw new Error('invalid_result_binding');
+        ['local/project-repair','local/project-issue-draft','local/project-issue-review','local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository)))))throw new Error('invalid_result_binding');
   if(Object.hasOwn(x,'nativeResumeReplyId')&&(!Number.isSafeInteger(x.nativeResumeReplyId)||x.nativeResumeReplyId<1||
     x.protocol!=='codex-app-server/thread-turn-v1'||!((x.role==='implementer'&&x.candidate?.repository==='local/project-repair')||
       (x.role==='reviewer'&&x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-issue-review'))))
     throw new Error('invalid_result_binding');
-  if (!Array.isArray(x.turnIds) || x.turnIds.length > 8+(x.formalMaterialPaging?formalMaterialPageTurns:0) || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
+  if (!Array.isArray(x.turnIds) || x.turnIds.length > 8+(x.formalMaterialPaging?formalMaterialPageTurns:0)+(x.role==='reviewer'&&x.candidate?.kind==='github-pr'?extraVerificationTurns:0) || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
   const c = x.candidate;
   if(c?.kind==='project-conversation'){
     // This is a conversation about a repository, not a PR or code acceptance.

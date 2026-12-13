@@ -54,9 +54,10 @@ async function boundedDiff(objects:string,args:string[]){
 function assertPageBudget(turns:number,wireBytes:number){
   if(turns>formalMaterialPageTurns||wireBytes>pageWireLimit)throw new FormalMaterialPageBudgetExceeded();
 }
-async function sourceAt(objects:string,H:string,path:string,maxBuffer=4*1024*1024){
+async function sourceAt(objects:string,H:string,path:string,maxBuffer=4*1024*1024,allowTree=false){
   const listing=decode(await git(objects,['ls-tree','-z',H,'--',path]));
   if(!listing)return null;
+  if(allowTree&&/^040000 tree [a-f0-9]{40}\t/.test(listing)&&listing.slice(listing.indexOf('\t')+1)===path+'\0')return null;
   const match=/^(100644|100755) blob ([a-f0-9]{40})\t([^\0]+)\0$/.exec(listing);
   if(!match||match[3]!==path)throw new Error('formal_selected_path_not_regular');
   const bytes=await git(objects,['cat-file','blob',match[2]!],maxBuffer);
@@ -239,7 +240,7 @@ export async function formalReviewMaterial(request:FormalMaterialRequest){
   for(const path of agentPaths)paths.add(path);
   const files:File[]=[];let sourceBytes=0;
   const read=async(path:string,revision:'base'|'head')=>{
-    const row=await sourceAt(request.objects,revision==='head'?candidate.H:mergeBase,path);
+    const row=await sourceAt(request.objects,revision==='head'?candidate.H:mergeBase,path,undefined,affected.includes(path));
     if(!row)return null;
     if((sourceBytes+=row.bytes)>projectWorkspaceTreeLimit)throw new Error('formal_complete_material_limit');
     const {H,...file}=row;
@@ -285,7 +286,7 @@ export async function formalCombinationEvidence(objects:string,H0:string,B:strin
   const readFiles=async(paths:Iterable<string>)=>{
     const rows=[];
     for(const path of paths){
-      const row=await sourceAt(objects,H,path).catch(error=>{
+      const row=await sourceAt(objects,H,path,undefined,!rules.has(path)).catch(error=>{
         // The complete object diff still carries the mode and content of a
         // changed link. There is no filesystem read of its destination.
         if(ordered&&error instanceof Error&&error.message==='formal_selected_path_not_regular'&&!rules.has(path))return null;

@@ -23,29 +23,35 @@ const sharedSupplementOption=JSON.stringify({kind:'shared_supplement'});
 const chatWorkTarget=draft=>{if(!draft?.target)return null;const p=JSON.parse(draft.target);return p.kind==='project_work'?p.target:null;};
 function chatDraft(data){if(!data.conversationId)data.conversationId=crypto.randomUUID();if(!data.drafts.has(data.conversationId))data.drafts.set(data.conversationId,{question:'',requestId:crypto.randomUUID()});return data.drafts.get(data.conversationId);}
 function appendSupplementAssociation(data,message,row,targets){
-  if(!message.canAssociateSupplement||!targets.length)return;
+  if(!message.canAssociateSupplement||!targets.length&&!data.associations?.get(message.id)?.targets.size)return;
   const control=append(el('details'),el('summary','关联受影响的工作'));
   const drafts=data.associations??=new Map();
   if(!drafts.has(message.id))drafts.set(message.id,{open:false,targets:new Set()});
   const draft=drafts.get(message.id),selected=new Map(),save=el('button','保存原话与所选工作的关联','outline');
   control.open=draft.open;control.ontoggle=()=>{draft.open=control.open;};
   const enable=()=>{
-    const count=[...selected.values()].filter(input=>input.checked).length;
+    const count=draft.targets.size;
     for(const input of selected.values())input.disabled=!input.checked&&count>=8;
-    save.disabled=count===0;
+    save.disabled=count===0||[...draft.targets].some(value=>!selected.has(value));
   };
   for(const {title,value} of targets){
     const checkbox=el('input');checkbox.type='checkbox';checkbox.checked=draft.targets.has(value);
     checkbox.onchange=()=>{
-      draft.targets=new Set([...selected].filter(([,input])=>input.checked).map(([id])=>id));
+      if(checkbox.checked)draft.targets.add(value);else draft.targets.delete(value);
       enable();
     };
     selected.set(value,checkbox);
     control.append(append(el('label'),checkbox,document.createTextNode(title)));
   }
+  for(const value of draft.targets)if(!selected.has(value)){
+    const remove=el('button','移除此目标','outline');remove.type='button';
+    const warning=append(el('p','已选工作暂不可读，恢复后可提交。'+value,'github-error'),remove);
+    remove.onclick=()=>{draft.targets.delete(value);warning.hidden=true;enable();};
+    control.append(warning);
+  }
   save.type='button';enable();
-  save.onclick=()=>projectSupplementAction('associate-supplement',{requestId:message.id,
-    targets:[...selected].filter(([,input])=>input.checked).map(([value])=>JSON.parse(value))});
+  save.onclick=()=>!save.disabled&&projectSupplementAction('associate-supplement',{requestId:message.id,
+    targets:[...draft.targets].map(value=>JSON.parse(value))});
   control.append(save);row.append(control);
 }
 const chatError=e=>({
@@ -80,7 +86,8 @@ async function sendProjectChat(){
   const data=chatData(),draft=data&&chatDraft(data),workTarget=chatWorkTarget(draft),epoch=gh.epoch;if(!data||!draft.question.trim()||data.submitting||data.loading)return;
   if(draft.target&&!workTarget){
     const shared=draft.target===sharedSupplementOption;
-    if(shared&&(draft.targets?.length??0)<2)return;
+    if(shared&&((draft.targets?.length??0)<2||draft.targets.some(value=>
+      !(data.supplementTargets||[]).some(({title,...target})=>JSON.stringify(target)===value))))return;
     await projectSupplementAction('supplement',{conversationId:data.conversationId,requestId:draft.requestId,text:draft.question,
       ...(shared?{targets:draft.targets.map(value=>JSON.parse(value))}:{target:JSON.parse(draft.target)})});
     return;
@@ -153,6 +160,11 @@ function appendSupplementReview(row,planning){
                         ?'原验收脚本未通过语法检查。可保留初稿与原收件，补正脚本后再送审。'
                         :'原补充保存，可沿同一条收件继续准备或审查。','small'));
   else if(planning.state==='returned'){
+    for(const finding of planning.unresolvedFindings||[]){
+      const item=append(el('details'),el('summary','待解决 · '+finding.id),el('p',finding.description,'chat-text'));
+      for(const evidence of finding.evidence||[])item.append(el('p',evidence,'small'));
+      row.append(item);
+    }
     if(planning.originalInputTruncation)row.append(el('p','原输入截断与原报告已保存。以下结论来自补齐材料后的审核。','small'));
     if(planning.environmentRecheck)row.append(el('p','旧报告已查回。请用原工作登记的环境补审这一版原要求。','small'));
     else if(planning.environmentChanged)row.append(el('p','原双审报告继续保留。请在原工作登记的验证环境中重新审查。','small'));
@@ -256,17 +268,22 @@ function renderProjectChat(){
     const history=el('details',null,'panel');history.append(el('summary','原任务历史与跟进'));const open=el('button','读取原任务的历史与跟进','outline');open.type='button';open.onclick=async()=>{const epoch=gh.epoch;try{const snapshot=await api('/api/state');if(epoch!==gh.epoch)return;state=snapshot;const list=el('div');for(const s of snapshot.secretaries||[])for(const q of s.questions||[]){const row=append(el('div',null,'report-row'),el('strong',q.question));if(q.phase==='completed'){const read=el('button','查看完整回答','outline');read.type='button';read.onclick=()=>openSecretaryReport(s.source,q);row.append(read);}else row.append(el('p',questionPhases[q.phase]||q.phase,'small'));list.append(row);}if(!list.children.length)list.append(el('p','本项目尚无原任务秘书的历史回答。','empty'));appendSecretaryFollowups(list);history.replaceChildren(el('summary','原任务历史与跟进'),list);history.open=true;}catch(e){data.error=chatError(e);renderProjectChat();}};history.append(open);root.append(history);host.replaceChildren(root);host.dataset.project=chatKey();
   }
   const select=$('project-chat-history'),options=JSON.stringify([data.conversationId,data.conversations.map(c=>[c.id,c.title])]);if(select.dataset.options!==options){select.replaceChildren();if(!data.conversations.some(c=>c.id===data.conversationId)){const option=el('option','新对话');option.value=data.conversationId;select.append(option);}for(const c of data.conversations){const option=el('option',c.title);option.value=c.id;select.append(option);}select.value=data.conversationId;select.dataset.options=options;}
-  const recipients=$('project-chat-recipient'),targetOptions=JSON.stringify([data.supplementTargets||[],data.workOptions||[]]);if(recipients.dataset.options!==targetOptions){recipients.replaceChildren(Object.assign(el('option','向项目秘书提问'),{value:''}));for(const target of data.supplementTargets||[]){const {title,...identity}=target;recipients.append(Object.assign(el('option','补充原任务：'+title),{value:JSON.stringify(identity)}));}if((data.supplementTargets||[]).length>=2)recipients.append(Object.assign(el('option','补充多项工作'),{value:sharedSupplementOption}));for(const option of data.workOptions||[])recipients.append(Object.assign(el('option','办理已审定工作：'+option.title),{value:JSON.stringify({kind:'project_work',target:{source:option.source,issueNumber:option.issueNumber}})}));recipients.dataset.options=targetOptions;}recipients.value=draft.target||'';
+  const recipients=$('project-chat-recipient'),targetOptions=JSON.stringify([data.supplementTargets||[],data.workOptions||[]]);if(recipients.dataset.options!==targetOptions){recipients.replaceChildren(Object.assign(el('option','向项目秘书提问'),{value:''}));for(const target of data.supplementTargets||[]){const {title,...identity}=target;recipients.append(Object.assign(el('option','补充原任务：'+title),{value:JSON.stringify(identity)}));}if((data.supplementTargets||[]).length>=2||draft.target===sharedSupplementOption)recipients.append(Object.assign(el('option','补充多项工作'),{value:sharedSupplementOption}));for(const option of data.workOptions||[])recipients.append(Object.assign(el('option','办理已审定工作：'+option.title),{value:JSON.stringify({kind:'project_work',target:{source:option.source,issueNumber:option.issueNumber}})}));recipients.dataset.options=targetOptions;}recipients.value=draft.target||'';
   $('project-chat-target-problems').replaceChildren(...(data.supplementTargetProblems||[]).map(problem=>
     el('p',problem.title+' 暂不可读 · '+chatError(problem.reason))));
   const shared=draft.target===sharedSupplementOption,sharedTargets=$('project-chat-shared-targets');
   sharedTargets.hidden=!shared;
   const available=(data.supplementTargets||[]).map(({title,...target})=>({title,value:JSON.stringify(target)}));
   if(shared){
-    draft.targets=(draft.targets||[]).filter(value=>available.some(target=>target.value===value));
+    draft.targets??=[];
     const signature=JSON.stringify([available,draft.targets]);
     if(sharedTargets.dataset.options!==signature){
       sharedTargets.replaceChildren(el('legend','选择受影响的工作'));
+      for(const value of draft.targets)if(!available.some(target=>target.value===value)){
+        const remove=el('button','移除此目标','outline');remove.type='button';
+        remove.onclick=()=>{draft.targets=draft.targets.filter(target=>target!==value);draft.requestId=crypto.randomUUID();renderProjectChat();};
+        sharedTargets.append(append(el('p','已选工作暂不可读，恢复后可提交。'+value,'github-error'),remove));
+      }
       for(const {title,value} of available){
         const checkbox=el('input');checkbox.type='checkbox';checkbox.checked=draft.targets.includes(value);checkbox.disabled=!checkbox.checked&&draft.targets.length>=8;
         checkbox.onchange=()=>{
@@ -280,7 +297,7 @@ function renderProjectChat(){
   }
   const prepared=$('project-chat-preparations');if(prepared){prepared.replaceChildren();for(const work of data.projectWorks||[]){if(work.conversationId!==data.conversationId)continue;const link=el('button','项目工作：Issue #'+work.issue.number+' · '+(typeof projectWorkLabels==='object'?projectWorkLabels[work.stage]||work.stage:work.stage),'outline');link.onclick=()=>openProjectWork(null,work.id);prepared.append(link);}}
   const supplementLines=$('project-chat-supplements'),supplementSignature=JSON.stringify([data.supplements||[],data.sharedSupplements||[]]);if(supplementLines.dataset.signature!==supplementSignature){supplementLines.replaceChildren();for(const group of data.sharedSupplements||[])appendSharedSupplement(supplementLines,group,data.supplements||[]);const seen=new Set();for(const receipt of data.supplements||[]){const original=receipt.original||{},row=append(el('article',null,'chat-message'),el('strong',receipt.cancelled?'补充已取消':original.completeCapture?(original.formalRepair?'已送达原核实修复会话':'原负责人完整回复'):'补充已收件'),el('p',receipt.originalRequestId&&seen.has(receipt.originalRequestId)?'同一条补充的另一项工作':receipt.text,'chat-text'),el('p','原收件编号：'+(receipt.originalRequestId??receipt.id),'small'),el('p',receipt.cancelled?'原文保留，未派发处理请求。':receipt.continuedBy?'受测候选已接上续办，原收件保留。':original.reason?chatError(original.reason):original.formalRepair&&original.delivered?
-(original.adopted?'原修复会话已采用这条补充。':'原修复会话已收到这条补充，尚未确认采用。'):receipt.compiledRequest?'已关联原执行；新原生上下文，非恢复旧会话。':'等待原回合成功结束并形成实际提交；收件不等于送达。','small'));if(receipt.originalRequestId)seen.add(receipt.originalRequestId);if(original.issue)row.append(el('p','关联工作 Issue #'+original.issue+(original.coveringCandidate===null&&original.H1?' · 原要求候选 '+original.H1.slice(0,12):''),'small'));if(original.changedBase&&original.continuationBase)row.append(el('p','接续提交 '+original.continuationBase+'。旧审批留在原记录，追加需求须按这个提交审查。','small'));if(original.recipient)row.append(el('p','已送达 Issue #'+original.issue+' 的'+(original.formalRepair?'原核实修复':'实施接续')+'会话 '+original.recipient.sessionId,'small'));if(original.dispatchRecorded&&!original.delivered)row.append(el('p','已登记派发，送达待核。','small'));if(original.adopted)row.append(el('p','已采用需求 '+original.requirementSha256.slice(0,12)+(original.coveringCandidate?' · 验证通过的候选 '+original.coveringCandidate:' · 尚无通过验证的候选'),'small'));if(original.historical)row.append(el('p','历史完整报告。对应来源已退出当前执行目录，仅供查看。','small'));if(original.originalFormalDelivery?.recipient){const history=append(el('details'),el('summary','查看原核实修复的送达和回复'),el('p','原会话 '+original.originalFormalDelivery.recipient.sessionId,'small'));const report=original.originalFormalDelivery.report;if(report)history.append(el('div',report.report||JSON.stringify(report),'chat-text'));row.append(history);}if(original.report)row.append(el('div',original.report.report||JSON.stringify(original.report),'chat-text'));appendSupplementReview(row,original.planning);if(!original.historical&&!receipt.cancelled&&!receipt.continuedBy){if(!original.completeCapture&&!original.dispatchRecorded&&!original.endedRepair){const cancel=el('button','取消未发送补充','outline');cancel.onclick=()=>projectSupplementAction('cancel-supplement',{requestId:receipt.id});row.append(cancel);}if(original.canRequestReview&&entryInfo?.projectWork&&(!(data.sharedSupplements||[]).some(group=>group.id===receipt.originalRequestId)||data.sharedSupplements.some(group=>group.id===receipt.originalRequestId&&group.decision))){const revise=original.planning?.canRevise&&original.planning.reviewSha256;const review=el('button',original.planning?.environmentRecheck?'沿原报告补审成员验证环境':revise?'按原双审意见修订并重审':'准备并审查这项追加需求','outline');review.onclick=()=>projectSupplementAction('review-supplement',{requestId:receipt.id,...(revise?{revise}:{})});row.append(review);}if(original.ready||original.resumable){const resume=el('button',original.recoveryAvailable?'续办已中断的原会话':original.endedRepair?'交回原实施并继续补充':'继续原补充','outline');resume.onclick=()=>projectSupplementAction('continue-supplements',{target:receipt.target});row.append(resume);}}supplementLines.append(row);}supplementLines.dataset.signature=supplementSignature;}
+(original.adopted?'原修复会话已采用这条补充。':'原修复会话已收到这条补充，尚未确认采用。'):receipt.compiledRequest?original.nativeSessionResumed?'已关联原执行，补充实施沿用原 Codex 会话。':original.newNativeContext&&original.sessionId?'已关联原执行，使用新原生会话。':'已关联原执行，会话接续情况待核。':'等待原回合成功结束并形成实际提交；收件不等于送达。','small'));if(receipt.originalRequestId)seen.add(receipt.originalRequestId);if(original.issue)row.append(el('p','关联工作 Issue #'+original.issue+(original.coveringCandidate===null&&original.H1?' · 原要求候选 '+original.H1.slice(0,12):''),'small'));if(original.changedBase&&original.continuationBase)row.append(el('p','接续提交 '+original.continuationBase+'。旧审批留在原记录，追加需求须按这个提交审查。','small'));if(original.recipient)row.append(el('p','已送达 Issue #'+original.issue+' 的'+(original.formalRepair?'原核实修复':'实施接续')+'会话 '+original.recipient.sessionId,'small'));if(original.dispatchRecorded&&!original.delivered)row.append(el('p','已登记派发，送达待核。','small'));if(original.adopted)row.append(el('p','已采用需求 '+original.requirementSha256.slice(0,12)+(original.coveringCandidate?' · 验证通过的候选 '+original.coveringCandidate:' · 尚无通过验证的候选'),'small'));if(original.historical)row.append(el('p','历史完整报告。对应来源已退出当前执行目录，仅供查看。','small'));if(original.originalFormalDelivery?.recipient){const history=append(el('details'),el('summary','查看原核实修复的送达和回复'),el('p','原会话 '+original.originalFormalDelivery.recipient.sessionId,'small'));const report=original.originalFormalDelivery.report;if(report)history.append(el('div',report.report||JSON.stringify(report),'chat-text'));row.append(history);}if(original.report)row.append(el('div',original.report.report||JSON.stringify(original.report),'chat-text'));appendSupplementReview(row,original.planning);if(!original.historical&&!receipt.cancelled&&!receipt.continuedBy){if(!original.completeCapture&&!original.dispatchRecorded&&!original.endedRepair){const cancel=el('button','取消未发送补充','outline');cancel.onclick=()=>projectSupplementAction('cancel-supplement',{requestId:receipt.id});row.append(cancel);}if(original.canRequestReview&&entryInfo?.projectWork&&(!(data.sharedSupplements||[]).some(group=>group.id===receipt.originalRequestId)||data.sharedSupplements.some(group=>group.id===receipt.originalRequestId&&group.decision))){const revise=original.planning?.canRevise&&original.planning.reviewSha256;const review=el('button',original.planning?.environmentRecheck?'沿原报告补审成员验证环境':revise?'按原双审意见修订并重审':'准备并审查这项追加需求','outline');review.onclick=()=>projectSupplementAction('review-supplement',{requestId:receipt.id,...(revise?{revise}:{})});row.append(review);}if(original.ready||original.resumable){const resume=el('button',original.recoveryAvailable?'续办已中断的原会话':original.endedRepair?'交回原实施并继续补充':'继续原补充','outline');resume.onclick=()=>projectSupplementAction('continue-supplements',{target:receipt.target});row.append(resume);}}supplementLines.append(row);}supplementLines.dataset.signature=supplementSignature;}
   const workLines=$('project-chat-work'),workSignature=JSON.stringify(data.workRequests||[]);if(workLines.dataset.signature!==workSignature){workLines.replaceChildren();for(const receipt of data.workRequests||[]){const original=receipt.original,closed=receipt.cancelRequested&&!receipt.problem&&(!original||original.status==='cancelled_unstarted'),phase=original?.status||original?.phase||'received',label=closed?'原未发送工作已撤回':receipt.problem&&!original?'原工作状态待核':({completed:'原实施已有完整结果',no_change:'原实施没有产生改动',owner_decision_required:'原实施需要业务决定',active_or_unknown:'原实施已开始或状态待核',registered:'已登记，待准备',prepared:'原实施已准备',received:'工作请求已保存'})[phase]||phase,row=append(el('article',null,'chat-message'),el('strong',label),el('p',receipt.text,'chat-text'));
     if(original?.historical)row.append(el('p','历史完整报告。对应来源已退出当前执行目录，仅供查看。','small'));
     if(receipt.linkedExisting)row.append(el('p','已关联准确的既有责任；本次新增文字没有冒称被旧实施消费，如有补充请选原任务补充。','small'));
@@ -309,6 +326,6 @@ function renderProjectChat(){
   const input=$('project-chat-input'),send=$('project-chat-send'),busy=data.busy.length||data.nextQuestion;
   if(input.value!==draft.question&&document.activeElement!==input)input.value=draft.question;
   input.disabled=data.submitting||data.ready&&!data.available;
-  send.disabled=!data.ready||!data.available||data.loading||data.submitting||shared&&draft.targets.length<2;
+  send.disabled=!data.ready||!data.available||data.loading||data.submitting||shared&&(draft.targets.length<2||draft.targets.some(value=>!available.some(target=>target.value===value)));
   send.textContent=data.submitting?'正在提交…':workTarget?(busy?'保存待办理工作':'交给秘书办理'):draft.target?'保存任务补充':busy?'保存待处理消息':'发送';
 }

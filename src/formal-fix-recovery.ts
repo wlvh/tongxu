@@ -1,12 +1,12 @@
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {exists,gitReadOnly,processState,regular,type Lease} from './repair-workspace.js';
+import {exists,gitReadOnly,processState,regular,tree,treeHash,changedWorkspacePaths,type Lease} from './repair-workspace.js';
 import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {readLatestProjectToolValidation} from './implementation-validation.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution} from './formal-project-work-tests.js';
 import {formalRepairRevisions,formalRepairSupplementDefinition,readRepairInbox} from './formal-repair-inbox.js';
-import {dualReviewDecision,formalDisagreements,isFormalCoverageFinding,validateFormalReview,validateFormalVerification} from './formal-review-contract.js';
+import {dualReviewDecision,formalDisagreements,isFormalCoverageFinding,validateFormalReview,combineVerification,verificationParts} from './formal-review-contract.js';
 import {observeFormalFixClosure,formalFixFailureReason,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalPeerSummary} from './formal-peer.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
@@ -65,7 +65,7 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   const stages=state.stages as Stage[];
   const repaired=records.stage(state.operation,key('fix')),followup=stages.find(s=>s.stage.key===key('fix-supplement'));
   if(repaired.returned?.result.decision!=='repaired'||
-     followup&&!['repaired','no_change'].includes(followup.returned?.result.decision))unknown();
+     followup&&!['repaired','no_change','needs_owner','needs_evidence'].includes(followup.returned?.result.decision))unknown();
   const activeStage=followup??repaired,reportStage=followup?.returned?.result.decision==='repaired'?followup:repaired;
   const work=request.projectWork;
   const inbox=work?await readRepairInbox(request.directory,round,work,'before-repair',retain):[];
@@ -87,8 +87,10 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   const exchanges=stages.filter(s=>s.returned&&/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))&&s.stage.key.startsWith(prefix));
   const exchangeRounds=exchanges.length;
   if(!exchangeRounds)unknown();
-  const fact=validateFormalVerification(report(key('fact-'+exchangeRounds)),batch);
-  const assessed=validateFormalVerification(report(key('impact-'+exchangeRounds),true),batch);
+  const aggregate=(lane:'fact'|'impact',round:number)=>combineVerification(batch,verificationParts(batch)
+    .map(part=>report(key(lane+'-'+round+part.suffix),lane==='impact')));
+  for(let i=0;i<exchangeRounds;i++){aggregate('fact',i);aggregate('impact',i);}
+  const fact=aggregate('fact',exchangeRounds),assessed=aggregate('impact',exchangeRounds);
   if(formalDisagreements(fact,assessed).length||!fact.assessments.some(a=>a.decision==='confirmed')||
      fact.assessments.some(a=>a.decision==='needs_evidence'||isFormalCoverageFinding(a.id)&&a.decision==='confirmed')||
      !records.originalStageInputIncludes(state.operation,repaired.stage.key,input=>
@@ -98,6 +100,25 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
        input.stage==='authorized-repair'&&input.checkpoint==='after-original-repair'&&canonical(input.batch)===canonical(batch)&&
        canonical(input.previousRepair)===canonical(repaired.returned!.result)&&canonical(input.projectSupplements?.items)===canonical(after)))unknown();
 
+  if(followup&&['needs_owner','needs_evidence'].includes(followup.returned!.result.decision)){
+    // A blocked follow-up cannot attest to a tested fix. Recover only the
+    // pre-follow-up snapshot, with no commit, test claim or publication.
+    if(!request.nativePrimaryWorkspace||!project?.nativeWorkingTree||records.progressHistory(state.operation,'fix_record').length)unknown();
+    const current=await tree(workspace,true,true),treeSha256=treeHash(current);
+    const indexSha256=hash(await gitReadOnly(workspace,['ls-files','--stage','-z']));
+    const initial=await json(join(root,'initial-tree.json')),grant=await json(plan.grant);
+    if(!records.originalStageInputIncludes(state.operation,followup.stage.key,input=>
+        input.previousTreeSha256===treeSha256&&input.previousIndexSha256===indexSha256))unknown();
+    const preservedRepair={treeSha256,indexSha256,changedPaths:changedWorkspacePaths(initial,current,grant),report:repaired.returned!.result};
+    const report=followup.returned!.result;
+    const validation:FormalFixValidation={round,stage:followup.stage.key,reportStage:repaired.stage.key,
+      lease,treeSha256,tests:[],preservedIndexSha256:indexSha256};
+    const proof=await observeFormalFixClosure(state,validation,candidate.H,false,undefined,undefined,originals);
+    return {proof,result:{candidate,report,preservedRepair,originalExecutionRetained:true,newModelInputs:0,
+      status:report.decision==='needs_owner'?'owner_decision':'needs_evidence',review,peerReview,reviewKey,peerReviewKey,
+      batchSha256:batch.sha256,exchangeRounds,synthesis:fact,
+      ...(request.material.reviewPages?{verifiedPageQueue:request.pageQueue??2}:{})}};
+  }
   const source=request.material.sourceEvidence as Row|undefined;
   const revisions=formalRepairRevisions(source?.adoptedProjectSupplements,[...inbox!,...after!]);
   const binding=state.recoveredProjectCombination!==undefined?state.recoveredProjectCombination:request.projectCombination;

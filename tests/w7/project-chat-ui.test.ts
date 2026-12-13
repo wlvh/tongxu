@@ -247,7 +247,10 @@ test('a saved ordinary question can select two affected works while the secretar
   for(const label of control().children.filter(el=>el.tag==='label')){
     const input=label.children[0]!;input.checked=true;input.onchange();
   }
-  p.run("chatData().messages[0].active=true;renderProjectChat();loadProjectChat=async()=>{}");
+  p.run("const retainedTargets=chatData().supplementTargets;chatData().supplementTargets=retainedTargets.slice(0,1);renderProjectChat()");
+  assert.equal(button().disabled,true);
+  assert.equal(p.sends.length,0);
+  p.run("chatData().supplementTargets=retainedTargets;chatData().messages[0].active=true;renderProjectChat();loadProjectChat=async()=>{}");
   assert.equal(control().open,true);
   assert.equal(button().disabled,false);
   const save=button().onclick();

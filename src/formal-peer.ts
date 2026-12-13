@@ -111,6 +111,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
     return row.params.sessionId!==native.sessionId||model&&model.currentValue!==selected.model;
   })||observed!==finalText)fail();
 }
+import {commandApprovalPair,type ReconciledToolCall} from './codex-results.js';
 export function verifyFormalCodexPeer(request:PeerRequest,stage:FormalStage,native:Row,originals:Record<string,Buffer>){
   const system=request.effectiveSystems?.peer;
   const choice=formalPeerSummary(request)!;
@@ -119,6 +120,12 @@ export function verifyFormalCodexPeer(request:PeerRequest,stage:FormalStage,nati
   const wire=frames('stdin.ndjson');
   const starts=wire.filter(row=>row.method==='thread/start'),start=starts[0]?.params,thread=read('thread.json'),binding=read('binding.json');
   const received=frames('stdout.ndjson');
+  const pairs:ReconciledToolCall[]=read('reconciled-tools.json');
+  const originalsFor=(rows:Row[],frame:Row)=>rows.filter(r=>canonical(r)===canonical(frame)).length===1;
+  const approvals=Array.isArray(pairs)&&new Set(pairs.map(p=>p.request?.id)).size===pairs.length&&
+    pairs.every(pair=>request.nativePeerWorkspace&&commandApprovalPair(pair,binding)&&
+      pair.response.id===pair.request.id&&typeof pair.request.params.command==='string'&&
+      originalsFor(received,pair.request)&&originalsFor(wire,pair.response));
   capturedCodexModels(wire,received,{model:choice.model,effort:choice.effort});
   checkCodexSelected(thread,choice);
   const last=wire.findLast(row=>row.method==='turn/start')?.params;
@@ -127,7 +134,7 @@ export function verifyFormalCodexPeer(request:PeerRequest,stage:FormalStage,nati
      start.model!==choice.model||canonical(start.config)!==canonical(choice.effort===null?undefined:{model_reasoning_effort:choice.effort})||
      binding.role!=='reviewer'||binding.inputManifestSha256!==stage.materialSha256||binding.sessionId!==native.sessionId||
      binding.threadId!==native.threadId||thread.thread?.sessionId!==native.sessionId||thread.thread?.id!==native.threadId||
-     binding.turnIds.at(-1)!==native.turnId||canonical(read('reconciled-tools.json'))!=='[]'||
+     binding.turnIds.at(-1)!==native.turnId||!approvals||
      last?.threadId!==native.threadId||last.model!==choice.model||(last.effort??null)!==choice.effort||
      last.input?.length!==1||last.input[0].type!=='text'||typeof text!=='string'||hash(text)!==stage.inputSha256)
     throw new Error('formal_original_impact_capture_unbound');

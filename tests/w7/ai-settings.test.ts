@@ -1134,6 +1134,7 @@ for(const tool of ['gemini','opencode'] as const)test(tool+' uses the frozen nat
  const profile=JSON.parse(await readFile(join(directory,'native','profile.json'),'utf8'));
  assert.equal(profile.auth,'existing_account');
  const input=await readFile(join(directory,'native','stdin.ndjson'),'utf8');
+ assert.deepEqual(JSON.parse(input.split('\n')[0]!).params.clientCapabilities,{});
  assert.doesNotMatch(input,/"method":"session\/prompt"/);
  assert.equal((await f.calls()).length,0);
  const source=await readFile(f.binary,'utf8');
@@ -1146,6 +1147,16 @@ for(const tool of ['gemini','opencode'] as const)test(tool+' uses the frozen nat
    executionKind:'fixture',candidateH:H,operation:'fixture-operation',inputManifestSha256:'b'.repeat(64),timeoutMs:3000,
    checkRunning:()=>{},beforeTurn:async()=>{},beforeSendSync:()=>{},dispatchGate:<T>(effect:()=>T)=>effect()};
  await assert.rejects(openExternalImplementation({...options,directory:join(f.root,'wrong-route'),accountRoute:'subscription'}),/project_work_billing_route_unverified/);
+ assert.equal((await f.calls()).length,0);
+ const {writeFileSync}=await import('node:fs');
+ const revoked=await openExternalImplementation({...options,operation:f.root,directory:join(f.root,'revoked-route'),
+   accountRoute:'existing_account',dispatchGate:<T>(send:()=>T)=>{
+     writeFileSync(join(f.root,'revoked.json'),'{}');return send();
+   }});
+ try{
+   await assert.rejects(revoked.turn(JSON.stringify({task:'Stopped before transport'}),
+     {repository:selected.repository.fullName,pr:137,H,B:H,target:'main'}),/repair_revoked/);
+ }finally{await revoked.close();}
  assert.equal((await f.calls()).length,0);
  const native=join(f.root,'selected-route'),session=await openExternalImplementation({...options,directory:native,accountRoute:'existing_account'});
  const candidate={repository:selected.repository.fullName,pr:137,H,B:H,target:'main'};

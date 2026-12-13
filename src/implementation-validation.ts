@@ -9,7 +9,7 @@ import {readdir} from 'node:fs/promises';
 import {basename,dirname,join} from 'node:path';
 import {canonical,samples} from './comparison.js';
 import {hash} from './snapshot.js';
-import {regular,exists,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,ownedProcessGroupEnded,checkRepairIndex,projectTestNamespace,projectFilePath,type Tree,type Grant,type Lease} from './repair-workspace.js';
+import {regular,exists,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,ownedProcessGroupEnded,checkRepairIndex,projectTestNamespace,indexedFileStat,projectFilePath,type Tree,type Grant,type Lease} from './repair-workspace.js';
 import {projectTestPlan,projectModelTestResult} from './project-repair.js';
 import {dockerTerminalEvidence,dockerEvidenceMatches} from './docker-sandbox.js';
 import {implementationOutputSchema} from './repair-native.js';
@@ -160,7 +160,7 @@ export async function observeValidationFailure(s:Row,projectFilesReadback=false,
  const unchanged=projectFiles&&report?.decision==='no_change';
  if(capture.turns.length!==1||capture.binding.role!=='implementer'||capture.binding.run!==op||capture.binding.inputManifestSha256!==inputManifestSha256||!unchanged&&report?.decision!=='implemented'||report.candidateH!==plan.candidate.H||processState(nativeProcess.pid)!=='ended'||nativeProject&&!ownedProcessGroupEnded(nativeProcess.pid))throw new Error('implementation_validation_capture_unknown');
  if(!acp){
-  const inputs=await json(join(native,'inputs.json')),sent=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x)),start=sent.filter(x=>x.method==='thread/start');
+  const inputs=await json(join(native,'inputs.json')),sent=(await regular(join(native,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(x=>JSON.parse(x)),start=sent.filter(x=>x.method==='thread/start'||nativeProject&&x.method==='thread/resume');
   if(inputs.length!==1||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate)||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||start.length!==1||!nativeProject&&(start[0].params.baseInstructions!==manifest.prompt.system||canonical(start[0].params.dynamicTools)!==canonical(tools)))throw new Error('implementation_validation_capture_unknown');
   if(projectFiles&&!nativeProject){
    const turns=sent.filter(item=>item.method==='turn/start'),input=inputs[0].input,binding=await json(join(native,'binding.json'));
@@ -407,8 +407,8 @@ export function assertFixedWorkspaceSnapshot(workspace:string,H:string,current:T
  if(nativeGitFiles){
    for(const path of new Set(git(['ls-files','-z','--cached','--others','--exclude-standard']).split('\0').filter(Boolean))){
      if(!projectFilePath(path))throw new Error('implementation_validation_tree_changed');
-     const full=join(workspace,path),s=lstatSync(full,{throwIfNoEntry:false});
-     if(s&&!s.isDirectory())verify(path,full,s);
+     const full=join(workspace,path),s=indexedFileStat(full);
+     if(s)verify(path,full,s);
    }
  }else{
    const walk=(sub:string)=>{for(const name of readdirSync(join(workspace,sub)).sort()){

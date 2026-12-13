@@ -88,8 +88,8 @@ export async function project(t: TestContext, green = false, argv?: string[], ex
   const plan = JSON.parse(await readFile(prepared.plan, 'utf8'));
   return { ...f, ...prepared, projectPlan: plan, request, requestPath, objects, workspace: plan.workspace, originalTree: await tree(objects, true) };
 }
-export async function implementationProject(t:TestContext,testSecret?:string){
- const f=await project(t,false,undefined,undefined,'project-implementation',{testSecret});
+export async function implementationProject(t:TestContext,testSecret?:string,obsoleteDirectory=false){
+ const f=await project(t,false,undefined,undefined,'project-implementation',{testSecret,obsoleteDirectory});
  let script=await readFile(f.config.codexExecutable,'utf8');
  script=script.replace("repairing=text.startsWith('The host has now explicitly')",'repairing=true')
   .replace("decision:repairing?'repaired':","decision:repairing?'implemented':")

@@ -1,3 +1,4 @@
+import {projectFilePath} from './repair-workspace.js';
 import {exactKeys,safeRelativePath} from './authority-contract.js';
 import {isDeepStrictEqual} from 'node:util';
 import {hash} from './snapshot.js';
@@ -10,12 +11,12 @@ export const ordinaryValidationId=(id:string)=>/^(?:work-acceptance|supplement-[
 export const validationRef=(tool:Record<string,unknown>)=>tool.id+'@'+hash(canonical(tool));
 export type WorkProposal={goal:string;acceptance:string[];allowedPaths:string[];materialPaths:string[];protectedPaths:string[];validation:WorkValidation;questions:string[];report:string};
 const text=(x:unknown,n:number):x is string=>typeof x==='string'&&!!x.trim()&&x.length<=n&&!x.includes('\0');
-const paths=(x:unknown,n:number):x is string[]=>Array.isArray(x)&&x.length>0&&x.length<=n&&new Set(x).size===x.length&&x.every(p=>safeRelativePath(p)&&/^[A-Za-z0-9_.\/-]+$/.test(p));
+const paths=(x:unknown,n:number,project=false):x is string[]=>Array.isArray(x)&&x.length>0&&x.length<=n&&new Set(x).size===x.length&&x.every(p=>project?projectFilePath(p):safeRelativePath(p)&&/^[A-Za-z0-9_.\/-]+$/.test(p));
 /** Preparation is a proposal, never an execution or authority document. */
 export function parseWorkProposal(x:any,projectOnly=false,revision=false):WorkProposal{
   if(!exactKeys(x,['goal','acceptance','allowedPaths','materialPaths','protectedPaths','validation','questions','report'])||!Array.isArray(x.questions)||x.questions.length>8||x.questions.some((s:unknown)=>!text(s,2048)))throw new Error('project_work_proposal_invalid');
-  const unresolved=x.questions.length>0,selected=(v:unknown,n:number)=>Array.isArray(v)&&(!v.length?unresolved:paths(v,n));
-  if(!text(x.goal,2048)||!Array.isArray(x.acceptance)||!x.acceptance.length||x.acceptance.length>12||x.acceptance.some((s:unknown)=>!text(s,2048))||!(projectOnly&&Array.isArray(x.allowedPaths)&&x.allowedPaths.length===0||selected(x.allowedPaths,16))||!selected(x.materialPaths,32)||!Array.isArray(x.protectedPaths)||x.protectedPaths.length>32||x.protectedPaths.length&&!paths(x.protectedPaths,32))throw new Error('project_work_proposal_invalid');
+  const unresolved=x.questions.length>0,selected=(v:unknown,n:number)=>Array.isArray(v)&&(!v.length?unresolved:paths(v,n,projectOnly));
+  if(!text(x.goal,2048)||!Array.isArray(x.acceptance)||!x.acceptance.length||x.acceptance.length>12||x.acceptance.some((s:unknown)=>!text(s,2048))||!(projectOnly&&Array.isArray(x.allowedPaths)&&x.allowedPaths.length===0||selected(x.allowedPaths,16))||!selected(x.materialPaths,32)||!Array.isArray(x.protectedPaths)||x.protectedPaths.length>32||x.protectedPaths.length&&!paths(x.protectedPaths,32,projectOnly))throw new Error('project_work_proposal_invalid');
   if(x.allowedPaths.some((p:string)=>!x.materialPaths.includes(p)||x.protectedPaths.includes(p))||x.protectedPaths.some((p:string)=>!x.materialPaths.includes(p))||!exactKeys(x.validation,['description','script',...(revision?['replaces']:[])])||!text(x.validation.description,2048)||!(unresolved&&x.validation.script===''||text(x.validation.script,16384))||!text(x.report,16000))throw new Error('project_work_proposal_invalid');
   if(revision){
     const changes=x.validation.replaces;

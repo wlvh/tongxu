@@ -303,6 +303,9 @@ test('new reception uses the exact configured split review and retains its own a
   const delivery=await formalFixture(t,'pass',false,false,{workspace:review.entry.objects,H,B,issue:review.live.issue});
   const qualified=await dualReview(t,review);
   await registerSplitDelivery(review,delivery);
+  const template=JSON.parse(await readFile(join(delivery.root,'plan.json'),'utf8'));
+  const frozen=await freezeReceiverWorkflow({...template,item:delivery.item},delivery.q,delivery.q.formalReviews().currentSource(delivery.item).packet);
+  assert.equal(frozen.workflowPrompt?.revision,qualified.workflowRevision);
   const receiver=await receive(delivery),received=await receiver.run();
   assert.equal(received.receiver.judgment.verdict,'ACCEPT_WITHIN_SCOPE');
   assert.equal(received.receiver.formalReview.operation,qualified.operation);

@@ -335,7 +335,7 @@ export async function executeProjectExplanation(registered:ExplanationAttempt,co
       system:prompt.system,inputManifestSha256:requestSha256,scopeSource:config.scopeSource,
       arrangementSource:'Delivery explanation of the exact tested project candidate',disabledMcpServers:config.disabledMcpServers,
       allowedInstructionSources:config.allowedInstructionSources,timeoutMs:config.timeoutMs,executionKind:config.executionKind??'native_capture',
-      ...(request.nativeCheckout?{nativeProject:{workspace,deliveryExplanation:true as const,restriction:request.nativeCheckout.restriction,
+      ...(request.nativeCheckout?{nativeProject:{workspace,deliveryExplanation:true as const,commandApproval:true as const,restriction:request.nativeCheckout.restriction,
         checkRunning:allowed},dispatchGate:<T>(effect:()=>T)=>{assertUnsent();allowed();return effect();}}:{}),
       beforeNativeLaunch:()=>{
         assertUnsent();allowed();

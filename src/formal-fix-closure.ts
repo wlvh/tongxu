@@ -10,13 +10,13 @@ import {readRepairSession} from './repair-native.js';
 import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
 import {projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {formalRepairEnvironment,formalRepairRevisions,type AdoptedRepairRevision} from './formal-repair-inbox.js';
-import {changedWorkspacePaths,checkRepairIndex,ownedProcessGroupEnded,processState,regular,tree,treeHash,type Lease} from './repair-workspace.js';
+import {changedWorkspacePaths,gitReadOnly,checkRepairIndex,ownedProcessGroupEnded,processState,regular,tree,treeHash,type Lease} from './repair-workspace.js';
 
 type Row=Record<string,any>;
 type State=ReturnType<FormalReviews['state']>;
 type Stage=ReturnType<FormalReviews['stage']>;
 export type FormalFixTest={kind:'independent'|'ordinary'|'supplement';directory:string;project:ProjectContract;resultSha256:string;callId?:string};
-export type FormalFixValidation={round:number;stage:string;reportStage:string;lease:Lease;treeSha256:string;tests:FormalFixTest[]};
+export type FormalFixValidation={round:number;stage:string;reportStage:string;lease:Lease;treeSha256:string;tests:FormalFixTest[];preservedIndexSha256?:string};
 export type FormalFixClosure={validation:FormalFixValidation;H:string;indexSha256:string;lockSha256:string;
   files:Record<string,string>;directories:Record<string,string[]>;recoveryOriginals?:Record<string,string>};
 export type FormalFixClosureProof={record:FormalFixClosure;check:(outcome?:string)=>void};
@@ -57,14 +57,18 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
   const {round,stage,lease,tests}=validation,request=state.request,prefix='round-'+round+'/';
   const root=join(request.directory,round===request.round?'project':'project-round-'+round);
   const operation=join(root,'operation'),workspace=join(root,'workspace'),lock=join(workspace,'.git','tongxu-writer.json');
+  const preserved=validation.preservedIndexSha256!==undefined;
   if(!request.workflowReview||round!==state.executionRound||lease.operation!==operation||lease.status!=='held'||
      !/^[a-f0-9-]{36}$/.test(lease.generation)||lease.controllerPid!==process.pid&&processState(lease.controllerPid)!=='ended'||
-     tests.length<1||tests.length>3||tests[0]?.kind!=='independent'||
+     (preserved?failed||!recoveryOriginals||H!==request.candidate.H||tests.length!==0:
+       tests.length<1||tests.length>3||tests[0]?.kind!=='independent')||
      new Set(tests.map(t=>t.kind)).size!==tests.length||
      tests.some((test,i)=>i>0&&test.kind==='ordinary'&&i!==1))unknown();
   const stages=(state.stages as Stage[]).filter(s=>s.dispatched&&s.stage.key.startsWith(prefix)&&s.stage.role!=='test');
   const last=stages.at(-1);
   const repaired=stages.findLast(s=>s.stage.role==='fix'&&s.returned?.result.decision==='repaired');
+  if(preserved&&(last?.stage.key!==prefix+'fix-supplement'||!['needs_owner','needs_evidence'].includes(last.returned?.result.decision)||
+     hash(await gitReadOnly(workspace,['ls-files','--stage','-z']))!==validation.preservedIndexSha256))unknown();
   if(last?.stage.key!==stage||last.stage.role!=='fix'||repaired?.stage.key!==validation.reportStage||
      stages.some(s=>!s.returned))unknown();
   const files:Record<string,string>={},directories:Record<string,string[]>={};
@@ -193,12 +197,15 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     if(test.callId&&canonical(json(join(root,'reuse-test-runtime','connection.json')))!==
        canonical(json(join(directory,'runtime','probe','execution.json')).connection))unknown();
   }
-  directories[toolRoot]=directoryNames(toolRoot);
-  if(canonical(directories[toolRoot])!==canonical([...inspected].filter(path=>path.startsWith(toolRoot+'/')).map(path=>path.slice(toolRoot.length+1)).sort())||
+  const absent:string[]=[];
+  if(preserved&&!present(toolRoot))absent.push(toolRoot);
+  else directories[toolRoot]=directoryNames(toolRoot);
+  if(canonical(directories[toolRoot]??[])!==canonical([...inspected].filter(path=>path.startsWith(toolRoot+'/')).map(path=>path.slice(toolRoot.length+1)).sort())||
      ['project-work-tests','supplement-tests'].some(name=>present(join(root,name))!==inspected.has(join(root,name))))unknown();
   const final=join(operation,'final');
-  scan(final,new Set());
-  if(failed&&directories[final]!.length)unknown();
+  if(preserved&&!present(final))absent.push(final);
+  else scan(final,new Set());
+  if((failed||preserved)&&directories[final]?.length)unknown();
   remember(project.testPlan);
   for(const test of tests)remember(test.project.testPlan);
   const native=project.nativeWorkingTree===true;
@@ -208,9 +215,10 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
   if(initial&&treeHash(initial)!==grant.treeSha256)unknown();
   await checkRepairIndex(workspace,operation,initial?changedWorkspacePaths(initial,current,grant):[],current,undefined,native?'verify-matching':true,native);
   const lockSha256=hash(fixedBytes(present(lock)?lock:leaseArchive(lease)+'-lock.json'));
-  const record={validation,H,indexSha256,lockSha256,files,directories,...(recoveryOriginals?{recoveryOriginals}:{})};
+  const record={validation,H,indexSha256,lockSha256,files,directories,...(absent.length?{absent}:{}),...(recoveryOriginals?{recoveryOriginals}:{})};
   if(retained&&canonical(record)!==canonical(retained))unknown();
   const check=(released?:string)=>{
+    if(absent.some(present))unknown();
     for(const [path,sha256] of Object.entries(files))if(hash(fixedBytes(path))!==sha256)unknown();
     for(const [path,names] of Object.entries(directories))if(canonical(directoryNames(path))!==canonical(names))unknown();
     assertFixedWorkspaceSnapshot(workspace,H,current,indexSha256,released?null:lease,native);
