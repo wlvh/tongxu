@@ -215,6 +215,18 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
      assert.equal(session.currentCommandApproval(),null);
    }
    result=await pending;
+   if(scenario==='permission'){
+     const {IssueImplementationControls}=await import('../../src/issue-implementation-controls.js');
+     const recovery={...state,id:request.id,task:request.task,H0:request.workspaceRequest.candidate.H,result:null};
+     const read=()=>IssueImplementationControls.prototype['releasedCorrection'](recovery);
+     assert.equal((await read()).H1,result.H1);
+     const directory=join(operation,'validation-correction');
+     const handoff=join(directory,(await readdir(directory)).find(p=>/^handoff-.*-1\.json$/.test(p))!);
+     const original=await readFile(handoff);
+     await writeFile(handoff,JSON.stringify({...JSON.parse(original.toString()),sessionContinuity:'new_implementer_context'}));
+     await assert.rejects(read,/implementation_validation_recovery_writer_changed/);
+     await writeFile(handoff,original);assert.equal(launches,2);
+   }
    if(api)assert.equal(result.nativeRuntime.billingRoute,'native_api_account');
    assert.equal(result.nativeSessionResumed,true);
    if(scenario==='still-failing'){

@@ -47,9 +47,16 @@ test('an active native command is shown without sending until its exact action i
  p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
  const request={id,phase:'active_or_unknown',controllerActive:true,nativeCommand:{sha256,provider:'OpenCode',allowOnce:true,
    command:'node --test file.test.mjs',cwd:'/isolated/worktree',reason:'The original native reason'}};
- p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,works:[{...summary,execution:request}],
-   detail:{...detail,draft,execution:{requests:[request],reports:[]}}})+
+ const {nativeCommand,...listed}=request;
+ const show=(execution:typeof listed,detailEntry:typeof request)=>p.run('Object.assign(projectWorkData(),'+
+   JSON.stringify({selected:summary.id,works:[{...summary,execution}],
+     detail:{...detail,draft,execution:{requests:[detailEntry],reports:[]}}})+
    ");view='project-work';renderProjectWork();render=()=>{};");
+ show({...listed,id:'replacement'},request);
+ assert.doesNotMatch(bodyText(p.nodes.get('content')),/node --test/);
+ show(listed,{...request,controllerActive:false});
+ assert.doesNotMatch(bodyText(p.nodes.get('content')),/node --test/);
+ show(listed,request);
  assert.equal(p.fetchCalls.filter(call=>call.options.method==='POST').length,0);
  const view=p.nodes.get('content');assert.match(bodyText(view),/node --test file\.test\.mjs/);
  assert.match(bodyText(view),/OpenCode 正等待这条命令的决定/);

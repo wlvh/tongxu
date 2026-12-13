@@ -377,13 +377,14 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
     if(!native)return;
     if(!proof.lease)throw new Error('implementation_validation_writer_active_or_unknown');
     const lease=takeRetainedWorkspace(plan.workspace,proof.lease),gate=writerGate(lease);
-    gate.handoffVerifiedNativeCorrection(sessionId,resumeCompletedFrom?'resumed_implementer_session':'new_implementer_context');
+    gate.handoffVerifiedNativeCorrection(sessionId,continuity);
     writer=Promise.resolve({gate,lease});
   };
   const beforeTurn=async()=>{if(admit||native)await checkValidationWorkspace(proof,true);await refresh();await external.refreshIssue?.();};
   const dispatchGate=<T>(send:()=>T)=>dispatchImplementation({...external,dispatch:()=>{external.dispatch();dispatchRegistered=true;}},
     ()=>{dispatched=true;return send();},beforeTransport);
   const resumeCompletedFrom=native&&(!choice||choice.tool==='codex')?record.nativeDirectory as string:undefined;
+  const continuity=resumeCompletedFrom?'resumed_implementer_session':'new_implementer_context';
   if(choice&&choice.tool!=='codex'){
     if(native!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
     launchAttempted=true;
@@ -407,7 +408,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
     let current:RepairTools|undefined;
     connectNativeCommands(session,external,()=>{
       if(!current)throw new Error('implementation_validation_correction_not_admitted');
-      current.assertInitialImplementationHandoff(sessionId,record.treeSha256);
+      current.assertInitialImplementationHandoff(sessionId,record.treeSha256,continuity);
     },async()=>{await refresh();current=(await getWriter()).gate;});
   }
   const report=await session.turn(input,plan.candidate,implementationOutputSchema(plan.candidate.H)),exercised=session.exercisedTools;await session.close();session=undefined;

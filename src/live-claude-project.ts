@@ -128,7 +128,9 @@ export async function openNativeClaudeProject(o:NativeClaudeOptions){
     const command=current();
     if(!command||command.sha256!==sha256||!['accept','decline'].includes(decision)||
        realpathSync(o.workspace)!==o.workspace)throw new Error('native_command_approval_changed');
-    o.checkRunning();
+    // connectNativeCommands has already checked the live authority and
+    // writer inside the same synchronous transaction as this send. The
+    // independent wait loop continues to check for stops and revocation.
     const reply=command.reply(decision==='accept');
     answered.add(command.id);wire.push(reply);runtime.send(reply);
   },

@@ -132,6 +132,27 @@ test('retained native files enter a separate owned checkout and the handoff bind
   assert.deepEqual(await tree(f.objects,true),f.originalTree);
   await releaseWorkspace(f.workspace,lease,'fixture_retained_native_complete');
 });
+test('a new correction context may answer only for the retained tree it actually received',async t=>{
+  const f=await project(t);
+  await mkdir(f.operation,{mode:0o700});
+  const initial=await tree(f.workspace,true,true);
+  const registered=JSON.parse(await readFile(f.projectPlan.grant,'utf8')) as Grant;
+  const grant:Grant={...registered,allowedPaths:[],projectFiles:{protectedPaths:['test/normalize.test.mjs']}};
+  const lease=await acquireWorkspace(f.workspace,f.operation,false,grant);
+  await writeFile(join(f.workspace,'src/retained.mjs'),'export const previous=true;');
+  const current=await tree(f.workspace,true,true);
+  const gate=new RepairTools(f.workspace,f.operation,grant,lease,docker.node,current,f.projectPlan.candidate.H,
+    undefined,undefined,undefined,undefined,undefined,initial,true);
+  gate.handoffVerifiedNativeCorrection('current','new_implementer_context');
+  gate.assertInitialImplementationHandoff('current',treeHash(current),'new_implementer_context');
+  for(const probe of [
+    ()=>gate.assertInitialImplementationHandoff('older',treeHash(current),'new_implementer_context'),
+    ()=>gate.assertInitialImplementationHandoff('current',treeHash(initial),'new_implementer_context'),
+    ()=>gate.assertInitialImplementationHandoff('current',treeHash(current),'resumed_implementer_session')
+  ])assert.throws(probe,/implementation_write_handoff_changed/);
+  await releaseWorkspace(f.workspace,lease,'fixture_external_native_complete');
+  assert.throws(()=>gate.assertInitialImplementationHandoff('current',treeHash(current),'new_implementer_context'));
+});
 test('registered validation refuses a source file missing from the actual candidate Git tree', async t => {
   const f=await project(t,true);
   await writeFile(join(f.workspace,'.gitignore'),'local-only.mjs\n');

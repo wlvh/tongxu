@@ -416,12 +416,12 @@ export class RepairTools {
     writeFileSync(path,this.handoffContents(sessionId,continuity,treeHash(this.expected)),{flag:'wx',mode:0o600});
     this.phase='write';
   }
-  assertInitialImplementationHandoff(sessionId:string|undefined,retainedTree?:string){
+  assertInitialImplementationHandoff(sessionId:string|undefined,retainedTree?:string,
+      continuity:Exclude<ImplementationHandoff,'same_fact_verifier_session'>=retainedTree?'resumed_implementer_session':'new_implementer_context'){
     if(!sessionId||this.phase!=='write'||this.handoffSerial!==1)throw new Error('implementation_write_handoff_changed');
     const receipt=join(this.operation,'handoff-'+this.lease.generation+'-1.json');
     const lock=join(this.workspace,'.git','tongxu-writer.json');
-    const expected=retainedTree?this.handoffContents(sessionId,'resumed_implementer_session',retainedTree):
-      this.handoffContents(sessionId,'new_implementer_context',this.grant.treeSha256);
+    const expected=this.handoffContents(sessionId,continuity,retainedTree??this.grant.treeSha256);
     for(const [file,bytes] of [[receipt,expected],[lock,JSON.stringify(this.lease)]] as const){
       const stat=lstatSync(file,{throwIfNoEntry:false});
       if(!stat?.isFile()||stat.nlink!==1||realpathSync(file)!==file||readFileSync(file,'utf8')!==bytes)throw new Error('implementation_write_handoff_changed');

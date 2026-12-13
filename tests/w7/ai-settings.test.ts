@@ -1336,13 +1336,20 @@ for await(const line of createInterface({input:process.stdin})){
  assert.equal(dispatches,2);
  for(const decision of ['accept','decline'] as const){
    const evidence={...bound,directory:join(root,'command-'+decision)};
+   const db=new DatabaseSync(':memory:');
+   const check=(effect?:()=>void)=>{
+     db.exec('BEGIN IMMEDIATE');
+     try{effect?.();db.exec('COMMIT');}catch(error){db.exec('ROLLBACK');throw error;}
+   };
    const command=await openNativeClaudeProject({...evidence,implementation:true,commandApproval:true,timeoutMs:3000,
-     beforeTurn:async()=>{},beforeSendSync:()=>{},checkRunning:()=>{},dispatchGate:effect=>effect()});
+     beforeTurn:async()=>{},beforeSendSync:()=>{},checkRunning:check,dispatchGate:effect=>effect()});
+   const guarded={currentCommandApproval:command.currentCommandApproval,
+     respondToCommandApproval:(digest:string,choice:'accept'|'decline')=>check(()=>command.respondToCommandApproval(digest,choice))};
    try{
      const result=command.turn(decision);
-     await Promise.race([respondOnce(command,decision),result.then(()=>assert.fail('reply before permission'))]);
+     await Promise.race([respondOnce(guarded,decision),result.then(()=>assert.fail('reply before permission'))]);
      assert.equal(await result,JSON.stringify({report:'Native fixture complete'}));
-   }finally{await command.close();}
+   }finally{await command.close();db.close();}
    assert.equal((await readNativeClaudeProject(evidence)).input,decision);
  }
  await assert.rejects(readNativeClaudeProject(refused),/claude_native_original_result_unverified/);
