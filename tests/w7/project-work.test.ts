@@ -2,6 +2,7 @@ import {hasIssueAcceptancePlan} from '../../src/project-issue-review.js';
 import {workValidationProblem,workValidationInvocation} from '../../src/work-validation-invocation.js';
 import test from 'node:test';
 import childProcess from 'node:child_process';
+import fs from 'node:fs';
 import {syncBuiltinESMExports} from 'node:module';
 import assert from 'node:assert/strict';
 import {cp,mkdtemp,mkdir,writeFile,readFile,rm,readdir,rename,symlink,utimes} from 'node:fs/promises';
@@ -46,6 +47,33 @@ test('integration preparation accepts a metadata refresh but rejects changed byt
   await writeFile(path,'modified');
   await utimes(path,fixedTime,fixedTime);
   assert.throws(unchanged,/project_work_integration_review_evidence_changed/);
+});
+for(const preparation of [false,true])test('integration evidence checks actual bytes when file times coincide, preparation='+preparation,async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'tongxu-equal-stamps-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const path=join(directory,'request.json');
+  await writeFile(path,'original');
+  // Docker can expose the same timestamp on two successive writes. Keep
+  // size, inode and both file times identical without delaying the writer.
+  const first=fs.lstatSync(path,{bigint:true}),stat=fs.lstatSync;
+  const same=t.mock.method(fs,'lstatSync',(...args:Parameters<typeof stat>)=>
+    args[0]===path?first:stat(...args));
+  syncBuiltinESMExports();
+  try{
+    const check=integrationOriginals(directory,false,['request.json'],preparation);
+    check();
+    await writeFile(path,'modified');
+    assert.throws(check,/project_work_integration_review_evidence_changed/);
+  }finally{same.mock.restore();syncBuiltinESMExports();}
+});
+test('the final display check sees newly added execution evidence',async t=>{
+  const directory=await mkdtemp(join(tmpdir(),'tongxu-display-evidence-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  await writeFile(join(directory,'request.json'),'fixed');
+  const check=integrationOriginals(directory,false,()=>fs.readdirSync(directory));
+  check();
+  await writeFile(join(directory,'failure.json'),'later receipt');
+  assert.throws(check,/project_work_integration_review_evidence_changed/);
 });
 import {readReviewedSupplement} from '../../src/project-supplement-review.js';
 import {IssueImplementationControls,supplementTestPlan} from '../../src/issue-implementation-controls.js';

@@ -1,3 +1,4 @@
+import {readdirSync} from 'node:fs';
 import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
@@ -364,7 +365,7 @@ export class ProjectWork{
       return [this.store.deliveryCheckpoint(scope,workId),controls.formalCriteriaCheckpoint(result.source)];
     }))).flat();
     const planning=supplementPlanningDirectory(this.config.root,{requestId:'supplement-'+shared.group.id});
-    const originals=integrationOriginals(planning,false,(await readdir(planning)).filter(name=>
+    const originals=integrationOriginals(planning,false,()=>readdirSync(planning).filter(name=>
       name==='request.json'||name==='review'||name.startsWith('requirement-')||name.startsWith('preparation')));
     const reviewed=await this.sharedSupplementPlanning(shared.group,undefined,display),decision=reviewed?.decision;
     if(!decision||decision.inputSha256!==shared.decisionSha256||decision.reviewRun!==shared.reviewRun||!reviewed.verification?.imageId)

@@ -22,27 +22,21 @@ const previewStageFile=(name:string,stage:PreviewStage)=>name===stage||name.star
 
 // Capture the original requests, receipts and tool output around their full
 // read. The final transport gate can then detect replacements synchronously.
-// During preparation, a metadata refresh triggers a new content check.
-export function integrationOriginals(directory:string,validated:boolean,include?:readonly string[],verifyBytes=false){
+// File times may be identical after a same-size overwrite. Always read the
+// bytes. Preparation permits timestamp refreshes, transport checks do not.
+export function integrationOriginals(directory:string,validated:boolean,include?:readonly string[]|(()=>string[]),allowTimeRefresh=false){
   const changed=()=>new Error('project_work_integration_review_evidence_changed');
-  const captures=new Map<string,{stamp:string;sha256:string}>();
   const read=(path:string,files:readonly string[]|null=null,depth=0):unknown=>{
     if(depth>20)throw changed();
     const stat=lstatSync(path,{bigint:true,throwIfNoEntry:false});
     if(!stat)return null;
     if(stat.isFile()&&stat.nlink===1n){
-      const stamp=[stat.ino,stat.dev,stat.size,stat.mtimeNs,stat.ctimeNs].map(String);
-      if(!verifyBytes)return stamp;
       if(stat.size>64n*1024n*1024n)throw changed();
-      const key=stamp.join(':');
-      let capture=captures.get(path);
-      if(capture?.stamp!==key){
-        const bytes=readFileSync(path),after=lstatSync(path,{bigint:true});
-        if(BigInt(bytes.length)!==stat.size||[after.ino,after.dev,after.size,after.mtimeNs,after.ctimeNs].join(':')!==key)throw changed();
-        capture={stamp:key,sha256:hash(bytes)};
-        captures.set(path,capture);
-      }
-      return [stat.ino.toString(),stat.dev.toString(),stat.mode.toString(),stat.uid.toString(),stat.gid.toString(),capture.sha256];
+      const stamp=(value:typeof stat)=>[value.ino,value.dev,value.size,value.mtimeNs,value.ctimeNs].join(':');
+      const bytes=readFileSync(path),after=lstatSync(path,{bigint:true});
+      if(!after.isFile()||after.nlink!==1n||BigInt(bytes.length)!==stat.size||stamp(after)!==stamp(stat))throw changed();
+      const identity=[stat.ino,stat.dev,stat.mode,stat.uid,stat.gid].map(String);
+      return [...identity,allowTimeRefresh?null:stamp(stat),hash(bytes)];
     }
     if(!stat.isDirectory())throw changed();
     const names=files??readdirSync(path).sort().filter(name=>depth
@@ -50,8 +44,9 @@ export function integrationOriginals(directory:string,validated:boolean,include?
       :name==='request.json'||validated&&name==='validation'||previewStages.some(stage=>previewStageFile(name,stage)));
     return [stat.ino.toString(),stat.dev.toString(),...names.map(name=>[name,read(join(path,name),null,depth+1)])];
   };
-  const original=canonical(read(directory,include));
-  return ()=>{if(canonical(read(directory,include))!==original)throw changed();};
+  const snapshot=()=>canonical(read(directory,typeof include==='function'?include().sort():include));
+  const original=snapshot();
+  return ()=>{if(snapshot()!==original)throw changed();};
 }
 
 const candidateStep=(directory:string,input:WorkIntegrationPreviewInput,tree:string):GitStep=>({

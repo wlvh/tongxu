@@ -177,7 +177,7 @@ async function readSupplementResult(state:Row,observe:(image:string)=>void){
     return existing.report;
   }
   const root=state.plan.operationRoot;
-  const check=integrationOriginals(root,false,readdirSync(root));
+  const check=integrationOriginals(root,false,()=>readdirSync(root));
   let image:string|undefined;
   const report=await readImplementationResult(state,id=>{image=id;observe(id);});
   results.set(key,{report,image,check});
