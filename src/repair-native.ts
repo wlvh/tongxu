@@ -279,7 +279,7 @@ export class BoundedCodexSession {
     if(o.nativeProject?.resumeCompletedFrom!==undefined&&((o.role!=='implementer'&&!(o.role==='reviewer'&&o.nativeProject.formalReview&&
       (o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-review'||
        o.candidate.kind==='github-pr'&&o.formalMaterialPaging&&o.dispatchGate&&
-       /^round-[1-9]\d*-correctness-initial$/.test(o.nativeProject.resumeCompletedFrom.slice(o.operation.length+1))&&
+       /^round-[1-9]\d*-correctness-initial(?:-continued)?$/.test(o.nativeProject.resumeCompletedFrom.slice(o.operation.length+1))&&
        o.directory===o.nativeProject.resumeCompletedFrom+'-continued')))||
       resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
       !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
@@ -527,8 +527,10 @@ export class BoundedCodexSession {
       let nativeResumeReplyId:number|undefined;
       const thread = nativeResume?await (async()=>{
         const threadId=nativeResume.binding.threadId;
-        const read=await this.request('thread/read',{threadId,includeTurns:true});
-        verifyImplementationHistory(read.thread,nativeResume,nativeResume.binding.workspace);
+        const before=o.candidate.kind==='github-pr'?await formalThreadProbe(o.directory,nativeResume.binding,
+          {command:o.executable,selection:identity.externalSelection}):null;
+        const original=before?.thread??(await this.request('thread/read',{threadId,includeTurns:true})).thread;
+        verifyImplementationHistory(original,nativeResume,nativeResume.binding.workspace);
         o.nativeProject!.checkRunning?.();
         nativeResumeReplyId=this.requestId+1;
         const resumed=await this.request('thread/resume',{threadId,cwd,excludeTurns:true,
@@ -538,7 +540,8 @@ export class BoundedCodexSession {
         if(!sameOwnedThread(resumed.thread,{...nativeResume.binding,workspace:cwd})||resumed.model!==nativeResume.model||resumed.modelProvider!==nativeResume.modelProvider)
           throw new Error('native_resume_identity_changed');
         save(join(o.directory,'implementation-resume.json'),interruption?
-          {interruption,proofSha256:nativeResume.proofSha256}:{source:o.nativeProject!.resumeCompletedFrom,proofSha256:nativeResume.proofSha256});
+          {interruption,proofSha256:nativeResume.proofSha256}:{source:o.nativeProject!.resumeCompletedFrom,proofSha256:nativeResume.proofSha256,
+            ...(before?{before:before.digest}:{})});
         return resumed;
       })():o.nativeProject ? await this.request('thread/start', {
         ...codexThreadChoice(o.aiModel), cwd,
@@ -849,11 +852,87 @@ function sameNativeRoute(settings:any,role:ResultBinding['role'],expected?:Codex
   return role==='implementer'&&settings.billingRoute==='native_api_account'&&
     settings.modelProvider===expected.provider&&canonical(settings.apiAccount)===canonical(expected);
 }
+// History can be several MiB. Keep the pre-resume query in its own
+// closed read-only capture instead of charging both copies to the next turn.
+async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{command:string;selection:ExternalExecutable}){
+ const location=join(directory,'thread-before-resume');
+ const params={threadId:binding.threadId,includeTurns:true},init={clientInfo:{name:'tongxu-formal-review-readback',version:'1.0.0'},capabilities:{experimentalApi:true}};
+ if(start){
+   await newStage(location);
+   const reader=new LiveProcess(location,start.command,['app-server','--listen','stdio://'],binding.workspace,process.env,undefined,start.selection);
+   try{
+     await reader.request('initialize',init,30000);
+     reader.send({method:'initialized',params:{}});
+     await reader.request('thread/read',params,60000);
+   }finally{await reader.close();}
+ }
+ await checkCapture(location);
+ const names=['process.json','launch.json','stdin.ndjson','stdout.ndjson','exit.json','capture-status.json','stderr.txt'];
+ const files=await Promise.all(names.map(name=>regular(join(location,name),nativeCaptureFileLimit)));
+ const [started,launch,stdin,stdout,exit]=files;
+ const json=(b:Buffer)=>JSON.parse(b.toString()),frames=(bytes:Buffer)=>bytes.toString().trim().split('\n').map(line=>JSON.parse(line));
+ const replies=frames(stdout!).filter(row=>row.id===2&&!row.method),opened=json(launch!),ended=json(exit!);
+ if(ended.code!==0||ended.signal!==null||start&&!ownedProcessGroupEnded(json(started!).pid)||
+    opened.cwd!==binding.workspace||canonical(opened.args)!==canonical(['app-server','--listen','stdio://'])||
+    canonical(frames(stdin!))!==canonical([{id:1,method:'initialize',params:init},{method:'initialized',params:{}},{id:2,method:'thread/read',params}])||
+    replies.length!==1||!replies[0].result?.thread)throw new Error('formal_resume_original_changed');
+ return {thread:replies[0].result.thread,digest:hash(canonical(files.map(bytes=>hash(bytes)))),command:opened.command};
+}
+type FormalMessage={turnId:string;input:string;final:string|null;commands?:Array<{id:string;command:string}>};
+// Only a closed, interrupted continuation of a material page is eligible.
+// The provider must independently confirm the exact history and give every
+// command a terminal status. An incomplete local transcript alone is not proof.
+export async function interruptedReviewPage(directory:string,use:ThreadUse):Promise<{
+  binding:ResultBinding;executable:string;model:string;modelProvider:string;status:'interrupted';
+  previousMessages:FormalMessage[];proofSha256:string;
+}>{
+ const invalid=():never=>{throw new Error('formal_review_interruption_unconfirmed');};
+ await checkCapture(directory);
+ const read=(name:string)=>regular(join(directory,name),nativeCaptureFileLimit);
+ const value=async(name:string)=>JSON.parse((await read(name)).toString());
+ const binding=await value('binding.json') as ResultBinding,link=await value('implementation-resume.json');
+ const exit=await value('exit.json'),boundary=await value('native-boundary-failure.json'),process=await value('process.json');
+ if(binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||!binding.formalMaterialPaging||
+    !binding.nativeResumeReplyId||binding.turnIds.length!==1||directory!==link.source+'-continued'||
+    !link.source.startsWith(binding.run+'/')||!/^round-[1-9]\d*-correctness-initial$/.test(link.source.slice(binding.run.length+1))||
+    !(await originalProcessEnded(directory,process.pid,use))||exit.code!==0||exit.signal!==null||
+    boundary.reason!=='formal_controller_closing'||boundary.stage!=='turn_rejected'||
+    canonical(boundary.turnIds)!==canonical(binding.turnIds)||await exists(join(directory,'completed.json'))||
+    await exists(join(directory,'turn-1-final.json'))||await exists(join(directory,'native-cyber-refusal.json')))invalid();
+ const first=await completedNativeThread(link.source,'reviewer',use);
+ if(!('previousMessages' in first)||!first.previousMessages||first.status!=='completed'||first.proofSha256!==link.proofSha256)
+   return invalid();
+ const raw=await read('stdout.ndjson'),stdin=await read('stdin.ndjson');
+ const frames=(b:Buffer)=>b.toString().trim().split('\n').map(line=>JSON.parse(line));
+ const sent=frames(stdin),received=frames(raw),turns=sent.filter(f=>f.method==='turn/start');
+ const parsed=parseCodexResult(raw,binding,[]);
+ await verifyCapturedImplementationResume(directory,binding,sent,raw);
+ const inputs=await value('inputs.json'),intent=await value('turn-1-intent.json'),text=inputs[0]?.input;
+ const turnId=binding.turnIds[0]!;
+ if(parsed.status!=='unknown'||parsed.gaps.length||parsed.waiting.length||!parsed.turns[0]?.started||
+    parsed.turns[0]?.final||parsed.turns[0]?.terminal||inputs.length!==1||typeof text!=='string'||
+    intent.inputSha256!==hash(text)||intent.status!=='send_registered'||turns.length!==1||
+    canonical(turns[0].params.input)!==canonical([{type:'text',text}])||turns[0].params.threadId!==binding.threadId||
+    received.filter(f=>!f.method&&f.id===turns[0].id&&f.result?.turn?.id===turnId).length!==1||
+    canonical(sent)!==canonical(await value('expected-requests.json'))||canonical(await value('reconciled-tools.json'))!=='[]'||
+    received.some(f=>f.method&&Object.hasOwn(f,'id')||f.method==='turn/completed'||
+      f.params?.item?.type==='fileChange'||f.params?.item?.type==='dynamicToolCall'))invalid();
+ const commands=received.filter(f=>f.method==='item/started'&&f.params.item?.type==='commandExecution').map(f=>{
+   const {id,command}=f.params.item;
+   if(f.params.threadId!==binding.threadId||f.params.turnId!==turnId||typeof id!=='string'||!id||typeof command!=='string')invalid();
+   return {id,command};
+ });
+ if(new Set(commands.map(c=>c.id)).size!==commands.length)invalid();
+ return {binding,executable:first.executable,model:first.model,modelProvider:first.modelProvider,status:'interrupted',
+   previousMessages:[...first.previousMessages,{turnId,input:text,final:null,commands}],
+   proofSha256:hash(canonical([first.proofSha256,binding,hash(stdin),hash(raw),process,exit,boundary,intent]))};
+}
 async function completedNativeThread(directory:string,role:ResultBinding['role'],use:ThreadUse,expected?:CodexApiAccount){
   const bytes=await regular(join(directory,'binding.json'));
   const binding:ResultBinding=JSON.parse(bytes.toString());
   const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
   if(role==='reviewer'&&binding.role===role&&binding.candidate.kind==='github-pr'){
+    if(binding.nativeResumeReplyId!==undefined)return interruptedReviewPage(directory,use);
     if(!binding.formalMaterialPaging||!binding.turnIds.length||binding.nativeResumeReplyId!==undefined||
        !await originalProcessEnded(directory,process.pid,use)||await exists(join(directory,'completed.json')))
       throw new Error('formal_resume_original_changed');
@@ -871,7 +950,7 @@ async function completedNativeThread(directory:string,role:ResultBinding['role']
        parsed.status!=='final_observed'||parsed.turns.some(t=>t.terminal!=='completed'||!t.final)||
        !isDeepStrictEqual(canonicalReplies(sent,output!,pairs,true),canonicalReplies(decode(expectedWire!),output!,pairs,false)))
       throw new Error('formal_resume_original_changed');
-    const previousMessages=parsed.turns.map((turn,i)=>({input:turns[i].params.input[0].text,final:turn.final!.text}));
+    const previousMessages=parsed.turns.map((turn,i)=>({turnId:turn.id,input:turns[i].params.input[0].text,final:turn.final!.text}));
     return {binding,executable:decode(launch!).command as string,model:route.model,modelProvider:route.modelProvider,
       status:'completed' as const,previousMessages,proofSha256:hash(canonical([bytes,input!,output!,exit!,settings!,launch!,blocked!,tools!,expectedWire!].map(b=>hash(b))))};
   }
@@ -940,15 +1019,22 @@ export async function verifyInterruptedIssueReview(source:InterruptedImplementat
   await interruptedImplementationThread(source,readingReviewHistory()?'history':'resume');
 }
 function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string;
-    previousMessages?:Array<{input:string;final:string}>},workspace:string){
+    previousMessages?:FormalMessage[]},workspace:string){
   const expected=original.interruptedReviewTurn?[[original.interruptedReviewTurn,'interrupted']]:[];
-  for(const id of original.binding.turnIds)expected.push([id,original.status]);
+  if(original.previousMessages){
+    for(const m of original.previousMessages)expected.push([m.turnId,m.final===null?'interrupted':'completed']);
+  }else for(const id of original.binding.turnIds)expected.push([id,original.status]);
   if(original.previousMessages?.some((previous,i)=>{
     const items=thread?.turns?.[i]?.items;
     if(!Array.isArray(items))return true;
     const users=items.filter(item=>item.type==='userMessage'),finals=items.filter(item=>item.type==='agentMessage'&&item.phase==='final_answer');
     return users.length!==1||users[0].content?.length!==1||users[0].content[0].text!==previous.input||
-      finals.length!==1||finals[0].text!==previous.final;
+      (previous.final!==null?finals.length!==1||finals[0].text!==previous.final:
+        finals.length!==0||!previous.commands||
+        items.some(item=>!['userMessage','agentMessage','reasoning','commandExecution'].includes(item.type))||
+        items.filter(item=>item.type==='commandExecution').length!==previous.commands.length||
+        previous.commands.some(command=>!items.some(item=>item.type==='commandExecution'&&item.id===command.id&&
+          item.command===command.command&&['completed','failed'].includes(item.status)&&Number.isSafeInteger(item.exitCode))));
   }))throw new Error('native_resume_history_changed_or_active');
   if(!sameOwnedThread(thread,{...original.binding,workspace})||!Array.isArray(thread.turns)||
      canonical(thread.turns.map((turn:any)=>[turn.id,turn.status]))!==canonical(expected)||['active','systemError'].includes(thread.status?.type))
@@ -962,7 +1048,7 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
   if(binding.candidate.kind==='github-pr'&&(link.interruption||directory!==link.source+'-continued'||
-     !/^round-[1-9]\d*-correctness-initial$/.test(link.source.slice(binding.run.length+1))))
+     !/^round-[1-9]\d*-correctness-initial(?:-continued)?$/.test(link.source.slice(binding.run.length+1))))
     throw new Error('formal_resume_original_changed');
   const use=binding.role==='implementer'||readingReviewHistory()?'history':'resume';
   const settings=await exists(join(directory,'native-project.json'))?await read('native-project.json'):undefined;
@@ -979,16 +1065,19 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
     original.binding.run!==binding.run&&original.binding.workspace!==binding.workspace&&original.binding.sessionId===binding.sessionId&&
     original.binding.threadId===binding.threadId&&canonical(original.binding.candidate)===canonical(binding.candidate):
     scope(original.binding)===scope(binding);
+  const probe=link.before!==undefined&&binding.candidate.kind==='github-pr'?await formalThreadProbe(directory,original.binding):null;
+  if(link.before!==undefined&&(!probe||probe.digest!==link.before||probe.command!==launch.command))
+    throw new Error('formal_resume_original_changed');
   if(original.proofSha256!==link.proofSha256||!sameRun||original.executable!==launch.command||
      link.interruption?.issueReview===true&&binding.role!=='reviewer'||
      link.interruption?.sameSupplement===true&&binding.role!=='implementer'||
      sent.some(m=>m.method==='thread/start')||resumes.length!==1||resume.id!==binding.nativeResumeReplyId||
      resume.params?.threadId!==binding.threadId||resume.params?.cwd!==binding.workspace||resume.params?.excludeTurns!==true||
-     histories.length!==2||histories[0].id>=resume.id||histories[1].id<=resume.id||
+     histories.length!==(probe?1:2)||!probe&&histories[0].id>=resume.id||histories.at(-1).id<=resume.id||
      histories.some(m=>m.params?.threadId!==binding.threadId||m.params?.includeTurns!==true||reply(m.id).length!==1)||
-     sent.filter(m=>m.method==='turn/start').some(m=>m.id<=histories[1].id))throw new Error('native_resume_original_scope_changed');
-  verifyImplementationHistory(reply(histories[0].id)[0]?.result?.thread,original,original.binding.workspace);
-  verifyImplementationHistory(reply(histories[1].id)[0]?.result?.thread,original,binding.workspace);
+     sent.filter(m=>m.method==='turn/start').some(m=>m.id<=histories.at(-1).id))throw new Error('native_resume_original_scope_changed');
+  verifyImplementationHistory(probe?.thread??reply(histories[0].id)[0]?.result?.thread,original,original.binding.workspace);
+  verifyImplementationHistory(reply(histories.at(-1).id)[0]?.result?.thread,original,binding.workspace);
   const resumed=reply(resume.id);
   if(resumed.length!==1||resumed[0]?.result?.model!==original.model||resumed[0]?.result?.modelProvider!==original.modelProvider||
      !sameOwnedThread(resumed[0]?.result?.thread,binding))

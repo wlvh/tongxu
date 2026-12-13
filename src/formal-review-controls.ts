@@ -495,7 +495,8 @@ export class FormalReviewControls{
    if(!['round-'+round+'/fix',...(changed?['round-'+round+'/fix-supplement']:[])].includes(stage.stage.key))
      throw new Error('formal_repair_supplement_writer_unresolved');
    const continued=stage.returned.proof.originals['source-continuation.json']?'-continued':'';
-   const directory=join(s.request.directory,'round-'+round+'-correctness-initial'+continued);
+   const interrupted=s.stages.some((row:Row)=>row.stage.key.startsWith('round-'+round+'/')&&row.returned?.proof.followupSha256);
+   const directory=join(s.request.directory,'round-'+round+'-correctness-initial'+(interrupted?'-continued-continued':continued));
    const root=join(s.request.directory,round===s.request.round?'project':'project-round-'+round),workspace=join(root,'workspace'),operation=join(root,'operation');
    const json=async(path:string)=>JSON.parse((await regular(path,16*1024*1024)).toString());
    const process=await json(join(directory,'process.json')),capture=await readRepairSession(directory),native=stage.returned.proof.native;

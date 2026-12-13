@@ -6,7 +6,7 @@ import {LiveProcess,checkCapture,newStage} from './live-process.js';
 import {agyClosedSession} from './agy-permissions.js';
 import {verifyFormalAgyPeer} from './formal-peer.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,regular} from './repair-workspace.js';
-import {nativeCaptureFileLimit} from './repair-native.js';
+import {interruptedReviewPage,verifyCapturedImplementationResume,nativeCaptureFileLimit} from './repair-native.js';
 import type {QueueFormalRoundHost} from './formal-review-host.js';
 import {primaryReviewPageFile} from './formal-review-material.js';
 
@@ -22,6 +22,12 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  if(!prior)return null;
  const {stages,ended}=prior,primary=stages[0]!,peer=stages[1]!,next=stages.at(-1)!;
  const active=stages.slice(0,-1);
+ const interrupted=next.dispatched?await interruptedReviewPage(primary.stage.directory+'-continued','resume'):null;
+ if(interrupted&&(hash(interrupted.previousMessages.at(-1)!.input)!==next.stage.inputSha256||
+   interrupted.binding.sessionId!==primary.returned!.proof.native.sessionId||
+   interrupted.binding.threadId!==primary.returned!.proof.native.threadId||
+   interrupted.binding.inputManifestSha256!==next.stage.materialSha256||
+   interrupted.binding.candidate.H!==next.stage.candidate.H))fail();
  const initial=primary.stage.directory,impact=peer.stage.directory;
  const get=(d:string,name:string)=>regular(join(d,name),nativeCaptureFileLimit);
  const json=async(d:string,name:string)=>JSON.parse((await get(d,name)).toString());
@@ -96,5 +102,33 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  await currentPeer();
  const summary={head:host.request.candidate.H,operation:host.operation,ended,location,historySha256:hash(replay.output),
    next:next.stage.key,inputSha256:next.stage.inputSha256,sessionId,primarySession:binding.sessionId};
- return {initial,impact,sessionId,summary,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer};
+ return {initial,impact,sessionId,summary,interrupted:interrupted?{
+   turnId:interrupted.binding.turnIds[0]!,sessionId:interrupted.binding.sessionId,proofSha256:interrupted.proofSha256
+ }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer};
+}
+
+export type ConfirmedPageContinuation={
+ operation:string;key:string;inputSha256:string;followupSha256:string;sessionId:string;priorTurnId:string;
+ interruptedCaptureSha256:string;
+};
+const checkedPages=new WeakSet<ConfirmedPageContinuation>();
+export function checkPageContinuation(value:ConfirmedPageContinuation){
+ if(!checkedPages.has(value))throw new Error('formal_review_interruption_unconfirmed');
+}
+// Mint a one-stage proof only after both fresh thread/read observations
+// surrounding thread/resume have independently confirmed the interrupted turn.
+export async function confirmPageContinuation(continuation:ReviewContinuation,directory:string,followupSha256:string){
+ const original=continuation.interrupted,summary=continuation.summary;
+ if(!original||directory!==continuation.initial+'-continued-continued')return fail();
+ const read=(name:string)=>regular(join(directory,name),nativeCaptureFileLimit);
+ const binding=JSON.parse((await read('binding.json')).toString()),sent=frames(await read('stdin.ndjson'));
+ const link=JSON.parse((await read('implementation-resume.json')).toString());
+ if(binding.sessionId!==original.sessionId||binding.run!==join(continuation.initial,'..')||
+    binding.turnIds.length||!binding.nativeResumeReplyId||sent.some(frame=>frame.method==='turn/start')||
+    link.proofSha256!==original.proofSha256||link.source!==continuation.initial+'-continued')return fail();
+ await verifyCapturedImplementationResume(directory,binding,sent,await read('stdout.ndjson'));
+ const proof=Object.freeze({operation:summary.operation,key:summary.next,inputSha256:summary.inputSha256,followupSha256,
+   sessionId:original.sessionId,priorTurnId:original.turnId,interruptedCaptureSha256:original.proofSha256});
+ checkedPages.add(proof);
+ return proof;
 }

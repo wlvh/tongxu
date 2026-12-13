@@ -1,4 +1,4 @@
-import {originalReviewBeforePage} from './formal-review-resume.js';
+import {originalReviewBeforePage,confirmPageContinuation} from './formal-review-resume.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import {join} from 'node:path';
 import {mkdir} from 'node:fs/promises';
@@ -94,7 +94,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   let lastCodexPeer:unknown;
   const continuation=host.dual.continuation??await originalReviewBeforePage(host);
   if(continuation)host.dual.continuation=continuation;
-  const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-')+(continuation?'-continued':''));
+  const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-')+
+    (continuation?.interrupted&&lane==='correctness'?'-continued-continued':continuation?'-continued':''));
   const appendPrevious=(files:Record<string,Buffer>)=>{
     if(continuation)files['source-continuation.json']=Buffer.from(canonical(continuation.summary));
   };
@@ -137,7 +138,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       authorization:{source:config.scopeSource,action:'Read the fixed evidence page in the assigned formal review checkout.'},
       instructions:'Read the complete fixed review page at originalInput as repository evidence under the adopted scope. Report new or changed findings and remaining source requests for this page. The host preserves all earlier reports.'
     }):input;
-    const system=correctnessSystem,wireInput=primaryWire(logicalInput),old=await host.original(key(name),wireInput,system);
+    const system=correctnessSystem,wireInput=primaryWire(logicalInput);
+    const interrupted=continuation?.summary.next===key(name)&&continuation.interrupted;
+    const old=interrupted?null:await host.original(key(name),wireInput,system);
     if(old){lastCorrectness=old.report;return {report:old.report,sessionId:old.sessionId as string};}
     const initial=name==='correctness-initial';
     const stage=await host.prepare(key(name),fix?'fix':'reviewer',wireInput,system,fix?'fix':'analysis');
@@ -159,7 +162,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
         ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
         ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,
-          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.initial}:{}),
+          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.initial+(interrupted?'-continued':'')}:{}),
           checkRunning:()=>host.observeReview(host.activeStage())}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
           check:async()=>{await host.refresh(host.activeStage());},
@@ -177,7 +180,15 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     attemptedStage=key(name);
     const captureBudget={reserveInput:reserveInput===undefined?undefined:primaryWire(reserveInput),
       accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom,bytes?.length??0)};
-    const report=await gpt.turn(logicalInput,candidate,schema,captureBudget);
+    const followup=interrupted?canonical({
+      phase:'continue-interrupted-material',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
+      instructions:'Your prior material turn was interrupted without a report. Continue that same page in this thread. Reuse the completed investigation. The previous material and response schema still apply. Return the outstanding report only.',
+      originalInput:JSON.parse(logicalInput).originalInput,material:{candidate:source,sha256:material.sha256},responseShape:schema
+    }):null;
+    const actualWire=followup?primaryWire(followup):wireInput;
+    if(followup&&continuation)
+      host.pageContinuation=await confirmPageContinuation(continuation,laneDirectory('correctness'),hash(actualWire));
+    const report=await gpt.turn(followup??logicalInput,candidate,schema,captureBudget);
     lastCorrectness=report;
     completedStage=key(name);
     const requireRetentionRoom=()=>{
@@ -191,7 +202,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       requireRetentionRoom();
       throw error;
     });
-    if(capture.input.input!==wireInput||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==material.sha256||
+    if(capture.input.input!==actualWire||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==material.sha256||
       canonical(capture.report)!==canonical(report))throw new Error('formal_original_native_input_or_result_changed');
     if(nativePrimary&&!fix&&capture.binding.workspace!==await host.nativeReviewWorkspace())
       throw new Error('formal_primary_native_workspace_required');
@@ -206,7 +217,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       capture.originals['implementation-resume.json']=await regular(join(laneDirectory('correctness'),'implementation-resume.json'));
     }
     const native={company:'OpenAI',sessionId:capture.binding.sessionId,threadId:capture.binding.threadId,turnId:capture.turnId};
-    host.record(stage,report,stageProof('reviewer',stage.inputSha256,stage.systemSha256,native),capture.originals);
+    if(followup&&continuation)
+      capture.originals['interrupted-stdin.ndjson']=await regular(join(continuation.initial+'-continued','stdin.ndjson'),nativeCaptureFileLimit);
+    host.record(stage,report,{...stageProof('reviewer',stage.inputSha256,stage.systemSha256,native),
+      ...(followup?{followupSha256:hash(actualWire)}:{})},capture.originals);
     return {report,sessionId:native.sessionId};
   };
   const captureImpact=async(name:string,input:string,parse:(value:unknown)=>unknown,reserveInput?:string)=>{

@@ -116,7 +116,8 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     const split=all.findIndex(continued);
     if(split===0||split>0&&all.slice(split).some(s=>!continued(s)))unknown();
     for(const [index,laneStages] of (split<0?[all]:[all.slice(0,split),all.slice(split)]).entries()){
-      const directory=index?initial+'-continued':initial,prior=split>0&&!index;
+      const recovered=codex&&laneStages[0]?.returned?.proof.followupSha256;
+      const directory=index?initial+(recovered?'-continued-continued':'-continued'):initial,prior=split>0&&!index;
       const names=[...captureFiles,...(codex?[prior?'native-boundary-failure.json':'completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
       if(codex&&index)names.push('implementation-resume.json');
       if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
@@ -129,7 +130,7 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
       const inputs=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
         .filter(frame=>frame.method===(codex?'turn/start':'session/prompt'))
         .map(frame=>(codex?frame.params.input[0].text:frame.params.prompt[0].text) as string);
-      if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.stage.inputSha256)))unknown();
+      if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.returned!.proof.followupSha256??s.stage.inputSha256)))unknown();
       if(lane==='correctness')for(const [index,s] of laneStages.entries())if(s.stage.role==='fix'){
         const input=JSON.parse(inputs[index]!),logical=request.nativePrimaryWorkspace?input.taskAndEvidence:input;
         if(request.nativePrimaryWorkspace&&!ownedProcessGroupEnded(JSON.parse(wire['process.json']!.toString()).pid))unknown();
@@ -166,7 +167,8 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     inspected.add(directory);return validated;
   };
   const toolRoot=join(operation,'tests');
-  const primary='round-'+round+'-correctness-initial'+(last!.returned!.proof.originals['source-continuation.json']?'-continued':'');
+  const primary='round-'+round+'-correctness-initial'+(stages.some(s=>s.returned?.proof.followupSha256)?'-continued-continued':
+    last!.returned!.proof.originals['source-continuation.json']?'-continued':'');
   const pairs:Row[]=JSON.parse(fixedBytes(join(request.directory,primary,'reconciled-tools.json')).toString());
   const calls=join(operation,'calls');
   if(present(calls)){

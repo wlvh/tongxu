@@ -28,6 +28,7 @@ import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,typ
 import {formalIntegrationStores} from './formal-integration-review.js';
 import {ownedProcessGroupEnded} from './repair-workspace.js';
 import type {QueueStore} from './queue-store.js';
+import {checkPageContinuation,type ConfirmedPageContinuation} from './formal-review-resume.js';
 type Row=Record<string,any>;
 function originalCodexStageInput(stdin:Buffer,stage:FormalStage){
   const inputs=stdin.toString().split('\n').filter(Boolean).map(line=>JSON.parse(line))
@@ -1076,19 +1077,24 @@ export class FormalReviews{
       !lstatSync(peer.stage.directory,{throwIfNoEntry:false})&&stages.every(s=>!s.dispatched||!!s.returned);
     const canResumeReviewPage=holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
-      last?.phase==='waiting'&&last.detail?.reason==='formal_live_source_incomplete'&&
+      last?.phase==='waiting'&&!!lastPage&&!lastPage.returned&&(
+        !lastPage.dispatched&&last.detail?.reason==='formal_live_source_incomplete'||
+        lastPage.dispatched&&last.detail?.reason==='formal_controller_closing'&&
+        !f.request.budgets.length&&f.request.nativePrimaryLocalEvidence==='batched'&&
+        !f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===lastPage.stage.key)&&
+        !!lstatSync(join(initial!.stage.directory+'-continued','native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile())&&
       initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
       peer?.stage.key===roundPrefix+'impact-initial'&&!!peer.returned&&roundStages.length>=3&&
       roundStages.slice(0,-1).every(s=>s.dispatched&&!!s.returned)&&
       roundStages.slice(2).every((s,i)=>s.stage.key===roundPrefix+'correctness-material-'+(i+1)&&s.stage.role==='reviewer')&&
-      !!lastPage&&!lastPage.dispatched&&!lastPage.returned&&stages.every(s=>!s.dispatched||!!s.returned);
+      stages.every(s=>s.stage.key===lastPage.stage.key||!s.dispatched||!!s.returned);
     const canCloseSourceInterruptedReview=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
       last?.phase==='waiting'&&['github_connection_unavailable','github_read_cancelled'].includes(last.detail?.reason)&&
       initial?.stage.key===roundPrefix+'correctness-initial'&&!!initial.returned&&
       peer?.stage.key===roundPrefix+'impact-initial'&&!!peer.returned&&
       stages.every(s=>!s.dispatched||!!s.returned)&&roundInputs.every(s=>['reviewer','verifier_impact'].includes(s.stage.role));
-    return {holdsTarget,generation:op.generation,canResumeReviewPage,canCheckUnstarted,canCheckInterruptedReview,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    return {holdsTarget,generation:op.generation,canResumeReviewPage,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{
@@ -1128,7 +1134,7 @@ export class FormalReviews{
   originalStageInputIncludes(id:string,key:string,match:(input:Row)=>boolean){
     const {stage,returned}=this.stage(id,key);
     if(!returned)return false;
-    const stdin=this.bytes(returned.proof.originals['stdin.ndjson'].sha256);
+    const stdin=this.bytes(returned.proof.originals[returned.proof.followupSha256?'interrupted-stdin.ndjson':'stdin.ndjson'].sha256);
     const input=originalCodexStageInput(stdin,stage);
     if(!input)return false;
     const request=this.fixed(id).request;
@@ -1189,13 +1195,36 @@ export class FormalReviews{
       this.authority.refreshReservedAction(s.stage.authorityIntent,observations);
     if(s.returned&&s.stage.role!=='fix'||f.events.some(e=>e.kind==='formal_review_resource_phase_completed'&&e.data.authorityIntent===s.stage.budgetIntent)||canonical(action.request)!==canonical(s.stage.action)||action.authorization!==s.stage.authorization||action.role!==s.stage.actorRole||(action.executionKind==='fixture')!==(f.request.executionKind==='fixture'))throw new Error('formal_exact_stage_authority_required');for(const request of s.stage.resources)this.resources().requireHeldForExecution(resourceRequestHash(request),id,s.stage.budgetIntent);effect?.();return s;
   }
+  continueInterruptedPage<T>(id:string,key:string,observations:OwnerObservation[],proof:ConfirmedPageContinuation,effect:()=>T){
+    checkPageContinuation(proof);
+    return this.transaction(()=>{
+      const current=this.checkStageValue(id,key,observations),f=this.fixed(id);
+      if(!current.dispatched||current.returned||current.stage.role!=='reviewer'||current.stage.action.action!=='receive'||
+         current.stage.resources.length||!f.request.workflowReview||!f.request.nativePrimaryWorkspace||
+         !/^round-[1-9]\d*\/correctness-material-[1-9]\d*$/.test(key)||
+         proof.operation!==id||proof.key!==key||proof.inputSha256!==current.stage.inputSha256||
+         f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===key))
+        throw new Error('formal_original_sent_or_unknown_no_resend');
+      this.event('page_continued',id,proof);
+      return effect();
+    });
+  }
   dispatched(id:string,key:string,observations:OwnerObservation[]){return this.transaction(()=>{const s=this.checkStageValue(id,key,observations);if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');this.event('stage_dispatched',id,{key,inputSha256:s.stage.inputSha256});return this.stage(id,key);});}
   effect<T>(id:string,key:string,observations:OwnerObservation[],effect:()=>T,firstInput=false):T{return this.transaction(()=>{const s=this.checkStageValue(id,key,observations);if(firstInput){if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');this.event('stage_dispatched',id,{key,inputSha256:s.stage.inputSha256});}return effect();});}
   returned(id:string,key:string,result:Row,proof:Row,originals:Record<string,Buffer>){return this.transaction(()=>{const refs:Row={};if(!Object.keys(originals).length||Object.keys(originals).length>20)throw new Error('formal_original_capture_required');for(const [name,bytes] of Object.entries(originals)){const sha256=hash(bytes);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);if(this.bytes(sha256).length!==bytes.length)throw new Error('formal_original_capture_changed');refs[name]={sha256,bytes:bytes.length};}proof={...proof,originals:refs};const s=this.stage(id,key),request=this.fixed(id).request;
     const role=s.stage.role==='fix'?(request.workflowReview?'reviewer':'verifier_fact'):s.stage.role;
     if(!s.dispatched||proof.inputSha256!==s.stage.inputSha256||proof.systemSha256!==s.stage.systemSha256||!sameFormalCandidate(proof.candidate,s.stage.candidate)||proof.completeCapture!==true||proof.role!==role||proof.executionKind!==request.executionKind)throw new Error('formal_complete_original_capture_required');
     if(request.nativePrimaryLocalEvidence&&/\/correctness-material-[1-9]\d*$/.test(key))
-      attachedPrimaryReviewPage(s.stage,originalCodexStageInput(originals['stdin.ndjson']!,s.stage),originals[primaryReviewPageFile]!);
+    {
+      const continued=this.fixed(id).events.find(e=>e.kind==='formal_review_page_continued'&&e.data.key===key)?.data;
+      if(continued&&(proof.native?.sessionId!==continued.sessionId||proof.native?.turnId===continued.priorTurnId||
+          proof.followupSha256!==continued.followupSha256||
+          !originalCodexStageInput(originals['stdin.ndjson']!,{...s.stage,inputSha256:continued.followupSha256})))
+        throw new Error('formal_resume_original_changed');
+      if(!continued&&proof.followupSha256!==undefined)throw new Error('formal_resume_original_changed');
+      const saved=continued?originals['interrupted-stdin.ndjson']:originals['stdin.ndjson'];
+      attachedPrimaryReviewPage(s.stage,originalCodexStageInput(saved!,s.stage),originals[primaryReviewPageFile]!);
+    }
     if(request.workflowReview&&s.stage.role==='verifier_impact'){
       if(!formalPeerNative(request,proof.native)||!request.peerMode&&!refs['prompt-boundaries.ndjson'])
         throw new Error('formal_original_impact_capture_unbound');

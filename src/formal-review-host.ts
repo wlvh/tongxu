@@ -85,11 +85,11 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   await checkRepairIndex(workspace,operation,[],current,undefined,true);
   return {workspace,lease,H:grant.H,treeSha256:grant.treeSha256};
  }
- private async observeEndedDual(){
+ private async observeEndedDual(onlyInterruptedPage?:string){
   const state=this.records().state(this.operation);
   const stages=this.roundStages(state);
   if(!state.request.workflowReview||this.ownsDual()||!stages.some(s=>s.returned)||
-     stages.some(s=>s.dispatched&&(!s.returned||s.stage.role==='fix')))throw new Error('formal_dual_replacement_not_verified');
+     stages.some(s=>s.dispatched&&(!s.returned&&s.stage.key!==onlyInterruptedPage||s.stage.role==='fix')))throw new Error('formal_dual_replacement_not_verified');
   const ended=[];
   for(const [initial,lane,method] of [
     ['correctness-initial','reviewer','turn/start'],
@@ -132,7 +132,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    const state=this.records().state(this.operation);
    if(!state.canResumeReviewPage)return null;
    await this.refreshReviewInput(this.roundStages(state).at(-1)!.stage,true);
-   const original=await this.observeEndedDual();
+   const last=this.roundStages(state).at(-1)!;
+   const original=await this.observeEndedDual(last.dispatched?last.stage.key:undefined);
    if(original.ended.length!==2||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
    await (this.projectPlanPromise=this.prepareProjectPlan(true));
    return original;
@@ -239,7 +240,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
          throw error;
        this.accepting();
        const pending=this.roundStages(state).find(s=>s.stage.key===key);
-       if(stage&&!pending||pending?.dispatched||pending?.returned)throw error;
+       if(stage&&!pending||pending?.dispatched&&!closed&&!this.dual.continuation?.interrupted||pending?.returned)throw error;
        if(!waiting&&!closed)this.progress('waiting_for_source',{reason:error.message,stage:key,noNewInput:true});
        waiting=true;
        await new Promise(resolve=>setTimeout(resolve,Math.min(1000,Math.max(1,deadline-Date.now()))));
@@ -364,7 +365,16 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   return integration?this.q.formalIntegrationStageEffect(this.operation,stage.key,this.observations,integration.sha256,send,firstInput):
     this.records().effect(this.operation,stage.key,this.observations,send,firstInput);
  }
+ pageContinuation?:import('./formal-review-resume.js').ConfirmedPageContinuation;
  submit<T>(stage:FormalStage,effect:()=>T):T{
+  const continued=this.pageContinuation;
+  if(continued&&continued.key===stage.key){
+    this.accepting();
+    return this.records().continueInterruptedPage(this.operation,stage.key,this.observations,continued,()=>{
+      this.assertCombinationCurrent();assertRepairNotRevoked(this.directory);
+      return effect();
+    });
+  }
   return this.effect(stage,()=>{
    assertRepairNotRevoked(this.directory);
    return effect();
