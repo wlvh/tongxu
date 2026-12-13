@@ -7,7 +7,7 @@ import {exists,regular} from './repair-workspace.js';
 import {messagePath,messagePlanId,parseMessagePlan,type WorkMessage} from './message-contract.js';
 import {runMessages} from './messages.js';
 import {readCodingWorkflowSource} from './coding-workflow-source.js';
-import {validateFormalReview} from './formal-review-contract.js';
+import {requirementHolds,validateFormalReview} from './formal-review-contract.js';
 import {QueueStore} from './queue-store.js';
 import type {SupplementGroup,SupplementTarget} from './project-chat.js';
 import type {SupplementVerification} from './project-supplement-planning.js';
@@ -80,6 +80,7 @@ export async function readReviewedSupplement(root:string,input:SupplementReviewI
     return {seat:message.id,sessionId:route.sessionId,sha256:message.reply.finalSha256,review};
   });
   if(replies[0]!.sessionId===replies[1]!.sessionId||replies[2]!.sessionId!==replies[0]!.sessionId||replies[3]!.sessionId!==replies[1]!.sessionId)throw new Error('project_supplement_review_binding_changed');
-  if(replies.slice(2).some(reply=>reply.review.verdict!=='PASS')||replies.slice(0,2).some(reply=>reply.review.findings.some(f=>f.priority<2)))return null;
+  if(replies.slice(2).some(reply=>reply.review.verdict!=='PASS')||
+     requirementHolds([replies[0]!.review],[replies[1]!.review]).length)return null;
   return {inputSha256,reviewRun:run,requirement:value.requirement,acceptance:value.acceptance,validation:value.validation,replies:replies.map(({review:_,...reply})=>reply)};
 }

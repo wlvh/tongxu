@@ -86,7 +86,9 @@ function projectWorkReviewReport(company,seat,historical=false){
   const report=append(el('details',null,'panel'),el('summary',[company,seat.model,seat.exchanged.verdict].filter(Boolean).join(' · ')),
     historical?el('p','历史报告，材料交付待核。','small'):null,
     el('p',seat.initial.report,'chat-text'),el('p',seat.exchanged.report,'chat-text'));
-  const findings=seat.exchanged.findings??[],gaps=seat.exchanged.coverageGaps??[];
+  const reports=[seat.initial,seat.exchanged];
+  const findings=[...new Map(reports.flatMap(r=>r.findings??[]).map(f=>[JSON.stringify(f),f])).values()];
+  const gaps=[...new Set(reports.flatMap(r=>r.coverageGaps??[]))];
   if(findings.length){
     const list=el('ul');
     for(const finding of findings)list.append(append(el('li'),el('strong','P'+finding.priority+' · '+finding.id),
@@ -94,7 +96,7 @@ function projectWorkReviewReport(company,seat,historical=false){
     report.append(el('p','审查发现','small'),list);
   }
   if(gaps.length)report.append(el('p','待补证据','small'),append(el('ul'),...gaps.map(gap=>el('li',gap))));
-  const questions=seat.exchanged.ownerQuestions??[];
+  const questions=[...new Set(reports.flatMap(r=>r.ownerQuestions??[]))];
   if(questions.length){
     report.append(el('p','等待本人决定','small'),append(el('ul'),...questions.map(question=>el('li',question))));
   }
@@ -455,10 +457,13 @@ function renderProjectWork(){
           if(!review){
             const localReview=d.detail.integrationReview;
             if(localReview?.state==='returned'){
-              section.append(el('p',localReview.recordedApproved?'旧审查报告已保留，缺少完整的材料请求交付证明。':
+              section.append(el('p',localReview.reason==='project_review_unresolved_original_findings'?'原审查仍有待处理的问题，组合尚未通过。':
+                localReview.recordedApproved?'旧审查报告已保留，缺少完整的材料请求交付证明。':
                 localReview.executionKind==='fixture'?(localReview.approved?'协议样例已交换并通过该组合的变更审查。':'组合审查样例待核。'):localReview.approved?'两家公司已交换并通过该组合的变更审查。':'该组合的变更仍待返工或确认。','small'));
             }else if(localReview)section.append(el('p',localReview.state==='running'?'正在审查该组合的变更。':'该组合的原审查记录待核。','small'));
             for(const original of [localReview?.historical,localReview].filter(value=>value?.state==='returned')){
+              if(original.unresolvedFindings?.length)section.append(append(el('details',null,'panel'),el('summary','查看组合审查仍待处理的问题'),
+                append(el('ul'),...original.unresolvedFindings.map(f=>el('li',f.description)))));
               for(const [company,seat] of [['OpenAI',original.correctness],[original.minimality?.company||'Moonshot',original.minimality]]){
                 section.append(projectWorkReviewReport(company,seat,original.recordedApproved));
               }

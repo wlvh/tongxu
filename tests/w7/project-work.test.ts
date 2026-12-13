@@ -75,7 +75,40 @@ test('the final display check sees newly added execution evidence',async t=>{
   await writeFile(join(directory,'failure.json'),'later receipt');
   assert.throws(check,/project_work_integration_review_evidence_changed/);
 });
-import {readReviewedSupplement} from '../../src/project-supplement-review.js';
+import {projectSupplementReviewMessages,readReviewedSupplement} from '../../src/project-supplement-review.js';
+import {additionalFixture} from './additional-cli-fixture.js';
+import {runMessages} from '../../src/messages.js';
+
+for(const mode of ['gap','owner','pass'])test('legacy supplement approval uses the initial reports as well as the exchange: '+mode,async t=>{
+ const f=await additionalFixture(t,'kimi'),name='project-supplement-requirement.json';
+ const input={repository:'fixture/reception',target:{source:'source',requestId:'import',task:'sample',operation:randomUUID()},
+   H1:'a'.repeat(40),requestId:'supplement-'+randomUUID(),text:'Only download when ready.'};
+ const bytes=canonical({kind:'tongxu-project-supplement-requirement-v1',input,requirement:input.text,
+   acceptance:['Wait for the user to click.'],validation:{description:'Ready',script:'console.log("ready")'}});
+ const material=join(f.root,name);await writeFile(material,bytes);
+ const approved={candidateH:input.H1,reviewedInputSha256:hash(bytes),verdict:'PASS',report:'End of exchange',findings:[],coverageGaps:[],ownerQuestions:[]};
+ const initial=mode==='pass'?approved:{...approved,verdict:'REWORK_REQUIRED',
+   ownerQuestions:mode==='owner'?['Keep the old download button?']:[],coverageGaps:mode==='gap'?['Download failure evidence']:[]};
+ const codex=await readFile(f.codex,'utf8'),kimi=await readFile(f.binary,'utf8');
+ const a=codex.replace(/report:'明确标记的进程夹具[^\n]+\+x.messageId/,'report:'+JSON.stringify(canonical(approved)));
+ const b=kimi.replace("report:'Explicit '+tool+' fixture complete material report '+turn",
+   'report:turn===1?'+JSON.stringify(canonical(initial))+':'+JSON.stringify(canonical(approved)));
+ assert.notEqual(a,codex);assert.notEqual(b,kimi);await writeFile(f.codex,a);await writeFile(f.binary,b);
+ const original=f.plan.participants[0]!,{aiModel:_,...defaults}=original;
+ const completion={...defaults,id:'review-completion',role:'reviewer',tool:'codex',executable:f.codex,executableSha256:hash(a)};
+ const minimality={...original,id:'review-minimality',role:'verifier_impact',executableSha256:hash(b)};
+ const plan=canonical({...f.plan,participants:[completion,minimality],messages:await projectSupplementReviewMessages(completion.id,minimality.id),
+   material:[{name,path:material,sha256:hash(bytes)}],consumeMaterial:[name]});
+ await writeFile(f.path,plan);
+ const result=await runMessages(f.store,f.path);
+ assert.ok(result.completed,JSON.stringify(result.problems));assert.equal(result.messages.length,4);
+ const dir=join(f.root,'supplement-reviews');
+ await mkdir(dir);
+ await writeFile(join(dir,input.requestId+'.json'),canonical({store:f.store,path:f.path,sha256:hash(plan)}));
+ const before=await f.calls();
+ for(let i=0;i<2;i++)assert.equal(!!await readReviewedSupplement(f.root,input,'fixture'),mode==='pass');
+ assert.deepEqual(await f.calls(),before);
+});
 import {IssueImplementationControls,supplementTestPlan} from '../../src/issue-implementation-controls.js';
 const scope={account:{id:1,login:'fixture'},repository:{id:2,nodeId:'REPO2',fullName:'fixture/project'}} as ProjectChatScope;
 test('a formal successor has its own supplement review version and does not consume a legacy approval',async t=>{

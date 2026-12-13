@@ -5,7 +5,7 @@ import {canonical} from './comparison.js';
 import {hash,privateDirectory} from './snapshot.js';
 import {exists,regular,processState} from './repair-workspace.js';
 import {fixedGit,prepareWorkProposal,readWorkProposal,type FixedRepository} from './project-work-preparation.js';
-import {readRecordedRequirementReview,readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview,type IssueReviewCommandControl,type RelatedReviewCandidate,type ReviewMaterial} from './project-issue-review.js';
+import {reviewNeedsOwner,readRecordedRequirementReview,readProjectIssueReview,recordedIssueReviewMaterial,runProjectIssueReview,type IssueReviewCommandControl,type RelatedReviewCandidate,type ReviewMaterial} from './project-issue-review.js';
 import {reviewAttempt} from './project-review-recovery.js';
 import {writeFixed} from './project-work-runtime.js';
 import {assertWorkEnvironmentEnded,prepareWorkEnvironment,readWorkEnvironment,type WorkEnvironment} from './project-work-environment.js';
@@ -56,7 +56,7 @@ function reviewSha256(version:ReviewedVersion){
 }
 function canRevise({review}:ReviewedVersion){
   const verdicts=[review.correctness.exchanged.verdict,review.minimality.exchanged.verdict];
-  return (verdicts.includes('REWORK_REQUIRED')||!!review.unresolvedFindings)&&!verdicts.includes('OWNER_DECISION_REQUIRED');
+  return (verdicts.includes('REWORK_REQUIRED')||!!review.unresolvedFindings)&&!reviewNeedsOwner(review);
 }
 const revisionSource=(source:SupplementPlanningSource,previous?:ReviewedVersion,changedEnvironment=false)=>{
   if(source.registeredInitialHead){

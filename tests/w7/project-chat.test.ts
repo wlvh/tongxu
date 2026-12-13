@@ -763,7 +763,8 @@ test('unconfigured project secretary exposes the actual default source and does 
 test('actual secretary input and hashed tool observations carry the existing wait budget and nonnegative remaining snapshots',async t=>{
  let clock=1000;t.mock.method(performance,'now',()=>clock);
  const f=await fixture(t,'time-budget'),q=question('在已有时限内读取当前资料并完成回答');await f.post('/api/project-secretary/ask',q);
- const toolResult=async(count:number)=>{for(let n=0;n<100;n++){if((await f.logs()).filter(x=>x.kind==='time-result').length>=count)return;await new Promise(r=>setTimeout(r,10));}throw new Error('time_budget_fixture_tool_not_returned');};
+ // Poll the real fixture process independently of the simulated host clock.
+ const toolResult=async(count:number)=>{for(let n=0;n<500;n++){if((await f.logs()).filter(x=>x.kind==='time-result').length>=count)return;await new Promise(r=>setTimeout(r,10));}throw new Error('time_budget_fixture_tool_not_returned');};
  await toolResult(1);clock=1800;await writeFile(join(f.root,'trace.ndjson.time-1'),'release second tool');await toolResult(2);clock=5000;await writeFile(join(f.root,'trace.ndjson.time-2'),'release third tool');
  const final=await f.wait(q.conversationId,m=>m[0]?.status==='completed'),logs=await f.logs(),input=logs.find(x=>x.kind==='input').context;
  assert.deepEqual(input.initialObservation.timeBudget,{limitMs:3000,elapsedMs:null,remainingMs:null});

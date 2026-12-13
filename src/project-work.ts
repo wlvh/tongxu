@@ -3,7 +3,7 @@ import {isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {captureImplementationAI} from './implementation-ai.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,type CodingWorkflowPrompt} from './coding-workflow-source.js';
 import {planAndReviewSupplement,readPlannedSupplement,readSharedSupplementPlanning,sameSupplementEnvironment,supplementPlanningDirectory,supplementPlanningStatus,type SupplementEnvironmentReview,type SupplementPlanningContext,type SupplementPlanningSource,type SupplementVerification} from './project-supplement-planning.js';
-import {hasIssueAcceptancePlan,isProjectReviewPeer,issueRevisionInput,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueReviewCommandControl,type IssueRevisionContext,type ReviewMaterial,type RelatedReviewCandidate} from './project-issue-review.js';
+import {reviewNeedsOwner,hasIssueAcceptancePlan,isProjectReviewPeer,issueRevisionInput,recordedIssueReviewMaterial,readCombinationReview,readProjectIssueReview,readProjectIssueRevision,runProjectIssueReview,runProjectIssueRevision,type IssueReviewApproval,type IssueReviewCommandControl,type IssueRevisionContext,type ReviewMaterial,type RelatedReviewCandidate} from './project-issue-review.js';
 import {formalCombinationEvidence} from './formal-review-material.js';
 import {currentWorkIssue,issueFactAppendix,matchesWorkIssue,workIssueFactView} from './project-issue-facts.js';
 import {readProjectIssueDraft,runProjectIssueDraft} from './project-issue-draft.js';
@@ -942,7 +942,7 @@ export class ProjectWork{
     if(!material||review?.state!=='returned'||'requiredExecutionKind' in review)return null;
     const {correctness,minimality}=review;
     const verdicts=[correctness.exchanged.verdict,minimality.exchanged.verdict];
-    if(!verdicts.includes('REWORK_REQUIRED')&&!review.unresolvedFindings||[correctness.exchanged,minimality.exchanged].some(report=>report.ownerQuestions.length))return null;
+    if(!verdicts.includes('REWORK_REQUIRED')&&!review.unresolvedFindings||reviewNeedsOwner(review))return null;
     return {directory:this.issueReviewPath(material,'slotKind' in review?review.slotKind:undefined)+'-revision',input:issueRevisionInput(material,review)};
   }
   async reviseIssue(scope:ProjectChatScope,id:string,body:unknown){

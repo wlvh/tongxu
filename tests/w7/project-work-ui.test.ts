@@ -508,16 +508,16 @@ test('ordinary author revision polls until ready and requests Owner confirmation
   assert.equal(p.fetchCalls.filter(c=>c.options.method==='POST').length,2);
 });
 
-for(const kind of ['issueReview','integrationReview'])for(const sources of [[],['OpenAI'],['Moonshot'],['OpenAI','Moonshot'],['findings only']])
+for(const kind of ['issueReview','integrationReview'])for(const sources of [[],['OpenAI'],['Moonshot'],['OpenAI','Moonshot'],['findings only'],['Moonshot','initial only']])
 test('ordinary '+kind+' renders structured reports for '+(sources.join(' and ')||'neither company'),async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),body='## 用户视角验收计划\nVerify the result.';
   const issue={...summary.issue,body,bodySha256:hash(body),url:'https://github.com/fixture/repo1/issues/201'};
   const question=(company:string)=>company+' asks whether to keep the old behavior.';
-  const findingsOnly=sources.includes('findings only');
+  const findingsOnly=sources.includes('findings only'),early=sources.includes('initial only');
   const finding=(company:string)=>({id:company+'-export',priority:1,description:company+' found a legacy export mismatch.',evidence:[company+' inspected legacy-export.mjs.']});
   const gap=(company:string)=>company+' still needs an archived export example.';
   const report=(company:string,stage:string)=>{
-    const ownerQuestions=sources.includes(company)?[question(company)]:[];
+    const ownerQuestions=sources.includes(company)&&(!early||stage==='initial')?[question(company)]:[];
     return validateFormalReview({candidateH:H,reviewedInputSha256:hash(body),verdict:findingsOnly?'REWORK_REQUIRED':ownerQuestions.length?'OWNER_DECISION_REQUIRED':'PASS',
       report:company+' '+stage+' original report',findings:findingsOnly?[finding(company)]:[],coverageGaps:findingsOnly?[gap(company)]:[],ownerQuestions},H,hash(body));
   };
@@ -530,7 +530,7 @@ test('ordinary '+kind+' renders structured reports for '+(sources.join(' and ')|
   respond(p,0,list);await flush();respond(p,1,value);await flush();
   const content=p.nodes.get('content');
   for(const company of ['OpenAI','Moonshot']){
-    const asked=sources.includes(company),heading=company+' · '+(findingsOnly?'REWORK_REQUIRED':asked?'OWNER_DECISION_REQUIRED':'PASS');
+    const asked=sources.includes(company),heading=company+' · '+(findingsOnly?'REWORK_REQUIRED':asked&&!early?'OWNER_DECISION_REQUIRED':'PASS');
     const reportNode=(node:any):any=>node.tag==='details'&&node.children[0]?.textContent===heading?node:node.children.map(reportNode).find(Boolean);
     const panel=reportNode(content);assert.ok(panel);
     const texts=bodyText(panel);

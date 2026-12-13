@@ -11,7 +11,7 @@ import {agyClosedSession,agyCommandPermission,agyPermissionTranscript,verifyAgyP
 import {capturedExternalExecutable} from './external-executable.js';
 import {formalSeatPrompt,independentPeerCompany} from './formal-peer-policy.js';
 import {LiveProcess,checkCapture} from './live-process.js';
-import {formalMaterialPageTurns,formalReviewSchema,reviewBlockers,coverageFindings,isReviewPageRequest,validateFormalReview,type FormalFinding,type FormalReview} from './formal-review-contract.js';
+import {formalMaterialPageTurns,formalReviewSchema,requirementHolds,coverageFindings,isReviewPageRequest,validateFormalReview,type FormalFinding,type FormalReview} from './formal-review-contract.js';
 import {writeFixed} from './project-work-runtime.js';
 import {exactKeys,safeRelativePath} from './authority-contract.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
@@ -78,20 +78,7 @@ function exchangeEnvelope(request:ReviewRequest,seat:keyof ReviewHistory,history
 
 function unresolvedReviewFindings(request:ReviewRequest,history:ReviewHistory,reviewed:ReviewMaterial,
   correctness:FormalReview,minimality:FormalReview){
-  const unresolved=[...reviewBlockers(history.correctness).map(f=>({...f,id:'correctness:'+f.id})),
-    ...reviewBlockers(history.minimality).map(f=>({...f,id:'minimality:'+f.id}))];
-  if(reviewed.integration){
-    // A reviewer cannot decide a question addressed to the Owner by omitting
-    // it from a later report. Keep it distinct from a technical evidence gap.
-    const questions=new Set<string>();
-    for(const seat of ['correctness','minimality'] as const)for(const report of history[seat]){
-      for(const question of report.ownerQuestions)if(!questions.has(question)){
-        questions.add(question);
-        unresolved.push({id:'owner:'+hash(question),priority:1,description:question,
-          evidence:[seat+' review '+hash(canonical(report))]});
-      }
-    }
-  }
+  const unresolved=requirementHolds(history.correctness,history.minimality,!reviewed.integration);
   for(const gap of integrationGaps(history,reviewed)){
     const verified=request.exchangeHistory&&reviewed!==request.material&&reviewed.additionalSources?.some(source=>
       source.H===reviewed.head&&source.sha256===hash(source.text)&&
@@ -100,6 +87,12 @@ function unresolvedReviewFindings(request:ReviewRequest,history:ReviewHistory,re
     if(!verified)unresolved.push(gap);
   }
   return unresolved;
+}
+
+export function reviewNeedsOwner(review:{correctness:{initial:FormalReview;exchanged:FormalReview};
+  minimality:{initial:FormalReview;exchanged:FormalReview};unresolvedFindings?:FormalFinding[]}){
+  return [review.correctness,review.minimality].some(seat=>seat.initial.ownerQuestions.length||seat.exchanged.ownerQuestions.length)||
+    !!review.unresolvedFindings?.some(f=>f.id.startsWith('owner:'));
 }
 
 const integrationPageInput=(request:ReviewRequest,page:unknown)=>canonical({

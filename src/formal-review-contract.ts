@@ -84,6 +84,20 @@ export function coverageFindings(seats:readonly (readonly [string,readonly Forma
   return [...gaps.values()];
 }
 
+// A requirements exchange cannot itself make an Owner decision. Ordinary
+// Issue and supplement reviews have no page or evidence supply protocol.
+export function requirementHolds(correctness:FormalReview[],minimality:FormalReview[],includeCoverage=true){
+  const seats=[['correctness',correctness],['minimality',minimality]] as const;
+  const holds=seats.flatMap(([seat,reports])=>reviewBlockers(reports).map(f=>({...f,id:seat+':'+f.id})));
+  const questions=new Set<string>();
+  for(const [seat,reports] of seats)for(const report of reports)for(const question of report.ownerQuestions){
+    if(questions.has(question))continue;
+    questions.add(question);
+    holds.push({id:'owner:'+hash(question),priority:1,description:question,evidence:[seat+' review '+hash(canonical(report))]});
+  }
+  if(includeCoverage)holds.push(...coverageFindings(seats,()=>false));
+  return holds;
+}
 export function dualFormalBatch(candidate:FormalCandidate,correctness:FormalReview[],impact:FormalReview[],verifyCoverage=false){
   const findings=[...reviewBlockers(correctness).map(f=>({...f,id:'correctness:'+f.id})),
     ...reviewBlockers(impact).map(f=>({...f,id:'impact:'+f.id}))];

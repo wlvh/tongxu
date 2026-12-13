@@ -1996,7 +1996,7 @@ test('legacy formal inline material still completes on one direct reviewer repor
  assert.equal((await f.calls()).length,1);
 });
 
-for(const scenario of ['approval','native-approval','native-agy','native-agy-refused','native-agy-invalid-initial','native-agy-exchange-timeout','native-agy-exchange-unsettled','blockers','second-work','native-second-work'] as const)test({
+for(const scenario of ['approval','native-approval','native-agy','native-agy-refused','native-agy-invalid-initial','native-agy-exchange-timeout','native-agy-exchange-unsettled','blockers','early-gap','early-owner','second-work','native-second-work'] as const)test({
  approval:'Issue approval seals both original exchanges until the first-input check',
  'native-approval':'Issue approval reads both native reviews from separate exact checkouts',
  'native-agy':'Issue approval binds a selected Antigravity Gemini seat to its original exchange',
@@ -2005,6 +2005,8 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
  'native-agy-exchange-timeout':'A direct Issue review can resume only the original Google exchange after an RPC timeout',
  'native-agy-exchange-unsettled':'A direct Issue review sends no replacement exchange when Google tool readback disagrees',
  blockers:'Issue approval cannot drop an initial blocker in the exchange',
+ 'early-owner':'Issue approval cannot drop an initial Owner request or hand it to the author',
+ 'early-gap':'Issue approval cannot drop an initial evidence gap or authorize implementation',
  'second-work':'Issue revision reads back the original review and findings of the second work',
  'native-second-work':'Issue revision uses native source and preserves the original review of the second work'
 }[scenario],async t=>{
@@ -2071,6 +2073,15 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
      }
      if(turn===1&&!reattached){
        waiting=`);
+ }
+ const early=scenario==='early-gap'||scenario==='early-owner',ownerQuestion=scenario==='early-owner';
+ const concern=ownerQuestion?'Which version should be supported?':'Missing download failure evidence';
+ if(early){
+   const old="verdict:'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[],ownerQuestions:[]";
+   assert.ok(impact.includes(old));
+   impact=impact.replace(old,`verdict:envelope.peer===null?'REWORK_REQUIRED':'PASS',report:'Original report',findings:[],
+     coverageGaps:envelope.peer===null&&${!ownerQuestion}?[${JSON.stringify(concern)}]:[],
+     ownerQuestions:envelope.peer===null&&${ownerQuestion}?[${JSON.stringify(concern)}]:[]`);
  }
  await writeFile(peer.binary,impact.replaceAll('envelope.material.candidate.H','envelope.material.head')
    .replace("envelope=JSON.parse(responseKind==='message'?input:input.slice(input.lastIndexOf('\\n')+1))",
@@ -2234,6 +2245,24 @@ for(const scenario of ['approval','native-approval','native-agy','native-agy-ref
    const initial=current.correctness.initial.report,exchange=await readFile(join(directory,'minimality','review-input-2.json'),'utf8');
    assert.ok(exchange.includes(initial));
    assert.equal((await peer.calls()).length,2);
+ }
+ if(early){
+   const before=[await f.calls(),await peer.calls()];
+   assert.equal(current.correctness.exchanged.verdict,'PASS');
+   assert.equal(current.minimality.exchanged.verdict,'PASS');
+   const requireApproval=()=>work['requireIssueReview'](scope,draft,true,'fixture');
+   const issued=!!await requireApproval().catch(()=>null);
+   t.diagnostic(JSON.stringify({scenario,approved:current.approved,issued,ownerQuestion}));
+   assert.equal(issued,false);
+   assert.equal(current.approved,false);assert.equal(approval,undefined);
+   assert.deepEqual(current.unresolvedFindings?.map(f=>f.id),[(ownerQuestion?'owner:':'coverage:')+hash(concern)]);
+   await assert.rejects(requireApproval,/approval_pending/);
+   const revision=await work['issueRevisionSource'](scope,draft);
+   if(ownerQuestion)assert.equal(revision,null);
+   else assert.equal(revision?.input.unresolvedFindings?.[0]?.description,concern);
+   assert.deepEqual(await read(),current);
+   assert.deepEqual([await f.calls(),await peer.calls()],before);
+   return;
  }
  if(originalBlocker){
    assert.equal(current.approved,false);assert.equal(approval,undefined);
