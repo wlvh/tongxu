@@ -32,9 +32,10 @@ export type RetainedNativeImplementation={
 };
 type PredecessorCandidate={H1:string;coveringCandidate?:never}|{H1:null;coveringCandidate:string};
 export type ImplementationRequest={schemaVersion:1;kind:'tongxu-issue-implementation';id:string;task:string;adoptedScope:{adoption:string;body:ScopeBody;bodySha256:string;source:string};issue:{number:number;body:string;bodySha256:string;adjudication:string};workspaceRequest:ProjectRequest;workflowPrompt?:CodingWorkflowPrompt;issueReviewSha256?:string;editProfile?:EditProfile;implementationAI?:ImplementationAI;nativeExecution?:'inherit'|'read-only'|'workspace-write';origin?:ProjectWorkOrigin;retainedNative?:RetainedNativeImplementation;continuation?:{logicalOwner:string;originalTarget:{source:string;requestId:string;task:string;operation:string};predecessor:{requestId:string;operation:string;resultSha256:string}&PredecessorCandidate;supplement:{id:string;text:string};amendment?:ReviewedSupplement;endedRepair?:EndedRepairSupplement;history:Array<{requestId:string;operation:string;H0:string;H1:string|null;coveringCandidate?:string;sessionId:string;report:Row;supplement?:{id:string;text:string}}>}};
+export type ImplementationCommandSession=Pick<BoundedCodexSession,'sessionId'|'currentCommandApproval'|'respondToCommandApproval'>;
 export type ImplementationGate={refresh():Promise<void>;refreshIssue?():Promise<void>;unsent():void;check(effect?:()=>void,sharedWriteTransaction?:boolean):void;dispatch():void;beforeFirstInput?():void;turnStarted?():void;dispatchGate?<T>(record:()=>void,send:(sharedWriteTransaction:boolean)=>T):T;validationDefinition?:unknown;testImage?:string;
   retainedBootstrap?:{unsent:()=>boolean;closeUnsent:()=>void};
-  nativeCommandSession?:(session:BoundedCodexSession,respond:(sha256:string,decision:NativeCommandDecision)=>Promise<void>)=>void};
+  nativeCommandSession?:(session:ImplementationCommandSession,respond:(sha256:string,decision:NativeCommandDecision)=>Promise<void>)=>void};
 type ValidationCorrectionGate=ImplementationGate&{beforeFirstInput():void;correctionBootstrapEnded(evidence:CorrectionBootstrapEvidence):void};
 async function implementationBillingRoute(plan:RepairPlan,request:ImplementationRequest,choice?:AIRuntimeChoice){
  const billing=plan.billing,age=Date.now()-Date.parse(billing?.observedAt);
@@ -64,11 +65,11 @@ async function implementationBillingRoute(plan:RepairPlan,request:Implementation
 }
 // First implementation, test correction and interrupted supplements expose
 // the same one-shot decision. Recheck the original lease at the effect.
-function connectNativeCommands(codex:BoundedCodexSession,external:ImplementationGate,
+function connectNativeCommands(session:ImplementationCommandSession,external:ImplementationGate,
   writer:()=>void,refresh=()=>external.refresh()){
-  external.nativeCommandSession?.(codex,async(digest,decision)=>{
+  external.nativeCommandSession?.(session,async(digest,decision)=>{
     await refresh();await external.refreshIssue?.();
-    external.check(()=>{writer();codex.respondToCommandApproval(digest,decision);});
+    external.check(()=>{writer();session.respondToCommandApproval(digest,decision);});
   });
 }
 function dispatchImplementation<T>(gate:ImplementationGate,send:()=>T,beforeTransport?:()=>void):T{
@@ -210,7 +211,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
     const dispatchGate=<T>(send:()=>T)=>dispatchImplementation(external,send,()=>{verifyFirstSend();external.beforeFirstInput?.();checkWriteHandoff();});
     if(selectedAI&&selectedAI.tool!=='codex'){
       if(native!=='inherit'||firstSend)throw new Error('ai_provider_native_restriction_unsupported');
-      session=await openExternalImplementation({choice:selectedAI,workspace:plan.workspace,directory:nativeDirectory,
+      session=await openExternalImplementation({commandApproval:!!external.nativeCommandSession,choice:selectedAI,workspace:plan.workspace,directory:nativeDirectory,
         system:prompt.system,rolePolicySource:implementationPolicySource(request),operation,inputManifestSha256,candidateH:plan.candidate.H,executionKind:plan.executionKind??'native_capture',accountRoute,
         timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),beforeTurn,beforeSendSync:beforeSend,
         dispatchGate:send=>dispatchGate(()=>{const sent=send();external.turnStarted?.();return sent;})});
@@ -219,8 +220,8 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
           ...(native!=='read-only'&&grant.projectFiles?{registeredTest:gate.registeredNativeTest.bind(gate)}:{}),checkRunning:()=>external.check(),rolePolicySource:request.workflowPrompt?undefined:'tongxu_implementation' as const,...(retained?{resumeInterruptedFrom:retained.capture}:{}),...(external.nativeCommandSession?{commandApproval:true as const}:{}),...(codexApiAccount?{apiAccount:codexApiAccount}:{}),...(native==='inherit'?{}:{restriction:native})}} :
         {projectRepair:true,projectFiles:plan.project.projectFiles,projectFileToolsVersion,editProfile,gate}),afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:beforeSend,dispatchGate});
       session=codex;
-      if(native)connectNativeCommands(codex,external,checkWriteHandoff);
     }
+    if(native)connectNativeCommands(session,external,checkWriteHandoff);
     if(retainedTree)await gate.seedRetainedNativeChanges(retainedTree);
     await gate.handoff(session.sessionId,retained?'resumed_implementer_session':'new_implementer_context');
     // This report belongs to its original H0. A test tool may also identify a
@@ -386,7 +387,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   if(choice&&choice.tool!=='codex'){
     if(native!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
     launchAttempted=true;
-    session=await openExternalImplementation({choice,workspace:plan.workspace,directory:reference.nativeDirectory,
+    session=await openExternalImplementation({commandApproval:!!external.nativeCommandSession,choice,workspace:plan.workspace,directory:reference.nativeDirectory,
       system:proof.manifest.prompt.system,rolePolicySource:implementationPolicySource(request),operation,inputManifestSha256:proof.manifest.inputManifestSha256,
       candidateH:plan.candidate.H,
       executionKind:plan.executionKind??'native_capture',accountRoute,timeoutMs:plan.timeoutMs,checkRunning:()=>external.check(),
@@ -402,7 +403,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
      gate:{editProfile,check:refresh,call:async(params,before)=>(await getWriter()).gate.call(params,before)}}),
    beforeNativeLaunch:()=>{launchAttempted=true;},afterTurnStarted:external.turnStarted,beforeTurn,beforeSendSync:()=>external.check(),dispatchGate});
   sessionId=session.sessionId;turnEntered=true;
-  if(native&&session instanceof BoundedCodexSession){
+  if(native){
     let current:RepairTools|undefined;
     connectNativeCommands(session,external,()=>{
       if(!current)throw new Error('implementation_validation_correction_not_admitted');

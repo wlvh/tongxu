@@ -369,7 +369,7 @@ function renderProjectWork(){
     if(current?.execution?.reason&&!active)section.append(el('p',projectWorkError(current.execution.reason),'github-error'));
     const implementationCommand=current?.execution?.nativeCommand;
     const nativeCommands=[
-      ...(implementationCommand?[{title:'Codex 正等待这条命令的决定',command:implementationCommand,requestId:current.execution.id}]:[]),
+      ...(implementationCommand?[{title:(implementationCommand.provider||'Codex')+' 正等待这条命令的决定',command:implementationCommand,requestId:current.execution.id}]:[]),
       ...(d.detail.reviewCommands||[]).map(command=>({title:(command.provider||'Antigravity')+' 正等待'+({issue:' Issue 审核',integration:'组合审核',supplement:'补充要求审核'}[command.kind])+'的命令决定',
         command,requestId:item.requestId,review:command.kind}))
     ];

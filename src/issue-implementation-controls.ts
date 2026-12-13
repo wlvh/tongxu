@@ -1,3 +1,4 @@
+import {programNames,type AIProgram} from './ai-programs.js';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {readdirSync} from 'node:fs';
 import {integrationOriginals} from './project-work-integration-preview.js';
@@ -15,7 +16,7 @@ import {fixedGit,repositoryFiles,type FixedRepository,type RegisteredWorkValidat
 import {assertFixedWorkspaceSnapshot,observeValidationFailure,checkValidationWorkspace,checkValidationTree,checkCorrectionBootstraps,readRecordedValidationFailure,validationResultCapture,requireValidationFailure,readFailedValidationTests,readLatestProjectToolValidation,type ValidationFailureProof,type ValidationLogSelection} from './implementation-validation.js';
 import {workValidationDefinition,definitionConsentContents,definitionScopeAllows} from './work-validation-definition.js';
 import {projectWorkOrigin,type ProjectWorkOrigin} from './project-chat-contract.js';
-import {readCodexCyberRefusal,type BoundedCodexSession,type NativeCommandDecision} from './repair-native.js';
+import {readCodexCyberRefusal,type NativeCommandDecision} from './repair-native.js';
 import {currentAIPreferences} from './ai-settings.js';
 import {applyWorkOwnerProposal} from './project-work-runtime.js';
 import {historicalWorkOriginals} from './formal-project-work-tests.js';
@@ -36,7 +37,7 @@ import {assertTaskObservationCurrentSync,observeTaskWorkspace} from './task-sour
 import {readOwnerSource,type OwnerObservation} from './authority-source.js';
 import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {withQueueRepairLock} from './queue-repair.js';
-import {prepareIssueImplementation,runIssueImplementation,runNativeSupplementRecovery,runValidationCorrection,validationCorrectionInput,type ImplementationRequest,type RetainedNativeImplementation} from './issue-implementation.js';
+import {prepareIssueImplementation,runIssueImplementation,runNativeSupplementRecovery,runValidationCorrection,validationCorrectionInput,type ImplementationRequest,type ImplementationCommandSession,type RetainedNativeImplementation} from './issue-implementation.js';
 import {bindProjectTestToCandidate,validProjectOutputDirectories,type ProjectContract,type ProjectRequest} from './project-repair.js';
 import {parseDockerConfig,type DockerStartGate} from './docker-sandbox.js';
 import {repairPredecessorMatches,type EndedRepairSupplement,type PublishedRepairPredecessor,type SupplementTarget,type ProjectWorkRequest,type ProjectWorkLink} from './project-chat.js';
@@ -188,7 +189,7 @@ async function readSupplementResult(state:Row,observe:(image:string)=>void){
  * scope. The browser supplies only an option and a stable request identity. */
 export class IssueImplementationControls{
   private active=new Map<string,Promise<unknown>>();private accepting=true;private finished?: (target:SupplementTarget)=>Promise<void>;
-  private nativeCommandSessions=new Map<string,{session:BoundedCodexSession;respond:(sha256:string,decision:NativeCommandDecision)=>Promise<void>}>();
+  private nativeCommandSessions=new Map<string,{session:ImplementationCommandSession;respond:(sha256:string,decision:NativeCommandDecision)=>Promise<void>}>();
   private generated=new Map<string,{path:string;sha256:string}>();
   private retired=new Set<string>();
   private supplementReview?: (input:SupplementReviewInput,executionKind:string,verification?:SupplementVerification)=>Promise<ReviewedSupplement|null>;
@@ -460,7 +461,7 @@ export class IssueImplementationControls{
   private publicState(s:Row,includeNativeCommand=false){
     const nativeCommand=includeNativeCommand&&!s.stopped?this.nativeCommandSessions.get(s.source+':'+s.id)?.session.currentCommandApproval():null;
     return {sourceId:'implementation-'+hash(canonical([s.source,s.id])).slice(0,32),id:s.id,task:s.task,logicalOwner:s.logicalOwner,supplement:s.supplement,issue:s.issue,workflow:s.workflow,lastRecordedAt:s.lastRecordedAt,H0:s.H0,H1:s.result?.H1??null,phase:s.phase,reason:s.reason,...(s.plan?.request.nativeExecution?{nativeExecution:s.plan.request.nativeExecution}:{}),...(s.readonlyFailureBlocked?{readonlyFailureBlocked:s.readonlyFailureBlocked}:{}),controllerActive:this.active.has(s.source+':'+s.id),status:s.result?.status??(s.validationFailure&&!s.validationCorrection?'validation_failed':null),stopped:s.stopped,hostEvidenceComplete:s.result?.hostEvidenceComplete===true,failureKind:s.result?.failureKind??null,completeCapture:s.result?.completeCapture===true||!!s.validationFailure,
-      ...(nativeCommand?{nativeCommand}:{}),...(s.result?.failureClosure?{failureClosureRecorded:true}:{}),...(s.validationCorrection?{validationCorrectionRegistered:true}:{})};
+      ...(nativeCommand?{nativeCommand:{...nativeCommand,provider:programNames[(s.plan?.request.implementationAI?.roles.implementer?.tool??'codex') as AIProgram]}}:{}),...(s.result?.failureClosure?{failureClosureRecorded:true}:{}),...(s.validationCorrection?{validationCorrectionRegistered:true}:{})};
   }
   async answerNativeCommand(id:string,requestId:string,sha256:string,decision:NativeCommandDecision){
     this.entry(id);

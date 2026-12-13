@@ -1,5 +1,6 @@
 import {implementationFileBytes} from './implementation-capture.js';
 import {execFile} from 'node:child_process';
+import {realpathSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import {promisify} from 'node:util';
@@ -63,7 +64,35 @@ export async function nativeClaudeProjectIdentity(executable:string,directory:st
  return identity;
 }
 
-type NativeClaudeOptions={implementation?:true;directory:string;workspace:string;executable:string;choice?:AIModelChoice;
+// Only a concrete Bash command in this session can be answered. Echo
+// exactly that input and never include a persistent permission update.
+function claudeCommand(frame:any,sessionId:string){
+ const request=frame?.request,input=request?.input;
+ if(frame?.type!=='control_request'||frame.session_id!==undefined&&frame.session_id!==sessionId||
+    typeof frame.request_id!=='string'||!frame.request_id||request?.subtype!=='can_use_tool'||
+    request.tool_name!=='Bash'||typeof request.tool_use_id!=='string'||!request.tool_use_id||
+    typeof input?.command!=='string'||!input.command.trim()||input.command.length>32768||input.command.includes('\0')||
+    Object.keys(input).some(key=>!['command','description','timeout'].includes(key))||
+    input.timeout!==undefined&&(!Number.isSafeInteger(input.timeout)||input.timeout<=0))return null;
+ return {id:frame.request_id,sha256:hash(canonical({sessionId,frame})),command:input.command as string,
+   reply:(allow:boolean)=>({type:'control_response',response:{subtype:'success',request_id:frame.request_id,
+     response:allow?{behavior:'allow',updatedInput:input}:{behavior:'deny',message:'The user declined this command.'}}})};
+}
+function verifyClaudeCommands(wire:any[],events:any[],sessionId:string){
+ const commands=events.filter(frame=>frame.type==='control_request');
+ if(wire.length!==commands.length+2||new Set(commands.map(frame=>frame.request_id)).size!==commands.length)
+   throw new Error('claude_native_original_result_unverified');
+ const begin=events.findIndex(e=>e.type==='user'&&e.uuid===wire[1]?.uuid&&e.session_id===sessionId);
+ const end=events.findIndex(e=>e.type==='result'&&e.session_id===sessionId);
+ for(const [i,frame] of commands.entries()){
+   const command=claudeCommand(frame,sessionId),reply=wire[i+2];
+   if(!command||begin<0||events.indexOf(frame)<=begin||events.indexOf(frame)>=end||
+      events.some(e=>e.type==='control_cancel_request'&&e.request_id===command.id)||
+      canonical(reply)!==canonical(command.reply(reply?.response?.response?.behavior==='allow')))
+     throw new Error('claude_native_original_result_unverified');
+ }
+}
+type NativeClaudeOptions={implementation?:true;commandApproval?:boolean;directory:string;workspace:string;executable:string;choice?:AIModelChoice;
  resolvedModel:string|null;schema:unknown;timeoutMs:number;beforeTurn():Promise<void>;beforeSendSync():void;
  checkRunning():void;dispatchGate<T>(effect:()=>T):T};
 export async function openNativeClaudeProject(o:NativeClaudeOptions){
@@ -79,22 +108,48 @@ export async function openNativeClaudeProject(o:NativeClaudeOptions){
   save(join(o.directory,'native-project.json'),{workspace:o.workspace,source:'native_configuration',
     provider:'Anthropic',model:o.choice?.model??null,billingRoute:'claude_subscription',permissionMode:observed.current_permission_mode});
  }catch(error){await runtime.close();throw error;}
- let used=false;
+ let used=false,active=false;
+ const answered=new Set<string>(),wire:any[]=[initialization];
+ const current=()=>{
+   if(!active||!o.implementation||!o.commandApproval||runtime.exit||runtime.failure||
+      runtime.events.some(e=>e.type==='result'||e.type==='control_cancel_request'))return null;
+   const offers=runtime.events.filter(e=>e.type==='control_request');
+   if(new Set(offers.map(e=>e.request_id)).size!==offers.length)return null;
+   const frame=offers.find(e=>!answered.has(e.request_id));
+   const begin=runtime.events.findIndex(e=>e.type==='user'&&e.uuid===wire[1]?.uuid&&e.session_id===sessionId);
+   return begin>=0&&runtime.events.indexOf(frame)>begin?claudeCommand(frame,sessionId):null;
+ };
  return {
+  currentCommandApproval(){
+    const offer=current();
+    return offer?{sha256:offer.sha256,command:offer.command,cwd:o.workspace,reason:null,allowOnce:true}:null;
+  },
+  respondToCommandApproval(sha256:string,decision:'accept'|'decline'){
+    const command=current();
+    if(!command||command.sha256!==sha256||!['accept','decline'].includes(decision)||
+       realpathSync(o.workspace)!==o.workspace)throw new Error('native_command_approval_changed');
+    o.checkRunning();
+    const reply=command.reply(decision==='accept');
+    answered.add(command.id);wire.push(reply);runtime.send(reply);
+  },
   sessionId,exercisedTools:[] as string[],close:()=>runtime.close(),
   async turn(input:string){
    if(used)throw new Error('claude_original_input_already_used');
    const uuid=randomUUID(),request=messageClaudeInput(cliVersion(identity.version,'claude'),sessionId,uuid,input,'composed-command-v1');
    await o.beforeTurn();
    o.beforeSendSync();
-   o.dispatchGate(()=>{used=true;runtime.send(request);});
+   o.dispatchGate(()=>{used=true;wire.push(request);runtime.send(request);active=true;});
    const wait=(predicate:(frame:any)=>boolean)=>runtime.waitFor(predicate,o.timeoutMs,o.checkRunning);
-   const terminal=await wait(frame=>frame.type==='result'&&frame.session_id===sessionId||
-     frame.type==='control_request'&&['can_use_tool','elicitation','ask_user_question'].includes(frame.request?.subtype));
-   if(terminal.type==='control_request'){
+   let terminal;
+   try{
+     terminal=await wait(frame=>frame.type==='result'&&frame.session_id===sessionId||frame.type==='control_cancel_request'||
+       frame.type==='control_request'&&(!o.implementation||!o.commandApproval||!claudeCommand(frame,sessionId)));
+   }finally{active=false;}
+   if(terminal.type!=='result'){
      save(join(o.directory,'native-interaction-request.json'),terminal);
      throw new Error('native_platform_input_or_approval_required');
    }
+   verifyClaudeCommands(wire,runtime.events,sessionId);
    const failure=claudeExecutionFailure(terminal);
    if(failure){
      save(join(o.directory,'provider-failure.json'),{reason:failure,sessionId,uuid,inputSha256:hash(input),
@@ -143,7 +198,8 @@ export async function readNativeClaudeProject(o:{directory:string;workspace:stri
  const [wire,raw,identity,account,launch,exit,effective]=await Promise.all([frames('stdin.ndjson'),frames('stdout.ndjson'),
    json('executable.json'),json('auth-route.json'),json('launch.json'),json('exit.json'),json('native-project.json')]);
  const input=wire[1],sessionId=input?.session_id;
- if(wire.length!==2||canonical(wire[0])!==canonical(initialization)||typeof sessionId!=='string'||typeof input.uuid!=='string'||
+ verifyClaudeCommands(wire,raw,sessionId);
+ if(wire.length<2||canonical(wire[0])!==canonical(initialization)||typeof sessionId!=='string'||typeof input.uuid!=='string'||
     typeof input.message?.content!=='string'||canonical(input)!==canonical(messageClaudeInput(
       cliVersion(identity.version,'claude'),sessionId,input.uuid,input.message.content,'composed-command-v1'))||
     !confirmedNativeClaudeSubscription(account)||!identity.supportsNativeProject||!capturedExternalExecutable(identity.externalSelection,o.executable)||

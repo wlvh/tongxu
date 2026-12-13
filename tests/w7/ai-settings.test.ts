@@ -1158,6 +1158,83 @@ for(const tool of ['gemini','opencode'] as const)test(tool+' uses the frozen nat
  assert.equal(original.billingRoute,'existing_account');
  assert.equal(original.model,chosen.model);
 });
+test('one-shot ACP commands reject a changed session or directory, ambiguous choices, and persistent answers',async()=>{
+ const {agyCommandPermission,agyPermissionTranscript}=await import('../../src/agy-permissions.js');
+ const base={jsonrpc:'2.0',id:1,method:'session/request_permission',params:{sessionId:'session',toolCall:{kind:'execute',
+   rawInput:{command:'git status --short',cwd:'/assigned'},toolCallId:'tool-1'},options:[
+   {kind:'allow_once',optionId:'once'},{kind:'allow_always',optionId:'persist'},{kind:'reject_once',optionId:'no'}]}};
+ const call=(frame:any)=>agyCommandPermission(frame,'session','/assigned');
+ assert.equal(call(base)?.command,'git status --short');
+ assert.equal(agyCommandPermission(base,'other','/assigned'),null);
+ assert.equal(agyCommandPermission(base,'session','/different'),null);
+ const ambiguous=structuredClone(base);ambiguous.params.options[1]!.optionId='once';
+ assert.equal(call(ambiguous),null);
+ const reply={jsonrpc:'2.0',id:1,result:{outcome:{outcome:'selected',optionId:'persist'}}};
+ assert.throws(()=>agyPermissionTranscript([reply],[base],'session','/assigned'),/permission_binding_changed/);
+});
+test('a withdrawn native ACP permission cannot be answered on the original work',async t=>{
+ const f=await additionalFixture(t,'kimi'),workspace=join(f.root,'assigned'),directory=join(f.root,'expired');
+ await mkdir(workspace,{mode:0o700});await git(workspace,["init","--quiet"]);
+ const source=await readFile(f.binary,'utf8');
+ await writeFile(f.binary,source.replace("if(mode==='partial')return;",`
+   emit({id:1,method:'session/request_permission',params:{sessionId:session,toolCall:{toolCallId:'cmd',kind:'execute',
+    rawInput:{command:'git status --short'}},options:[{kind:'reject_once',optionId:'deny'},{kind:'allow_once',optionId:'yes'}]}});
+   setTimeout(()=>emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'tool_call_update',
+     toolCallId:'cmd',status:'failed'}}}),300);return;`));
+ const session=await ExtraCliSession.open('kimi',f.binary,directory,'',true,false,undefined,workspace,'implementation');
+ try{
+   await session.select({model:'fixture/model-next',effort:'future-depth'});
+   const finished=session.prompt('{}',800,undefined,undefined,undefined,()=>{}).catch(e=>e);
+   for(let i=0;i<100&&!session.currentCommandApproval();i++)await new Promise(resolve=>setTimeout(resolve,10));
+   const command=session.currentCommandApproval();assert.ok(command);
+   for(let i=0;i<100&&session.currentCommandApproval();i++)await new Promise(resolve=>setTimeout(resolve,10));
+   assert.equal(session.currentCommandApproval(),null);
+   assert.throws(()=>session.respondToAgyCommand(command.sha256,'accept'),/native_command_approval_changed/);
+   assert.match((await finished).message,/executor_rpc_timeout/);
+ }finally{await session.close();}
+});
+
+async function respondOnce(control:{currentCommandApproval:()=>{command:string;sha256:string}|null;
+ respondToCommandApproval:(digest:string,decision:'accept'|'decline')=>void},decision:'accept'|'decline'){
+ for(let i=0;i<200&&!control.currentCommandApproval();i++)await new Promise(resolve=>setTimeout(resolve,10));
+ const offer=control.currentCommandApproval();
+ assert.equal(offer?.command,'git status --short');
+ assert.throws(()=>control.respondToCommandApproval('0'.repeat(64),decision),/native_command_approval_changed/);
+ control.respondToCommandApproval(offer!.sha256,decision);
+ assert.equal(control.currentCommandApproval(),null);
+ assert.throws(()=>control.respondToCommandApproval(offer!.sha256,decision),/native_command_approval_changed/);
+}
+for(const tool of ['kimi','gemini','opencode'] as const)for(const decision of ['accept','decline'] as const)
+test(tool+' native implementation one-shot command '+decision+' remains verifiable',async t=>{
+ const f=await additionalFixture(t,tool),workspace=join(f.root,'assigned'),directory=join(f.root,'native');
+ await mkdir(workspace,{mode:0o700});await git(workspace,['init','--quiet']);
+ const H='a'.repeat(40),candidate={repository:'fixture/project-1',pr:137,H,B:H,target:'main'};
+ const selected=scope(),choice={tool,executable:f.binary,model:'fixture/model-next',effort:'future-depth',
+   resolvedModel:null,settingsRevision:0,role:'implementer' as const,project:{account:selected.account.id,repository:selected.repository.id,nodeId:selected.repository.nodeId},
+   catalogObservedAt:new Date().toISOString()};
+ const source=await readFile(f.binary,'utf8');
+ await writeFile(f.binary,source.replace('if(!m.method)return;',`if(!m.method){
+   if(m.id!==1||m.result?.outcome?.optionId!==${JSON.stringify(decision)})throw Error('wrong_permission');
+   emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'agent_message_chunk',content:{type:'text',
+    text:JSON.stringify({candidateH:'${H}',decision:'no_change',report:'Command decision consumed'})}}}});
+   emit({id:globalThis.promptId,result:{stopReason:'end_turn'}});return;}`)
+   .replace("if(mode==='partial')return;",`globalThis.promptId=m.id;
+   emit({id:1,method:'session/request_permission',params:{sessionId:session,toolCall:{toolCallId:'cmd',kind:'execute',
+    rawInput:{command:'git status --short',cwd:process.cwd()}},options:[{kind:'allow_always',optionId:'never-select'},
+    {kind:'reject_once',optionId:'decline'},{kind:'allow_once',optionId:'accept'}]}});return;`));
+ const session=await openExternalImplementation({accountRoute:tool==='kimi'?'subscription':'existing_account',
+   commandApproval:true,choice,workspace,directory,system:'Verify original work',rolePolicySource:'tongxu_implementation',
+   executionKind:'fixture',candidateH:H,operation:join(f.root,'operation'),inputManifestSha256:'c'.repeat(64),timeoutMs:3000,
+   checkRunning:()=>{},beforeTurn:async()=>{},beforeSendSync:()=>{},dispatchGate:effect=>effect()});
+ try{
+   const result=session.turn(canonical({task:'Verify original work'}),candidate);
+   await Promise.race([respondOnce(session,decision),result.then(()=>assert.fail('reply before permission'))]);
+   assert.equal((await result).decision,'no_change');
+ }finally{await session.close();}
+ assert.equal((await f.calls()).length,1);
+ const saved=await readNativeAcpTurn(directory,workspace,tool,f.binary,{model:choice.model,effort:choice.effort});
+ assert.equal(JSON.parse(saved.final).report,'Command decision consumed');
+});
 for(const tool of ['kimi','gemini','opencode'] as const)test(tool+' reports an original native refusal without accepting it as an implementation reply',async t=>{
  const f=await additionalFixture(t,tool,'refused'),workspace=join(f.root,'assigned'),directory=join(f.root,'native');
  await mkdir(workspace,{mode:0o700});await git(workspace,['init','--quiet']);
@@ -1200,8 +1277,14 @@ if(process.argv.includes('--help')){console.log('--input-format --output-format 
 if(process.argv.includes('auth')){console.log(JSON.stringify({loggedIn:true,authMethod:'claude.ai',apiProvider:'firstParty',subscriptionType:'max'}));process.exit(0);}
 if(['--safe-mode','--tools','--setting-sources','--strict-mcp-config','--permission-mode'].some(flag=>process.argv.includes(flag)))throw Error('unexpected_permission_override');
 const id=process.argv[process.argv.indexOf('--session-id')+1],send=frame=>console.log(JSON.stringify(frame));
+let original;
 for await(const line of createInterface({input:process.stdin})){
- const m=JSON.parse(line);
+ let m=JSON.parse(line);
+ if(m.type==='control_response'){
+  if(m.response.request_id!=='ask'||m.response.response.behavior!==(original.message.content==='accept'?'allow':'deny'))throw Error('wrong_decision');
+  if(original.message.content==='accept'&&m.response.response.updatedInput.command!=='git status --short')throw Error('wrong_input');
+  m=original;
+ }
  if(m.type==='control_request'){
   send({type:'control_response',response:{request_id:m.request_id,subtype:'success',
     response:{claude_code_version:'2.1.331',current_permission_mode:'default',session_state:'idle',
@@ -1209,7 +1292,13 @@ for await(const line of createInterface({input:process.stdin})){
   continue;
  }
  if(m.session_id!==id||!readFileSync('AGENTS.md','utf8').startsWith('Read the local'))throw Error('wrong_native_project');
- send({type:'user',session_id:id,uuid:m.uuid,message:m.message});
+ if(!original)send({type:'user',session_id:id,uuid:m.uuid,message:m.message});
+ if(!original&&['accept','decline'].includes(m.message.content)){
+   original=m;
+   send({type:'control_request',session_id:id,request_id:'ask',request:{subtype:'can_use_tool',tool_name:'Bash',
+     input:{command:'git status --short'},tool_use_id:'cmd'}});
+   continue;
+ }
  send({type:'system',subtype:'init',session_id:id,model:'fixture-model',apiKeySource:'none',
    permissionMode:'default',tools:['Read','Edit','Bash'],mcp_servers:[]});
  const refused=m.message.content==='Refused fixture input';
@@ -1245,6 +1334,17 @@ for await(const line of createInterface({input:process.stdin})){
  assert.equal(refusal.final,'Claude fixture declined the original request.');
  assert.equal(refusal.sessionId,refusalSession.sessionId);
  assert.equal(dispatches,2);
+ for(const decision of ['accept','decline'] as const){
+   const evidence={...bound,directory:join(root,'command-'+decision)};
+   const command=await openNativeClaudeProject({...evidence,implementation:true,commandApproval:true,timeoutMs:3000,
+     beforeTurn:async()=>{},beforeSendSync:()=>{},checkRunning:()=>{},dispatchGate:effect=>effect()});
+   try{
+     const result=command.turn(decision);
+     await Promise.race([respondOnce(command,decision),result.then(()=>assert.fail('reply before permission'))]);
+     assert.equal(await result,JSON.stringify({report:'Native fixture complete'}));
+   }finally{await command.close();}
+   assert.equal((await readNativeClaudeProject(evidence)).input,decision);
+ }
  await assert.rejects(readNativeClaudeProject(refused),/claude_native_original_result_unverified/);
 });
 test('Kimi ACP empty terminal can be tied to the original native provider failure',()=>{

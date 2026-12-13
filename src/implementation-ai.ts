@@ -88,7 +88,7 @@ function implementationAcpReport(text:string,H:string){
 const implementationAcpSchema=(H:string)=>({
  candidateH:H,decision:['implemented','no_change','needs_owner'],report:'complete text'
 });
-export async function openExternalImplementation(o:{choice:AIRuntimeChoice;workspace:string;directory:string;system:string;rolePolicySource:ReturnType<typeof implementationPolicySource>;executionKind:string;candidateH:string;
+export async function openExternalImplementation(o:{commandApproval?:boolean;choice:AIRuntimeChoice;workspace:string;directory:string;system:string;rolePolicySource:ReturnType<typeof implementationPolicySource>;executionKind:string;candidateH:string;
   accountRoute:'subscription'|'existing_account';
   operation:string;inputManifestSha256:string;checkRunning():void;timeoutMs:number;
   beforeTurn():Promise<void>;beforeSendSync():void;dispatchGate<T>(effect:()=>T):T}){
@@ -108,7 +108,7 @@ export async function openExternalImplementation(o:{choice:AIRuntimeChoice;works
    }};
  }
  if(!isAdditionalProgram(o.choice.tool))throw new Error('ai_selected_provider_not_supported_by_operation');
- const session=await ExtraCliSession.open(o.choice.tool,o.choice.executable,o.directory,o.system,o.executionKind==='fixture',false,undefined,o.workspace);
+ const session=await ExtraCliSession.open(o.choice.tool,o.choice.executable,o.directory,o.system,o.executionKind==='fixture',false,undefined,o.workspace,o.commandApproval?'implementation':false);
  try{
    session.rpc.useImplementationOutput();
    if(session.profile.auth!==o.accountRoute)throw new Error('project_work_billing_route_unverified');
@@ -117,6 +117,11 @@ export async function openExternalImplementation(o:{choice:AIRuntimeChoice;works
  return {
    sessionId:session.session.sessionId as string,exercisedTools:[] as string[],
    close:()=>session.close(),
+   currentCommandApproval(){
+     const offer=session.currentCommandApproval();
+     return offer?{...offer,reason:null}:null;
+   },
+   respondToCommandApproval:(digest:string,decision:'accept'|'decline')=>session.respondToAgyCommand(digest,decision),
    async turn(input:string,candidate:Candidate){
      const result=await session.prompt(envelope(input,candidate.H),o.timeoutMs,o.beforeSendSync,o.beforeTurn,o.dispatchGate,o.checkRunning);
      return implementationAcpReport(result.final,candidate.H);

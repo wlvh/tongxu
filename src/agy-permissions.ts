@@ -6,17 +6,30 @@ export type AgyPermissionDecision='accept'|'decline';
 
 const identifier=(value:unknown): value is string=>typeof value==='string'&&!!value&&value.length<=512&&!value.includes('\0');
 
-export function agyCommandPermission(frame:any,sessionId:string){
+// Other ACP implementations expose lowercase command/cwd. Only the
+// implementation adapter opts into this format. Never select a durable rule.
+export function agyCommandPermission(frame:any,sessionId:string,implementationWorkspace?:string){
   const params=frame?.params,tool=params?.toolCall,input=tool?.rawInput;
   const path=tool?.kind==='read'&&typeof input?.Path==='string'&&isAbsolute(input.Path)&&
     resolve(input.Path)===input.Path&&!/[\0\r\n]/.test(input.Path)&&
     (input.ByteOffset===undefined||Number.isSafeInteger(input.ByteOffset)&&input.ByteOffset>=0)?input.Path:undefined;
-  const command=tool?.kind==='execute'?input?.CommandLine:path===undefined?undefined:'读取 '+path;
+  if(implementationWorkspace&&(
+    tool?.kind!=='execute'||!input||typeof input!=='object'||Array.isArray(input)||
+    Object.keys(input).some(key=>!['command','CommandLine','cwd','description'].includes(key))||
+    Object.hasOwn(input,'command')===Object.hasOwn(input,'CommandLine')||
+    input.cwd!==undefined&&input.cwd!==implementationWorkspace))return null;
+  const command=tool?.kind==='execute'?(input?.CommandLine??(implementationWorkspace?input?.command:undefined)):
+    path===undefined?undefined:'读取 '+path;
   if(frame?.jsonrpc!=='2.0'||frame.method!=='session/request_permission'||
      !(identifier(frame.id)||Number.isSafeInteger(frame.id))||params?.sessionId!==sessionId||
      !identifier(tool?.toolCallId)||
      typeof command!=='string'||!command.trim()||command.length>32768||command.includes('\0')||
-     !Array.isArray(params.options)||params.options.length!==2)return null;
+     !Array.isArray(params.options)||params.options.length!==2&&!implementationWorkspace)return null;
+  if(implementationWorkspace){
+    const kinds=params.options.map((o:any)=>o?.kind),ids=params.options.map((o:any)=>o?.optionId);
+    if(new Set(kinds).size!==kinds.length||new Set(ids).size!==ids.length||!ids.every(identifier)||
+       !kinds.every((kind:string)=>['allow_once','reject_once','allow_always','reject_always'].includes(kind)))return null;
+  }
   const allow=params.options.find((option:any)=>option.kind==='allow_once')?.optionId;
   const deny=params.options.find((option:any)=>option.kind==='reject_once')?.optionId;
   if(!identifier(allow)||!identifier(deny)||allow===deny)return null;
@@ -24,11 +37,11 @@ export function agyCommandPermission(frame:any,sessionId:string){
     ...(path===undefined?{}:{path})};
 }
 
-export function agyPermissionTranscript(sent:any[],received:any[],sessionId:string){
+export function agyPermissionTranscript(sent:any[],received:any[],sessionId:string,implementationWorkspace?:string){
   const requests=new Map<string,NonNullable<ReturnType<typeof agyCommandPermission>>>();
   for(const frame of received){
     if(!frame.method||!Object.hasOwn(frame,'id'))continue;
-    const request=agyCommandPermission(frame,sessionId),id=JSON.stringify(frame.id);
+    const request=agyCommandPermission(frame,sessionId,implementationWorkspace),id=JSON.stringify(frame.id);
     if(!request||requests.has(id))throw new Error('agy_native_permission_binding_changed');
     requests.set(id,request);
   }

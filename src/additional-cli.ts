@@ -15,7 +15,7 @@ import {selectExternalExecutable,assertExternalExecutable,capturedExternalExecut
 import {regular} from './repair-workspace.js';
 import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
-import {agyCommandPermission,agyPermissionEnded,type AgyPermissionDecision} from './agy-permissions.js';
+import {agyCommandPermission,agyPermissionTranscript,agyPermissionEnded,type AgyPermissionDecision} from './agy-permissions.js';
 import type {AdditionalProgram} from './ai-programs.js';
 import type {AIModel,AIModelChoice,AIProvider} from './ai-catalog.js';
 
@@ -171,11 +171,20 @@ export class ExtraCliSession{
   private agyPermissions=new Map<string,NonNullable<ReturnType<typeof agyCommandPermission>>&{offeredAt:number}>();
   private agyPermissionIds=new Set<string>();
   private agyPromptActive=false;
+  private implementationWorkspace?:string;
+  private promptEvents(events:any[]){
+    return !this.implementationWorkspace?events:events.filter(event=>
+      event.method!=='session/request_permission'||!this.agyPermissionIds.has(JSON.stringify(event.id)));
+  }
   private closing:Promise<void>|undefined;
   private removeEndedAgyPermissions(){
     if(!this.agyPermissions.size)return;
     for(const [key,request] of this.agyPermissions){
-      if(agyPermissionEnded(this.rpc.events,this.session.sessionId,request,request.offeredAt))this.agyPermissions.delete(key);
+      const terminal=this.implementationWorkspace&&this.rpc.events.some((frame,i)=>i>request.offeredAt&&
+        frame.method==='session/update'&&frame.params?.sessionId===this.session.sessionId&&
+        frame.params.update?.toolCallId===request.toolCallId&&frame.params.update.sessionUpdate==='tool_call_update'&&
+        ['completed','failed','cancelled'].includes(frame.params.update.status));
+      if(terminal||agyPermissionEnded(this.rpc.events,this.session.sessionId,request,request.offeredAt))this.agyPermissions.delete(key);
     }
     if(!this.agyPermissions.size)this.rpc.resumeAcpPromptTimeout();
   }
@@ -197,10 +206,11 @@ export class ExtraCliSession{
     if(!this.agyPermissions.size)this.rpc.resumeAcpPromptTimeout();
   }
 
-  static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false,beforeNativeLaunch?:()=>void,nativeWorkspace?:string,allowAgyCommandApproval=false,resumeSession?:string){
+  static async open(tool:AdditionalProgram,executable:string,directory:string,system:string,fixture=false,prepared=false,beforeNativeLaunch?:()=>void,nativeWorkspace?:string,commandApproval:boolean|'implementation'=false,resumeSession?:string){
     if(resumeSession!==undefined&&(tool!=='agy'||!nativeWorkspace||!word(resumeSession)))throw Error('external_cli_resume_binding_changed');
     if(!prepared)await newStage(directory);const self=new ExtraCliSession(tool,executable,directory,fixture,nativeWorkspace);
     const cwd=nativeWorkspace??join(directory,'workspace');
+    if(nativeWorkspace&&tool!=='agy'&&commandApproval==='implementation')self.implementationWorkspace=nativeWorkspace;
     try{
       self.system=system;self.profile=await prepareExtraProfile(tool,directory,system,fixture,nativeWorkspace);save(join(directory,'profile.json'),self.profile);
       const selected=selectExternalExecutable(executable),version=await exec(selected.realpath,['--version'],{timeout:10000,maxBuffer:16384,cwd,env:{...process.env,...self.profile.env}}),help=await exec(selected.realpath,tool==='agy'?['acp','--help']:['--help'],{timeout:10000,maxBuffer:65536,cwd,env:{...process.env,...self.profile.env}});
@@ -214,8 +224,8 @@ export class ExtraCliSession{
       assertExternalExecutable(selected);
       beforeNativeLaunch?.();
       self.rpc=new LiveProcess(directory,executable,self.profile.args,cwd,{...process.env,...self.profile.env},undefined,selected,'acp',
-        undefined,undefined,nativeWorkspace?'native-project':undefined,tool==='agy'&&nativeWorkspace&&allowAgyCommandApproval?frame=>{
-          const request=agyCommandPermission(frame,self.session?.sessionId);
+        undefined,undefined,nativeWorkspace?'native-project':undefined,(self.implementationWorkspace||tool==='agy'&&nativeWorkspace&&commandApproval===true)?frame=>{
+          const request=agyCommandPermission(frame,self.session?.sessionId,self.implementationWorkspace);
           if(!request||!self.agyPromptActive)return false;
           const id=JSON.stringify(request.id);
           if(self.agyPermissionIds.has(id))return false;
@@ -289,7 +299,7 @@ export class ExtraCliSession{
   }
   assertCanForward(){
     if(this.rpc.failure)throw Error(this.rpc.failure);
-    checkAcpSessionEvents(this.rpc.events,this.session.sessionId,!!this.nativeWorkspace,this.tool==='agy');
+    checkAcpSessionEvents(this.promptEvents(this.rpc.events),this.session.sessionId,!!this.nativeWorkspace,this.tool==='agy');
     const choice=this.choice??this.nativeDefault;
     if(choice)this.checkChoice(choice);
   }
@@ -308,7 +318,7 @@ export class ExtraCliSession{
     if(this.tool==='agy'&&!this.choice)throw Error('agy_google_model_choice_required');
     const send=(gate?:<T>(effect:()=>T)=>T)=>this.rpc.request('session/prompt',{sessionId:this.session.sessionId,prompt:[{type:'text',text:input}]},timeoutMs,growth=>{this.assertCanForward();if(this.rpc.exit)throw Error('executor_closed_before_input');beforeSendSync?.(growth);},gate);
     let result;
-    this.agyPromptActive=this.tool==='agy';
+    this.agyPromptActive=this.tool==='agy'||!!this.implementationWorkspace;
     try{
       if(checkRunning||reviewIdleTimeoutMs){
         const checkProgress=reviewIdleTimeoutMs?reviewProgress(this.rpc.events,{sessionId:this.session.sessionId},reviewIdleTimeoutMs):undefined;
@@ -338,7 +348,7 @@ export class ExtraCliSession{
         throw Error(failure.reason);
       }
     }
-    const final=parseAcpPrompt(this.rpc.events.slice(index,terminal+1),this.session.sessionId,result,this.choice??this.nativeDefault,!!this.nativeWorkspace,this.tool==='agy');
+    const final=parseAcpPrompt(this.promptEvents(this.rpc.events.slice(index,terminal+1)),this.session.sessionId,result,this.choice??this.nativeDefault,!!this.nativeWorkspace,this.tool==='agy');
     await this.verifyProfile();this.assertCanForward();
     return {final,requestId};
   }
@@ -445,12 +455,16 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
   if(tool==='kimi'&&(identity.capabilities.source!=='explicit_fixture'&&!profile.allowedModelPrefixes.includes(choice.model)||profile.auth!=='subscription')||
      tool==='opencode'&&identity.capabilities.source!=='explicit_fixture'&&!profile.allowedModelPrefixes.some((prefix:string)=>choice.model.startsWith(prefix)))
     throw Error('external_cli_native_billing_route_unknown');
-  const sent=frames(wire),received=frames(raw),boundaries=frames(await read('prompt-boundaries.ndjson'));
+  const allSent=frames(wire),sent=allSent.filter(r=>r.method),received=frames(raw),boundaries=frames(await read('prompt-boundaries.ndjson'));
+  const approvals=agyPermissionTranscript(allSent,received,session.sessionId,workspace);
+  if(approvals.unanswered.length||allSent.some((r,i)=>!r.method&&
+     (i<allSent.findIndex(m=>m.method==='session/prompt')||allSent.slice(0,i).some(m=>m.method==='session/close'))))
+    throw Error('external_cli_unregistered_request');
   const allowed=['initialize','session/new','session/set_config_option','session/set_model','session/prompt','session/close'];
   if(sent.some((r,i)=>r.jsonrpc!=='2.0'||r.id!==i+1||!allowed.includes(r.method))||
      sent[0]?.method!=='initialize'||sent[1]?.method!=='session/new'||
      sent.slice(2).some(r=>r.params?.sessionId!==session.sessionId)||
-     received.some(r=>r.jsonrpc!=='2.0'||r.method&&Object.hasOwn(r,'id')||!r.method&&!sent.some(s=>s.id===r.id)))
+     received.some(r=>r.jsonrpc!=='2.0'||r.method==='session/request_permission'&&!Object.hasOwn(r,'id')||!r.method&&!sent.some(s=>s.id===r.id)))
     throw Error('external_cli_unregistered_request');
   const response=(request:any)=>{
     const matches=received.filter(r=>!r.method&&r.id===request.id);
@@ -459,7 +473,7 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
     return matches[0];
   };
   for(const request of sent)response(request);
-  checkAcpSessionEvents(received,session.sessionId,true);
+  checkAcpSessionEvents(received.filter(r=>r.method!=='session/request_permission'),session.sessionId,true);
   if(!word(session.sessionId)||canonical(sent[0].params)!==canonical(extraInitializeParams())||
      canonical(sent[1].params)!==canonical({cwd:workspace,mcpServers:[]})||
      canonical(response(sent[1]).result)!==canonical(session))
@@ -476,7 +490,7 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
   if(typeof input!=='string'||hash(outputPrefix)!==boundary.stdoutSha256||hash(inputPrefix)!==boundary.stdinSha256||
      start!==boundary.stdoutEvents||start<=received.indexOf(response(sent[1]))||start>end||
      wire.subarray(boundary.stdinBytes).toString().split('\n')[0]!==JSON.stringify(prompt)||
-     [...received.slice(0,start),...received.slice(end+1)].some(r=>r.params?.update?.sessionUpdate==='agent_message_chunk'))
+     [...received.slice(0,start),...received.slice(end+1)].some(r=>r.params?.update?.sessionUpdate==='agent_message_chunk'||r.method==='session/request_permission'))
     throw Error('external_cli_input_boundary_changed');
   const setup=sent.slice(2,sent.indexOf(prompt));
   const modelSet=setup.some(r=>r.method==='session/set_model'&&r.params.modelId===choice.model||
@@ -489,7 +503,7 @@ export async function readNativeAcpTurn(directory:string,workspace:string,tool:A
     if(observed.modelAlias!==choice.model||choice.effort!==null&&observed.thinkingEffort!==choice.effort)
       throw Error('ai_selected_model_not_applied');
   }
-  const events=received.slice(start,end+1),terminal=response(prompt).result;
+  const events=received.slice(start,end+1).filter(r=>r.method!=='session/request_permission'),terminal=response(prompt).result;
   if(outcome==='refusal'&&terminal?.stopReason!=='refusal')throw Error('external_cli_refusal_not_recorded');
   const final=outcome==='refusal'?acpPromptText(events,session.sessionId,choice,true,false,true):
     parseAcpPrompt(events,session.sessionId,terminal,choice,true);
