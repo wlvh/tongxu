@@ -1,3 +1,4 @@
+import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {lstatSync,readdirSync,readFileSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
@@ -113,23 +114,21 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     const initial=join(request.directory,'round-'+round+'-'+lane+'-initial'),codex=lane==='correctness'||!!request.peerMode;
     const all=stages.filter(s=>(s.stage.role==='verifier_impact')===(lane==='impact'));
     if(!all.length||all[0]!.stage.directory!==initial)unknown();
-    const position=(stage:typeof all[number])=>stage.returned!.proof.originals['exchange-continuation.json']?2:
-      stage.returned!.proof.originals['source-continuation.json']?1:0;
-    const sections=[0,1,2].map(index=>all.filter(stage=>position(stage)===index)).filter(group=>group.length);
+    const position=(stage:typeof all[number])=>reviewSegment(stage,all);
+    const sections=[...new Set(all.map(position))].map(index=>all.filter(stage=>position(stage)===index));
     if(!sections[0]?.length||position(all[0]!)!==0||sections.flat().some((stage,i)=>stage!==all[i]))unknown();
     for(const [index,laneStages] of sections.entries()){
       const previous=sections[index+1]?.[0],prior=!!previous;
       const segment=position(laneStages[0]!);
-      const count=segment===2&&codex?3:segment===1&&codex&&laneStages[0]!.returned!.proof.followupSha256?2:segment;
-      const directory=initial+'-continued'.repeat(count);
-      const interrupted=codex&&prior&&position(previous!)===2;
+      const directory=reviewSegmentPath(initial,segment);
+      const interrupted=codex&&prior&&!!previous!.returned!.proof.followupSha256&&position(previous!)===segment+1;
       const names=[...captureFiles,...(codex?[prior?'native-boundary-failure.json':'completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
       if(codex&&index)names.push('implementation-resume.json');
       if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
       if(interrupted){
         const history=await interruptedReviewPage(directory,'history');
         if(hash(history.previousMessages.at(-1)!.input)!==previous!.stage.inputSha256)unknown();
-        names.push('capture-failure.json');
+        if(present(join(directory,'capture-failure.json')))names.push('capture-failure.json');
       }
       const originals=interrupted?Object.fromEntries(names.map(n=>[n,{sha256:hash(fixedBytes(join(directory,n)))}])):
         readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request));
@@ -179,8 +178,7 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     inspected.add(directory);return validated;
   };
   const toolRoot=join(operation,'tests');
-  const primary='round-'+round+'-correctness-initial'+(last!.returned!.proof.originals['exchange-continuation.json']?'-continued'.repeat(3):stages.some(s=>s.returned?.proof.followupSha256)?'-continued-continued':
-    last!.returned!.proof.originals['source-continuation.json']?'-continued':'');
+  const primary=reviewSegmentPath('round-'+round+'-correctness-initial',reviewSegment(last!,stages));
   const pairs:Row[]=JSON.parse(fixedBytes(join(request.directory,primary,'reconciled-tools.json')).toString());
   const calls=join(operation,'calls');
   if(present(calls)){

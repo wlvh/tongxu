@@ -3591,7 +3591,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed','cold-verification','cold-verification-changed','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
@@ -3614,7 +3614,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const primaryPermission=mode==='primary-permission'||mode==='page-refused';
  const deniedPage=mode==='page-refused'||mode==='page-active';
  const coldPage=!!mode?.startsWith('cold-'),beforePage=coldPage||mode==='gap-before-page';
- const closedExchange=mode==='cold-output-limit'||mode==='cold-output-changed';
+ const interruptedFact=mode==='cold-verification'||mode==='cold-verification-changed';
+ const closedExchange=interruptedFact||mode==='cold-output-limit'||mode==='cold-output-changed';
  const closedDuringPage=closedExchange||mode==='cold-submitted'||mode==='cold-command-busy'||mode==='cold-terminal-changed';
  let readFailures=0;
  const slow=!beforePage&&!!mode?.startsWith('gap-'),latePage=deniedPage||mode==='page-interrupted'||slow||beforePage;
@@ -3715,7 +3716,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  if(!('id'in m))return;let result={};`);
    }
    if(coldPage){
-     const limitHistory=history+'.exchange';
+     const limitHistory=history+'.exchange',factHistory=history+'.verification';
      if(closedExchange)t.mock.method(LiveProcess.prototype,'useFormalReviewOutput',function(this:LiveProcess){
        if(!this.directory.endsWith('initial-continued-continued'))this.useImplementationOutput();
      });
@@ -3742,6 +3743,16 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            ]});
          }
        }
+       if(fs.existsSync(${JSON.stringify(factHistory)})){
+         const file=base.slice(0,-1)+'-continued-continued-continued/',json=n=>JSON.parse(fs.readFileSync(file+n+'.json','utf8'));
+         const values=json('inputs'),ids=json('binding').turnIds;
+         for(const [i,id] of ids.entries()){
+           const last=i===ids.length-1;turn++;
+           const items=[{type:'userMessage',content:[{type:'text',text:values[i].input}]}];
+           if(!last)items.push({type:'agentMessage',phase:'final_answer',text:json('turn-'+(i+1)+'-final').final.text});
+           turns.push({id,status:last?${mode==='cold-verification-changed'?"'completed'":"'interrupted'"}:'completed',items});
+         }
+       }
        emit({id:m.id,result:m.method==='thread/resume'?saved:{thread:{...thread,turns,status:{type:'idle'}}}});return;
      }if(m.method==='thread/start')`);
      peerCode=peerCode.replace('sessionCapabilities:{close:{}}','sessionCapabilities:{close:{},resume:{},load:{}}')
@@ -3757,8 +3768,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
              if(${mode==='cold-peer-changed'})row.params.update.content.text+='!';
              emit(row);
            }
-           const next=dir.slice(0,-1)+'-continued/';
-           if(fs.existsSync(next+'stdin.ndjson')){
+           for(const next of [dir.slice(0,-1)+'-continued/',dir.slice(0,-1)+'-continued-continued/']){
+             if(!fs.existsSync(next+'stdin.ndjson'))continue;
              const read=file=>fs.readFileSync(next+file+'.ndjson','utf8').trim().split(String.fromCharCode(10)).map(line=>JSON.parse(line));
              for(const p of read('stdin').filter(x=>x.method==='session/prompt'))
                emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'user_message_chunk',content:p.params.prompt[0]}}});
@@ -3779,8 +3790,28 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        let closed=false;
        t.mock.method(QueueFormalRoundHost.prototype,'observeReview',function(this:QueueFormalRoundHost,stage:Parameters<typeof observe>[0]){
          if(!closed&&existsSync(history)){closed=true;throw Error('formal_controller_closing');}
+         if(interruptedFact&&existsSync(factHistory)&&stage.key.endsWith('/fact-0')&&!existsSync(factHistory+'.observed')){
+            writeFileSync(factHistory+'.observed','expired');throw Error('fresh_provider_owner_observation_required');
+         }
          return observe.call(this,stage);
        });
+     }
+     if(interruptedFact){
+       peerCode=peerCode.replace("verdict:'PASS',report:'Independent fixture full review',findings:[]",
+         "verdict:envelope.phase==='initial-report-exchange'?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',findings:envelope.phase==='initial-report-exchange'?[{id:'peer-1',priority:1,description:'Inspect the fixture caller',evidence:['test.mjs']}]:[]")
+         .replace("decision:'confirmed',report:'Fixture confirms the finding'","decision:'refuted',report:'Fixture disproves the finding'");
+       code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(m.params.outputSchema.properties.assessments){
+         const prior=${JSON.stringify(factHistory)};
+         if(!fs.existsSync(prior)){fs.writeFileSync(prior,JSON.stringify(context.batch));return;}
+         if(context.phase==='continue-interrupted-verification'){
+           if(context.batch)throw Error('duplicate_batch');
+           context.batch=JSON.parse(fs.readFileSync(prior));
+           if(context.batch.sha256!==context.batchSha256)throw Error('wrong_batch');
+         }else if(!context.other)throw Error('duplicate_verification_input');
+         finish({candidateH:context.material.candidate.H,batchSha256:context.batch.sha256,report:'Same session checked',
+           assessments:context.batch.findings.map(f=>({id:f.id,decision:'refuted',report:'disproved',evidence:['test.mjs']}))});
+         return;
+       }if(mode==='host-unavailable'&&turn===1)`);
      }
      if(closedExchange||mode==='cold-large-output'){
        code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(context.phase==='initial-report-exchange'){
@@ -4003,6 +4034,26 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            return;
          }
          assert.ok(restored.fullStages[old.length]?.proof?.followupSha256,JSON.stringify(restored.detail));
+         if(interruptedFact){
+           assert.equal(restored.detail?.reason,'fresh_provider_owner_observation_required',JSON.stringify(restored.detail));
+           assert.equal(restored.stages.at(-1).key,'round-1/fact-0');
+           assert.ok(restored.canResumeReviewPage);
+           const originals=restored.fullStages.slice(0,-1);
+           const before=(await f.calls()).length+(await peer.calls()).length;
+           await f.controls.drain();
+           f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+             undefined,undefined,()=>snapshot);
+           await f.controls.begin(f.entry.id,prepared.operation);
+           restored=await ended(f,prepared.operation);
+           assert.deepEqual(restored.fullStages.slice(0,originals.length),originals);
+           if(mode==='cold-verification-changed'){
+             assert.equal(restored.detail.reason,'native_resume_history_changed_or_active',JSON.stringify(restored.detail));
+             assert.equal((await f.calls()).length+(await peer.calls()).length,before);
+             return;
+           }
+           assert.ok(restored.fullStages[originals.length]?.proof?.followupSha256,JSON.stringify(restored.detail));
+           assert.equal(restored.stages.filter((s:any)=>/\/(fact|impact)-[01]$/.test(s.key)&&s.returned).length,4);
+         }
        }else if(mode!=='cold-submitted'){
          assert.ok(restored.holdsTarget);
          assert.equal(restored.detail.reason,'native_resume_history_changed_or_active',JSON.stringify(restored.detail));
@@ -4022,7 +4073,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    assert.equal(restored.phase,'pass',JSON.stringify(restored.detail));
    assert.equal(restored.stages.filter((s:any)=>s.key.endsWith('-initial')).length,2);
    assert.equal(restored.stages.filter((s:any)=>s.key.endsWith('-exchange')&&s.returned).length,2);
-   assert.equal(restored.stages.length+Number(closedDuringPage)+Number(closedExchange),(await f.calls()).length+(await peer.calls()).length);
+   assert.equal(restored.stages.length+Number(closedDuringPage)+Number(closedExchange)+Number(interruptedFact),(await f.calls()).length+(await peer.calls()).length);
    assert.equal(new Set(restored.fullStages.map((s:any)=>s.proof.native.sessionId)).size,2);
    assert.equal((await f.controls.report(f.entry.id,prepared.operation)).phase,'pass');
    return;

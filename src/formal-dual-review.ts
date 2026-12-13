@@ -99,7 +99,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const continuation=host.dual.continuation??await originalReviewBeforePage(host);
   if(continuation)host.dual.continuation=continuation;
   const laneDirectory=(lane:string)=>!continuation?join(host.directory,key(lane+'-initial').replace('/','-')):
-    lane==='correctness'?continuation.primarySource+'-continued':continuation.impact+(continuation.exchange?'-continued-continued':'-continued');
+    lane==='correctness'?continuation.primarySource+'-continued':continuation.peerDestination;
   const appendPrevious=(files:Record<string,Buffer>)=>{
     if(continuation){
       files['source-continuation.json']=Buffer.from(canonical(continuation.summary));
@@ -133,7 +133,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   let completedStage:string|undefined;
   let attemptedStage:string|undefined;
   const stageProof=(role:string,inputSha256:string,systemSha256:string,native:unknown)=>({
-    role,inputSha256,systemSha256,candidate:source,completeCapture:true,executionKind:kind,native
+    role,inputSha256,systemSha256,candidate:source,completeCapture:true,executionKind:kind,native,
+    ...(continuation?{captureSegment:role==='verifier_impact'?continuation.peerSegment:continuation.primarySegment}:{})
   });
   const capturePrompt=async(name:string,input:string,schema:unknown,fix?:OwnedFormalFact,reserveInput?:string)=>{
     const attach=host.request.nativePrimaryLocalEvidence&&/^correctness-material-[1-9]\d*$/.test(name);
@@ -187,7 +188,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     attemptedStage=key(name);
     const captureBudget={reserveInput:reserveInput===undefined?undefined:primaryWire(reserveInput),
       accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom,bytes?.length??0)};
-    const followup=interrupted&&continuation.exchange?canonical({
+    const followup=interrupted&&continuation.verification?canonical({
+      phase:'continue-interrupted-verification',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
+      instructions:'The authorization observation expired during your previous verification. The host has checked it again. Continue the same verification in this thread. Use the original entire batch, other-seat input if any, and investigation. Return a complete assessment of every original ID, without repeating completed commands.',
+      batchSha256:JSON.parse(logicalInput).batch.sha256,material:{candidate:source,sha256:material.sha256},responseShape:schema
+    }):interrupted&&continuation.exchange?canonical({
       phase:'continue-interrupted-exchange',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
       instructions:'The previous exchange transport ended before a confirmed completion. Reuse your investigation and the original peer reports in this thread. Return your own full exchange judgment as a fresh complete JSON response. Confirm or correct your earlier conclusions as needed. Do not repeat completed commands.',
       material:{candidate:source,sha256:material.sha256},responseShape:schema

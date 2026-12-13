@@ -1,3 +1,4 @@
+import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {reviewFileBytes} from './implementation-capture.js';
 import {OwnerSourceTransportFailure} from './authority-source.js';
 import {formalReviewWait} from './formal-review-wait.js';
@@ -495,10 +496,8 @@ export class FormalReviewControls{
    const round=s.executionRound,originalH=s.request.candidate.H,H=changed?result.fix.H1:originalH;
    if(!['round-'+round+'/fix',...(changed?['round-'+round+'/fix-supplement']:[])].includes(stage.stage.key))
      throw new Error('formal_repair_supplement_writer_unresolved');
-   const resumedExchange=!!stage.returned.proof.originals['exchange-continuation.json'];
-   const continued=resumedExchange?'-continued-continued':stage.returned.proof.originals['source-continuation.json']?'-continued':'';
-   const interrupted=s.stages.some((row:Row)=>row.stage.key.startsWith('round-'+round+'/')&&row.returned?.proof.followupSha256);
-   const directory=join(s.request.directory,'round-'+round+'-correctness-initial'+(resumedExchange?'-continued'.repeat(3):interrupted?'-continued-continued':continued));
+   const currentRound=s.stages.filter((row:Row)=>row.stage.key.startsWith('round-'+round+'/'));
+   const directory=reviewSegmentPath(join(s.request.directory,'round-'+round+'-correctness-initial'),reviewSegment({stage:stage.stage,returned:stage.returned},currentRound));
    const root=join(s.request.directory,round===s.request.round?'project':'project-round-'+round),workspace=join(root,'workspace'),operation=join(root,'operation');
    const json=async(path:string)=>JSON.parse((await regular(path,16*1024*1024)).toString());
    const process=await json(join(directory,'process.json')),capture=await readRepairSession(directory),native=stage.returned.proof.native;
@@ -598,7 +597,9 @@ export class FormalReviewControls{
      }
    }
    if(changed){
-     const peer=join(s.request.directory,'round-'+round+'-impact-initial'+continued);
+     const peerStage=currentRound.findLast((row:Row)=>row.stage.role==='verifier_impact'&&row.returned);
+     if(!peerStage)throw new Error('formal_repair_supplement_writer_unresolved');
+     const peer=reviewSegmentPath(join(s.request.directory,'round-'+round+'-impact-initial'),reviewSegment(peerStage,currentRound));
      await checkCapture(peer);
      const exit=await json(join(peer,'exit.json')),peerProcess=await json(join(peer,'process.json'));
      const lastPeer=s.stages.findLast((item:Row)=>item.stage.role==='verifier_impact'&&item.stage.key.startsWith('round-'+round+'/')&&item.returned);

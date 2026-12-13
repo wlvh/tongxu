@@ -1,3 +1,4 @@
+import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
@@ -123,10 +124,8 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   let finalTest=join(operation,'tests','formal-final'),callId:string|undefined;
   if(!await exists(finalTest)){
     if(!project?.projectFiles||project.generatedDirectories.length)unknown();
-    const native=join(request.directory,'round-'+round+'-correctness-initial'+
-      (repaired.returned!.proof.originals['exchange-continuation.json']?'-continued'.repeat(3):
-       state.stages.some((s:Row)=>s.stage.key.startsWith('round-'+round+'/')&&s.returned?.proof.followupSha256)?'-continued-continued':
-        repaired.returned!.proof.originals['source-continuation.json']?'-continued':''));
+    const currentRound=state.stages.filter((s:Row)=>s.stage.key.startsWith('round-'+round+'/'));
+    const native=reviewSegmentPath(join(request.directory,'round-'+round+'-correctness-initial'),reviewSegment(repaired,currentRound));
     const pairs=await json(join(native,'reconciled-tools.json'),32*1024*1024);
     const turns=new Set<string>([repaired,followup].flatMap(s=>s?[s.returned!.proof.native.turnId]:[]));
     const latest=await readLatestProjectToolValidation(operation,native,plan,undefined,{pairs,turns});

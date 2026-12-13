@@ -26,6 +26,7 @@ import {isMessageReplySchema} from './message-contract.js';
 import {formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerificationReport} from './formal-review-contract.js';
 import {codexConversation,cliVersion} from './cli-capabilities.js';
 const exec = promisify(execFile);
+const reviewCaptureDirectory=/^round-[1-9]\d*-correctness-initial(?:-continued)*$/;
 export const nativeCaptureFileLimit=16*1024*1024;
 export const nativeTurnCaptureLimit=24*1024*1024;
 export const codexTurnCaptureFiles=['stdout.ndjson','stdin.ndjson','inputs.json','binding.json','reconciled-tools.json','expected-requests.json','thread.json','executable.json','effective-config.json','launch.json','process.json'];
@@ -279,7 +280,7 @@ export class BoundedCodexSession {
     if(o.nativeProject?.resumeCompletedFrom!==undefined&&((o.role!=='implementer'&&!(o.role==='reviewer'&&o.nativeProject.formalReview&&
       (o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-review'||
        o.candidate.kind==='github-pr'&&o.formalMaterialPaging&&o.dispatchGate&&
-       /^round-[1-9]\d*-correctness-initial(?:-continued){0,2}$/.test(o.nativeProject.resumeCompletedFrom.slice(o.operation.length+1))&&
+       reviewCaptureDirectory.test(o.nativeProject.resumeCompletedFrom.slice(o.operation.length+1))&&
        o.directory===o.nativeProject.resumeCompletedFrom+'-continued')))||
       resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
       !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
@@ -886,30 +887,37 @@ type FormalMessage={turnId:string;input:string;final:string|null;commands?:Array
 // A completed exchange cannot be inferred from a truncated capture. For a
 // confirmed interrupted turn retain its visible draft only as evidence. The
 // original reviewer still has to supply a new, complete terminal response.
-async function closedReviewAfterOutputLimit(directory:string,use:ThreadUse):Promise<{
+async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promise<{
   binding:ResultBinding;executable:string;model:string;modelProvider:string;status:'interrupted';
   previousMessages:FormalMessage[];proofSha256:string;
 }>{
  const fail=():never=>{throw new Error('formal_exchange_interruption_unconfirmed');};
  const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
  const value=async(name:string)=>JSON.parse((await read(name)).toString());
- const binding=await value('binding.json') as ResultBinding,link=await value('implementation-resume.json');
+ const binding=await value('binding.json') as ResultBinding;
+ const link=binding.nativeResumeReplyId?await value('implementation-resume.json'):null;
  const exit=await value('exit.json'),stop=await value('native-boundary-failure.json'),process=await value('process.json');
- const status=await value('capture-status.json'),failure=await value('capture-failure.json');
- if(!binding.nativeResumeReplyId||binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||
-    !binding.formalMaterialPaging||directory!==link.source+'-continued'||
-    !link.source.startsWith(binding.run+'/')||!/^round-[1-9]\d*-correctness-initial-continued$/.test(link.source.slice(binding.run.length+1))||
+ const status=await value('capture-status.json'),truncated=stop.reason==='executor_output_limit';
+ if(binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||!binding.formalMaterialPaging||
+    !directory.startsWith(binding.run+'/')||!reviewCaptureDirectory.test(directory.slice(binding.run.length+1))||
+    (link?directory!==link.source+'-continued':directory.endsWith('-continued'))||
     !await originalProcessEnded(directory,process.pid,use)||exit.code!==0||exit.signal!==null||
-    stop.reason!=='executor_output_limit'||status.status!=='failed'||status.failure!==stop.reason||failure.reason!==stop.reason||
     stop.stage!=='turn_rejected'||canonical(stop.turnIds)!==canonical(binding.turnIds)||
     await exists(join(directory,'completed.json'))||await exists(join(directory,'native-cyber-refusal.json')))fail();
+ if(truncated){
+   if(!link||status.status!=='failed'||status.failure!==stop.reason||(await value('capture-failure.json')).reason!==stop.reason)fail();
+ }else{
+   if(!['fresh_provider_owner_observation_required','fresh_exact_owner_source_required'].includes(stop.reason))fail();
+   await checkCapture(directory);
+ }
  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(await read(name))!==status.files?.[name])fail();
- const earlier=await interruptedReviewPage(link.source,use);
- if(earlier.proofSha256!==link.proofSha256)fail();
  const raw=await read('stdout.ndjson'),stdin=await read('stdin.ndjson');
  const parse=(bytes:Buffer)=>bytes.toString().trim().split('\n').map(line=>JSON.parse(line));
  const sent=parse(stdin),received=parse(raw),turns=sent.filter(row=>row.method==='turn/start');
- await verifyCapturedImplementationResume(directory,binding,sent,raw);
+ const prior=link?await capturedResumeSource(directory,binding,sent,raw,use):null;
+ const previous=prior&&'previousMessages' in prior?prior.previousMessages:undefined;
+ const settings=await value('native-project.json'),launch=await value('launch.json');
+ if(!sameNativeRoute(settings,binding.role)||settings.workspace!==binding.workspace||link&&!previous)fail();
  const parsed=parseCodexResult(raw,binding,[]),count=binding.turnIds.length,inputs=await value('inputs.json');
  const last=parsed.turns.at(-1),turnId=binding.turnIds.at(-1)!;
  if(!count||turns.length!==count||parsed.turns.length!==count||parsed.status!=='unknown'||!last?.started||
@@ -917,7 +925,7 @@ async function closedReviewAfterOutputLimit(directory:string,use:ThreadUse):Prom
     await exists(join(directory,'turn-'+count+'-final.json'))||canonical(sent)!==canonical(await value('expected-requests.json'))||
     canonical(await value('reconciled-tools.json'))!=='[]'||received.some(e=>e.method&&Object.hasOwn(e,'id')||
       e.method==='turn/completed'&&e.params?.turn?.id===turnId))fail();
- const messages:FormalMessage[]=[...earlier.previousMessages];
+ const messages:FormalMessage[]=[...previous??[]];
  for(const [i,turn] of parsed.turns.entries()){
    const text=inputs[i]?.input,request=turns[i],intent=await value('turn-'+(i+1)+'-intent.json');
    if(intent.inputSha256!==hash(text)||intent.status!=='send_registered'||
@@ -930,17 +938,18 @@ async function closedReviewAfterOutputLimit(directory:string,use:ThreadUse):Prom
    const events=received.filter(e=>e.params?.threadId===binding.threadId&&e.params?.turnId===turnId);
    const starts=events.filter(e=>e.method==='item/started').map(e=>e.params.item);
    const answers=starts.filter(a=>a.type==='agentMessage'&&a.phase==='final_answer');
-   if(answers.length!==1||starts.some(a=>!['userMessage','agentMessage','commandExecution','reasoning','contextCompaction'].includes(a.type)))fail();
-   const interruptedAnswer=events.filter(e=>e.method==='item/agentMessage/delta'&&e.params.itemId===answers[0].id)
-     .map(e=>e.params.delta).join('');
+   if(answers.length!==(truncated?1:0)||starts.some(a=>!['userMessage','agentMessage','commandExecution','reasoning','contextCompaction'].includes(a.type)))fail();
+   const interruptedAnswer=truncated?events.filter(e=>e.method==='item/agentMessage/delta'&&e.params.itemId===answers[0].id)
+     .map(e=>e.params.delta).join(''):undefined;
    const commands=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command}));
-   if(!interruptedAnswer||new Set(commands.map(c=>c.id)).size!==commands.length||commands.some(c=>
+   if(truncated&&!interruptedAnswer||commands.some(c=>typeof c.id!=='string'||!c.id||typeof c.command!=='string')||
+      new Set(commands.map(c=>c.id)).size!==commands.length||commands.some(c=>
      !events.some(e=>e.method==='item/completed'&&e.params.item.id===c.id&&e.params.item.command===c.command&&
        ['completed','failed'].includes(e.params.item.status)&&Number.isSafeInteger(e.params.item.exitCode))))fail();
    messages.push({turnId,input:text,final:null,interruptedAnswer,commands});
  }
- return {binding,executable:earlier.executable,model:earlier.model,modelProvider:earlier.modelProvider,status:'interrupted',previousMessages:messages,
-   proofSha256:hash(canonical([earlier.proofSha256,status,process,exit,stop,binding]))};
+ return {binding,executable:launch.command,model:settings.model,modelProvider:settings.modelProvider,status:'interrupted',previousMessages:messages,
+   proofSha256:hash(canonical([prior?.proofSha256??null,status,process,exit,stop,binding]))};
 }
 // Only a closed, interrupted continuation of a material page is eligible.
 // The provider must independently confirm the exact history and give every
@@ -949,7 +958,8 @@ export async function interruptedReviewPage(directory:string,use:ThreadUse):Prom
   binding:ResultBinding;executable:string;model:string;modelProvider:string;status:'interrupted';
   previousMessages:FormalMessage[];proofSha256:string;
 }>{
- if(directory.endsWith('-continued-continued'))return closedReviewAfterOutputLimit(directory,use);
+ const reason=JSON.parse((await regular(join(directory,'native-boundary-failure.json'))).toString()).reason;
+ if(reason!=='formal_controller_closing')return closedReviewDuringAnalysis(directory,use);
  const invalid=():never=>{throw new Error('formal_review_interruption_unconfirmed');};
  await checkCapture(directory);
  const read=(name:string)=>regular(join(directory,name),nativeCaptureFileLimit);
@@ -996,12 +1006,14 @@ async function completedNativeThread(directory:string,role:ResultBinding['role']
   const binding:ResultBinding=JSON.parse(bytes.toString());
   const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
   if(role==='reviewer'&&binding.role===role&&binding.candidate.kind==='github-pr'){
-    if(binding.nativeResumeReplyId!==undefined)return interruptedReviewPage(directory,use);
+    if(binding.nativeResumeReplyId!==undefined||await exists(join(directory,'native-boundary-failure.json'))&&
+       JSON.parse((await regular(join(directory,'native-boundary-failure.json'))).toString()).reason!=='formal_live_source_incomplete')
+      return interruptedReviewPage(directory,use);
     if(!binding.formalMaterialPaging||!binding.turnIds.length||binding.nativeResumeReplyId!==undefined||
        !await originalProcessEnded(directory,process.pid,use)||await exists(join(directory,'completed.json')))
       throw new Error('formal_resume_original_changed');
     await checkCapture(directory);
-    const read=(file:string)=>regular(join(directory,file),nativeCaptureFileLimit);
+    const read=(file:string)=>regular(join(directory,file),reviewFileBytes(file,nativeCaptureFileLimit));
     const [input,output,exit,settings,launch,blocked,tools,expectedWire]=await Promise.all(
       ['stdin.ndjson','stdout.ndjson','exit.json','native-project.json','launch.json','native-boundary-failure.json','reconciled-tools.json','expected-requests.json'].map(read));
     const decode=(b:Buffer)=>JSON.parse(b.toString());
@@ -1107,14 +1119,19 @@ function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;
 /** Verify original session identity and history independently of the new result. */
 export async function verifyCapturedImplementationResume(directory:string,binding:ResultBinding,sent:any[],raw:Buffer){
  if(binding.nativeResumeReplyId===undefined)return;
+ await capturedResumeSource(directory,binding,sent,raw,
+   binding.role==='implementer'||readingReviewHistory()?'history':'resume');
+}
+// Return the already verified ancestor. Reopening a long audit must visit
+// each closed transport once, including the two original history reads.
+async function capturedResumeSource(directory:string,binding:ResultBinding,sent:any[],raw:Buffer,use:ThreadUse){
  const read=async(name:string)=>JSON.parse((await regular(join(directory,name),nativeCaptureFileLimit)).toString());
   const link=await read('implementation-resume.json');
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
   if(binding.candidate.kind==='github-pr'&&(link.interruption||directory!==link.source+'-continued'||
-     !/^round-[1-9]\d*-correctness-initial(?:-continued){0,2}$/.test(link.source.slice(binding.run.length+1))))
+     !reviewCaptureDirectory.test(link.source.slice(binding.run.length+1))))
     throw new Error('formal_resume_original_changed');
-  const use=binding.role==='implementer'||readingReviewHistory()?'history':'resume';
   const settings=await exists(join(directory,'native-project.json'))?await read('native-project.json'):undefined;
   const expected=settings?.apiAccount;
   if(settings&&!sameNativeRoute(settings,binding.role,expected))throw new Error('native_resume_original_scope_changed');
@@ -1146,6 +1163,7 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   if(resumed.length!==1||resumed[0]?.result?.model!==original.model||resumed[0]?.result?.modelProvider!==original.modelProvider||
      !sameOwnedThread(resumed[0]?.result?.thread,binding))
     throw new Error('native_resume_identity_changed');
+  return original;
 }
 export async function readRepairSession(directory: string, stoppedComposition=false, reparseReviewResume=false) {
   await checkCapture(directory);

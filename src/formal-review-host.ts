@@ -1,3 +1,4 @@
+import {reviewOutputBytes} from './implementation-capture.js';
 import {readFormalSource,readFormalMaterialPage,type ReviewPageQueue} from './formal-review-material.js';
 import {selectedProviderOptions} from './ai-settings.js';
 import {assertRepairNotRevoked,readRejectedFormalReview,readRepairSession,type BoundedCodexSession} from './repair-native.js';
@@ -97,7 +98,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   ] as const){
     const original=stages.find(s=>s.stage.key==='round-'+this.round+'/'+initial);
     const returned=stages.filter(s=>s.stage.role===lane&&s.returned&&
-      !(onlyInterruptedPage?.endsWith('/correctness-exchange')&&s.returned.proof.originals['source-continuation.json']));
+      !(onlyInterruptedPage&&s.returned.proof.originals['source-continuation.json']));
     if(!original){if(returned.length)throw new Error('formal_dual_replacement_capture_changed');continue;}
     const directory=original.stage.directory;
     if(!await exists(directory)){if(returned.length)throw new Error('formal_dual_replacement_capture_changed');continue;}
@@ -109,8 +110,10 @@ export class QueueFormalRoundHost implements FormalRoundHost{
       throw new Error('formal_native_primary_process_group_active_or_unknown');
     if(lane==='verifier_impact'&&this.request.nativePeerWorkspace&&!ownedProcessGroupEnded(process.pid))
       throw new Error('formal_native_peer_process_group_active_or_unknown');
-    const stdin=await regular(join(directory,'stdin.ndjson'),24*1024*1024),stdout=await regular(join(directory,'stdout.ndjson'),16*1024*1024);
-    if(stdin.toString().split('\n').filter(line=>line&&JSON.parse(line).method===method).length!==returned.length)throw new Error('formal_dual_replacement_dispatch_unresolved');
+    const stdin=await regular(join(directory,'stdin.ndjson'),24*1024*1024),stdout=await regular(join(directory,'stdout.ndjson'),reviewOutputBytes);
+    const pendingInOriginal=lane==='reviewer'&&!!onlyInterruptedPage&&/\/fact-/.test(onlyInterruptedPage)&&
+      !stages.some(s=>s.stage.role===lane&&s.returned?.proof.originals['source-continuation.json']);
+    if(stdin.toString().split('\n').filter(line=>line&&JSON.parse(line).method===method).length!==returned.length+Number(pendingInOriginal))throw new Error('formal_dual_replacement_dispatch_unresolved');
     for(const stage of returned){
       const originals=stage.returned!.proof.originals;
       for(const [name,wire] of [['process.json',bytes],['stdin.ndjson',stdin],['stdout.ndjson',stdout]] as const){
@@ -125,8 +128,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const workspace=await this.verifyEndedReviewWorkspace();
   return {stages,ended,workspace};
  }
- // A sent turn must already have a returned report. A registered but
- // unsent material page has an exact next input and no ambiguous effect.
+ // A registered but unsent page has an exact next input. For a sent
+ // analysis turn the independent native histories must also prove interruption.
  async endedReviewBeforePage(){
    if(this.ownsDual()||!this.request.nativePrimaryWorkspace||!this.request.nativePeerWorkspace||!formalPeerIsAgy(this.request))
      return null;
