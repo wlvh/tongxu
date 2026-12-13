@@ -1,3 +1,5 @@
+import {implementationOutputBytes,reviewOutputBytes} from './implementation-capture.js';
+import {formalMaterialPageTurns,extraVerificationTurns} from './formal-review-contract.js';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open, realpath, writeFile } from 'node:fs/promises';
@@ -19,7 +21,7 @@ export type ResultBinding = {
   schemaVersion: 1; protocol: keyof typeof protocols|'codex-app-server/thread-turn-v1'; runtimeVersion?:string; sourceKind: 'fixture' | 'native_capture';
   role: 'reviewer' | 'verifier_fact' | 'implementer' | 'secretary' | 'issue_owner' | 'acceptance' | 'receiver' | 'protocol_probe'; run: string; sessionId: string; threadId: string;
   turnIds: string[]; workspace: string; scopeSource: string; arrangementSource: string;
-  inputManifestSha256: string; promptSha256: string;
+  inputManifestSha256: string; promptSha256: string; formalMaterialPaging?:true; nativeCommandApproval?:true; nativeResumeReplyId?:number;
   candidate: { repository: string; pr: number | null; H: string; B: string; target: string; kind?: 'github-pr' | 'local-git' | 'development-task' | 'project-conversation'; taskId?: string; sourceSha256?: string; projectId?:number; accountId?:number; conversationId?:string };
 };
 export function resultCliVersion(b:ResultBinding){
@@ -35,7 +37,19 @@ export function validateBinding(x: any): ResultBinding {
   // An owned run is also the original operation's absolute directory. Nested
   // queue evidence can exceed an ID's length without changing its identity.
   if (['sessionId', 'threadId'].some(k => !text(x[k])) || !text(x.run,4096) || x.run.length>256&&(!isAbsolute(x.run)||resolve(x.run)!==x.run) || !text(x.workspace, 4096) || !isAbsolute(x.workspace) || resolve(x.workspace) !== x.workspace || !text(x.scopeSource, 2048) || !text(x.arrangementSource, 2048) || !sha.test(x.inputManifestSha256) || !sha.test(x.promptSha256)) throw new Error('incomplete_result_binding');
-  if (!Array.isArray(x.turnIds) || x.turnIds.length > 8 || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
+  if(Object.hasOwn(x,'formalMaterialPaging')&&(x.formalMaterialPaging!==true||x.role!=='reviewer'||x.protocol!=='codex-app-server/thread-turn-v1'||
+    !(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&['local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository))))throw new Error('invalid_result_binding');
+  if(Object.hasOwn(x,'nativeCommandApproval')&&(x.nativeCommandApproval!==true||x.protocol!=='codex-app-server/thread-turn-v1'||
+    !(x.role==='implementer'&&x.candidate?.repository==='local/project-repair'||
+      x.role==='verifier_fact'&&x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-work-preparation'||
+      x.role==='reviewer'&&(x.candidate?.kind==='github-pr'||x.candidate?.kind==='local-git'&&
+        ['local/project-repair','local/project-issue-draft','local/project-issue-review','local/project-integration-review','local/ordered-composition-review'].includes(x.candidate.repository)))))throw new Error('invalid_result_binding');
+  if(Object.hasOwn(x,'nativeResumeReplyId')&&(!Number.isSafeInteger(x.nativeResumeReplyId)||x.nativeResumeReplyId<1||
+    x.protocol!=='codex-app-server/thread-turn-v1'||!((x.role==='implementer'&&x.candidate?.repository==='local/project-repair')||
+      (x.role==='reviewer'&&(x.candidate?.kind==='local-git'&&x.candidate.repository==='local/project-issue-review'||
+        x.candidate?.kind==='github-pr'&&x.formalMaterialPaging===true)))))
+    throw new Error('invalid_result_binding');
+  if (!Array.isArray(x.turnIds) || x.turnIds.length > 8+(x.formalMaterialPaging?formalMaterialPageTurns:0)+(x.role==='reviewer'&&x.candidate?.kind==='github-pr'?extraVerificationTurns:0) || x.turnIds.some((s: any) => !text(s)) || new Set(x.turnIds).size !== x.turnIds.length || (!x.turnIds.length && x.role !== 'protocol_probe')) throw new Error('invalid_expected_turns');
   const c = x.candidate;
   if(c?.kind==='project-conversation'){
     // This is a conversation about a repository, not a PR or code acceptance.
@@ -47,40 +61,120 @@ export function validateBinding(x: any): ResultBinding {
 
 type TurnState = { id: string; started: boolean; terminal: string | null; final: { id: string; text: string } | null; errors: any[]; rootTurnId?: string | null };
 export type ReconciledToolCall = { request: any; response: any };
+export const codexCommandApprovalMethod='item/commandExecution/requestApproval';
+export function commandApprovalPair(pair:ReconciledToolCall,binding:ResultBinding){
+  const p=pair.request?.params,response=pair.response?.result;
+  return binding.nativeCommandApproval===true&&pair.request?.method===codexCommandApprovalMethod&&
+    p?.threadId===binding.threadId&&binding.turnIds.includes(p.turnId)&&object(response)&&
+    Object.keys(response).length===1&&['accept','decline'].includes(response.decision);
+}
+// Current local app-server requests identify the local environment explicitly.
+// A request for a remote environment or a network grant is a different action.
+export function localCommandRequest(params:any){
+  return (params.environmentId==null||params.environmentId==='local')&&params.networkApprovalContext==null&&
+    (params.kind===undefined||params.kind==='command');
+}
+
+// A declined command never ran and has no exit code. The absence of an exit
+// code is only meaningful with a matching request, reply and terminal event.
+export function commandTerminals(binding:ResultBinding,sent:any[],received:any[]){
+  const commands=new Map<string,{start?:any;request?:any;end?:any;invalid?:boolean}>();
+  const replies=new Map<any,any>();
+  for(const row of sent)if(!row.method&&Object.hasOwn(row,'id'))
+    replies.set(row.id,replies.has(row.id)?null:row);
+  for(const row of received){
+    const p=row.params;
+    const request=row.method===codexCommandApprovalMethod;
+    if(!request&&(!['item/started','item/completed'].includes(row.method)||p?.item?.type!=='commandExecution'))continue;
+    const id=request?p?.itemId:p.item.id;
+    if(typeof id!=='string'||!id)continue;
+    const state=commands.get(id)??{};
+    if(p.threadId!==binding.threadId||!binding.turnIds.includes(p.turnId))state.invalid=true;
+    if(request){
+      if(!state.start||state.request||state.end)state.invalid=true;
+      state.request=row;
+    }else if(row.method==='item/started'){
+      if(state.start||state.end)state.invalid=true;
+      state.start=p;
+    }else{
+      if(!state.start||state.end)state.invalid=true;
+      state.end=p;
+    }
+    commands.set(id,state);
+  }
+  return (item:any,turnId:string)=>{
+    const state=commands.get(item.id),request=state?.request,p=request?.params;
+    const reply=request&&replies.get(request.id);
+    if(item.status!=='declined')return reply?.result?.decision!=='decline'&&
+      ['completed','failed'].includes(item.status)&&Number.isSafeInteger(item.exitCode);
+    if(!request||!reply||reply.error||reply.result?.decision!=='decline'||item.exitCode!==null||
+       !commandApprovalPair({request,response:reply},binding)||!localCommandRequest(p)||
+       !state?.start||!state.end||state.invalid||state.end.item.status!=='declined'||state.end.item.exitCode!==null||
+       typeof p.command!=='string'||!p.command||typeof p.cwd!=='string'||!isAbsolute(p.cwd))return false;
+    return p.turnId===turnId&&state.start.turnId===turnId&&state.end.turnId===turnId&&
+      [state.start.item,state.end.item,item].every(i=>i.command===p.command&&i.cwd===p.cwd);
+  };
+}
 export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconciled: ReconciledToolCall[] = [], sequence:{allowInterruptedPredecessors?:boolean}={}) {
   if(Object.keys(sequence).some(k=>k!=='allowInterruptedPredecessors')||sequence.allowInterruptedPredecessors!==undefined&&typeof sequence.allowInterruptedPredecessors!=='boolean')throw new Error('invalid_result_sequence_policy');
   validateBinding(binding);
-  if (new Set(reconciled.map(x => JSON.stringify(x.request?.id))).size !== reconciled.length || reconciled.some(x => x.request?.method !== 'item/tool/call' || x.response?.id !== x.request.id || typeof x.response?.result?.success !== 'boolean' || !Array.isArray(x.response.result.contentItems))) throw new Error('invalid_tool_reconciliation');
+  if (new Set(reconciled.map(x => JSON.stringify(x.request?.id))).size !== reconciled.length || reconciled.some(x =>
+    x.response?.id!==x.request?.id||!(x.request?.method==='item/tool/call'&&typeof x.response?.result?.success==='boolean'&&Array.isArray(x.response.result.contentItems)||commandApprovalPair(x,binding))))
+    throw new Error('invalid_tool_reconciliation');
   const protocol = binding.protocol==='codex-app-server/thread-turn-v1'?{cliVersion:resultCliVersion(binding),turnRootId:true}:protocols[binding.protocol];
-  if (bytes.length > RESULT_BYTES) throw new Error('result_input_limit');
+  const implementation=binding.role==='implementer'&&binding.candidate.repository==='local/project-repair';
+  const formal=binding.formalMaterialPaging&&binding.role==='reviewer'&&binding.candidate.kind==='github-pr';
+  if (bytes.length > (implementation?implementationOutputBytes:formal?reviewOutputBytes:RESULT_BYTES)) throw new Error('result_input_limit');
   const gaps = new Set<string>(), turns: TurnState[] = binding.turnIds.map(id => ({ id, started: false, terminal: null, final: null, errors: [] }));
   const starts = new Map<string, unknown>(), completions = new Map<string, unknown>(), items = new Map<string, any>();
   let sessionObserved = false, waiting: string[] = [], ignored = 0, frames = 0, offset = 0;
   const invalid = (code: string) => { gaps.add(code); };
+  const boundThread=(t:any)=>object(t)&&t.id===binding.threadId&&t.sessionId===binding.sessionId&&
+    t.cwd===binding.workspace&&['cli','vscode','exec','appServer'].includes(t.source)&&t.cliVersion===protocol.cliVersion&&
+    t.forkedFromId==null&&t.parentThreadId==null;
   while (offset < bytes.length) {
     const end = bytes.indexOf(10, offset);
     if (end < 0) { invalid('trailing_incomplete_frame'); break; }
     const line = bytes.subarray(offset, end); offset = end + 1;
-    if (line.length > 1024 * 1024) { invalid('result_frame_limit'); break; }
+    // In a resumed formal review, thread/read can return several MiB of
+    // completed investigation. Only the bound history reply gets this allowance.
+    const largeHistory=line.length>1024*1024;
+    if(largeHistory&&!(binding.nativeResumeReplyId&&binding.role==='reviewer'&&binding.candidate.kind==='github-pr')){
+      invalid('result_frame_limit');break;
+    }
     let m: any;
     try { const value = new TextDecoder('utf-8', { fatal: true }).decode(line); if (!value.trim()) continue; m = JSON.parse(value); }
     catch { invalid('invalid_result_json_or_utf8'); break; }
     frames++;
     if (!object(m)) { invalid('invalid_result_message'); continue; }
-    if (typeof m.method !== 'string') { ignored++; continue; } // RPC replies do not establish a model result.
+    if(largeHistory&&(m.method||!Number.isSafeInteger(m.id)||m.result?.thread?.id!==binding.threadId||
+       m.result.thread.sessionId!==binding.sessionId||!Array.isArray(m.result.thread.turns))){
+      invalid('result_frame_limit');break;
+    }
+    if (typeof m.method !== 'string') {
+      // A verified resume reply establishes the root identity of this stream.
+      // Only the new turn's native notifications can establish its result.
+      if(binding.nativeResumeReplyId!==undefined&&m.id===binding.nativeResumeReplyId){
+        if(sessionObserved||m.error||!boundThread(m.result?.thread)||m.result.thread.ephemeral!==false)
+          invalid('root_session_binding_mismatch');
+        else sessionObserved=true;
+      }else ignored++;
+      continue;
+    }
     const p = m.params;
     if (!object(p)) { invalid('invalid_notification_params'); continue; }
     if (m.method === 'thread/started') {
       const t = p.thread;
       if (!object(t) || t.id !== binding.threadId) { ignored++; continue; }
-      if ('id' in m || t.sessionId !== binding.sessionId || t.cwd !== binding.workspace || !['cli', 'vscode', 'exec', 'appServer'].includes(t.source) || t.cliVersion !== protocol.cliVersion || t.forkedFromId != null || t.parentThreadId != null) invalid('root_session_binding_mismatch');
+      if ('id' in m || !boundThread(t)||binding.nativeResumeReplyId!==undefined) invalid('root_session_binding_mismatch');
       else sessionObserved = true;
       continue;
     }
     if (p.threadId !== binding.threadId) { ignored++; continue; }
     if ('id' in m) {
       const matched = reconciled.find(x => isDeepStrictEqual(x.request, m));
-      if (!matched || !binding.turnIds.includes(p.turnId)) invalid('native_server_request_requires_reconciliation');
+      if (!matched || !binding.turnIds.includes(p.turnId)||m.method===codexCommandApprovalMethod&&!turns.some(t=>t.id===p.turnId&&t.started&&!t.terminal))
+        invalid('native_server_request_requires_reconciliation');
       continue;
     }
     if (m.method === 'thread/status/changed') {

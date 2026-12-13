@@ -11,7 +11,7 @@ import { composeSubject, type Composition } from './composition.js';
 type Reference = { id: string; version: string; source: string };
 export type Requirement = { item: string; type: 'development' | 'merge' | 'enablement' | 'parent'; version: string; blocks: 'shadow_review' | 'merge' | 'enablement'; source: string; canContinue: string };
 export type QueueContext = { schemaVersion: 1; scope: Reference; arrangement: Reference; decisionKind: string; requires: Requirement[] };
-export type Packet = { candidate: Candidate; context: QueueContext; fingerprint: string; manifestHash: string; reportHash: string; contextHash: string; blobs: Map<string, Buffer>; summary: { composition?:Composition; gaps: string[]; evidenceComplete: boolean; tree: string | null; reportId: string; observation: string | null; sourceObservation: string | null; originalOperations: { id: string; stage: number; tool: string; status: string; pid?: number }[]; limitations: string[] } };
+export type Packet = { candidate: Candidate; context: QueueContext; fingerprint: string; manifestHash: string; reportHash: string; contextHash: string; blobs: Map<string, Buffer>; summary: { composition?:Composition; actualMerge?:import('./actual-merge-evidence.js').ActualMergePacket; gaps: string[]; evidenceComplete: boolean; tree: string | null; reportId: string; observation: string | null; sourceObservation: string | null; originalOperations: { id: string; stage: number; tool: string; status: string; pid?: number }[]; limitations: string[] } };
 const digest = /^[a-f0-9]{64}$/;
 const text = (v: unknown, max = 2048): v is string => typeof v === 'string' && v.length > 0 && v.length <= max && !v.includes('\0');
 export function parseQueueContext(v: unknown): QueueContext {

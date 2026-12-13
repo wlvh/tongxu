@@ -70,7 +70,8 @@ export function mergeWire(x: MergeObservation): MergeWire {
 export function mergeCommand(b: ManagedMergeBinding, command: MergeCommand['command'], read: Partial<MergeRead> | null = null): MergeCommand {
   return { protocol:'tongxu-managed-merge-v1', command, binding:b, read: read ? { kind:read.kind!,page:read.page??1,commit:read.commit??null,tip:read.tip??null,...(read.reviewer!==undefined?{reviewer:read.reviewer}:{}) } : null };
 }
-export async function callMergeProvider(profile: MergeProfile, command: MergeCommand, directory: string, beforeDispatch?: (directory:string)=>void,expected?:ExternalExecutable): Promise<MergeObservation> {
+export async function callMergeProvider(profile: MergeProfile, command: MergeCommand, directory: string,
+  beforeDispatch?: (directory:string)=>void,expected?:ExternalExecutable,dispatchGate?:(effect:()=>void)=>void): Promise<MergeObservation> {
   const p = parseMergeProfile(Buffer.from(canonical(profile))), c = parseMergeCommand(JSON.parse(canonical(command)),p);
   if (c.command === 'merge' && !beforeDispatch) throw new Error('persisted_managed_merge_gate_required');
   await privateDirectory(directory,true);
@@ -83,10 +84,16 @@ export async function callMergeProvider(profile: MergeProfile, command: MergeCom
   // its own bounded identity; absence never falls back to a personal CLI.
   const env: NodeJS.ProcessEnv = {PATH:'/usr/bin:/bin',LANG:'C.UTF-8',TMPDIR:directory};
   assertExternalExecutable(selected);beforeDispatch?.(directory);
-  const live = new LiveProcess(directory,p.executable,['--tongxu-managed-merge-v1'],directory,env,undefined,selected);
+  let started:LiveProcess|undefined;
+  const start=()=>{
+    started=new LiveProcess(directory,p.executable,['--tongxu-managed-merge-v1'],directory,env,undefined,selected);
+    started.writeText(input);
+  };
   let timer:ReturnType<typeof setTimeout>|undefined;
   try {
-    live.writeText(input);
+    if(dispatchGate)dispatchGate(start);else start();
+    const live=started;
+    if(!live)throw new Error('managed_merge_provider_not_started');
     await Promise.race([live.closed,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('managed_merge_provider_timeout_unknown')),p.timeoutMs);})]);
     if (live.exit?.code!==0 || live.exit.signal!==null || live.failure) throw new Error('managed_publisher_execution_incomplete');
     await checkCapture(directory);
@@ -94,7 +101,7 @@ export async function callMergeProvider(profile: MergeProfile, command: MergeCom
     const raw = await readFile(join(directory,'stdout.ndjson')), reply = parseReply(raw,p,c);
     const observation = Object.freeze({executableSelection:Object.freeze({...selected}),profileSha256:hash(canonical(p)),inputSha256:hash(canonical(c)),reply,raw:Buffer.from(raw),directory,capturedAt:new Date().toISOString()});
     observations.add(observation); return observation;
-  } finally { if(timer)clearTimeout(timer); await live.close(); }
+  } finally { if(timer)clearTimeout(timer); await started?.close(); }
 }
 /** Reconsume a known original completed capture; never launches a helper. */
 export async function readMergeProviderCapture(p:MergeProfile,c:MergeCommand,directory:string):Promise<MergeObservation>{

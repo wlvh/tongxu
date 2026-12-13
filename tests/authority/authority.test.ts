@@ -59,6 +59,32 @@ test('configuration is not adoption; fixed proposals keep original encoding and 
   assert.throws(()=>f.r.apply(f.scope.sha,{...f.scope.obs} as OwnerObservation),/fresh_provider/);
   const fresh=observation(f.scope.raw,f.scope.sha);fresh.graphRaw.fill(32);assert.throws(()=>f.r.apply(f.scope.sha,fresh));
 });
+test('continuous formal delegation survives the old cutoff and ends on withdrawal or Issue closure',async t=>{
+  const f=await fixture(t),original={kind:'delegate',adoption:f.scope.sha,roles:['receiver'],targets:['fixture'],
+    actions:['receive'],paths:f.request.paths,resourceRefs:[]};
+  const make=(expiresAt:string|null)=>{
+    const prepared=f.prepare({...original,expiresAt}),sha=prepared.proposalSha256,raw=originals(sha);
+    const issue=Object.assign(raw.graph.data.node.issue,{state:'OPEN',timelineItems:{nodes:[] as {createdAt:string}[]}});
+    f.r.apply(sha,observation(raw,sha));
+    return {sha,raw,issue};
+  };
+  const timed=make(new Date(Date.now()+60000).toISOString()),continuous=make(null);
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  t.mock.timers.tick(61000);
+  for(const raw of [timed.raw,continuous.raw,f.scope.raw])raw.readAt=new Date().toISOString();
+  const check=(p:typeof timed)=>f.r.checkAction(f.request,'receiver',p.sha,[observation(p.raw,p.sha),observation(f.scope.raw,f.scope.sha)]);
+  assert.throws(()=>check(timed),/owner_authorization_expired/);
+  assert.equal(check(continuous).authorization,continuous.sha);
+  assert.throws(()=>f.prepare({...original,actions:['merge'],expiresAt:null}),/owner_continuous_delegation_requires_formal_scope/);
+  continuous.issue.state='CLOSED';
+  continuous.issue.timelineItems.nodes.push({createdAt:continuous.raw.readAt});
+  assert.throws(()=>check(continuous),/owner_delegated_work_ended/);
+  continuous.issue.state='OPEN';
+  assert.throws(()=>check(continuous),/owner_delegated_work_ended/);
+  const fresh=make(null);
+  f.adopt({kind:'revoke',decision:fresh.sha});
+  assert.throws(()=>check(fresh),/owner_decision_revoked/);
+});
 const sharedProfile:AuthorityProfile={...profile,executorId:profile.ownerId,sharedAccountApproval:{decisionReference:{kind:'recorded_user_decision',sha256:'d'.repeat(64)}}};
 test('shared account policy is explicit, strictly shaped and does not materialize legacy profile defaults',()=>{
   const original=bytes(profile),canonicalBefore=hash(canonical(profile));assert.deepEqual(parseAuthorityProfile(original),profile);assert.equal(hash(canonical(parseAuthorityProfile(original))),canonicalBefore);assert.equal(Object.hasOwn(parseAuthorityProfile(original),'sharedAccountApproval'),false);
@@ -188,6 +214,21 @@ test('bounded provider reader captures exact commands; failed, partial, changed 
   await writeFile(script,content,{mode:0o700});const p={...profile,ghExecutable:script,ghSha256:hash(content)};
   const good=await readOwnerSource(p,sha,raw.id,join(f.root,'bounded-good'));assert.equal(good.executionKind,'fixture');assert.equal(good.commentId,raw.id);
   const command=JSON.parse(await readFile(join(f.root,'bounded-good/comment-editor-request.json'),'utf8'));assert.ok(command.args.every((a:string)=>!a.includes('mutation')));assert.equal(command.readOnly,true);
+  for(const [reason,stderr,editor] of [
+    ['tls','net/http: TLS handshake timeout',true],
+    ['editor-eof','Post "https://api.github.com/graphql": EOF',true],
+    ['comment-eof',`Get "https://api.github.com/repos/${profile.repository}/issues/comments/${raw.id}": EOF`,false]
+  ] as const){
+    const first=join(f.root,'bounded-'+reason+'-first'),retry=join(f.root,'bounded-'+reason+'-retry');
+    const flaky=content.replace('const args=',`if(process.cwd()===${JSON.stringify(first)}&&process.argv.includes('graphql')===${editor}){process.stderr.write(${JSON.stringify(stderr)});process.exit(1);}const args=`);
+    await writeFile(script,flaky);
+    const retried=await readOwnerSource({...p,ghSha256:hash(flaky)},sha,raw.id,first,async()=>retry);
+    assert.equal(retried.semanticSha256,good.semanticSha256);
+    const file=editor?'comment-editor-exit.json':'comment-exit.json';
+    assert.equal(JSON.parse(await readFile(join(first,file),'utf8')).exit,1);
+    await assert.rejects(readFile(join(first,'observation.json')),{code:'ENOENT'});
+    assert.equal(JSON.parse(await readFile(join(retry,file),'utf8')).exit,0);
+  }
   await writeFile(script,content+'\n// changed');await assert.rejects(readOwnerSource(p,sha,raw.id,join(f.root,'bounded-changed')),/gh_current_capabilities_unavailable/);
   const metadata="if(process.argv.includes('--version')){console.log('gh version 99.0.0 (explicit fixture)');process.exit(0)}if(process.argv.includes('--help')){console.log('--hostname --method --include --input --header --raw-field');process.exit(0)};";
   await writeFile(script,content.replace('const args=',metadata+'const args='));const upgraded=await readOwnerSource(p,sha,raw.id,join(f.root,'bounded-upgraded'));assert.equal(upgraded.authorId,101);assert.equal(upgraded.executorId,202);assert.equal(upgraded.executionKind,'fixture');

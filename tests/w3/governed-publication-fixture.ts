@@ -17,8 +17,8 @@ const raw=(v:unknown)=>Buffer.from(canonical(v));
 
 /** All executable endpoints here are owned local scripts. github/external
  * protocol shapes exercise their production adapters without network access. */
-export async function governedPublicationFixture(t:test.TestContext,remoteMode='normal',ledgerMode='normal',memberFormat=false){
-  const hooks:Array<()=>unknown>=[],owned={after:(fn:()=>unknown)=>hooks.push(fn)} as unknown as test.TestContext,f=await publicationFixture(owned,remoteMode),ledger=await ledgerFixture(owned,ledgerMode);
+export async function governedPublicationFixture(t:test.TestContext,remoteMode='normal',ledgerMode='normal',memberFormat=false,legacyReceiver=false){
+  const hooks:Array<()=>unknown>=[],owned={after:(fn:()=>unknown)=>hooks.push(fn)} as unknown as test.TestContext,f=await publicationFixture(owned,remoteMode,'complete',undefined,legacyReceiver),ledger=await ledgerFixture(owned,ledgerMode);
   t.after(async()=>{f.q.close();const parent=process.env.TONGXU_PUBLICATION_TEST_EVIDENCE;if(parent){await mkdir(parent,{recursive:true});for(const p of [f.root,ledger.root])await cp(p,join(parent,basename(p)),{recursive:true});}for(const hook of hooks.reverse())try{await hook();}catch{}});
   const provider=(await readFile(ledger.profile.executable,'utf8')).replace("executionKind:'fixture'","executionKind:'external'");await writeFile(ledger.profile.executable,provider);const ledgerProfile={...ledger.profile,executionKind:'external' as const,executableSha256:hash(provider)};
   f.q.enableSupplements();f.q.reviewRecords().enable();f.q.enableCompositions();f.q.enableReceiverCorrections();const records:Record<string,any>={},sourcePath=join(f.root,'explicit-local-owner-records.json'),exe=join(f.root,'explicit-local-owner.mjs');await writeFile(sourcePath,raw(records));

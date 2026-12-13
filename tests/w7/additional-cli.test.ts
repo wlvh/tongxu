@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {readFile,writeFile,rm} from 'node:fs/promises';
+import {mkdir,readFile,writeFile,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {runMessages} from '../../src/messages.js';
 import {inspectUnstartedDialog,inspectDialogCapture} from '../../src/message-runtime.js';
@@ -8,6 +8,7 @@ import {hash} from '../../src/snapshot.js';
 import {ExtraCliSession,parseAcpPrompt,acpModels,readConfigJson} from '../../src/additional-cli.js';
 import {parseMessagePlan} from '../../src/message-contract.js';
 import {AISettings,participantWithAI,withAIPreferences} from '../../src/ai-settings.js';
+import {checkCapture,LiveProcess} from '../../src/live-process.js';
 
 import {additionalFixture as fixture} from './additional-cli-fixture.js';
 
@@ -76,8 +77,33 @@ test('the original synchronous authority check runs after asynchronous profile i
 test('a premature second answer cannot become a complete second result during live execution or closed replay',async t=>{
  const f=await fixture(t,'kimi','unsolicited-between-inputs');f.plan.messages[1]!.replies=[];await f.write();
  const original=ExtraCliSession.prototype.prompt;t.mock.method(ExtraCliSession.prototype,'prompt',async function(this:ExtraCliSession,...args:Parameters<ExtraCliSession['prompt']>){if(JSON.parse(args[0]).messageId==='second')await this.rpc.waitFor(m=>m.params?.update?.content?.text?.includes('Unsolicited text before second input'),1000);return original.apply(this,args);});
- const result=await runMessages(f.store,f.path);assert.equal(result.completed,false);assert.ok(result.problems.some(p=>p.reason==='external_cli_final_missing'));assert.equal(result.messages.find(m=>m.id==='second')?.reply??null,null);
- const calls=await f.calls();assert.equal(calls.length,2);const again=await runMessages(f.store,f.path,true);assert.equal(again.completed,false);assert.equal(again.messages.find(m=>m.id==='second')?.reply??null,null);assert.deepEqual(await f.calls(),calls);
+ const result=await runMessages(f.store,f.path);assert.equal(result.completed,false);assert.ok(result.problems.some(p=>p.reason==='external_cli_text_outside_prompt'));assert.equal(result.messages.find(m=>m.id==='second')?.reply??null,null);
+ const calls=await f.calls();assert.equal(calls.length,1);const again=await runMessages(f.store,f.path,true);assert.equal(again.completed,false);assert.equal(again.messages.find(m=>m.id==='second')?.reply??null,null);assert.deepEqual(await f.calls(),calls);
+});
+
+test('ACP allows recorded assistant text during session lookup without opening a prompt',async t=>{
+ const f=await fixture(t,'agy'),directory=join(f.root,'readback');
+ await mkdir(directory);
+ const source=await readFile(f.binary,'utf8');
+ const installed=source.replace("if(m.method==='session/new')result=", `if(m.method==='session/load'){
+  emit({method:'session/update',params:{sessionId:m.params.sessionId,update:{
+   sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Retained original text'}
+  }}});
+  emit({id:m.id,result:{sessionId:m.params.sessionId}});return;
+ }
+ if(m.method==='session/new')result=`);
+ assert.notEqual(installed,source);
+ await writeFile(f.binary,installed);
+ const rpc=new LiveProcess(directory,f.binary,['acp'],f.root,process.env,undefined,undefined,'acp');
+ try{
+   assert.deepEqual(await rpc.request('session/load',{sessionId:'saved-session',cwd:f.root,mcpServers:[]}),
+     {sessionId:'saved-session'});
+   assert.equal(rpc.events[0]?.params.update.content.text,'Retained original text');
+ }finally{await rpc.close();}
+ await checkCapture(directory);
+ const sent=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
+ assert.deepEqual(sent.map(row=>row.method),['session/load']);
+ assert.deepEqual(await f.calls(),[]);
 });
 
 for(const tool of ['gemini','opencode'] as const)test(tool+' rejects a model changed by the effort response before any input',async t=>{

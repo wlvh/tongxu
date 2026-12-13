@@ -9,7 +9,8 @@ import type { MergeProfile } from '../../src/merge-provider.js';
 
 /** Real child process + HTTP requests to an explicit local fake provider.
  * No supplier, GitHub mutation, credential or real merge. */
-export async function publisherFixture(t:test.TestContext,b:ManagedMergeBinding,initialMode='normal',actualFixtureMerge?:()=>Promise<string>,credentialKind?:MergeProfile['credentialKind'],actorId=33,prAuthorId=44){
+export type FixtureMerge=()=>Promise<string|{commit:string;base:string;tree:string}>;
+export async function publisherFixture(t:test.TestContext,b:ManagedMergeBinding,initialMode='normal',actualFixtureMerge?:FixtureMerge,credentialKind?:MergeProfile['credentialKind'],actorId=33,prAuthorId=44){
   const root=await mkdtemp(join(await realpath(tmpdir()),'tongxu-merge-http-fixture-'));t.after(()=>rm(root,{recursive:true,force:true}));
   const requests:Array<{method:string;path:string;body:string;headers:Record<string,unknown>}>=[];
   const overrides=new Map<string,{value:unknown;status:number;nextPage:boolean}>();
@@ -26,7 +27,7 @@ export async function publisherFixture(t:test.TestContext,b:ManagedMergeBinding,
       if(mode==='refused'){status=409;value={message:'explicit fixture head precondition refusal',merged:false};}
       else{
         const payload=JSON.parse(body);if(payload.sha!==b.H||payload.merge_method!=='merge'||JSON.stringify(payload)!==JSON.stringify(JSON.parse(JSON.stringify(payload)))){status=409;value={message:'fixture invalid request'};}
-        else{if(actualFixtureMerge)M=await actualFixtureMerge();merged=true;merges++;if(mode==='base-race')actualBase=later;if(mode==='tree-race')actualTree=later;if(mode==='wrong-target')target='other';value={merged:true,sha:M};if(mode==='lost-after-merge'){res.destroy();return;}}
+        else{const actual=await actualFixtureMerge?.();if(typeof actual==='string')M=actual;else if(actual){M=actual.commit;actualBase=actual.base;actualTree=actual.tree;}merged=true;merges++;if(mode==='base-race')actualBase=later;if(mode==='tree-race')actualTree=later;if(mode==='wrong-target')target='other';value={merged:true,sha:M};if(mode==='lost-after-merge'){res.destroy();return;}}
       }
     }else if(req.method==='POST'&&path==='/graphql'){
       const query=JSON.parse(body),[owner,name]=b.repository.split('/');

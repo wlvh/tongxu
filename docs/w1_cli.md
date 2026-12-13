@@ -35,9 +35,9 @@ npm test
 
 ## 覆盖与观察限制
 
-PR metadata、普通评论、reviews、行内评论、commits、files 分开采集；显式 `--issue` 的正文和评论也分别登记。不递归抓所有引用。每集合有页数、记录 ID、下一页、终止条件和错误；403/404 不表示从未存在。短页/空页、PR 计数、Git 文件/commit 清单联合核对；重叠、数量不符、错误、平台上限都保留缺口。commits 250、files 3000 的 API 上限不能变成完整材料声明。
+PR metadata、普通评论、reviews、行内评论、commits、files 分开采集；显式 `--issue` 的正文和评论也分别登记。不递归抓所有引用。每集合有页数、记录 ID、下一页、终止条件和错误。403/404 留访问缺口。按分页、PR 计数和 Git 文件及提交清单核对覆盖。PR 提交列表确实止于 250 条时，用固定 B/H 的分页 Compare 补齐提交清单，逐页核基线、合并基点、总数和分页，完整 SHA 集合须与 Git 一致。原 PR 页和 `pull_commits` 的上限记录随成功补齐保留。文件达 3000 上限、真实分页错误和无法补齐的提交仍留缺口。
 
-Git 使用完整 SHA、128 层有界 fetch 和仓库外 bare 缓存，以固定 merge-base..H 生成 patch。禁外部 diff/textconv/hooks、不 checkout、不运行候选代码。浅历史无法求 merge-base、对象/网络不可达或 API/Git 比较不一致时保持 partial，不替换成最新 SHA。没有实现业务验证或合并安全判断。
+Git 按完整 SHA 把 B/H 和所需历史读到仓库外的 bare 缓存，以固定 merge-base..H 生成 patch。禁外部 diff/textconv/hooks、不 checkout、不运行候选代码。历史浅、对象或网络不可达、API/Git 比较不一致时留下缺口。没有实现业务验证或合并安全判断。
 
 GitHub 多接口不是事务。采集开始/结束重读 PR 与指定 Issue 的候选、正文、updated_at 和计数，发现变化留缺口；没有发现也只代表该观察窗，不证明没有同时发生的编辑。最多对可重试 HTTP 错误追加 2 次请求；超过 2 秒的 Retry-After 留恢复点，单请求有超时。单响应和 Git 输出有大小上限，达到限制报告不可得。
 
@@ -73,7 +73,7 @@ node dist/src/cli.js collect --repo wlvh/tongxu --pr 12 --output /absolute/priva
 
 这是前台请求/响应信箱，不自动执行工具、运行后台队列或派发会话。调用者需同时服务该目录：读取 `request.json` 的 `{id,method:"GET",endpoint}`，用已有只读连接器访问 `https://api.github.com/<endpoint>`；将 `{id,status,body}` 写入私有临时文件，原子改名为 `response.json`。body 必须是连接器真实返回的 JSON 文本，不能自行拼成成功响应。失败应交回实际错误状态，或让 30 秒超时成为缺口。不从响应接受任意 host 或下一步命令。
 
-relay 保存 `connector-json-no-http-headers` 出处，明确它不是 HTTP 原始字节，headers 不可得；分页用明确页码到短页/空页并核计数。一次一个前台客户端；客户端中断后，恢复包可选择**新的**空 relay 目录，避免消费旧响应。完整实时接口 smoke 与离线回放分别报告；只回放不能声称 CLI 已访问真实接口。
+relay 保存 `connector-json-no-http-headers` 出处。无响应头时按明确页码遍历，普通列表到短页或空页，固定提交 Compare 按已核总数确定各页记录数和结束页。一次一个前台客户端；客户端中断后，恢复包可选择**新的**空 relay 目录，避免消费旧响应。完整实时接口 smoke 与离线回放分别报告；只回放不能声称 CLI 已访问真实接口。
 
 ## 实现与验证入口
 

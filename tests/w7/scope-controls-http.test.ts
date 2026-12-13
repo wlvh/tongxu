@@ -1,3 +1,4 @@
+import {controlFixtureObservationMs} from './native-control-fixture.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile,writeFile} from 'node:fs/promises';
@@ -13,7 +14,7 @@ import {observeTask,SecretaryTools} from '../../src/secretary-tools.js';
 const raw=(x:unknown)=>Buffer.from(canonical(x));
 async function setup(t:test.TestContext){const f=await controlFixture(t),catalog={...f.catalog,schemaVersion:2,scopeControls:['investment','implementation','merge'].map(control=>({id:control,title:control,source:'task',scopeSha256:hash(canonical(f.definition.context.scope)),control}))};const start=async()=>{await writeFile(f.catalogPath,canonical(catalog));const plan={...f.plan,controls:{path:f.catalogPath,sha256:hash(await readFile(f.catalogPath))}};await writeFile(f.planPath,canonical(plan));const app=await startWorkbench(f.planPath);t.after(()=>app.close());const u=new URL(app.url),headers={Authorization:'Bearer '+u.hash.slice(1),'Content-Type':'application/json',Origin:u.origin};return {app,state:async()=>(await (await fetch(u.origin+'/api/state',{headers})).json()) as any,post:(path:string,body:unknown)=>fetch(u.origin+path,{method:'POST',headers,body:JSON.stringify(body)})};};return {...f,catalog,start};}
 const candidate=(f:Awaited<ReturnType<typeof setup>>)=>{const c=f.q.tasks().current(f.task).manifest.candidate;return {repository:c.repository,pr:null,H:c.H,B:c.B,target:c.targetRef,kind:'development-task' as const,taskId:f.task,sourceSha256:c.sourceSha256};};
-async function waitFor(state:()=>Promise<any>,condition:(s:any)=>boolean){const end=Date.now()+6000;let s;do{s=await state();if(condition(s))return s;await new Promise(r=>setTimeout(r,20));}while(Date.now()<end);throw new Error('expected_control_state_not_observed:'+JSON.stringify(s.taskControls));}
+async function waitFor(state:()=>Promise<any>,condition:(s:any)=>boolean){const end=Date.now()+controlFixtureObservationMs;let s;do{s=await state();if(condition(s))return s;await new Promise(r=>setTimeout(r,20));}while(Date.now()<end);throw new Error('expected_control_state_not_observed:'+JSON.stringify(s.taskControls));}
 
 test('one actual HTTP scope stop blocks new contact, secretary sees it, and resume completes the original request',async t=>{
   const f=await setup(t),web=await f.start(),first=await web.state();assert.equal(first.mode,'bounded_task_controls');assert.equal(first.scopeControls.length,3);assert.ok(!JSON.stringify(first.scopeControls).includes(f.root));

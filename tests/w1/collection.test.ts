@@ -6,7 +6,8 @@ import { join, dirname } from 'node:path';
 import { Snapshot, hash } from '../../src/snapshot.js';
 import { collect } from '../../src/collector.js';
 import { renderSummary } from '../../src/handoff.js';
-import type { GitReader, Response, Transport } from '../../src/contract.js';
+import { loadBundle } from '../../src/verification.js';
+import type { GitReader, Manifest, Response, Transport } from '../../src/contract.js';
 
 const H = 'a'.repeat(40), B = 'b'.repeat(40), M = 'c'.repeat(40);
 const repository = 'example/project';
@@ -144,6 +145,21 @@ test('long Retry-After leaves a recovery point without repeated calls', async t 
   assert.equal(f.calls.filter(p => p.includes('/reviews?')).length, 1);
 });
 
+for (const [label, linkId, result] of [['matching', 71, 0], ['different', 72, 2]] as const) test(`numeric repository pagination with a ${label} ID`, async t => {
+  const snapshot = await setup(t), fixture = new Fixture();
+  fixture.override = endpoint => {
+    if (endpoint.endsWith('/pulls/12')) return reply({ ...fixture.pr, base: { ...fixture.pr.base, repo: { full_name: repository, id: 71 } } });
+    if (endpoint.endsWith('/issues/12/comments?per_page=100&page=1')) return reply(fixture.rows.slice(0, 100), 200, {
+      link: `<https://api.github.com/repositories/${linkId}/issues/12/comments?per_page=100&page=2>; rel="next"`
+    });
+  };
+  assert.equal(await collect(snapshot, fixture, git), result);
+  const coverage = snapshot.manifest.rounds[0]!.coverage.pr_comments!;
+  assert.deepEqual(coverage.errors, result === 0 ? [] : ['invalid_next_page_link']);
+  assert.equal(coverage.records, result === 0 ? 101 : 100);
+  assert.ok(fixture.calls.every(endpoint => endpoint.startsWith('repos/example/project/')));
+});
+
 for (const failure of ['overlap', 'count', 'next-host', 'json', 'cap']) test(`${failure} pagination evidence cannot claim complete`, async t => {
   const s = await setup(t); const f = new Fixture();
   if (failure === 'count') f.pr.comments = 102;
@@ -161,6 +177,145 @@ for (const failure of ['overlap', 'count', 'next-host', 'json', 'cap']) test(`${
   assert.equal(await collect(s, f, git), 2);
   assert.ok(s.manifest.rounds[0]!.gaps.length);
   assert.ok(f.calls.every(p => p.startsWith('repos/example/project/')));
+});
+
+function cappedPull(total = 253, relay = false) {
+  const fixture = new Fixture(), base = relay ? 'd'.repeat(40) : B;
+  const commits = Array.from({ length: total }, (_, i) => ({
+    sha: i + 1 === total ? H : (i + 1).toString(16).padStart(40, '0'), commit: { message: `change ${i + 1}` }
+  }));
+  // The PR view can keep a different subset and ordering of the same commits.
+  const pull = commits.slice(-250).reverse(), comparison = `repos/${repository}/compare/${base}...${H}`;
+  const lastPage = Math.ceil(total / 100), mergeBase = relay ? M : B;
+  const link = (endpoint: string, page: number, relation: string) => `<https://api.github.com/${endpoint}?per_page=100&page=${page}>; rel="${relation}"`;
+  const pageBody = (page: number) => ({ url: `https://api.github.com/${comparison}`, base_commit: { sha: base }, merge_base_commit: { sha: mergeBase },
+    status: relay ? 'diverged' : 'ahead', ahead_by: total, behind_by: relay ? 1 : 0, total_commits: total,
+    commits: commits.slice((page - 1) * 100, page * 100) });
+  fixture.pr.commits = total;
+  fixture.override = endpoint => {
+    const requested = new URL(`https://api.github.com/${endpoint}`), page = Number(requested.searchParams.get('page'));
+    if (endpoint.endsWith('/pulls/12')) return reply({ ...fixture.pr, base: { ...fixture.pr.base, repo: { full_name: repository, id: 71 } } });
+    if (endpoint.includes('/git/ref/heads/')) return reply({ ref: 'refs/heads/' + fixture.pr.base.ref, object: { type: 'commit', sha: base } });
+    if (endpoint.includes('/pulls/12/commits?')) return reply(pull.slice((page - 1) * 100, page * 100));
+    if (requested.pathname === `/${comparison}`) {
+      if (relay) return { ...reply(pageBody(page)), provenance: 'connector-json-no-http-headers' };
+      const numeric = `repositories/71/compare/${base}...${H}`;
+      const links = page < lastPage ? { link: [link(numeric, page + 1, 'next'), link(numeric, lastPage, 'last')].join(', ') }
+        : { link: link(numeric, lastPage - 1, 'prev') };
+      return reply(pageBody(page), 200, links);
+    }
+    return undefined;
+  };
+  const reader: GitReader = async candidate => {
+    assert.equal(candidate.H, H); assert.equal(candidate.B, base);
+    return { mergeBase, files: ['README.txt'], commits: commits.map(c => c.sha).reverse(), patch: Buffer.from('fixed patch') };
+  };
+  return { fixture, comparison, reader, commits, pageBody, base };
+}
+
+for (const [total, relay] of [[250, false], [253, false], [300, true]] as const) test(`a capped PR completes with ${total} exact Git and Compare commits${relay ? ' without Link headers' : ''}`, async t => {
+  const s = await setup(t), { fixture, reader, comparison, commits, base } = cappedPull(total, relay);
+  assert.equal(await collect(s, fixture, reader), 0);
+  const r = s.manifest.rounds[0]!;
+  assert.deepEqual(r.gaps, []); assert.equal(r.current, true);
+  assert.equal(s.manifest.candidate?.B, base);
+  assert.deepEqual(r.coverage.commits?.ids, commits.map(c => c.sha));
+  assert.equal(r.coverage.commits?.state, 'complete'); assert.equal(r.coverage.commits?.termination, 'comparison_total');
+  assert.deepEqual(r.coverage.pull_commits?.errors, [total === 250 ? 'platform_cap_reached' : 'count_mismatch']);
+  assert.equal(r.coverage.pull_commits?.records, 250);
+  const commitSources = r.sources.filter(x => x.id.startsWith('commits:'));
+  assert.equal(new Set(commitSources.map(x => x.id)).size, total);
+  assert.equal(commitSources.length, total);
+  const pages = s.manifest.artifacts.filter(a => a.kind === 'compare_commits');
+  assert.deepEqual(pages.map(a => a.endpoint), [1, 2, 3].map(page => `${comparison}?per_page=100&page=${page}`));
+  assert.equal(s.manifest.artifacts.filter(a => a.kind === 'commits').length, 3);
+  for (const a of pages) assert.equal(hash(await readFile(join(s.directory, a.path))), a.sha256);
+  await s.close();
+  assert.deepEqual((await loadBundle(s.directory)).sourceGaps, []);
+});
+
+for (const [problem, reason] of [
+  ['short-page', 'compare_commit_page_count_mismatch'], ['different-commit', 'git_api_commits_differ'],
+  ['wrong-base', 'compare_commit_metadata_mismatch'], ['wrong-merge-base', 'compare_commit_metadata_mismatch'],
+  ['different-total', 'compare_commit_metadata_mismatch'], ['duplicate', 'pagination_overlap'],
+  ['wrong-link', 'invalid_next_page_link'], ['next-after-end', 'compare_commit_pagination_mismatch']
+] as const) test(`capped PR retains a gap for ${problem} comparison evidence`, async t => {
+  const s = await setup(t), { fixture, reader, comparison, pageBody } = cappedPull();
+  const original = fixture.override!;
+  fixture.override = (endpoint, f) => {
+    if (!endpoint.startsWith(comparison) || !endpoint.endsWith('page=3')) return original(endpoint, f);
+    const data = pageBody(3);
+    if (problem === 'short-page') data.commits.shift();
+    if (problem === 'different-commit') data.commits[0] = { ...data.commits[0]!, sha: 'e'.repeat(40) };
+    if (problem === 'wrong-base') data.base_commit.sha = 'e'.repeat(40);
+    if (problem === 'wrong-merge-base') data.merge_base_commit.sha = 'e'.repeat(40);
+    if (problem === 'different-total') data.total_commits--;
+    if (problem === 'duplicate') data.commits[0] = pageBody(1).commits[0]!;
+    if (problem === 'wrong-link') return reply(data, 200, { link: `<https://api.github.com/repositories/72/compare/${B}...${H}?per_page=100&page=2>; rel="prev"` });
+    if (problem === 'next-after-end') return reply(data, 200, { link: `<https://api.github.com/${comparison}?per_page=100&page=4>; rel="next"` });
+    return reply(data);
+  };
+  assert.equal(await collect(s, fixture, reader), 2);
+  const r = s.manifest.rounds[0]!;
+  assert.ok(r.gaps.includes('commits_incomplete'));
+  assert.equal(r.coverage.commits?.state, 'partial');
+  assert.equal(r.coverage.commits?.records, 250);
+  if (problem === 'different-commit') {
+    assert.ok(r.gaps.includes(reason)); assert.equal(s.manifest.gitComplete, false);
+  } else assert.deepEqual(r.coverage.compare_commits?.errors, [reason]);
+});
+
+for (const failure of ['PR page error', 'missing objects', 'PR commit outside Git'] as const) test(`capped PR cannot recover from ${failure}`, async t => {
+  const s = await setup(t), { fixture, reader } = cappedPull();
+  const original = fixture.override!;
+  fixture.override = (endpoint, f) => {
+    if (failure !== 'missing objects' && endpoint.includes('/pulls/12/commits?') && endpoint.endsWith('page=2')) {
+      if (failure === 'PR page error') return reply({}, 403);
+      const rows = JSON.parse(original(endpoint, f)!.body);
+      rows[0].sha = 'f'.repeat(40);
+      return reply(rows);
+    }
+    return original(endpoint, f);
+  };
+  assert.equal(await collect(s, fixture, failure === 'missing objects' ? async () => { throw new Error('missing objects'); } : reader), 2);
+  const r = s.manifest.rounds[0]!;
+  assert.ok(r.gaps.includes('commits_incomplete'));
+  assert.ok(!fixture.calls.some(endpoint => endpoint.includes('/compare/')));
+  if (failure === 'PR page error') assert.deepEqual(r.coverage.commits?.errors, ['http_403']);
+  else assert.ok(r.gaps.includes(failure === 'missing objects' ? 'git_incomplete' : 'git_api_commits_differ'));
+});
+
+test('finishing the capped commit comparison still requires current target and PR', async t => {
+  const s = await setup(t), { fixture, reader } = cappedPull();
+  const original = fixture.override!; let reads = 0;
+  fixture.override = (endpoint, f) => {
+    if (endpoint.includes('/git/ref/heads/') && ++reads === 2)
+      return reply({ ref: 'refs/heads/' + f.pr.base.ref, object: { type: 'commit', sha: 'd'.repeat(40) } });
+    return original(endpoint, f);
+  };
+  assert.equal(await collect(s, fixture, reader), 2);
+  const r = s.manifest.rounds[0]!;
+  assert.equal(r.coverage.commits?.state, 'complete'); assert.equal(r.current, false);
+  assert.deepEqual(r.gaps, ['candidate_changed_create_new_output']);
+});
+
+test('resuming an incomplete Compare starts fresh on the same fixed candidate and retains the failed round', async t => {
+  const s = await setup(t), { fixture, reader, comparison } = cappedPull();
+  const original = fixture.override!;
+  fixture.override = (endpoint, f) => endpoint.startsWith(comparison) && endpoint.endsWith('page=2') ? reply({}, 403) : original(endpoint, f);
+  assert.equal(await collect(s, fixture, reader), 2);
+  const saved = JSON.parse(await readFile(join(s.directory, 'manifest.json'), 'utf8')) as Manifest;
+  const prior = saved.rounds[0]!;
+  assert.deepEqual(prior.coverage.compare_commits?.errors, ['http_403']);
+  const artifacts = saved.artifacts;
+  await s.close();
+  const resumed = await Snapshot.resume(s.directory); t.after(() => resumed.close());
+  fixture.override = original;
+  assert.equal(await collect(resumed, fixture, reader), 0);
+  assert.deepEqual(resumed.manifest.rounds[0], prior);
+  assert.equal(resumed.manifest.rounds[1]?.coverage.commits?.records, 253);
+  assert.deepEqual(resumed.manifest.artifacts.slice(0, artifacts.length), artifacts);
+  for (const a of artifacts) assert.equal(hash(await readFile(join(s.directory, a.path))), a.sha256);
 });
 
 test('source-bound roles and actions remain reports; private text never enters summary', async t => {
@@ -181,6 +336,12 @@ test('missing fixed objects and Git/API differences are separate gaps', async t 
   assert.ok(s.manifest.rounds[0]!.gaps.includes('git_incomplete'));
   assert.equal(await collect(s, f, async () => ({ mergeBase: M, patch: Buffer.from('x'), files: ['different'], commits: [H] })), 2);
   assert.ok(s.manifest.rounds[1]!.gaps.includes('git_api_files_differ'));
+  const previous = s.manifest.artifacts.find(a => a.kind === 'git_inventory')!;
+  const original = await readFile(join(s.directory, previous.path));
+  assert.equal(await collect(s, f, git), 0);
+  assert.deepEqual(await readFile(join(s.directory, previous.path)), original);
+  assert.equal(s.manifest.rounds[1]!.coverage.git!.state, 'partial');
+  assert.equal(s.manifest.rounds[2]!.coverage.git!.state, 'complete');
 });
 
 test('new outputs refuse overwrite, repository paths and symlink parents', async t => {

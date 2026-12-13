@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import { mkdtemp, writeFile, readFile, rm, mkdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -7,13 +8,63 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { hash } from '../../src/snapshot.js';
 import { prepareRepairFixture, runRepair, revokeRepair, type RepairConfig } from '../../src/repair.js';
-import { git, tree, treeHash, acquireWorkspace, releaseWorkspace, RepairTools, testClamp, safeEnv } from '../../src/repair-workspace.js';
-import { fixture } from './repair-fixture.js';
+import { git, tree, treeHash, acquireWorkspace, releaseWorkspace, RepairTools, testClamp, safeEnv, exists } from '../../src/repair-workspace.js';
+import { fixture, revokeInOtherProcess } from './repair-fixture.js';
+import {LiveProcess} from '../../src/live-process.js';
 import { checkConfig, disabledFeatures } from '../../src/live-codex.js';
 import {withAIPreferences,type AIPreferenceSnapshot} from '../../src/ai-settings.js';
 
 const exec = promisify(execFile);
 const modelInputs = (text: string) => text.split('\n').filter(x => x.includes('"kind":"model-input"')).length;
+
+for(const phase of ['legacy native transport','Claude last refresh'] as const)test('local revocation at '+phase+' prevents input',async t=>{
+  const f=await fixture(t,'',false),native=join(f.operation,'attempt-1','fact-and-repair'),
+    impact=join(f.operation,'attempt-1','impact-1'),intentPath=join(native,'turn-1-intent.json');
+  t.after(async()=>{
+    if(('passed' in t&&t.passed===true))await rm(f.root,{recursive:true,force:true});
+    else t.diagnostic('Local repair originals preserved: '+f.root);
+  });
+  const leasePath=join(f.workspace,'.git','tongxu-writer.json'),marker=join(f.operation,'revoked.json');
+  let lease:Buffer|undefined,intent:Buffer|undefined,wireBeforeRevoke:Buffer|undefined;
+  const revoke=()=>{
+    lease=readFileSync(leasePath);
+    intent=readFileSync(intentPath);
+    wireBeforeRevoke=readFileSync(join(native,'stdin.ndjson'));
+    revokeInOtherProcess(f.operation);
+  };
+  const nativeCase=phase==='legacy native transport';
+  if(nativeCase){
+    const request=LiveProcess.prototype.request;
+    t.mock.method(LiveProcess.prototype,'request',function(this:LiveProcess,...args:Parameters<LiveProcess['request']>){
+      if(this.directory===native&&args[0]==='turn/start')revoke();
+      return request.apply(this,args);
+    });
+  }
+  const before=await readFile(join(f.workspace,'clamp.mjs'));
+  const failure=await runRepair(f.plan,f.operation,false,effect=>effect?.(),async()=>{
+    if(!nativeCase&&await exists(join(impact,'auth-route.json')))revoke();
+  }).then(()=>null,(error:unknown)=>error);
+  assert.ok(lease&&intent&&wireBeforeRevoke,'reached the selected transport boundary');
+  assert.ok(await exists(marker));
+  const trace=await readFile(f.trace,'utf8'),wire=await readFile(join(native,'stdin.ndjson'));
+  const impactLaunched=await exists(join(impact,'launch.json')),impactInput=await exists(join(impact,'stdin.ndjson'));
+  t.diagnostic(`${phase}: ${modelInputs(trace)} fixture inputs, impact launched=${impactLaunched}, impact stdin=${impactInput}`);
+  assert.equal(modelInputs(trace),nativeCase?0:1);
+  assert.equal(impactLaunched,false);
+  assert.equal(impactInput,false);
+  assert.match(String(failure),/repair_revoked$/);
+  assert.deepEqual(wire,wireBeforeRevoke);
+  assert.equal(JSON.parse(intent.toString()).status,'send_registered');
+  assert.deepEqual(await readFile(intentPath),intent);
+  assert.deepEqual(await readFile(leasePath),lease);
+  assert.deepEqual(await readFile(join(f.workspace,'clamp.mjs')),before);
+  assert.equal(await git(f.workspace,['rev-parse','HEAD']),f.candidate.H);
+  assert.equal(await exists(join(f.operation,'terminal-record.json')),false);
+  await assert.rejects(runRepair(f.plan,f.operation),/repair_revoked/);
+  assert.equal(await readFile(f.trace,'utf8'),trace);
+  assert.deepEqual(await readFile(intentPath),intent);
+  assert.deepEqual(await readFile(leasePath),lease);
+});
 
 test('repair consumers apply the frozen model to fact tools and fresh review, and ignore later settings on completed replay',async t=>{
   const f=await fixture(t),plan=JSON.parse(await readFile(f.plan,'utf8'));

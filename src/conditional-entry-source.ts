@@ -33,7 +33,7 @@ export async function collectConditionalCandidate(plan:ConditionalEntryPlan,inpu
   }
  }
  const directory=join(root,'source-read-'+randomUUID());await privateDirectory(directory,true);
- const http=new PublicationHttp(directory,s.ghExecutable,s.ghSha256,c.repository,c.pr,c.H,c.targetRef,true,s.executionKind!=='fixture',{issues:s.issues,collection:true});
+ const http=new PublicationHttp(directory,s.ghExecutable,s.ghSha256,c.repository,c.pr,c.H,c.targetRef,true,s.executionKind!=='fixture',{issues:s.issues,collection:true,base:c.B});
  const repository=(v:any)=>v?.id===s.repositoryId&&typeof v.full_name==='string'&&v.full_name.toLowerCase()===c.repository.toLowerCase();
  const exactPull=(v:any)=>v?.number===c.pr&&v.state==='open'&&v.merged===false&&repository(v.head?.repo)&&repository(v.base?.repo)&&v.head.sha===c.H&&validBranchRef(v.head.ref)&&v.head.ref!==c.targetRef&&v.base.sha===c.B&&v.base.ref===c.targetRef&&v.html_url===`https://github.com/${c.repository}/pull/${c.pr}`;
  const exactTarget=(v:any)=>v?.ref===`refs/heads/${c.targetRef}`&&v.object?.type==='commit'&&v.object.sha===c.B;

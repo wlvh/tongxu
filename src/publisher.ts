@@ -106,6 +106,7 @@ async function stageWork(q: QueueStore, http: PublicationHttp, p: Plan, d: Row, 
   }
   if (stage.intent && (!retrySource || !stage.response?.rejected || stage.lastState === 'verified')) { q.publicationEvent(p.operation, 'problem', name, { reason: stage.response?.rejected ? 'remote_rejected' : 'remote_result_unknown' }); return false; }
   if (!allowWrite) return false;
+  q.assertNewPublicationCurrent(p.operation);
   const observed = await current(http, p, d);
   await governance?.beforeWrite();
   const payload = name === 'comment' ? { body: d.commentBody } : statusPayload(d, comment);
@@ -113,7 +114,7 @@ async function stageWork(q: QueueStore, http: PublicationHttp, p: Plan, d: Row, 
   let reply;
   try {
     reply = await http.request('POST', endpoint, payload, {
-      ...(p.governance?{dispatch:(directory:string,effect:()=>void)=>{q.publicationDispatchPrepared(p.operation,name,{directory,endpoint,requestSha256:hash(canonical(payload)),controllerPid:process.pid,remotePreflight:observed},{request:Buffer.from(JSON.stringify(payload)),preflight:Buffer.from(JSON.stringify(observed))},stage.intent?retrySource:undefined);q.publicationEffect(p.operation,name,directory,governance!.observations,effect);}}:{}),
+      ...(p.governance?{dispatch:(directory:string,effect:()=>void)=>{q.publicationDispatchPrepared(p.operation,name,{directory,endpoint,requestSha256:hash(canonical(payload)),controllerPid:process.pid,remotePreflight:observed},{request:Buffer.from(JSON.stringify(payload)),preflight:Buffer.from(JSON.stringify(observed))},stage.intent?retrySource:undefined);q.publicationEffect(p.operation,name,directory,governance!.observations,effect);}}:{dispatch:(_directory:string,effect:()=>void)=>q.publicationLegacyEffect(p.operation,effect)}),
       intent: directory => q.publicationEvent(p.operation, 'intent', name, { directory, requestSha256: hash(canonical(payload)), controllerPid: process.pid, remotePreflight: observed }, { request: Buffer.from(JSON.stringify(payload)), preflight: Buffer.from(JSON.stringify(observed)) }, stage.intent ? retrySource : undefined),
       started: (pid,identity) => q.publicationEvent(p.operation, 'started', name, { pid,identity })
     });
