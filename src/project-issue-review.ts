@@ -247,6 +247,19 @@ function requestedPaths(...reviews:Array<{coverageGaps:string[]}>){
   if(paths.length>16||!paths.every(safeRelativePath))throw new Error('project_integration_review_source_request_invalid');
   return paths;
 }
+// Pages requested for navigation are already accounted for by the page
+// reader. A source requested together with a substantive gap is evidence
+// both reviewers need, even when only one of them read the original page.
+async function exchangeMaterial(directory:string,request:ReviewRequest,history:ReviewHistory,persist:boolean){
+  const paged=!!request.material.integration?.reviewPages;
+  if(!request.integrationObjects||paged&&!request.exchangeHistory)return request.material;
+  const reports=[...history.correctness,...history.minimality];
+  const requests=paged?reports.filter(r=>r.coverageGaps.some(gap=>
+    !isReviewPageRequest(gap.replace(/^withdraw:/,'')))).map(r=>({
+      coverageGaps:r.coverageGaps.filter(gap=>/^source:[^:]+$/.test(gap))
+    })):reports;
+  return exchangeSources(directory,request,requestedPaths(...requests),persist);
+}
 async function exchangeSources(directory:string,request:ReviewRequest,paths:string[],persist:boolean){
   if(!request.integrationObjects||!paths.length)return request.material;
   const additionalSources=await Promise.all(paths.map(path=>readFormalSource(request.integrationObjects!,request.material.head,path)));
@@ -521,7 +534,7 @@ async function readReviewAttempt(directory:string,material:ReviewMaterial,bindAp
         return keep(minimalityReports,parse(kimi.turns[b++]!.final,material));
       },version,verifyLegacyCoverage);
     }
-    const reviewed=request.integrationObjects&&!pages?await exchangeSources(directory,request,requestedPaths(originalCorrectness,originalMinimality),false):material;
+    const reviewed=await exchangeMaterial(directory,request,history,false);
     if(a+1!==inputs.length||b+1!==kimi.turns.length||
       inputs[a].input!==reviewWireInput(request,'correctness',exchangeEnvelope(request,'correctness',history,reviewed))||
       kimi.turns[b]!.input!==reviewWireInput(request,'minimality',exchangeEnvelope(request,'minimality',history,reviewed)))
@@ -1484,7 +1497,7 @@ export async function readStoppedCompositionReview(directory:string,expected:Pic
     // checked if the host already prepared that next input.
     if(!pages&&count.correctness===sent.length&&inputList.length===sent.length)
       throw new ReviewPrefixEnd('correctness','');
-    const reviewed=integrationObjects&&!pages?await exchangeSources(root,request,requestedPaths(a,b),false):material;
+    const reviewed=await exchangeMaterial(root,request,history,false);
     next('correctness','exchange',exchangeEnvelope(request,'correctness',history,reviewed),reviewed);
     next('impact','exchange',exchangeEnvelope(request,'minimality',history,reviewed),reviewed);
     throw changed(); // The full exchange belongs to the complete reader.
@@ -1811,7 +1824,7 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
         history.minimality.push(report);return report;
       });
     }
-    const reviewed=integrationObjects&&!pages?await exchangeSources(directory,request,requestedPaths(a,b),true):material;
+    const reviewed=await exchangeMaterial(directory,request,history,true);
     validateFormalReview(await gpt.turn(exchangeEnvelope(request,'correctness',history,reviewed),candidate,formalReviewSchema),reviewed.head,hash(canonical(reviewed)));
     parse((await promptPeer(exchangeEnvelope(request,'minimality',history,reviewed))).final,reviewed);
   }catch(error){

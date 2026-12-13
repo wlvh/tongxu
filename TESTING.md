@@ -31,6 +31,11 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 ### 共同成果、登记验证和正式审核
 
+- 新的组合审核保留初审和每一轮补读报告。复核 `tests/merge/formal-admission.test.ts` 中的 `composition exchange retains`，检查另一席的原输入、重开后回读和接收调用次数。P1 或关键缺证没有解决时，接收调用应为零。单纯的补读请求由材料读取器处理。若补充了受审提交的源码，两席都要对同一缺证给出核实说明并引用同一份实际补入的原件摘要。保留旧输入，回读时仍须核实未解决的缺证。
+- 查看共同成果时，先核本地原件和成员，再说明能否确认它仍适用于当前项目。GitHub 来源暂时不可用、主干或 Issue 有变化、原件无法核实和没有登记分别处理。前两种可以查看已核实的历史结果，不能因此取得当前交付或执行许可。用 `normal shared verification resumes` 检查两个入口和缺件反例。
+- 原生实施的登记测试、同会话修正与超时核清见 `tests/project-repair/native-registered.test.ts`。核清保留已完成测试和修改，错误的许可摘要、不同的 API 地址、仍活跃的测试客户端或篡改回执均须被拒绝。协议样例不动用真实账号，登记测试使用真实 Docker。
+- 正式双席审核的 `active formal review source gap` 用真实队列和受控时钟重放 32.287 秒来源空档。已经派发的审查可以保留原会话读完固定材料。任何新命令许可、模型输入、修复或接收仍按实时条件检查。观察到候选变动、停止或撤权时保留旧报告，阻止新动作。
+
 - `normal shared verification resumes` 同时验证同一收件保留旧失败和已通过记录时的两处展示。通过记录仍须与当前成员、测试和受测树一致，按指定提交仍能独立检查另一次失败。
 - `normal dual formal review fix keeps` 分别模拟已结束的 Docker 环境探测、测试客户端编号被占用。修复者的补充收件和复审详情仍读出覆盖提交。实际执行和原件损坏的对照仍须拒绝。
 - `first use expired failure same-work zero-round restart` 验证首次测试失败后保留原失败并继续原工作。`tests/project-repair/native-registered.test.ts` 还覆盖原生工具首次失败直接结清、结清凭据被改动和同会话修正后仍失败三种情形。

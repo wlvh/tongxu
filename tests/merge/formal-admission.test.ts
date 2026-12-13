@@ -1969,9 +1969,9 @@ test('an explicit Google refusal closes its original composition and settles the
 
 // Use the real composition, both wire captures and the receiver admission
 // check. Only the reviewers and the receiving program are protocol fixtures.
-for(const mode of ['p1','paged-p1','gap','paged-gap','paged-early-gap','supplied-source','bad-source'] as const)
+for(const mode of ['p1','paged-p1','gap','paged-gap','paged-early-gap','supplied-source','paged-supplied-source','bad-source'] as const)
 test('composition exchange retains the first concern through reception '+mode,realCompositionDocker,async t=>{
-  const paged=mode.startsWith('paged-'),blocker=mode.endsWith('p1'),resolved=mode==='supplied-source';
+  const paged=mode.startsWith('paged-'),blocker=mode.endsWith('p1'),resolved=mode.endsWith('supplied-source');
   const source=resolved||mode==='bad-source',gap='Missing the catalog test for the delivered reference';
   const x=await ownCompositionReviewFixture(t,false,'normal',undefined,paged,true);
   if(!blocker){
