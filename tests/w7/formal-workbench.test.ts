@@ -3591,7 +3591,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed','cold-verification','cold-verification-changed','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed','cold-verification','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
@@ -3614,7 +3614,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const primaryPermission=mode==='primary-permission'||mode==='page-refused';
  const deniedPage=mode==='page-refused'||mode==='page-active';
  const coldPage=!!mode?.startsWith('cold-'),beforePage=coldPage||mode==='gap-before-page';
- const interruptedFact=mode==='cold-verification'||mode==='cold-verification-changed';
+ const interruptedFact=!!mode?.startsWith('cold-verification');
  const closedExchange=interruptedFact||mode==='cold-output-limit'||mode==='cold-output-changed';
  const closedDuringPage=closedExchange||mode==='cold-submitted'||mode==='cold-command-busy'||mode==='cold-terminal-changed';
  let readFailures=0;
@@ -3802,7 +3802,15 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          .replace("decision:'confirmed',report:'Fixture confirms the finding'","decision:'refuted',report:'Fixture disproves the finding'");
        code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(m.params.outputSchema.properties.assessments){
          const prior=${JSON.stringify(factHistory)};
-         if(!fs.existsSync(prior)){fs.writeFileSync(prior,JSON.stringify(context.batch));return;}
+         if(!fs.existsSync(prior)){
+           if(${mode==='cold-verification-fragment'||mode==='cold-verification-json'}){
+             const item={id:'unfinished',type:'agentMessage',phase:'final_answer',text:''};
+             emit({method:'item/started',params:{threadId:thread.id,turnId:current,item}});
+             emit({method:'item/agentMessage/delta',params:{threadId:thread.id,turnId:current,itemId:item.id,
+               delta:${mode==='cold-verification-json'?"'{}'":"'{'"}}});
+           }
+           fs.writeFileSync(prior,JSON.stringify(context.batch));return;
+         }
          if(context.phase==='continue-interrupted-verification'){
            if(context.batch)throw Error('duplicate_batch');
            context.batch=JSON.parse(fs.readFileSync(prior));
@@ -4046,6 +4054,11 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            await f.controls.begin(f.entry.id,prepared.operation);
            restored=await ended(f,prepared.operation);
            assert.deepEqual(restored.fullStages.slice(0,originals.length),originals);
+           if(mode==='cold-verification-json'){
+             assert.equal(restored.detail.reason,'formal_exchange_interruption_unconfirmed');
+             assert.equal((await f.calls()).length+(await peer.calls()).length,before);
+             return;
+           }
            if(mode==='cold-verification-changed'){
              assert.equal(restored.detail.reason,'native_resume_history_changed_or_active',JSON.stringify(restored.detail));
              assert.equal((await f.calls()).length+(await peer.calls()).length,before);
