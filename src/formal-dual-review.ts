@@ -3,7 +3,7 @@ import {join} from 'node:path';
 import {mkdir} from 'node:fs/promises';
 import {agyClosedSession} from './agy-permissions.js';
 import {writeFixed} from './project-work-runtime.js';
-import {continueReviewPages,FormalMaterialPageBudgetExceeded,isReviewPageRequest,primaryReviewPageFile,reviewPageProtocol} from './formal-review-material.js';
+import {continueReviewPages,FormalMaterialPageBudgetExceeded,primaryReviewPageFile,reviewPageProtocol} from './formal-review-material.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,personalAntigravityTier,retainKimiDataConfig} from './additional-cli.js';
@@ -19,7 +19,7 @@ import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerClosureKey,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
-import {parseFormalReportText as jsonReport,dualFormalBatch,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {parseFormalReportText as jsonReport,dualReviewDecision,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
@@ -501,11 +501,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(first.sessionId!==exchangedCorrectness.sessionId||second.sessionId!==exchangedImpact.sessionId)throw new Error('formal_original_reviewer_context_changed');
     const reviews=[keep(correctnessReports,parseReview(exchangedCorrectness.report)),keep(impactReports,parseReview(exchangedImpact.report))];
     const verdicts={review:reviews[0],peerReview:reviews[1],reviewKey:key('correctness-exchange'),peerReviewKey:key('impact-exchange'),...(material.reviewPages?{verifiedPageQueue:host.request.pageQueue??2}:{})};
-    if(reviews.some(r=>formalReviewNext(r).stage==='owner_decision'))return await finish('owner_decision',verdicts);
-    // Requests raised for the first time at exchange are evidence gaps. They
-    // cannot disappear through the verification/refutation stages.
-    if(material.reviewPages&&reviews.some(r=>r.coverageGaps.some(isReviewPageRequest)))return await finish('needs_evidence',verdicts);
-    const batch=dualFormalBatch(source,correctnessReports,impactReports,host.request.verifyReviewCoverage===true);
+    const {hold,batch}=dualReviewDecision(host.request,correctnessReports,impactReports);
+    if(hold)return await finish(hold,verdicts);
     if(!batch)return await finish(reviews.every(r=>r.verdict==='PASS')?'pass':'needs_evidence',verdicts);
     if(batch.findings.length>formalVerificationFindingLimit)return await finish('needs_evidence',{...verdicts,reason:'formal_dual_blocking_findings_limit'});
     const hasCoverageFindings=batch.findings.some(f=>isFormalCoverageFinding(f.id));

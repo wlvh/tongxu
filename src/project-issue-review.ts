@@ -80,6 +80,18 @@ function unresolvedReviewFindings(request:ReviewRequest,history:ReviewHistory,re
   correctness:FormalReview,minimality:FormalReview){
   const unresolved=[...reviewBlockers(history.correctness).map(f=>({...f,id:'correctness:'+f.id})),
     ...reviewBlockers(history.minimality).map(f=>({...f,id:'minimality:'+f.id}))];
+  if(reviewed.integration){
+    // A reviewer cannot decide a question addressed to the Owner by omitting
+    // it from a later report. Keep it distinct from a technical evidence gap.
+    const questions=new Set<string>();
+    for(const seat of ['correctness','minimality'] as const)for(const report of history[seat]){
+      for(const question of report.ownerQuestions)if(!questions.has(question)){
+        questions.add(question);
+        unresolved.push({id:'owner:'+hash(question),priority:1,description:question,
+          evidence:[seat+' review '+hash(canonical(report))]});
+      }
+    }
+  }
   for(const gap of integrationGaps(history,reviewed)){
     const verified=request.exchangeHistory&&reviewed!==request.material&&reviewed.additionalSources?.some(source=>
       source.H===reviewed.head&&source.sha256===hash(source.text)&&
@@ -1185,8 +1197,8 @@ async function readContinuedPeerExchange(directory:string,request:ReviewRequest,
   if(refusal)return {state:'refused' as const,issueBodySha256:material.issue.bodySha256,reason:'native_model_refused' as const,
     refusal:{company:'Google' as const,model:request.peer.model,message:refusal.message,inputSha256:refusal.inputSha256}};
   const second=parse(peer.turns[0].final,material),first=resume.primaryExchange;
-  const unresolvedFindings=[...reviewBlockers([resume.correctness]).map(f=>({...f,id:'correctness:'+f.id})),
-    ...reviewBlockers([resume.peerInitial]).map(f=>({...f,id:'minimality:'+f.id}))];
+  const unresolvedFindings=unresolvedReviewFindings(request,
+    {correctness:[resume.correctness],minimality:[resume.peerInitial]},material,first,second);
   const passed=first.verdict==='PASS'&&second.verdict==='PASS',approved=passed&&!unresolvedFindings.length;
   if(approved)bindApproval?.({sha256:hash(canonical([resume.sha256,files])),assertCurrent});
   return {state:'returned' as const,issueBodySha256:material.issue.bodySha256,workflowRevision:request.correctness.revision,

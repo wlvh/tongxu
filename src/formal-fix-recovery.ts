@@ -6,7 +6,7 @@ import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} 
 import {readLatestProjectToolValidation} from './implementation-validation.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution} from './formal-project-work-tests.js';
 import {formalRepairRevisions,formalRepairSupplementDefinition,readRepairInbox} from './formal-repair-inbox.js';
-import {dualFormalBatch,formalDisagreements,isFormalCoverageFinding,validateFormalReview,validateFormalVerification} from './formal-review-contract.js';
+import {dualReviewDecision,formalDisagreements,isFormalCoverageFinding,validateFormalReview,validateFormalVerification} from './formal-review-contract.js';
 import {observeFormalFixClosure,formalFixFailureReason,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalPeerSummary} from './formal-peer.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
@@ -83,7 +83,7 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   };
   const correctnessReports=laneReports('correctness'),impactReports=laneReports('impact');
   const review=correctnessReports.at(-1)!,peerReview=impactReports.at(-1)!;
-  const batch=dualFormalBatch(candidate,correctnessReports,impactReports,request.verifyReviewCoverage===true)??unknown();
+  const batch=dualReviewDecision(request,correctnessReports,impactReports).batch??unknown();
   const exchanges=stages.filter(s=>s.returned&&/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))&&s.stage.key.startsWith(prefix));
   const exchangeRounds=exchanges.length;
   if(!exchangeRounds)unknown();

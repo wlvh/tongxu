@@ -90,6 +90,20 @@ export function dualFormalBatch(candidate:FormalCandidate,correctness:FormalRevi
   if(verifyCoverage)findings.push(...coverageFindings([['correctness',correctness],['impact',impact]]));
   return findings.length?formalBatch(candidate,{...correctness.at(-1)!,verdict:'REWORK_REQUIRED',findings,ownerQuestions:[]}):null;
 }
+// Apply the same hold before sending verification, replaying a PASS or
+// recovering a fix. Only paged readers can consume the page request syntax.
+// Older or inline requests have no evidence verification protocol.
+export function dualReviewDecision(request:{candidate:FormalCandidate;material:{reviewPages?:unknown};verifyReviewCoverage?:true},
+  correctness:FormalReview[],impact:FormalReview[]){
+  const reports=[...correctness,...impact];
+  if(reports.some(report=>report.ownerQuestions.length))return {hold:'owner_decision' as const};
+  const paged=!!request.material.reviewPages;
+  if([correctness.at(-1)!,impact.at(-1)!].some(report=>report.coverageGaps.some(isReviewPageRequest))||
+    !request.verifyReviewCoverage&&reports.some(report=>report.coverageGaps.some(gap=>
+      !paged||!isReviewPageRequest(gap.replace(/^withdraw:/,'')))))
+    return {hold:'needs_evidence' as const};
+  return {batch:dualFormalBatch(request.candidate,correctness,impact,request.verifyReviewCoverage===true)};
+}
 export function validateFormalVerification(value:unknown,batch:ReturnType<typeof formalBatch>):FormalVerification{
   const r=validateFormalVerificationReport(value,batch.candidate.H,batch.sha256);
   if(r.assessments.length!==batch.findings.length||r.assessments.some(a=>!batch.findings.some(f=>f.id===a.id)))throw new Error('formal_complete_batch_verification_required');

@@ -1847,11 +1847,11 @@ for(const scenario of ['native','acp','possible-send','possible-send-capability-
  assert.equal((await f.calls()).length,initialCalls);
 });
 
-for(const stage of ['mixed exchange','full refutation','mixed refutation','evidence gap only'])for(const questionSource of
-  stage==='evidence gap only'?['neither']:stage==='mixed refutation'?['Moonshot']:['Moonshot','OpenAI','both'])
+for(const stage of ['mixed exchange','full refutation','mixed refutation','evidence gap only','initial gap','initial question'])for(const questionSource of
+  stage==='evidence gap only'||stage==='initial gap'?['neither']:stage==='mixed refutation'||stage==='initial question'?['Moonshot']:['Moonshot','OpenAI','both'])
 test('formal controller preserves '+questionSource+' Owner questions at '+stage+' in the normal report',async t=>{
- const refuted=stage.endsWith('refutation'),mixed=stage.startsWith('mixed'),gapOnly=stage==='evidence gap only';
- const mode=refuted?'refuted':'pass',phase=refuted?'conclude-unchanged-candidate':'initial-report-exchange';
+ const refuted=stage.endsWith('refutation'),mixed=stage.startsWith('mixed'),gapOnly=questionSource==='neither',initial=stage.startsWith('initial');
+ const mode=refuted?'refuted':'pass',phase=refuted?'conclude-unchanged-candidate':initial?'independent-initial':'initial-report-exchange';
  const {f,peer}=await dualPrograms(t,mode);
  const openaiQuestion='Should exports remain compatible with older consumers?';
  const moonshotQuestion='Which export compatibility option is required?';
@@ -1868,10 +1868,10 @@ test('formal controller preserves '+questionSource+' Owner questions at '+stage+
  const peerCode=await readFile(peer.binary,'utf8');
  await writeFile(peer.binary,peerCode.replaceAll("decision:'confirmed'","decision:'refuted'")
    .replace("verdict:'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[],ownerQuestions:[]",
-     `verdict:owner?'${ownerVerdict}':${gapOnly}?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',`+
+     `verdict:owner?'${ownerVerdict}':gap?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',`+
      `findings:owner&&${mixed}?[{id:'peer-blocker',priority:1,description:'Observed legacy export mismatch',evidence:['test.mjs']}]:[],`+
-     `coverageGaps:${gapOnly}?['Fixture evidence missing']:[],ownerQuestions:owner?[${JSON.stringify(moonshotQuestion)}]:[]`)
-   .replace("if(responseKind==='message')output=envelope.batch?", `const owner=envelope.phase===${JSON.stringify(phase)}&&${asksMoonshot};if(responseKind==='message')output=envelope.batch?`));
+     `coverageGaps:gap?['Fixture evidence missing']:[],ownerQuestions:owner?[${JSON.stringify(moonshotQuestion)}]:[]`)
+   .replace("if(responseKind==='message')output=envelope.batch?", `const owner=envelope.phase===${JSON.stringify(phase)}&&${asksMoonshot},gap=${gapOnly}&&(!${initial}||envelope.phase==='independent-initial');if(responseKind==='message')output=envelope.batch?`));
  const snapshot:AIPreferenceSnapshot={revision:0,scope:{account:{id:7},repository:{id:1,nodeId:'R_1',fullName:'fixture/reception'}},roles:{
    verifier_impact:{tool:'kimi',executable:peer.binary,model:'fixture/model-next',effort:'future-depth',resolvedModel:null,settingsRevision:0,
      role:'verifier_impact',project:{account:7,repository:1,nodeId:'R_1'},catalogObservedAt:new Date().toISOString()}
@@ -1885,11 +1885,23 @@ test('formal controller preserves '+questionSource+' Owner questions at '+stage+
  assert.equal(report.phase,gapOnly?'needs_evidence':'owner_decision',JSON.stringify(report.detail));
  assert.equal(report.result.exchangeRounds,refuted?1:undefined);
  assert.equal(report.result.review.verdict,asksOpenAI?ownerVerdict:'PASS');
- assert.equal(report.result.peerReview.verdict,gapOnly?'REWORK_REQUIRED':asksMoonshot?ownerVerdict:'PASS');
+ assert.equal(report.result.peerReview.verdict,initial?'PASS':gapOnly?'REWORK_REQUIRED':asksMoonshot?ownerVerdict:'PASS');
  assert.ok(report.fullStages.every((stage:{role:string})=>stage.role!=='fix'));
  if(!refuted)assert.deepEqual((report.stages as Array<{dispatched:boolean;key:string}>).filter(stage=>stage.dispatched).map(stage=>stage.key.split('/').at(-1)),
    ['correctness-initial','impact-initial','correctness-exchange','impact-exchange']);
- if(gapOnly){assert.deepEqual(report.result.peerReview.coverageGaps,['Fixture evidence missing']);return;}
+ if(initial){
+   const before=[await f.calls(),await peer.calls()];
+   const cold=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,async()=>{},undefined,()=>snapshot);
+   t.after(()=>cold.drain());
+   const reopened=await cold.report(f.entry.id,operation);
+   assert.equal(reopened.phase,report.phase);
+   assert.deepEqual(reopened.result,report.result);
+   assert.deepEqual([await f.calls(),await peer.calls()],before);
+ }
+ if(gapOnly){
+   const original=initial?report.fullStages[1].result.report:report.result.peerReview;
+   assert.deepEqual(original.coverageGaps,['Fixture evidence missing']);return;
+ }
  assert.ok(report.result.originalClosure.openai);
  assert.ok(report.result.originalClosure.moonshot);
  assert.equal(report.result.fix,undefined);

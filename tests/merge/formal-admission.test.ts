@@ -1969,7 +1969,7 @@ test('an explicit Google refusal closes its original composition and settles the
 
 // Use the real composition, both wire captures and the receiver admission
 // check. Only the reviewers and the receiving program are protocol fixtures.
-for(const mode of ['p1','paged-p1','gap','paged-gap','paged-early-gap','supplied-source','paged-supplied-source','bad-source'] as const)
+for(const mode of ['p1','paged-p1','gap','paged-gap','paged-early-gap','owner-question','supplied-source','paged-supplied-source','bad-source'] as const)
 test('composition exchange retains the first concern through reception '+mode,realCompositionDocker,async t=>{
   const paged=mode.startsWith('paged-'),blocker=mode.endsWith('p1'),resolved=mode.endsWith('supplied-source');
   const source=resolved||mode==='bad-source',gap='Missing the catalog test for the delivered reference';
@@ -1983,11 +1983,12 @@ test('composition exchange retains the first concern through reception '+mode,re
     const resolvedFinding=(input:string)=>`${input}.peer?.gaps?.map(g=>({id:g.id,priority:2,
       description:'The submitted test directly checks both catalog entries.',
       evidence:[${input}.material.additionalSources[0].sha256]}))??[]`;
-    const concerns=JSON.stringify([gap,...(source?['source:test.mjs']:[])]);
+    const owner=mode==='owner-question',concerns=JSON.stringify([gap,...(source?['source:test.mjs']:[])]);
     const answer=source?resolvedFinding('envelope'):'[]';
     await writeFile(x.peer.binary,original.slice(0,start)+`verdict:${missing}?'REWORK_REQUIRED':'PASS',
       report:${missing}?'Missing catalog coverage':'Review finished',
-      findings:${answer},coverageGaps:${missing}?${concerns}:[],`+original.slice(end));
+      findings:${answer},coverageGaps:${missing}&&${!owner}?${concerns}:[],ownerQuestions:${missing}&&${owner}?['Keep prior catalog compatibility?']:[]`+
+      original.slice(end+'ownerQuestions:[]'.length));
     if(source){
       const path=x.f.delivery.n.config.codexExecutable,program=await readFile(path,'utf8');
       const proof=resolvedFinding('context');
@@ -2012,19 +2013,22 @@ test('composition exchange retains the first concern through reception '+mode,re
     assert.ok(reports.every((report:{candidateH:string})=>report.candidateH===record.material.head));
   }
   const delivered=a.at(-1).peer.reports[mode==='paged-early-gap'?1:0];
-  assert.ok(blocker?delivered.findings.some((f:any)=>f.id==='missing-interface'):delivered.coverageGaps.includes(gap));
+  if(mode==='owner-question')assert.deepEqual(delivered.ownerQuestions,['Keep prior catalog compatibility?']);
+  else assert.ok(blocker?delivered.findings.some((f:any)=>f.id==='missing-interface'):delivered.coverageGaps.includes(gap));
   const before=await x.modelInputs(),reopened=await x.run('review-status');
   assert.equal(reopened.state,expected);
   assert.deepEqual(reopened.result,result.result);
   assert.deepEqual(await x.modelInputs(),before);
+  // Reception runs its own source tick. Hand it the controller before
+  // asserting the admission outcome, including on slow Docker hosts.
+  await loop.drain();
   if(resolved)await x.group.run();
   else{
-    assert.ok(result.result.unresolvedFindings.some((f:any)=>f.id===(blocker?'minimality:missing-interface':'coverage:'+hash(gap))));
+    assert.ok(result.result.unresolvedFindings.some((f:any)=>f.id===(blocker?'minimality:missing-interface':mode==='owner-question'?'owner:'+hash('Keep prior catalog compatibility?'):'coverage:'+hash(gap))));
     await assert.rejects(x.group.run,/formal_delivery_composition_review_required/);
   }
   const after=await x.modelInputs();
   assert.deepEqual(after,{...before,receiver:resolved?1:0});
-  await loop.drain();
   t.diagnostic(JSON.stringify({mode,paged,otherReports:a.at(-1).peer.reports.length,received:true,
     state:result.state,reopened:reopened.state,receiver:after.receiver}));
 });

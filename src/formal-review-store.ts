@@ -18,7 +18,7 @@ import type {AuthorityRecords} from './authority-store.js';
 import type {OwnerObservation} from './authority-source.js';
 import type {ResourceRecords,ResourceOutcome} from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
-import {dualFormalBatch,sameFormalCandidate,validateFormalCandidate,validateFormalReview,validateFormalVerification,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
+import {dualReviewDecision,sameFormalCandidate,validateFormalCandidate,validateFormalReview,validateFormalVerification,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {agyClosedSession} from './agy-permissions.js';
 import {proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,checkMaterialPrefix,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
@@ -857,7 +857,8 @@ export class FormalReviews{
           return validateFormalReview(seat==='impact'?s.returned.result.report:s.returned.result,s.stage.candidate.H,s.stage.materialSha256);
         });
       };
-      const batch=dualFormalBatch(f.request.candidate,reports('correctness'),reports('impact'),f.request.verifyReviewCoverage===true);
+      const {hold,batch}=dualReviewDecision(f.request,reports('correctness'),reports('impact'));
+      if(hold)return false;
       if(!batch)return result.reviewKey===prefix+'correctness-exchange'&&result.peerReviewKey===prefix+'impact-exchange';
       const rounds=result.exchangeRounds;
       if(result.reviewKey!==prefix+'correctness-final'||result.peerReviewKey!==prefix+'impact-final'||
