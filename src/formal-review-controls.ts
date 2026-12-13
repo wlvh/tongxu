@@ -1,3 +1,4 @@
+import {reviewFileBytes} from './implementation-capture.js';
 import {OwnerSourceTransportFailure} from './authority-source.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
@@ -494,15 +495,16 @@ export class FormalReviewControls{
    const round=s.executionRound,originalH=s.request.candidate.H,H=changed?result.fix.H1:originalH;
    if(!['round-'+round+'/fix',...(changed?['round-'+round+'/fix-supplement']:[])].includes(stage.stage.key))
      throw new Error('formal_repair_supplement_writer_unresolved');
-   const continued=stage.returned.proof.originals['source-continuation.json']?'-continued':'';
+   const resumedExchange=!!stage.returned.proof.originals['exchange-continuation.json'];
+   const continued=resumedExchange?'-continued-continued':stage.returned.proof.originals['source-continuation.json']?'-continued':'';
    const interrupted=s.stages.some((row:Row)=>row.stage.key.startsWith('round-'+round+'/')&&row.returned?.proof.followupSha256);
-   const directory=join(s.request.directory,'round-'+round+'-correctness-initial'+(interrupted?'-continued-continued':continued));
+   const directory=join(s.request.directory,'round-'+round+'-correctness-initial'+(resumedExchange?'-continued'.repeat(3):interrupted?'-continued-continued':continued));
    const root=join(s.request.directory,round===s.request.round?'project':'project-round-'+round),workspace=join(root,'workspace'),operation=join(root,'operation');
    const json=async(path:string)=>JSON.parse((await regular(path,16*1024*1024)).toString());
    const process=await json(join(directory,'process.json')),capture=await readRepairSession(directory),native=stage.returned.proof.native;
    const final=capture.turns.at(-1),pairs:Row[]=await json(join(directory,'reconciled-tools.json'));
    const retained=async(dir:string,originals:Row,name:string,prefix=false)=>{
-     const bytes=await regular(join(dir,name),16*1024*1024),ref=originals[name];
+     const bytes=await regular(join(dir,name),reviewFileBytes(name,16*1024*1024)),ref=originals[name];
      if(!ref||bytes.length<ref.bytes||!prefix&&bytes.length!==ref.bytes||hash(bytes.subarray(0,ref.bytes))!==ref.sha256)
        throw new Error('formal_repair_supplement_writer_unresolved');
    };

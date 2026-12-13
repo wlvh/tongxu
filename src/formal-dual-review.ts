@@ -1,4 +1,5 @@
 import {originalReviewBeforePage,confirmPageContinuation} from './formal-review-resume.js';
+import {reviewFileBytes,reviewExtraBytes} from './implementation-capture.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import {join} from 'node:path';
 import {mkdir} from 'node:fs/promises';
@@ -20,7 +21,7 @@ import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerClosureKey,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
-import {parseFormalReportText as jsonReport,dualReviewDecision,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {parseFormalReportText as jsonReport,dualReviewDecision,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
@@ -92,12 +93,18 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   let lastCorrectness:unknown;
   let peerFinal:{input:string;sessionId:string;requestId:number;final:string}|undefined;
   let lastCodexPeer:unknown;
+  const expanded=!!nativePrimary&&!!material.reviewPages&&nativePeer&&agy;
+  const limitFor=(name:string)=>expanded?reviewFileBytes(name,nativeCaptureFileLimit):nativeCaptureFileLimit;
+  const outputReserve=expanded?reviewExtraBytes:0;
   const continuation=host.dual.continuation??await originalReviewBeforePage(host);
   if(continuation)host.dual.continuation=continuation;
-  const laneDirectory=(lane:string)=>join(host.directory,key(lane+'-initial').replace('/','-')+
-    (continuation?.interrupted&&lane==='correctness'?'-continued-continued':continuation?'-continued':''));
+  const laneDirectory=(lane:string)=>!continuation?join(host.directory,key(lane+'-initial').replace('/','-')):
+    lane==='correctness'?continuation.primarySource+'-continued':continuation.impact+(continuation.exchange?'-continued-continued':'-continued');
   const appendPrevious=(files:Record<string,Buffer>)=>{
-    if(continuation)files['source-continuation.json']=Buffer.from(canonical(continuation.summary));
+    if(continuation){
+      files['source-continuation.json']=Buffer.from(canonical(continuation.summary));
+      if(continuation.exchange)files['exchange-continuation.json']=files['source-continuation.json']!;
+    }
   };
   const impactFiles=()=>['stdin.ndjson','stdout.ndjson','prompt-boundaries.ndjson','profile.json','executable.json','launch.json','process.json','initialize.json','session.json','selection.json',
     ...(nativePeer?['native-project.json']:Object.keys(kimi?.profile.files??extraProfileFiles('kimi',laneDirectory('impact'),prompts.impact.system))),
@@ -116,12 +123,12 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     // 511 UTF-16 code units. Account for JSON escaping as well as exit receipts.
     const peerClose=kimi?Buffer.byteLength(JSON.stringify({jsonrpc:'2.0',id:Number.MAX_SAFE_INTEGER,method:'session/close',
       params:{sessionId:kimi.session.sessionId}}))+1:0;
-    return attachmentBytes<=nativeCaptureFileLimit&&sizes.every(bytes=>bytes<=nativeCaptureFileLimit)&&
+    return attachmentBytes<=nativeCaptureFileLimit&&sizes.every((bytes,i)=>bytes<=limitFor(files[i]!))&&
       (lane==='impact'?projected('stdin.ndjson'):size('impact','stdin.ndjson'))+peerClose<=nativeCaptureFileLimit&&
-      projected('stdout.ndjson')+replies<=nativeCaptureFileLimit&&
-      sizes.reduce((total,bytes)=>total+bytes,replies+attachmentBytes)<=nativeTurnCaptureLimit&&
+      projected('stdout.ndjson')+replies<=limitFor('stdout.ndjson')&&
+      sizes.reduce((total,bytes)=>total+bytes,replies+attachmentBytes)<=nativeTurnCaptureLimit+outputReserve&&
       localStreams.reduce((total,file)=>total+projected(file),replies+closureMetadataHeadroom+peerClose)+
-        otherStreams.reduce((total,file)=>total+size(other,file),0)<=dualClosureLimit;
+        otherStreams.reduce((total,file)=>total+size(other,file),0)<=dualClosureLimit+2*outputReserve;
   };
   let completedStage:string|undefined;
   let attemptedStage:string|undefined;
@@ -162,7 +169,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
         ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
         ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,
-          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.initial+(interrupted?'-continued':'')}:{}),
+          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.primarySource}:{}),
           checkRunning:()=>host.observeReview(host.activeStage())}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
           check:async()=>{await host.refresh(host.activeStage());},
@@ -180,7 +187,11 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     attemptedStage=key(name);
     const captureBudget={reserveInput:reserveInput===undefined?undefined:primaryWire(reserveInput),
       accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom,bytes?.length??0)};
-    const followup=interrupted?canonical({
+    const followup=interrupted&&continuation.exchange?canonical({
+      phase:'continue-interrupted-exchange',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
+      instructions:'The previous exchange transport ended before a confirmed completion. Reuse your investigation and the original peer reports in this thread. Return your own full exchange judgment as a fresh complete JSON response. Confirm or correct your earlier conclusions as needed. Do not repeat completed commands.',
+      material:{candidate:source,sha256:material.sha256},responseShape:schema
+    }):interrupted?canonical({
       phase:'continue-interrupted-material',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
       instructions:'Your prior material turn was interrupted without a report. Continue that same page in this thread. Reuse the completed investigation. The previous material and response schema still apply. Return the outstanding report only.',
       originalInput:JSON.parse(logicalInput).originalInput,material:{candidate:source,sha256:material.sha256},responseShape:schema
@@ -218,7 +229,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     }
     const native={company:'OpenAI',sessionId:capture.binding.sessionId,threadId:capture.binding.threadId,turnId:capture.turnId};
     if(followup&&continuation)
-      capture.originals['interrupted-stdin.ndjson']=await regular(join(continuation.initial+'-continued','stdin.ndjson'),nativeCaptureFileLimit);
+      capture.originals['interrupted-stdin.ndjson']=await regular(join(continuation.primarySource,'stdin.ndjson'),nativeCaptureFileLimit);
     host.record(stage,report,{...stageProof('reviewer',stage.inputSha256,stage.systemSha256,native),
       ...(followup?{followupSha256:hash(actualWire)}:{})},capture.originals);
     return {report,sessionId:native.sessionId};
@@ -320,6 +331,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         await host.refreshReviewInput(stage);
       }
       kimi=await ExtraCliSession.open(agy?'agy':'kimi',selected.executable,laneDirectory('impact'),system,kind==='fixture',false,undefined,nativePeer?peerWorkspace:undefined,agy,continuation?.sessionId);
+      if(expanded)kimi.rpc.useFormalReviewOutput();
       try{await kimi.select({model:selected.model,effort:selected.effort});}
       catch(error){await kimi.close();throw error;}
       host.dual.kimi=kimi;
@@ -356,17 +368,17 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(!captureFits('impact',{},0))throw new FormalCaptureRetentionExceeded();
     let bytes=0;
     for(const file of impactFiles()){
-      const original=await regular(join(kimi.directory,file),nativeCaptureFileLimit).catch(error=>{
+      const original=await regular(join(kimi.directory,file),limitFor(file)).catch(error=>{
         if(!captureFits('impact',{},0))throw new FormalCaptureRetentionExceeded();
         throw error;
       });
-      if((bytes+=original.length)>nativeTurnCaptureLimit)throw new FormalCaptureRetentionExceeded();
+      if((bytes+=original.length)>nativeTurnCaptureLimit+outputReserve)throw new FormalCaptureRetentionExceeded();
       originals[file]=original;
     }
     kimi.assertCanForward();
     if(originalInput!==undefined){
       const evidence=await regular(evidencePath,nativeCaptureFileLimit);
-      if(bytes+evidence.length>nativeTurnCaptureLimit)throw new FormalCaptureRetentionExceeded();
+      if(bytes+evidence.length>nativeTurnCaptureLimit+outputReserve)throw new FormalCaptureRetentionExceeded();
       originals['agy-review-input.json']=evidence;
     }
     appendPrevious(originals);
@@ -384,7 +396,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,
     ...(revalidation?{publishedWorkRevalidation:{tests:revalidation.tests,binding:revalidation.binding}}:{}),
     ...reviewPageProtocol(material.reviewPages,host.request.pageQueue,batchedEvidence)});
-  const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),nativeCaptureFileLimit)] as const)));
+  const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),limitFor(name))] as const)));
   const captureFiles=[...streams,'exit.json','capture-status.json'];
   const closedPeer=async()=>{
     const directory=laneDirectory('impact');
@@ -431,7 +443,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     delete b['process.json'];
     const refs=(parts:Record<string,Buffer>)=>Object.fromEntries(Object.entries(parts).map(([name,bytes])=>[name,hash(bytes)]));
     const originals=[...Object.values(a),...Object.values(b)];
-    if(originals.reduce((bytes,value)=>bytes+value.length,0)>dualClosureLimit)throw new FormalCaptureRetentionExceeded();
+    if(originals.reduce((bytes,value)=>bytes+value.length,0)>dualClosureLimit+2*outputReserve)throw new FormalCaptureRetentionExceeded();
     host.q.formalReviews().retainEvidence(host.operation,new Map(originals.map(bytes=>[hash(bytes),bytes])));
     const primary={sessionId:completed.binding.sessionId,files:refs(a)};
     return {openai:primary,[formalPeerClosureKey(host.request)]:{sessionId,files:refs(b)}};
@@ -545,7 +557,6 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const {hold,batch}=dualReviewDecision(host.request,correctnessReports,impactReports);
     if(hold)return await finish(hold,verdicts);
     if(!batch)return await finish(reviews.every(r=>r.verdict==='PASS')?'pass':'needs_evidence',verdicts);
-    if(batch.findings.length>formalVerificationFindingLimit)return await finish('needs_evidence',{...verdicts,reason:'formal_dual_blocking_findings_limit'});
     const hasCoverageFindings=batch.findings.some(f=>isFormalCoverageFinding(f.id));
     const evidence=(prompt:CodingWorkflowPrompt,other:unknown)=>jsonInput({
       instructions:formalSeatPrompt(prompt.system,peerMode,agy),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},

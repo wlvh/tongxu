@@ -6,7 +6,8 @@ import {readCaptureGapOriginals} from './formal-capture-gap.js';
 import {formalPeerIsAgy} from './formal-peer.js';
 import type {FormalReviews} from './formal-review-store.js';
 import type {RepairPlan} from './repair.js';
-import {readRepairSession} from './repair-native.js';
+import {reviewFileBytes} from './implementation-capture.js';
+import {interruptedReviewPage,readRepairSession} from './repair-native.js';
 import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
 import {projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {formalRepairEnvironment,formalRepairRevisions,type AdoptedRepairRevision} from './formal-repair-inbox.js';
@@ -32,7 +33,7 @@ export function requireFormalFixClosure(proof:FormalFixClosureProof){
 
 function fixedBytes(path:string){
   const stat=lstatSync(path);
-  if(!stat.isFile()||stat.nlink!==1||stat.size>32*1024*1024||realpathSync(path)!==path)unknown();
+  if(!stat.isFile()||stat.nlink!==1||stat.size>reviewFileBytes(path,32*1024*1024)||realpathSync(path)!==path)unknown();
   const bytes=readFileSync(path);
   if(bytes.length!==stat.size)unknown();
   return bytes;
@@ -112,16 +113,26 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     const initial=join(request.directory,'round-'+round+'-'+lane+'-initial'),codex=lane==='correctness'||!!request.peerMode;
     const all=stages.filter(s=>(s.stage.role==='verifier_impact')===(lane==='impact'));
     if(!all.length||all[0]!.stage.directory!==initial)unknown();
-    const continued=(stage:typeof all[number])=>!!stage.returned!.proof.originals['source-continuation.json'];
-    const split=all.findIndex(continued);
-    if(split===0||split>0&&all.slice(split).some(s=>!continued(s)))unknown();
-    for(const [index,laneStages] of (split<0?[all]:[all.slice(0,split),all.slice(split)]).entries()){
-      const recovered=codex&&laneStages[0]?.returned?.proof.followupSha256;
-      const directory=index?initial+(recovered?'-continued-continued':'-continued'):initial,prior=split>0&&!index;
+    const position=(stage:typeof all[number])=>stage.returned!.proof.originals['exchange-continuation.json']?2:
+      stage.returned!.proof.originals['source-continuation.json']?1:0;
+    const sections=[0,1,2].map(index=>all.filter(stage=>position(stage)===index)).filter(group=>group.length);
+    if(!sections[0]?.length||position(all[0]!)!==0||sections.flat().some((stage,i)=>stage!==all[i]))unknown();
+    for(const [index,laneStages] of sections.entries()){
+      const previous=sections[index+1]?.[0],prior=!!previous;
+      const segment=position(laneStages[0]!);
+      const count=segment===2&&codex?3:segment===1&&codex&&laneStages[0]!.returned!.proof.followupSha256?2:segment;
+      const directory=initial+'-continued'.repeat(count);
+      const interrupted=codex&&prior&&position(previous!)===2;
       const names=[...captureFiles,...(codex?[prior?'native-boundary-failure.json':'completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
       if(codex&&index)names.push('implementation-resume.json');
       if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
-      const originals=readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request));
+      if(interrupted){
+        const history=await interruptedReviewPage(directory,'history');
+        if(hash(history.previousMessages.at(-1)!.input)!==previous!.stage.inputSha256)unknown();
+        names.push('capture-failure.json');
+      }
+      const originals=interrupted?Object.fromEntries(names.map(n=>[n,{sha256:hash(fixedBytes(join(directory,n)))}])):
+        readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request));
       const wire:Record<string,Buffer>={};
       for(const [name,ref] of Object.entries(originals)){
         const path=join(directory,name);wire[name]=remember(path);
@@ -130,6 +141,7 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
       const inputs=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
         .filter(frame=>frame.method===(codex?'turn/start':'session/prompt'))
         .map(frame=>(codex?frame.params.input[0].text:frame.params.prompt[0].text) as string);
+      if(interrupted&&hash(inputs.pop()!)!==previous!.stage.inputSha256)unknown();
       if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.returned!.proof.followupSha256??s.stage.inputSha256)))unknown();
       if(lane==='correctness')for(const [index,s] of laneStages.entries())if(s.stage.role==='fix'){
         const input=JSON.parse(inputs[index]!),logical=request.nativePrimaryWorkspace?input.taskAndEvidence:input;
@@ -167,7 +179,7 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     inspected.add(directory);return validated;
   };
   const toolRoot=join(operation,'tests');
-  const primary='round-'+round+'-correctness-initial'+(stages.some(s=>s.returned?.proof.followupSha256)?'-continued-continued':
+  const primary='round-'+round+'-correctness-initial'+(last!.returned!.proof.originals['exchange-continuation.json']?'-continued'.repeat(3):stages.some(s=>s.returned?.proof.followupSha256)?'-continued-continued':
     last!.returned!.proof.originals['source-continuation.json']?'-continued':'');
   const pairs:Row[]=JSON.parse(fixedBytes(join(request.directory,primary,'reconciled-tools.json')).toString());
   const calls=join(operation,'calls');

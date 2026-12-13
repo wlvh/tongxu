@@ -14,7 +14,6 @@ const text=(v:unknown,max=128000):v is string=>typeof v==='string'&&!!v.trim()&&
 const strings=(v:unknown,max:number):v is string[]=>Array.isArray(v)&&v.length<=max&&v.every(s=>text(s,16000));
 export const formalMaterialPageTurns=48;
 const reviewFindingLimit=20;
-export const formalVerificationFindingLimit=2*reviewFindingLimit;
 const findingIdLimit=128;
 const object=(properties:Record<string,unknown>)=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
 const str={type:'string'},texts={type:'array',items:str};
@@ -120,12 +119,15 @@ export function dualReviewDecision(request:{candidate:FormalCandidate;material:{
 }
 export function validateFormalVerification(value:unknown,batch:ReturnType<typeof formalBatch>):FormalVerification{
   const r=validateFormalVerificationReport(value,batch.candidate.H,batch.sha256);
-  if(r.assessments.length!==batch.findings.length||r.assessments.some(a=>!batch.findings.some(f=>f.id===a.id)))throw new Error('formal_complete_batch_verification_required');
+  // A paged review has more than two reports. Validate the exact frozen
+  // set, including evidence gaps, rather than assuming one report per seat.
+  const ids=new Set(batch.findings.map(f=>f.id));
+  if(ids.size!==batch.findings.length||r.assessments.length!==ids.size||r.assessments.some(a=>!ids.has(a.id)))throw new Error('formal_complete_batch_verification_required');
   return structuredClone(r);
 }
 export function validateFormalVerificationReport(value:unknown,H:string,batchSha256:string):FormalVerification{
   const r=value as FormalVerification;
-  if(!exactKeys(r,['candidateH','batchSha256','report','assessments'])||r.candidateH!==H||r.batchSha256!==batchSha256||!isAuthorityDigest(batchSha256)||!text(r.report)||!Array.isArray(r.assessments)||r.assessments.length>formalVerificationFindingLimit||new Set(r.assessments.map(a=>a.id)).size!==r.assessments.length||r.assessments.some(a=>!exactKeys(a,['id','decision','report','evidence'])||!text(a.id,findingIdLimit+'correctness:'.length)||!['confirmed','refuted','needs_evidence'].includes(a.decision)||!text(a.report)||!strings(a.evidence,20)||a.decision!=='needs_evidence'&&!a.evidence.length))throw new Error('formal_complete_batch_verification_required');return structuredClone(r);
+  if(!exactKeys(r,['candidateH','batchSha256','report','assessments'])||r.candidateH!==H||r.batchSha256!==batchSha256||!isAuthorityDigest(batchSha256)||!text(r.report)||!Array.isArray(r.assessments)||new Set(r.assessments.map(a=>a.id)).size!==r.assessments.length||r.assessments.some(a=>!exactKeys(a,['id','decision','report','evidence'])||!text(a.id,findingIdLimit+'correctness:'.length)||!['confirmed','refuted','needs_evidence'].includes(a.decision)||!text(a.report)||!strings(a.evidence,20)||a.decision!=='needs_evidence'&&!a.evidence.length))throw new Error('formal_complete_batch_verification_required');return structuredClone(r);
 }
 export function sameFormalCandidate(a:FormalCandidate,b:FormalCandidate){return canonical(a)===canonical(b);}
 export function formalDisagreements(fact:FormalVerification,impact:FormalVerification){

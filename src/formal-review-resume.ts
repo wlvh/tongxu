@@ -22,7 +22,9 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  if(!prior)return null;
  const {stages,ended}=prior,primary=stages[0]!,peer=stages[1]!,next=stages.at(-1)!;
  const active=stages.slice(0,-1);
- const interrupted=next.dispatched?await interruptedReviewPage(primary.stage.directory+'-continued','resume'):null;
+ const exchange=next.stage.key.endsWith('/correctness-exchange');
+ const primarySource=primary.stage.directory+(exchange?'-continued-continued':next.dispatched?'-continued':'');
+ const interrupted=next.dispatched?await interruptedReviewPage(primarySource,'resume'):null;
  if(interrupted&&(hash(interrupted.previousMessages.at(-1)!.input)!==next.stage.inputSha256||
    interrupted.binding.sessionId!==primary.returned!.proof.native.sessionId||
    interrupted.binding.threadId!==primary.returned!.proof.native.threadId||
@@ -35,7 +37,7 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const original=await read(initial),other=await read(impact);
  const turns=frames(original.input).filter(r=>r.method==='turn/start');
  const binding=await json(initial,'binding.json'),boundary=await json(initial,'native-boundary-failure.json');
- const returned=active.filter(s=>s.stage.role==='reviewer');
+ const returned=active.filter(s=>s.stage.role==='reviewer'&&!s.returned!.proof.originals['source-continuation.json']);
  if(binding.run!==host.directory||binding.workspace!==prior.workspace!.workspace||
     binding.inputManifestSha256!==host.material.sha256||!binding.formalMaterialPaging||
     boundary.reason!=='formal_live_source_incomplete'||boundary.stage!=='turn_rejected'||
@@ -81,6 +83,42 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  }
  captured['exit.json']=await get(impact,'exit.json');
  verifyFormalAgyPeer(host.request,peer.stage,native,captured,record.result.finalText,true);
+ const expectedInputs=[prompts[0].params.prompt[0].text],expectedReplies=[record.result.finalText];
+ if(exchange){
+   if(!interrupted||!interrupted.previousMessages.at(-1)?.interruptedAnswer)fail();
+   const earlier=active.filter(row=>row.stage.role==='reviewer');
+   const messages=interrupted!.previousMessages.filter(m=>m.final!==null);
+   if(messages.length!==earlier.length)fail();
+   for(const [i,entry] of earlier.entries()){
+     const message=messages[i]!,known=entry.returned!;
+     if(message.turnId!==known.proof.native.turnId||known.proof.native.sessionId!==binding.sessionId||
+        hash(message.input)!==(known.proof.followupSha256??entry.stage.inputSha256)||
+        canonical(JSON.parse(message.final!))!==canonical(known.result))fail();
+     const attachment=known.proof.originals[primaryReviewPageFile];
+     if(attachment&&hash(await get(entry.stage.directory,primaryReviewPageFile))!==attachment.sha256)fail();
+   }
+   const dir=impact+'-continued',wire=await read(dir),tx=frames(wire.input),rx=frames(wire.output);
+   await checkCapture(dir);
+   const late=active.filter(row=>row.stage.role==='verifier_impact'&&row!==peer);
+   const requests=tx.filter(r=>r.method==='session/prompt');
+   if(!late.length||requests.length!==late.length||!agyClosedSession(tx,rx,sessionId)||
+      !ownedProcessGroupEnded((await json(dir,'process.json')).pid))fail();
+   for(const [index,stage] of late.entries()){
+     const saved=stage.returned!,proof=saved.proof;
+     if(!proof.originals['source-continuation.json']||proof.native.sessionId!==sessionId||
+        hash(requests[index].params.prompt[0].text)!==stage.stage.inputSha256)fail();
+     const evidence:Record<string,Buffer>={};
+     for(const name of Object.keys(proof.originals)){
+       if(name==='source-continuation.json')continue;
+       const b=await get(name==='agy-review-input.json'?stage.stage.directory:dir,name);
+       const ref=proof.originals[name];
+       if(!ref||ref.bytes>b.length||hash(b.subarray(0,ref.bytes))!==ref.sha256)fail();
+       evidence[name]=b.subarray(0,ref.bytes);
+     }
+     verifyFormalAgyPeer(host.request,stage.stage,proof.native,evidence,saved.result.finalText);
+     expectedInputs.push(requests[index].params.prompt[0].text);expectedReplies.push(saved.result.finalText);
+   }
+ }
  const launch=await json(impact,'launch.json');
  const location=join(host.directory,'peer-history-'+randomUUID());
  await newStage(location);
@@ -97,13 +135,13 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  if(!ownedProcessGroupEnded((await json(location,'process.json')).pid)||
     canonical(methods.map(r=>r.method))!==canonical(['initialize','session/load','session/close'])||
     !agyClosedSession(methods,events,sessionId)||updates.some(u=>u.params.sessionId!==sessionId)||
-    chunks('user_message_chunk')!==prompts[0].params.prompt[0].text||chunks('agent_message_chunk')!==record.result.finalText)
+    chunks('user_message_chunk')!==expectedInputs.join('')||chunks('agent_message_chunk')!==expectedReplies.join(''))
     throw new Error('formal_resume_peer_history_changed');
  await currentPeer();
  const summary={head:host.request.candidate.H,operation:host.operation,ended,location,historySha256:hash(replay.output),
    next:next.stage.key,inputSha256:next.stage.inputSha256,sessionId,primarySession:binding.sessionId};
- return {initial,impact,sessionId,summary,interrupted:interrupted?{
-   turnId:interrupted.binding.turnIds[0]!,sessionId:interrupted.binding.sessionId,proofSha256:interrupted.proofSha256
+ return {initial,impact,sessionId,summary,exchange,primarySource,interrupted:interrupted?{
+   turnId:interrupted.binding.turnIds.at(-1)!,sessionId:interrupted.binding.sessionId,proofSha256:interrupted.proofSha256
  }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer};
 }
 
@@ -119,13 +157,13 @@ export function checkPageContinuation(value:ConfirmedPageContinuation){
 // surrounding thread/resume have independently confirmed the interrupted turn.
 export async function confirmPageContinuation(continuation:ReviewContinuation,directory:string,followupSha256:string){
  const original=continuation.interrupted,summary=continuation.summary;
- if(!original||directory!==continuation.initial+'-continued-continued')return fail();
+ if(!original||directory!==continuation.primarySource+'-continued')return fail();
  const read=(name:string)=>regular(join(directory,name),nativeCaptureFileLimit);
  const binding=JSON.parse((await read('binding.json')).toString()),sent=frames(await read('stdin.ndjson'));
  const link=JSON.parse((await read('implementation-resume.json')).toString());
  if(binding.sessionId!==original.sessionId||binding.run!==join(continuation.initial,'..')||
     binding.turnIds.length||!binding.nativeResumeReplyId||sent.some(frame=>frame.method==='turn/start')||
-    link.proofSha256!==original.proofSha256||link.source!==continuation.initial+'-continued')return fail();
+    link.proofSha256!==original.proofSha256||link.source!==continuation.primarySource)return fail();
  await verifyCapturedImplementationResume(directory,binding,sent,await read('stdout.ndjson'));
  const proof=Object.freeze({operation:summary.operation,key:summary.next,inputSha256:summary.inputSha256,followupSha256,
    sessionId:original.sessionId,priorTurnId:original.turnId,interruptedCaptureSha256:original.proofSha256});

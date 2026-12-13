@@ -96,7 +96,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     ['impact-initial','verifier_impact',this.request.peerMode?'turn/start':'session/prompt'],
   ] as const){
     const original=stages.find(s=>s.stage.key==='round-'+this.round+'/'+initial);
-    const returned=stages.filter(s=>s.stage.role===lane&&s.returned);
+    const returned=stages.filter(s=>s.stage.role===lane&&s.returned&&
+      !(onlyInterruptedPage?.endsWith('/correctness-exchange')&&s.returned.proof.originals['source-continuation.json']));
     if(!original){if(returned.length)throw new Error('formal_dual_replacement_capture_changed');continue;}
     const directory=original.stage.directory;
     if(!await exists(directory)){if(returned.length)throw new Error('formal_dual_replacement_capture_changed');continue;}

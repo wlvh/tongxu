@@ -1,4 +1,4 @@
-import {implementationFileBytes,implementationOutputBytes} from './implementation-capture.js';
+import {implementationFileBytes,implementationOutputBytes,reviewExtraBytes,reviewFileBytes} from './implementation-capture.js';
 import {reviewProgress} from './formal-review-wait.js';
 import {readingReviewHistory,reviewGroupEnded} from './review-process-history.js';
 import {formalMaterialPageTurns} from './formal-review-contract.js';
@@ -279,7 +279,7 @@ export class BoundedCodexSession {
     if(o.nativeProject?.resumeCompletedFrom!==undefined&&((o.role!=='implementer'&&!(o.role==='reviewer'&&o.nativeProject.formalReview&&
       (o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-review'||
        o.candidate.kind==='github-pr'&&o.formalMaterialPaging&&o.dispatchGate&&
-       /^round-[1-9]\d*-correctness-initial(?:-continued)?$/.test(o.nativeProject.resumeCompletedFrom.slice(o.operation.length+1))&&
+       /^round-[1-9]\d*-correctness-initial(?:-continued){0,2}$/.test(o.nativeProject.resumeCompletedFrom.slice(o.operation.length+1))&&
        o.directory===o.nativeProject.resumeCompletedFrom+'-continued')))||
       resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
       !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
@@ -337,7 +337,8 @@ export class BoundedCodexSession {
    * turns may append to the native capture; this immutable snapshot does not. */
   async snapshotCompletedTurn(){
     if(this.previous||this.o.persistent||this.activeTurn||this.turnRunning||this.pendingTurn||this.boundaryFailure||this.rpc.failure||!this.binding?.turnIds.length)throw new Error('native_original_turn_not_complete');
-    const originals:Record<string,Buffer>={};let size=0;for(const name of this.o.nativeProject?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles){const bytes=await regular(join(this.o.directory,name),nativeCaptureFileLimit);size+=bytes.length;if(size>nativeTurnCaptureLimit)throw new Error('native_original_turn_capture_limit');originals[name]=bytes;}
+    const formal=this.binding.formalMaterialPaging&&this.binding.candidate.kind==='github-pr'&&this.o.nativeProject?.formalReview;
+    const originals:Record<string,Buffer>={};let size=0;for(const name of this.o.nativeProject?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles){const bytes=await regular(join(this.o.directory,name),formal?reviewFileBytes(name,nativeCaptureFileLimit):nativeCaptureFileLimit);size+=bytes.length;if(size>nativeTurnCaptureLimit+(formal?reviewExtraBytes:0))throw new Error('native_original_turn_capture_limit');originals[name]=bytes;}
     const binding=JSON.parse(originals['binding.json']!.toString()) as ResultBinding,pairs=JSON.parse(originals['reconciled-tools.json']!.toString()),inputs=JSON.parse(originals['inputs.json']!.toString()),contract=JSON.parse(originals['expected-requests.json']!.toString()),raw=originals['stdout.ndjson']!,wire=originals['stdin.ndjson']!;
     const sent=wire.toString().trim().split('\n').map(x=>JSON.parse(x));
     if(!isDeepStrictEqual(binding,this.binding)||!isDeepStrictEqual(inputs,this.inputs)||!isDeepStrictEqual(pairs,this.pairs)||binding.promptSha256!==hash(JSON.stringify({system:this.o.system,inputs}))||!isDeepStrictEqual(canonicalReplies(sent,raw,pairs,true),canonicalReplies(contract,raw,pairs,false))||pairs.some((x:any)=>!sent.some(m=>isDeepStrictEqual(m,x.response))))throw new Error('native_original_turn_contract_changed');
@@ -505,6 +506,7 @@ export class BoundedCodexSession {
       return true;
     }:undefined);
     if(o.nativeProject&&o.role==='implementer')this.rpc.useImplementationOutput();
+    if(o.formalMaterialPaging&&o.nativeProject?.formalReview&&o.candidate.kind==='github-pr')this.rpc.useFormalReviewOutput();
     try {
       await this.request('initialize', { clientInfo: { name: o.readonlyMessage?'tongxu-owned-readonly-message':o.role === 'secretary' ? (o.secretaryContacts||o.secretaryQueueActions)?'tongxu-task-secretary':'tongxu-readonly-secretary' : 'tongxu-controlled-repair', version: '0.1.0' }, capabilities: { experimentalApi: true } });
       const notification = { method: 'initialized', params: {} }; this.contract.push(notification); save(join(o.directory, 'expected-requests.json'), this.contract); this.rpc.send(notification);
@@ -860,6 +862,7 @@ async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{
  if(start){
    await newStage(location);
    const reader=new LiveProcess(location,start.command,['app-server','--listen','stdio://'],binding.workspace,process.env,undefined,start.selection);
+   reader.useFormalReviewOutput();
    try{
      await reader.request('initialize',init,30000);
      reader.send({method:'initialized',params:{}});
@@ -868,7 +871,7 @@ async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{
  }
  await checkCapture(location);
  const names=['process.json','launch.json','stdin.ndjson','stdout.ndjson','exit.json','capture-status.json','stderr.txt'];
- const files=await Promise.all(names.map(name=>regular(join(location,name),nativeCaptureFileLimit)));
+ const files=await Promise.all(names.map(name=>regular(join(location,name),reviewFileBytes(name,nativeCaptureFileLimit))));
  const [started,launch,stdin,stdout,exit]=files;
  const json=(b:Buffer)=>JSON.parse(b.toString()),frames=(bytes:Buffer)=>bytes.toString().trim().split('\n').map(line=>JSON.parse(line));
  const replies=frames(stdout!).filter(row=>row.id===2&&!row.method),opened=json(launch!),ended=json(exit!);
@@ -878,7 +881,67 @@ async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{
     replies.length!==1||!replies[0].result?.thread)throw new Error('formal_resume_original_changed');
  return {thread:replies[0].result.thread,digest:hash(canonical(files.map(bytes=>hash(bytes)))),command:opened.command};
 }
-type FormalMessage={turnId:string;input:string;final:string|null;commands?:Array<{id:string;command:string}>};
+type FormalMessage={turnId:string;input:string;final:string|null;commands?:Array<{id:string;command:string}>;interruptedAnswer?:string};
+
+// A completed exchange cannot be inferred from a truncated capture. For a
+// confirmed interrupted turn retain its visible draft only as evidence. The
+// original reviewer still has to supply a new, complete terminal response.
+async function closedReviewAfterOutputLimit(directory:string,use:ThreadUse):Promise<{
+  binding:ResultBinding;executable:string;model:string;modelProvider:string;status:'interrupted';
+  previousMessages:FormalMessage[];proofSha256:string;
+}>{
+ const fail=():never=>{throw new Error('formal_exchange_interruption_unconfirmed');};
+ const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
+ const value=async(name:string)=>JSON.parse((await read(name)).toString());
+ const binding=await value('binding.json') as ResultBinding,link=await value('implementation-resume.json');
+ const exit=await value('exit.json'),stop=await value('native-boundary-failure.json'),process=await value('process.json');
+ const status=await value('capture-status.json'),failure=await value('capture-failure.json');
+ if(!binding.nativeResumeReplyId||binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||
+    !binding.formalMaterialPaging||directory!==link.source+'-continued'||
+    !link.source.startsWith(binding.run+'/')||!/^round-[1-9]\d*-correctness-initial-continued$/.test(link.source.slice(binding.run.length+1))||
+    !await originalProcessEnded(directory,process.pid,use)||exit.code!==0||exit.signal!==null||
+    stop.reason!=='executor_output_limit'||status.status!=='failed'||status.failure!==stop.reason||failure.reason!==stop.reason||
+    stop.stage!=='turn_rejected'||canonical(stop.turnIds)!==canonical(binding.turnIds)||
+    await exists(join(directory,'completed.json'))||await exists(join(directory,'native-cyber-refusal.json')))fail();
+ for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(await read(name))!==status.files?.[name])fail();
+ const earlier=await interruptedReviewPage(link.source,use);
+ if(earlier.proofSha256!==link.proofSha256)fail();
+ const raw=await read('stdout.ndjson'),stdin=await read('stdin.ndjson');
+ const parse=(bytes:Buffer)=>bytes.toString().trim().split('\n').map(line=>JSON.parse(line));
+ const sent=parse(stdin),received=parse(raw),turns=sent.filter(row=>row.method==='turn/start');
+ await verifyCapturedImplementationResume(directory,binding,sent,raw);
+ const parsed=parseCodexResult(raw,binding,[]),count=binding.turnIds.length,inputs=await value('inputs.json');
+ const last=parsed.turns.at(-1),turnId=binding.turnIds.at(-1)!;
+ if(!count||turns.length!==count||parsed.turns.length!==count||parsed.status!=='unknown'||!last?.started||
+    parsed.gaps.length||parsed.waiting.length||last.final||last.terminal||inputs.length!==count||
+    await exists(join(directory,'turn-'+count+'-final.json'))||canonical(sent)!==canonical(await value('expected-requests.json'))||
+    canonical(await value('reconciled-tools.json'))!=='[]'||received.some(e=>e.method&&Object.hasOwn(e,'id')||
+      e.method==='turn/completed'&&e.params?.turn?.id===turnId))fail();
+ const messages:FormalMessage[]=[...earlier.previousMessages];
+ for(const [i,turn] of parsed.turns.entries()){
+   const text=inputs[i]?.input,request=turns[i],intent=await value('turn-'+(i+1)+'-intent.json');
+   if(intent.inputSha256!==hash(text)||intent.status!=='send_registered'||
+      canonical(request.params.input)!==canonical([{type:'text',text}])||request.params.threadId!==binding.threadId||
+      received.filter(e=>!e.method&&e.id===request.id&&e.result?.turn?.id===turn.id).length!==1)fail();
+   if(i!==count-1){
+     if(turn.terminal!=='completed'||!turn.final)fail();
+     messages.push({turnId:turn.id,input:text,final:turn.final!.text});continue;
+   }
+   const events=received.filter(e=>e.params?.threadId===binding.threadId&&e.params?.turnId===turnId);
+   const starts=events.filter(e=>e.method==='item/started').map(e=>e.params.item);
+   const answers=starts.filter(a=>a.type==='agentMessage'&&a.phase==='final_answer');
+   if(answers.length!==1||starts.some(a=>!['userMessage','agentMessage','commandExecution','reasoning','contextCompaction'].includes(a.type)))fail();
+   const interruptedAnswer=events.filter(e=>e.method==='item/agentMessage/delta'&&e.params.itemId===answers[0].id)
+     .map(e=>e.params.delta).join('');
+   const commands=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command}));
+   if(!interruptedAnswer||new Set(commands.map(c=>c.id)).size!==commands.length||commands.some(c=>
+     !events.some(e=>e.method==='item/completed'&&e.params.item.id===c.id&&e.params.item.command===c.command&&
+       ['completed','failed'].includes(e.params.item.status)&&Number.isSafeInteger(e.params.item.exitCode))))fail();
+   messages.push({turnId,input:text,final:null,interruptedAnswer,commands});
+ }
+ return {binding,executable:earlier.executable,model:earlier.model,modelProvider:earlier.modelProvider,status:'interrupted',previousMessages:messages,
+   proofSha256:hash(canonical([earlier.proofSha256,status,process,exit,stop,binding]))};
+}
 // Only a closed, interrupted continuation of a material page is eligible.
 // The provider must independently confirm the exact history and give every
 // command a terminal status. An incomplete local transcript alone is not proof.
@@ -886,6 +949,7 @@ export async function interruptedReviewPage(directory:string,use:ThreadUse):Prom
   binding:ResultBinding;executable:string;model:string;modelProvider:string;status:'interrupted';
   previousMessages:FormalMessage[];proofSha256:string;
 }>{
+ if(directory.endsWith('-continued-continued'))return closedReviewAfterOutputLimit(directory,use);
  const invalid=():never=>{throw new Error('formal_review_interruption_unconfirmed');};
  await checkCapture(directory);
  const read=(name:string)=>regular(join(directory,name),nativeCaptureFileLimit);
@@ -1030,8 +1094,8 @@ function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;
     const users=items.filter(item=>item.type==='userMessage'),finals=items.filter(item=>item.type==='agentMessage'&&item.phase==='final_answer');
     return users.length!==1||users[0].content?.length!==1||users[0].content[0].text!==previous.input||
       (previous.final!==null?finals.length!==1||finals[0].text!==previous.final:
-        finals.length!==0||!previous.commands||
-        items.some(item=>!['userMessage','agentMessage','reasoning','commandExecution'].includes(item.type))||
+        (previous.interruptedAnswer?finals.length!==1||finals[0].text!==previous.interruptedAnswer:finals.length!==0)||!previous.commands||
+        items.some(item=>!['userMessage','agentMessage','reasoning','commandExecution','contextCompaction'].includes(item.type))||
         items.filter(item=>item.type==='commandExecution').length!==previous.commands.length||
         previous.commands.some(command=>!items.some(item=>item.type==='commandExecution'&&item.id===command.id&&
           item.command===command.command&&['completed','failed'].includes(item.status)&&Number.isSafeInteger(item.exitCode))));
@@ -1048,7 +1112,7 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
   if(binding.candidate.kind==='github-pr'&&(link.interruption||directory!==link.source+'-continued'||
-     !/^round-[1-9]\d*-correctness-initial(?:-continued)?$/.test(link.source.slice(binding.run.length+1))))
+     !/^round-[1-9]\d*-correctness-initial(?:-continued){0,2}$/.test(link.source.slice(binding.run.length+1))))
     throw new Error('formal_resume_original_changed');
   const use=binding.role==='implementer'||readingReviewHistory()?'history':'resume';
   const settings=await exists(join(directory,'native-project.json'))?await read('native-project.json'):undefined;

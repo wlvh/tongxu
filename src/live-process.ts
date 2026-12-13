@@ -1,4 +1,4 @@
-import {implementationOutputBytes} from './implementation-capture.js';
+import {implementationOutputBytes,reviewOutputBytes} from './implementation-capture.js';
 import { spawn } from 'node:child_process';
 import { appendFileSync, writeFileSync, renameSync, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -43,6 +43,8 @@ export class LiveProcess {
   private partial = Buffer.alloc(0);
   private bytes = 0;
   private implementation=false;
+  private formalReview=false;
+  useFormalReviewOutput(){this.formalReview=true;}
   useImplementationOutput(){this.implementation=true;}
   private sequence = 0;
   private serving = Promise.resolve();
@@ -84,8 +86,8 @@ export class LiveProcess {
   }
   private capture(name: string, bytes: Buffer) {
     this.bytes += bytes.length;
-    if(this.bytes>(this.implementation?implementationOutputBytes:16*1024*1024)){
-      this.fail(this.implementation?'implementation_capture_capacity_exceeded':'executor_output_limit');
+    if(this.bytes>(this.implementation?implementationOutputBytes:this.formalReview?reviewOutputBytes:16*1024*1024)){
+      this.fail(this.implementation?'implementation_capture_capacity_exceeded':this.formalReview?'formal_review_capture_capacity_exceeded':'executor_output_limit');
       this.process.kill('SIGTERM');return false;
     }
     appendFileSync(join(this.directory, name), bytes); return true;
