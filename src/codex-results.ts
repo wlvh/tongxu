@@ -60,7 +60,7 @@ export function validateBinding(x: any): ResultBinding {
 type TurnState = { id: string; started: boolean; terminal: string | null; final: { id: string; text: string } | null; errors: any[]; rootTurnId?: string | null };
 export type ReconciledToolCall = { request: any; response: any };
 export const codexCommandApprovalMethod='item/commandExecution/requestApproval';
-function commandApprovalPair(pair:ReconciledToolCall,binding:ResultBinding){
+export function commandApprovalPair(pair:ReconciledToolCall,binding:ResultBinding){
   const p=pair.request?.params,response=pair.response?.result;
   return binding.nativeCommandApproval===true&&pair.request?.method===codexCommandApprovalMethod&&
     p?.threadId===binding.threadId&&binding.turnIds.includes(p.turnId)&&object(response)&&

@@ -13,6 +13,11 @@ function projectWorkDetailRunning(d){
       ...(detail.sharedRequests||[]).map(receipt=>receipt.delivery?.explanation)].some(job=>job?.state==='running')||
       detail.execution?.requests?.some(request=>request.controllerActive)||!!detail.reviewCommands?.length);
 }
+function projectReviewRefusal(review){
+  const label=review.reason==='native_model_cyber_policy_refused'?'原生模型报告网络安全拒绝':'原生模型拒绝本轮审核';
+  return append(el('details',null,'panel'),el('summary',label+' · '+review.refusal.company+' '+review.refusal.model),
+    el('p',review.refusal.message,'chat-text'));
+}
 function projectExplanationRetry(explanation){
   const reason=explanation.reason;
   return el('p','上次解读已核实未发出模型输入。'+(reason&&reason!=='native_input_not_started'?' 原失败记录 '+reason:''),'small');
@@ -297,9 +302,7 @@ function renderProjectWork(){
         }else section.append(el('p',revision.state==='running'?'作者正在修订。':'原修订请求已保留，结果待核。','small'));
       }
     }else if(issueReview?.state==='refused'&&issueReview.refusal){
-      const label=issueReview.reason==='native_model_cyber_policy_refused'?'原生模型报告网络安全拒绝':'原生模型拒绝本轮审核';
-      section.append(append(el('details',null,'panel'),el('summary',label+' · '+issueReview.refusal.company+' '+issueReview.refusal.model),
-        el('p',issueReview.refusal.message,'chat-text')));
+      section.append(projectReviewRefusal(issueReview));
     }else if(issueReview){
       section.append(el('p',issueReview.state==='ready_to_retry'?
         issueReview.reason==='project_issue_review_attachment_required'?'原第二席报告收到的材料被截断，原件已保存。可用完整材料继续本版审查。':'两席均已核实未发送审查输入，可继续本版审查。':
@@ -478,6 +481,8 @@ function renderProjectWork(){
               section.append(el('p',localReview.reason==='project_review_unresolved_original_findings'?'原审查仍有待处理的问题，组合尚未通过。':
                 localReview.recordedApproved?'旧审查报告已保留，缺少完整的材料请求交付证明。':
                 localReview.executionKind==='fixture'?(localReview.approved?'协议样例已交换并通过该组合的变更审查。':'组合审查样例待核。'):localReview.approved?'两家公司已交换并通过该组合的变更审查。':'该组合的变更仍待返工或确认。','small'));
+            }else if(localReview?.state==='refused'&&localReview.refusal){
+              section.append(projectReviewRefusal(localReview));
             }else if(localReview)section.append(el('p',localReview.state==='running'?'正在审查该组合的变更。':'该组合的原审查记录待核。','small'));
             for(const original of [localReview?.historical,localReview].filter(value=>value?.state==='returned')){
               if(original.unresolvedFindings?.length)section.append(append(el('details',null,'panel'),el('summary','查看组合审查仍待处理的问题'),

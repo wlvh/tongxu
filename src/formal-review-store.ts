@@ -1056,9 +1056,9 @@ export class FormalReviews{
     const canCheckOriginalReview=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!unresolved&&
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
-    const canCheckRefusedReview=canCheckAgyRefusal||!interruptedMaterial&&canCheckOriginalReview&&
+    const canCheckRefusedReview=canCheckAgyRefusal||canCheckOriginalReview&&
       (last?.detail?.reason==='native_model_cyber_policy_refused'||
-       !!lstatSync(join(unresolved!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
+       !!lstatSync(join((interruptedMaterial?initial:unresolved)!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
     const canCheckUnsentNativeReview=canCheckUnstarted&&!!f.request.nativePrimaryWorkspace&&!!initial&&
       (last?.phase==='waiting'||stopped)&&
       !!lstatSync(join(initial.stage.directory,'native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile();
@@ -1261,7 +1261,7 @@ export class FormalReviews{
         const retained=(role:'reviewer'|'verifier_impact')=>dispatched.filter(s=>s.stage.role===role&&s.returned)
           .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
         const peers=retained('verifier_impact'),earlier=retained('reviewer');
-        if(gap.reason!=='formal_original_native_turn_interrupted'||!formalPeerIsAgy(f.request)||!gap.lanes[0]||
+        if(!['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)||!formalPeerIsAgy(f.request)||!gap.lanes[0]||
            peers.length!==1||canonical(retainReturnedAgyInitial(f.request.directory,peers[0]!))!==canonical(gap.lanes[1]))
           throw new Error('formal_capture_gap_unbound');
         checkMaterialPrefix(f.request.directory,endedStage.stage,earlier,gap.lanes[0]);

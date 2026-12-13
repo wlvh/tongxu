@@ -3591,8 +3591,9 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
+ mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
  mode==='page-interrupted'?'native formal material interruption preserves both reports and releases only after a matching thread lookup':
  mode==='primary-permission'?'formal Codex primary accepts a bound native command decision in the original review session':
  mode==='non-json'?'Antigravity non-JSON terminal is preserved and closes without another input':
@@ -3609,8 +3610,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const unsentPrimary=mode==='unsent-primary-held'||mode==='unsent-primary-usage';
  const unsent=mode==='unsent-peer'||unsentPrimary;
  const unsentReason=mode==='unsent-primary-usage'?'ordinary_usage_unavailable':'owner_original_source_unavailable';
- const primaryPermission=mode==='primary-permission';
- const slow=!!mode?.startsWith('gap-'),latePage=mode==='page-interrupted'||slow;
+ const primaryPermission=mode==='primary-permission'||mode==='page-refused';
+ const deniedPage=mode==='page-refused'||mode==='page-active';
+ const slow=!!mode?.startsWith('gap-'),latePage=deniedPage||mode==='page-interrupted'||slow;
  const permission=unsent||primaryPermission||latePage||['non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial'].includes(mode??'')?null:mode;
  const {f,peer}=await dualPrograms(t,'pass',unsent||primaryPermission||latePage?unusedDockerFixture:undefined,
    latePage?await pagedFormalProject(t,false,9):undefined,mode==='expired-after-initial'||unsent,'normal',slow?300000:undefined);
@@ -3700,6 +3702,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        .replace("if(!('id'in m))return;let result={};",`if(!m.method&&m.id==='primary-command'){
   if(m.result?.decision!=='accept'||!pendingReview)throw Error('wrong_primary_command_decision');
   approved=true;emit({method:'thread/status/changed',params:{threadId:thread.id,status:{type:'active',activeFlags:[]}}});
+  const item={id:'fixture-review-command',type:'commandExecution',command:'git status --short'};
+  emit({method:'item/started',params:{threadId:thread.id,turnId:current,item:{...item,status:'inProgress'}}});
+  emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:Date.now(),item:{...item,status:'completed',exitCode:0}}});
   finish(pendingReview);pendingReview=null;return;
  }
  if(!('id'in m))return;let result={};`);
@@ -3714,6 +3719,14 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        fs.writeFileSync(${file},JSON.stringify({...thread,status:{type:'notLoaded'},turns}));return;
      }if(mode==='host-unavailable'&&turn===1)`)
      .replace("rl.on('line',","rl.on('close',()=>process.exit(0));rl.on('line',");
+     if(deniedPage)code=code.replace('if(turn===3){',`if(turn===3){
+       const item={id:'read-project',type:'commandExecution',status:'inProgress',command:'git status'};
+       emit({method:'item/started',params:{threadId:thread.id,turnId:current,item}});
+       if(${mode==='page-refused'})emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:Date.now(),
+        item:{...item,status:'completed',exitCode:0}}});
+       emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',
+         error:{codexErrorInfo:'cyberPolicy',message:'The original material refusal.'}}}});
+       return;`);
      if(slow){
        code=code.replace('if(turn===3){','if(false&&turn===3){').replace(/finishReview=r=>[^;]+;/,
          'finishReview=r=>{if(turn!==3)return finish(r);fs.writeFileSync('+file+',current);const resume=()=>{if(fs.existsSync('+JSON.stringify(resumePage)+'))finish(r);else setTimeout(resume,10);};resume();};');
@@ -3863,6 +3876,29 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    assert.equal(new Set(stages.map((s:any)=>s.key)).size,stages.length);
    assert.equal((await f.calls()).length+(await peer.calls()).length,stages.length);
    t.diagnostic(JSON.stringify({mode,firstReports:2,overlapGapMs:32287,exchangeCompleted:true,stages:stages.length}));
+   return;
+ }
+ if(deniedPage){
+   assert.equal(report.detail?.reason,'native_model_cyber_policy_refused');
+   assert.deepEqual(report.stages.map((s:any)=>s.returned),[true,true,true,false]);
+   const before=[(await f.calls()).length,(await peer.calls()).length];
+   const earlier=report.fullStages.slice(0,3);
+   await f.controls.drain();
+   f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+     undefined,undefined,()=>snapshot);
+   const cold=await f.controls.report(f.entry.id,prepared.operation);
+   assert.equal(cold.canCheckRefusedReview,true);
+   assert.equal(cold.fullStages.at(-1)?.refusal?.message,'The original material refusal.');
+   await f.controls.begin(f.entry.id,prepared.operation);
+   const after=await ended(f,prepared.operation);
+   assert.equal(after.holdsTarget,mode==='page-active',JSON.stringify(after.detail));
+   if(mode==='page-refused'){
+     assert.equal(after.phase,'needs_evidence');
+     assert.equal(after.result.reason,'native_model_cyber_policy_refused');
+     assert.equal(after.resourcesSettled,true);
+   }
+   assert.deepEqual(after.fullStages.slice(0,3),earlier);
+   assert.deepEqual([(await f.calls()).length,(await peer.calls()).length],before);
    return;
  }
  if(latePage){

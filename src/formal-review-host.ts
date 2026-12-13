@@ -387,7 +387,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const gap=endedAgyReply?
    readClosedAgyReplyWithoutJudgment(this.request,original.stage,undefined,retained('verifier_impact')):
    state.canCheckRefusedReview?
-   {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable)}:
+   {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable,earlier)}:
    peer&&formalPeerIsAgy(this.request)?
    await observeInterruptedAgyPermission(this.directory,original.stage,workspace,executable,this.request.agyLocalEvidence):
    {reason:'formal_original_native_turn_interrupted' as const,

@@ -10,6 +10,7 @@ import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
 import {capturedExternalExecutable,selectExternalExecutable,type ExternalExecutable} from './external-executable.js';
+import {commandApprovalPair,type ResultBinding} from './codex-results.js';
 import {codexCyberPolicyRefusal} from './repair-native.js';
 import {agyClosedPendingPrompt,agyClosedPromptTerminal,agyClosedSession,agyCommandPermission,agyPermissionTimedOut,agyPermissionTranscript,verifyAgyPermissionReplies} from './agy-permissions.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
@@ -133,6 +134,41 @@ function capturedRead(directory:string,files:Lane['files']){
   };
 }
 
+// A refusal can follow completed reads. Account for every command and
+// approval in the original stream, including those before a material page.
+// Never turn a pending command or an unknown request into a closed review.
+function refusedReviewToolsEnded(binding:ResultBinding,sent:any[],received:any[]){
+  const started=new Map<string,string>(),ended=new Set<string>(),approved:{turnId:string;itemId:string}[]=[];
+  const replies=new Map<string|number,any>();
+  for(const row of sent)if(!row.method&&Object.hasOwn(row,'id')){
+    if(replies.has(row.id))return false;
+    replies.set(row.id,row);
+  }
+  for(const row of received){
+    const p=row.params;
+    if(row.method&&Object.hasOwn(row,'id')){
+      const response=replies.get(row.id);
+      if(!response||response.error||!commandApprovalPair({request:row,response},binding))return false;
+      if(response.result.decision==='accept')approved.push(p);
+      replies.delete(row.id);
+    }
+    if(row.method==='turn/completed'&&p?.turn?.items?.some((item:any)=>item.type==='commandExecution'&&
+       (started.get(item.id)!==p.turn.id||!ended.has(item.id)||!['completed','failed'].includes(item.status))))return false;
+    if(!['item/started','item/completed'].includes(row.method)||p?.item?.type!=='commandExecution')continue;
+    const {id,status,exitCode}=p.item;
+    if(p.threadId!==binding.threadId||!binding.turnIds.includes(p.turnId)||typeof id!=='string'||!id)return false;
+    if(row.method==='item/started'){
+      if(started.has(id))return false;
+      started.set(id,p.turnId);
+    }else{
+      if(started.get(id)!==p.turnId||ended.has(id)||!['completed','failed'].includes(status)||!Number.isInteger(exitCode))
+        return false;
+      ended.add(id);
+    }
+  }
+  return !replies.size&&started.size===ended.size&&approved.every(p=>started.get(p.itemId)===p.turnId);
+}
+
 function readEndedReviewOriginal(directory:string,files:Lane['files'],refused=false,count=1){
   const read=capturedRead(directory,files);
   const binding=JSON.parse(read('binding.json')),launch=JSON.parse(read('launch.json')),thread=JSON.parse(read('thread.json')).thread;
@@ -140,7 +176,7 @@ function readEndedReviewOriginal(directory:string,files:Lane['files'],refused=fa
   const received=read('stdout.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
   const turns=sent.filter(row=>row.method==='turn/start');
   const ids=binding.turnIds;
-  if(!count||refused&&count!==1||!Array.isArray(ids)||ids.length!==count||turns.length!==count||
+  if(!count||!Array.isArray(ids)||ids.length!==count||turns.length!==count||
      new Set(ids).size!==count||new Set(turns.map(t=>t.id)).size!==count)throw interruptedUnverified();
   const inputs=turns.map((start,i)=>{
     const input=start.params?.input?.[0]?.text;
@@ -164,8 +200,8 @@ function readEndedReviewOriginal(directory:string,files:Lane['files'],refused=fa
   const final=items.some(item=>item?.type==='agentMessage'&&item.phase==='final_answer');
   const knownTerminal=refused?
     sameTerminal&&!!codexCyberPolicyRefusal(terminal,received)&&
-      items.every(item=>['userMessage','reasoning','agentMessage'].includes(item?.type))&&
-      !received.some(row=>row.method&&Object.hasOwn(row,'id')):
+      items.every(item=>['userMessage','reasoning','agentMessage','commandExecution'].includes(item?.type))&&
+      refusedReviewToolsEnded(binding,sent,received):
     !terminals.length||sameTerminal&&turn.status==='interrupted';
   if(binding.role!=='reviewer'||thread?.id!==binding.threadId||thread.sessionId!==binding.sessionId||
      thread.cwd!==binding.workspace||thread.ephemeral!==false||launch.cwd!==binding.workspace||
@@ -266,8 +302,8 @@ export function retainReturnedReviewLane(stage:FormalStage,proof:ReturnedStageCa
   checkRetainedWire(returned,binding.sessionId,Object.fromEntries(streams.slice(0,2).map(name=>[name,Buffer.from(read(name))])));
   return {role:'reviewer',sessionId:binding.sessionId,inputs,files};
 }
-export function proveRefusedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string){
-  return checkEndedFormalReview(directory,stage,workspace,executable,true).lane;
+export function proveRefusedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string,earlier:ReturnedStageCapture[]=[]){
+  return checkEndedFormalReview(directory,stage,workspace,executable,true,earlier).lane;
 }
 
 function sameReadbackExecutablePath(original:ExternalExecutable,reader:ExternalExecutable){
@@ -585,7 +621,7 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       const name=lane.role==='reviewer'?'correctness':'impact';
       const original=join(directory,`round-${gap.round}-${name}-initial`);
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
-      const interruptedPage=name==='correctness'&&gap.reason==='formal_original_native_turn_interrupted'&&
+      const interruptedPage=name==='correctness'&&['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)&&
         !!gap.unretainedStage?.startsWith('round-'+gap.round+'/correctness-material-');
       const unresolvedLane=interruptedPage||gap.unretainedStage===`round-${gap.round}/${name}-initial`;
       const agyInterruption=gap.reason==='formal_agy_permission_interrupted'||gap.reason==='formal_agy_prompt_interrupted'?gap.reason:null;
@@ -604,8 +640,8 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
         else verifyInterruptedReview(directory,original,lane,gap.interruptedReadback);
       }
       if(gap.reason==='native_model_cyber_policy_refused'&&unresolvedLane){
-        const {binding,inputSha256}=readEndedReviewOriginal(original,lane.files,true);
-        if(binding.run!==directory||binding.sessionId!==lane.sessionId||canonical(lane.inputs)!==canonical([inputSha256])||
+        const {binding,inputs}=readEndedReviewOriginal(original,lane.files,true,lane.inputs.length);
+        if(binding.run!==directory||binding.sessionId!==lane.sessionId||canonical(lane.inputs)!==canonical(inputs)||
            canonical(Object.keys(lane.files).sort())!==canonical([...reviewOriginalFiles].sort()))
           throw interruptedUnverified();
       }

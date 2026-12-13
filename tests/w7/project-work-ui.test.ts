@@ -508,6 +508,21 @@ test('ordinary author revision polls until ready and requests Owner confirmation
   assert.equal(p.fetchCalls.filter(c=>c.options.method==='POST').length,2);
 });
 
+for(const kind of ['issueReview','integrationReview'])
+test('ordinary '+kind+' shows the original refusal without starting a replacement',async()=>{
+  const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40);
+  const refusal={company:'OpenAI',model:'test-model',message:'This is the original refusal message.'};
+  const value={...detail,[kind]:{state:'refused',reason:'native_model_cyber_policy_refused',refusal},
+    ...(kind==='integrationReview'?{resultStatus:{current:true},integrationSource:{H0:'c'.repeat(40),H,B,target:'main'},
+      integrationPreview:{state:'clean',tree:'fixture-tree'},integrationValidation:{state:'tested',H,B}}:{})};
+  p.run('openProjectWork(null,'+JSON.stringify(summary.id)+')');
+  respond(p,0,list);await flush();respond(p,1,value);await flush();
+  const text=bodyText(p.nodes.get('content'));
+  assert.ok(text.includes('原生模型报告网络安全拒绝 · OpenAI test-model'));
+  assert.ok(text.includes(refusal.message));
+  assert.equal(p.fetchCalls.filter(c=>c.options.method==='POST').length,0);
+});
+
 for(const kind of ['issueReview','integrationReview'])for(const sources of [[],['OpenAI'],['Moonshot'],['OpenAI','Moonshot'],['findings only'],['Moonshot','initial only']])
 test('ordinary '+kind+' renders structured reports for '+(sources.join(' and ')||'neither company'),async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40),body='## 用户视角验收计划\nVerify the result.';
