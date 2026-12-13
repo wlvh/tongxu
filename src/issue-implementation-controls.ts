@@ -905,8 +905,12 @@ export class IssueImplementationControls{
     const plan=JSON.parse(planBytes.toString());
     const release=await json(join(operation,'ownership-history',generation+'-released.json'));
     const retained=await json(join(operation,'ownership-history',generation+'-lock.json'));
+    // readImplementationResult below independently matches the resume
+    // flag to the original transport. A retained tree alone proves no session.
+    const resumed=result.nativeSessionResumed===true;
     if(lease?.generation!==generation||lease.operation!==operation||lease.status!=='held'||handoff.to!==result.sessionId||
-       handoff.sessionContinuity!==(result.nativeSessionResumed?'resumed_implementer_session':'new_implementer_context')||
+       resumed&&result.sessionId!==s.validationFailure.sessionId||
+       handoff.sessionContinuity!==(resumed?'resumed_implementer_session':'new_implementer_context')||
        !!result.nativeSessionResumed!==(!!s.plan.request.nativeExecution&&(s.plan.request.implementationAI?.roles.implementer?.tool??'codex')==='codex')||
        handoff.verifiedTreeSha256!==s.validationFailure.treeSha256||canonical(handoff.grant)!==canonical(await json(plan.grant))||
        release.outcome!==result.status||!Number.isFinite(Date.parse(release.at))||canonical(release.lease)!==canonical(lease)||canonical(retained)!==canonical(lease))

@@ -5,7 +5,7 @@ import {ProjectWork} from '../../src/project-work.js';
 import {IssueImplementations} from '../../src/issue-implementation-store.js';
 import {assertWorkCurrent,captureWorkBilling,sealWorkCurrent} from '../../src/project-work-current.js';
 import {retainedProjectAdditions} from '../../src/implementation-edits.js';
-import {readLatestProjectToolValidation} from '../../src/implementation-validation.js';
+import {readFailedValidationTests,readLatestProjectToolValidation} from '../../src/implementation-validation.js';
 import {fixtureOwnerObservation} from '../../src/authority-source.js';
 import {randomUUID} from 'node:crypto';
 import {messageFixture} from '../w6/message-fixture.js';
@@ -131,6 +131,27 @@ test('retained native files enter a separate owned checkout and the handoff bind
   assert.throws(()=>gate.assertInitialImplementationHandoff('original-session'),/implementation_write_handoff_changed/);
   assert.deepEqual(await tree(f.objects,true),f.originalTree);
   await releaseWorkspace(f.workspace,lease,'fixture_retained_native_complete');
+});
+test('a new correction context may answer only for the retained tree it actually received',async t=>{
+  const f=await project(t);
+  await mkdir(f.operation,{mode:0o700});
+  const initial=await tree(f.workspace,true,true);
+  const registered=JSON.parse(await readFile(f.projectPlan.grant,'utf8')) as Grant;
+  const grant:Grant={...registered,allowedPaths:[],projectFiles:{protectedPaths:['test/normalize.test.mjs']}};
+  const lease=await acquireWorkspace(f.workspace,f.operation,false,grant);
+  await writeFile(join(f.workspace,'src/retained.mjs'),'export const previous=true;');
+  const current=await tree(f.workspace,true,true);
+  const gate=new RepairTools(f.workspace,f.operation,grant,lease,docker.node,current,f.projectPlan.candidate.H,
+    undefined,undefined,undefined,undefined,undefined,initial,true);
+  gate.handoffVerifiedNativeCorrection('current','new_implementer_context');
+  gate.assertInitialImplementationHandoff('current',treeHash(current),'new_implementer_context');
+  for(const probe of [
+    ()=>gate.assertInitialImplementationHandoff('older',treeHash(current),'new_implementer_context'),
+    ()=>gate.assertInitialImplementationHandoff('current',treeHash(initial),'new_implementer_context'),
+    ()=>gate.assertInitialImplementationHandoff('current',treeHash(current),'resumed_implementer_session')
+  ])assert.throws(probe,/implementation_write_handoff_changed/);
+  await releaseWorkspace(f.workspace,lease,'fixture_external_native_complete');
+  assert.throws(()=>gate.assertInitialImplementationHandoff('current',treeHash(current),'new_implementer_context'));
 });
 test('registered validation refuses a source file missing from the actual candidate Git tree', async t => {
   const f=await project(t,true);
@@ -435,6 +456,18 @@ test('readonly project inputs have a prepared readonly dependency mount without 
   await writeFile(f.projectPlan.project.testPlan, JSON.stringify(plan)); f.projectPlan.project.testPlanSha256 = hash(await readFile(f.projectPlan.project.testPlan)); f.projectPlan.project.dependencyHash = await dependencyDigest(dependencies);
   const result = await testProject(f.workspace, join(f.root, 'readonly-dependency'), f.projectPlan.project);
   assert.equal(result.passed, true); assert.equal(result.tools[0]!.dependenciesUnchanged, true);
+  const registered=join(f.root,'native-dependency');
+  const native={...f.projectPlan.project,projectFiles:true,nativeWorkingTree:true};
+  const original=await testProject(f.workspace,registered,native);
+  assert.ok(original.passed);
+  const read=()=>readFailedValidationTests(registered,{...f.projectPlan,project:native},false);
+  assert.equal((await read()).result.T,original.T);
+  const mount=join(registered,'candidate-checkout','node_modules');
+  await writeFile(join(mount,'unexpected.txt'),'cannot be hidden');
+  await assert.rejects(read,/project_dependency_mount_changed/);
+  await rm(mount,{recursive:true});
+  await symlink(dependencies,mount);
+  await assert.rejects(read,/project_dependency_mount_changed/);
   await mkdir(join(f.workspace, 'node_modules')); await writeFile(join(f.workspace, 'node_modules/tracked.json'), '{}');
   await assert.rejects(testProject(f.workspace, join(f.root, 'dependency-overlap'), f.projectPlan.project), /project_dependency_overlaps_source/);
 });

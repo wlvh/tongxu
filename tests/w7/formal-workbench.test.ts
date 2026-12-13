@@ -1,3 +1,6 @@
+import fileOps from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
+import {checkPreparedProjectTest} from '../../src/project-repair.js';
 import {FormalWorkCriteriaChanged,type FormalCombinationBinding} from '../../src/project-work.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -3603,7 +3606,8 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery']:[]),'cold-verification','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+ mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
  mode==='page-interrupted'?'native formal material interruption preserves both reports and releases only after a matching thread lookup':
@@ -3624,10 +3628,33 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const unsentReason=mode==='unsent-primary-usage'?'ordinary_usage_unavailable':'owner_original_source_unavailable';
  const primaryPermission=mode==='primary-permission'||mode==='page-refused';
  const deniedPage=mode==='page-refused'||mode==='page-active';
- const slow=!!mode?.startsWith('gap-'),latePage=deniedPage||mode==='page-interrupted'||slow;
+ const mixed=!!mode?.startsWith('cold-mixed'),resumeMixed=mode==='cold-mixed-reopen';
+ const coldPage=!!mode?.startsWith('cold-'),beforePage=coldPage||mode==='gap-before-page';
+ const interruptedFact=!!mode?.startsWith('cold-verification');
+ const closedExchange=interruptedFact||mode==='cold-output-limit'||mode==='cold-output-changed';
+ const closedDuringPage=closedExchange||mode==='cold-submitted'||mode==='cold-command-busy'||mode==='cold-terminal-changed';
+ let readFailures=0;
+ const slow=!beforePage&&!!mode?.startsWith('gap-'),latePage=deniedPage||mode==='page-interrupted'||slow||beforePage;
  const permission=unsent||primaryPermission||latePage||['non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial'].includes(mode??'')?null:mode;
- const {f,peer}=await dualPrograms(t,'pass',unsent||primaryPermission||latePage?unusedDockerFixture:undefined,
-   latePage?await pagedFormalProject(t,false,9):undefined,mode==='expired-after-initial'||unsent,'normal',slow?300000:undefined);
+ const mixedDocker=mixed?JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')):null;
+ const {f,peer}=await dualPrograms(t,'pass',mixedDocker??(unsent||primaryPermission||latePage?unusedDockerFixture:undefined),
+   latePage?await pagedFormalProject(t,mixed,9):undefined,mode==='expired-after-initial'||unsent,'normal',slow?300000:undefined);
+ const testResume=mode==='cold-mixed-test-recovery';
+ if(testResume){
+   const dep=join(f.root,'node_modules');await mkdir(dep);
+   await writeFile(join(dep,'fixture.txt'),'dependency');
+   const plan=f.entry.repair.testPlan,body=JSON.parse(await readFile(plan,'utf8'));
+   await writeFile(plan,canonical({...body,dependencyDirectory:dep}));
+   const config=JSON.parse(await readFile(f.catalog,'utf8'));
+   config.entries[0].repair.testPlanSha256=hash(await readFile(plan));await writeFile(f.catalog,canonical(config));
+   const original=fileOps.mkdir;
+   const stop=t.mock.method(fileOps,'mkdir',async (...args:Parameters<typeof original>)=>{
+     const value=await original(...args);
+     if(String(args[0]).endsWith('/formal-final/candidate-checkout/node_modules'))throw Error('unsafe_workspace_entry');
+     return value;
+   });
+   syncBuiltinESMExports();t.after(()=>{stop.mock.restore();syncBuiltinESMExports();});
+ }
  const resumePage=join(f.root,'resume-page');
  let observing:QueueFormalRoundHost|undefined;
  let remote:Awaited<ReturnType<typeof import('../events/source-fixture.js')['sourceFixture']>>|undefined;
@@ -3721,7 +3748,158 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  }
  if(!('id'in m))return;let result={};`);
    }
-   if(latePage){
+   if(coldPage){
+     const limitHistory=history+'.exchange',factHistory=history+'.verification';
+     if(mixed){
+       peerCode=peerCode.replace("verdict:'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[]",
+         "verdict:envelope.phase==='initial-report-exchange'?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',findings:envelope.phase==='initial-report-exchange'?[{id:'fixed',priority:1,description:'fix value',evidence:['sample.js']},{id:'blocked',priority:1,description:'missing caller details',evidence:['test.mjs']}]:[],coverageGaps:envelope.phase==='initial-report-exchange'?['missing live receipt']:[]");
+       code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(context.stage==='repair-scope'){
+         if(fs.existsSync('.git/tongxu-writer.json'))throw Error('writer_before_dependency_check');
+         finish({candidateH:context.material.candidate.H,batchSha256:context.batch.sha256,items:context.basis.eligible.map(id=>({
+           id,independent:id==='impact:fixed'&&${mode!=='cold-mixed-dependent'},basis:'Local test or awaits the missing receipt',evidence:['sample.js']
+         }))});return;
+       }
+       if(context.stage==='authorized-repair'){
+         if(!fs.existsSync('.git/tongxu-writer.json')||context.repairScope.publication!==false||
+            context.repairScope.selected.join(',')!=='impact:fixed'||!context.repairScope.withheld.includes('impact:blocked'))
+           throw Error('missing local scope');
+         fs.appendFileSync('sample.js','// independent fix');
+         finish({candidateH:context.candidate.H,decision:'repaired',report:'local review fix'});return;
+       }
+       if(mode==='host-unavailable'&&turn===1)`);
+     }
+     if(closedExchange)t.mock.method(LiveProcess.prototype,'useFormalReviewOutput',function(this:LiveProcess){
+       if(!this.directory.endsWith('initial-continued-continued'))this.useImplementationOutput();
+     });
+     code=code.replace("if(m.method==='thread/start')",`if(['thread/read','thread/resume'].includes(m.method)){
+       const base='../../round-1-correctness-initial/',get=file=>JSON.parse(fs.readFileSync(base+file+'.json','utf8'));
+       const saved=get('thread'),binding=get('binding'),inputs=get('inputs');
+       thread=saved.thread;turn=binding.turnIds.length;
+       const turns=binding.turnIds.map((id,i)=>({id,status:'completed',items:[
+        {type:'userMessage',content:[{type:'text',text:inputs[i].input}]},
+        {type:'agentMessage',phase:'final_answer',text:${mode==='cold-primary-changed'?"'different'":"get('turn-'+(i+1)+'-final').final.text"}}]}));
+       if(fs.existsSync(${JSON.stringify(history)})){
+         const previous=JSON.parse(fs.readFileSync(${JSON.stringify(history)},'utf8'));turn++;
+         turns.push({id:previous.id,status:${mode==='cold-terminal-changed'?"'completed'":"'interrupted'"},items:[
+           {type:'userMessage',content:previous.content},{...previous.item,status:${mode==='cold-command-busy'?"'inProgress'":"'failed'"},exitCode:-1}]});
+       }
+       if(fs.existsSync(${JSON.stringify(limitHistory)})){
+         const file=base.slice(0,-1)+'-continued-continued/',json=n=>JSON.parse(fs.readFileSync(file+n+'.json','utf8'));
+         const values=json('inputs'),ids=json('binding').turnIds;
+         for(const [i,id] of ids.entries()){
+           const last=i===ids.length-1;turn++;
+           turns.push({id,status:last?'interrupted':'completed',items:[
+             {type:'userMessage',content:[{type:'text',text:values[i].input}]},
+             {type:'agentMessage',phase:'final_answer',text:last?${mode==='cold-output-changed'?"'altered'":"'original draft'"}:json('turn-'+(i+1)+'-final').final.text}
+           ]});
+         }
+       }
+       if(${resumeMixed}&&fs.existsSync(base.slice(0,-1)+'-continued/completed.json')){
+         const file=base.slice(0,-1)+'-continued/',json=n=>JSON.parse(fs.readFileSync(file+n+'.json','utf8'));
+         for(const [i,id] of json('binding').turnIds.entries()){
+           turn++;
+           turns.push({id,status:'completed',items:[{type:'userMessage',content:[{type:'text',text:json('inputs')[i].input}]},
+             {type:'agentMessage',phase:'final_answer',text:json('turn-'+(i+1)+'-final').final.text}]});
+         }
+       }
+       if(fs.existsSync(${JSON.stringify(factHistory)})){
+         const file=base.slice(0,-1)+'-continued-continued-continued/',json=n=>JSON.parse(fs.readFileSync(file+n+'.json','utf8'));
+         const values=json('inputs'),ids=json('binding').turnIds;
+         for(const [i,id] of ids.entries()){
+           const last=i===ids.length-1;turn++;
+           const items=[{type:'userMessage',content:[{type:'text',text:values[i].input}]}];
+           if(!last)items.push({type:'agentMessage',phase:'final_answer',text:json('turn-'+(i+1)+'-final').final.text});
+           turns.push({id,status:last?${mode==='cold-verification-changed'?"'completed'":"'interrupted'"}:'completed',items});
+         }
+       }
+       emit({id:m.id,result:m.method==='thread/resume'?saved:{thread:{...thread,turns,status:{type:'idle'}}}});return;
+     }if(m.method==='thread/start')`);
+     peerCode=peerCode.replace('sessionCapabilities:{close:{}}','sessionCapabilities:{close:{},resume:{},load:{}}')
+       .replace("if(m.method==='session/new'&&mode==='auth-required')",`if(m.method==='session/load'||m.method==='session/resume'){
+         const dir='../round-1-impact-initial/';
+         const original=JSON.parse(fs.readFileSync(dir+'session.json','utf8'));session=original.sessionId;
+         if(m.params.sessionId!==session)throw Error('not_original_session');
+         if(m.method==='session/load'){
+           const frames=file=>fs.readFileSync(dir+file+'.ndjson','utf8').trim().split(String.fromCharCode(10)).map(line=>JSON.parse(line));
+           const prompt=frames('stdin').find(x=>x.method==='session/prompt');
+           emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'user_message_chunk',content:prompt.params.prompt[0]}}});
+           for(const row of frames('stdout'))if(row.params?.update?.sessionUpdate==='agent_message_chunk'){
+             if(${mode==='cold-peer-changed'})row.params.update.content.text+='!';
+             emit(row);
+           }
+           for(const next of [dir.slice(0,-1)+'-continued/',dir.slice(0,-1)+'-continued-continued/']){
+             if(!fs.existsSync(next+'stdin.ndjson'))continue;
+             const read=file=>fs.readFileSync(next+file+'.ndjson','utf8').trim().split(String.fromCharCode(10)).map(line=>JSON.parse(line));
+             for(const p of read('stdin').filter(x=>x.method==='session/prompt'))
+               emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'user_message_chunk',content:p.params.prompt[0]}}});
+             for(const row of read('stdout'))if(row.params?.update?.sessionUpdate==='agent_message_chunk')emit(row);
+           }
+           result={};
+         }else{turn=1;result=original;}
+       }if(m.method==='session/new'&&mode==='auth-required')`);
+     if(closedDuringPage){
+       code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(turn===3){
+          const item={type:'commandExecution',command:'git status',id:'command-1',status:'inProgress'};
+          emit({method:'item/started',params:{threadId:thread.id,turnId:current,item}});
+          fs.writeFileSync(${JSON.stringify(history)},JSON.stringify({id:current,content:m.params.input,item}));return;
+         }
+         if(turn===4&&context.phase!=='continue-interrupted-material')throw Error('duplicate_page');
+         if(mode==='host-unavailable'&&turn===1)`);
+       const observe=QueueFormalRoundHost.prototype.observeReview;
+       let closed=false;
+       t.mock.method(QueueFormalRoundHost.prototype,'observeReview',function(this:QueueFormalRoundHost,stage:Parameters<typeof observe>[0]){
+         if(!closed&&existsSync(history)){closed=true;throw Error('formal_controller_closing');}
+         if(interruptedFact&&existsSync(factHistory)&&stage.key.endsWith('/fact-0')&&!existsSync(factHistory+'.observed')){
+            writeFileSync(factHistory+'.observed','expired');throw Error('fresh_provider_owner_observation_required');
+         }
+         return observe.call(this,stage);
+       });
+     }
+     if(interruptedFact){
+       peerCode=peerCode.replace("verdict:'PASS',report:'Independent fixture full review',findings:[]",
+         "verdict:envelope.phase==='initial-report-exchange'?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',findings:envelope.phase==='initial-report-exchange'?[{id:'peer-1',priority:1,description:'Inspect the fixture caller',evidence:['test.mjs']}]:[]")
+         .replace("decision:'confirmed',report:'Fixture confirms the finding'","decision:'refuted',report:'Fixture disproves the finding'");
+       code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(m.params.outputSchema.properties.assessments){
+         const prior=${JSON.stringify(factHistory)};
+         if(!fs.existsSync(prior)){
+           if(${mode==='cold-verification-fragment'||mode==='cold-verification-json'}){
+             const item={id:'unfinished',type:'agentMessage',phase:'final_answer',text:''};
+             emit({method:'item/started',params:{threadId:thread.id,turnId:current,item}});
+             emit({method:'item/agentMessage/delta',params:{threadId:thread.id,turnId:current,itemId:item.id,
+               delta:${mode==='cold-verification-json'?"'{}'":"'{'"}}});
+           }
+           fs.writeFileSync(prior,JSON.stringify(context.batch));return;
+         }
+         if(context.phase==='continue-interrupted-verification'){
+           if(context.batch)throw Error('duplicate_batch');
+           context.batch=JSON.parse(fs.readFileSync(prior));
+           if(context.batch.sha256!==context.batchSha256)throw Error('wrong_batch');
+         }else if(!context.other)throw Error('duplicate_verification_input');
+         finish({candidateH:context.material.candidate.H,batchSha256:context.batch.sha256,report:'Same session checked',
+           assessments:context.batch.findings.map(f=>({id:f.id,decision:'refuted',report:'disproved',evidence:['test.mjs']}))});
+         return;
+       }if(mode==='host-unavailable'&&turn===1)`);
+     }
+     if(closedExchange||mode==='cold-large-output'){
+       code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(context.phase==='initial-report-exchange'){
+         if(${closedExchange}){
+           process.on('SIGTERM',()=>process.exit(0));
+           const item={id:'review-result',type:'agentMessage',phase:'final_answer',text:''};
+           emit({method:'item/started',params:{threadId:thread.id,turnId:current,item}});
+           emit({method:'item/agentMessage/delta',params:{threadId:thread.id,turnId:current,itemId:item.id,delta:'original draft'}});
+           fs.writeFileSync(${JSON.stringify(limitHistory)},current);
+           setTimeout(()=>process.stderr.write(Buffer.alloc(17*1024*1024,'x')),75);return;
+         }
+         for(let i=0;i<300;i++)emit({method:'account/rateLimits/updated',params:{note:'x'.repeat(60000)}});
+       }if(mode==='host-unavailable'&&turn===1)`);
+     }
+     const live=QueueFormalRoundHost.prototype.refreshReviewInput;
+     t.mock.method(QueueFormalRoundHost.prototype,'refreshReviewInput',async function(this:QueueFormalRoundHost,stage:Parameters<typeof live>[0]){
+       if(stage.key.endsWith('/correctness-material-2')&&readFailures++===0)throw Error('formal_live_source_incomplete');
+       return live.call(this,stage);
+     });
+   }
+   if(latePage&&!beforePage){
      const file=JSON.stringify(history),original=QueueFormalRoundHost.prototype.effect;
      code=code.replace("if(m.method==='thread/start')",`if(m.method==='thread/read'){
        emit({id:m.id,result:{thread:JSON.parse(fs.readFileSync(${file},'utf8'))}});return;
@@ -3752,10 +3930,12 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    await writeFile(executable,code);
    const register=FormalReviews.prototype.register,refresh=QueueFormalRoundHost.prototype.refresh;
    t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
-     args[2]={...args[2],nativePrimaryWorkspace:{},...(latePage?{nativePrimaryLocalEvidence:'batched' as const}:{}),project:{...args[2].project,nativeWorkingTree:true}};
+     args[2]={...args[2],nativePrimaryWorkspace:{},...(latePage?{nativePrimaryLocalEvidence:'batched' as const}:{}),...(mixed?{verifyReviewCoverage:true}:{}),project:{...args[2].project,nativeWorkingTree:true}};
      return register.apply(this,args);
    });
    t.mock.method(QueueFormalRoundHost.prototype,'refresh',async function(this:QueueFormalRoundHost,...args:Parameters<typeof refresh>){
+     if(mode==='gap-before-page'&&args[0]?.key.endsWith('/correctness-material-2')&&readFailures++===0)
+       throw Error('formal_live_source_incomplete');
      if(mode==='unsent-peer'&&args[0]?.key.endsWith('/impact-initial'))throw Error('source_tick_controller_active');
      if(unsentPrimary&&args[0]?.key.endsWith('/correctness-initial')&&
         await exists(join(args[0].directory,'thread.json')))throw Error(unsentReason);
@@ -3794,6 +3974,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   assert.equal((await peer.calls()).length,0);
   delete snapshot.nativeExecution;
  }
+ // An already sealed review from before scoped fixes became available.
+ const priorPolicy=resumeMixed?t.mock.method(QueueFormalRoundHost.prototype,'allowsVerifiedRepair',()=>false):null;
  const prepared=await f.controls.prepare(f.entry.id,'formal-google-original');
  await f.controls.begin(f.entry.id,prepared.operation);
  if(slow&&remote){
@@ -3879,6 +4061,173 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ if(beforePage){
+   let restored=report;
+   if(coldPage){
+     assert.equal(report.phase,'waiting',JSON.stringify(report.detail));
+     assert.equal(report.detail?.reason,'formal_live_source_incomplete');
+     assert.deepEqual(report.stages.map((s:any)=>s.dispatched),[true,true,true,false]);
+     assert.equal(report.canResumeReviewPage,true);
+     assert.equal(report.ownsOriginalSessions,false);
+     const original=report.fullStages.slice(0,3);
+     await f.controls.drain();
+     f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+       undefined,undefined,()=>snapshot);
+     await f.controls.begin(f.entry.id,prepared.operation);
+     restored=await ended(f,prepared.operation);
+     assert.deepEqual(restored.fullStages.slice(0,3),original);
+     if(mixed){
+       if(testResume){
+         assert.equal(restored.detail?.reason,'unsafe_workspace_entry',JSON.stringify(restored.detail));
+         assert.equal(restored.canResumePreparedTest,true);
+         const original=restored.fullStages,inputs=(await f.calls()).length+(await peer.calls()).length;
+         const state=f.q.formalReviews().state(prepared.operation);
+         const root=join(state.request.directory,'project'),path=join(root,'operation/tests/formal-final');
+         const plan=JSON.parse(await readFile(join(root,'plan.json'),'utf8'));
+         const inspect=()=>checkPreparedProjectTest(plan.workspace,path,plan.project,process.pid);
+         await assert.rejects(inspect,/project_test_preparation_not_verified/);
+         // Only the ended controller is simulated. The worktree, handoff, input,
+         // target lock, Docker test, final Git commit and cold read are real.
+         const kill=process.kill;
+         const endedPid=t.mock.method(process,'kill',(pid:number,signal?:number|string)=>{
+           if(signal===0&&pid===process.pid)throw Object.assign(Error('ended'),{code:'ESRCH'});
+           return kill(pid,signal as NodeJS.Signals);
+         });
+         try{
+           const runtime=join(path,'runtime');
+           await mkdir(runtime);await assert.rejects(inspect,/project_test_preparation_not_verified/);
+           await rm(runtime,{recursive:true});
+           const extra=join(path,'candidate-checkout/node_modules/untrusted');
+           await writeFile(extra,'x');await assert.rejects(inspect,/project_dependency_mount_changed/);await rm(extra);
+           await inspect();
+           await f.controls.drain();
+           f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+             undefined,undefined,()=>snapshot);
+           await f.controls.begin(f.entry.id,prepared.operation,undefined,false,true);
+           restored=await ended(f,prepared.operation);
+           assert.equal(restored.phase,'needs_evidence',JSON.stringify(restored.detail));
+           assert.deepEqual(restored.fullStages,original);
+           assert.equal((await f.calls()).length+(await peer.calls()).length,inputs);
+           assert.ok(restored.result.fix.tested.passed);
+           await assert.rejects(inspect,/project_test_preparation_not_verified/);
+           await assert.rejects(f.controls.begin(f.entry.id,prepared.operation,undefined,false,true),/formal_prepared_fix_required/);
+         }finally{endedPid.mock.restore();}
+       }
+       if(resumeMixed){
+         assert.equal(restored.phase,'needs_evidence',JSON.stringify(restored.detail));
+         assert.ok(restored.canOpenVerifiedRepair);
+         const saved=restored.fullStages;
+         const commands=(await f.calls()).length+(await peer.calls()).length;
+         priorPolicy!.mock.restore();
+         await f.controls.drain();
+         f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+           undefined,undefined,()=>snapshot);
+         await f.controls.begin(f.entry.id,prepared.operation);
+         assert.equal((await f.calls()).length+(await peer.calls()).length,commands);
+         await f.controls.begin(f.entry.id,prepared.operation,undefined,true);
+         restored=await ended(f,prepared.operation);
+         assert.deepEqual(restored.fullStages.slice(0,saved.length),saved);
+         assert.equal(restored.priorReview?.status,'needs_evidence');
+         assert.equal((await f.calls()).length+(await peer.calls()).length,commands+2,JSON.stringify(restored.detail));
+       }
+       assert.equal(restored.phase,'needs_evidence',JSON.stringify(restored.detail));
+       assert.equal(restored.holdsTarget,false);
+       assert.equal(restored.resourcesSettled,true);
+       assert.equal(restored.canOpenVerifiedRepair,false);
+       assert.equal(restored.result.repairScope.publication,false);
+       const fixes=restored.fullStages.filter((r:any)=>r.role==='fix');
+       if(mode==='cold-mixed-dependent'){
+         assert.equal(fixes.length,0);assert.deepEqual(restored.result.repairScope.selected,[]);return;
+       }
+       assert.deepEqual(restored.result.repairScope.selected,['impact:fixed']);
+       assert.equal(restored.result.repairScope.withheld.length,2);
+       assert.equal(fixes.length,1);
+       assert.equal(fixes[0].proof.native.sessionId,restored.fullStages[0].proof.native.sessionId);
+       assert.equal(restored.result.fix.tested.passed,true);
+       assert.equal(restored.result.fix.actualPublished,false);
+       assert.notEqual(restored.result.fix.H1,restored.candidate.H);
+       assert.ok(!await exists(join(restored.result.fix.workspace,'.git','tongxu-writer.json')));
+       await assert.rejects(f.controls.begin(f.entry.id,prepared.operation,undefined,true),/formal_repair_original_not_available/);
+       assert.throws(()=>f.q.formalReviews().admitPublication(prepared.operation,null as any,null as any),/formal_completed_fix_required/);
+       assert.equal((await f.controls.report(f.entry.id,prepared.operation)).phase,'needs_evidence');
+       return;
+     }
+     if(closedDuringPage){
+       assert.equal(restored.detail?.reason,'formal_controller_closing',JSON.stringify(restored.detail));
+       assert.ok(restored.canResumeReviewPage,JSON.stringify(restored.stages));
+       assert.equal((await f.calls()).length+(await peer.calls()).length,4);
+       await f.controls.drain();
+       f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+         undefined,undefined,()=>snapshot);
+       await f.controls.begin(f.entry.id,prepared.operation);
+       restored=await ended(f,prepared.operation);
+       assert.deepEqual(restored.fullStages.slice(0,3),original);
+       if(closedExchange){
+         assert.equal(restored.detail?.reason,'executor_output_limit',JSON.stringify(restored.detail));
+         assert.ok(restored.canResumeReviewPage);
+         const old=restored.fullStages.slice(0,-1);
+         const turns=(await f.calls()).length+(await peer.calls()).length;
+         await f.controls.drain();
+         f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+           undefined,undefined,()=>snapshot);
+         await f.controls.begin(f.entry.id,prepared.operation);
+         restored=await ended(f,prepared.operation);
+         assert.deepEqual(restored.fullStages.slice(0,old.length),old);
+         if(mode==='cold-output-changed'){
+           assert.equal(restored.detail.reason,'native_resume_history_changed_or_active',JSON.stringify(restored.detail));
+           assert.equal((await f.calls()).length+(await peer.calls()).length,turns);
+           return;
+         }
+         assert.ok(restored.fullStages[old.length]?.proof?.followupSha256,JSON.stringify(restored.detail));
+         if(interruptedFact){
+           assert.equal(restored.detail?.reason,'fresh_provider_owner_observation_required',JSON.stringify(restored.detail));
+           assert.equal(restored.stages.at(-1).key,'round-1/fact-0');
+           assert.ok(restored.canResumeReviewPage);
+           const originals=restored.fullStages.slice(0,-1);
+           const before=(await f.calls()).length+(await peer.calls()).length;
+           await f.controls.drain();
+           f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+             undefined,undefined,()=>snapshot);
+           await f.controls.begin(f.entry.id,prepared.operation);
+           restored=await ended(f,prepared.operation);
+           assert.deepEqual(restored.fullStages.slice(0,originals.length),originals);
+           if(mode==='cold-verification-json'){
+             assert.equal(restored.detail.reason,'formal_exchange_interruption_unconfirmed');
+             assert.equal((await f.calls()).length+(await peer.calls()).length,before);
+             return;
+           }
+           if(mode==='cold-verification-changed'){
+             assert.equal(restored.detail.reason,'native_resume_history_changed_or_active',JSON.stringify(restored.detail));
+             assert.equal((await f.calls()).length+(await peer.calls()).length,before);
+             return;
+           }
+           assert.ok(restored.fullStages[originals.length]?.proof?.followupSha256,JSON.stringify(restored.detail));
+           assert.equal(restored.stages.filter((s:any)=>/\/(fact|impact)-[01]$/.test(s.key)&&s.returned).length,4);
+         }
+       }else if(mode!=='cold-submitted'){
+         assert.ok(restored.holdsTarget);
+         assert.equal(restored.detail.reason,'native_resume_history_changed_or_active',JSON.stringify(restored.detail));
+         assert.equal((await f.calls()).length+(await peer.calls()).length,4);
+         return;
+       }
+       assert.ok(restored.fullStages[3].proof?.followupSha256,JSON.stringify(restored.detail));
+     }else if(mode!=='cold-before-page'&&mode!=='cold-large-output'){
+       assert.equal(restored.phase,'waiting',JSON.stringify(restored.detail));
+       assert.equal(restored.detail.reason,mode==='cold-peer-changed'?'formal_resume_peer_history_changed':'native_resume_history_changed_or_active');
+       assert.equal((await f.calls()).length+(await peer.calls()).length,3);
+       assert.ok(restored.holdsTarget);
+       return;
+     }
+   }
+   assert.ok(readFailures>=1);
+   assert.equal(restored.phase,'pass',JSON.stringify(restored.detail));
+   assert.equal(restored.stages.filter((s:any)=>s.key.endsWith('-initial')).length,2);
+   assert.equal(restored.stages.filter((s:any)=>s.key.endsWith('-exchange')&&s.returned).length,2);
+   assert.equal(restored.stages.length+Number(closedDuringPage)+Number(closedExchange)+Number(interruptedFact),(await f.calls()).length+(await peer.calls()).length);
+   assert.equal(new Set(restored.fullStages.map((s:any)=>s.proof.native.sessionId)).size,2);
+   assert.equal((await f.controls.report(f.entry.id,prepared.operation)).phase,'pass');
+   return;
+ }
  if(slow){
    assert.equal(report.phase,'pass',JSON.stringify(report.detail));
    const stages=report.stages;

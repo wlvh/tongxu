@@ -8,7 +8,7 @@ import {hash} from './snapshot.js';
 import {regular,exists,tree,treeHash,checkRepairIndex,gitReadOnly,processState,ownedProcessGroupEnded,changedWorkspacePaths,projectFilePath,missingProjectFile,type Tree,type Lease} from './repair-workspace.js';
 import {checkCapture,LiveProcess,newStage} from './live-process.js';
 import {checkConfig,disabledFeatures} from './live-codex.js';
-import {parseCodexResult,resultCliVersion,codexCommandApprovalMethod} from './codex-results.js';
+import {parseCodexResult,resultCliVersion,codexCommandApprovalMethod,commandTerminals} from './codex-results.js';
 import {boundedRoleDeveloperInstructions,implementationOutputSchema,canonicalReplies} from './repair-native.js';
 import {readFirstSendBaseline,readFirstSendMaterial,implementationCaptureDirectory} from './implementation-first-send.js';
 import {implementationFirstInput} from './implementation-first-input.js';
@@ -355,14 +355,14 @@ async function interruptedTests(op:string,native:string,plan:Row,lease:Lease,bin
  assertTestDirectories(await exists(join(op,'tests'))?await readdir(join(op,'tests')):null,tests);
  return {tests,clients};
 }
-function terminalNativeItems(items:Row[],tests:TestResult[]){
+function terminalNativeItems(items:Row[],tests:TestResult[],commandEnded:(item:Row)=>boolean){
  const allowed=['userMessage','agentMessage','reasoning','commandExecution','fileChange','dynamicToolCall'];
  if(new Set(items.map(i=>i.id)).size!==items.length||items.some(i=>typeof i.id!=='string'||!allowed.includes(i.type)||
     i.type==='agentMessage'&&i.phase==='final_answer'||
     i.type==='fileChange'&&i.status!=='completed'||
     i.type==='dynamicToolCall'&&(i.status!=='completed'||i.success!==true||i.tool!=='tongxu_run_tests'||
       i.namespace!=null||canonical(i.arguments)!=='{}'||!tests.some(t=>t.callId===i.id))||
-    i.type==='commandExecution'&&(!['completed','failed'].includes(i.status)||!Number.isSafeInteger(i.exitCode))))fail('native_turn_unresolved');
+    i.type==='commandExecution'&&!commandEnded(i)))fail('native_turn_unresolved');
  return items.map(i=>({id:i.id,type:i.type,status:i.status,phase:i.phase,exitCode:i.exitCode})).sort((a,b)=>a.id.localeCompare(b.id));
 }
 
@@ -412,7 +412,9 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  const items=(method:string)=>received.filter(f=>f.method===method&&f.params?.threadId===binding.threadId&&
     f.params?.turnId===binding.turnIds[0]).map(f=>f.params.item);
  const {tests,clients}=await interruptedTests(op,native,plan,lease,binding,pairs);
- const completed=terminalNativeItems(items('item/completed'),tests);
+ const terminal=commandTerminals(binding,sent,received);
+ const ended=(item:Row)=>terminal(item,binding.turnIds[0]);
+ const completed=terminalNativeItems(items('item/completed'),tests,ended);
  if(canonical(items('item/started').map(i=>i.id).sort())!==canonical(completed.map(i=>i.id)))fail('native_turn_unresolved');
  const history=join(op,'native-timeout-read-'+options.checkId),params={threadId:binding.threadId,includeTurns:true};
  const initialize={clientInfo:{name:'tongxu-native-timeout-readback',version:'1.0.0'},capabilities:{experimentalApi:true}};
@@ -436,7 +438,7 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
     canonical(reads)!==canonical([{id:1,method:'initialize',params:initialize},{method:'initialized',params:{}},{id:2,method:'thread/read',params}])||
     replies.some(f=>f.method&&Object.hasOwn(f,'id'))||replies.filter(f=>!f.method&&f.id===2).length!==1||
     thread?.id!==binding.threadId||thread.cwd!==workspace||thread.turns.length!==(retained?2:1)||
-    turn.id!==binding.turnIds[0]||turn.status!=='interrupted'||canonical(terminalNativeItems(turn.items,tests))!==canonical(completed))
+    turn.id!==binding.turnIds[0]||turn.status!=='interrupted'||canonical(terminalNativeItems(turn.items,tests,ended))!==canonical(completed))
     fail('native_turn_unresolved');
  const indexSha256=hash(await regular(join(workspace,'.git','index'),8*1024*1024));
  const current=await tree(workspace,true,true),changed=changedWorkspacePaths(initial,current,grant);

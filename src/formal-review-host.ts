@@ -1,9 +1,10 @@
+import {reviewOutputBytes} from './implementation-capture.js';
 import {readFormalSource,readFormalMaterialPage,type ReviewPageQueue} from './formal-review-material.js';
 import {selectedProviderOptions} from './ai-settings.js';
 import {assertRepairNotRevoked,readRejectedFormalReview,readRepairSession,type BoundedCodexSession} from './repair-native.js';
 import type {ExtraCliSession} from './additional-cli.js';
 import {checkCapture} from './live-process.js';
-import {mkdir,writeFile} from 'node:fs/promises';
+import {mkdir,readdir,writeFile} from 'node:fs/promises';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -24,11 +25,11 @@ import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
 import type {RepairPlan} from './repair.js';
 import {regular,exists,tree,treeHash,git,gitReadOnly,checkRepairIndex,acquireWorkspace,releaseWorkspace,RepairTools,commitScopedCandidate,processState,ownedProcessGroupEnded,type Grant,type Lease} from './repair-workspace.js';
-import {prepareProjectRepair,testProject,projectTestPlan,projectModelTestResult,bindProjectTestToCandidate,reconcileProjectTests,type ProjectRequest,type ProjectContract} from './project-repair.js';
+import {prepareProjectRepair,testProject,continueProjectTest,projectTestPlan,projectModelTestResult,bindProjectTestToCandidate,reconcileProjectTests,type ProjectRequest,type ProjectContract} from './project-repair.js';
 import {readFailedValidationTests,readLatestProjectToolValidation} from './implementation-validation.js';
 import type {FormalCombinationBinding} from './project-work.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution,type FormalWorkTest,type FormalWorkVerification} from './formal-project-work-tests.js';
-import {formalFixFailureReason,observeFormalFixClosure,type FormalFixClosureProof,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
+import {formalFixFailureReason,observeFormalFixClosure,inspectPreparedFixTest,type FormalFixClosureProof,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalFixOriginalControllerActive,formalFixRecordStages,recoverEndedFormalFix} from './formal-fix-recovery.js';
 import {closedFormalCodexPeer,formalPeerIsAgy,formalPeerNative,formalPeerSummary,type FormalPeerMode,type FormalPeerSystems} from './formal-peer.js';
 type Row=Record<string,any>;
@@ -40,8 +41,22 @@ export type FormalFrozenRequest={kind:'tongxu-formal-pr-review';id:string;entry:
  * atomic write passes the same authority/claim/source/stop consumers. */
 export class QueueFormalRoundHost implements FormalRoundHost{
  readonly directory:string;readonly round:number;readonly material:FormalRoundHost['material'];readonly config:FormalRoundHost['config'];readonly systems:FormalRoundHost['systems'];readonly aiSelections:Row;
- readonly dual:{gpt?:BoundedCodexSession;kimi?:ExtraCliSession;codexPeer?:BoundedCodexSession}={};
+ readonly dual:{gpt?:BoundedCodexSession;kimi?:ExtraCliSession;codexPeer?:BoundedCodexSession;
+   continuation?:import('./formal-review-resume.js').ReviewContinuation}={};
  private dualFixPeerCheck?:()=>void;
+ private reopened=false;
+ allowsVerifiedRepair(){
+   return this.request.project.authorization.allowRepair===true&&this.request.project.authorization.maxRepairRounds>0&&
+     !!this.request.authorization.implement&&!!this.request.authorization.test;
+ }
+ async openVerifiedRepair(){
+   if(!this.allowsVerifiedRepair())throw new Error('formal_fix_authority_required');
+   this.accepting();
+   await this.live();
+   await this.sources([this.request.authorization.receive]);
+   this.accepting();
+   return this.records().openVerifiedRepair(this.operation,this.observations);
+ }
  private checkCombination?:(()=>void)&{workTest?:FormalWorkTest};
  private observations:OwnerObservation[]=[];private active?:FormalStage;private fact:OwnedFormalFact|null=null;private gate?:RepairTools;private plan?:RepairPlan;private readCalls=0;private readBytes=0;private tests=0;private projectPromise?:Promise<RepairTools>;
  private projectPlanPromise?:ReturnType<QueueFormalRoundHost['prepareProjectPlan']>;
@@ -52,7 +67,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  ownsDual(){return !!(this.dual.gpt||this.dual.kimi||this.dual.codexPeer);}
  async closeDual(){
   const {gpt,kimi,codexPeer}=this.dual;
-  delete this.dual.gpt;delete this.dual.kimi;delete this.dual.codexPeer;
+  delete this.dual.gpt;delete this.dual.kimi;delete this.dual.codexPeer;delete this.dual.continuation;
   const closed=await Promise.allSettled([gpt?.close(),kimi?.close(),codexPeer?.close()]);
   for(const result of closed)if(result.status==='rejected')throw result.reason;
  }
@@ -84,18 +99,19 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   await checkRepairIndex(workspace,operation,[],current,undefined,true);
   return {workspace,lease,H:grant.H,treeSha256:grant.treeSha256};
  }
- private async observeEndedDual(){
+ private async observeEndedDual(onlyInterruptedPage?:string){
   const state=this.records().state(this.operation);
   const stages=this.roundStages(state);
   if(!state.request.workflowReview||this.ownsDual()||!stages.some(s=>s.returned)||
-     stages.some(s=>s.dispatched&&(!s.returned||s.stage.role==='fix')))throw new Error('formal_dual_replacement_not_verified');
+     stages.some(s=>s.dispatched&&(!s.returned&&s.stage.key!==onlyInterruptedPage||s.stage.role==='fix')))throw new Error('formal_dual_replacement_not_verified');
   const ended=[];
   for(const [initial,lane,method] of [
     ['correctness-initial','reviewer','turn/start'],
     ['impact-initial','verifier_impact',this.request.peerMode?'turn/start':'session/prompt'],
   ] as const){
     const original=stages.find(s=>s.stage.key==='round-'+this.round+'/'+initial);
-    const returned=stages.filter(s=>s.stage.role===lane&&s.returned);
+    const returned=stages.filter(s=>s.stage.role===lane&&s.returned&&
+      !(onlyInterruptedPage&&s.returned.proof.originals['source-continuation.json']));
     if(!original){if(returned.length)throw new Error('formal_dual_replacement_capture_changed');continue;}
     const directory=original.stage.directory;
     if(!await exists(directory)){if(returned.length)throw new Error('formal_dual_replacement_capture_changed');continue;}
@@ -107,8 +123,10 @@ export class QueueFormalRoundHost implements FormalRoundHost{
       throw new Error('formal_native_primary_process_group_active_or_unknown');
     if(lane==='verifier_impact'&&this.request.nativePeerWorkspace&&!ownedProcessGroupEnded(process.pid))
       throw new Error('formal_native_peer_process_group_active_or_unknown');
-    const stdin=await regular(join(directory,'stdin.ndjson'),24*1024*1024),stdout=await regular(join(directory,'stdout.ndjson'),16*1024*1024);
-    if(stdin.toString().split('\n').filter(line=>line&&JSON.parse(line).method===method).length!==returned.length)throw new Error('formal_dual_replacement_dispatch_unresolved');
+    const stdin=await regular(join(directory,'stdin.ndjson'),24*1024*1024),stdout=await regular(join(directory,'stdout.ndjson'),reviewOutputBytes);
+    const pendingInOriginal=lane==='reviewer'&&!!onlyInterruptedPage&&/\/fact-/.test(onlyInterruptedPage)&&
+      !stages.some(s=>s.stage.role===lane&&s.returned?.proof.originals['source-continuation.json']);
+    if(stdin.toString().split('\n').filter(line=>line&&JSON.parse(line).method===method).length!==returned.length+Number(pendingInOriginal))throw new Error('formal_dual_replacement_dispatch_unresolved');
     for(const stage of returned){
       const originals=stage.returned!.proof.originals;
       for(const [name,wire] of [['process.json',bytes],['stdin.ndjson',stdin],['stdout.ndjson',stdout]] as const){
@@ -122,6 +140,31 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   }
   const workspace=await this.verifyEndedReviewWorkspace();
   return {stages,ended,workspace};
+ }
+ // A registered but unsent page has an exact next input. For a sent
+ // analysis turn the independent native histories must also prove interruption.
+ async endedReviewBeforePage(){
+   if(this.ownsDual()||!this.request.nativePrimaryWorkspace||!this.request.nativePeerWorkspace||!formalPeerIsAgy(this.request))
+     return null;
+   const state=this.records().state(this.operation);
+   if(state.repairOpening&&!state.terminal){
+     this.reopened=true;
+     await this.refresh();
+     const all=this.roundStages(state);
+     if(all.some(s=>s.stage.role==='fix'||s.stage.key.endsWith('/repair-scope')))
+       throw new Error('formal_original_sent_or_unknown_no_resend');
+     const original=await this.observeEndedDual('verified-repair');
+     if(original.ended.length!==2||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
+     await (this.projectPlanPromise=this.prepareProjectPlan(true));
+     return {...original,repair:state.repairOpening};
+   }
+   if(!state.canResumeReviewPage)return null;
+   await this.refreshReviewInput(this.roundStages(state).at(-1)!.stage,true);
+   const last=this.roundStages(state).at(-1)!;
+   const original=await this.observeEndedDual(last.dispatched?last.stage.key:undefined);
+   if(original.ended.length!==2||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
+   await (this.projectPlanPromise=this.prepareProjectPlan(true));
+   return {...original,repair:null};
  }
  async closeEndedInitialReview(){
   const state=this.records().state(this.operation);
@@ -198,6 +241,40 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const failure=readings.find(result=>result.status==='rejected');
   if(failure?.status==='rejected')throw failure.reason;
  }
+ // A failed GET before an additional read has no send intent. Wait with
+ // the native sessions open. No previous observation can authorize a send.
+ async refreshReviewInput(stage:FormalStage,closed=false){
+   return this.waitForReviewSource(stage.key,stage,[],closed);
+ }
+ private async waitForReviewSource(key:string,stage?:FormalStage,additional:string[]=[],closed=false){
+   if(!this.request.workflowReview||stage?.role==='fix'||key.endsWith('-initial')||(!closed&&!this.ownsDual())||
+      !this.request.nativePrimaryWorkspace||!this.roundStages(this.records().state(this.operation)).some(s=>s.returned))
+     return this.refresh(stage,additional);
+   const deadline=Date.now()+this.config.timeoutMs;
+   let waiting=false;
+   for(;;){
+     try{
+       await this.refresh(stage,additional);
+       if(waiting&&stage&&!closed)this.activate(stage);
+       return;
+     }catch(error){
+       if(!(error instanceof Error)||Date.now()>=deadline)throw error;
+       const records=this.records(),state=records.state(this.operation),source=records.currentSource(this.request.item);
+       const network=['formal_live_source_incomplete','github_connection_unavailable','github_read_cancelled',
+         'source_tick_controller_active','publication_http_timeout'].includes(error.message);
+       const pendingSource=source.observationPending&&['formal_candidate_no_longer_current',
+         'authority_current_candidate_or_scope_mismatch'].includes(error.message);
+       if(!network&&!pendingSource||state.stopped||state.terminal||!source.current&&!source.observationPending)
+         throw error;
+       this.accepting();
+       const pending=this.roundStages(state).find(s=>s.stage.key===key);
+       if(stage&&!pending||pending?.dispatched&&!closed&&!this.dual.continuation?.interrupted||pending?.returned)throw error;
+       if(!waiting&&!closed)this.progress('waiting_for_source',{reason:error.message,stage:key,noNewInput:true});
+       waiting=true;
+       await new Promise(resolve=>setTimeout(resolve,Math.min(1000,Math.max(1,deadline-Date.now()))));
+     }
+   }
+ }
  async refresh(stage?:FormalStage,additional:string[]=[]){
   this.accepting();if(this.records().state(this.operation).stopped)throw new Error('formal_stopped');await this.live();this.records().check(this.operation);if(hash(await regular(this.request.configRef.path))!==this.request.configRef.sha256||canonical(JSON.parse((await regular(this.request.configRef.path)).toString()))!==canonical(this.config))throw new Error('formal_original_executor_config_changed');
   const billing=this.config.billing,age=Date.now()-Date.parse(billing?.observedAt);if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(age)||age < -60000||age>86400000||hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('formal_billing_boundary_unavailable');
@@ -216,7 +293,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const paths=projectFiles||phase==='analysis'&&!test?[]:test?this.request.project.materialPaths:this.request.project.allowedPaths;
   return {schemaVersion:1,scopeId:source.context.scope.id,scopeVersion:source.context.scope.version,scopeBodySha256:hash(canonical(body)),repository:this.request.candidate.repository,target:this.request.candidate.target,item:this.request.item,candidate:{H:this.request.candidate.H,B:this.request.candidate.B,subjectSha256:null},action:test?'test':phase==='analysis'?'receive':'implement',paths,...(projectFiles?{projectFiles:true as const}:{}),resourceRefs:this.request.budgets.filter(b=>b.phase===phase).map(b=>b.resourceRef),formalWorkSha256:this.records().state(this.operation).workSha256,...(test?{payloadSha256:testPlanSha256}:{})};
  }
- private intent(phase:string){return 'fr-'+hash(canonical(this.round===this.request.round?[this.operation,phase]:[this.operation,this.round,phase])).slice(0,48);}
+ private intent(phase:string){if(this.reopened&&phase==='analysis')phase='verified-repair-scope';return 'fr-'+hash(canonical(this.round===this.request.round?[this.operation,phase]:[this.operation,this.round,phase])).slice(0,48);}
  private async claimStageResources(resources:ResourceRequest[]){
   for(const request of resources){
    const state=await prepareResourceRequest(this.q.directory,Buffer.from(canonical(request)),request.role);
@@ -245,7 +322,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    return stage;
   }
   const authorization=this.request.authorization[phase==='candidate'?'test':phase==='analysis'?'receive':'implement'];
-  await this.refresh(undefined,[authorization]);const action=this.action(phase,phase==='candidate',testPlanSha256),intent=this.intent(phase);const actorRole=action.projectFiles?'implementer':'background';this.q.authority().reserveAction(intent,action,actorRole,authorization,this.observations);
+  if(phase==='analysis')await this.waitForReviewSource(key,undefined,[authorization]);
+  else await this.refresh(undefined,[authorization]);
+  const action=this.action(phase,phase==='candidate',testPlanSha256),intent=this.intent(phase);const actorRole=action.projectFiles?'implementer':'background';this.q.authority().reserveAction(intent,action,actorRole,authorization,this.observations);
   const resources:ResourceRequest[]=this.request.budgets.filter(b=>b.phase===phase).map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:action.repository,operation:this.operation,authorityIntent:intent,role:actorRole,actionSha256:hash(canonical(action))}));
   const stage:FormalStage={key,role,candidate:this.request.candidate,inputSha256:hash(input),systemSha256:hash(system),materialSha256:this.material.sha256,actorRole,directory:join(this.directory,key.replace('/','-')),authorityIntent:intent,budgetIntent:intent,action,authorization,resources};
   this.records().prepareStage(this.operation,stage);
@@ -314,7 +393,16 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   return integration?this.q.formalIntegrationStageEffect(this.operation,stage.key,this.observations,integration.sha256,send,firstInput):
     this.records().effect(this.operation,stage.key,this.observations,send,firstInput);
  }
+ pageContinuation?:import('./formal-review-resume.js').ConfirmedPageContinuation;
  submit<T>(stage:FormalStage,effect:()=>T):T{
+  const continued=this.pageContinuation;
+  if(continued&&continued.key===stage.key){
+    this.accepting();
+    return this.records().continueInterruptedPage(this.operation,stage.key,this.observations,continued,()=>{
+      this.assertCombinationCurrent();assertRepairNotRevoked(this.directory);
+      return effect();
+    });
+  }
   return this.effect(stage,()=>{
    assertRepairNotRevoked(this.directory);
    return effect();
@@ -487,14 +575,15 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  factGate(){return this.projectPromise??=this.prepareProject();}
  private projectPlan(){return this.projectPlanPromise??=this.prepareProjectPlan();}
- private async prepareProjectPlan(){
+ private async prepareProjectPlan(continuing=false){
   const root=this.projectRoot(),request={...this.request.project,executionRoot:root},path=root+'-request.json';
   if(!await exists(path))await writeFile(path,canonical(request),{flag:'wx',mode:0o600});
   else if((await regular(path)).toString()!==canonical(request))throw new Error('formal_project_request_changed');
   await prepareProjectRepair(this.request.configRef.path,path,root,this.request.workflowReview&&request.formalProjectFileTools?'formal-project-fix':false);
   const plan=JSON.parse((await regular(join(root,'plan.json'))).toString()) as RepairPlan;
   const grant=JSON.parse((await regular(plan.grant)).toString()) as Grant,operation=join(root,'operation');
-  await privateDirectory(operation,true);
+  await privateDirectory(operation,!continuing);
+  if(continuing&&(await readdir(operation)).length)throw new Error('formal_resume_original_changed');
   this.plan=plan;
   const current=await tree(plan.workspace,true,request.nativeWorkingTree===true);
   if(treeHash(current)!==grant.treeSha256||await git(plan.workspace,['rev-parse','HEAD'])!==grant.H)
@@ -524,9 +613,11 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     undefined,undefined,current,plan.project?.nativeWorkingTree===true);
   return this.gate;
  }
- private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract,expectedImage=this.repairImage){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');const authorization=this.request.authorization.test;await this.refresh(this.active,[authorization]);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,test.projectFiles?'implementer':'background',authorization,this.observations);
+ private async test(directory:string,beforeRegistration?:()=>void,supplement?:ProjectContract,expectedImage=this.repairImage,preparedController?:number){if(!this.plan||!this.active)throw new Error('formal_project_not_prepared');const authorization=this.request.authorization.test;await this.refresh(this.active,[authorization]);const test=this.action(this.active.action.action==='receive'?'analysis':'fix',true,supplement?.testPlanSha256),intent=supplement?this.intent('supplement-validation-'+supplement.testPlanSha256):this.intent('test-'+this.active.key+'-'+(++this.tests));this.q.authority().reserveAction(intent,test,test.projectFiles?'implementer':'background',authorization,this.observations);
   const start={expectedImage,refresh:async()=>{await this.refresh(this.active,[authorization]);this.q.authority().refreshReservedAction(intent,this.observations);beforeRegistration?.();},start:(effect:()=>void)=>{this.accepting();beforeRegistration?.();this.q.authority().refreshReservedAction(intent,this.observations);this.effect(this.activeStage(),effect);}};
-  const result=await testProject(this.plan.workspace,directory,supplement??this.plan.project!,start);if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');this.progress('registered_test',{stage:this.active.key,testPlanSha256:result.testPlanSha256,passed:result.passed,H:result.H,T:result.T});return result;
+  const result=preparedController===undefined?await testProject(this.plan.workspace,directory,supplement??this.plan.project!,start):
+    await continueProjectTest(this.plan.workspace,directory,this.plan.project!,preparedController,start);
+  if(!result.executionHealthy)throw new Error('project_test_environment_or_capture_failed');this.progress('registered_test',{stage:this.active.key,testPlanSha256:result.testPlanSha256,passed:result.passed,H:result.H,T:result.T});return result;
  }
  async fixAvailable(){try{await this.refresh(undefined,[this.request.authorization.implement,this.request.authorization.test]);this.q.reviewRecords().formalFixAllowed(this.operation);const action=this.action('fix'),test=this.action('fix',true);this.q.authority().reserveAction(this.intent('fix'),action,action.projectFiles?'implementer':'background',this.request.authorization.implement,this.observations);this.q.authority().reserveAction(this.intent('fix-test'),test,test.projectFiles?'implementer':'background',this.request.authorization.test,this.observations);
   return {available:true,reason:null};}catch(error){return {available:false,reason:error instanceof Error?error.message:'formal_fix_authority_unavailable'};}}
@@ -651,7 +742,13 @@ export class QueueFormalRoundHost implements FormalRoundHost{
       original.binding.workspace!==this.plan.workspace||original.binding.candidate.H!==this.request.candidate.H)
      throw new Error('formal_fix_original_effect_unverified');
   }
-  await mkdir(join(fact.gate.operation,'final'),{mode:0o700});
+  return this.testAndCommit(report,fact,plans);
+ }
+ private async testAndCommit(report:Row,fact:OwnedFormalFact|Omit<OwnedFormalFact,'session'>,
+   plans?:{workTest:FormalWorkTest|null;supplement:ProjectContract|null},preparedController?:number){
+  if(!this.plan||this.gate!==fact.gate||!this.active||this.active.role!=='fix')throw new Error('formal_same_fact_fix_required');
+  const native=!!this.request.nativePrimaryWorkspace;
+  if(preparedController===undefined)await mkdir(join(fact.gate.operation,'final'),{mode:0o700});
   const current=native?await fact.gate.observeEndedNativeChanges():await fact.gate.check(),changed=fact.gate.writableChanges(current);
   if(!changed.length)throw new Error('formal_repair_requires_actual_change');
   const plan=this.plan;
@@ -675,10 +772,10 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   };
   const supplement=plans?.supplement,expectedImage=supplement?.expectedImage;
   const independent=expectedImage?{...plan.project!,expectedImage}:plan.project!;
-  const reused=native?null:await this.latestFixTest(fact,treeHash(current),expectedImage);
+  const reused=native||!('session' in fact)?null:await this.latestFixTest(fact,treeHash(current),expectedImage);
   if(native)await mkdir(join(fact.gate.operation,'tests'),{recursive:true,mode:0o700});
   const finalTest=reused?.directory??join(fact.gate.operation,'tests','formal-final');
-  const tested=reused?.result??await this.test(finalTest,undefined,undefined,expectedImage);
+  const tested=reused?.result??await this.test(finalTest,undefined,undefined,expectedImage,preparedController);
   await check('independent',finalTest,independent,tested,reused?.callId);
   const workDirectory=join(this.projectRoot(),'project-work-tests'),workTest=plans?plans.workTest:this.request.projectWorkTest;
   const workValidationPlan=workTest?{workspace:this.plan.workspace,candidate:this.plan.candidate,
@@ -714,7 +811,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const peerNotice=this.request.peerMode?'临时应急 · 同公司不同提示. This record carries same-company contingency evidence.\n\n':'';
   const publicRecord='<!-- tongxu-formal-fix:'+recordSha256+' -->\n### Review / Fix Record\n\n'+peerNotice+'Formal review candidate: `'+this.request.candidate.H+'` on `'+this.request.candidate.B+'` → tested fix: `'+fixed.candidate.H+'`.\n\nOriginal review, whole-batch verification and repair in the original authorized context are retained with record SHA-256 `'+recordSha256+'`. Registered test plan: `'+tested.testPlanSha256+'`; tested tree: `'+tested.T+'`.'+workTestRecord+' Full formal review of the published new candidate remains required. No merge or acceptance is granted.\n<!-- /tongxu-formal-fix -->';
   const source=this.material.sourceEvidence as Row|undefined,prBody=source?.records?.find((r:Row)=>r.kind==='pr')?.body?.body??'',proposedPRBody=prBody+'\n\n'+publicRecord;
-  const result={reviewFixRecord,recordSha256,publicRecord,proposedPRBody,H0:this.request.candidate.H,H1:fixed.candidate.H,B:this.request.candidate.B,target:this.request.candidate.target,workspace:this.plan.workspace,changedPaths:changed,diff:fixed.diff,report,tested:projectModelTestResult(tested),testCandidateBinding:binding,sessionId:fact.firstSessionId,threadId:fact.firstThreadId,actualPublished:false,nextStep:'Publish the fixed candidate and Review/Fix Record with the existing authorized project delivery path; then check the PR source to start its new full review.'};this.progress('fix_record',result);return result;
+  const scope=this.records().checkedRepairScope(this.operation);
+  const result={reviewFixRecord,recordSha256,...(scope?{repairScope:scope}:{publicRecord,proposedPRBody}),H0:this.request.candidate.H,H1:fixed.candidate.H,B:this.request.candidate.B,target:this.request.candidate.target,workspace:this.plan.workspace,changedPaths:changed,diff:fixed.diff,report,tested:projectModelTestResult(tested),testCandidateBinding:binding,sessionId:fact.firstSessionId,threadId:fact.firstThreadId,actualPublished:false,nextStep:scope?'保留本地修改和登记测试。请补齐未结证据并进行独立复审，接收和发布仍暂停。':'Publish the fixed candidate and Review/Fix Record with the existing authorized project delivery path; then check the PR source to start its new full review.'};this.progress('fix_record',result);return result;
  }
  private async releaseCompletedFix(state:ReturnType<FormalReviews['state']>,proof?:FormalFixClosureProof){
   const release=state.fixWorkspaceRelease,result=state.terminal?.result;
@@ -733,6 +831,46 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const out=this.records().completeFixWorkspaceRelease(this.operation,closure);
   if(this.gate)this.gate.phase='closed';
   return out;
+ }
+ // Keep the original writer receipt and workspace. This continuation
+ // operates under the queue repair lock and can only test and record the
+ // original returned tree. It has no model session or publishing path.
+ async resumePreparedFixTest(){
+  const state=this.records().state(this.operation),records=this.records();
+  const repairScope=records.checkedRepairScope(this.operation);
+  if(!repairScope||!state.canResumePreparedTest||this.ownsDual()||!this.allowsVerifiedRepair())
+    throw new Error('formal_prepared_fix_required');
+  const inspected=await inspectPreparedFixTest(state);
+  const {lease,grant,plan,workspace,operation,initial,current,stage,report,native,check}=inspected;
+  const prefix='round-'+this.round+'/',prior=this.roundStages(state);
+  const value=(key:string)=>records.stage(this.operation,prefix+key).returned!.result;
+  const exchangeRounds=prior.filter(s=>/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))).length;
+  if(!records.originalStageInputIncludes(this.operation,stage.key,body=>body.stage==='authorized-repair'&&
+      canonical(body.repairScope)===canonical(repairScope)&&body.batch?.sha256===repairScope.batchSha256&&
+      canonical(body.fact)===canonical(value('fact-'+exchangeRounds))&&
+      canonical(body.assessed)===canonical(value('impact-'+exchangeRounds).report)))
+    throw new Error('formal_repair_scope_unverified');
+  this.plan=plan;
+  this.active=stage;
+  await this.refresh(stage,[this.request.authorization.test]);
+  this.q.reviewRecords().formalFixAllowed(this.operation);
+  check();
+  const effect=(send?:()=>void)=>this.effect(stage,send??(()=>{}));
+  this.bindDualFixPeer(check);
+  const gate=this.gate=new RepairTools(workspace,operation,grant,lease,plan.nodeExecutable,current,grant.H,
+    undefined,effect,()=>this.refresh(stage),undefined,undefined,initial,true);
+  gate.resumeReturnedFix(native.sessionId);
+  await gate.check();
+  this.progress('resuming_prepared_test',{treeSha256:inspected.treeSha256,originalController:lease.controllerPid,
+    controller:process.pid,newModelInputs:0});
+  const fix=await this.testAndCommit(report,{gate,firstSessionId:native.sessionId,firstThreadId:native.threadId},
+    undefined,lease.controllerPid);
+  await this.phaseEnded('fix');
+  return this.finish({status:'needs_evidence',reason:'formal_local_repair_evidence_outstanding',candidate:this.request.candidate,
+    review:value('correctness-exchange'),peerReview:value('impact-exchange').report,
+    reviewKey:prefix+'correctness-exchange',peerReviewKey:prefix+'impact-exchange',
+    ...(this.material.reviewPages?{verifiedPageQueue:this.request.pageQueue??2}:{}),
+    repairScope,batchSha256:repairScope.batchSha256,exchangeRounds,synthesis:value('fact-'+exchangeRounds),fix});
  }
  async settleEndedFix(){
   const state=this.records().state(this.operation);
@@ -760,7 +898,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  async finish(result:Row){
   await this.refresh();
-  if(this.request.workflowReview&&result.status==='awaiting_publication'&&this.finalFixValidation){
+  if(this.request.workflowReview&&(result.status==='awaiting_publication'||result.status==='needs_evidence'&&result.repairScope&&result.fix)&&this.finalFixValidation){
    const proof=await observeFormalFixClosure(this.records().state(this.operation),this.finalFixValidation,result.fix.H1,false);
    const out=this.records().finish(this.operation,{...result,...this.peerMarker()},proof);
    return this.releaseCompletedFix(out,proof);

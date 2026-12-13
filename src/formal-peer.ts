@@ -61,7 +61,10 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
   const response=(id:number)=>{const replies=received.filter(row=>!row.method&&row.id===id);
     if(replies.length!==1||!replies[0].result||replies[0].error)fail();return replies[0];};
   const one=(method:string)=>{const matches=sent.filter(row=>row.method===method);if(matches.length!==1)fail();return matches[0];};
-  const opened=one('session/new'),started=one('initialize');
+  const continued=sent.some(row=>row.method==='session/resume');
+  if(continued&&(stage.key.endsWith('/impact-initial')||sent.some(row=>row.method==='session/new')||
+     !initialize.agentCapabilities?.sessionCapabilities?.resume))fail();
+  const opened=one(continued?'session/resume':'session/new'),started=one('initialize');
   const cwd=join(dirname(stage.directory),stage.key.split('/')[0]+'-impact-project-worktree');
   const optionChanges=sent.filter(row=>row.method==='session/set_config_option');
   const modelRequest=optionChanges.find(row=>row.params?.configId===acpOptions(session.configOptions,'model')?.id&&row.params?.value===selected.model);
@@ -82,7 +85,7 @@ export function verifyFormalAgyPeer(request:PeerRequest,stage:FormalStage,native
      !capturedExternalExecutable(identity.externalSelection,selected.executable)||
      canonical(identity.externalSelection)!==canonical(launch.executableSelection)||
      initialize.agentInfo?.name!=='Antigravity ACP Server'||canonical(response(started.id).result)!==canonical(initialize)||
-     canonical(opened.params)!==canonical({cwd,mcpServers:[]})||canonical(response(opened.id).result)!==canonical(session)||
+     canonical(opened.params)!==canonical({cwd,mcpServers:[],...(continued?{sessionId:native.sessionId}:{})})||canonical(response(opened.id).result)!==canonical(session)||
      session.sessionId!==native.sessionId||personalAntigravityTier(session)!==native.subscriptionTier||!native.subscriptionTier||
      !googleAntigravityModel(selected.model)||!modelRequest||modelRequest.params.sessionId!==native.sessionId||
      acpOptions(response(modelRequest.id).result.configOptions,'model')?.currentValue!==selected.model||

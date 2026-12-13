@@ -1,6 +1,9 @@
 const formalPeerName=record=>record.formalPeer?'OpenAI 第二席 · '+record.formalPeer.label:record.formalPeerCompany||'Moonshot';
 const formalMaterialLabel=status=>status==='historical'?'历史材料':status==='unknown'?'材料待核':'';
 const formalTestReasons={
+  formal_live_source_incomplete:'未取得本次完整的 GitHub 来源。已返回的报告保留，下一批材料尚未发送。',
+  formal_resume_original_changed:'原审核的会话、报告或工作目录未通过核对。已保留原记录，未重新派发初审。',
+  formal_resume_peer_history_changed:'第二席的原会话记录与已收到的报告不一致。请核对原件。',
   formal_read_only_repair_unavailable:'本轮首席以只读方式启动。已保留核实结论，未派发写入。需要修复时，请在允许项目写入的设置下另行启动审核。',
   project_review_native_restriction_unsupported:'当前第二席无法落实你保存的项目能力限制。正式审核尚未派发。',
   native_command_approval_changed:'原命令许可已改变或结束，请查看当前记录。',
@@ -144,4 +147,16 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
     const replace=el('button','核清已结束会话并准备新一轮','outline');
     replace.disabled=data.pending;replace.onclick=()=>formalWork(owner.id,'replace-ended',r.operation,project,r.executionRound);actions.append(replace);
   }
-  if(!r.controllerActive&&(r.canCloseEndedFix||r.canCloseExpiredDual||r.canCloseUnsentPeer||r.canCloseSourceInterruptedReview||r.canCheckInterruptedReview||r.canCheckRefusedReview||open(r)&&r.phase!=='awaiting_publication'&&!['native_model_cyber_policy_refused','native_model_refused'].includes(r.detail?.reason))){const resume=el('button',r.canCloseEndedFix?'核对并结清原修复占用':r.canCloseExpiredDual?'核对并结清到期审核':r.canCloseUnsentPeer?'核对第二席未派发并结清':r.canCloseSourceInterruptedReview?'核对来源中断并结清':r.canCheckInterruptedReview?'核对原审查中断并结清':r.canCheckRefusedReview?'核对原审查拒绝并结清':'核对并继续原执行','outline');resume.disabled=data.pending;resume.onclick=()=>formalWork(owner.id,'start',r.operation,project);actions.append(resume);}if(!successor&&open(r)){const stop=el('button','停止后续动作','outline');stop.onclick=()=>formalWork(owner.id,'stop',r.operation,project);actions.append(stop);}if(r.phase==='awaiting_publication'&&!r.stopped&&!successor&&!verifierClosed){if(r.automaticContinuation?.exhausted)row.append(el('p','自动核对已达 '+r.automaticContinuation.limit+' 次，可点击下方按钮手动核对已发布的新候选。','small'));const check=el('button','核对已发布的新候选','outline');check.disabled=data.pending;check.onclick=()=>formalWork(owner.id,'check',undefined,project);actions.append(check);}row.append(actions);panel.append(row);}}const refresh=el('button','刷新正式审核记录','outline');refresh.disabled=data.loading;refresh.onclick=loadFormalReviews;panel.append(refresh);return panel;}
+  if(r.canOpenVerifiedRepair&&!r.controllerActive&&!r.stopped){
+    const repair=el('button','核对原会话并修复已确认的问题','outline');
+    repair.disabled=data.pending;
+    repair.onclick=()=>formalWork(owner.id,'repair-confirmed',r.operation,project);
+    actions.append(repair,el('p','仅处理两席一致确认，而且不依赖缺失证据的问题。未解决的事项继续阻止通过、接收和发布。','small'));
+  }
+  if(r.result?.repairScope)actions.append(el('p','本轮只作本地修复。已选 '+r.result.repairScope.selected.length+' 项，仍保留 '+r.result.repairScope.withheld.length+' 项待核。接收和发布仍暂停。','small'));
+  if(!r.controllerActive&&r.canResumePreparedTest){
+    const run=el('button','核对原修复并继续尚未启动的登记测试','outline');
+    run.disabled=data.pending;run.onclick=()=>formalWork(owner.id,'resume-prepared-test',r.operation,project);
+    actions.append(run);
+  }
+  if(!r.controllerActive&&!r.canResumePreparedTest&&(r.canCloseEndedFix||r.canCloseExpiredDual||r.canCloseUnsentPeer||r.canCloseSourceInterruptedReview||r.canCheckInterruptedReview||r.canCheckRefusedReview||open(r)&&r.phase!=='awaiting_publication'&&!['native_model_cyber_policy_refused','native_model_refused'].includes(r.detail?.reason))){const resume=el('button',r.canResumeReviewPage?(['fresh_provider_owner_observation_required','fresh_exact_owner_source_required'].includes(r.detail?.reason)?'重新核对委托并继续原审核意见核实':r.detail?.reason==='executor_output_limit'?'核对原会话并继续中断的意见交换':r.detail?.reason==='formal_controller_closing'?'核对原回合并继续中断的补读':'核对两席原会话并继续未发的补读'):r.canCloseEndedFix?'核对并结清原修复占用':r.canCloseExpiredDual?'核对并结清到期审核':r.canCloseUnsentPeer?'核对第二席未派发并结清':r.canCloseSourceInterruptedReview?'核对来源中断并结清':r.canCheckInterruptedReview?'核对原审查中断并结清':r.canCheckRefusedReview?'核对原审查拒绝并结清':'核对并继续原执行','outline');resume.disabled=data.pending;resume.onclick=()=>formalWork(owner.id,'start',r.operation,project);actions.append(resume);}if(!successor&&open(r)){const stop=el('button','停止后续动作','outline');stop.onclick=()=>formalWork(owner.id,'stop',r.operation,project);actions.append(stop);}if(r.phase==='awaiting_publication'&&!r.stopped&&!successor&&!verifierClosed){if(r.automaticContinuation?.exhausted)row.append(el('p','自动核对已达 '+r.automaticContinuation.limit+' 次，可点击下方按钮手动核对已发布的新候选。','small'));const check=el('button','核对已发布的新候选','outline');check.disabled=data.pending;check.onclick=()=>formalWork(owner.id,'check',undefined,project);actions.append(check);}row.append(actions);panel.append(row);}}const refresh=el('button','刷新正式审核记录','outline');refresh.disabled=data.loading;refresh.onclick=loadFormalReviews;panel.append(refresh);return panel;}

@@ -1,0 +1,190 @@
+import {reviewFileBytes} from './implementation-capture.js';
+import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
+import {join} from 'node:path';
+import {randomUUID} from 'node:crypto';
+import {canonical} from './comparison.js';
+import {hash} from './snapshot.js';
+import {LiveProcess,checkCapture,newStage} from './live-process.js';
+import {agyClosedSession} from './agy-permissions.js';
+import {verifyFormalAgyPeer} from './formal-peer.js';
+import {exists,gitReadOnly,ownedProcessGroupEnded,regular} from './repair-workspace.js';
+import {closedFormalReviewThread,interruptedReviewPage,verifyCapturedImplementationResume,nativeCaptureFileLimit} from './repair-native.js';
+import type {QueueFormalRoundHost} from './formal-review-host.js';
+import {primaryReviewPageFile} from './formal-review-material.js';
+
+const fail=():never=>{throw new Error('formal_resume_original_changed');};
+const frames=(b:Buffer)=>b.toString().trim().split('\n').map(line=>JSON.parse(line));
+
+export type ReviewContinuation=NonNullable<Awaited<ReturnType<typeof originalReviewBeforePage>>>;
+
+// The old transports are closed and immutable. Establish continuity from
+// the actual wire and the provider's own history before sending a new page.
+export async function originalReviewBeforePage(host:QueueFormalRoundHost){
+ const prior=await host.endedReviewBeforePage();
+ if(!prior)return null;
+ const {stages,ended}=prior,primary=stages[0]!,peer=stages[1]!,next=stages.at(-1)!;
+ const repair=prior.repair;
+ const active=repair?stages:stages.slice(0,-1);
+ const exchange=next.stage.key.endsWith('/correctness-exchange');
+ const verification=/\/fact-[0-3]$/.test(next.stage.key);
+ const priorPrimary=active.findLast(row=>row.stage.role==='reviewer')!;
+ const priorPeer=active.findLast(row=>row.stage.role==='verifier_impact')!;
+ const lastPrimary=verification||exchange||repair?reviewSegment(priorPrimary,active):Number(next.dispatched);
+ const lastPeer=reviewSegment(priorPeer,active);
+ const primarySource=reviewSegmentPath(primary.stage.directory,lastPrimary);
+ const peerDestination=reviewSegmentPath(peer.stage.directory,lastPeer+(repair?0:1));
+ const interrupted=!repair&&next.dispatched?await interruptedReviewPage(primarySource,'resume'):null;
+ if(interrupted&&(hash(interrupted.previousMessages.at(-1)!.input)!==next.stage.inputSha256||
+   interrupted.binding.sessionId!==primary.returned!.proof.native.sessionId||
+   interrupted.binding.threadId!==primary.returned!.proof.native.threadId||
+   interrupted.binding.inputManifestSha256!==next.stage.materialSha256||
+   interrupted.binding.candidate.H!==next.stage.candidate.H))fail();
+ const initial=primary.stage.directory,impact=peer.stage.directory;
+ const get=(d:string,name:string)=>regular(join(d,name),reviewFileBytes(name,nativeCaptureFileLimit));
+ const json=async(d:string,name:string)=>JSON.parse((await get(d,name)).toString());
+ const read=async(d:string)=>({input:await get(d,'stdin.ndjson'),output:await get(d,'stdout.ndjson')});
+ const original=await read(initial),other=await read(impact);
+ const turns=frames(original.input).filter(r=>r.method==='turn/start');
+ const sealedInitial=!!repair&&lastPrimary===0;
+ const binding=await json(initial,'binding.json'),boundary=sealedInitial?null:await json(initial,'native-boundary-failure.json');
+ const returned=active.filter(s=>s.stage.role==='reviewer'&&!s.returned!.proof.originals['source-continuation.json']);
+ const firstInterrupted=verification&&lastPrimary===0;
+ if(binding.run!==host.directory||binding.workspace!==prior.workspace!.workspace||
+    binding.inputManifestSha256!==host.material.sha256||!binding.formalMaterialPaging||
+    !sealedInitial&&((!firstInterrupted&&boundary.reason!=='formal_live_source_incomplete')||boundary.stage!=='turn_rejected'||
+       canonical(boundary.turnIds)!==canonical(binding.turnIds))||
+    turns.length!==returned.length+Number(firstInterrupted)||binding.turnIds.length!==turns.length||
+    await exists(join(initial,'turn-'+(turns.length+1)+'-intent.json')))fail();
+ const inputs=await json(initial,'inputs.json');
+ if(inputs.length!==turns.length)fail();
+ const primaryEvents=frames(original.output);
+ for(const [i,entry] of returned.entries()){
+   const {stage,returned:receipt}=entry,identity=receipt!.proof.native;
+   const input=turns[i].params?.input?.[0]?.text;
+   const finals=primaryEvents.filter(e=>e.method==='item/completed'&&e.params.threadId===binding.threadId&&
+     e.params.turnId===identity.turnId&&e.params.item.type==='agentMessage'&&e.params.item.phase==='final_answer');
+   if(identity.sessionId!==binding.sessionId||identity.threadId!==binding.threadId||identity.turnId!==binding.turnIds[i]||
+      stage.materialSha256!==host.material.sha256||inputs[i]?.input!==input||hash(input)!==stage.inputSha256||
+      finals.length!==1||canonical(JSON.parse(finals[0].params.item.text))!==canonical(receipt!.result))fail();
+   const page=receipt!.proof.originals[primaryReviewPageFile];
+   if(page&&hash(await get(stage.directory,primaryReviewPageFile))!==page.sha256)fail();
+ }
+ if(!firstInterrupted&&!sealedInitial){
+   const last=returned.at(-1)!.returned!.proof.originals;
+   for(const name of ['binding.json','reconciled-tools.json','thread.json','native-project.json','inputs.json','launch.json','executable.json']){
+     if(hash(await get(initial,name))!==last[name]?.sha256)fail();
+   }
+   // After the last sealed reply only a usage observation is expected.
+   const wire=frames(original.input),tail=wire.slice(wire.findLastIndex(row=>row.method==='turn/start')+1);
+   if(tail.length!==1||tail[0].method!=='account/rateLimits/read'||
+      primaryEvents.filter(e=>!e.method&&e.id===tail[0].id&&e.result?.ordinaryUsageAllowed===true).length!==1)fail();
+ }
+ const sessionId=peer.returned!.proof.native.sessionId;
+ const workspace=join(host.directory,'round-'+host.round+'-impact-project-worktree');
+ const currentPeer=async()=>{
+   if(await gitReadOnly(workspace,['rev-parse','HEAD'])!==host.request.candidate.H||
+      await gitReadOnly(workspace,['status','--porcelain','--untracked-files=all']))fail();
+ };
+ await currentPeer();
+ const expectedInputs:string[]=[],expectedReplies:string[]=[];
+ if(exchange||verification||repair){
+   const closed=repair?await closedFormalReviewThread(primarySource,'resume'):interrupted;
+   if(!closed||!repair&&exchange!==!!closed.previousMessages.at(-1)?.interruptedAnswer)fail();
+   const earlier=active.filter(row=>row.stage.role==='reviewer');
+   const messages=closed!.previousMessages.filter(m=>m.final!==null);
+   if(messages.length!==earlier.length)fail();
+   for(const [i,entry] of earlier.entries()){
+     const message=messages[i]!,known=entry.returned!;
+     if(message.turnId!==known.proof.native.turnId||known.proof.native.sessionId!==binding.sessionId||
+        hash(message.input)!==(known.proof.followupSha256??entry.stage.inputSha256)||
+        canonical(JSON.parse(message.final!))!==canonical(known.result))fail();
+     const attachment=known.proof.originals[primaryReviewPageFile];
+     if(attachment&&hash(await get(entry.stage.directory,primaryReviewPageFile))!==attachment.sha256)fail();
+   }
+ }
+ const previousPeer=active.filter(row=>row.stage.role==='verifier_impact');
+ const parts=new Map<number,typeof previousPeer>();
+ for(const row of previousPeer){
+   const segment=reviewSegment(row,active);
+   if(segment!==(parts.size-1)&&segment!==parts.size)fail();
+   if(!parts.has(segment))parts.set(segment,[]);
+   parts.get(segment)!.push(row);
+ }
+ for(const [segment,late] of parts){
+   const dir=reviewSegmentPath(impact,segment),wire=segment?await read(dir):other,tx=frames(wire.input),rx=frames(wire.output);
+   await checkCapture(dir);
+   const requests=tx.filter(r=>r.method==='session/prompt');
+   if(!late.length||requests.length!==late.length||!agyClosedSession(tx,rx,sessionId)||
+      !ownedProcessGroupEnded((await json(dir,'process.json')).pid))fail();
+   for(const [index,stage] of late.entries()){
+     const saved=stage.returned!,proof=saved.proof;
+     if(proof.native.sessionId!==sessionId||
+        hash(requests[index].params.prompt[0].text)!==stage.stage.inputSha256)fail();
+     const evidence:Record<string,Buffer>={};
+     for(const name of Object.keys(proof.originals)){
+       if(name==='source-continuation.json'||name==='exchange-continuation.json')continue;
+       const b=await get(name==='agy-review-input.json'?stage.stage.directory:dir,name);
+       const ref=proof.originals[name];
+       if(!ref||ref.bytes>b.length||hash(b.subarray(0,ref.bytes))!==ref.sha256)fail();
+       evidence[name]=b.subarray(0,ref.bytes);
+     }
+     const closing=index===late.length-1;
+     if(closing)Object.assign(evidence,{'exit.json':await get(dir,'exit.json'),'stdin.ndjson':wire.input,'stdout.ndjson':wire.output});
+     verifyFormalAgyPeer(host.request,stage.stage,proof.native,evidence,saved.result.finalText,closing);
+     expectedInputs.push(requests[index].params.prompt[0].text);expectedReplies.push(saved.result.finalText);
+   }
+ }
+ const launch=await json(impact,'launch.json');
+ const location=join(host.directory,'peer-history-'+randomUUID());
+ await newStage(location);
+ const reader=new LiveProcess(location,launch.command,launch.args,workspace,process.env,undefined,launch.executableSelection,'acp');
+ reader.useFormalReviewOutput();
+ try{
+   await reader.request('initialize',frames(other.input)[0].params,30000);
+   await reader.request('session/load',{sessionId,cwd:workspace,mcpServers:[]},60000);
+   await reader.request('session/close',{sessionId},30000);
+ }finally{await reader.close();}
+ await checkCapture(location);
+ const replay=await read(location),events=frames(replay.output),methods=frames(replay.input);
+ const updates=events.filter(e=>e.method==='session/update');
+ const chunks=(kind:string)=>updates.filter(u=>u.params.update.sessionUpdate===kind).map(u=>u.params.update.content?.text).join('');
+ if(!ownedProcessGroupEnded((await json(location,'process.json')).pid)||
+    canonical(methods.map(r=>r.method))!==canonical(['initialize','session/load','session/close'])||
+    !agyClosedSession(methods,events,sessionId)||updates.some(u=>u.params.sessionId!==sessionId)||
+    chunks('user_message_chunk')!==expectedInputs.join('')||chunks('agent_message_chunk')!==expectedReplies.join(''))
+    throw new Error('formal_resume_peer_history_changed');
+ await currentPeer();
+ const summary={head:host.request.candidate.H,operation:host.operation,ended,location,historySha256:hash(replay.output),
+   next:repair?'round-'+host.round+'/repair-scope':next.stage.key,inputSha256:repair?repair.priorResultSha256:next.stage.inputSha256,
+   sessionId,primarySession:binding.sessionId};
+ return {initial,impact,sessionId,summary,exchange,verification,primarySource,peerDestination,repair,
+   primarySegment:lastPrimary+1,peerSegment:lastPeer+1,interrupted:interrupted?{
+   turnId:interrupted.binding.turnIds.at(-1)!,sessionId:interrupted.binding.sessionId,proofSha256:interrupted.proofSha256
+ }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer};
+}
+
+export type ConfirmedPageContinuation={
+ operation:string;key:string;inputSha256:string;followupSha256:string;sessionId:string;priorTurnId:string;
+ interruptedCaptureSha256:string;
+};
+const checkedPages=new WeakSet<ConfirmedPageContinuation>();
+export function checkPageContinuation(value:ConfirmedPageContinuation){
+ if(!checkedPages.has(value))throw new Error('formal_review_interruption_unconfirmed');
+}
+// Mint a one-stage proof only after both fresh thread/read observations
+// surrounding thread/resume have independently confirmed the interrupted turn.
+export async function confirmPageContinuation(continuation:ReviewContinuation,directory:string,followupSha256:string){
+ const original=continuation.interrupted,summary=continuation.summary;
+ if(!original||directory!==continuation.primarySource+'-continued')return fail();
+ const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
+ const binding=JSON.parse((await read('binding.json')).toString()),sent=frames(await read('stdin.ndjson'));
+ const link=JSON.parse((await read('implementation-resume.json')).toString());
+ if(binding.sessionId!==original.sessionId||binding.run!==join(continuation.initial,'..')||
+    binding.turnIds.length||!binding.nativeResumeReplyId||sent.some(frame=>frame.method==='turn/start')||
+    link.proofSha256!==original.proofSha256||link.source!==continuation.primarySource)return fail();
+ await verifyCapturedImplementationResume(directory,binding,sent,await read('stdout.ndjson'));
+ const proof=Object.freeze({operation:summary.operation,key:summary.next,inputSha256:summary.inputSha256,followupSha256,
+   sessionId:original.sessionId,priorTurnId:original.turnId,interruptedCaptureSha256:original.proofSha256});
+ checkedPages.add(proof);
+ return proof;
+}

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {formalBatch,formalReviewNext,formalSynthesisNext,formalDisagreements,sameFormalCandidate,validateFormalReview,validateFormalVerification,type FormalReview} from '../../src/formal-review-contract.js';
+import {verifiedRepairBasis,verifiedRepairScope,dualFormalBatch,formalBatch,formalReviewNext,formalSynthesisNext,formalDisagreements,sameFormalCandidate,validateFormalReview,validateFormalVerification,type FormalReview} from '../../src/formal-review-contract.js';
 const candidate={repository:'fixture/review',pr:7,H:'a'.repeat(40),B:'b'.repeat(40),target:'main',requirementsSha256:'c'.repeat(64)},input='d'.repeat(64);
 const report=(extra:Partial<FormalReview>={}):FormalReview=>({candidateH:candidate.H,reviewedInputSha256:input,verdict:'PASS',report:'Explicit protocol fixture, no real review.',findings:[],coverageGaps:[],ownerQuestions:[],...extra});
 for(const findings of [[],[{id:'P2',priority:2 as const,description:'Recorded optional concern',evidence:['fixture:caller']}]] )test('complete direct formal PASS ends without verification or repair: '+findings.length,()=>{
@@ -20,4 +20,41 @@ test('all P0/P1 enter one immutable batch and each independent verification must
 test('H, B, target and adopted requirements changes each invalidate the previous formal candidate',()=>{
  for(const change of [{H:'e'.repeat(40)},{B:'e'.repeat(40)},{target:'release'},{requirementsSha256:'f'.repeat(64)}])assert.equal(sameFormalCandidate(candidate,{...candidate,...change}),false);
  assert.equal(sameFormalCandidate(candidate,{...candidate}),true);
+});
+
+test('the whole paged batch with more than forty questions requires every original ID',()=>{
+ const page=(letter:string)=>validateFormalReview(report({verdict:'REWORK_REQUIRED',
+   findings:Array.from({length:15},(_,i)=>({id:letter+i,priority:1 as const,description:'Case '+letter+i,evidence:['input '+i]})),
+   coverageGaps:['missing proof '+letter]}),candidate.H,input);
+ const batch=dualFormalBatch(candidate,[page('A'),page('B')],[page('C')],true);
+ assert.ok(batch);
+ assert.equal(batch.findings.length,48);
+ const assessments=batch.findings.map(f=>({id:f.id,decision:'confirmed',report:'Independent observation',evidence:['verified '+f.id]}));
+ const value={candidateH:candidate.H,batchSha256:batch.sha256,report:'Every finding was checked',assessments};
+ assert.equal(validateFormalVerification(value,batch).assessments.length,48);
+ for(const changed of [assessments.slice(0,40),assessments.concat(assessments[0]!),
+    [...assessments.slice(0,-1),assessments[0]!],[...assessments.slice(0,-1),{...assessments.at(-1),id:'other'}]])
+    assert.throws(()=>validateFormalVerification({...value,assessments:changed},batch),/complete_batch/);
+});
+
+test('limited repair cannot select gaps, disagreement, unconfirmed work or an issue without its own evidence',()=>{
+ const batch=dualFormalBatch(candidate,[report({verdict:'REWORK_REQUIRED',coverageGaps:['missing receipt'],
+   findings:['yes','conditional','disputed','unproven','refuted'].map(id=>({id,priority:1,description:id,evidence:['test.mjs']}))})],[report()],true)!;
+ const reply=(peer:boolean)=>validateFormalVerification({candidateH:candidate.H,batchSha256:batch.sha256,report:'individual assessment',
+   assessments:batch.findings.map(({id})=>({id,report:'fixture basis',evidence:['sample.js'],
+     decision:id.endsWith(':refuted')||peer&&id.endsWith(':disputed')?'refuted':id.endsWith(':unproven')?'needs_evidence':'confirmed'}))},batch);
+ const basis=verifiedRepairBasis(batch,reply(false),reply(true));
+ assert.deepEqual(basis.eligible,['correctness:yes','correctness:conditional']);
+ assert.equal(basis.unresolved.length,3);
+ const approved={id:'correctness:yes',independent:true,basis:'Unit behavior fixed by the fixture',evidence:['test.mjs']};
+ const wait={id:'correctness:conditional',independent:false,basis:'Requires the missing receipt',evidence:[]};
+ const scope={candidateH:candidate.H,batchSha256:batch.sha256,items:[approved,wait]};
+ const bounded=verifiedRepairScope(basis,scope);
+ assert.deepEqual(bounded.selected,[approved.id]);assert.equal(bounded.publication,false);
+ assert.deepEqual(bounded.withheld,[...basis.unresolved,wait.id]);
+ for(const id of [...basis.unresolved,'correctness:refuted','invented'])
+   assert.throws(()=>verifiedRepairScope(basis,{...scope,items:[{...approved,id},wait]}),/formal_repair_scope_unverified/);
+ for(const changed of [{candidateH:'1'.repeat(40)},{batchSha256:input},{items:[approved]},
+     {items:[approved,approved]},{items:[{...approved,evidence:[]},wait]},{items:[{...approved,independent:null},wait]}])
+   assert.throws(()=>verifiedRepairScope(basis,{...scope,...changed}),/formal_repair_scope_unverified/);
 });

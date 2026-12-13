@@ -10,7 +10,7 @@ import {hash} from './snapshot.js';
 import {canonical} from './comparison.js';
 import {LiveProcess,newStage} from './live-process.js';
 import {capturedExternalExecutable,selectExternalExecutable,type ExternalExecutable} from './external-executable.js';
-import {commandApprovalPair,type ResultBinding} from './codex-results.js';
+import {commandApprovalPair,commandTerminals,type ResultBinding} from './codex-results.js';
 import {codexCyberPolicyRefusal} from './repair-native.js';
 import {agyClosedPendingPrompt,agyClosedPromptTerminal,agyClosedSession,agyCommandPermission,agyPermissionTimedOut,agyPermissionTranscript,verifyAgyPermissionReplies} from './agy-permissions.js';
 import type {FormalCaptureGap,FormalStage} from './formal-review-store.js';
@@ -138,6 +138,7 @@ function capturedRead(directory:string,files:Lane['files']){
 // approval in the original stream, including those before a material page.
 // Never turn a pending command or an unknown request into a closed review.
 function refusedReviewToolsEnded(binding:ResultBinding,sent:any[],received:any[]){
+  const terminal=commandTerminals(binding,sent,received);
   const started=new Map<string,string>(),ended=new Set<string>(),approved:{turnId:string;itemId:string}[]=[];
   const replies=new Map<string|number,any>();
   for(const row of sent)if(!row.method&&Object.hasOwn(row,'id')){
@@ -153,15 +154,15 @@ function refusedReviewToolsEnded(binding:ResultBinding,sent:any[],received:any[]
       replies.delete(row.id);
     }
     if(row.method==='turn/completed'&&p?.turn?.items?.some((item:any)=>item.type==='commandExecution'&&
-       (started.get(item.id)!==p.turn.id||!ended.has(item.id)||!['completed','failed'].includes(item.status))))return false;
+       (started.get(item.id)!==p.turn.id||!ended.has(item.id)||(item.status==='declined'?!terminal(item,p.turn.id):!['completed','failed'].includes(item.status)))))return false;
     if(!['item/started','item/completed'].includes(row.method)||p?.item?.type!=='commandExecution')continue;
-    const {id,status,exitCode}=p.item;
+    const {id}=p.item;
     if(p.threadId!==binding.threadId||!binding.turnIds.includes(p.turnId)||typeof id!=='string'||!id)return false;
     if(row.method==='item/started'){
       if(started.has(id))return false;
       started.set(id,p.turnId);
     }else{
-      if(started.get(id)!==p.turnId||ended.has(id)||!['completed','failed'].includes(status)||!Number.isInteger(exitCode))
+      if(started.get(id)!==p.turnId||ended.has(id)||!terminal(p.item,p.turnId))
         return false;
       ended.add(id);
     }
@@ -209,7 +210,7 @@ function readEndedReviewOriginal(directory:string,files:Lane['files'],refused=fa
      canonical(sent)!==canonical(JSON.parse(read('expected-requests.json')))||
      !ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||!knownTerminal||final&&(count>1||terminal))
     throw interruptedUnverified();
-  return {binding,launch,inputSha256:inputs.at(-1)!,inputs};
+  return {binding,launch,inputSha256:inputs.at(-1)!,inputs,commandEnded:commandTerminals(binding,sent,received)};
 }
 
 function checkEndedFormalReview(directory:string,stage:FormalStage,workspace:string,executable:string,refused=false,earlier:ReturnedStageCapture[]=[]){
@@ -584,7 +585,7 @@ function verifyInterruptedReview(directory:string,original:string,lane:Lane,proo
      canonical(Object.keys(proof.files).sort())!==canonical([...closedCaptureFiles].sort())||
      canonical(Object.keys(lane.files).sort())!==canonical([...reviewOriginalFiles].sort()))
     throw interruptedUnverified();
-  const {binding,launch,inputs}=readEndedReviewOriginal(original,lane.files,false,lane.inputs.length);
+  const {binding,launch,inputs,commandEnded}=readEndedReviewOriginal(original,lane.files,false,lane.inputs.length);
   const lookup=join(directory,proof.name),files=readCaptureGapOriginals(lookup,closedCaptureFiles,proof.files);
   const read=capturedRead(lookup,files),readLaunch=JSON.parse(read('launch.json'));
   const sent=read('stdin.ndjson').trimEnd().split('\n').map(line=>JSON.parse(line));
@@ -603,7 +604,7 @@ function verifyInterruptedReview(directory:string,original:string,lane:Lane,proo
      thread.turns.some((t:any,i:number)=>t.id!==binding.turnIds[i]||i<inputs.length-1&&t.status!=='completed')||
      turn.status!=='interrupted'||!Array.isArray(turn.items)||turn.items.some((item:any)=>
        !allowed.has(item.type)||item.type==='agentMessage'&&item.phase==='final_answer'||
-       item.type==='commandExecution'&&(!['completed','failed'].includes(item.status)||!Number.isSafeInteger(item.exitCode))))
+       item.type==='commandExecution'&&!commandEnded(item,turn.id)))
     throw interruptedUnverified();
 }
 

@@ -14,7 +14,6 @@ const text=(v:unknown,max=128000):v is string=>typeof v==='string'&&!!v.trim()&&
 const strings=(v:unknown,max:number):v is string[]=>Array.isArray(v)&&v.length<=max&&v.every(s=>text(s,16000));
 export const formalMaterialPageTurns=48;
 const reviewFindingLimit=20;
-export const formalVerificationFindingLimit=2*reviewFindingLimit;
 const findingIdLimit=128;
 const object=(properties:Record<string,unknown>)=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
 const str={type:'string'},texts={type:'array',items:str};
@@ -120,12 +119,16 @@ export function dualReviewDecision(request:{candidate:FormalCandidate;material:{
 }
 type VerificationBatch=ReturnType<typeof formalBatch>;
 // Keep the original digest in every part's identity. Old single-part requests
-// and stage names stay byte compatible. Each model reply still has a 40 item cap.
+// and stage names stay byte compatible. New parts target 40 items apiece.
+export const formalVerificationFindingLimit=40;
 export const formalVerificationParts=4;
 export const extraVerificationTurns=(formalVerificationParts-1)*4;
-export function verificationParts(batch:VerificationBatch){
+export function verificationParts(batch:VerificationBatch,originalDigest?:string){
   const count=Math.ceil(batch.findings.length/formalVerificationFindingLimit);
-  if(!count||count>formalVerificationParts)throw new Error('formal_dual_blocking_findings_limit');
+  // A previously delivered whole batch retains its original identity. When
+  // four parts are insufficient, the transport still checks actual byte limits.
+  if(!count)throw new Error('formal_empty_batch_not_allowed');
+  if(originalDigest===batch.sha256||count>formalVerificationParts)return [{batch,suffix:'',parent:undefined}];
   return Array.from({length:count},(_,index)=>{
     if(count===1)return {batch,suffix:'',parent:undefined};
     const parent={batchSha256:batch.sha256,total:batch.findings.length,index:index+1,count};
@@ -136,6 +139,7 @@ export function verificationParts(batch:VerificationBatch){
   });
 }
 export function combineVerification(batch:VerificationBatch,replies:unknown[]):FormalVerification{
+  if(replies.length===1)return validateFormalVerification(replies[0],batch);
   const parts=verificationParts(batch);
   if(parts.length!==replies.length)throw new Error('formal_complete_batch_verification_required');
   const verified=parts.map((part,i)=>validateFormalVerification(replies[i],part.batch));
@@ -147,12 +151,15 @@ export function combineVerification(batch:VerificationBatch,replies:unknown[]):F
 }
 export function validateFormalVerification(value:unknown,batch:ReturnType<typeof formalBatch>):FormalVerification{
   const r=validateFormalVerificationReport(value,batch.candidate.H,batch.sha256);
-  if(r.assessments.length!==batch.findings.length||r.assessments.some(a=>!batch.findings.some(f=>f.id===a.id)))throw new Error('formal_complete_batch_verification_required');
+  // A paged review has more than two reports. Validate the exact frozen
+  // set, including evidence gaps, rather than assuming one report per seat.
+  const ids=new Set(batch.findings.map(f=>f.id));
+  if(ids.size!==batch.findings.length||r.assessments.length!==ids.size||r.assessments.some(a=>!ids.has(a.id)))throw new Error('formal_complete_batch_verification_required');
   return structuredClone(r);
 }
 export function validateFormalVerificationReport(value:unknown,H:string,batchSha256:string):FormalVerification{
   const r=value as FormalVerification;
-  if(!exactKeys(r,['candidateH','batchSha256','report','assessments'])||r.candidateH!==H||r.batchSha256!==batchSha256||!isAuthorityDigest(batchSha256)||!text(r.report)||!Array.isArray(r.assessments)||r.assessments.length>formalVerificationFindingLimit||new Set(r.assessments.map(a=>a.id)).size!==r.assessments.length||r.assessments.some(a=>!exactKeys(a,['id','decision','report','evidence'])||!text(a.id,findingIdLimit+'correctness:'.length)||!['confirmed','refuted','needs_evidence'].includes(a.decision)||!text(a.report)||!strings(a.evidence,20)||a.decision!=='needs_evidence'&&!a.evidence.length))throw new Error('formal_complete_batch_verification_required');return structuredClone(r);
+  if(!exactKeys(r,['candidateH','batchSha256','report','assessments'])||r.candidateH!==H||r.batchSha256!==batchSha256||!isAuthorityDigest(batchSha256)||!text(r.report)||!Array.isArray(r.assessments)||new Set(r.assessments.map(a=>a.id)).size!==r.assessments.length||r.assessments.some(a=>!exactKeys(a,['id','decision','report','evidence'])||!text(a.id,findingIdLimit+'correctness:'.length)||!['confirmed','refuted','needs_evidence'].includes(a.decision)||!text(a.report)||!strings(a.evidence,20)||a.decision!=='needs_evidence'&&!a.evidence.length))throw new Error('formal_complete_batch_verification_required');return structuredClone(r);
 }
 export function sameFormalCandidate(a:FormalCandidate,b:FormalCandidate){return canonical(a)===canonical(b);}
 export function formalDisagreements(fact:FormalVerification,impact:FormalVerification){
@@ -165,3 +172,42 @@ export function formalSynthesisNext(synthesis:FormalVerification,disagreements:s
   return synthesis.assessments.some(a=>a.decision==='confirmed')?'authorized_fix' as const:'reviewer_refutation_conclusion' as const;
 }
 export const parseFormalReportText=(raw:string)=>JSON.parse(/^\s*\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}\s*$/.exec(raw)?.[1]??raw);
+
+// The review remains blocked. A finding is a candidate for local work only
+// when both independent assessments confirmed the same frozen code issue.
+export function verifiedRepairBasis(batch:ReturnType<typeof formalBatch>,first:FormalVerification,second:FormalVerification){
+  const fact=validateFormalVerification(first,batch),peer=validateFormalVerification(second,batch);
+  const a=new Map(fact.assessments.map(item=>[item.id,item.decision]));
+  const b=new Map(peer.assessments.map(item=>[item.id,item.decision]));
+  const eligible:string[]=[],unresolved:string[]=[];
+  for(const {id} of batch.findings){
+    if(a.get(id)==='refuted'&&b.get(id)==='refuted')continue;
+    if(!isFormalCoverageFinding(id)&&a.get(id)==='confirmed'&&b.get(id)==='confirmed')eligible.push(id);
+    else unresolved.push(id);
+  }
+  return {candidateH:batch.candidate.H,batchSha256:batch.sha256,eligible,unresolved};
+}
+type Basis=ReturnType<typeof verifiedRepairBasis>;
+export const verifiedScopeSchema=object({candidateH:str,batchSha256:str,items:{type:'array',items:object({
+  id:str,independent:{type:'boolean'},basis:str,evidence:texts
+})}});
+export type VerifiedScopeReport={candidateH:string;batchSha256:string;
+  items:{id:string;independent:boolean;basis:string;evidence:string[]}[]};
+export function validateScopeReport(value:unknown,H:string):VerifiedScopeReport{
+  const r=value as VerifiedScopeReport;
+  if(!exactKeys(r,['candidateH','batchSha256','items'])||r.candidateH!==H||!isAuthorityDigest(r.batchSha256)||
+     !Array.isArray(r.items)||r.items.some(item=>!exactKeys(item,['id','independent','basis','evidence'])||
+       !text(item.id,160)||isFormalCoverageFinding(item.id)||typeof item.independent!=='boolean'||
+       !text(item.basis,16000)||!strings(item.evidence,20)||item.independent&&!item.evidence.length)||
+     new Set(r.items.map(x=>x.id)).size!==r.items.length)throw new Error('formal_repair_scope_unverified');
+  return structuredClone(r);
+}
+export function verifiedRepairScope(basis:Basis,value:unknown){
+  const report=validateScopeReport(value,basis.candidateH);
+  const byId=new Map(report.items.map(item=>[item.id,item]));
+  if(!basis.unresolved.length||!basis.eligible.length||report.batchSha256!==basis.batchSha256||
+     byId.size!==basis.eligible.length||!basis.eligible.every(id=>byId.has(id)))throw new Error('formal_repair_scope_unverified');
+  const selected=basis.eligible.filter(id=>byId.get(id)!.independent);
+  return {batchSha256:basis.batchSha256,reportSha256:hash(canonical(report)),selected,
+    withheld:[...basis.unresolved,...basis.eligible.filter(id=>!byId.get(id)!.independent)],publication:false as const};
+}

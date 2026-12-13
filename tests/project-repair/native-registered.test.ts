@@ -14,7 +14,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','brackets','ignored-target','dir-to-file','staged-dir-to-file','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','timeout-declined','permission','api','changed-api','changed-selection','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','brackets','ignored-target','dir-to-file','staged-dir-to-file','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t,undefined,scenario.endsWith('dir-to-file'));
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -24,9 +24,9 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    workspaceRequest:{...f.request,executionRoot:root,allowedPaths:[],projectFiles:true,nativeWorkingTree:true,
      authorization:{...f.request.authorization,maxRepairRounds:1}}};
  const timeout=scenario.startsWith('timeout'),moved=scenario.endsWith('-mv');
- const api=['api','changed-api','default-api','changed-account','no-fee'].includes(scenario),implicit=scenario==='default-api';
- const correction=['correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api','default-api','changed-account','no-fee'].includes(scenario);
- const endpoint=join(f.root,'account-endpoint');
+ const api=['api','changed-api','changed-selection','default-api','changed-account','no-fee'].includes(scenario),implicit=scenario==='default-api';
+ const correction=['correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api','changed-selection','default-api','changed-account','no-fee'].includes(scenario);
+ const endpoint=join(f.root,'account-endpoint'),selector=join(f.root,'selected-credential');
  let script=await readFile(f.config.codexExecutable,'utf8');
  if(api){
    const oldHome=process.env.CODEX_HOME,oldBase=process.env.OPENAI_BASE_URL;
@@ -38,26 +38,45 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    await writeFile(join(f.root,'auth.json'),'synthetic account A');
    if(implicit)process.env.OPENAI_BASE_URL='https://example.test/custom/private';
    await writeFile(endpoint,'https://api.example.test/v1');
+   if(scenario==='changed-selection'){
+     for(const k of ['OPENAI_API_KEY','CODEX_API_KEY']){
+       const prior=process.env[k];process.env[k]='fixture-'+randomUUID();
+       t.after(()=>{if(prior===undefined)delete process.env[k];else process.env[k]=prior;});
+     }
+     await writeFile(selector,'OPENAI_API_KEY');
+     script=script.replace("model_provider:'openai'", "model_providers:{openai:{env_key:fs.readFileSync("+JSON.stringify(selector)+",'utf8')}},model_provider:'openai'");
+   }
    script=script.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}")
      .replace("model_provider:'openai'",implicit?"model_provider:null":"model_provider:'openai',openai_base_url:fs.readFileSync("+JSON.stringify(endpoint)+",'utf8')");
  }
- if(scenario==='permission')script=script.replaceAll("approvalPolicy:'never'","approvalPolicy:'on-request'");
+ if(scenario==='permission'||scenario==='timeout-declined')script=script.replaceAll("approvalPolicy:'never'","approvalPolicy:'on-request'");
  const testCode=String.raw`
  const scenario='${scenario}',stored=trace+'.original';
+ const declined={type:'commandExecution',command:'touch declined-sample.txt',cwd:process.cwd(),id:'local-1',status:'declined',exitCode:null};
  const report=()=>finish({candidateH:context.taskAndEvidence.project.candidateH,decision:'implemented',report:'Fixture registered test'});
  const edit=wrong=>fs.writeFileSync('src/normalize.mjs','export function normalizeLabel(value,fallback="'+(wrong?'Wrong':'Untitled')+'"){return value.trim() || fallback;}\n// native\n');
  if(m.method==='thread/read'||m.method==='thread/resume'){
    thread=JSON.parse(fs.readFileSync(stored,'utf8'));thread.ephemeral=false;
-   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:${timeout}?'interrupted':'completed',items:[]}];turn=1;
+   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:${timeout}?'interrupted':'completed',items:scenario==='timeout-declined'?[declined]:[]}];turn=1;
    emit({id:m.id,result:{thread,model:${api&&!implicit?"'fixture-astra'":"'fixture'"},modelProvider:'openai',reasoningEffort:${api&&!implicit?"'max'":"'high'"},cwd:thread.cwd,
      sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:scenario==='permission'?'on-request':'never',instructionSources:[]}});return;
  }
  if(m.method==='thread/start'&&(m.params.dynamicTools?.length!==1||m.params.dynamicTools[0].name!=='tongxu_run_tests'||m.params.sandbox!==undefined))throw Error('fixture_profile_changed');
+ if(!m.method&&m.id===0){
+   if(m.result.decision!=='decline')throw Error('expected_decline');
+   emit({method:'item/completed',params:{threadId:thread.id,turnId:current,completedAtMs:Date.now(),item:declined}});return;
+ }
  if(!m.method&&m.id==='approval2'){
    if(m.result.decision!=='accept')throw Error('fixture_wrong_command_decision');
    edit(false);tool('tongxu_run_tests',{});return;
  }
  if(!m.method&&stage==='tongxu_run_tests'&&m.result){
+   if(scenario==='timeout-declined'){
+     emit({method:'item/started',params:{threadId:thread.id,turnId:current,item:{...declined,status:'inProgress'}}});
+     emit({id:0,method:'item/commandExecution/requestApproval',params:{
+       threadId:thread.id,turnId:current,kind:'command',environmentId:'local',itemId:declined.id,
+       cwd:declined.cwd,command:declined.command,availableDecisions:['accept','cancel']}});return;
+   }
    if(${timeout})return;
    if(scenario==='changed')fs.appendFileSync('src/normalize.mjs','// changed after test\n');
    if(${correction}&&turn===1&&JSON.parse(m.result.contentItems[0].text).passed){edit(true);tool('tongxu_run_tests',{});return;}
@@ -116,7 +135,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  const {plan,operation}=await prepareIssueImplementation(f.configPath,request,root);
  const sha=hash(await readFile(plan));
  let launches=0;
- const gate={async refresh(){},check(effect?:()=>void){effect?.();},unsent(){},beforeFirstInput(){},dispatch(){launches++;},correctionBootstrapEnded(){if(scenario!=='changed-api'&&scenario!=='changed-account')assert.fail();}};
+ const gate={async refresh(){},check(effect?:()=>void){effect?.();},unsent(){},beforeFirstInput(){},dispatch(){launches++;},correctionBootstrapEnded(){if(scenario!=='changed-api'&&scenario!=='changed-account'&&scenario!=='changed-selection')assert.fail();}};
  const state:any={phase:'returned',requestSha256:hash(canonical(request)),plan:{operationRoot:operation,request,path:plan,sha256:sha,workspace:join(root,'workspace')}};
  const decisions:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>[]=[];
  const entry={...gate,nativeCommandSession:(...args:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>)=>{decisions.push(args);}};
@@ -132,7 +151,15 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    return;
  }
  if(timeout){
-   await assert.rejects(run,/executor_wait_timeout/);
+   const pending=run();
+   if(scenario==='timeout-declined'){
+     while(!decisions[0]?.[0].currentCommandApproval())await Promise.race([delay(20),pending]);
+     const [session,respond]=decisions[0]!,current=session.currentCommandApproval()!;
+     assert.ok(current.allowOnce);assert.equal(current.command,'touch declined-sample.txt');
+     await respond(current.sha256,'decline');
+     assert.equal(session.currentCommandApproval(),null);
+   }
+   await assert.rejects(pending,/executor_wait_timeout/);
    const options={controllerReturned:true,checkId:randomUUID(),generation:1};
    const interrupted={...state,operation:randomUUID(),reason:'executor_wait_timeout',phase:'active_or_unknown'};
    const proof=await readEndedNativeImplementationFailure(interrupted,options);
@@ -179,8 +206,9 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
      await assert.rejects(runValidationCorrection(failure,request,ref,input,null,entry),/billing_route_changed/);
      assert.equal(launches,1);return;
    }
-   if(scenario==='changed-api'){
-     await writeFile(endpoint,'https://api.example.test/other');
+   if(scenario==='changed-api'||scenario==='changed-selection'){
+     if(scenario==='changed-selection')await writeFile(selector,'CODEX_API_KEY');
+     else await writeFile(endpoint,'https://api.example.test/other');
      await assert.rejects(runValidationCorrection(failure,request,ref,input,null,entry),/billing_route_unverified/);
      assert.equal(launches,1);return;
    }
@@ -197,6 +225,18 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
      assert.equal(session.currentCommandApproval(),null);
    }
    result=await pending;
+   if(scenario==='permission'){
+     const {IssueImplementationControls}=await import('../../src/issue-implementation-controls.js');
+     const recovery={...state,id:request.id,task:request.task,H0:request.workspaceRequest.candidate.H,result:null};
+     const read=()=>IssueImplementationControls.prototype['releasedCorrection'](recovery);
+     assert.equal((await read()).H1,result.H1);
+     const directory=join(operation,'validation-correction');
+     const handoff=join(directory,(await readdir(directory)).find(p=>/^handoff-.*-1\.json$/.test(p))!);
+     const original=await readFile(handoff);
+     await writeFile(handoff,JSON.stringify({...JSON.parse(original.toString()),sessionContinuity:'new_implementer_context'}));
+     await assert.rejects(read,/implementation_validation_recovery_writer_changed/);
+     await writeFile(handoff,original);assert.equal(launches,2);
+   }
    if(api)assert.equal(result.nativeRuntime.billingRoute,'native_api_account');
    assert.equal(result.nativeSessionResumed,true);
    if(scenario==='still-failing'){

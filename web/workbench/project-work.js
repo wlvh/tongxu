@@ -378,9 +378,14 @@ function renderProjectWork(){
     }
     if(current?.execution?.status==='failed')section.append(el('p',current.execution.failureKind==='ended_project_edit_rejected_before_registration'?'实施者尝试替换文件时缺少原摘要，宿主在登记写入前拒绝了该次调用。原文件已核实，尚无成功提交。':current.execution.failureKind==='ended_project_read_rejection'?'本次项目读取被拒绝，已核实原执行结束，文件保持原提交。':current.execution.failureKind==='ended_readonly_timeout'?'本次实施超时已结束。没有完整模型报告、改动或成功提交。':current.execution.failureKind==='ended_native_implementation_timeout'?'原生实施已中断，现场已保留。当前没有完整实施报告或受测提交。':'登记验证明确失败。完整报告与原改动保留，未生成成功提交。','github-error'));
     if(current?.execution?.reason&&!active)section.append(el('p',projectWorkError(current.execution.reason),'github-error'));
+    // The summary identifies the current request. Only the matching live
+    // detail carries its one-time command and the digest for this decision.
+    const running=current?.execution;
+    const implementationCommand=running?.controllerActive&&running.id&&!current.stopRequested?
+      d.detail.execution?.requests?.find(request=>request.id===running.id&&request.controllerActive)?.nativeCommand:null;
     const nativeCommands=[
-      ...(d.detail.execution?.requests||[]).filter(r=>r.controllerActive&&r.nativeCommand).map(r=>({
-        title:(r.nativeCommand.provider||'Codex')+' 正等待这条命令的决定',command:r.nativeCommand,requestId:r.id})),
+      ...(implementationCommand?[{title:(implementationCommand.provider||'Codex')+' 正等待这条命令的决定',
+        command:implementationCommand,requestId:running.id}]:[]),
       ...(d.detail.reviewCommands||[]).map(command=>({title:(command.provider||'Antigravity')+' 正等待'+({issue:' Issue 审核',integration:'组合审核',supplement:'补充要求审核',preparation:'工程准备',explanation:'交付解读'}[command.kind])+'的命令决定',
         command,requestId:item.requestId,review:command.kind}))
     ];

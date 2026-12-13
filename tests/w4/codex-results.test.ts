@@ -7,13 +7,34 @@ import { mkdtemp, readFile, writeFile, lstat, rm, symlink, realpath } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { importResult, parseCodexResult, prepareHandoff, validateBinding, RESULT_BYTES, type ResultBinding } from '../../src/codex-results.js';
+import { commandTerminals, localCommandRequest, importResult, parseCodexResult, prepareHandoff, validateBinding, RESULT_BYTES, type ResultBinding } from '../../src/codex-results.js';
 import { hash } from '../../src/snapshot.js';
 
 // Reuse the complete offline scenarios for each retained exact schema. These are
 // synthetic frames, not native model evidence or rewritten native captures.
 for (const version of ['0.159.2', '0.163.0-alpha.10.2'] as const) describe(version, () => {
 const binding = (): ResultBinding => ({ schemaVersion: 1, protocol: `codex-app-server/${version}`, sourceKind: 'fixture', role: 'reviewer', run: 'fixture-run', sessionId: 'session-root', threadId: 'thread-root', turnIds: ['turn-one', 'turn-two'], workspace: '/fixture', scopeSource: 'fixture:scope', arrangementSource: 'fixture:arrangement', inputManifestSha256: '1'.repeat(64), promptSha256: '2'.repeat(64), candidate: { repository: 'fixture/repo', pr: 16, H: 'a'.repeat(40), B: 'b'.repeat(40), target: 'fixture-base' } });
+test('a declined command needs its own local approval request and reply, without an exit code',()=>{
+ const b={...binding(),nativeCommandApproval:true as const},cmd={id:'one',type:'commandExecution',command:'touch sample.txt',cwd:'/fixture'};
+ const scope={threadId:b.threadId,turnId:b.turnIds[0]!},finished={...cmd,status:'declined',exitCode:null};
+ const req={id:0,method:'item/commandExecution/requestApproval',params:{...scope,itemId:cmd.id,kind:'command',
+   command:cmd.command,environmentId:'local',cwd:cmd.cwd}};
+ const reply={id:0,result:{decision:'decline'}};
+ const start={method:'item/started',params:{...scope,item:{...cmd,status:'inProgress'}}};
+ const end={method:'item/completed',params:{...scope,item:finished}};
+ const wire=[start,req,end],read=commandTerminals(b,[reply],wire);
+ assert.ok(read(finished,scope.turnId));assert.ok(!read({...finished,status:'completed',exitCode:0},scope.turnId));
+ assert.ok(!read({...finished,command:'changed'},scope.turnId));assert.ok(!read({...finished,exitCode:0},scope.turnId));
+ assert.ok(!read(finished,b.turnIds[1]!));
+ assert.ok(!localCommandRequest({...req.params,environmentId:'remote'}));
+ assert.ok(!localCommandRequest({...req.params,networkApprovalContext:{}}));
+ for(const sent of [[],[reply,reply],[{...reply,id:1}],[{...reply,result:{decision:'accept'}}]])
+   assert.equal(commandTerminals(b,sent,wire)(finished,scope.turnId),false);
+ for(const rx of [[start,req],[req,end],[start,end],[start,req,req,end],[req,start,end],[start,req,end,end],
+    ...[{environmentId:'remote'},{turnId:b.turnIds[1]},{threadId:'other'},{itemId:'other'},{command:'changed'},{cwd:'/other'}]
+      .map(change=>[start,{...req,params:{...req.params,...change}},end])])
+   assert.equal(commandTerminals(b,[reply],rx)(finished,scope.turnId),false);
+});
 const notify = (method: string, params: any) => ({ method, params });
 const rootFrame = () => notify('thread/started', { thread: { id: 'thread-root', sessionId: 'session-root', cwd: '/fixture', source: 'appServer', cliVersion: version, createdAt: 1, updatedAt: 2, ephemeral: true, modelProvider: 'fixture', preview: '', projectId: null, status: { type: 'idle' }, turns: [] } });
 const finalText = '独立结果全文\n结论不由解析器解释。🙂\n';

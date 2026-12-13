@@ -76,21 +76,21 @@ export function codexApiAccount(account:any,config:any,generation:string|null):C
   const selected=config?.model_providers?.[route?.provider??'openai'];
   if(!route||!generation||generation!==codexAccountGeneration()||
      !['file',undefined,null].includes(config?.cli_auth_credentials_store)||
-     selected?.env_key&&!['OPENAI_API_KEY','CODEX_API_KEY'].includes(selected.env_key)||
+     selected?.env_key!=null&&(!['OPENAI_API_KEY','CODEX_API_KEY'].includes(selected.env_key)||!process.env[selected.env_key])||
      selected?.experimental_bearer_token||Object.keys({...selected?.http_headers,...selected?.env_http_headers})
        .some(name=>/^(authorization|x-api-key|openai-api-key|openai-organization|openai-project)$/i.test(name)))
     throw new Error('project_work_billing_route_unverified');
   const key=selected?.env_key;
   if(key!=null){
-    const accountSha256=codexAccountGeneration(key);
-    if(!key||!accountSha256||selected.requires_openai_auth===true)throw new Error('project_work_billing_route_unverified');
+    const credential=codexAccountGeneration(key);
+    if(!credential)throw new Error('project_work_billing_route_unverified');
+    // With provider authentication enabled the CLI may also use its login.
+    // Retain both observations as well as the explicit key selector.
+    const accountSha256=selected.requires_openai_auth===true?
+      hash(JSON.stringify(['codex-provider-v2',generation,key])):credential;
     return {...route,credentialEnv:key,accountSha256};
   }
-  // Without an explicit selection the CLI cannot disambiguate multiple sources.
-  const keys=['OPENAI_API_KEY','CODEX_API_KEY'].filter(k=>process.env[k]);
-  if(keys.length>1||keys.length&&lstatSync(resolve(process.env.CODEX_HOME||join(homedir(),'.codex'),'auth.json'),{throwIfNoEntry:false}))
-    throw new Error('project_work_billing_route_unverified');
-  return {...route,accountSha256:generation};
+  return {...route,accountSha256:hash(JSON.stringify(['codex-default-v2',generation]))};
 }
 // Historical checks only use the sealed route. The CLI does not echo
 // OPENAI_BASE_URL in config/read, so retain its origin and complete URL hash.

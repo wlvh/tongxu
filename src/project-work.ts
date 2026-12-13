@@ -1169,7 +1169,7 @@ export class ProjectWork{
     // New execution takes its own version from the project's adopted default.
     const workflowRevision=this.selectedWorkflow(scope)??upstreamRevision;
     return this.store.create(scope,{id:b.requestId,conversationId:b.conversationId,issue:{...issue,bodySha256},goal:linked?
-      this.store.issueProposal(scope,this.store.issueProposalAssociation(scope,b.issueNumber)!.proposalId)!.goal:b.goal,
+      this.store.issueProposal(scope,this.store.issueProposalAssociation(scope,b.issueNumber)!.proposalId)?.goal??b.goal:b.goal,
       workflowRevision,
       ...(linked?{issueReviewRequired:true as const}:{}),createdAt:at,updatedAt:at,revision:0,version:0,requestId:randomUUID(),stage:failure?'needs_input':'draft',problem:failure,events:[{at,kind:'draft_saved',detail:'Saved without model input or implementation'}]},!b.newWork);
   }
