@@ -56,6 +56,23 @@ for(const openAI of [false,true])for(const moonshot of [false,true])test('formal
  assert.deepEqual(f.calls,[]);
 });
 
+test('an Owner decision shows initial and final questions once per seat and only from the current round',async()=>{
+ const elements:Record<string,any>={},element=(id:string)=>elements[id]??={textContent:'',hidden:true};
+ const first={ownerQuestions:['Who can download?']},last={ownerQuestions:['Which file format?']};
+ const report={candidate:{pr:1,H:'h',B:'b',target:'main'},phase:'owner_decision',formalPeerCompany:'Google',
+   material:{issue:{url:'https://github.com/fixture/reception/issues/72'}},result:{reviewKey:'round-2/correctness-exchange',review:last},
+   fullStages:[{role:'reviewer',key:'round-1/correctness-initial',result:{ownerQuestions:['Old question']}},
+     {role:'verifier_impact',key:'round-2/impact-initial',result:{report:first}},
+     {role:'reviewer',key:'round-2/correctness-exchange',result:last}]};
+ const f=await ui({reportNonce:0,$:element,showWorkbenchReport:()=>{},document:{querySelector:()=>element('summary')},api:async()=>report});
+ await f.run("formalReport('registered','original')");
+ const visible=element('report-body').textContent;
+ assert.equal(visible.split('Google · Who can download?').length,2);
+ assert.equal(visible.split('OpenAI · Which file format?').length,2);
+ assert.ok(!visible.includes('Old question'));
+ assert.deepEqual(f.calls,[]);
+});
+
 test('formal needs-evidence report displays the complete rejected native text and its separate rejection record',async()=>{
  const elements:Record<string,any>={},element=(id:string)=>elements[id]??={textContent:'',hidden:true};
  const original=JSON.stringify({verdict:'PASS',report:'Explicit complete native fixture text',coverageGaps:['The caller was not checked']});
