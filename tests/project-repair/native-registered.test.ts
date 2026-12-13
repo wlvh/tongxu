@@ -9,12 +9,12 @@ import {join} from 'node:path';
 import {test,implementationProject} from './fixture.js';
 import {hash} from '../../src/snapshot.js';
 import {canonical} from '../../src/comparison.js';
-import {exists} from '../../src/repair-workspace.js';
+import {exists,gitReadOnly} from '../../src/repair-workspace.js';
 import {prepareIssueImplementation,runIssueImplementation,runValidationCorrection,validationCorrectionInput,type ImplementationRequest} from '../../src/issue-implementation.js';
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t);
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -23,8 +23,9 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    issue:{number:1,body:'trim',bodySha256:hash('trim'),adjudication:'fixture'},nativeExecution:'inherit',
    workspaceRequest:{...f.request,executionRoot:root,allowedPaths:[],projectFiles:true,nativeWorkingTree:true,
      authorization:{...f.request.authorization,maxRepairRounds:1}}};
+ const timeout=scenario.startsWith('timeout'),moved=scenario.endsWith('-mv');
  const api=scenario==='api'||scenario==='changed-api';
- const correction=['correction','still-failing','first-failure','permission','api','changed-api'].includes(scenario);
+ const correction=['correction-mv','correction','still-failing','first-failure','permission','api','changed-api'].includes(scenario);
  const endpoint=join(f.root,'account-endpoint');
  let script=await readFile(f.config.codexExecutable,'utf8');
  if(api){
@@ -39,7 +40,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  const edit=wrong=>fs.writeFileSync('src/normalize.mjs','export function normalizeLabel(value,fallback="'+(wrong?'Wrong':'Untitled')+'"){return value.trim() || fallback;}\n// native\n');
  if(m.method==='thread/read'||m.method==='thread/resume'){
    thread=JSON.parse(fs.readFileSync(stored,'utf8'));thread.ephemeral=false;
-   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:scenario==='timeout'?'interrupted':'completed',items:[]}];turn=1;
+   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:${timeout}?'interrupted':'completed',items:[]}];turn=1;
    emit({id:m.id,result:{thread,model:${api?"'fixture-astra'":"'fixture'"},modelProvider:'openai',reasoningEffort:${api?"'max'":"'high'"},cwd:thread.cwd,
      sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:scenario==='permission'?'on-request':'never',instructionSources:[]}});return;
  }
@@ -49,7 +50,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    edit(false);tool('tongxu_run_tests',{});return;
  }
  if(!m.method&&stage==='tongxu_run_tests'&&m.result){
-   if(scenario==='timeout')return;
+   if(${timeout})return;
    if(scenario==='changed')fs.appendFileSync('src/normalize.mjs','// changed after test\n');
    if(${correction}&&turn===1&&JSON.parse(m.result.contentItems[0].text).passed){edit(true);tool('tongxu_run_tests',{});return;}
    report();return;
@@ -61,7 +62,14 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    .replace(marker,`if(context.taskAndEvidence?.project){
      if(turn===2&&scenario==='permission'){emit({id:'approval2',method:'item/commandExecution/requestApproval',
        params:{threadId:thread.id,turnId:current,itemId:'check-node',command:'node --version',cwd:thread.cwd}});return;}
-     if(turn===1)fs.writeFileSync(stored,JSON.stringify(thread));edit(scenario==='still-failing'&&turn===2);if(scenario==='no-proof')report();else tool('tongxu_run_tests',{});return;}`+marker));
+     if(turn===1)fs.writeFileSync(stored,JSON.stringify(thread));edit(scenario==='still-failing'&&turn===2);if(turn===1){
+       const git=(...args)=>process.getBuiltinModule('child_process').execFileSync('/usr/bin/git',args);
+       if(scenario==='plain-mv')fs.renameSync('README.md','README.txt');
+       else if(scenario.endsWith('-mv'))git('mv','README.md','README.txt');
+       if(scenario==='git-rm')git('rm','README.md');
+       if(scenario==='staged-conflict'){git('add','src/normalize.mjs');edit(true);}
+     }
+     if(scenario==='no-proof')report();else tool('tongxu_run_tests',{});return;}`+marker));
  if(api){
    const choice={tool:'codex' as const,executable:f.config.codexExecutable,model:'fixture-astra',effort:'max',resolvedModel:null,
      role:'implementer' as const,project:{account:1,repository:2,nodeId:'REPO2'},settingsRevision:1,catalogObservedAt:new Date().toISOString()};
@@ -71,7 +79,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:30000,billing:{mode:'selected_native_account',
      evidence:ref.path,evidenceSha256:ref.sha256,observedAt:obs.observedAt,usageCreditsEnabled:false}}));
  }
- if(scenario==='timeout')await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:10000}));
+ if(timeout)await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:10000}));
  const {plan,operation}=await prepareIssueImplementation(f.configPath,request,root);
  const sha=hash(await readFile(plan));
  let launches=0;
@@ -81,14 +89,19 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  const entry={...gate,nativeCommandSession:(...args:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>)=>{decisions.push(args);}};
  const run=()=>runIssueImplementation(plan,sha,request,operation,entry);
  let result:any;
- if(scenario==='timeout'){
+ if(scenario==='staged-conflict'){
+   await assert.rejects(run,/repair_preserved_index_requires_explicit_reconciliation/);
+   assert.equal(await exists(join(operation,'result.json')),false);
+   return;
+ }
+ if(timeout){
    await assert.rejects(run,/executor_wait_timeout/);
    const options={controllerReturned:true,checkId:randomUUID(),generation:1};
    const interrupted={...state,operation:randomUUID(),reason:'executor_wait_timeout',phase:'active_or_unknown'};
    const proof=await readEndedNativeImplementationFailure(interrupted,options);
    assert.equal(launches,1);
    assert.equal(proof.record.testToolResults.length,1);assert.equal(proof.record.testToolResults[0].passed,true);
-   assert.deepEqual(proof.record.changed,['src/normalize.mjs']);
+   assert.deepEqual(proof.record.changed,[...(moved?['README.md','README.txt']:[]),'src/normalize.mjs']);
    assert.ok(proof.testClients.length>=2);
    const [client]=proof.testClients,kill=process.kill;
    const active=t.mock.method(process,'kill',(pid:number,signal?:number|string)=>{
@@ -161,6 +174,15 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    assert.deepEqual(await readdir(join(parent,'tests')),['tool-'+result.projectValidationCallId]);
  }
  assert.equal(await exists(join(parent,corrected?'post-repair':'attempt-1/post-repair-1')),hostTest);
+ if(moved||scenario==='git-rm'){
+   const workspace=state.plan.workspace;
+   const files=(await gitReadOnly(workspace,['ls-tree','-r','--name-only',result.H1])).split('\n');
+   assert.equal(files.includes('README.md'),false);
+   assert.equal(files.includes('README.txt'),moved);
+   if(moved)assert.equal(await gitReadOnly(workspace,['rev-parse',result.H1+':README.txt']),
+     await gitReadOnly(workspace,['rev-parse',result.H0+':README.md']));
+   assert.deepEqual(result.changed,['README.md',...(moved?['README.txt']:[]),'src/normalize.mjs']);
+ }
  state.result=result;
  assert.equal((await readImplementationResult(state)).H1,result.H1);
  if(result.projectValidationCallId){

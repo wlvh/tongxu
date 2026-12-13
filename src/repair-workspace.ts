@@ -160,7 +160,7 @@ export function takeRetainedWorkspace(workspace:string,previous:Lease){
  * blobs before refusing; matching staged bytes from registered repair tools
  * remain recoverable under the original allowed paths. No filters run. */
 export type SelectedGitView={materialView:'selected_files';materialPaths:readonly string[]};
-export async function checkRepairIndex(workspace:string,operation:string,allowedPaths:string[],current:Tree,view?:SelectedGitView,readOnly=false,allowDeletion=false){
+export async function checkRepairIndex(workspace:string,operation:string,allowedPaths:string[],current:Tree,view?:SelectedGitView,readOnly:boolean|'verify-matching'=false,allowDeletion=false){
   const directory=join(workspace,'.git');if(await exists(join(directory,'index.lock')))throw new Error('git_write_active_or_unknown');
   const index=await regular(join(directory,'index'),8*1024*1024),capture=async(args:string[])=>{
     const r=await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},encoding:'buffer',maxBuffer:8*1024*1024,timeout:15000});return r.stdout;
@@ -185,8 +185,10 @@ export async function checkRepairIndex(workspace:string,operation:string,allowed
     const accepted=same&&allowedPaths.includes(path);matched&&=accepted;changes.push({path,head:head.get(path)??null,index:v,working:file??null,accepted});
   }
   if(await exists(join(directory,'index.lock'))||!index.equals(await regular(join(directory,'index'),8*1024*1024))||!(await capture(['ls-files','--stage','-z'])).equals(indexRaw)||(await capture(['rev-parse','HEAD'])).toString().trim()!==H)throw new Error('repair_index_changed_during_observation');
-  if(changed.length&&readOnly)throw new Error('implementation_first_send_index_changed');
-  if(changed.length){const b=Buffer.from(JSON.stringify({H,indexBase64:index.toString('base64'),headRaw:headRaw.toString(),indexRaw:indexRaw.toString(),blobs,changes,matched,policy:'preserve_original_index; only registered allowed-path bytes may be committed'})),folder=join(operation,'index-observations'),path=join(folder,hash(b)+'.json');await mkdir(folder,{recursive:true,mode:0o700});try{await writeFile(path,b,{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST'||!(await regular(path,32*1024*1024)).equals(b))throw e;}}
+  // First send requires a clean index. A read-only inspection after a
+  // native edit may instead verify staged bytes against the exact tree.
+  if(changed.length&&readOnly===true)throw new Error('implementation_first_send_index_changed');
+  if(changed.length&&!readOnly){const b=Buffer.from(JSON.stringify({H,indexBase64:index.toString('base64'),headRaw:headRaw.toString(),indexRaw:indexRaw.toString(),blobs,changes,matched,policy:'preserve_original_index; only registered allowed-path bytes may be committed'})),folder=join(operation,'index-observations'),path=join(folder,hash(b)+'.json');await mkdir(folder,{recursive:true,mode:0o700});try{await writeFile(path,b,{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST'||!(await regular(path,32*1024*1024)).equals(b))throw e;}}
   if(!matched)throw new Error('repair_preserved_index_requires_explicit_reconciliation');
 }
 export type Grant = { id: string; source: string; workspace: string; H: string; treeSha256: string; allowedPaths: string[]; allowRepair: boolean; allowReconcileEnded: boolean; maxRepairRounds: number; profile?: 'project-v1'; materialPaths?: string[]; projectFiles?:ProjectFiles };
@@ -550,8 +552,16 @@ export async function commitScopedCandidate(workspace:string,operation:string,at
   if(grant.projectFiles){
     const changed=gate.writableChanges(current);
     if(!changed.length)return {candidate,diff:''};
-    await mutateGit(workspace,['add','--all','--',...changed],join(operation,attempt,'git-add-'+round),effect=>gate.commitStart(effect));
+    // git mv and git rm have already removed the old names from the
+    // index. Passing those names to git add fails even for a tested tree.
+    const removed=changed.filter(path=>!current[path]);
+    const tracked=new Set(removed.length?(await gitReadOnly(workspace,['ls-files','--cached','-z','--',...removed])).split('\0'):[]);
+    const pending=changed.filter(path=>current[path]||tracked.has(path));
+    if(pending.length)await mutateGit(workspace,['add','--all','--',...pending],join(operation,attempt,'git-add-'+round),effect=>gate.commitStart(effect));
     await gate.check();
+    const staged=await gitReadOnly(workspace,['diff','--cached','--name-only','--no-renames','-z',grant.H,'--']);
+    if(staged.split('\0').filter(Boolean).sort().join('\0')!==changed.join('\0'))
+      throw new Error('project_changes_missing_from_git_index');
     const diff=await git(workspace,['diff','--cached','--binary',grant.H,'--',...changed]);
     if(!diff)throw new Error('project_changes_missing_from_git_index');
     save(join(operation,attempt,'commit-intent-'+round+'.json'),{parent:candidate.H,treeSha256:treeHash(current),changed,diffSha256:hash(diff)});

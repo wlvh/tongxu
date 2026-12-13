@@ -206,7 +206,7 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
   if(treeHash(current)!==validation.treeSha256)unknown();
   const initial=native?json(join(root,'initial-tree.json')):null;
   if(initial&&treeHash(initial)!==grant.treeSha256)unknown();
-  await checkRepairIndex(workspace,operation,initial?changedWorkspacePaths(initial,current,grant):[],current,undefined,true,native);
+  await checkRepairIndex(workspace,operation,initial?changedWorkspacePaths(initial,current,grant):[],current,undefined,native?'verify-matching':true,native);
   const lockSha256=hash(fixedBytes(present(lock)?lock:leaseArchive(lease)+'-lock.json'));
   const record={validation,H,indexSha256,lockSha256,files,directories,...(recoveryOriginals?{recoveryOriginals}:{})};
   if(retained&&canonical(record)!==canonical(retained))unknown();

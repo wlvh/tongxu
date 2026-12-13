@@ -439,7 +439,7 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
     fail('native_turn_unresolved');
  const indexSha256=hash(await regular(join(workspace,'.git','index'),8*1024*1024));
  const current=await tree(workspace,true,true),changed=changedWorkspacePaths(initial,current,grant);
- await checkRepairIndex(workspace,op,changed,current,undefined,true,true);
+ await checkRepairIndex(workspace,op,changed,current,undefined,'verify-matching',true);
  const files=await digests(op);
  for(const path of [fixed.path,plan.grant,plan.project.testPlan,join(workspace,'.git','tongxu-managed.json'),join(workspace,'.git','config')])
   files[path]=hash(await regular(path,32*1024*1024));

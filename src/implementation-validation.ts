@@ -256,7 +256,8 @@ export async function checkValidationTree(p:ValidationFailureProof){
  if(await gitRead(plan.workspace,['rev-parse','HEAD'])!==plan.candidate.H||treeHash(await tree(plan.workspace,true,plan.project.nativeWorkingTree===true))!==record.treeSha256)throw new Error('implementation_validation_tree_changed');
  const projectFiles=plan.project.projectFiles===true;
  await checkRepairIndex(plan.workspace,record.operationRoot,projectFiles?record.changed:p.manifest.request.workspaceRequest.allowedPaths,p.current,
-   projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]},true,projectFiles);
+   projectFiles?undefined:{materialView:'selected_files',materialPaths:[...plan.project.materialPaths,...plan.project.protectedPaths]},
+   projectFiles&&plan.project.nativeWorkingTree?'verify-matching':true,projectFiles);
 }
 export async function checkValidationWorkspace(p:ValidationFailureProof,ownController=false){
  const indexSha256=hash(await regular(join(p.plan.workspace,'.git/index')));
