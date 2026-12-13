@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {captureWorkBilling,sealWorkCurrent} from '../../src/project-work-current.js';
+import {assertWorkCurrent,captureWorkBilling,sealWorkCurrent} from '../../src/project-work-current.js';
 import {assertEndedHostCurrent,readEndedNativeImplementationFailure} from '../../src/implementation-readonly-failure.js';
 import type {ImplementationGate} from '../../src/issue-implementation.js';
 import assert from 'node:assert/strict';
@@ -14,7 +14,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','permission','api','changed-api','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t);
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -24,14 +24,22 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    workspaceRequest:{...f.request,executionRoot:root,allowedPaths:[],projectFiles:true,nativeWorkingTree:true,
      authorization:{...f.request.authorization,maxRepairRounds:1}}};
  const timeout=scenario.startsWith('timeout'),moved=scenario.endsWith('-mv');
- const api=scenario==='api'||scenario==='changed-api';
- const correction=['correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api'].includes(scenario);
+ const api=['api','changed-api','default-api','changed-account','no-fee'].includes(scenario),implicit=scenario==='default-api';
+ const correction=['correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api','default-api','changed-account','no-fee'].includes(scenario);
  const endpoint=join(f.root,'account-endpoint');
  let script=await readFile(f.config.codexExecutable,'utf8');
  if(api){
+   const oldHome=process.env.CODEX_HOME,oldBase=process.env.OPENAI_BASE_URL;
+   process.env.CODEX_HOME=f.root;
+   t.after(()=>{
+     if(oldHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=oldHome;
+     if(oldBase===undefined)delete process.env.OPENAI_BASE_URL;else process.env.OPENAI_BASE_URL=oldBase;
+   });
+   await writeFile(join(f.root,'auth.json'),'synthetic account A');
+   if(implicit)process.env.OPENAI_BASE_URL='https://example.test/custom/private';
    await writeFile(endpoint,'https://api.example.test/v1');
    script=script.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}")
-     .replace("model_provider:'openai'","model_provider:'openai',openai_base_url:fs.readFileSync("+JSON.stringify(endpoint)+",'utf8')");
+     .replace("model_provider:'openai'",implicit?"model_provider:null":"model_provider:'openai',openai_base_url:fs.readFileSync("+JSON.stringify(endpoint)+",'utf8')");
  }
  if(scenario==='permission')script=script.replaceAll("approvalPolicy:'never'","approvalPolicy:'on-request'");
  const testCode=String.raw`
@@ -41,7 +49,7 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  if(m.method==='thread/read'||m.method==='thread/resume'){
    thread=JSON.parse(fs.readFileSync(stored,'utf8'));thread.ephemeral=false;
    thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:${timeout}?'interrupted':'completed',items:[]}];turn=1;
-   emit({id:m.id,result:{thread,model:${api?"'fixture-astra'":"'fixture'"},modelProvider:'openai',reasoningEffort:${api?"'max'":"'high'"},cwd:thread.cwd,
+   emit({id:m.id,result:{thread,model:${api&&!implicit?"'fixture-astra'":"'fixture'"},modelProvider:'openai',reasoningEffort:${api&&!implicit?"'max'":"'high'"},cwd:thread.cwd,
      sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:scenario==='permission'?'on-request':'never',instructionSources:[]}});return;
  }
  if(m.method==='thread/start'&&(m.params.dynamicTools?.length!==1||m.params.dynamicTools[0].name!=='tongxu_run_tests'||m.params.sandbox!==undefined))throw Error('fixture_profile_changed');
@@ -83,10 +91,14 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  if(api){
    const choice={tool:'codex' as const,executable:f.config.codexExecutable,model:'fixture-astra',effort:'max',resolvedModel:null,
      role:'implementer' as const,project:{account:1,repository:2,nodeId:'REPO2'},settingsRevision:1,catalogObservedAt:new Date().toISOString()};
-   request.implementationAI={revision:1,scope:{account:{id:1},repository:{id:2,nodeId:'REPO2',fullName:'fixture/sample'}},roles:{implementer:choice}};
-   const metadataDirectory=join(f.root,'api'),obs=await captureWorkBilling(f.config,metadataDirectory,()=>{},choice);
-   const ref=await sealWorkCurrent(join(f.root,'route.json'),{metadataDirectory,implementationAI:request.implementationAI},obs.observedAt,86400000,[metadataDirectory]);
+   if(!implicit)request.implementationAI={revision:1,scope:{account:{id:1},repository:{id:2,nodeId:'REPO2',fullName:'fixture/sample'}},roles:{implementer:choice}};
+   const metadataDirectory=join(f.root,'api'),obs=await captureWorkBilling(f.config,metadataDirectory,()=>{},implicit?undefined:choice);
+   const ref=await sealWorkCurrent(join(f.root,'route.json'),{metadataDirectory,implementationAI:request.implementationAI??null},obs.observedAt,86400000,[metadataDirectory]);
+   const approved=assertWorkCurrent(ref);
+   const apiApproval={routeSha256:hash(canonical(approved.codexApiAccount)),adoption:request.adoptedScope.adoption,
+     delegation:hash('fixture delegation'),expiresAt:approved.expiresAt,approvedAt:new Date().toISOString(),checkSha256:ref.sha256};
    await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:30000,billing:{mode:'selected_native_account',
+     ...(scenario==='no-fee'?{}:{apiApproval}),
      evidence:ref.path,evidenceSha256:ref.sha256,observedAt:obs.observedAt,usageCreditsEnabled:false}}));
  }
  if(scenario==='long-wait')await writeFile(f.configPath,JSON.stringify({...f.config,timeoutMs:2700000}));
@@ -94,12 +106,16 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  const {plan,operation}=await prepareIssueImplementation(f.configPath,request,root);
  const sha=hash(await readFile(plan));
  let launches=0;
- const gate={async refresh(){},check(effect?:()=>void){effect?.();},unsent(){},beforeFirstInput(){},dispatch(){launches++;},correctionBootstrapEnded(){if(scenario!=='changed-api')assert.fail();}};
+ const gate={async refresh(){},check(effect?:()=>void){effect?.();},unsent(){},beforeFirstInput(){},dispatch(){launches++;},correctionBootstrapEnded(){if(scenario!=='changed-api'&&scenario!=='changed-account')assert.fail();}};
  const state:any={phase:'returned',requestSha256:hash(canonical(request)),plan:{operationRoot:operation,request,path:plan,sha256:sha,workspace:join(root,'workspace')}};
  const decisions:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>[]=[];
  const entry={...gate,nativeCommandSession:(...args:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>)=>{decisions.push(args);}};
  const run=()=>runIssueImplementation(plan,sha,request,operation,entry);
  let result:any;
+ if(scenario==='no-fee'){
+   await assert.rejects(run,/project_work_api_confirmation_required/);
+   assert.equal(launches,0);return;
+ }
  if(scenario==='staged-conflict'){
    await assert.rejects(run,/repair_preserved_index_requires_explicit_reconciliation/);
    assert.equal(await exists(join(operation,'result.json')),false);
@@ -148,6 +164,11 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    const input=validationCorrectionInput(failure,request,null);
    const ref={nativeDirectory:join(operation,'validation-correction','native'),failureSha256:hash(canonical(failure.record)),inputSha256:hash(input),definition:null};
    state.validationCorrection=ref;await mkdir(join(operation,'validation-correction'),{mode:0o700});
+   if(scenario==='changed-account'){
+     await writeFile(join(f.root,'auth.json'),'synthetic account B');
+     await assert.rejects(runValidationCorrection(failure,request,ref,input,null,entry),/billing_route_changed/);
+     assert.equal(launches,1);return;
+   }
    if(scenario==='changed-api'){
      await writeFile(endpoint,'https://api.example.test/other');
      await assert.rejects(runValidationCorrection(failure,request,ref,input,null,entry),/billing_route_unverified/);

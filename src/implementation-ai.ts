@@ -6,7 +6,7 @@ import {canonical} from './comparison.js';
 import {join} from 'node:path';
 import {modelChoice,codexThreadChoice,codexTurnChoice,capturedCodexModels,checkCodexSelected} from './ai-execution.js';
 import {capturedExternalExecutable} from './external-executable.js';
-import {codexApiAccount,codexSubscriptionProvider} from './live-codex.js';
+import {recordedCodexApiAccount,codexSubscriptionProvider} from './live-codex.js';
 import {assertWorkCurrent} from './project-work-current.js';
 import {ExtraCliSession,readNativeAcpTurn} from './additional-cli.js';
 import {openNativeClaudeProject,readNativeClaudeProject} from './live-claude-project.js';
@@ -228,11 +228,11 @@ export async function verifyImplementationModel(request:Row,plan:Row,manifest:Ro
   const configRequests=sent.filter(x=>x.method==='config/read'),accountRequests=sent.filter(x=>x.method==='account/read');
   const configReplies=received.filter(x=>!x.method&&x.id===configRequests[0]?.id);
   const accountReplies=received.filter(x=>!x.method&&x.id===accountRequests[0]?.id);
-  const apiAccount=plan.billing?.mode==='selected_native_account'&&choice?.tool==='codex'?
+  const apiAccount=plan.billing?.mode==='selected_native_account'&&(!choice||choice.tool==='codex')?
    assertWorkCurrent({path:plan.billing.evidence,sha256:plan.billing.evidenceSha256},undefined,true).codexApiAccount:null;
   const routeCurrent=apiAccount?
    effective.billingRoute==='native_api_account'&&canonical(effective.apiAccount)===canonical(apiAccount)&&
-     canonical(codexApiAccount(accountReplies[0]?.result,configReplies[0]?.result?.config))===canonical(apiAccount)&&
+     canonical(recordedCodexApiAccount(accountReplies[0]?.result,configReplies[0]?.result?.config,apiAccount))===canonical(apiAccount)&&
      reply[0]?.result?.modelProvider===apiAccount.provider:
    accountReplies[0]?.result?.account?.type==='chatgpt'&&effective.billingRoute==='chatgpt_subscription'&&
      codexSubscriptionProvider(configReplies[0]?.result?.config,reply[0]?.result?.modelProvider);

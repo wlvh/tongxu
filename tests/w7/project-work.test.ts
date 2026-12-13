@@ -244,6 +244,10 @@ test('current billing follows the selected Codex executable and binds the origin
 });
 test('an explicitly selected Codex API account keeps its observed endpoint through native implementation',async t=>{
  const native=await repairFixture(t),project=await repository(t),executable=native.config.codexExecutable;
+ const oldHome=process.env.CODEX_HOME;
+ process.env.CODEX_HOME=native.root;
+ t.after(()=>{if(oldHome===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=oldHome;});
+ await writeFile(join(native.root,'auth.json'),'synthetic account');
  const endpoint=join(native.root,'endpoint'),originalEndpoint='https://api.example.test/v1';
  await writeFile(endpoint,originalEndpoint);
  const source=await readFile(executable,'utf8');
@@ -260,7 +264,8 @@ test('an explicitly selected Codex API account keeps its observed endpoint throu
  const binding={metadataDirectory:directory,implementationAI:{roles:{implementer:choice}}};
  const ref=await sealWorkCurrent(join(native.root,'api-current.json'),binding,observed.observedAt,86400000,[directory]);
  const checked=assertWorkCurrent(ref,binding);
- assert.deepEqual(checked.codexApiAccount,{provider:'openai',serviceOrigin:'https://api.example.test',endpointSha256:hash(originalEndpoint)});
+ assert.match(checked.codexApiAccount.accountSha256,/^[0-9a-f]{64}$/);
+ assert.deepEqual(checked.codexApiAccount,{accountSha256:checked.codexApiAccount.accountSha256,provider:'openai',serviceOrigin:'https://api.example.test',endpointSha256:hash(originalEndpoint)});
  const metadata=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(line=>JSON.parse(line));
  assert.deepEqual(metadata.map(frame=>frame.method),['initialize','initialized','account/read','config/read']);
  const candidate={kind:'local-git' as const,repository:'local/project-repair',pr:null,H:project.H,B:project.H,target:'main'};
@@ -279,13 +284,75 @@ test('an explicitly selected Codex API account keeps its observed endpoint throu
  const effective=JSON.parse(await readFile(join(captured,'native-project.json'),'utf8'));
  assert.equal(effective.billingRoute,'native_api_account');
  assert.deepEqual(effective.apiAccount,checked.codexApiAccount);
+ await writeFile(join(native.root,'auth.json'),'different synthetic account');
+ assert.throws(()=>assertWorkCurrent(ref,binding),/billing_route_changed/);
+ assert.deepEqual(assertWorkCurrent(ref,binding,true).codexApiAccount,checked.codexApiAccount);
+ assert.ok(!(await readFile(join(directory,'api-account.json'),'utf8')).includes('synthetic account'));
  assert.equal((await readFile(native.trace,'utf8')).split('\n').filter(line=>line.includes('model-input')).length,1);
 });
+test('API class and endpoint without an identifiable credential cannot authorize a new implementation',async t=>{
+ const f=await repairFixture(t),source=await readFile(f.config.codexExecutable,'utf8');
+ await writeFile(f.config.codexExecutable,source.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}"));
+ const env=['OPENAI_API_KEY','CODEX_API_KEY','CODEX_HOME'];
+ for(const name of env){
+   const old=process.env[name];delete process.env[name];
+   t.after(()=>{if(old===undefined)delete process.env[name];else process.env[name]=old;});
+ }
+ process.env.CODEX_HOME=f.root;
+ await assert.rejects(captureWorkBilling(f.config,join(f.root,'unknown-api'),()=>{}),/billing_route_unverified/);
+ assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
+});
 for(const fault of ['account','usage','configuration'])test('current metadata refuses unavailable '+fault+' without a thread or model input',async t=>{
- const f=await repairFixture(t),original=await readFile(f.config.codexExecutable,'utf8'),bad=fault==='account'?original.replace("account:{type:'chatgpt'}","account:{type:'apiKey'}"):fault==='usage'?original.replace('ordinaryUsageAllowed:true','ordinaryUsageAllowed:false'):original.replace("model_provider:'openai'","model_provider:'other'");assert.notEqual(bad,original);await writeFile(f.config.codexExecutable,bad);
+ const f=await repairFixture(t),original=await readFile(f.config.codexExecutable,'utf8'),bad=fault==='account'?original.replace("account:{type:'chatgpt'}","account:null"):fault==='usage'?original.replace('ordinaryUsageAllowed:true','ordinaryUsageAllowed:false'):original.replace("model_provider:'openai'","model_provider:'other'");assert.notEqual(bad,original);await writeFile(f.config.codexExecutable,bad);
  await assert.rejects(captureWorkBilling(f.config,join(f.root,'bad-metadata'),()=>{}),
   fault==='configuration'?/project_work_billing_route_unverified/:/ordinary_usage_unavailable/);
  assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
+});
+test('API fees follow the exact project grant, account and full endpoint across reopening',async t=>{
+  const f=await repository(t),root=join(f.root,'project'),expiresAt=new Date(Date.now()+86400000).toISOString();
+  let store=await ProjectWorkStore.open(root);t.after(()=>store.close());
+  const authorization={work:randomUUID(),version:1,issue:1,expiresAt};
+  const account={provider:'openai',serviceOrigin:'https://api.example.test',accountSha256:hash('A'),endpointSha256:hash('/v1')};
+  const preview=store.apiFeePreview(scope,null,account,expiresAt);
+  assert.equal(preview.needsConfirmation,true);
+  store.reserveDevelopment(scope,authorization);
+  const grant=store.confirmDevelopment(scope,authorization,{adoption:hash('adopt'),delegation:hash('delegate')});
+  assert.throws(()=>store.authorizeApi(scope,grant,preview,hash('work1'),false),/api_confirmation_required/);
+  const approval=store.authorizeApi(scope,grant,preview,hash('work1'),true);
+  store.close();store=await ProjectWorkStore.open(root);
+  const same=store.apiFeePreview(scope,grant,account,expiresAt);
+  assert.equal(same.needsConfirmation,false);
+  assert.deepEqual(store.authorizeApi(scope,grant,same,hash('work2'),false),approval);
+  assert.deepEqual(store.development(scope),grant);
+  const other={...scope,repository:{...scope.repository,id:3}};
+  assert.equal(store.apiFeePreview(other,grant,account,expiresAt).needsConfirmation,true);
+  assert.equal(store.apiFeePreview(scope,{...grant,approval:{...grant.approval,delegation:hash('renew')}},account,expiresAt).needsConfirmation,true);
+  const changed=store.apiFeePreview(scope,grant,{...account,accountSha256:hash('B')},expiresAt);
+  const endpoint=store.apiFeePreview(scope,grant,{...account,endpointSha256:hash('/v2')},expiresAt);
+  assert.ok(changed.needsConfirmation&&endpoint.needsConfirmation);
+  assert.throws(()=>store.authorizeApi(scope,grant,changed,hash('work3'),false),/api_confirmation_required/);
+  store.authorizeApi(scope,grant,changed,hash('work3'),true);
+  assert.throws(()=>store.authorizeApi(scope,grant,endpoint,hash('work4'),true),/api_confirmation_changed/);
+  assert.throws(()=>store.authorizeApi(scope,grant,same,hash('work2'),false),/api_confirmation_changed/);
+  assert.equal(store.apiFeePreview(scope,grant,account,expiresAt).needsConfirmation,true);
+});
+test('a fee-only Owner window cannot be used as an ordinary approval or replayed after declining',async()=>{
+  const opened:string[]=[],owner=new ProjectWorkOwner(()=> '127.0.0.1:1',async url=>{opened.push(url);});
+  const apiFee={previous:0,developmentSha256:hash('scope'),needsConfirmation:true,expiresAt:new Date().toISOString(),
+    account:{provider:'openai',serviceOrigin:'https://api.example.test',accountSha256:hash('A'),endpointSha256:hash('/v1')}};
+  const payload={version:2,proposalSha256:hash('proposal'),apiFee};
+  const request=async()=>{await owner.request(scope,'work',payload,{apiFee});return opened.at(-1)!.split('#')[1]!;};
+  let starts=0;
+  const perform=async(_scope:ProjectChatScope,_id:string,p:any)=>{assert.equal(p.apiConfirmed,true);starts++;};
+  const declined=await request();
+  await assert.rejects(owner.approve(declined,perform),/api_confirmation_required/);
+  owner.decline(declined);
+  await assert.rejects(owner.approve(declined,perform,true),/confirmation_declined/);
+  assert.equal(starts,0);
+  const token=await request();
+  await owner.approve(token,perform,true);
+  assert.equal((await owner.approve(token,perform,true)).duplicate,true);
+  assert.equal(starts,1);
 });
 test('read-only requests never receive Owner secrets; exact local confirmation is single use and declined/expired windows cannot act',async()=>{
   const opened:string[]=[],owner=new ProjectWorkOwner(()=> '127.0.0.1:1',async url=>{opened.push(url);}),payload={version:1,proposalSha256:'a'.repeat(64)};

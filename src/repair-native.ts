@@ -19,7 +19,7 @@ import {canonical} from './comparison.js';
 import { hash } from './snapshot.js';
 import { parseCodexResult, currentCodexProtocol, resultCliVersion, codexCommandApprovalMethod, type ResultBinding, type ReconciledToolCall } from './codex-results.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
-import { disabledFeatures, checkConfig, codexApiAccount, codexSubscriptionProvider, type Candidate, type CodexApiAccount } from './live-codex.js';
+import { disabledFeatures, checkConfig, codexAccountGeneration, codexApiAccount, codexSubscriptionProvider, type Candidate, type CodexApiAccount } from './live-codex.js';
 import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,ownedProcessGroupEnded,projectFileMovesVersion } from './repair-workspace.js';
 import {selectedSecretaryTools} from './secretary-tools.js';
 import {isMessageReplySchema} from './message-contract.js';
@@ -406,6 +406,7 @@ export class BoundedCodexSession {
       if(o.aiModel&&!isDeepStrictEqual(o.aiModel,source.aiModel))throw new Error('ai_existing_native_session_choice_is_fixed');
       o.aiModel=source.aiModel?structuredClone(source.aiModel):undefined;
     }
+    const generation=o.nativeProject?.apiAccount?codexAccountGeneration():null;
     if(!o.nativeProject?.apiAccount)
       for (const key of ['OPENAI_API_KEY', 'CODEX_API_KEY', 'OPENAI_BASE_URL']) if (process.env[key]) throw new Error('api_billing_override_present');
     const identity = await executable(o.executable, {...codexConversation,...(o.nativeProject?{profile:'native-project' as const}:{}),methods:[...codexConversation.methods!,...(o.persistent?['thread/read','thread/resume','turn/steer','turn/interrupt']:nativeResume?['thread/read','thread/resume']:o.control?['turn/interrupt']:[])]},o.executionKind);
@@ -508,7 +509,7 @@ export class BoundedCodexSession {
       const config = await this.request('config/read', { includeLayers: false, cwd });
       const apiAccount=o.nativeProject?.apiAccount;
       if(apiAccount){
-        if(canonical(codexApiAccount(account,config.config,process.env.OPENAI_BASE_URL))!==canonical(apiAccount))
+        if(canonical(codexApiAccount(account,config.config,generation))!==canonical(apiAccount))
           throw new Error('project_work_billing_route_unverified');
       }else if(account.account?.type!=='chatgpt')throw new Error('included_subscription_not_confirmed');
       if (!o.nativeProject) {
@@ -650,6 +651,8 @@ export class BoundedCodexSession {
     await this.o.beforeTurn?.();
     assertRepairNotRevoked(this.o.operation);
     this.o.beforeSendSync?.();
+    if(this.o.nativeProject?.apiAccount&&this.o.nativeProject.apiAccount.accountSha256!==codexAccountGeneration())
+      throw new Error('project_work_billing_route_changed');
     assertExternalExecutable(this.selectedExecutable);
     // Keep the intent before dispatch. A different process can revoke even
     // while the caller's synchronous registration and effect are running.

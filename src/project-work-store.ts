@@ -1,4 +1,5 @@
 import type {CodingWorkflowPrompt} from './coding-workflow-source.js';
+import type {CodexApiAccount} from './live-codex.js';
 import type {CurrentCheckRef} from './project-work-current.js';
 import {DatabaseSync} from 'node:sqlite';
 import {writeFile} from 'node:fs/promises';
@@ -26,6 +27,13 @@ type WorkPreparation={verification?:DockerConfig;preparationVersion?:number;nati
 export type ProjectWorkDraft={id:string;issue:ProjectIssue&{bodySha256:string};conversationId:string;goal:string;workflowRevision?:string;draftGoal?:string;issueReviewRequired?:true;issueReviewGoal?:string;issueReviewSourceWork?:string;issueRevisions?:IssueRevisionContext[];issueFacts?:IssueFactRevision[];createdAt:string;updatedAt:string;revision:number;version:number;requestId:string;stage:string;problem:string|null;stopRequested?:boolean;projectDevelopment?:true;currentCheck?:CurrentCheckRef;checking?:{directory:string;implementationAI?:import('./implementation-ai.js').ImplementationAI};restart?:{predecessor:{version:number;source:string;requestId:string;operation:string;requestSha256:string;planSha256:string;failureSha256:string;resumeNative?:true;failureKind?:'ended_readonly_timeout'|typeof import('./implementation-rejected-edit.js').rejectedEditKind|typeof import('./implementation-readonly-failure.js').endedNativeTimeout;project?:{store:string;adoption:string;delegation:string}};successor:{version:number;requestId:string}};preparation?:WorkPreparation;catalog?:{path:string;sha256:string};source?:string;sourceStore?:string;delivery?:{H:string;requestId?:string;previous:string|null;branch:string;workspace:string;status:'pending'|'received';problem:string|null};prior?:Array<Pick<ProjectWorkDraft,'version'|'requestId'|'source'|'sourceStore'|'catalog'|'preparation'|'delivery'|'issueFacts'>&{issue?:ProjectWorkDraft['issue']}>;events:Array<{at:string;kind:string;detail:string}>};
 export const workProjectKey=(scope:ProjectChatScope)=>canonical([scope.account.id,scope.repository.id,scope.repository.nodeId,scope.repository.fullName.toLowerCase()]);
 export type ProjectDevelopment={work:string;version:number;issue:number;expiresAt:string;approval?:{adoption:string;delegation:string}};
+export type ApiFeePreview={
+  account:CodexApiAccount;developmentSha256:string|null;previous:number;
+  needsConfirmation:boolean;expiresAt:string;
+};
+export type ApiFeeReceipt={
+  routeSha256:string;adoption:string;delegation:string;expiresAt:string;approvedAt:string;checkSha256:string;
+};
 /** Only preparation/settings and references live here. Execution, authority,
  * resource and report facts continue to belong to their existing queue. */
 export class ProjectWorkStore{
@@ -41,6 +49,9 @@ export class ProjectWorkStore{
     await regular(path,64*1024*1024);const db=new DatabaseSync(path);
     db.exec(`PRAGMA journal_mode=WAL;PRAGMA synchronous=FULL;PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS settings(project TEXT PRIMARY KEY,body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS api_approvals(
+        id INTEGER PRIMARY KEY,project TEXT NOT NULL,development TEXT NOT NULL,receipt TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS project_api_approval ON api_approvals(project,development,id);
       CREATE TABLE IF NOT EXISTS development(project TEXT PRIMARY KEY,body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS issue_proposals(project TEXT NOT NULL,id TEXT NOT NULL,goal TEXT NOT NULL,head TEXT NOT NULL,body_sha256 TEXT,PRIMARY KEY(project,id));
       CREATE TABLE IF NOT EXISTS issue_proposal_publications(project TEXT NOT NULL,proposal TEXT NOT NULL,started_at TEXT NOT NULL,issue INTEGER,source TEXT,PRIMARY KEY(project,proposal),UNIQUE(project,issue));
@@ -307,6 +318,40 @@ export class ProjectWorkStore{
   development(scope:ProjectChatScope):ProjectDevelopment|null{
     const row=this.db.prepare('SELECT body FROM development WHERE project=?').get(workProjectKey(scope)) as Row|undefined;
     return row?JSON.parse(row.body):null;
+  }
+  // Keep fee decisions out of the original development grant. Existing
+  // adoption, delegation and test records must remain byte-for-byte intact.
+  private latestApiApproval(scope:ProjectChatScope,development:string){
+    const row=this.db.prepare('SELECT id,receipt FROM api_approvals WHERE project=? AND development=? ORDER BY id DESC LIMIT 1')
+      .get(workProjectKey(scope),development);
+    return row?{id:Number(row.id),receipt:JSON.parse(String(row.receipt)) as ApiFeeReceipt}:null;
+  }
+  apiFeePreview(scope:ProjectChatScope,grant:ProjectDevelopment|null,account:CodexApiAccount,expiresAt:string):ApiFeePreview{
+    if(!account.accountSha256)throw new Error('project_work_billing_route_unverified');
+    const developmentSha256=grant?.approval?hash(canonical(grant)):null;
+    const previous=developmentSha256?this.latestApiApproval(scope,developmentSha256):null;
+    return {account,developmentSha256,previous:previous?.id??0,expiresAt:grant?.expiresAt??expiresAt,
+      needsConfirmation:!previous||previous.receipt.routeSha256!==hash(canonical(account))};
+  }
+  authorizeApi(scope:ProjectChatScope,grant:ProjectDevelopment,preview:ApiFeePreview,checkSha256:string,confirmed:boolean):ApiFeeReceipt{
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      const development=hash(canonical(grant));
+      if(!grant.approval||canonical(this.development(scope))!==canonical(grant)||Date.parse(grant.expiresAt)<=Date.now()||
+         grant.expiresAt!==preview.expiresAt||preview.developmentSha256!==null&&development!==preview.developmentSha256)
+        throw new Error('project_development_approval_changed');
+      const last=this.latestApiApproval(scope,development),routeSha256=hash(canonical(preview.account));
+      if((last?.id??0)!==preview.previous)throw new Error('project_work_api_confirmation_changed');
+      if(last?.receipt.routeSha256===routeSha256){
+        this.db.exec('COMMIT');return last.receipt;
+      }
+      if(!confirmed||!preview.needsConfirmation)throw new Error('project_work_api_confirmation_required');
+      const receipt={routeSha256,adoption:grant.approval.adoption,delegation:grant.approval.delegation,
+        expiresAt:grant.expiresAt,approvedAt:new Date().toISOString(),checkSha256};
+      this.db.prepare('INSERT INTO api_approvals(project,development,receipt) VALUES(?,?,?)')
+        .run(workProjectKey(scope),development,canonical(receipt));
+      this.db.exec('COMMIT');return receipt;
+    }catch(error){this.db.exec('ROLLBACK');throw error;}
   }
   reserveDevelopment(scope:ProjectChatScope,value:ProjectDevelopment){
     this.db.exec('BEGIN IMMEDIATE');

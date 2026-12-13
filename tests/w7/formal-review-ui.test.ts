@@ -56,6 +56,17 @@ for(const openAI of [false,true])for(const moonshot of [false,true])test('formal
  assert.deepEqual(f.calls,[]);
 });
 
+test('a non-terminal review shows outstanding questions from an earlier material stage',async()=>{
+ const elements:Record<string,any>={},element=(id:string)=>elements[id]??={textContent:'',hidden:true};
+ const report={candidate:{pr:1,H:'h',B:'b',target:'main'},phase:'waiting',fullStages:[
+   {role:'reviewer',key:'round-1/correctness-material-1',result:{report:'Original',ownerQuestions:['Which format?']}},
+   {role:'reviewer',key:'round-1/correctness-material-2'}]};
+ const f=await ui({reportNonce:0,$:element,showWorkbenchReport:()=>{},document:{querySelector:()=>element('summary')},api:async()=>report});
+ await f.run("formalReport('registered','original')");
+ assert.match(element('report-body').textContent,/Which format/);
+ assert.deepEqual(f.calls,[]);
+});
+
 test('an Owner decision shows initial and final questions once per seat and only from the current round',async()=>{
  const elements:Record<string,any>={},element=(id:string)=>elements[id]??={textContent:'',hidden:true};
  const first={ownerQuestions:['Who can download?']},last={ownerQuestions:['Which file format?']};

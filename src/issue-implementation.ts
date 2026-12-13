@@ -46,13 +46,20 @@ async function implementationBillingRoute(plan:RepairPlan,request:Implementation
     hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('implementation_billing_unavailable');
  if(billing.mode==='existing_subscription_only')return {accountRoute:'subscription' as const};
  if(billing.mode!=='selected_native_account'||!request.nativeExecution||
-    (choice?.tool!=='codex'&&(request.nativeExecution!=='inherit'||choice?.tool!=='gemini'&&choice?.tool!=='opencode')))
+    (choice&&choice.tool!=='codex'&&(request.nativeExecution!=='inherit'||choice.tool!=='gemini'&&choice.tool!=='opencode')))
    throw new Error('implementation_billing_unavailable');
  const current=assertWorkCurrent({path:billing.evidence,sha256:billing.evidenceSha256});
  if(current.accountRoute!=='existing_account'||current.observedAt!==billing.observedAt||
-    canonical(current.binding.implementationAI?.roles.implementer)!==canonical(choice))
+    canonical(current.binding.implementationAI?.roles.implementer??null)!==canonical(choice??null))
    throw new Error('project_work_billing_route_unverified');
- if(choice?.tool==='codex'&&!current.codexApiAccount)throw new Error('project_work_billing_route_unverified');
+ if((!choice||choice.tool==='codex')&&!current.codexApiAccount?.accountSha256)throw new Error('project_work_billing_route_unverified');
+ if(current.codexApiAccount){
+   const approved=billing.apiApproval;
+   if(!approved||approved.routeSha256!==hash(canonical(current.codexApiAccount))||
+      approved.adoption!==request.adoptedScope.adoption||!(Date.parse(approved.expiresAt)>Date.now())||
+      !(Date.parse(approved.approvedAt)<=Date.now())||!/^[a-f0-9]{64}$/.test(approved.delegation))
+     throw new Error('project_work_api_confirmation_required');
+ }
  return {accountRoute:'existing_account' as const,codexApiAccount:current.codexApiAccount as CodexApiAccount|undefined};
 }
 // First implementation, test correction and interrupted supplements expose

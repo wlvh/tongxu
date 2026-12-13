@@ -4,8 +4,8 @@ import {promisify} from 'node:util';
 import {canonical} from './comparison.js';
 import type {ProjectChatScope} from './project-chat.js';
 const exec=promisify(execFile);
-type WorkPayload={version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;nativeExecution?:import('./ai-settings.js').ProjectExecutionPreference;purpose?:'validation'|'issue-revision';issueBodySha256?:string};
-type Confirmation={scope:ProjectChatScope;work:string;preview:unknown;expiresAt:number;decision:null|'processing'|'approved'|'declined'|'unresolved'}&
+type WorkPayload={apiFee?:import('./project-work-store.js').ApiFeePreview;apiConfirmed?:true;version:number;proposalSha256:string;currentCheckSha256?:string;projectDevelopment?:true;nativeExecution?:import('./ai-settings.js').ProjectExecutionPreference;purpose?:'validation'|'issue-revision';issueBodySha256?:string};
+type Confirmation={apiConfirmed?:true;scope:ProjectChatScope;work:string;preview:unknown;expiresAt:number;decision:null|'processing'|'approved'|'declined'|'unresolved'}&
   ({payload:WorkPayload;perform?:undefined}|{payload:{purpose:'formal-decision'|'supplement-renewal';proposalSha256:string};perform:()=>Promise<unknown>});
 /** Read access can request a local prompt, never receive its approval secret.
  * The short-lived, single-use capability goes only to the host's browser. */
@@ -30,16 +30,24 @@ export class ProjectWorkOwner{
     return {id:work,waitingForOwner:true,ownerWindowOpened:true,expiresAt:new Date(this.pending.get(token)!.expiresAt).toISOString()};
   }
   private record(token:string){const value=/^[a-f0-9]{64}$/.test(token)?this.pending.get(token):undefined;if(!value||value.expiresAt<Date.now())throw new Error('project_work_owner_confirmation_expired');return value;}
-  view(token:string){const v=this.record(token);return {work:v.work,preview:v.preview,expiresAt:new Date(v.expiresAt).toISOString(),used:v.decision!==null,decision:v.decision};}
+  view(token:string){const v=this.record(token);return {work:v.work,preview:v.preview,...(v.apiConfirmed?{apiConfirmed:true}:{}),expiresAt:new Date(v.expiresAt).toISOString(),used:v.decision!==null,decision:v.decision};}
   pendingFor(scope:ProjectChatScope){return [...this.pending.values()].filter(v=>(v.decision===null||v.decision==='processing')&&v.expiresAt>=Date.now()&&v.scope.account.id===scope.account.id&&v.scope.repository.id===scope.repository.id&&v.scope.repository.nodeId===scope.repository.nodeId).map(v=>v.work);}
-  async approve(token:string,perform:(scope:ProjectChatScope,id:string,payload:WorkPayload)=>Promise<unknown>){
+  async approve(token:string,perform:(scope:ProjectChatScope,id:string,payload:WorkPayload)=>Promise<unknown>,confirmApi=false){
     const v=this.record(token);
     if(v.decision==='approved')return {accepted:true,duplicate:true};
     if(v.decision==='processing'||v.decision==='unresolved')return {accepted:false,state:v.decision,duplicate:true};
     if(v.decision==='declined')throw new Error('project_work_owner_confirmation_declined');
+    const fee=v.perform?undefined:v.payload.apiFee;
+    if(confirmApi){
+      if(!fee?.needsConfirmation||v.apiConfirmed)throw new Error('project_work_api_confirmation_changed');
+      v.apiConfirmed=true;
+      // An API fee decision by itself cannot grant implementation authority.
+      if(!fee.developmentSha256)return {accepted:false,apiConfirmed:true};
+    }
+    if(fee?.needsConfirmation&&!v.apiConfirmed)throw new Error('project_work_api_confirmation_required');
     v.decision='processing';
     try{
-      const result=await (v.perform?v.perform():perform(v.scope,v.work,v.payload));
+      const result=await (v.perform?v.perform():perform(v.scope,v.work,v.apiConfirmed?{...v.payload,apiConfirmed:true}:v.payload));
       v.decision='approved';
       return {accepted:true,result};
     }catch(error){v.decision='unresolved';throw error;}

@@ -1,5 +1,7 @@
 import { mkdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join,resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { lstatSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { hash } from './snapshot.js';
 import { parseCodexResult, currentCodexProtocol, type ResultBinding } from './codex-results.js';
@@ -9,7 +11,8 @@ import type {AIModelChoice} from './ai-catalog.js';
 import { executable, LiveProcess, newStage, save, checkCapture } from './live-process.js';
 
 export type Candidate = ResultBinding['candidate'];
-export type CodexApiAccount={provider:string;serviceOrigin:string;endpointSha256:string};
+export type CodexApiAccount={provider:string;serviceOrigin:string;endpointSha256:string;
+  accountSha256?:string;environmentEndpoint?:true};
 export type CodexTask = {
   aiModel?:AIModelChoice;
   executable: string; directory: string; system: string; inputs: string[];
@@ -38,20 +41,55 @@ export function codexSubscriptionProvider(config: any, provider: unknown): provi
   return route?.requires_openai_auth===true&&!route.base_url&&!route.env_key&&
     !route.experimental_bearer_token&&!config.openai_base_url&&!headers.some(name=>alternateAuth.includes(name));
 }
-/** The CLI confirms the authentication class. Bind the selected endpoint to
- * the operation without displaying URL paths, parameters, or credentials. */
-export function codexApiAccount(account:any,config:any,environmentBaseUrl?:string):CodexApiAccount|null{
-  const provider=config?.model_provider;
+// account/read identifies apiKey, not an account number. Never read the
+// login file. A different login-file generation or explicit credential
+// selection must invalidate the previous approval even at the same URL.
+export function codexAccountGeneration(){
+  const file=resolve(process.env.CODEX_HOME||join(homedir(),'.codex'),'auth.json');
+  let stat;
+  try{stat=lstatSync(file,{throwIfNoEntry:false,bigint:true});}catch{return null;}
+  const version=stat?.isFile()?[file,stat.dev,stat.ino,stat.ctimeNs,stat.size].join(':'):null;
+  const env=['CODEX_API_KEY','OPENAI_API_KEY'].map(k=>process.env[k]?hash(k+'\0'+process.env[k]):null);
+  return version||env.some(Boolean)?hash(JSON.stringify([version,...env])):null;
+}
+function codexApiRoute(account:any,config:any,environmentBaseUrl?:string):CodexApiAccount|null{
+  const provider=config?.model_provider??'openai';
   if(account?.account?.type!=='apiKey'||typeof provider!=='string'||!/^[\w.-]{1,128}$/.test(provider))return null;
-  const endpoint=config.model_providers?.[provider]?.base_url??
-    (provider==='openai'?config.openai_base_url??'https://api.openai.com/v1':null);
+  const route=config?.model_providers?.[provider];
+  const configured=route?.base_url??(provider==='openai'?config?.openai_base_url:null);
+  const override=provider==='openai'&&environmentBaseUrl||undefined;
+  const endpoint=configured??override??(provider==='openai'?'https://api.openai.com/v1':null);
   if(typeof endpoint!=='string')return null;
   try{
     const url=new URL(endpoint);
-    if(!['https:','http:'].includes(url.protocol)||
-       provider==='openai'&&environmentBaseUrl&&new URL(environmentBaseUrl).href!==url.href)return null;
-    return {provider,serviceOrigin:url.origin,endpointSha256:hash(url.href)};
+    if(!['https:','http:'].includes(url.protocol)||url.username||url.password||
+       override&&new URL(override).href!==url.href)return null;
+    return {provider,serviceOrigin:url.origin,endpointSha256:hash(url.href),
+      ...(!configured&&override?{environmentEndpoint:true as const}:{})};
   }catch{return null;}
+}
+export function codexApiAccount(account:any,config:any,generation:string|null):CodexApiAccount|null{
+  if(account?.account?.type!=='apiKey')return null;
+  const route=codexApiRoute(account,config,process.env.OPENAI_BASE_URL);
+  const selected=config?.model_providers?.[route?.provider??'openai'];
+  if(!route||!generation||generation!==codexAccountGeneration()||
+     !['file',undefined,null].includes(config?.cli_auth_credentials_store)||
+     selected?.env_key&&!['OPENAI_API_KEY','CODEX_API_KEY'].includes(selected.env_key)||
+     selected?.experimental_bearer_token||Object.keys({...selected?.http_headers,...selected?.env_http_headers})
+       .some(name=>/^(authorization|x-api-key|openai-api-key|openai-organization|openai-project)$/i.test(name)))
+    throw new Error('project_work_billing_route_unverified');
+  return {...route,accountSha256:generation};
+}
+// Historical checks only use the sealed route. The CLI does not echo
+// OPENAI_BASE_URL in config/read, so retain its origin and complete URL hash.
+export function recordedCodexApiAccount(account:any,config:any,saved?:CodexApiAccount):CodexApiAccount|null{
+  if(!saved)return codexApiRoute(account,config);
+  const route=codexApiRoute(account,config,saved.environmentEndpoint?saved.serviceOrigin:undefined);
+  if(!route||saved.provider!==route.provider||saved.environmentEndpoint!==route.environmentEndpoint||
+     !/^[a-f0-9]{64}$/.test(saved.endpointSha256)||saved.accountSha256!==undefined&&!/^[a-f0-9]{64}$/.test(saved.accountSha256)||
+     saved.serviceOrigin!==route.serviceOrigin||!saved.environmentEndpoint&&saved.endpointSha256!==route.endpointSha256)
+    throw new Error('project_work_billing_route_unverified');
+  return saved;
 }
 function checkFeatureBoundary(config: any, features: string[], controlledToolHost: boolean) {
   if (config?.web_search !== 'disabled' || config.model_provider !== 'openai' || config.service_tier !== 'default' || features.some(name => config.features?.[name] !== (controlledToolHost && name === 'code_mode_host'))) throw new Error('native_feature_boundary_not_applied');

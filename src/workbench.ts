@@ -848,12 +848,12 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
       if(url.pathname.startsWith('/api/project-owner')){
         const capability=/^Owner ([a-f0-9]{64})$/.exec(req.headers.authorization??'');if(!capability){json(res,401,{error:'project_work_owner_confirmation_required'});return;}
         if(req.method==='GET'&&url.pathname==='/api/project-owner'){json(res,200,workOwner.view(capability[1]!));return;}
-        if(req.method!=='POST'||!['/api/project-owner/approve','/api/project-owner/decline'].includes(url.pathname)){json(res,405,{error:'project_work_owner_route_not_allowed'});return;}
+        if(req.method!=='POST'||!['/api/project-owner/approve','/api/project-owner/approve-api','/api/project-owner/decline'].includes(url.pathname)){json(res,405,{error:'project_work_owner_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>4096)throw new Error('project_work_request_limit');chunks.push(Buffer.from(chunk));}
         if(!exactKeys(JSON.parse(Buffer.concat(chunks).toString()),[]))throw new Error('project_work_confirmation_invalid');
         if(url.pathname.endsWith('/decline'))json(res,200,workOwner.decline(capability[1]!));
-        else json(res,202,await workOwner.approve(capability[1]!,async(scope,id,payload)=>{const work=await openProjectWork();if(payload.purpose==='issue-revision')return work.publishIssueRevision(scope,id,payload);if(payload.purpose==='validation')return work.approveValidationMaterial(scope,id,payload);return ai?withAIPreferences(ai.snapshot(scope),()=>work.start(scope,id,payload,true)):work.start(scope,id,payload,true);}));return;
+        else json(res,202,await workOwner.approve(capability[1]!,async(scope,id,payload)=>{const work=await openProjectWork();if(payload.purpose==='issue-revision')return work.publishIssueRevision(scope,id,payload);if(payload.purpose==='validation')return work.approveValidationMaterial(scope,id,payload);return ai?withAIPreferences(ai.snapshot(scope),()=>work.start(scope,id,payload,true)):work.start(scope,id,payload,true);},url.pathname.endsWith('/approve-api')));return;
       }
       if(url.pathname==='/api/entry'||url.pathname.startsWith('/api/github/')){
         if(!authorized(req)){json(res,401,{error:'viewer_key_required'});return;}
@@ -972,6 +972,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         else if(action?.[2]==='prepare')json(res,202,await withAI(()=>work.prepare(selection,action[1]!,body)));
         else if(action?.[2]==='start'){try{const preview=await withAI(()=>work.confirmation(selection,action[1]!,body)),payload={...body,
           ...('nativeExecution' in preview&&preview.nativeExecution?{nativeExecution:preview.nativeExecution}:{}),
+          ...('apiFee' in preview&&preview.apiFee?{apiFee:preview.apiFee}:{}),
           ...(preview.currentCheckSha256?{currentCheckSha256:preview.currentCheckSha256}:{})},result=preview.active?{id:action[1]!,active:true,originalRetained:true}:preview.alreadyAuthorized?await withAI(()=>work.start(selection,action[1]!,payload)):await workOwner.request(selection,action[1]!,payload,preview);if(!preview.active&&!preview.alreadyAuthorized)work.recordActionProblem(selection,action[1]!,body.version,null);json(res,202,result);}catch(e){work.recordActionProblem(selection,action[1]!,body.version,safeError(e));throw e;}}
         else if(action?.[2]==='recheck'||action?.[2]==='restart-failure'){
           const resumeNative=action[2]==='restart-failure'&&body?.resumeNative===true;

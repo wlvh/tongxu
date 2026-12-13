@@ -57,12 +57,49 @@ call('').then(j=>{const p=j.preview;view.replaceChildren();if(p.sharedTestApprov
     const title=document.createElement('h3'),text=document.createElement('pre');title.textContent=label;text.textContent=value;view.append(title,text);
   }
   approve.disabled=decline.disabled=j.used;status.textContent=j.used?'本窗口已处理，请返回原工作台查看。':'请核对这次正文修改。';return;
+}if(p.apiFee?.needsConfirmation){
+  const fee=p.apiFee,a=fee.account;
+  const heading=document.createElement('h3'),detail=document.createElement('p');
+  heading.textContent='确认按量计费';
+  detail.textContent='本项目使用 '+a.provider+' 的 API，费用由服务商按实际用量收取。账号标识 '+a.accountSha256.slice(0,12)+
+    '，服务地址 '+a.serviceOrigin+'，完整地址标识 '+a.endpointSha256.slice(0,12)+'。'+
+    '这次费用确认只在当前项目的同一份开发委托内复用。账号、地址或委托变更时需要重新确认。委托到期时间为 '+
+    new Date(fee.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京时间）。';
+  view.append(heading,detail);
 }if(p.nativeExecution){
   const mode=document.createElement('p');
   mode.textContent='本次项目执行设置为'+({inherit:'沿用原生配置，权限以实际程序和运行环境为准。',
     'read-only':'只读，原生实施者无法写入项目文件。','workspace-write':'允许在原生程序指定的工作区内写入。'}[p.nativeExecution]);
   view.append(mode);
-}if(p.implementationModel){const model=document.createElement('p');model.textContent='实施模型：'+p.implementationModel;view.append(model);}if(p.restartNotice){const notice=document.createElement('p');notice.textContent=p.restartNotice;view.append(notice);}for(const [title,value] of [['项目',p.project],['Issue',p.issue],['本次目标',p.goal],['原话',p.originalGoal],['完成标准',p.acceptance.join(String.fromCharCode(10))],['获准修改',p.projectDevelopment?'授权本项目的实施与测试。当前工作及授权期内从此工作台明确启动的其他 Issue 各用独立工作区。受保护文件与冻结验证定义保持只读。':p.allowedPaths.join(String.fromCharCode(10))],['验证目标',p.validation],['批准账号模式',p.identity],['本次实施／测试许可到期',new Date(p.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京时间）']]){const h=document.createElement('h3'),text=document.createElement('pre');h.textContent=title;text.textContent=value;view.append(h,text);}if(p.readableDefinition){const h=document.createElement('h3'),text=document.createElement('pre');h.textContent='验收定义的只读材料同意';text.textContent=p.readableDefinition.notice+'\nSHA-256: '+p.readableDefinition.sha256+'\n'+p.readableDefinition.script;view.append(h,text);}if(p.projectDevelopment){document.querySelector('h1').textContent='授权本项目并开始这项工作';approve.textContent='授权本项目的实施与测试';}if(p.materialOnly){document.querySelector('h1').textContent='确认原验收定义的只读提供';approve.textContent='同意只读提供，并按原范围修正验证';}approve.disabled=decline.disabled=j.used;status.textContent=j.used?'本窗口已处理，请返回原工作台查看。':'请核对目标和实际范围。';}).catch(()=>{view.textContent='这次确认不可用或已经过期。请回原工作台重新打开，原草案仍保留。';});
-async function choose(action){if(pending)return;pending=true;approve.disabled=decline.disabled=true;status.textContent='正在记录这次明确选择…';try{const result=await call(action);status.textContent=decisionStatus[result.state]??(result.alreadyApproved||result.accepted?decisionStatus.approved:decisionStatus.declined);}catch(e){status.textContent=e.message==='project_work_execution_preference_changed'?
-  '确认期间项目执行设置已改变。这次没有启动，请回工作台重新核对。':decisionStatus.unresolved;}}
+}if(p.implementationModel){const model=document.createElement('p');model.textContent='实施模型：'+p.implementationModel;view.append(model);}if(p.restartNotice){const notice=document.createElement('p');notice.textContent=p.restartNotice;view.append(notice);}for(const [title,value] of [['项目',p.project],['Issue',p.issue],['本次目标',p.goal],['原话',p.originalGoal],['完成标准',p.acceptance.join(String.fromCharCode(10))],['获准修改',p.projectDevelopment?'授权本项目的实施与测试。当前工作及授权期内从此工作台明确启动的其他 Issue 各用独立工作区。受保护文件与冻结验证定义保持只读。':p.allowedPaths.join(String.fromCharCode(10))],['验证目标',p.validation],['批准账号模式',p.identity],['本次实施／测试许可到期',new Date(p.expiresAt).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai'})+'（北京时间）']]){const h=document.createElement('h3'),text=document.createElement('pre');h.textContent=title;text.textContent=value;view.append(h,text);}if(p.readableDefinition){const h=document.createElement('h3'),text=document.createElement('pre');h.textContent='验收定义的只读材料同意';text.textContent=p.readableDefinition.notice+'\nSHA-256: '+p.readableDefinition.sha256+'\n'+p.readableDefinition.script;view.append(h,text);}if(p.projectDevelopment){document.querySelector('h1').textContent='授权本项目并开始这项工作';approve.textContent='授权本项目的实施与测试';}if(p.apiFee?.needsConfirmation&&!j.apiConfirmed){
+  const existing=!!p.apiFee.developmentSha256;
+  document.querySelector('h1').textContent=existing?'确认本项目的 API 费用':'先确认 API 费用，再核对项目授权';
+  document.getElementById('scope-description').textContent=existing?
+    '项目已有实施和测试委托。确认按量费用后，将按原委托启动这项工作。':
+    '确认费用后仍需单独授权项目开发。仅确认费用不会启动工作。';
+  approve.textContent=existing?'确认按量计费并开始本次工作':'确认按量计费，继续核对授权';
+  approve.onclick=()=>choose('/approve-api');
+}if(p.materialOnly){document.querySelector('h1').textContent='确认原验收定义的只读提供';approve.textContent='同意只读提供，并按原范围修正验证';}approve.disabled=decline.disabled=j.used;status.textContent=j.used?'本窗口已处理，请返回原工作台查看。':'请核对目标和实际范围。';}).catch(()=>{view.textContent='这次确认不可用或已经过期。请回原工作台重新打开，原草案仍保留。';});
+async function choose(action){
+  if(pending)return;
+  pending=true;approve.disabled=decline.disabled=true;status.textContent='正在记录这次明确选择…';
+  try{
+    const result=await call(action);
+    if(result.apiConfirmed){
+      document.querySelector('h1').textContent='授权本项目并开始这项工作';
+      document.getElementById('scope-description').textContent='已经确认本次费用选择。请核对项目开发委托，未授权前不会开始工作。';
+      approve.textContent='授权本项目的实施与测试';
+      approve.onclick=()=>choose('/approve');
+      status.textContent='请确认是否授予这份项目开发委托。';
+      pending=false;approve.disabled=decline.disabled=false;
+      return;
+    }
+    status.textContent=decisionStatus[result.state]??(result.alreadyApproved||result.accepted?decisionStatus.approved:decisionStatus.declined);
+  }catch(e){
+    status.textContent=e.message==='project_work_execution_preference_changed'?
+      '确认期间项目执行设置已改变。这次没有启动，请回工作台重新核对。':
+      ['project_work_api_confirmation_changed','project_work_billing_route_changed','project_work_billing_route_unverified'].includes(e.message)?
+      '账号、服务地址或委托需要重新核对。请回工作台核对当前条件。':decisionStatus.unresolved;
+  }
+}
 approve.onclick=()=>choose('/approve');decline.onclick=()=>choose('/decline');

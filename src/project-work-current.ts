@@ -10,7 +10,7 @@ import {assertRejectedEditInventory,rejectedEditKind} from './implementation-rej
 import {assertRetainedReadonlyTests,endedNativeTimeout,hostFailureCheckKind,isRestartableHostFailure} from './implementation-readonly-failure.js';
 import {executable,LiveProcess,checkCapture} from './live-process.js';
 import {codexDiscoveryArgs} from './ai-catalog.js';
-import {checkConfig,codexApiAccount,codexSubscriptionProvider} from './live-codex.js';
+import {checkConfig,codexAccountGeneration,codexApiAccount,recordedCodexApiAccount,codexSubscriptionProvider} from './live-codex.js';
 import {assertExternalExecutable,capturedExternalExecutable} from './external-executable.js';
 import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import type {DockerConfig} from './docker-sandbox.js';
@@ -117,7 +117,12 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
   !['account/updated','account/rateLimits/updated','remoteControl/status/changed'].includes(x.method))))throw new Error('project_work_billing_metadata_invalid');
  const status=JSON.parse(read(join(directory,'capture-status.json')).toString()),exit=JSON.parse(read(join(directory,'exit.json')).toString()),launch=JSON.parse(read(join(directory,'launch.json')).toString());
  const config=replies[2]?.config;
- const apiAccount=choice?.tool==='codex'?codexApiAccount(replies[1],config):null;
+ const receipt=join(directory,'api-account.json');
+ const saved=existsSync(receipt)?JSON.parse(read(receipt).toString()):undefined;
+ const apiAccount=recordedCodexApiAccount(replies[1],config,saved);
+ if(live&&apiAccount&&(!saved?.accountSha256||
+    canonical(codexApiAccount(replies[1],config,codexAccountGeneration()))!==canonical(saved)))
+   throw new Error('project_work_billing_route_changed');
  if(canonical(sent.map(x=>x.method))!==canonical(apiAccount?methods:[...methods,'account/rateLimits/read']))
    throw new Error('project_work_billing_metadata_invalid');
  if(!apiAccount&&(replies[1]?.account?.type!=='chatgpt'||replies[3]?.ordinaryUsageAllowed!==true))throw new Error('ordinary_usage_unavailable');
@@ -166,15 +171,17 @@ export async function captureWorkBilling(config:RepairConfig,directory:string,ch
   check();return metadata(directory,true,choice);
  }
  const environmentOverride=['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'].some(key=>process.env[key]);
- if(environmentOverride&&choice?.tool!=='codex')throw new Error('api_billing_override_present');
+
  const selectedExecutable=choice?.tool==='codex'?choice.executable:config.codexExecutable;
  if(await exists(directory)){const prior=metadata(directory,true,choice);if(prior.identity.path!==selectedExecutable)throw new Error('project_work_billing_metadata_invalid');check();return prior;}
- await privateDirectory(directory,true);const identity=await executable(selectedExecutable,{tool:'codex',methods:['initialize','account/read','config/read','account/rateLimits/read']},config.executionKind??'native_capture');
+ await privateDirectory(directory,true);const identity=await executable(selectedExecutable,{tool:'codex',profile:'native-project',methods:['initialize','account/read','config/read','account/rateLimits/read']},config.executionKind??'native_capture');
  await writeFile(join(directory,'executable.json'),canonical(identity),{flag:'wx',mode:0o600});const cwd=join(directory,'workspace');await mkdir(cwd,{mode:0o700});check();
+ const generation=codexAccountGeneration();
  const rpc=new LiveProcess(directory,selectedExecutable,codexDiscoveryArgs(),cwd,process.env,undefined,identity.externalSelection);
  try{await rpc.request('initialize',{clientInfo:{name:'tongxu-project-work-current-billing',version:'0.1.0'},capabilities:{experimentalApi:true}});rpc.send({method:'initialized',params:{}});
   const account=await rpc.request('account/read',{refreshToken:false}),configured=await rpc.request('config/read',{includeLayers:false,cwd});
-  const apiAccount=choice?.tool==='codex'?codexApiAccount(account,configured.config,process.env.OPENAI_BASE_URL):null;
+  const apiAccount=codexApiAccount(account,configured.config,generation);
+  if(apiAccount)await writeFile(join(directory,'api-account.json'),canonical(apiAccount),{flag:'wx',mode:0o600});
   if(environmentOverride&&!apiAccount)throw new Error('api_billing_override_present');
   if(!apiAccount)await rpc.request('account/rateLimits/read',{});
  }finally{await rpc.close();}
@@ -197,6 +204,8 @@ export function assertWorkCurrent(ref:CurrentCheckRef,binding?:Row,historical=fa
  for(const [path,sha] of Object.entries(value.files) as Array<[string,string]>)if(hash(read(path))!==sha)throw new Error('project_work_current_check_changed');
  if(value.binding.queueDirectory&&existsSync(join(value.binding.queueDirectory,'queue.sqlite'))){const q=new DatabaseSync(join(value.binding.queueDirectory,'queue.sqlite'),{readOnly:true});try{if(q.prepare("SELECT 1 FROM meta WHERE key LIKE 'resource-ledger:%'").get())throw new Error('implementation_validation_empty_budget_required');}finally{q.close();}}
  predecessor(value);
+ const receipt=join(value.binding.metadataDirectory,'api-account.json');
+ if(existsSync(receipt)&&!value.files[receipt])throw new Error('project_work_current_check_changed');
  const observed=metadata(value.binding.metadataDirectory,!historical,value.binding.implementationAI?.roles.implementer);if(observed.observedAt!==value.observedAt)throw new Error('project_work_billing_metadata_invalid');
  return {...value,accountRoute:observed.accountRoute,...('apiAccount' in observed?{codexApiAccount:observed.apiAccount}:{})} as Row;
 }

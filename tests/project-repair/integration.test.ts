@@ -562,6 +562,7 @@ test('normal project work reuses reviewed validation and starts after a separate
 test('first reviewed Issues run linked or project validation with one engineering owner each',t=>firstUseProjectWork(t,'project-new-file-first-validation'));
 test('ordinary delivered work explains the complete large tested Git diff through HTTP',t=>firstUseProjectWork(t,'project-large-delivery-explanation'));
 test('the normal registered preparation resumes a closed partial preparation at its reviewed H0 after a fast-forward',t=>firstUseProjectWork(t,'project-reviewed-partial-preparation'));
+test('the workbench separately confirms API fees, reuses the same scope and blocks changed accounts',t=>firstUseProjectWork(t,'project-api-confirm'));
 test('the first reviewed Issue fixes its registered test before the first Owner approval and sends one engineering input',t=>firstUseProjectWork(t,'project-new-file-first-without-delegation'));
 test('first reviewed TypeScript work waits for its registered environment and builds the actual tested candidate',async t=>{
  if(!process.env.TONGXU_TEST_REGISTERED_NODE_MODULES)return t.skip('Requires registered Node dependencies for the configured Docker platform');

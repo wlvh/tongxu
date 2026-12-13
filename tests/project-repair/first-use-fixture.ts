@@ -115,7 +115,8 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const largeDeliveryExplanation=fault==='project-large-delivery-explanation';
  const reusedGrantRestart=fault?.startsWith('readonly-reused-grant-')===true;
  let reusedWorkId:string|undefined;
- const registeredNoDelegation=fault==='project-new-file-first-without-delegation'||resumedPreparation||reusedGrantRestart||largeDeliveryExplanation;
+ const apiApproval=fault==='project-api-confirm';
+ const registeredNoDelegation=apiApproval||fault==='project-new-file-first-without-delegation'||resumedPreparation||reusedGrantRestart||largeDeliveryExplanation;
  const registeredFirst=fault==='project-new-file-first-validation'||registeredNoDelegation,registeredBuild=fault==='project-new-file-registered-build';
  const registeredCase=registeredStart||registeredFirst||registeredBuild;
  const sharedExpired=fault==='shared-expired-grant';
@@ -486,6 +487,14 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      if(step!==8||!v.executionHealthy||!v.passed||v.tools.length!==2)throw Error('compiled behavior did not pass');
      finish({candidateH:context.candidate.H,decision:'implemented',report:'Read the actual caller and new module, built the candidate and ran the registered behavioral assertion.'});return;
    }`);
+ }
+ if(apiApproval){
+   const old=process.env.CODEX_HOME;
+   process.env.CODEX_HOME=f.root;
+   t.after(()=>{if(old===undefined)delete process.env.CODEX_HOME;else process.env.CODEX_HOME=old;});
+   await writeFile(join(f.root,'auth.json'),'synthetic billing identity A');
+   code=code.replace("account:{type:'chatgpt'}","account:{type:process.cwd().endsWith('/billing/workspace')?'apiKey':'chatgpt'}")
+    .replace("model_provider:'openai'", "model_provider:'openai',openai_base_url:process.cwd().endsWith('/billing/workspace')?'https://api.example.test/secret/path':null");
  }
  await writeFile(f.config.codexExecutable,code);
  const originals=join(f.root,'work-owner-comments.json'),gh=join(f.root,'work-owner.mjs');await writeFile(originals,'[]');
@@ -1434,6 +1443,63 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }
      return assert.fail('registered work Issue review did not return');
    };
+   if(apiApproval){
+     // Stop after durable work authorization, before an implementation model.
+     t.mock.method(IssueImplementationControls.prototype,'prepare',async()=>{throw new Error('fixture_stop_before_implementation');});
+     const owner=async(action='')=>{
+       const token=new URL(ownerURLs.at(-1)!).hash.slice(1);
+       const response=await fetch(url.origin+'/api/project-owner'+action,{method:action?'POST':'GET',
+         headers:{Authorization:'Owner '+token,Origin:url.origin,'Content-Type':'application/json'},...(action?{body:'{}'}:{})});
+       return {status:response.status,value:await response.json() as any};
+     };
+     const readApproval=async(id:string)=>{
+       for(let i=0;i<500;i++){
+         const d=(await detail(id)).draft;
+         if(d.catalog){
+           const entry=JSON.parse(await readFile(d.catalog.path,'utf8')).entries[0];
+           const {billing}=JSON.parse(await readFile(entry.config.path,'utf8'));
+           assert.equal(billing.mode,'selected_native_account');
+           assert.equal(billing.apiApproval.delegation,entry.authorization.implement);
+           return billing.apiApproval;
+         }
+         if(d.problem)assert.fail(d.problem);
+         await new Promise(resolve=>setTimeout(resolve,25));
+       }
+       assert.fail('API evidence timeout');
+     };
+     const id=first.requestId;await review(id);
+     const before=await modelInputs();
+     await prepare(id,true);
+     assert.equal((await start(id,true)).value.waitingForOwner,true);
+     const view=(await owner()).value.preview;
+     assert.equal(view.nativeExecution,'inherit');
+     assert.equal(view.apiFee.needsConfirmation,true);
+     assert.equal(view.apiFee.developmentSha256,null);
+     assert.equal(view.apiFee.account.serviceOrigin,'https://api.example.test');
+     assert.doesNotMatch(JSON.stringify(view),/secret\/path|synthetic billing identity/);
+     assert.equal((await owner('/approve')).value.error,'project_work_api_confirmation_required');
+     assert.deepEqual((await owner('/approve-api')).value,{accepted:false,apiConfirmed:true});
+     assert.equal((await detail(id)).draft.catalog,null);
+     assert.equal((await owner('/approve')).status,202);
+     const receipt=await readApproval(id);
+     assert.deepEqual(await modelInputs(),before);
+     await reopen();
+     const second=await create(202);await review(second);await prepare(second,true);
+     const secondStart=await start(second,true);
+     assert.equal(secondStart.status,202,JSON.stringify(secondStart.value));
+     assert.ok(!secondStart.value.waitingForOwner);
+     assert.deepEqual(await readApproval(second),receipt);
+     assert.equal(ownerURLs.length,1);
+     await writeFile(join(f.root,'auth.json'),'synthetic billing identity B');
+     const third=await create(202);await review(third);await prepare(third,true);
+     assert.equal((await start(third,true)).value.waitingForOwner,true);
+     assert.ok((await owner()).value.preview.apiFee.developmentSha256);
+     assert.equal((await owner('/approve')).value.error,'project_work_api_confirmation_required');
+     await writeFile(join(f.root,'auth.json'),'synthetic billing identity C');
+     assert.equal((await owner('/approve-api')).value.error,'project_work_billing_route_changed');
+     assert.equal((await detail(third)).draft.catalog,null);
+     return;
+   }
    if(registeredNoDelegation){
      const id=first.requestId,approval=await review(id);
      const empty=await create(203),inexact=await create(204);

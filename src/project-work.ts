@@ -1827,7 +1827,7 @@ export class ProjectWork{
       [...preparationFiles,this.config.executor.path,...predecessorFiles]);
     this.currentGate(scope,d);d=this.store.get(scope,id);return this.save(scope,{...d,currentCheck:ref,stage:'prepared',problem:null},'current_check_completed','Exact old proposal rechecked against current source/environment and official metadata; no preparation model input');
   }
-  async recheck(scope:ProjectChatScope,id:string){return this.job(scope,id,async()=>{let d=this.store.get(scope,id);if(d.catalog||!d.preparation?.proposal||d.stopRequested)throw new Error('project_work_recheck_unavailable');if(d.stage==='authorizing')throw new Error('project_work_authorizing_current_check_fixed');if(!d.currentCheck&&d.checking&&await exists(join(d.checking.directory,'check.json'))){const ref={path:join(d.checking.directory,'check.json'),sha256:hash(await regular(join(d.checking.directory,'check.json')))};assertWorkCurrent(ref,this.currentBinding(d),true);d=this.save(scope,{...d,currentCheck:ref},'current_check_recovered','Recover exact finished check before explicit recheck');}if(d.currentCheck){const value=assertWorkCurrent(d.currentCheck,this.currentBinding(d),true);let fresh=Date.parse(value.expiresAt)<=Date.now()||canonical(d.checking?.implementationAI??null)!==canonical(captureImplementationAI(scope.repository.fullName)??null);if(!fresh){try{assertWorkCurrent(d.currentCheck,this.currentBinding(d));}catch(e){if((e as Error).message!=='external_executable_changed_during_operation')throw e;fresh=true;}}if(fresh)d=this.save(scope,{...d,currentCheck:undefined,checking:undefined},'current_check_expired','Explicit fresh check; prior immutable evidence '+d.currentCheck.sha256+' retained');}else if(d.checking&&!await exists(join(d.checking.directory,'check.json'))){await assertCurrentAttemptEnded(d.checking.directory,this.verificationFor(d));d=this.save(scope,{...d,checking:undefined},'current_check_ended','Previous read-only attempt known ended; retained at '+d.checking.directory);}await this.buildCurrent(scope,id);});}
+  async recheck(scope:ProjectChatScope,id:string){return this.job(scope,id,async()=>{let d=this.store.get(scope,id);if(d.catalog||!d.preparation?.proposal||d.stopRequested)throw new Error('project_work_recheck_unavailable');if(d.stage==='authorizing')throw new Error('project_work_authorizing_current_check_fixed');if(!d.currentCheck&&d.checking&&await exists(join(d.checking.directory,'check.json'))){const ref={path:join(d.checking.directory,'check.json'),sha256:hash(await regular(join(d.checking.directory,'check.json')))};assertWorkCurrent(ref,this.currentBinding(d),true);d=this.save(scope,{...d,currentCheck:ref},'current_check_recovered','Recover exact finished check before explicit recheck');}if(d.currentCheck){const value=assertWorkCurrent(d.currentCheck,this.currentBinding(d),true);let fresh=!!value.codexApiAccount||Date.parse(value.expiresAt)<=Date.now()||canonical(d.checking?.implementationAI??null)!==canonical(captureImplementationAI(scope.repository.fullName)??null);if(!fresh){try{assertWorkCurrent(d.currentCheck,this.currentBinding(d));}catch(e){if(!['external_executable_changed_during_operation','project_work_billing_route_changed','project_work_billing_route_unverified'].includes((e as Error).message))throw e;fresh=true;}}if(fresh)d=this.save(scope,{...d,currentCheck:undefined,checking:undefined},'current_check_expired','Explicit fresh check; prior immutable evidence '+d.currentCheck.sha256+' retained');}else if(d.checking&&!await exists(join(d.checking.directory,'check.json'))){await assertCurrentAttemptEnded(d.checking.directory,this.verificationFor(d));d=this.save(scope,{...d,checking:undefined},'current_check_ended','Previous read-only attempt known ended; retained at '+d.checking.directory);}await this.buildCurrent(scope,id);});}
   async closeRejectedRead(scope:ProjectChatScope,id:string,requestId:string){
     return this.job(scope,id,async()=>{
       await this.verify(scope);
@@ -1935,7 +1935,11 @@ export class ProjectWork{
       implementer.effort??'程序默认强度',...(current?.codexApiAccount?['已配置的 API 账号',current.codexApiAccount.serviceOrigin]:[])].join(' / ')+
       '（本次核对已固定）':'Codex CLI 默认模型与强度（实际发送时回报）';
     const nativeExecution=b.projectDevelopment===true?currentAIPreferences()?.nativeExecution??'inherit':undefined;
-    return {active:undefined,...(nativeExecution?{nativeExecution}:{}),alreadyAuthorized:b.projectDevelopment===true&&!!this.activeDevelopment(scope),projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel}:{}),...(d.restart?{restartNotice:d.restart.predecessor.resumeNative?'原失败已结清。将核对保留的文件，并在该工作的独立检出继续原 Codex 会话。':
+    const grant=b.projectDevelopment===true?this.activeDevelopment(scope):null;
+    if(current?.codexApiAccount&&!nativeExecution)throw new Error('project_work_api_project_required');
+    const apiFee=current?.codexApiAccount?this.store.apiFeePreview(scope,grant,current.codexApiAccount,new Date(expiresAt).toISOString()):undefined;
+    return {active:undefined,...(nativeExecution?{nativeExecution}:{}),...(apiFee?{apiFee}:{}),
+      alreadyAuthorized:!!grant&&!apiFee?.needsConfirmation,projectDevelopment:b.projectDevelopment===true,currentCheckSha256:d.currentCheck?.sha256,...(current?{implementationModel}:{}),...(d.restart?{restartNotice:d.restart.predecessor.resumeNative?'原失败已结清。将核对保留的文件，并在该工作的独立检出继续原 Codex 会话。':
       '原失败已结清，原改动和报告保留；从原代码起点（H0）在同一工作新版本重做一次，不迁移旧改动，不再增加修正。'}:{}),expiresAt:new Date(expiresAt).toISOString(),project:scope.repository.fullName,issue:'#'+d.issue.number+' '+d.issue.title,goal:verified.proposal.goal,originalGoal:d.goal,acceptance:verified.proposal.acceptance,allowedPaths:verified.proposal.allowedPaths,validation:verified.proposal.validation.description,readableDefinition:{script:verified.proposal.validation.script,sha256:hash(verified.proposal.validation.script),notice:'同意后，这份准确验收定义会只读提供给原工作实施者；定义和测试计划不可修改。'},identity:profile.sharedAccountApproval?'同一 GitHub 账号；未证明实际操作人与执行者分离':'已有指定本人来源'};
   }
   private registeredStartGrant(scope:ProjectChatScope,draft:ProjectWorkDraft){
@@ -1966,13 +1970,23 @@ export class ProjectWork{
     this.currentGate(scope,draft);
   }
   async start(scope:ProjectChatScope,id:string,b:Row,ownerConfirmed=false){
-    if(!exactKeys(b,['version','proposalSha256',...(b.currentCheckSha256!==undefined?['currentCheckSha256']:[]),...(b.projectDevelopment===true?['projectDevelopment',...(b.nativeExecution!==undefined?['nativeExecution']:[])]:[])])||!Number.isSafeInteger(b.version)||!isAuthorityDigest(b.proposalSha256))throw new Error('project_work_confirmation_invalid');const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');this.checkRestartMode(scope,d,b.projectDevelopment===true,true);if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.currentCheck&&(b.currentCheckSha256!==d.currentCheck.sha256))throw new Error('project_work_current_check_changed');
+    if(!exactKeys(b,['version','proposalSha256',...(b.apiFee!==undefined?['apiFee']:[]),
+      ...(b.apiConfirmed===true&&ownerConfirmed?['apiConfirmed']:[]),...(b.currentCheckSha256!==undefined?['currentCheckSha256']:[]),...(b.projectDevelopment===true?['projectDevelopment',...(b.nativeExecution!==undefined?['nativeExecution']:[])]:[])])||!Number.isSafeInteger(b.version)||!isAuthorityDigest(b.proposalSha256))throw new Error('project_work_confirmation_invalid');const d=this.store.get(scope,id);if(d.stopRequested)throw new Error('project_work_stopped');this.checkRestartMode(scope,d,b.projectDevelopment===true,true);if(d.stage==='authorizing'&&!!d.projectDevelopment!==(b.projectDevelopment===true))throw new Error('project_work_authorization_mode_changed');if(d.currentCheck&&(b.currentCheckSha256!==d.currentCheck.sha256))throw new Error('project_work_current_check_changed');
     if(d.version!==b.version||!d.preparation?.proposal||hash(canonical(d.preparation.proposal))!==b.proposalSha256)throw new Error('project_work_preparation_changed');
     // The local approval may have been left open while project settings
     // changed. The workbench binds its preview, never a client-supplied mode.
     if(!d.catalog&&b.projectDevelopment===true&&(ownerConfirmed||b.nativeExecution!==undefined)&&
        (b.nativeExecution??'inherit')!==(currentAIPreferences()?.nativeExecution??'inherit'))
       throw new Error('project_work_execution_preference_changed');
+    const exactFee=(draft:ProjectWorkDraft,grant:ProjectDevelopment|null)=>{
+      const check=draft.currentCheck&&assertWorkCurrent(draft.currentCheck,this.currentBinding(draft));
+      const fee=check?.codexApiAccount?this.store.apiFeePreview(scope,grant,check.codexApiAccount,check.expiresAt):null;
+      if(canonical(b.apiFee??null)!==canonical(fee))throw new Error('project_work_api_confirmation_changed');
+      if(fee&&(!b.projectDevelopment||fee.needsConfirmation&&!(ownerConfirmed&&b.apiConfirmed)))
+        throw new Error('project_work_api_confirmation_required');
+      return fee;
+    };
+    if(!d.catalog)exactFee(d,this.activeDevelopment(scope));
     return this.job(scope,id,async job=>{
       let draft=this.store.get(scope,id);if(draft.currentCheck)await this.unchanged(scope,draft);await this.verify(scope);this.checkRestartMode(scope,draft,b.projectDevelopment===true,true);
       if(draft.catalog){
@@ -2008,9 +2022,12 @@ export class ProjectWork{
       this.checkRestartMode(scope,draft,b.projectDevelopment===true,true);
       let grant=b.projectDevelopment===true?this.activeDevelopment(scope):null;
       if(draft.preparation?.registeredValidation)grant=this.registeredStartGrant(scope,draft);
+      const fee=exactFee(draft,grant);
       if(b.projectDevelopment===true&&!grant){
         if(!ownerConfirmed)throw new Error('project_development_owner_confirmation_required');
         grant=this.store.reserveDevelopment(scope,{work:id,version:draft.version,issue:draft.issue.number,expiresAt});
+        if(fee&&(grant.approval||grant.work!==id||grant.version!==draft.version||grant.expiresAt!==fee.expiresAt))
+          throw new Error('project_work_api_confirmation_changed');
         if(draft.preparation?.registeredValidation&&(grant.work!==id||grant.version!==draft.version))
           throw new Error('project_work_registered_validation_project_required');
       }
@@ -2030,12 +2047,15 @@ export class ProjectWork{
       const adoption=grant?.approval?.adoption??await applyWorkOwnerProposal(store,profile,{kind:'adopt_scope',scopeId,scopeVersion,body,previousAdoption:null},scopeId+'-adopt',ownerDirectory,beforePost);
       if(job.stop)throw new Error('project_work_preparation_stopped');
       const delegation=grant?.approval?.delegation??await applyWorkOwnerProposal(store,profile,{kind:'delegate',adoption,roles:['implementer'],targets:grant?[]:[target],actions:['implement','test'],paths:grant?[]:proposal.materialPaths,...(grant?{projectFiles:true as const}:{}),resourceRefs:[],expiresAt:grant?.expiresAt??expiresAt},scopeId+'-delegate',ownerDirectory,beforePost);
-      if(grant&&!grant.approval)this.store.confirmDevelopment(scope,grant,{adoption,delegation});
+      if(grant&&!grant.approval)grant=this.store.confirmDevelopment(scope,grant,{adoption,delegation});
       if(job.stop||this.store.get(scope,id).stopRequested)throw new Error('project_work_stopped');
       const config=await this.executor(),billingEvidence=join(draft.preparation!.directory,'native','completed.json');
       config.scopeSource=draft.issue.url+' adopted scope '+adoption;
       const currentBilling=draft.currentCheck&&assertWorkCurrent(draft.currentCheck,this.currentBinding(draft));
+      const apiApproval=fee&&grant&&draft.currentCheck?
+        this.store.authorizeApi(scope,grant,fee,draft.currentCheck.sha256,ownerConfirmed&&b.apiConfirmed===true):undefined;
       config.billing=draft.currentCheck&&currentBilling?{
+        ...(apiApproval?{apiApproval}:{}),
         mode:currentBilling.accountRoute==='existing_account'?'selected_native_account':'existing_subscription_only',
         usageCreditsEnabled:false,evidence:draft.currentCheck.path,evidenceSha256:draft.currentCheck.sha256,observedAt:currentBilling.observedAt
       }:{mode:'existing_subscription_only',usageCreditsEnabled:false,evidence:billingEvidence,
