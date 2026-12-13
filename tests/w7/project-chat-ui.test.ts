@@ -55,6 +55,17 @@ for(const asking of [[],['OpenAI'],['Moonshot'],['OpenAI','Moonshot']])test('sup
   assert.ok(!texts(row).some(text=>text.includes('已采用需求')));
   assert.deepEqual([p.calls.length,p.sends.length],[0,0]);
 });
+test('a completed formal adoption needs no ordinary request number to display its tested commit',async()=>{
+  const p=await page(),target={source:'A',requestId:A,task:'task-A',operation:A},H='b'.repeat(40);
+  const row={id:B,target,compiledRequest:null,text:'Keep the completed result',original:{formalRepair:true,
+    completeCapture:true,successful:true,delivered:true,adopted:true,reason:null,requirementSha256:'a'.repeat(64),
+    coveringCandidate:H,recipient:{sessionId:'the-current-fixer'},issue:72,report:{report:'Applied.'}}};
+  p.run(`Object.assign(chatData(),${JSON.stringify({...list,ready:true,initialLoaded:true,conversationId:A,supplements:[row]})});renderProjectChat()`);
+  const text=p.nodes.get('project-chat-supplements')!.children[0]!.children.map(el=>el.textContent).join(' ');
+  assert.match(text,/已采用/);assert.ok(text.includes(H)&&text.includes('the-current-fixer'));
+  assert.doesNotMatch(text,/等待原回合|收件不等于送达/);
+  assert.deepEqual([p.calls.length,p.sends.length],[0,0]);
+});
 test('a delivered late supplement offers explicit ordinary continuation without showing adoption or coverage',async()=>{
   const p=await page(),target={source:'A',requestId:A,task:'task-A',operation:A};
   const row={id:B,target,text:'Late validated change',original:{formalRepair:true,completeCapture:true,delivered:true,adopted:false,

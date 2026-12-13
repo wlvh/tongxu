@@ -18,8 +18,8 @@ import {canonical} from './comparison.js';
 import {assertGitTreeParents} from './composition-git.js';
 import {inspectActualMergeRelease} from './merge-validation.js';
 import {replayToolReceipt} from './implementation-edits.js';
-import {regular,exists,ownedProcessGroupEnded,processState,tree,treeHash,git,gitReadOnly,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
-import {assertRepairNotRevoked,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
+import {changedWorkspacePaths,regular,exists,ownedProcessGroupEnded,processState,tree,treeHash,git,gitReadOnly,checkRepairIndex,projectFileMovesVersion,projectRepairToolsFor} from './repair-workspace.js';
+import {nativeProjectTurnCaptureFiles,assertRepairNotRevoked,readCodexCyberRefusal,readRepairSession} from './repair-native.js';
 import {checkCapture} from './live-process.js';
 import type {AgyPermissionDecision} from './agy-permissions.js';
 import {exactKeys,isAuthorityDigest,ownerGrantInTime,safeRelativePath} from './authority-contract.js';
@@ -503,7 +503,10 @@ export class FormalReviewControls{
      if(!ref||bytes.length<ref.bytes||!prefix&&bytes.length!==ref.bytes||hash(bytes.subarray(0,ref.bytes))!==ref.sha256)
        throw new Error('formal_repair_supplement_writer_unresolved');
    };
-   for(const name of ['stdin.ndjson','stdout.ndjson','process.json','executable.json','launch.json','effective-config.json'])
+   const nativeWorkspace=s.request.nativePrimaryWorkspace;
+   const required=nativeWorkspace?nativeProjectTurnCaptureFiles:
+     ['stdin.ndjson','stdout.ndjson','process.json','executable.json','launch.json','effective-config.json'];
+   for(const name of required)
      await retained(directory,stage.returned.proof.originals,name,name.endsWith('.ndjson'));
    if(process.status!=='spawn_attempted'||processState(process.pid)!=='ended'||capture.binding.sessionId!==native.sessionId||
       capture.binding.threadId!==native.threadId||capture.binding.run!==s.request.directory||final?.id!==native.turnId||
@@ -547,30 +550,47 @@ export class FormalReviewControls{
       canonical(await json(join(operation,'handoff-'+lease.generation+'-1.json')))!==canonical({from:'trusted-preparer',to:native.sessionId,
         sessionContinuity:'same_fact_verifier_session',grant,lease,verifiedTreeSha256:grant.treeSha256,backgroundCommands:'none-active-in-managed-workspace'}))
      throw new Error('formal_repair_supplement_writer_unresolved');
-   const current=await tree(workspace,true);
+   const current=await tree(workspace,true,!!nativeWorkspace);
    await checkRepairIndex(workspace,operation,[],current,undefined,true);
-   if(s.request.project.formalProjectFileTools===projectFileMovesVersion){
+   if(nativeWorkspace||s.request.project.formalProjectFileTools===projectFileMovesVersion){
      const scope={protectedPaths:s.request.project.protectedPaths};
      if(!s.request.project.projectFiles||canonical(grant.projectFiles)!==canonical(scope)||grant.allowedPaths.length)
        throw new Error('formal_repair_supplement_writer_unresolved');
      const wire=(await regular(join(directory,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
      const starts=wire.filter(row=>row.method==='thread/start');
-     if(starts.length!==1||canonical(starts[0].params.dynamicTools)!==canonical(projectRepairToolsFor(undefined,true,projectFileMovesVersion)))
-       throw new Error('formal_repair_supplement_writer_unresolved');
-     const fixTurns=new Set(s.stages.filter((row:Row)=>row.stage.role==='fix'&&row.stage.key.startsWith('round-'+round+'/'))
-       .map((row:Row)=>row.returned?.proof.native?.turnId));
+     if(starts.length!==1)throw new Error('formal_repair_supplement_writer_unresolved');
      let replay=await json(join(root,'initial-tree.json'));
      if(treeHash(replay)!==grant.treeSha256)throw new Error('formal_repair_supplement_writer_unresolved');
-     for(const pair of pairs){
-       const p=pair.request.params;
-       if(!fixTurns.has(p.turnId)){
-         if(!['tongxu_read_file','tongxu_run_tests'].includes(p.tool))throw new Error('formal_repair_supplement_writer_unresolved');
-         continue;
+     if(nativeWorkspace){
+       // A native reviewer edits its own checkout. It has no host edit
+       // receipts. Bind its sealed configuration and the actual Git delta
+       // to the same release, final tree and registered tests below.
+       const settings=await json(join(directory,'native-project.json')),start=starts[0].params;
+       if(!plan.project.nativeWorkingTree||!s.request.project.nativeWorkingTree||!ownedProcessGroupEnded(process.pid)||
+          settings.workspace!==workspace||capture.binding.workspace!==workspace||start.cwd!==workspace||
+          settings.requested!==nativeWorkspace.restriction||start.sandbox!==nativeWorkspace.restriction||
+          start.dynamicTools!==undefined||pairs.length)
+         throw new Error('formal_repair_supplement_writer_unresolved');
+       const paths=changedWorkspacePaths(replay,current,grant);
+       const gitPaths=(await gitReadOnly(workspace,['diff','--no-renames','--name-only','-z',originalH,H,'--'])).split('\0').filter(Boolean).sort();
+       if(canonical(paths)!==canonical(gitPaths)||canonical(paths)!==canonical(changed?result.fix.changedPaths:[]))
+         throw new Error('formal_repair_supplement_writer_unresolved');
+     }else{
+       if(canonical(starts[0].params.dynamicTools)!==canonical(projectRepairToolsFor(undefined,true,projectFileMovesVersion)))
+         throw new Error('formal_repair_supplement_writer_unresolved');
+       const fixTurns=new Set(s.stages.filter((row:Row)=>row.stage.role==='fix'&&row.stage.key.startsWith('round-'+round+'/'))
+         .map((row:Row)=>row.returned?.proof.native?.turnId));
+       for(const pair of pairs){
+         const p=pair.request.params;
+         if(!fixTurns.has(p.turnId)){
+           if(!['tongxu_read_file','tongxu_run_tests'].includes(p.tool))throw new Error('formal_repair_supplement_writer_unresolved');
+           continue;
+         }
+         if(typeof p.callId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(p.callId))throw new Error('formal_repair_supplement_writer_unresolved');
+         replay=replayToolReceipt(replay,p,await json(join(operation,'calls',p.callId+'.json')),pair.response.result,[],undefined,scope);
        }
-       if(typeof p.callId!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(p.callId))throw new Error('formal_repair_supplement_writer_unresolved');
-       replay=replayToolReceipt(replay,p,await json(join(operation,'calls',p.callId+'.json')),pair.response.result,[],undefined,scope);
+       if(treeHash(replay)!==treeHash(current))throw new Error('formal_repair_supplement_writer_unresolved');
      }
-     if(treeHash(replay)!==treeHash(current))throw new Error('formal_repair_supplement_writer_unresolved');
    }
    if(changed){
      const peer=join(s.request.directory,'round-'+round+'-impact-initial');
@@ -809,7 +829,12 @@ export class FormalReviewControls{
       }
       const changedBase=!!fix?.H1&&fix.H1!==s.request.candidate.H;
       let endedRepair:EndedRepairSupplement|undefined,endedProblem:string|undefined;
-      if(delivered&&!revision&&!s.stopped&&s.terminal){
+      // Adoption proves delivery of the requirement, not that a no-change
+      // reply covered it. Only the exact ended writer can return it for
+      // explicit continuation on the same candidate.
+      const uncovered=revision&&!changedBase&&!currentRepair&&!owned&&
+        stage.returned?.result.decision==='no_change'&&s.terminal?.result.status==='needs_evidence';
+      if(delivered&&(!revision||uncovered)&&!s.stopped&&s.terminal){
         if(currentRepair){
           const current=currentRepair.endedRepair;
           if(current?.published?.ancestors?.some(step=>step.operation===s.operation&&step.round===round))endedRepair=current;
@@ -827,6 +852,7 @@ export class FormalReviewControls{
             reason:'formal_repair_supplement_writer_unresolved';}
         }
       }
+      if(endedRepair&&uncovered)endedRepair={...endedRepair,adoptedRequirementSha256:hash(canonical(revision))};
       if(endedRepair?.published)onPublished?.({store:source.store,entry:entry.id});
       let sharedCandidate:{H:string;workspace:string;sharedDecisionSha256:string;image:string;adoption:SharedFormalAdoption}|undefined;
       if(combining&&revision?.shared&&coveringCandidate&&!owned&&!s.stopped&&!conflictingRepair())try{

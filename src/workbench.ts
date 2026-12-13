@@ -594,8 +594,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         }
         if('supersededBase' in repair)return {...repair,H1:null,resumable:false};
         if(compiled&&!repair.delivered&&!repair.endedRepair?.published)return compiledState??original();
-        if(repair.adopted)return repair;
-        const pending=repair.endedRepair?.published&&(!compiledState||compiledState.unregistered)
+        if(repair.adopted&&!repair.endedRepair?.adoptedRequirementSha256)return repair;
+        const pending=(repair.endedRepair?.published||repair.endedRepair?.adoptedRequirementSha256)&&(!compiledState||compiledState.unregistered)
           ?await (await openImplementation(scope,target.source)).readSupplement(target,compiled,text,receivedId,repair.endedRepair).catch(error=>({reason:(error as Error).message}) as Row)
           :compiledState??await original().catch(()=>null);
         if(compiled&&pending?.endedRepair){

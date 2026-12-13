@@ -1548,7 +1548,10 @@ export class IssueImplementationControls{
       issue:{number:issue.number,body,bodySha256:hash(body),url:issue.url}};
   }
   private async reviewAmendment(entry:ReadEntry&{executionKind:string},target:SupplementTarget,H1:string,requestId:string,text:string,ended?:EndedRepairSupplement,verification?:SupplementVerification){
-    return this.supplementReview?.(supplementReviewInput(entry.repository,target,H1,requestId,text,ended),entry.executionKind,verification)??null;
+    const review=await this.supplementReview?.(supplementReviewInput(entry.repository,target,H1,requestId,text,ended),entry.executionKind,verification);
+    if(ended?.adoptedRequirementSha256&&(!review||hash(canonical(review))!==ended.adoptedRequirementSha256))
+      throw new Error('project_supplement_review_binding_changed');
+    return review??null;
   }
   private async supplementSource(target:SupplementTarget,includeCriteria=false){
     await this.catalog(target.source);
@@ -1603,6 +1606,8 @@ export class IssueImplementationControls{
       const planning=input?await this.supplementReviewStatus?.(input,verification):null;
       const review=input&&(!planning||planning.state==='returned'&&!planning.environmentChanged)?
         await this.supplementReview?.(input,original.entry.executionKind,verification):null;
+      if(ended?.adoptedRequirementSha256&&(!review||hash(canonical(review))!==ended.adoptedRequirementSha256))
+        return {ready:false,H1:H,reason:'project_supplement_review_binding_changed'};
       const reviewRequired=original.ready&&original.entry.projectFiles&&!review;
       if(review&&(ended?.published||review.validation.replaces?.length)){
         try{

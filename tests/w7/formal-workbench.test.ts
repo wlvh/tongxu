@@ -2609,7 +2609,9 @@ test('formal refutation identity reuses the original digest for reordered and re
  assert.deepEqual(originalBatch?.findings,[{...finding,id:'correctness:F1'}]);
 });
 
-for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','page-reused-id','page-reused-id-refuted','page-same-description','page-same-description-refuted','missing-peer','combination-stale','fix-late-approved','fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+mode+' keeps the independent reports and original sessions',async t=>{
+for(const scenario of ['pass','initial-dropped','page-dropped','initial-refuted','page-reused-id','page-reused-id-refuted','page-same-description','page-same-description-refuted','missing-peer','combination-stale','fix-late-approved','fix-late-published','native-fix-late-approved','native-fix-early-approved','native-fix-late-published','fix-new-after-published',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['fix']:[])])test('normal dual formal review '+scenario+' keeps the independent reports and original sessions',async t=>{
+ const alreadyApproved=scenario==='native-fix-early-approved',nativeLate=scenario.startsWith('native-fix-');
+ const mode=alreadyApproved?'fix-late-approved':nativeLate?scenario.slice('native-'.length):scenario;
  const combined=mode==='combination-stale';
  const sameDescription=mode.startsWith('page-same-description');
  const reusedId=mode.startsWith('page-reused-id')||sameDescription,refuted=mode.endsWith('-refuted');
@@ -2634,6 +2636,24 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
  if(docker&&alternateImage)testImage=await setupRetag(docker,alternateImage);
  const paged=mode==='page-dropped'||reusedId?await pagedFormalProject(t,sameDescription):undefined;
  const {f,peer}=await dualPrograms(t,newAfter?'fix-late-published':combined?'pass':mode,protocol?.config??testImage?.executor,paged);
+ if(nativeLate){
+   const grant=await f.owner.adopt({kind:'delegate',adoption:f.owner.scope.sha,roles:['implementer'],targets:[],
+     actions:['implement','test'],paths:[],projectFiles:true,resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
+   const catalog=JSON.parse(await readFile(f.catalog,'utf8')),entry=catalog.entries[0];
+   entry.repair.allowedPaths=[];entry.authorization.implement=grant.sha;entry.authorization.test=grant.sha;
+   await writeFile(f.catalog,canonical(catalog));
+   const exe=f.n.config.codexExecutable;
+   let code=(await readFile(exe,'utf8')).replace('context.candidate??=context.material.candidate;',
+     'context=context.taskAndEvidence??context;context.candidate??=context.material.candidate;');
+   if(publishedLate)code=code.replace('if(m.params.outputSchema.properties.verdict){',
+     "if(context.stage==='authorized-repair'){fs.writeFileSync('sample.js','export const value=4;');finish({candidateH:context.candidate.H,decision:'repaired',report:'Fixture native repair'});return;}if(m.params.outputSchema.properties.verdict){");
+   await writeFile(exe,code);
+   const register=FormalReviews.prototype.register;
+   t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
+     if(!args[2].previousOperation)args[2]={...args[2],nativePrimaryWorkspace:{},project:{...args[2].project,nativeWorkingTree:true}};
+     return register.apply(this,args);
+   });
+ }
  const lost=mode==='initial-dropped'||mode==='page-dropped'||mode==='initial-refuted'||reusedId;
  if(lost){
    const exercise=refuted||reusedId?'refuted':'needs_evidence';
@@ -2674,7 +2694,7 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
  const workId=randomUUID(),conversationId=randomUUID(),groupId=randomUUID();
  const late=mode==='fix-late-approved'||publishedLate;
  const text='Generate large reports in the background before the download step.';
- let approved=false,handoffs:EndedRepairSupplement[]=[];
+ let approved=alreadyApproved,handoffs:EndedRepairSupplement[]=[];
  let projectControls={};
  let checkedWorkLink=0;
  let sharedDecision:SharedSupplementDecision|undefined;
@@ -2956,8 +2976,9 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
    const inboxPath=join(original.request.directory,'repair-inbox-1.json'),bytes=await readFile(inboxPath),originalInput=JSON.parse(bytes.toString());
    if(newAfter)assert.deepEqual(originalInput.items,[]);
    else{
-     assert.equal(originalInput.items[0].requestId,groupId);assert.equal(originalInput.items[0].revision,undefined);
-     assert.equal((await inbox())[0].original.adopted,false);
+     assert.equal(originalInput.items[0].requestId,groupId);
+     assert.equal(!!originalInput.items[0].revision,alreadyApproved);
+     assert.equal((await inbox())[0].original.adopted,alreadyApproved);
    }
    if(publishedLate){
      const fix=original.terminal!.result.fix,old=f.live.candidate.H,take=()=>http(projectChat+'/continue-supplements',{target:a});
@@ -3037,12 +3058,26 @@ for(const mode of ['pass','initial-dropped','page-dropped','initial-refuted','pa
    const H=f.live.candidate.H;f.live.candidate.H='0'.repeat(40);
    assert.equal((await inbox())[0].original.reason,'formal_repair_supplement_current_base_required');
    assert.equal((await take()).status,202);assert.equal(handoffs.length,0);f.live.candidate.H=H;
+   if(nativeLate){
+     const settings=join(original.request.directory,'round-1-correctness-initial','native-project.json');
+     const previous=await readFile(settings);
+     try{
+       await writeFile(settings,JSON.stringify({...JSON.parse(previous.toString()),workspace:f.entry.objects}));
+       assert.equal((await inbox())[0].original.reason,'formal_repair_supplement_writer_unresolved');
+       assert.equal((await take()).status,202);assert.equal(handoffs.length,0);
+     }finally{await writeFile(settings,previous);}
+   }
    const processPath=join(original.request.directory,'round-1-correctness-initial','process.json');
    await rename(processPath,processPath+'.missing');
    try{assert.equal((await inbox())[0].original.reason,'formal_repair_supplement_writer_unresolved');assert.equal((await take()).status,202);assert.equal(handoffs.length,0);}
    finally{await rename(processPath+'.missing',processPath);}
    const ready=(await inbox())[0];assert.equal(ready.original.delivered,true);assert.equal(ready.original.ready,true,JSON.stringify(ready));
-   assert.equal(ready.original.adopted,false);assert.equal(ready.original.coveringCandidate,null);
+   assert.equal(ready.original.adopted,alreadyApproved);assert.equal(ready.original.coveringCandidate,null);
+   if(alreadyApproved){
+     assert.equal(ready.original.endedRepair.adoptedRequirementSha256,hash(canonical(originalInput.items[0].revision)));
+     assert.equal(ready.original.successful,false);
+   }
+   assert.equal(handoffs.length,0);
    assert.equal((await take()).status,202);assert.equal((await take()).status,202);
    assert.equal(handoffs.length,1);assert.equal(handoffs[0]!.sessionId,ready.original.recipient.sessionId);
    assert.deepEqual(await readFile(inboxPath),bytes);assert.deepEqual(f.q.formalReviews().state(operation).terminal,original.terminal);
