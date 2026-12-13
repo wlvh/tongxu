@@ -33,7 +33,26 @@ import type {ProjectChatScope} from '../../src/project-chat.js';
 import type {AIRuntimeChoice} from '../../src/ai-settings.js';
 import {captureWorkBilling,sealWorkCurrent,assertWorkCurrent,assertCurrentAttemptEnded} from '../../src/project-work-current.js';
 import {fixture as repairFixture} from '../w5/repair-fixture.js';
-import {supplementPlanningDirectory,supplementPlanningStatus} from '../../src/project-supplement-planning.js';
+import {recordedRevisionInput,supplementPlanningDirectory,supplementPlanningStatus} from '../../src/project-supplement-planning.js';
+
+test('a saved rework revision accepts only its exact old or full input and keeps the original objections',()=>{
+  const material={head:'a'.repeat(40)},rework={verdict:'REWORK_REQUIRED',report:'Check the download'};
+  const prior={approved:false,correctness:{exchanged:rework},minimality:{exchanged:rework}};
+  const findings=[{id:'download',description:'Missing failure receipt'}];
+  const digest=(review:unknown)=>hash(canonical({material,review}));
+  const version=(review:typeof prior)=>({material,review:{...review,unresolvedFindings:findings}} as unknown as Parameters<typeof recordedRevisionInput>[0]);
+  const v=version(prior),old=digest(prior),current=digest(v.review);
+  assert.notEqual(old,current);
+  assert.deepEqual(recordedRevisionInput(v,old).review,prior);
+  assert.equal(recordedRevisionInput(v,current),v);
+  assert.deepEqual(v.review.unresolvedFindings,findings);
+  const mismatch=/project_supplement_review_binding_changed/;
+  assert.throws(()=>recordedRevisionInput(v,'0'.repeat(64)),mismatch);
+  assert.throws(()=>recordedRevisionInput(version({...prior,correctness:{exchanged:{...rework,report:'Changed'}}}),old),mismatch);
+  const pass={exchanged:{verdict:'PASS',report:'OK'}};
+  for(const r of [{...prior,approved:true},{...prior,recordedApproved:true},{...prior,correctness:pass,minimality:pass}])
+    assert.throws(()=>recordedRevisionInput(version(r),digest(r)),mismatch);
+});
 
 test('integration preparation accepts a metadata refresh but rejects changed bytes',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'tongxu-prepare-evidence-'));

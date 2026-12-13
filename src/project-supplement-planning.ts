@@ -49,10 +49,24 @@ export function withSupplementContext(source:SupplementPlanningSource,context:Su
 }
 type Requirement=Pick<ReviewedSupplement,'requirement'|'acceptance'|'validation'>;
 type ReturnedReview=Extract<NonNullable<Awaited<ReturnType<typeof readProjectIssueReview>>>,{state:'returned'}>;
-type ReviewedVersion={revision:Requirement;material:Parameters<typeof readProjectIssueReview>[1];review:ReturnedReview;verification?:SupplementVerification};
+type ReviewedVersion={recordedDigest?:string;revision:Requirement;material:Parameters<typeof readProjectIssueReview>[1];review:ReturnedReview;verification?:SupplementVerification};
 function reviewSha256(version:ReviewedVersion){
   const {originalInputTruncation:_display,...review}=version.review;
   return hash(canonical({material:version.material,review}));
+}
+// Before rework findings were exposed to supplement authors, a successor
+// was bound to the two reports without that derived list. Match the sealed
+// digest exactly and use the older projection only for the saved input.
+// The history and all new revisions keep the actual unresolved findings.
+export function recordedRevisionInput(version:ReviewedVersion,recorded:string):ReviewedVersion{
+  if(reviewSha256(version)===recorded)return version;
+  const {unresolvedFindings,...prior}=version.review;
+  if(!prior.approved&&!prior.recordedApproved&&unresolvedFindings?.length&&
+      [prior.correctness.exchanged,prior.minimality.exchanged].some(r=>r.verdict==='REWORK_REQUIRED')){
+    const old={...version,review:prior};
+    if(reviewSha256(old)===recorded)return old;
+  }
+  throw new Error('project_supplement_review_binding_changed');
 }
 function canRevise({review}:ReviewedVersion){
   const verdicts=[review.correctness.exchanged.verdict,review.minimality.exchanged.verdict];
@@ -216,6 +230,7 @@ async function requirementVersions(directory:string,source:SupplementPlanningSou
     await privateDirectory(next,false);
     const raw=(await regular(join(next,'previous.json'),1024*1024)).toString(),saved=JSON.parse(raw),nextSource=saved.source as SupplementPlanningSource|undefined;
     const registeredInitialHead=saved.registeredInitialHead;
+    const predecessor=recordedRevisionInput(result,saved.reviewSha256);
     const sharedRetry=environmentReview?.kind==='shared'&&canRevise(result)&&nextSource&&samePlanningSource(source,nextSource)&&
       canonical(source.verification)===canonical(nextSource.verification)&&canonical(environmentReview)===canonical(saved.environmentReview);
     if(!sharedRetry&&(environmentReview?.kind==='shared'||environmentReview&&saved.environmentReview))throw new Error('project_supplement_review_binding_changed');
@@ -223,12 +238,12 @@ async function requirementVersions(directory:string,source:SupplementPlanningSou
     changedEnvironment=!!nextSource&&(!environmentReview||result.review.approved||!!sharedRetry);
     if(registeredInitialHead!==undefined&&(source.registeredInitialHead||nextSource?.registeredInitialHead||
          typeof registeredInitialHead!=='string'||!/^[a-f0-9]{40}$/.test(registeredInitialHead))||
-       raw!==canonical({reviewSha256:reviewSha256(result),...(nextSource?{source:nextSource}:{}),...(environmentReview?{environmentReview}:{}),
+       raw!==canonical({reviewSha256:reviewSha256(predecessor),...(nextSource?{source:nextSource}:{}),...(environmentReview?{environmentReview}:{}),
          ...(registeredInitialHead===undefined?{}:{registeredInitialHead})})||
        (environmentReview?!(sharedRetry||nextSource&&canReviewEnvironment(source,result,nextSource,environmentReview)):
          nextSource?!legacyEnvironmentChanged(source,observed,nextSource.verification)||!samePlanningSource(source,nextSource):!canRevise(result)))
       throw new Error('project_supplement_review_binding_changed');
-    history.push(result);previous=result;path=next;
+    history.push({...result,recordedDigest:saved.reviewSha256});previous=predecessor;path=next;
     if(nextSource)source=nextSource;
     if(registeredInitialHead!==undefined)source={...source,registeredInitialHead};
   }
@@ -292,7 +307,7 @@ function canReviewEnvironment(original:SupplementPlanningSource,result:ReviewedV
 const reviewStatus=(result:ReviewedVersion)=>({state:'returned' as const,approved:result.review.approved,
   openai:result.review.correctness.exchanged,moonshot:result.review.minimality.exchanged,executionKind:result.review.executionKind,
   ...(result.review.minimality.company?{impactCompany:result.review.minimality.company}:{}),
-  reviewSha256:reviewSha256(result),candidateH:result.material.head,canRevise:canRevise(result),
+  reviewSha256:result.recordedDigest??reviewSha256(result),candidateH:result.material.head,canRevise:canRevise(result),
   ...(result.review.originalInputTruncation?{originalInputTruncation:true as const}:{}),
   ...(result.review.unresolvedFindings?{unresolvedFindings:result.review.unresolvedFindings,reason:result.review.reason}:{})});
 function planningStatus(versions:NonNullable<Awaited<ReturnType<typeof readPlanning>>>,selected?:SupplementVerification,
