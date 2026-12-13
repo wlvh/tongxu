@@ -179,6 +179,7 @@ export class FormalReviewControls{
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
+   canResumePreparedTest:!controllerActive&&s.canResumePreparedTest,
    canOpenVerifiedRepair:!controllerActive&&s.canOpenVerifiedRepair,
    ...(s.priorReview?{priorReview:{status:s.priorReview.status,batchSha256:s.priorReview.batchSha256,exchangeRounds:s.priorReview.exchangeRounds}}:{}),
    canResumeReviewPage:!controllerActive&&s.canResumeReviewPage&&!this.hosts.get(s.operation)?.ownsDual(),
@@ -1223,20 +1224,21 @@ export class FormalReviewControls{
    return {operation,sha256,decision};
   });
  }
- async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void,verifiedRepair=false){
+ async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void,verifiedRepair=false,resumePreparedTest=false){
   const {source}=this.entry(id),q=await QueueStore.open(source.store);let state:Row;
   try{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
    const settling=state.canCheckEndedFix||state.canCloseExpiredDual||state.canCloseUnsentPeer||state.canCloseSourceInterruptedReview||state.canCheckInterruptedReview||state.canCheckRefusedReview||
      !state.terminal&&['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(state.captureGap?.reason);
+   if(resumePreparedTest&&(!state.canResumePreparedTest||verifiedRepair))throw new Error('formal_prepared_fix_required');
    if(verifiedRepair&&!state.canOpenVerifiedRepair)throw new Error('formal_repair_original_not_available');
    if((state.terminal&&!verifiedRepair||state.stopped||['native_model_cyber_policy_refused','native_model_refused'].includes(state.detail?.reason))&&!settling)return this.public(state,q);
-   if(!settling)admit?.(state.request);
+   if(!settling||resumePreparedTest)admit?.(state.request);
   }finally{q.close();}
   if(this.active.has(operation))return {...this.public(state),duplicate:true};
   if(!this.accepting)throw new Error('formal_controller_closing');
-  const run=this.execute(id,operation,verifiedRepair);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
+  const run=this.execute(id,operation,verifiedRepair,resumePreparedTest);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
   return {...this.public(state),controllerActive:true};
  }
  private async whileCheckingSource<T>(host:QueueFormalRoundHost,source:Source,run:()=>Promise<T>):Promise<T>{
@@ -1429,7 +1431,7 @@ export class FormalReviewControls{
      return this.public(await this.makeHost(q,operation,state,entry,source).replaceEndedDual());
    });}finally{q.close();}
  }
- private async execute(id:string,operation:string,verifiedRepair=false){
+ private async execute(id:string,operation:string,verifiedRepair=false,resumePreparedTest=false){
   const {entry,source}=this.entry(id);
   const q=this.hosts.get(operation)?.q??await QueueStore.open(source.store);
   try{
@@ -1438,6 +1440,11 @@ export class FormalReviewControls{
     if(verifiedRepair){
       if(state.request.entry!==id||!state.canOpenVerifiedRepair)throw new Error('formal_repair_original_not_available');
       state=await this.makeHost(q,operation,state,entry,source).openVerifiedRepair();
+    }
+    if(resumePreparedTest){
+      if(state.request.entry!==id||!state.canResumePreparedTest)throw new Error('formal_prepared_fix_required');
+      const testHost=this.makeHost(q,operation,state,entry,source);
+      return this.whileCheckingSource(testHost,source,()=>testHost.resumePreparedFixTest());
     }
     if(state.canCheckEndedFix)
      return await this.makeHost(q,operation,state,entry,source).settleEndedFix();

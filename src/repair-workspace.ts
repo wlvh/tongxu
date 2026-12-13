@@ -58,7 +58,14 @@ export async function regular(path: string, limit = 1024 * 1024) {
 export const projectWorkspaceFileLimit = 512 * 1024;
 export const projectWorkspaceTreeLimit = 16 * 1024 * 1024;
 export type Tree = Record<string, { sha256: string; bytes: number; text: string; executable?: number }>;
-export async function tree(workspace: string, project = false, gitFiles = false): Promise<Tree> {
+export async function tree(workspace: string, project = false, gitFiles = false, emptyDependencyMount=false): Promise<Tree> {
+  // Only an isolated test view may have this empty top-level Docker mount.
+  // Never skip a dependency tree in a source workspace.
+  if(emptyDependencyMount){
+    const path=join(workspace,'node_modules');
+    if(!project||gitFiles||!(await lstat(path)).isDirectory()||await realpath(path)!==path||(await readdir(path)).length)
+      throw new Error('project_dependency_mount_changed');
+  }
   if (await realpath(workspace) !== workspace) throw new Error('noncanonical_workspace');
   const result: Tree = Object.create(null);
   let bytes = 0;
@@ -91,6 +98,7 @@ export async function tree(workspace: string, project = false, gitFiles = false)
   const walk = async (sub: string) => {
     for (const name of (await readdir(join(workspace, sub))).sort()) {
       if (!sub && name === '.git') continue;
+      if(!sub&&emptyDependencyMount&&name==='node_modules')continue;
       const path = sub ? sub + '/' + name : name, full = join(workspace, path), st = await lstat(full);
       if (st.isSymbolicLink() || !(project?projectFilePath(path):/^[A-Za-z0-9_.\/-]+$/.test(path))) throw new Error('unsafe_workspace_entry');
       if (st.isDirectory()) await walk(path);
@@ -415,6 +423,15 @@ export class RepairTools {
     const path=join(this.operation,'handoff-'+this.lease.generation+'-'+(++this.handoffSerial)+'.json');
     writeFileSync(path,this.handoffContents(sessionId,continuity,treeHash(this.expected)),{flag:'wx',mode:0o600});
     this.phase='write';
+  }
+  resumeReturnedFix(sessionId:string){
+    const handoff=join(this.operation,'handoff-'+this.lease.generation+'-1.json');
+    if(!this.nativeGitFiles||!this.grant.allowRepair||this.phase!=='read'||this.handoffSerial||
+       processState(this.lease.controllerPid)!=='ended'||this.lease.status!=='held'||
+       readFileSync(join(this.workspace,'.git','tongxu-writer.json'),'utf8')!==JSON.stringify(this.lease)||
+       readFileSync(handoff,'utf8')!==this.handoffContents(sessionId,'same_fact_verifier_session',treeHash(this.initial)))
+      throw new Error('formal_fix_original_effect_unverified');
+    this.handoffSerial=1;this.phase='write';
   }
   assertInitialImplementationHandoff(sessionId:string|undefined,retainedTree?:string,
       continuity:Exclude<ImplementationHandoff,'same_fact_verifier_session'>=retainedTree?'resumed_implementer_session':'new_implementer_context'){

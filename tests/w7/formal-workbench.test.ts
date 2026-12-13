@@ -1,3 +1,6 @@
+import fileOps from 'node:fs/promises';
+import {syncBuiltinESMExports} from 'node:module';
+import {checkPreparedProjectTest} from '../../src/project-repair.js';
 import {FormalWorkCriteriaChanged,type FormalCombinationBinding} from '../../src/project-work.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -3591,7 +3594,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent']:[]),'cold-verification','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-before-page','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery']:[]),'cold-verification','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
@@ -3624,6 +3627,22 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const mixedDocker=mixed?JSON.parse(await readFile(process.env.TONGXU_TEST_DOCKER_CONFIG!,'utf8')):null;
  const {f,peer}=await dualPrograms(t,'pass',mixedDocker??(unsent||primaryPermission||latePage?unusedDockerFixture:undefined),
    latePage?await pagedFormalProject(t,mixed,9):undefined,mode==='expired-after-initial'||unsent,'normal',slow?300000:undefined);
+ const testResume=mode==='cold-mixed-test-recovery';
+ if(testResume){
+   const dep=join(f.root,'node_modules');await mkdir(dep);
+   await writeFile(join(dep,'fixture.txt'),'dependency');
+   const plan=f.entry.repair.testPlan,body=JSON.parse(await readFile(plan,'utf8'));
+   await writeFile(plan,canonical({...body,dependencyDirectory:dep}));
+   const config=JSON.parse(await readFile(f.catalog,'utf8'));
+   config.entries[0].repair.testPlanSha256=hash(await readFile(plan));await writeFile(f.catalog,canonical(config));
+   const original=fileOps.mkdir;
+   const stop=t.mock.method(fileOps,'mkdir',async (...args:Parameters<typeof original>)=>{
+     const value=await original(...args);
+     if(String(args[0]).endsWith('/formal-final/candidate-checkout/node_modules'))throw Error('unsafe_workspace_entry');
+     return value;
+   });
+   syncBuiltinESMExports();t.after(()=>{stop.mock.restore();syncBuiltinESMExports();});
+ }
  const resumePage=join(f.root,'resume-page');
  let observing:QueueFormalRoundHost|undefined;
  let remote:Awaited<ReturnType<typeof import('../events/source-fixture.js')['sourceFixture']>>|undefined;
@@ -4046,6 +4065,42 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
      restored=await ended(f,prepared.operation);
      assert.deepEqual(restored.fullStages.slice(0,3),original);
      if(mixed){
+       if(testResume){
+         assert.equal(restored.detail?.reason,'unsafe_workspace_entry',JSON.stringify(restored.detail));
+         assert.equal(restored.canResumePreparedTest,true);
+         const original=restored.fullStages,inputs=(await f.calls()).length+(await peer.calls()).length;
+         const state=f.q.formalReviews().state(prepared.operation);
+         const root=join(state.request.directory,'project'),path=join(root,'operation/tests/formal-final');
+         const plan=JSON.parse(await readFile(join(root,'plan.json'),'utf8'));
+         const inspect=()=>checkPreparedProjectTest(plan.workspace,path,plan.project,process.pid);
+         await assert.rejects(inspect,/project_test_preparation_not_verified/);
+         // Only the ended controller is simulated. The worktree, handoff, input,
+         // target lock, Docker test, final Git commit and cold read are real.
+         const kill=process.kill;
+         const endedPid=t.mock.method(process,'kill',(pid:number,signal?:number|string)=>{
+           if(signal===0&&pid===process.pid)throw Object.assign(Error('ended'),{code:'ESRCH'});
+           return kill(pid,signal as NodeJS.Signals);
+         });
+         try{
+           const runtime=join(path,'runtime');
+           await mkdir(runtime);await assert.rejects(inspect,/project_test_preparation_not_verified/);
+           await rm(runtime,{recursive:true});
+           const extra=join(path,'candidate-checkout/node_modules/untrusted');
+           await writeFile(extra,'x');await assert.rejects(inspect,/project_dependency_mount_changed/);await rm(extra);
+           await inspect();
+           await f.controls.drain();
+           f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+             undefined,undefined,()=>snapshot);
+           await f.controls.begin(f.entry.id,prepared.operation,undefined,false,true);
+           restored=await ended(f,prepared.operation);
+           assert.equal(restored.phase,'needs_evidence',JSON.stringify(restored.detail));
+           assert.deepEqual(restored.fullStages,original);
+           assert.equal((await f.calls()).length+(await peer.calls()).length,inputs);
+           assert.ok(restored.result.fix.tested.passed);
+           await assert.rejects(inspect,/project_test_preparation_not_verified/);
+           await assert.rejects(f.controls.begin(f.entry.id,prepared.operation,undefined,false,true),/formal_prepared_fix_required/);
+         }finally{endedPid.mock.restore();}
+       }
        if(resumeMixed){
          assert.equal(restored.phase,'needs_evidence',JSON.stringify(restored.detail));
          assert.ok(restored.canOpenVerifiedRepair);

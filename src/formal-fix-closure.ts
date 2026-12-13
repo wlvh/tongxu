@@ -10,7 +10,7 @@ import type {RepairPlan} from './repair.js';
 import {reviewFileBytes} from './implementation-capture.js';
 import {interruptedReviewPage,readRepairSession} from './repair-native.js';
 import {assertFixedWorkspaceSnapshot,readFailedValidationTests} from './implementation-validation.js';
-import {projectModelTestResult,type ProjectContract} from './project-repair.js';
+import {checkPreparedProjectTest,projectModelTestResult,type ProjectContract} from './project-repair.js';
 import {formalRepairEnvironment,formalRepairRevisions,type AdoptedRepairRevision} from './formal-repair-inbox.js';
 import {changedWorkspacePaths,checkRepairIndex,ownedProcessGroupEnded,processState,regular,tree,treeHash,type Lease} from './repair-workspace.js';
 
@@ -52,18 +52,13 @@ function archiveMatches(lease:Lease,outcome:string,lockSha256:string){
      canonical(released.lease)!==canonical(lease)||released.outcome!==outcome||!Number.isFinite(Date.parse(released.at)))unknown();
 }
 
-/** Verify the completed repair and the original test executions. This only
- * opens files and reads Git. Incomplete Docker or native records stay held. */
-export async function observeFormalFixClosure(state:State,validation:FormalFixValidation,H:string,failed:boolean,
-  retained?:FormalFixClosure,outcome?:string,recoveryOriginals=retained?.recoveryOriginals):Promise<FormalFixClosureProof>{
-  const {round,stage,lease,tests}=validation,request=state.request,prefix='round-'+round+'/';
+async function verifyFixTransports(state:State,validation:Pick<FormalFixValidation,'round'|'stage'|'reportStage'|'lease'>,
+    recoveryOriginals?:Record<string,string>){
+  const {round,stage,lease}=validation,request=state.request,prefix='round-'+round+'/';
   const root=join(request.directory,round===request.round?'project':'project-round-'+round);
   const operation=join(root,'operation'),workspace=join(root,'workspace'),lock=join(workspace,'.git','tongxu-writer.json');
   if(!request.workflowReview||round!==state.executionRound||lease.operation!==operation||lease.status!=='held'||
-     !/^[a-f0-9-]{36}$/.test(lease.generation)||lease.controllerPid!==process.pid&&processState(lease.controllerPid)!=='ended'||
-     tests.length<1||tests.length>3||tests[0]?.kind!=='independent'||
-     new Set(tests.map(t=>t.kind)).size!==tests.length||
-     tests.some((test,i)=>i>0&&test.kind==='ordinary'&&i!==1))unknown();
+     !/^[a-f0-9-]{36}$/.test(lease.generation)||lease.controllerPid!==process.pid&&processState(lease.controllerPid)!=='ended')unknown();
   const stages=(state.stages as Stage[]).filter(s=>s.dispatched&&s.stage.key.startsWith(prefix)&&s.stage.role!=='test');
   const last=stages.at(-1);
   const repaired=stages.findLast(s=>s.stage.role==='fix'&&s.returned?.result.decision==='repaired');
@@ -169,6 +164,58 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
     }
   }
 
+
+  return {request,stages,last:last!,root,workspace,operation,lock,lease,grant,plan,project,
+    files,directories,remember,scan,json,turnImages,revisions};
+}
+
+export async function inspectPreparedFixTest(state:State){
+  const round=state.executionRound,request=state.request,stage='round-'+round+'/fix';
+  const root=join(request.directory,round===request.round?'project':'project-round-'+round);
+  const lease=JSON.parse(fixedBytes(join(root,'workspace','.git','tongxu-writer.json')).toString()) as Lease;
+  if(!state.holdsTarget||state.stopped||state.terminal||state.failedFix||state.fixWorkspaceRelease||!state.canCheckEndedFix||
+     !request.nativePrimaryWorkspace||request.projectWorkTest||request.projectWork||request.projectCombination||
+     request.supplementVerification||request.material.sourceEvidence?.adoptedProjectSupplements?.length||
+     state.stages.at(-1)?.stage.key!==stage||processState(lease.controllerPid)!=='ended')unknown();
+  const verified=await verifyFixTransports(state,{round,stage,reportStage:stage,lease});
+  const {operation,workspace,plan,project,grant,files,last,json}=verified;
+  const testDirectory=join(operation,'tests','formal-final');
+  if(canonical(directoryNames(join(operation,'tests')))!==canonical(['formal-final'])||
+     directoryNames(join(operation,'final')).length||present(join(operation,'revoked.json'))||
+     present(join(operation,'calls'))||project.testPlan!==join(root,'test-plan.json')||
+     !project.nativeWorkingTree||!project.projectFiles||!grant.allowRepair||
+     !sameProjectContract(project,request.project)||grant.H!==request.candidate.H||
+     hash(fixedBytes(join(root,'config.json')))!==request.configRef.sha256)unknown();
+  const prior=await checkPreparedProjectTest(workspace,testDirectory,project,lease.controllerPid);
+  const initial=json(join(root,'initial-tree.json'));
+  if(treeHash(initial)!==grant.treeSha256||!changedWorkspacePaths(initial,prior.current,grant).length)unknown();
+  await checkRepairIndex(workspace,operation,changedWorkspacePaths(initial,prior.current,grant),prior.current,undefined,'verify-matching',true);
+  const check=()=>{
+    if(processState(lease.controllerPid)!=='ended'||present(join(operation,'revoked.json'))||
+       canonical(JSON.parse(fixedBytes(verified.lock).toString()))!==canonical(lease))unknown();
+    for(const [path,digest] of Object.entries(files))if(hash(fixedBytes(path))!==digest)unknown();
+  };
+  check();
+  return {plan,lease,grant,initial,current:prior.current,workspace,operation,stage:last.stage,report:last.returned!.result,
+    native:last.returned!.proof.native,check,testDirectory,treeSha256:prior.inputHash};
+}
+function sameProjectContract(project:ProjectContract,requested:Row){
+  return project.contract===requested.contract&&project.projectFiles===requested.projectFiles&&
+    project.nativeWorkingTree===requested.nativeWorkingTree&&canonical(project.materialPaths)===canonical(requested.materialPaths)&&
+    canonical(project.protectedPaths)===canonical(requested.protectedPaths)&&
+    canonical(project.generatedDirectories)===canonical(requested.generatedDirectories);
+}
+
+/** Verify the completed repair and the original test executions. This only
+ * opens files and reads Git. Incomplete Docker or native records stay held. */
+export async function observeFormalFixClosure(state:State,validation:FormalFixValidation,H:string,failed:boolean,
+  retained?:FormalFixClosure,outcome?:string,recoveryOriginals=retained?.recoveryOriginals):Promise<FormalFixClosureProof>{
+  const {tests,round}=validation;
+  if(tests.length<1||tests.length>3||tests[0]?.kind!=='independent'||
+     new Set(tests.map(t=>t.kind)).size!==tests.length||
+     tests.some((test,i)=>i>0&&test.kind==='independent'||test.kind==='ordinary'&&i!==1))unknown();
+  const {request,stages,last,root,workspace,operation,lock,lease,grant,plan,project,files,directories,
+    remember,scan,json,turnImages,revisions}=await verifyFixTransports(state,validation,recoveryOriginals);
   const inspected=new Set<string>();
   const inspect=async(directory:string,selected:ProjectContract)=>{
     const skip=new Set(['work','material-work','candidate-checkout',...selected.generatedDirectories.map((_,i)=>'generated-'+i)]

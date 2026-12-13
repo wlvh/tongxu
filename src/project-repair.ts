@@ -211,7 +211,10 @@ export async function testProject(workspace: string, directory: string, p: Proje
     if(startGate?.expectedImage!==undefined&&startGate.expectedImage!==p.expectedImage)throw new Error('project_work_environment_changed_prepare_again');
     startGate={...startGate,expectedImage:p.expectedImage};
   }
-  const fixed = await projectTestPlan(p), current = await tree(workspace, true, p.nativeWorkingTree), inputHash = treeHash(current);
+  const fixed = await projectTestPlan(p);
+  if(fixed.dependencies&&!p.nativeWorkingTree&&await exists(join(workspace,'node_modules')))
+    throw new Error('project_dependency_overlaps_source');
+  const current = await tree(workspace, true, p.nativeWorkingTree), inputHash = treeHash(current);
   const sourceHead = await git(workspace, ['rev-parse', 'HEAD']), sourceHeadTree = await git(workspace, ['rev-parse', sourceHead + '^{tree}']);
   if (fixed.dependencies && Object.keys(current).some(path => path === 'node_modules' || path.startsWith('node_modules/'))) throw new Error('project_dependency_overlaps_source');
   await privateDirectory(directory, true); const work = join(directory, 'work'), output = join(directory, 'output');
@@ -304,8 +307,63 @@ export async function testProject(workspace: string, directory: string, p: Proje
   }
   if(separateMount){
     for(const path of p.generatedDirectories)await mkdir(join(executionWork,path),{recursive:true,mode:0o700});if(fixed.dependencies)await mkdir(join(executionWork,'node_modules'),{mode:0o700});
-    if(treeHash(await tree(executionWork,true))!==inputHash)throw new Error('project_test_material_copy_changed');
+    if(treeHash(await tree(executionWork,true,false,!!fixed.dependencies))!==inputHash)throw new Error('project_test_material_copy_changed');
   }
+  return runProjectTestInput(workspace,directory,p,{fixed,work,output,current,inputHash,pre,H,T,generated,
+    sourceHead,sourceHeadTree,executionWork,separateMount},startGate,preparation);
+}
+
+type PreparedProjectTest={fixed:Awaited<ReturnType<typeof projectTestPlan>>;work:string;output:string;current:Tree;
+  inputHash:string;pre:string;H:string;T:string;generated:{source:string;path:string}[];
+  sourceHead:string;sourceHeadTree:string;executionWork:string;separateMount:boolean};
+
+// A completed input is usable only before the runtime request. Never infer a
+// non-start from an absent result or an exit code alone.
+export async function checkPreparedProjectTest(workspace:string,directory:string,p:ProjectContract,priorController:number){
+  const fail=():never=>{throw new Error('project_test_preparation_not_verified');};
+  const read=async(name:string)=>JSON.parse((await regular(join(directory,name),16*1024*1024)).toString());
+  const work=join(directory,'work'),output=join(directory,'output'),executionWork=join(directory,'candidate-checkout');
+  const progress=await read('test-progress.json'),intent=await read('test-intent.json'),input=await read('input.json');
+  if(!p.nativeWorkingTree||!p.projectFiles||p.materialView||p.generatedDirectories.length||
+     processState(priorController)!=='ended'||canonical(progress)!==canonical({phase:'preparing_input'})||
+     await realpath(directory)!==directory||await realpath(work)!==work||await realpath(executionWork)!==executionWork||
+     await realpath(output)!==output||(await readdir(output)).length||await exists(join(executionWork,'.git')))fail();
+  const fixed=await projectTestPlan(p),current=await tree(workspace,true,true),inputHash=treeHash(current);
+  const entries=await readdir(directory,{withFileTypes:true});
+  const gitDirs=entries.filter(x=>/^git-setup-\d+$/.test(x.name)&&x.isDirectory());
+  if(gitDirs.length!==5+Math.ceil(Object.keys(current).length/32)||entries.some(e=>e.isSymbolicLink()||
+      !gitDirs.includes(e)&&!['test-intent.json','test-progress.json','input-state.json','input.json','work','output','candidate-checkout'].includes(e.name)))fail();
+  for(let i=0;i<gitDirs.length;i++){
+    const sub='git-setup-'+i+'/';
+    const launch=await read(sub+'launch.json'),exit=await read(sub+'exit.json'),proc=await read(sub+'process.json');
+    if(launch.cwd!==work||launch.command!=='/usr/bin/git'||launch.status!=='launch_registered'||
+       processState(proc.pid)!=='ended'||exit.code!==0||exit.signal!==null)fail();
+  }
+  const H=await gitReadOnly(work,['rev-parse','HEAD']),T=await gitReadOnly(work,['rev-parse','HEAD^{tree}']);
+  const sourceHead=await gitReadOnly(workspace,['rev-parse','HEAD']),sourceHeadTree=await gitReadOnly(workspace,['rev-parse','HEAD^{tree}']);
+  const pre=await fingerprint(work,Object.keys(current));
+  if(canonical(intent)!==canonical({kind:'registered-project-tests-v1',directory,workspace,generatedDirectories:[],
+       controllerPid:priorController,candidateTreeSha256:inputHash,testPlanSha256:p.testPlanSha256})||
+     sourceHead!==p.sourceCandidate.H||await gitReadOnly(work,['rev-parse','HEAD^'])!==sourceHead||
+     canonical(input)!==canonical({candidateTreeSha256:inputHash,H,T,sourceCandidate:p.sourceCandidate,
+       preFingerprint:pre,testPlanSha256:p.testPlanSha256,dependencyHash:p.dependencyHash,protectedPaths:p.protectedPaths})||
+     hash(canonical(await read('input-state.json')))!==pre||
+     treeHash(await tree(work,true,false,!!fixed.dependencies))!==inputHash||
+     treeHash(await tree(executionWork,true,false,!!fixed.dependencies))!==inputHash)fail();
+  return {fixed,work,output,current,inputHash,pre,H,T,generated:[],sourceHead,sourceHeadTree,executionWork,separateMount:true};
+}
+export async function continueProjectTest(workspace:string,directory:string,p:ProjectContract,priorController:number,startGate:DockerStartGate){
+  const prepared=await checkPreparedProjectTest(workspace,directory,p,priorController);
+  // This exclusive receipt prevents two controllers from starting the same
+  // prepared checkout. The original intent and process history stay intact.
+  await writeFile(join(directory,'test-continuation.json'),canonical({priorController,controllerPid:process.pid,
+    priorProgress:{phase:'preparing_input'},inputHash:prepared.inputHash,pre:prepared.pre,testPlanSha256:p.testPlanSha256}),
+    {mode:0o600,flag:'wx'});
+  return runProjectTestInput(workspace,directory,p,prepared,startGate);
+}
+async function runProjectTestInput(workspace:string,directory:string,p:ProjectContract,prepared:PreparedProjectTest,
+    startGate?:DockerStartGate,preparation?:ProjectTestPreparation){
+  const {fixed,work,output,current,inputHash,pre,H,T,generated,sourceHead,sourceHeadTree,executionWork,separateMount}=prepared;
   save(join(directory, 'test-progress.json'), { phase: 'runtime_requested' });
   preparation?.requestRuntime();
   const runtime = await DockerRuntime.prepare(fixed.plan.executor, join(directory, 'runtime'),startGate), tools = [];
@@ -313,7 +371,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
   for (const [index, tool] of fixed.plan.tools.entries()) {
     let observed: unknown[] = [];
     const currentInput = await fingerprint(work, Object.keys(current), entries => { observed = entries; }), currentDependencies = await dependencyDigest(fixed.dependencies);
-    if (currentInput !== pre || currentDependencies !== p.dependencyHash || separateMount&&treeHash(await tree(executionWork,true))!==inputHash) {
+    if (currentInput !== pre || currentDependencies !== p.dependencyHash || separateMount&&treeHash(await tree(executionWork,true,false,!!fixed.dependencies))!==inputHash) {
       const expected = new Map<string, unknown>(JSON.parse((await regular(join(directory, 'input-state.json'), 16 * 1024 * 1024)).toString()));
       const actual = new Map<string, unknown>(observed as Array<[string, unknown]>);
       const changed = [...new Set([...expected.keys(), ...actual.keys()])].filter(path => JSON.stringify(expected.get(path)) !== JSON.stringify(actual.get(path)));
@@ -328,7 +386,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
     const artifacts = await generatedEvidence(generated);
     save(join(directory, 'generated-state-' + index + '.json'), artifacts);
     const generatedArtifacts = { valid: artifacts.valid, count: artifacts.files.length, sha256: artifacts.sha256 };
-    const inputUnchanged = await fingerprint(work, Object.keys(current)) === pre && generatedArtifacts.valid&&(!separateMount||treeHash(await tree(executionWork,true))===inputHash), dependenciesUnchanged = await dependencyDigest(fixed.dependencies) === p.dependencyHash;
+    const inputUnchanged = await fingerprint(work, Object.keys(current)) === pre && generatedArtifacts.valid&&(!separateMount||treeHash(await tree(executionWork,true,false,!!fixed.dependencies))===inputHash), dependenciesUnchanged = await dependencyDigest(fixed.dependencies) === p.dependencyHash;
     executionHealthy &&= inputUnchanged && dependenciesUnchanged && ['completed', 'failed'].includes(r.status);
     const resultFiles = await readdir(resultDirectory);
     if (resultFiles.some(name => name !== 'result.json')) executionHealthy = false;

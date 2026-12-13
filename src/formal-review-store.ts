@@ -1213,7 +1213,14 @@ export class FormalReviews{
         const {basis}=this.verifiedBasis(f,stages,stored.result.exchangeRounds);
         return !!basis.eligible.length&&!!basis.unresolved.length&&basis.batchSha256===stored.result.batchSha256;
       }catch{return false;}})();
-    return {holdsTarget,generation:op.generation,canResumeReviewPage,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    const testDirectory=join(f.request.directory,executionRound===f.request.round?'project':'project-round-'+executionRound,
+      'operation/tests/formal-final');
+    const canResumePreparedTest=holdsTarget&&!stored&&!stopped&&!failedFix&&!fixWorkspaceRelease&&canReadFixOriginals&&
+      !!f.request.nativePrimaryWorkspace&&!f.request.projectWork&&!f.request.projectCombination&&
+      roundInputs.at(-1)?.stage.key===roundPrefix+'fix'&&roundInputs.some(s=>s.stage.key===roundPrefix+'repair-scope')&&
+      !!lstatSync(join(testDirectory,'input.json'),{throwIfNoEntry:false})?.isFile()&&
+      !['runtime','test-continuation.json','result.json'].some(n=>lstatSync(join(testDirectory,n),{throwIfNoEntry:false}));
+    return {holdsTarget,generation:op.generation,canResumePreparedTest,canResumeReviewPage,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{

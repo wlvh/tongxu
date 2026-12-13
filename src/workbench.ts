@@ -1173,7 +1173,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(!formal){if(req.method==='GET'&&url.pathname==='/api/formal-review'){json(res,200,{available:false,entries:[]});return;}throw new Error('formal_review_not_configured');}
         if(req.method==='GET'&&url.pathname==='/api/formal-review'){json(res,200,{available:true,entries:await formal.state()});return;}
         const report=/^\/api\/formal-review-report\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/([a-f0-9-]{36})$/.exec(url.pathname);if(req.method==='GET'&&report){json(res,200,await formal.report(report[1]!,report[2]!));return;}
-        const action=/^\/api\/formal-review\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(prepare|start|repair-confirmed|check|replace-ended|close-unstarted|command-decision)$/.exec(url.pathname);if(req.method!=='POST'||!action){json(res,405,{error:'formal_route_not_allowed'});return;}
+        const action=/^\/api\/formal-review\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(prepare|start|repair-confirmed|resume-prepared-test|check|replace-ended|close-unstarted|command-decision)$/.exec(url.pathname);if(req.method!=='POST'||!action){json(res,405,{error:'formal_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>4096){json(res,413,{error:'formal_request_limit'});return;}chunks.push(Buffer.from(chunk));}const body=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(Buffer.concat(chunks)));
         if(action[2]==='prepare'){
           const expected=body?.expectedCandidate;
@@ -1241,7 +1241,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           const {issue}=request.material;
           assertOrdinaryFormalWork(ordinaryFormalWork(p.projectWork,request.candidate,
             {number:issue.number,bodySha256:hash(issue.body)}),request);
-        },action[2]==='repair-confirmed')));return;
+        },action[2]==='repair-confirmed',action[2]==='resume-prepared-test')));return;
       }
       if(req.method!=='GET'){
         if(!controls&&!deliveryControls?.writable&&!ownerControls&&!organization&&!overall&&!queueActions&&!secretary&&!returns&&!receptions){json(res,405,{error:'read_only_workbench'});return;}
