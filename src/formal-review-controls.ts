@@ -179,6 +179,8 @@ export class FormalReviewControls{
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
    detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
+   canOpenVerifiedRepair:!controllerActive&&s.canOpenVerifiedRepair,
+   ...(s.priorReview?{priorReview:{status:s.priorReview.status,batchSha256:s.priorReview.batchSha256,exchangeRounds:s.priorReview.exchangeRounds}}:{}),
    canResumeReviewPage:!controllerActive&&s.canResumeReviewPage&&!this.hosts.get(s.operation)?.ownsDual(),
    canCloseExpiredDual:!controllerActive&&s.canCloseExpiredDual&&!this.hosts.get(s.operation)?.ownsDual(),canCloseUnsentPeer:!controllerActive&&s.canCloseUnsentPeer&&!this.hosts.get(s.operation)?.ownsDual(),canCloseSourceInterruptedReview:!controllerActive&&s.canCloseSourceInterruptedReview&&!this.hosts.get(s.operation)?.ownsDual(),canCheckRefusedReview:!controllerActive&&!s.terminal&&(s.canCheckRefusedReview||['native_model_cyber_policy_refused','native_model_refused'].includes(s.captureGap?.reason)),controllerActive,ownsOriginalSessions:this.hosts.get(s.operation)?.ownsDual()===true,automaticContinuation:{used,limit:automaticCheckLimit,exhausted:used>=automaticCheckLimit},resourcesSettled:s.resourcesSettled,holdsTarget:s.holdsTarget,...(missingHistoricalWorkTest(s.request,criteria)?{legacyWorkTestMissing:true}:{}),canCloseUnstarted:s.canCheckUnstarted&&!controllerActive&&!this.hosts.has(s.operation),executionKind:s.request.executionKind,demonstrationFixture:s.request.project.demonstrationFixture,...(s.request.workflowReview?{workflowRevision:s.request.workflowReview.correctness.revision}:{}),stages:s.stages.map((s:Row)=>({key:s.stage.key,role:s.stage.role,dispatched:s.dispatched,returned:!!s.returned,...(s.returned?.proof?.native?.company?{company:s.returned.proof.native.company,sessionId:s.returned.proof.native.sessionId,...(s.returned.proof.native.role?{actualRole:s.returned.proof.native.role}:{})}:{})})),newModelInputs:0};}
  private async verifyHistoricalWork(q:QueueStore,s:Row,use:ValidationUse='execution'){
@@ -1221,19 +1223,20 @@ export class FormalReviewControls{
    return {operation,sha256,decision};
   });
  }
- async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void){
+ async begin(id:string,operation:string,admit?:(request:FormalFrozenRequest)=>void,verifiedRepair=false){
   const {source}=this.entry(id),q=await QueueStore.open(source.store);let state:Row;
   try{
    state=q.formalReviews().state(operation);
    if(state.request.entry!==id)throw new Error('formal_entry_not_selected');
    const settling=state.canCheckEndedFix||state.canCloseExpiredDual||state.canCloseUnsentPeer||state.canCloseSourceInterruptedReview||state.canCheckInterruptedReview||state.canCheckRefusedReview||
      !state.terminal&&['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(state.captureGap?.reason);
-   if((state.terminal||state.stopped||['native_model_cyber_policy_refused','native_model_refused'].includes(state.detail?.reason))&&!settling)return this.public(state,q);
+   if(verifiedRepair&&!state.canOpenVerifiedRepair)throw new Error('formal_repair_original_not_available');
+   if((state.terminal&&!verifiedRepair||state.stopped||['native_model_cyber_policy_refused','native_model_refused'].includes(state.detail?.reason))&&!settling)return this.public(state,q);
    if(!settling)admit?.(state.request);
   }finally{q.close();}
   if(this.active.has(operation))return {...this.public(state),duplicate:true};
   if(!this.accepting)throw new Error('formal_controller_closing');
-  const run=this.execute(id,operation);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
+  const run=this.execute(id,operation,verifiedRepair);this.active.set(operation,run);run.catch(()=>{}).finally(()=>this.active.delete(operation));
   return {...this.public(state),controllerActive:true};
  }
  private async whileCheckingSource<T>(host:QueueFormalRoundHost,source:Source,run:()=>Promise<T>):Promise<T>{
@@ -1426,12 +1429,16 @@ export class FormalReviewControls{
      return this.public(await this.makeHost(q,operation,state,entry,source).replaceEndedDual());
    });}finally{q.close();}
  }
- private async execute(id:string,operation:string){
+ private async execute(id:string,operation:string,verifiedRepair=false){
   const {entry,source}=this.entry(id);
   const q=this.hosts.get(operation)?.q??await QueueStore.open(source.store);
   try{
    return await withQueueRepairLock(source.store,operation,async()=>{
-    const state=q.formalReviews().state(operation);
+    let state=q.formalReviews().state(operation);
+    if(verifiedRepair){
+      if(state.request.entry!==id||!state.canOpenVerifiedRepair)throw new Error('formal_repair_original_not_available');
+      state=await this.makeHost(q,operation,state,entry,source).openVerifiedRepair();
+    }
     if(state.canCheckEndedFix)
      return await this.makeHost(q,operation,state,entry,source).settleEndedFix();
     if((state.canCloseExpiredDual||state.canCloseUnsentPeer||state.canCloseSourceInterruptedReview)&&!this.hosts.get(operation)?.ownsDual())

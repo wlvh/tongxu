@@ -140,3 +140,42 @@ export function formalSynthesisNext(synthesis:FormalVerification,disagreements:s
   return synthesis.assessments.some(a=>a.decision==='confirmed')?'authorized_fix' as const:'reviewer_refutation_conclusion' as const;
 }
 export const parseFormalReportText=(raw:string)=>JSON.parse(/^\s*\x60{3}(?:json)?\s*([\s\S]*?)\s*\x60{3}\s*$/.exec(raw)?.[1]??raw);
+
+// The review remains blocked. A finding is a candidate for local work only
+// when both independent assessments confirmed the same frozen code issue.
+export function verifiedRepairBasis(batch:ReturnType<typeof formalBatch>,first:FormalVerification,second:FormalVerification){
+  const fact=validateFormalVerification(first,batch),peer=validateFormalVerification(second,batch);
+  const a=new Map(fact.assessments.map(item=>[item.id,item.decision]));
+  const b=new Map(peer.assessments.map(item=>[item.id,item.decision]));
+  const eligible:string[]=[],unresolved:string[]=[];
+  for(const {id} of batch.findings){
+    if(a.get(id)==='refuted'&&b.get(id)==='refuted')continue;
+    if(!isFormalCoverageFinding(id)&&a.get(id)==='confirmed'&&b.get(id)==='confirmed')eligible.push(id);
+    else unresolved.push(id);
+  }
+  return {candidateH:batch.candidate.H,batchSha256:batch.sha256,eligible,unresolved};
+}
+type Basis=ReturnType<typeof verifiedRepairBasis>;
+export const verifiedScopeSchema=object({candidateH:str,batchSha256:str,items:{type:'array',items:object({
+  id:str,independent:{type:'boolean'},basis:str,evidence:texts
+})}});
+export type VerifiedScopeReport={candidateH:string;batchSha256:string;
+  items:{id:string;independent:boolean;basis:string;evidence:string[]}[]};
+export function validateScopeReport(value:unknown,H:string):VerifiedScopeReport{
+  const r=value as VerifiedScopeReport;
+  if(!exactKeys(r,['candidateH','batchSha256','items'])||r.candidateH!==H||!isAuthorityDigest(r.batchSha256)||
+     !Array.isArray(r.items)||r.items.some(item=>!exactKeys(item,['id','independent','basis','evidence'])||
+       !text(item.id,160)||isFormalCoverageFinding(item.id)||typeof item.independent!=='boolean'||
+       !text(item.basis,16000)||!strings(item.evidence,20)||item.independent&&!item.evidence.length)||
+     new Set(r.items.map(x=>x.id)).size!==r.items.length)throw new Error('formal_repair_scope_unverified');
+  return structuredClone(r);
+}
+export function verifiedRepairScope(basis:Basis,value:unknown){
+  const report=validateScopeReport(value,basis.candidateH);
+  const byId=new Map(report.items.map(item=>[item.id,item]));
+  if(!basis.unresolved.length||!basis.eligible.length||report.batchSha256!==basis.batchSha256||
+     byId.size!==basis.eligible.length||!basis.eligible.every(id=>byId.has(id)))throw new Error('formal_repair_scope_unverified');
+  const selected=basis.eligible.filter(id=>byId.get(id)!.independent);
+  return {batchSha256:basis.batchSha256,reportSha256:hash(canonical(report)),selected,
+    withheld:[...basis.unresolved,...basis.eligible.filter(id=>!byId.get(id)!.independent)],publication:false as const};
+}

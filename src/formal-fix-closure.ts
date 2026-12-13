@@ -122,7 +122,8 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
       const segment=position(laneStages[0]!);
       const directory=reviewSegmentPath(initial,segment);
       const interrupted=codex&&prior&&!!previous!.returned!.proof.followupSha256&&position(previous!)===segment+1;
-      const names=[...captureFiles,...(codex?[prior?'native-boundary-failure.json':'completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
+      const complete=codex&&present(join(directory,'completed.json'));
+      const names=[...captureFiles,...(codex?[prior&&!complete?'native-boundary-failure.json':'completed.json','binding.json','expected-requests.json','reconciled-tools.json']:['prompt-boundaries.ndjson'])];
       if(codex&&index)names.push('implementation-resume.json');
       if(present(join(directory,'native-tool-transports.json')))names.push('native-tool-transports.json');
       if(interrupted){
@@ -156,7 +157,7 @@ export async function observeFormalFixClosure(state:State,validation:FormalFixVa
           if(!ref||ref.bytes>value.length||hash(value.subarray(0,ref.bytes))!==ref.sha256)unknown();
         }
       }
-      if(codex&&!prior){
+      if(codex&&(!prior||complete)){
         const completed=await readRepairSession(directory);
         if(completed.binding.run!==request.directory||completed.binding.inputManifestSha256!==request.material.sha256||
            completed.binding.sessionId!==laneStages[0]!.returned!.proof.native.sessionId||completed.turns.length!==laneStages.length||

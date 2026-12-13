@@ -44,6 +44,19 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  readonly dual:{gpt?:BoundedCodexSession;kimi?:ExtraCliSession;codexPeer?:BoundedCodexSession;
    continuation?:import('./formal-review-resume.js').ReviewContinuation}={};
  private dualFixPeerCheck?:()=>void;
+ private reopened=false;
+ allowsVerifiedRepair(){
+   return this.request.project.authorization.allowRepair===true&&this.request.project.authorization.maxRepairRounds>0&&
+     !!this.request.authorization.implement&&!!this.request.authorization.test;
+ }
+ async openVerifiedRepair(){
+   if(!this.allowsVerifiedRepair())throw new Error('formal_fix_authority_required');
+   this.accepting();
+   await this.live();
+   await this.sources([this.request.authorization.receive]);
+   this.accepting();
+   return this.records().openVerifiedRepair(this.operation,this.observations);
+ }
  private checkCombination?:(()=>void)&{workTest?:FormalWorkTest};
  private observations:OwnerObservation[]=[];private active?:FormalStage;private fact:OwnedFormalFact|null=null;private gate?:RepairTools;private plan?:RepairPlan;private readCalls=0;private readBytes=0;private tests=0;private projectPromise?:Promise<RepairTools>;
  private projectPlanPromise?:ReturnType<QueueFormalRoundHost['prepareProjectPlan']>;
@@ -134,13 +147,24 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    if(this.ownsDual()||!this.request.nativePrimaryWorkspace||!this.request.nativePeerWorkspace||!formalPeerIsAgy(this.request))
      return null;
    const state=this.records().state(this.operation);
+   if(state.repairOpening&&!state.terminal){
+     this.reopened=true;
+     await this.refresh();
+     const all=this.roundStages(state);
+     if(all.some(s=>s.stage.role==='fix'||s.stage.key.endsWith('/repair-scope')))
+       throw new Error('formal_original_sent_or_unknown_no_resend');
+     const original=await this.observeEndedDual('verified-repair');
+     if(original.ended.length!==2||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
+     await (this.projectPlanPromise=this.prepareProjectPlan(true));
+     return {...original,repair:state.repairOpening};
+   }
    if(!state.canResumeReviewPage)return null;
    await this.refreshReviewInput(this.roundStages(state).at(-1)!.stage,true);
    const last=this.roundStages(state).at(-1)!;
    const original=await this.observeEndedDual(last.dispatched?last.stage.key:undefined);
    if(original.ended.length!==2||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
    await (this.projectPlanPromise=this.prepareProjectPlan(true));
-   return original;
+   return {...original,repair:null};
  }
  async closeEndedInitialReview(){
   const state=this.records().state(this.operation);
@@ -269,7 +293,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const paths=projectFiles||phase==='analysis'&&!test?[]:test?this.request.project.materialPaths:this.request.project.allowedPaths;
   return {schemaVersion:1,scopeId:source.context.scope.id,scopeVersion:source.context.scope.version,scopeBodySha256:hash(canonical(body)),repository:this.request.candidate.repository,target:this.request.candidate.target,item:this.request.item,candidate:{H:this.request.candidate.H,B:this.request.candidate.B,subjectSha256:null},action:test?'test':phase==='analysis'?'receive':'implement',paths,...(projectFiles?{projectFiles:true as const}:{}),resourceRefs:this.request.budgets.filter(b=>b.phase===phase).map(b=>b.resourceRef),formalWorkSha256:this.records().state(this.operation).workSha256,...(test?{payloadSha256:testPlanSha256}:{})};
  }
- private intent(phase:string){return 'fr-'+hash(canonical(this.round===this.request.round?[this.operation,phase]:[this.operation,this.round,phase])).slice(0,48);}
+ private intent(phase:string){if(this.reopened&&phase==='analysis')phase='verified-repair-scope';return 'fr-'+hash(canonical(this.round===this.request.round?[this.operation,phase]:[this.operation,this.round,phase])).slice(0,48);}
  private async claimStageResources(resources:ResourceRequest[]){
   for(const request of resources){
    const state=await prepareResourceRequest(this.q.directory,Buffer.from(canonical(request)),request.role);
@@ -825,7 +849,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  async finish(result:Row){
   await this.refresh();
-  if(this.request.workflowReview&&result.status==='awaiting_publication'&&this.finalFixValidation){
+  if(this.request.workflowReview&&(result.status==='awaiting_publication'||result.status==='needs_evidence'&&result.repairScope&&result.fix)&&this.finalFixValidation){
    const proof=await observeFormalFixClosure(this.records().state(this.operation),this.finalFixValidation,result.fix.H1,false);
    const out=this.records().finish(this.operation,{...result,...this.peerMarker()},proof);
    return this.releaseCompletedFix(out,proof);

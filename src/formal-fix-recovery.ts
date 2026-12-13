@@ -90,13 +90,14 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   if(!exchangeRounds)unknown();
   const fact=validateFormalVerification(report(key('fact-'+exchangeRounds)),batch);
   const assessed=validateFormalVerification(report(key('impact-'+exchangeRounds),true),batch);
-  if(formalDisagreements(fact,assessed).length||!fact.assessments.some(a=>a.decision==='confirmed')||
-     fact.assessments.some(a=>a.decision==='needs_evidence'||isFormalCoverageFinding(a.id)&&a.decision==='confirmed')||
+  const repairScope=records.checkedRepairScope(state.operation);
+  if(!repairScope&&(formalDisagreements(fact,assessed).length||!fact.assessments.some(a=>a.decision==='confirmed')||
+     fact.assessments.some(a=>a.decision==='needs_evidence'||isFormalCoverageFinding(a.id)&&a.decision==='confirmed'))||
      !records.originalStageInputIncludes(state.operation,repaired.stage.key,input=>
-       input.stage==='authorized-repair'&&canonical(input.batch)===canonical(batch)&&canonical(input.fact)===canonical(fact)&&
+       input.stage==='authorized-repair'&&canonical(input.repairScope)===canonical(repairScope)&&canonical(input.batch)===canonical(batch)&&canonical(input.fact)===canonical(fact)&&
        canonical(input.assessed)===canonical(assessed)&&canonical(input.projectSupplements?.items??[])===canonical(inbox))||
      followup&&!records.originalStageInputIncludes(state.operation,followup.stage.key,input=>
-       input.stage==='authorized-repair'&&input.checkpoint==='after-original-repair'&&canonical(input.batch)===canonical(batch)&&
+       input.stage==='authorized-repair'&&canonical(input.repairScope)===canonical(repairScope)&&input.checkpoint==='after-original-repair'&&canonical(input.batch)===canonical(batch)&&
        canonical(input.previousRepair)===canonical(repaired.returned!.result)&&canonical(input.projectSupplements?.items)===canonical(after)))unknown();
 
   const source=request.material.sourceEvidence as Row|undefined;
@@ -196,7 +197,8 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
        canonical(reviewFixRecord.projectWorkVerification)!==canonical(workProof)||
        canonical(reviewFixRecord.supplementVerification)!==canonical(supplementProof))unknown();
     const proof=await observeFormalFixClosure(state,validation,H1,false,undefined,undefined,originals);
-    return {proof,result:{...common,status:'awaiting_publication',fix:fixed,review,peerReview,reviewKey,peerReviewKey,
+    return {proof,result:{...common,status:repairScope?'needs_evidence':'awaiting_publication',fix:fixed,review,peerReview,reviewKey,peerReviewKey,
+      ...(repairScope?{repairScope,reason:'formal_local_repair_evidence_outstanding'}:{}),
       batchSha256:batch.sha256,exchangeRounds,synthesis:fact,
       ...(request.material.reviewPages?{verifiedPageQueue:request.pageQueue??2}:{})}};
   }

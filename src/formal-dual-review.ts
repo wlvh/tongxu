@@ -21,7 +21,7 @@ import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerClosureKey,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
-import {parseFormalReportText as jsonReport,dualReviewDecision,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {verifiedRepairBasis,verifiedRepairScope,verifiedScopeSchema,parseFormalReportText as jsonReport,dualReviewDecision,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
@@ -155,8 +155,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     host.activate(stage);
     if(!gpt){
       if(continuation){
-        if(stage.key!==continuation.summary.next||stage.inputSha256!==continuation.summary.inputSha256||
-           await exists(laneDirectory('correctness'))||await exists(laneDirectory('impact')))
+        if(stage.key!==continuation.summary.next||!continuation.repair&&stage.inputSha256!==continuation.summary.inputSha256||
+           await exists(laneDirectory('correctness'))||!continuation.repair&&await exists(laneDirectory('impact')))
           throw new Error('formal_resume_original_changed');
         await host.refreshReviewInput(stage,true);
         await continuation.currentPeer();
@@ -581,11 +581,29 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       rounds=round;
       if(!formalDisagreements(fact,assessed).length&&fact.assessments.every(a=>a.decision!=='needs_evidence'))break;
     }
-    const batchResult={...verdicts,batchSha256:batch.sha256,exchangeRounds:rounds,synthesis:fact};
-    if(formalDisagreements(fact,assessed).length||fact.assessments.some(a=>a.decision==='needs_evidence'))return await finish('needs_evidence',batchResult);
-    if(fact.assessments.some(a=>isFormalCoverageFinding(a.id)&&a.decision==='confirmed'))
-      return await finish('needs_evidence',{...batchResult,reason:'formal_dual_coverage_unresolved'});
-    if(fact.assessments.every(a=>a.decision==='refuted')){
+    const basis=verifiedRepairBasis(batch,fact,assessed);
+    if(continuation?.repair&&(canonical(continuation.repair.basis)!==canonical(basis)||continuation.repair.exchangeRounds!==rounds))
+      throw new Error('formal_repair_scope_unverified');
+    const unresolved=basis.unresolved.length>0;
+    let repairScope:ReturnType<typeof verifiedRepairScope>|undefined;
+    const decisions={...verdicts,batchSha256:batch.sha256,exchangeRounds:rounds,synthesis:fact};
+    if(unresolved){
+      if(!basis.eligible.length||peerMode||nativePrimary?.restriction==='read-only'||!host.allowsVerifiedRepair()){
+        const coverage=fact.assessments.some(a=>isFormalCoverageFinding(a.id)&&a.decision==='confirmed');
+        return await finish('needs_evidence',{...decisions,...(coverage?{reason:'formal_dual_coverage_unresolved'}:{})});
+      }
+      // This is a dependency check, not a fourth round of adjudication.
+      // The original reviewer still has no write grant for this input.
+      const input=jsonInput({stage:'repair-scope',material,batch,fact,assessed,basis,turnTimeoutMs:config.timeoutMs,
+        instructions:'Read-only repair planning. Do not edit, publish, test the remote project or re-adjudicate the reviews. Return one item for every and only basis.eligible id. independent=true is permitted only when both reviewers confirmed that exact code defect and its repair can be implemented and tested from current evidence without resolving or assuming any withheld decision or missing evidence. Explain the independence and cite concrete existing evidence for each selected id. Mark any uncertain, mixed or dependent item false. The other items stay open. No publication or acceptance is permitted. Reuse the investigations already available here. For each decision cite a few concrete checks or file references.',
+        responseShape:verifiedScopeSchema});
+      const planned=await capturePrompt('repair-scope',input,verifiedScopeSchema);
+      if(planned.sessionId!==first.sessionId)throw new Error('formal_original_reviewer_context_changed');
+      repairScope=verifiedRepairScope(basis,planned.report);
+      if(!repairScope.selected.length)return await finish('needs_evidence',{...decisions,repairScope,reason:'formal_no_independent_repair'});
+    }
+    const batchResult={...decisions,...(repairScope?{repairScope}:{})};
+    if(!unresolved&&fact.assessments.every(a=>a.decision==='refuted')){
       const context={refutedBatch:batch,fact,assessed};
       const confirmed=await capturePrompt('correctness-final',reviewFor('conclude-unchanged-candidate',context),formalReviewSchema);
       const confirmedPeer=await captureImpact('impact-final',reviewFor('conclude-unchanged-candidate',context),parseReview);
@@ -639,13 +657,21 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         {toolVersion:project.formalProjectFileTools}),
       registeredTestPlanSha256:project.testPlanSha256,publishing:false
     }}:{};
-    const input=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode,agy),stage:'authorized-repair',material,batch,fact,assessed,...fileScope,
+    const limitation=repairScope?{repairScope,turnTimeoutMs:config.timeoutMs,
+      repairBoundary:'Only implement and test the selected code issues from your recorded dependency check. All other findings and missing evidence remain open. If an edit would need an unresolved decision or evidence, defer it. Record what you actually fixed and tested by id, and any remaining limitations. Use your earlier investigations and work within this turn. Prioritize wrong approval, cost authorization, writer ownership and recovery. Run focused checks where applicable, keep the assigned checkout on its starting commit, and leave the final commit and registered tests to the host. Do not publish, merge, use paid accounts or mark acceptance.'}:{};
+    const input=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode,agy),stage:'authorized-repair',material,batch,fact,assessed,...fileScope,...limitation,
       ...(inbox.length?{projectSupplements:supplements(inbox)}:{}),
       responseShape:findingSchema});
     const stage=await host.prepare(key('fix'),'fix',primaryWire(input),correctnessSystem,'fix');
     host.activate(stage);await host.refresh(stage);
     host.bindDualFixPeer(checkFixPeer);
-    await original.gate.handoff(original.firstSessionId,'same_fact_verifier_session',checkFixPeer);
+    const checkSelection=()=>{
+      checkFixPeer();
+      if(repairScope&&canonical(host.q.formalReviews().checkedRepairScope(host.operation))!==canonical(repairScope))
+        throw new Error('formal_repair_scope_unverified');
+    };
+    checkSelection();
+    await original.gate.handoff(original.firstSessionId,'same_fact_verifier_session',checkSelection);
     let result=await capturePrompt('fix',input,findingSchema,original);
     const indexDigest=async()=>hash(await gitReadOnly(original.gate.workspace,['ls-files','--stage','-z']));
     let previousRepair:{treeSha256:string;indexSha256:string;changedPaths:string[];report:unknown}|undefined;
@@ -662,7 +688,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         }
         const schema=nativePrimary?repairSupplementSchema:findingSchema;
         const followup=jsonInput({instructions:formalSeatPrompt(prompts.fact.system,peerMode,agy),stage:'authorized-repair',checkpoint:'after-original-repair',...fileScope,
-          material,batch,previousRepair:result.report,...(previousRepair?{previousTreeSha256:previousRepair.treeSha256}:{}),projectSupplements:supplements(latest),responseShape:schema});
+          material,batch,...limitation,previousRepair:result.report,...(previousRepair?{previousTreeSha256:previousRepair.treeSha256}:{}),projectSupplements:supplements(latest),responseShape:schema});
         const next=await capturePrompt('fix-supplement',followup,schema,original);
         if(next.report.decision!=='no_change')result=next;
       }
@@ -691,7 +717,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const fixed=await host.commitFix(result.report,original,revisions);
     await host.closeDual();
     await host.phaseEnded('fix');
-    return await host.finish({status:'awaiting_publication',candidate:source,...batchResult,fix:fixed});
+    return await host.finish({status:repairScope?'needs_evidence':'awaiting_publication',candidate:source,...batchResult,fix:fixed,
+      ...(repairScope?{reason:'formal_local_repair_evidence_outstanding'}:{})});
   }catch(error){
     if(nativePeer&&error instanceof Error&&error.message==='native_provider_subscription_quota_exhausted')
       return await captureGap('native_provider_subscription_quota_exhausted');

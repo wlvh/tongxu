@@ -23,7 +23,7 @@ import { disabledFeatures, checkConfig, codexAccountGeneration, codexApiAccount,
 import { repairToolSpecs, projectRepairToolSpecs,projectRepairToolsFor, exists,regular,processState,ownedProcessGroupEnded,projectFileMovesVersion } from './repair-workspace.js';
 import {selectedSecretaryTools} from './secretary-tools.js';
 import {isMessageReplySchema} from './message-contract.js';
-import {formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerificationReport} from './formal-review-contract.js';
+import {verifiedScopeSchema,validateScopeReport,formalReviewSchema,formalVerificationSchema,validateFormalReview,validateFormalVerificationReport} from './formal-review-contract.js';
 import {codexConversation,cliVersion} from './cli-capabilities.js';
 const exec = promisify(execFile);
 const reviewCaptureDirectory=/^round-[1-9]\d*-correctness-initial(?:-continued)*$/;
@@ -217,6 +217,7 @@ function validateNativeReport(report: any, candidate: Candidate, schema: unknown
     return;
   }
   if(isDeepStrictEqual(schema,formalReviewSchema)){validateFormalReview(report,candidate.H,report?.reviewedInputSha256);return;}
+  if(isDeepStrictEqual(schema,verifiedScopeSchema)){validateScopeReport(report,candidate.H);return;}
   if(isDeepStrictEqual(schema,formalVerificationSchema)){validateFormalVerificationReport(report,candidate.H,report?.batchSha256);return;}
   if(isMessageReplySchema(schema)){
     if(!report||Object.keys(report).sort().join()!=='consumed,messageId,report'||report.messageId!==(schema as any).properties.messageId.enum[0]||typeof report.report!=='string'||!report.report.trim()||!Array.isArray(report.consumed)||report.consumed.length>32||report.consumed.some((x:unknown)=>typeof x!=='string'||!/^[a-f0-9]{64}$/.test(x)))throw new Error('invalid_native_message_receipt');
@@ -1047,11 +1048,45 @@ export async function interruptedReviewPage(directory:string,use:ThreadUse):Prom
    previousMessages:[...first.previousMessages,{turnId,input:text,final:null,commands}],
    proofSha256:hash(canonical([first.proofSha256,binding,hash(stdin),hash(raw),process,exit,boundary,intent]))};
 }
+// A closed review is only reusable with its full terminal capture. Each
+// resumed transport contributes its own exact inputs and the checked prefix.
+export async function closedFormalReviewThread(directory:string,use:ThreadUse):Promise<{
+ binding:ResultBinding;executable:string;model:string;modelProvider:string;status:'completed';
+ previousMessages:FormalMessage[];proofSha256:string;
+}>{
+ const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
+ const json=async(name:string)=>JSON.parse((await read(name)).toString());
+ const binding=await json('binding.json') as ResultBinding,settings=await json('native-project.json');
+ const launch=await json('launch.json'),proc=await json('process.json');
+ if(binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||!binding.formalMaterialPaging||
+    !directory.startsWith(binding.run+'/')||!reviewCaptureDirectory.test(directory.slice(binding.run.length+1))||
+    !binding.turnIds.length||!sameNativeRoute(settings,binding.role)||settings.workspace!==binding.workspace||
+    launch.cwd!==binding.workspace||await exists(join(directory,'native-boundary-failure.json'))||
+    !await originalProcessEnded(directory,proc.pid,use))throw new Error('formal_resume_original_changed');
+ const completed=await readRepairSession(directory),inputs=await json('inputs.json');
+ const stdout=await read('stdout.ndjson'),stdin=await read('stdin.ndjson');
+ const tx=stdin.toString().trim().split('\n').map(line=>JSON.parse(line));
+ const prompts=tx.filter(row=>row.method==='turn/start');
+ const prior=binding.nativeResumeReplyId!==undefined?await capturedResumeSource(directory,binding,tx,stdout,use):null;
+ const earlier=prior&&'previousMessages' in prior?prior.previousMessages:undefined;
+ if(prior&&!earlier||prompts.length!==completed.turns.length||inputs.length!==prompts.length||
+    prompts.length!==binding.turnIds.length)throw new Error('formal_resume_original_changed');
+ const messages=completed.turns.map((t,i)=>{
+   const input=inputs[i].input;
+   if(t.id!==binding.turnIds[i]||t.terminal!=='completed'||!t.final||prompts[i].params.threadId!==binding.threadId||
+      canonical(prompts[i].params.input)!==canonical([{type:'text',text:input}]))throw new Error('formal_resume_original_changed');
+   return {turnId:t.id,input,final:t.final.text};
+ });
+ return {binding,executable:launch.command,model:settings.model,modelProvider:settings.modelProvider,status:'completed',
+   previousMessages:[...earlier??[],...messages],proofSha256:hash(canonical([prior?.proofSha256??null,binding,settings,
+     proc,launch,hash(stdin),hash(stdout),hash(await read('completed.json')),hash(await read('exit.json'))]))};
+}
 async function completedNativeThread(directory:string,role:ResultBinding['role'],use:ThreadUse,expected?:CodexApiAccount){
   const bytes=await regular(join(directory,'binding.json'));
   const binding:ResultBinding=JSON.parse(bytes.toString());
   const process=JSON.parse((await regular(join(directory,'process.json'))).toString());
   if(role==='reviewer'&&binding.role===role&&binding.candidate.kind==='github-pr'){
+    if(await exists(join(directory,'completed.json')))return closedFormalReviewThread(directory,use);
     if(binding.nativeResumeReplyId!==undefined||await exists(join(directory,'native-boundary-failure.json'))&&
        JSON.parse((await regular(join(directory,'native-boundary-failure.json'))).toString()).reason!=='formal_live_source_incomplete')
       return interruptedReviewPage(directory,use);
