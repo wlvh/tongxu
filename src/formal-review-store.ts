@@ -1171,8 +1171,17 @@ export class FormalReviews{
       peer?.stage.key===roundPrefix+'impact-initial'&&!peer.dispatched&&!peer.returned&&
       !lstatSync(peer.stage.directory,{throwIfNoEntry:false})&&stages.every(s=>!s.dispatched||!!s.returned);
     const priorReviewer=roundStages.slice(0,-1).findLast(s=>s.stage.role==='reviewer');
-    const closedBeforeReport=last?.phase==='waiting'&&['fresh_provider_owner_observation_required',
-      'fresh_exact_owner_source_required','executor_wait_timeout'].includes(last.detail?.reason);
+    // A failed, zero-input inspection keeps the original reason. Only
+    // consecutive inspection events after this dispatch may be skipped.
+    let boundary=last;
+    if(last?.detail?.reason==='formal_resume_original_changed'&&lastPage?.dispatched&&!lastPage.returned){
+      const sent=f.events.findLastIndex(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key===lastPage.stage.key);
+      const after=f.events.slice(sent+1);
+      if(sent>=0&&after.length>1&&after.every((e,i)=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&
+          (!i||e.data.detail?.reason==='formal_resume_original_changed')))boundary=after[0]!.data;
+    }
+    const closedBeforeReport=boundary?.phase==='waiting'&&['fresh_provider_owner_observation_required',
+      'fresh_exact_owner_source_required','executor_wait_timeout'].includes(boundary.detail?.reason);
     const endedSegment=(name:string)=>!!initial&&!!priorReviewer&&!!lstatSync(join(reviewSegmentPath(
       initial.stage.directory,reviewSegment(priorReviewer,roundStages)),name),{throwIfNoEntry:false})?.isFile();
     const canResumeExchange=holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&

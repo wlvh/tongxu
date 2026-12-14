@@ -55,7 +55,8 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const lastPrimary=checkedInterruption||exchange||repair||firstResumed?reviewSegment(priorPrimary,active):Number(next.dispatched);
  const lastPeer=reviewSegment(priorPeer,active);
  const primarySource=reviewSegmentPath(primary.stage.directory,lastPrimary);
- const peerDestination=reviewSegmentPath(peer.stage.directory,lastPeer+(repair?0:peerPage?2:1));
+ const peerSegment=lastPeer+(repair?0:peerPage?2:1);
+ const peerDestination=reviewSegmentPath(peer.stage.directory,peerSegment);
  const interrupted=!repair&&!peerPage&&next.dispatched?await interruptedReviewPage(primarySource,'resume'):null;
  if(interrupted&&(hash(interrupted.previousMessages.at(-1)!.input)!==next.stage.inputSha256||
    interrupted.binding.sessionId!==primary.returned!.proof.native.sessionId||
@@ -201,7 +202,7 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
    sessionId,primarySession:binding.sessionId,
    ...(aborted?{cancelled:{files:aborted.files,requestId:aborted.requestId,attachmentSha256:aborted.attachmentSha256}}:{})};
  return {initial,impact,sessionId,summary,exchange,verification,primarySource,peerDestination,repair,first:false as const,aborted,
-   primarySegment:lastPrimary+1,peerSegment:lastPeer+1,interrupted:interrupted?{
+   primarySegment:lastPrimary+1,peerSegment,interrupted:interrupted?{
    turnId:interrupted.binding.turnIds.at(-1)!,sessionId:interrupted.binding.sessionId,proofSha256:interrupted.proofSha256
  }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer};
 }

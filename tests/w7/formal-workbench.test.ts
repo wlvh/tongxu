@@ -4226,7 +4226,15 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          assert.equal(restored.phase,'pass',JSON.stringify(restored.detail));
          const completed=restored.fullStages[saved.length];
          assert.ok(completed.proof.followupSha256);
+         assert.equal(completed.proof.captureSegment,2);
          assert.equal(completed.proof.native.sessionId,saved[1].proof.native.sessionId);
+         const {reviewSegment}=await import('../../src/formal-review-segments.js');
+         const round=structuredClone(f.q.formalReviews().state(prepared.operation).stages);
+         const legacy=round[saved.length]!;
+         legacy.returned!.proof.captureSegment=1;
+         assert.equal(reviewSegment(legacy,round),2);
+         legacy.returned!.proof.originals['interrupted-stdin.ndjson'].sha256='0'.repeat(64);
+         assert.throws(()=>reviewSegment(legacy,round),/formal_resume_original_changed/);
          assert.equal(restored.stages.length+1,(await f.calls()).length+(await peer.calls()).length);
          assert.equal((await f.controls.report(f.entry.id,prepared.operation)).phase,'pass');
        }
