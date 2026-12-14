@@ -211,9 +211,10 @@ test('published repair planning reads the tested Git successor and retains the o
 test('current billing observations use only official metadata and immutable expiry; partial active attempts cannot be replaced',async t=>{
  const f=await repairFixture(t),parent=join(f.root,'attempt');await mkdir(parent);
  const warning={method:'configWarning',params:{summary:'Fixture ignored a configuration entry',details:null},emittedAtMs:100};
+ const changedSkills={method:'skills/changed',params:{},emittedAtMs:101};
  const executable=f.config.codexExecutable,original=await readFile(executable,'utf8'),accountRead="if(m.method==='account/read')";
  assert.ok(original.includes(accountRead));
- await writeFile(executable,original.replace(accountRead,accountRead+'emit('+JSON.stringify(warning)+');'+accountRead));
+ await writeFile(executable,original.replace(accountRead,accountRead+'{emit('+JSON.stringify(warning)+');emit('+JSON.stringify(changedSkills)+');}'+accountRead));
  const directory=join(parent,'billing'),observed=await captureWorkBilling(f.config,directory,()=>{}),sent=(await readFile(join(directory,'stdin.ndjson'),'utf8')).trim().split('\n').map(x=>JSON.parse(x));
  assert.deepEqual(sent.map(x=>x.method),['initialize','initialized','account/read','config/read','account/rateLimits/read']);assert.equal((await readFile(f.trace,'utf8')).includes('model-input'),false);
  const ref=await sealWorkCurrent(join(f.root,'current.json'),{metadataDirectory:directory},observed.observedAt,86400000,[directory]);assert.equal(assertWorkCurrent(ref).observedAt,observed.observedAt);
@@ -222,6 +223,7 @@ test('current billing observations use only official metadata and immutable expi
  const output=join(directory,'stdout.ndjson'),statusPath=join(directory,'capture-status.json');
  const stdout=await readFile(output,'utf8'),status=JSON.parse(await readFile(statusPath,'utf8')),warningLine=JSON.stringify(warning);
  assert.ok(stdout.split('\n').includes(warningLine));
+ assert.ok(stdout.split('\n').includes(JSON.stringify(changedSkills)));
  const replaceWarning=async(replacement:unknown)=>{
    const changed=stdout.replace(warningLine,JSON.stringify(replacement));
    await writeFile(output,changed);
@@ -229,6 +231,10 @@ test('current billing observations use only official metadata and immutable expi
    await writeFile(statusPath,canonical({...status,files:{...status.files,'stdout.ndjson':hash(changed)}}));
  };
  for(const invalid of [
+   {...changedSkills,id:5},
+   {...changedSkills,params:{account:'unexpected'}},
+   {...changedSkills,emittedAtMs:-1},
+   {...changedSkills,result:{}},
    {...warning,id:5},
    {...warning,emittedAtMs:-1},
    {...warning,params:{...warning.params,summary:42}},

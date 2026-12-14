@@ -81,6 +81,13 @@ export function boundedConfigWarning(notification:Row){
   (!stamped||Number.isSafeInteger(notification.emittedAtMs)&&notification.emittedAtMs>=0)&&
   exactKeys(params,['summary','details'])&&boundedText(params.summary)&&(params.details===null||boundedText(params.details));
 }
+// Native discovery may notify all clients of a skill-list change even
+// during account/read. It supplies no account data and must not be an RPC.
+function skillListNotification(frame:Row){
+ const stamped=Object.hasOwn(frame,'emittedAtMs');
+ return exactKeys(frame,stamped?['method','params','emittedAtMs']:['method','params'])&&
+   (!stamped||Number.isSafeInteger(frame.emittedAtMs)&&frame.emittedAtMs>=0)&&exactKeys(frame.params,[]);
+}
 function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
  if(choice?.tool==='claude'){
   const identity=JSON.parse(read(join(directory,'executable.json')).toString()),auth=JSON.parse(read(join(directory,'auth-route.json')).toString());
@@ -114,6 +121,7 @@ function metadata(directory:string,live=true,choice?:AIRuntimeChoice){
  const sent=frames(join(directory,'stdin.ndjson')),received=frames(join(directory,'stdout.ndjson')),methods=['initialize','initialized','account/read','config/read'];
  const replies=sent.filter(x=>x.id!==undefined).map(s=>{const r=received.filter(x=>x.id===s.id&&!x.method);if(r.length!==1||r[0].error||!r[0].result)throw new Error('project_work_billing_metadata_invalid');return r[0].result;});
  if(received.some(x=>Object.hasOwn(x,'method')&&(x.method==='configWarning'?!boundedConfigWarning(x):
+  x.method==='skills/changed'?!skillListNotification(x):
   !['account/updated','account/rateLimits/updated','remoteControl/status/changed'].includes(x.method))))throw new Error('project_work_billing_metadata_invalid');
  const status=JSON.parse(read(join(directory,'capture-status.json')).toString()),exit=JSON.parse(read(join(directory,'exit.json')).toString()),launch=JSON.parse(read(join(directory,'launch.json')).toString());
  const config=replies[2]?.config;
