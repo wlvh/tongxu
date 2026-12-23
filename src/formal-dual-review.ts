@@ -180,7 +180,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         scopeSource:config.scopeSource,arrangementSource:'Formal review with the original reviewer retained through verification and authorized repair',
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
         ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
-        ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,
+        ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,verifySubscription:host.verifySubscription,
           ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.primarySource}:{}),
           checkRunning:()=>host.observeReview(host.activeStage())}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
@@ -319,7 +319,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
           scopeSource:config.scopeSource,disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
           ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
-          ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,commandApproval:true as const,...nativePrimary,
+          ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,commandApproval:true as const,verifySubscription:host.verifySubscription,...nativePrimary,
             checkRunning:()=>host.observeReview(host.activeStage())},arrangementSource:'Independent same-company emergency review in its own project checkout'}:{}),
           beforeTurn:async()=>{await host.refresh(stageForPeer());if(nativePeer)await workspaceCurrent();},beforeSendSync:()=>host.assertCombinationCurrent(),
           dispatchGate:effect=>host.submit(stageForPeer(),effect)

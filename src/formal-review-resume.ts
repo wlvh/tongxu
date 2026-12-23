@@ -98,10 +98,16 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
    for(const name of ['binding.json','reconciled-tools.json','thread.json','native-project.json','inputs.json','launch.json','executable.json']){
      if(hash(await get(initial,name))!==last[name]?.sha256)fail();
    }
-   // After the last sealed reply only a usage observation is expected.
-   const wire=frames(original.input),tail=wire.slice(wire.findLastIndex(row=>row.method==='turn/start')+1);
-   if(tail.length!==1||tail[0].method!=='account/rateLimits/read'||
-      primaryEvents.filter(e=>!e.method&&e.id===tail[0].id&&e.result?.ordinaryUsageAllowed===true).length!==1)fail();
+   // A failed source check now precedes the live billing reads. The input
+   // stream must match the sealed reply exactly, or have only the single
+   // successful usage read sent before the source check by older hosts.
+   const prior=last['stdin.ndjson'];
+   if(!prior||hash(original.input.subarray(0,prior.bytes))!==prior.sha256)fail();
+   if(original.input.length!==prior.bytes){
+     const tail=frames(original.input.subarray(prior.bytes));
+     if(tail.length!==1||tail[0].method!=='account/rateLimits/read'||
+        primaryEvents.filter(e=>!e.method&&e.id===tail[0].id&&e.result?.ordinaryUsageAllowed===true).length!==1)fail();
+   }
  }
  const sessionId=peer.returned!.proof.native.sessionId;
  const workspace=join(host.directory,'round-'+host.round+'-impact-project-worktree');

@@ -1163,7 +1163,7 @@ export class FormalReviews{
     let boundary=last;
     if(last?.detail?.reason==='formal_resume_original_changed'&&lastPage?.dispatched&&!lastPage.returned){
       const sent=f.events.findLastIndex(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key===lastPage.stage.key);
-      const after=f.events.slice(sent+1);
+      const after=f.events.slice(sent+1).filter(e=>e.kind!=='formal_review_subscription_observed');
       if(sent>=0&&after.length>1&&after.every((e,i)=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&
           (!i||e.data.detail?.reason==='formal_resume_original_changed')))boundary=after[0]!.data;
     }
@@ -1536,6 +1536,16 @@ export class FormalReviews{
     }
     this.event('capture_gap',id,gap);
   });}
+  // A billing read is separate from progress. It never replaces a waiting
+  // stage, an authority observation or a verification receipt.
+  subscriptionObserved(id:string,receipt:Awaited<ReturnType<typeof import('./formal-subscription.js').observeFormalSubscription>>['receipt']){
+    this.transaction(()=>{
+      const f=this.checkOperation(id,undefined,false);
+      if(receipt.operation!==id||receipt.workSha256!==this.workSha256(f)||receipt.modelInputs!==0||f.request.executionKind!=='native_capture'||
+         !receipt.ref.path.startsWith(f.request.directory+'/subscription-'))throw Error('formal_subscription_original_unverified');
+      this.event('subscription_observed',id,receipt);
+    });
+  }
   progress(id:string,phase:string,detail:Row){return this.transaction(()=>{this.fixed(id);this.event('progress',id,{phase,detail});});}
   stop(id:string){return this.transaction(()=>{this.fixed(id);this.event('stopped',id,{source:'explicit_user_stop',originalsRetained:true});return this.state(id);});}
   private fixClosureBinding(id:string,validation:FormalFixValidation){

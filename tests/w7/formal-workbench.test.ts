@@ -3638,6 +3638,13 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  mode==='unsent-primary-held'?'a proven unsent primary with a held analysis resource releases its original target':
  mode==='unsent-primary-usage'?'a proven unsent primary releases the original target when the usage read is unavailable':
  'Antigravity completes a Google formal second seat and exchanges in its original checkout'+(mode?' after one explicit command decision ('+mode+')':''),async t=>{
+ if(mode==='cold-before-page'){
+   // Reproduce the original transport which read usage before checking the
+   // source. The other cold paths exercise the new, byte-identical prefix.
+   const start=BoundedCodexSession.start;
+   t.mock.method(BoundedCodexSession,'start',async(options:Parameters<typeof start>[0])=>
+     start(options.nativeProject?{...options,nativeProject:{...options.nativeProject,verifySubscription:undefined}}:options));
+ }
  const unsentPrimary=mode==='unsent-primary-held'||mode==='unsent-primary-usage';
  const unsent=mode==='unsent-peer'||unsentPrimary;
  const unsentReason=mode==='unsent-primary-usage'?'ordinary_usage_unavailable':'owner_original_source_unavailable';
@@ -4159,7 +4166,26 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
   await assert.rejects(f.controls.answerNativeCommand(f.entry.id,prepared.operation,command.sha256,'accept'),/native_command_approval_changed/);
  }
  const report=await ended(f,prepared.operation);
+ // Interruption and subscription checks are independent. A billing read can
+ // fail twice before the original page is sent or its continuation is checked.
+ const checkBlockedSubscription=async(old:any)=>{
+   const before=(await f.calls()).length+(await peer.calls()).length;
+   for(const [input,display] of [['executor_rpc_timeout','formal_subscription_inspection_unavailable'],
+       ['formal_subscription_no_credit_limit','formal_subscription_no_credit_limit']] as const){
+     const check=t.mock.method(QueueFormalRoundHost.prototype as any,'ensureSubscription',async()=>{throw Error(input);});
+     try{
+       await f.controls.begin(f.entry.id,prepared.operation);
+       const blocked=await ended(f,prepared.operation);
+       assert.equal(blocked.detail?.reason,old.detail.reason);
+       assert.equal(blocked.detail?.closeoutReason,display);
+       assert.equal(blocked.canResumeReviewPage,true);
+       assert.deepEqual(blocked.fullStages,old.fullStages);
+       assert.equal((await f.calls()).length+(await peer.calls()).length,before);
+     }finally{check.mock.restore();}
+   }
+ };
  if(firstInterrupted){
+   if(mode==='cold-initial')await checkBlockedSubscription(report);
    assert.equal(report.detail?.reason,'fresh_provider_owner_observation_required');
    assert.ok(report.canResumeReviewPage);assert.equal(report.canCheckInterruptedReview,false);
    assert.equal((await f.calls()).length,1);assert.equal((await peer.calls()).length,0);
@@ -4218,6 +4244,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
      assert.equal(report.canResumeReviewPage,true);
      assert.equal(report.ownsOriginalSessions,false);
      const original=report.fullStages.slice(0,3);
+     if(mode==='cold-before-page')await checkBlockedSubscription(report);
      await f.controls.drain();
      f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
        undefined,undefined,()=>snapshot);
@@ -4282,8 +4309,12 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            await f.controls.drain();
            f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
              undefined,undefined,()=>snapshot);
+           const noBilling=t.mock.method(QueueFormalRoundHost.prototype as any,'ensureSubscription',
+             async()=>assert.fail('an already returned tree needs no model subscription'));
            await f.controls.begin(f.entry.id,prepared.operation,undefined,false,true);
            restored=await ended(f,prepared.operation);
+           assert.equal(noBilling.mock.callCount(),0);
+           noBilling.mock.restore();
            assert.equal(restored.phase,'needs_evidence',JSON.stringify(restored.detail));
            assert.deepEqual(restored.fullStages,original);
            assert.equal((await f.calls()).length+(await peer.calls()).length,inputs);
@@ -4346,6 +4377,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          assert.equal(restored.detail?.reason,'executor_output_limit',JSON.stringify(restored.detail));
          assert.ok(restored.canResumeReviewPage);
          const old=restored.fullStages.slice(0,-1);
+         if(mode==='cold-output-limit')await checkBlockedSubscription(restored);
          const turns=(await f.calls()).length+(await peer.calls()).length;
          await f.controls.drain();
          f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
@@ -4364,6 +4396,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            assert.equal(restored.stages.at(-1).key,'round-1'+interruptedKey);
            assert.ok(restored.canResumeReviewPage);
            const originals=restored.fullStages.slice(0,-1);
+           if(mode==='cold-verification-split')await checkBlockedSubscription(restored);
            const before=(await f.calls()).length+(await peer.calls()).length;
            await f.controls.drain();
            f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,

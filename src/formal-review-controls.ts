@@ -1,6 +1,7 @@
 import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {reviewFileBytes} from './implementation-capture.js';
 import {OwnerSourceTransportFailure} from './authority-source.js';
+import {SubscriptionInspectionError} from './formal-subscription.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,retainReturnedReviewLane} from './formal-capture-gap.js';
@@ -1468,6 +1469,7 @@ export class FormalReviewControls{
      this.hosts.set(operation,host);
     }
     if(state.captureGap)return await host.finishCaptureGap();
+    host.retrySubscription();
     const closed=state.request.workflowReview?null:await host.settleRejectedReview();
     if(closed)return closed;
     try{
@@ -1490,7 +1492,10 @@ export class FormalReviewControls{
    const invalid=state.canCheckInvalidAgy||['formal_agy_response_format_invalid','formal_agy_response_missing'].includes(state.captureGap?.reason);
    const missing=['external_cli_final_missing','formal_agy_response_missing'].includes(state.detail?.reason)||
      state.captureGap?.reason==='formal_agy_response_missing';
-   const displayed=state.canCloseExpiredDual?'owner_authorization_expired':state.canCloseUnsentPeer?'source_tick_controller_active':
+   // Keep the original interrupted or unsent stage eligible for inspection.
+   // The page shows both its original reason and the separate billing failure.
+   const blockedInspection=error instanceof SubscriptionInspectionError&&state.canResumeReviewPage&&!state.stopped;
+   const displayed=blockedInspection?state.detail.reason:state.canCloseExpiredDual?'owner_authorization_expired':state.canCloseUnsentPeer?'source_tick_controller_active':
      state.canCloseSourceInterruptedReview?state.detail.reason:refusalReason??(invalid?(missing?'formal_agy_response_missing':'formal_agy_response_format_invalid'):reason);
    records.progress(operation,'waiting',{reason:displayed,
     ...(displayed!==reason?{closeoutReason:reason}:{}),

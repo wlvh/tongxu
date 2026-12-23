@@ -1,3 +1,4 @@
+import {observeFormalSubscription,checkOriginalBilling,SubscriptionInspectionError} from './formal-subscription.js';
 import {reviewOutputBytes} from './implementation-capture.js';
 import {readFormalSource,readFormalMaterialPage,type ReviewPageQueue} from './formal-review-material.js';
 import {selectedProviderOptions} from './ai-settings.js';
@@ -287,11 +288,60 @@ export class QueueFormalRoundHost implements FormalRoundHost{
      }
    }
  }
- async refresh(stage?:FormalStage,additional:string[]=[]){
-  this.accepting();if(this.records().state(this.operation).stopped)throw new Error('formal_stopped');await this.live();this.records().check(this.operation);if(hash(await regular(this.request.configRef.path))!==this.request.configRef.sha256||canonical(JSON.parse((await regular(this.request.configRef.path)).toString()))!==canonical(this.config))throw new Error('formal_original_executor_config_changed');
-  const billing=this.config.billing,age=Date.now()-Date.parse(billing?.observedAt);if(billing?.mode!=='existing_subscription_only'||billing.usageCreditsEnabled!==false||!Number.isFinite(age)||age < -60000||age>86400000||hash(await regular(billing.evidence))!==billing.evidenceSha256)throw new Error('formal_billing_boundary_unavailable');
+ private returnedTestOnly=false;
+ private subscription?:Awaited<ReturnType<typeof observeFormalSubscription>>;
+ private readingSubscription?:Promise<Awaited<ReturnType<typeof observeFormalSubscription>>>;
+ private needsSubscriptionCheck(){
+   return this.request.executionKind==='native_capture'&&!!this.request.workflowReview&&!!this.request.nativePrimaryWorkspace;
+ }
+ // An explicit retry can take one new observation after a blocked one.
+ // Never poll a missing billing control inside a single run.
+ retrySubscription(){
+   if(this.subscription?.receipt.problem)this.subscription=undefined;
+ }
+ private async ensureSubscription(){
+   if(!this.needsSubscriptionCheck())return;
+   if(!this.subscription||Date.now()>=this.subscription.renewAt){
+     const check=()=>{
+       this.accepting();
+       this.records().check(this.operation,this.observations);
+     };
+     const workSha256=this.records().state(this.operation).workSha256;
+     const scope=workSha256===this.request.workSha256?this.request:{...this.request,workSha256};
+     this.readingSubscription??=observeFormalSubscription(this.operation,scope,check).then(proof=>{
+       check();
+       this.records().subscriptionObserved(this.operation,proof.receipt);
+       return proof;
+     }).finally(()=>{this.readingSubscription=undefined;});
+     this.subscription=await this.readingSubscription;
+   }
+   this.subscription.assertCurrent();
+ }
+ // The real Codex process must independently report the same subscription.
+ verifySubscription=(account:Row,config:Row,usage:Row)=>{
+   if(!this.needsSubscriptionCheck())return;
+   if(!this.subscription)throw Error('formal_billing_boundary_unavailable');
+   try{this.subscription.verifyLive(account,config,usage);}
+   catch(error){this.subscription=undefined;throw error;}
+ };
+ async refresh(stage?:FormalStage,additional:string[]=[],purpose:'review'|'registered-test'='review'){
+  this.accepting();
+  if(this.records().state(this.operation).stopped)throw new Error('formal_stopped');
+  await this.live();
+  this.records().check(this.operation);
+  const age=await checkOriginalBilling(this.request).catch(error=>{
+    if(!this.needsSubscriptionCheck())throw error;
+    throw new SubscriptionInspectionError(error);
+  });
+  const testOnly=stage?.role==='test'||this.returnedTestOnly||purpose==='registered-test';
+  if(!testOnly&&!this.needsSubscriptionCheck()&&age>86400000)throw new Error('formal_billing_boundary_unavailable');
   for(const ref of this.config.allowedInstructionSources)if(hash(await regular(ref.path))!==ref.sha256)throw new Error('instruction_source_changed');
   await this.sources(stage?[stage.authorization,...additional]:additional);this.accepting();this.records().check(this.operation,this.observations);
+  if(!testOnly)try{await this.ensureSubscription();}catch(error){
+    // A stop or authority change during a slow read takes precedence.
+    this.accepting();this.records().check(this.operation,this.observations);
+    throw new SubscriptionInspectionError(error);
+  }
   if(stage){for(const r of stage.resources){const state=this.q.resources().status(resourceRequestHash(r));if(state.state!=='prepared_not_sent'&&state.state!=='refused')await resourceAction(this.q.directory,resourceRequestHash(r),'lookup',r.role);}this.records().checkStage(this.operation,stage.key,this.observations);}
   if(this.refreshCombination){
    this.checkCombination=undefined;
@@ -324,7 +374,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
      return !status||status.state==='prepared_not_sent'&&status.claimAttempts===0;
     });
     if(unsent.length){
-     await this.refresh(undefined,[stage.authorization]);
+     await this.refresh(undefined,[stage.authorization],stage.role==='test'?'registered-test':'review');
      // A read-only capabilities failure can leave the stage registered before
      // its first claim. Resume that exact request through the original gate.
      await this.claimStageResources(unsent);
@@ -335,7 +385,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   }
   const authorization=this.request.authorization[phase==='candidate'?'test':phase==='analysis'?'receive':'implement'];
   if(phase==='analysis')await this.waitForReviewSource(key,undefined,[authorization]);
-  else await this.refresh(undefined,[authorization]);
+  else await this.refresh(undefined,[authorization],role==='test'?'registered-test':'review');
   const action=this.action(phase,phase==='candidate',testPlanSha256),intent=this.intent(phase);const actorRole=action.projectFiles?'implementer':'background';this.q.authority().reserveAction(intent,action,actorRole,authorization,this.observations);
   const resources:ResourceRequest[]=this.request.budgets.filter(b=>b.phase===phase).map(({phase:_phase,...b})=>({schemaVersion:1,...b,repository:action.repository,operation:this.operation,authorityIntent:intent,role:actorRole,actionSha256:hash(canonical(action))}));
   const stage:FormalStage={key,role,candidate:this.request.candidate,inputSha256:hash(input),systemSha256:hash(system),materialSha256:this.material.sha256,actorRole,directory:join(this.directory,key.replace('/','-')),authorityIntent:intent,budgetIntent:intent,action,authorization,resources};
@@ -407,6 +457,11 @@ export class QueueFormalRoundHost implements FormalRoundHost{
  }
  pageContinuation?:import('./formal-review-resume.js').ConfirmedPageContinuation;
  submit<T>(stage:FormalStage,effect:()=>T):T{
+  if(this.returnedTestOnly)throw new Error('formal_prepared_fix_required');
+  if(stage.role!=='test'&&this.needsSubscriptionCheck()){
+    if(!this.subscription)throw Error('formal_billing_boundary_unavailable');
+    this.subscription.assertCurrent();
+  }
   const continued=this.pageContinuation;
   if(continued&&continued.key===stage.key){
     this.accepting();
@@ -861,6 +916,9 @@ export class QueueFormalRoundHost implements FormalRoundHost{
       canonical(body.repairScope)===canonical(repairScope)&&body.batch?.sha256===repairScope.batchSha256&&
       canonical(body.fact)===canonical(fact)&&canonical(body.assessed)===canonical(peer)))
     throw new Error('formal_repair_scope_unverified');
+  // A dedicated recovery host can only test the already returned tree.
+  // Never use this path to authorize a model turn, even after the test.
+  this.returnedTestOnly=true;
   this.plan=plan;
   this.active=stage;
   await this.refresh(stage,[this.request.authorization.test]);

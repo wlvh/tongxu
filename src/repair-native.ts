@@ -54,6 +54,7 @@ export type NativeProjectExecution = {
   resumeCompletedFrom?: string;
   resumeInterruptedFrom?:InterruptedImplementationCapture;
   formalReview?:true;
+  verifySubscription?:(account:Record<string,any>,config:Record<string,any>,usage:Record<string,any>)=>void;
   deliveryExplanation?:true;
   commandApproval?:true;
   apiAccount?:CodexApiAccount;
@@ -545,6 +546,7 @@ export class BoundedCodexSession {
       if(!apiAccount){
         const usage = await this.request('account/rateLimits/read', {});
         if(usage.ordinaryUsageAllowed!==true)throw new Error('ordinary_usage_unavailable');
+        o.nativeProject?.verifySubscription?.(account,config.config,usage);
       }
       await checkCodexChoice((m,p)=>this.request(m,p),o.aiModel);
       let nativeResumeReplyId:number|undefined;
@@ -674,11 +676,26 @@ export class BoundedCodexSession {
     if(this.activeTurn||this.pendingTurn)throw new Error('native_turn_already_active');
     if (await exists(join(this.o.operation, 'revoked.json'))) throw new Error('repair_revoked');
     await this.o.gate?.check();
-    if(!this.o.nativeProject?.apiAccount){
+    const verify=this.o.nativeProject?.verifySubscription;
+    if(!this.o.nativeProject?.apiAccount&&!verify){
       const usage = await this.request('account/rateLimits/read', {});
       if(usage.ordinaryUsageAllowed!==true)throw new Error('ordinary_usage_unavailable');
     }
     await this.o.beforeTurn?.();
+    // A source refresh can take minutes. Read the actual execution process
+    // again after the wait, including login changes inside one workspace.
+    const identityReads=[
+      {method:'account/read',params:{refreshToken:false}},
+      {method:'config/read',params:{includeLayers:false,cwd:this.o.nativeProject?.workspace}},
+      {method:'account/rateLimits/read',params:{}}
+    ] as const;
+    if(verify){
+      if(this.o.nativeProject?.apiAccount)throw new Error('formal_subscription_route_changed');
+      const read=(i:0|1|2)=>this.request(identityReads[i].method,identityReads[i].params);
+      const account=await read(0),config=await read(1),usage=await read(2);
+      if(usage.ordinaryUsageAllowed!==true)throw new Error('ordinary_usage_unavailable');
+      verify(account,config.config,usage);
+    }
     assertRepairNotRevoked(this.o.operation);
     this.o.beforeSendSync?.();
     if(this.o.nativeProject?.apiAccount&&(!this.checkedApiGeneration||this.checkedApiGeneration!==codexAccountGeneration()))
@@ -696,10 +713,14 @@ export class BoundedCodexSession {
       const growth={'stdin.ndjson':stdinGrowth(request),'inputs.json':arrayGrowth(entry),'expected-requests.json':arrayGrowth(request)};
       if(captureBudget.reserveInput!==undefined){
         const exchange={id:Number.MAX_SAFE_INTEGER,method:'turn/start',params:this.turnParams(captureBudget.reserveInput,schema)};
-        const usage={id:Number.MAX_SAFE_INTEGER,method:'account/rateLimits/read',params:{}};
-        growth['stdin.ndjson']+=stdinGrowth(exchange)+stdinGrowth(usage);
+        for(const read of verify?identityReads:identityReads.slice(2)){
+          const request={id:Number.MAX_SAFE_INTEGER,...read};
+          growth['stdin.ndjson']+=stdinGrowth(request);
+          growth['expected-requests.json']+=arrayGrowth(request);
+        }
+        growth['stdin.ndjson']+=stdinGrowth(exchange);
         growth['inputs.json']+=arrayGrowth({...entry,input:captureBudget.reserveInput});
-        growth['expected-requests.json']+=arrayGrowth(exchange)+arrayGrowth(usage);
+        growth['expected-requests.json']+=arrayGrowth(exchange);
       }
       if(!captureBudget.accept(growth))throw new FormalCaptureBudgetExceeded();
     }
