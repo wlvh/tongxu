@@ -1605,11 +1605,18 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
      const input=JSON.parse((row.params.input??row.params.prompt)[0].text);
      return input.taskAndEvidence??input;
    }));
+ const scope=inputs[0]![0].acceptanceScope;
+ assert.match(scope,/Split mixed claims/);
+ for(const lane of inputs){
+   assert.equal(lane[0].phase,'independent-initial');
+   for(const input of lane)assert.equal(input.acceptanceScope,scope,input.phase??'verification');
+ }
  const pageTurns=await Promise.all(inputs[acp?1:0]!.filter(input=>input.phase==='fixed-review-material').map(async(input,index)=>{
    if(!attached)return input.page;
    const stage='round-1/correctness-material-'+(index+1),reference=input.originalInput;
    const document=await readFile(reference.path);
    assert.ok(Buffer.byteLength(canonical(input))<4096&&document.length>4096);
+   assert.equal(JSON.parse(document.toString()).acceptanceScope,scope);
    assert.deepEqual(reference,{path:join(directory,stage.replace('/','-'),'primary-review-page.json'),sha256:hash(document),bytes:document.length});
    const retained=f.q.formalReviews().stage(operation,stage).returned.proof.originals['primary-review-page.json'];
    assert.deepEqual(retained,{sha256:hash(document),bytes:document.length});
@@ -1669,7 +1676,15 @@ for(const scenario of ['short-3','short-7','attached-primary','attached-batched'
      const verification=inputs[0]!.find(input=>Array.isArray(input.batch?.findings));
      if(split){
        const parts=inputs[0]!.filter(input=>input.verificationPart);
-       assert.deepEqual(parts.map(p=>p.batch.findings.length),[40,12,40,12]);
+       // The original two parts are exchanged in full. Both seats have
+       // already refuted every ID, so neither is asked to repeat 52 answers.
+       assert.deepEqual(parts.map(p=>p.batch.findings.length),[40,12,0,0]);
+       for(const lane of inputs){
+         const verification=lane.filter(p=>p.verificationPart);
+         assert.deepEqual(verification.slice(0,2).map(p=>p.other),[null,null]);
+         assert.deepEqual(verification.slice(2).map(p=>p.other.assessments.length),[40,12]);
+         assert.ok(verification.slice(2).every(p=>p.verificationFocus.carried.length===52));
+       }
        assert.ok(parts.every(p=>p.verificationPart.batchSha256===report.result.batchSha256));
        assert.equal(new Set(report.result.synthesis.assessments.map((a:{id:string})=>a.id)).size,52);
        assert.ok(report.result.synthesis.assessments.some((a:{id:string})=>a.id==='coverage:'+hash(earlierGap)));
@@ -4643,6 +4658,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  assert.equal(wireInput.expectedResponse.reviewedInputSha256,stateForAgy.request.material.sha256);
  const materialBytes=await readFile(wireInput.taskAndEvidence.originalInput.path);
  const materialInput=JSON.parse(materialBytes.toString());
+ assert.equal(stateForAgy.request.stagedAcceptance,true);
+ assert.match(materialInput.acceptanceScope,/Split mixed claims/);
+ assert.equal(wireInput.taskAndEvidence.acceptanceScope,materialInput.acceptanceScope);
  assert.equal(wireInput.taskAndEvidence.originalInput.sha256,hash(materialBytes));
  assert.equal(wireInput.taskAndEvidence.originalInput.bytes,materialBytes.length);
  assert.deepEqual(wireInput.expectedResponse.schema,materialInput.responseShape);
@@ -4653,8 +4671,11 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  assert.equal(await git(checkout,['cat-file','-t',B]),'commit');
  assert.equal(await git(checkout,['merge-base',B,H]),await git(f.entry.objects,['merge-base',B,H]));
  assert.equal(await git(checkout,['rev-list','--count',B+'..'+H]),await git(f.entry.objects,['rev-list','--count',B+'..'+H]));
- const exchange=JSON.parse(prompts[1].params.prompt[0].text).taskAndEvidence.originalInput;
- assert.ok((await readFile(exchange.path,'utf8')).includes(originalReport.report));
+ const exchange=JSON.parse(prompts[1].params.prompt[0].text).taskAndEvidence;
+ assert.equal(exchange.acceptanceScope,materialInput.acceptanceScope);
+ const originalExchange=await readFile(exchange.originalInput.path,'utf8');
+ assert.equal(JSON.parse(originalExchange).acceptanceScope,materialInput.acceptanceScope);
+ assert.ok(originalExchange.includes(originalReport.report));
  assert.notEqual(impact[0].sessionId,report.stages[0].sessionId);
  const state=f.q.formalReviews().state(prepared.operation);
  assert.deepEqual(f.q.formalDeliveryReview(f.item,state.packet,'fixture')!.reports.reviews.map(review=>review.company),['OpenAI','Google']);

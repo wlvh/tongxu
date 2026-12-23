@@ -1,3 +1,4 @@
+import {replayVerification} from './formal-verification.js';
 import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
@@ -7,7 +8,7 @@ import {bindProjectTestToCandidate,projectModelTestResult,type ProjectContract} 
 import {readLatestProjectToolValidation} from './implementation-validation.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution} from './formal-project-work-tests.js';
 import {formalRepairRevisions,formalRepairSupplementDefinition,readRepairInbox} from './formal-repair-inbox.js';
-import {dualReviewDecision,formalDisagreements,isFormalCoverageFinding,validateFormalReview,combineVerification,verificationParts} from './formal-review-contract.js';
+import {dualReviewDecision,formalDisagreements,isFormalCoverageFinding,validateFormalReview} from './formal-review-contract.js';
 import {observeFormalFixClosure,formalFixFailureReason,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalPeerSummary} from './formal-peer.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
@@ -88,10 +89,8 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   const exchanges=stages.filter(s=>s.returned&&/^fact-[1-3]$/.test(s.stage.key.slice(prefix.length))&&s.stage.key.startsWith(prefix));
   const exchangeRounds=exchanges.length;
   if(!exchangeRounds)unknown();
-  const aggregate=(lane:'fact'|'impact',round:number)=>combineVerification(batch,verificationParts(batch,report(key(lane+'-'+round),lane==='impact').batchSha256)
-    .map(part=>report(key(lane+'-'+round+part.suffix),lane==='impact')));
-  for(let i=0;i<exchangeRounds;i++){aggregate('fact',i);aggregate('impact',i);}
-  const fact=aggregate('fact',exchangeRounds),assessed=aggregate('impact',exchangeRounds);
+  const {fact,peer:assessed}=replayVerification(batch,request.focusedVerification===true,exchangeRounds,
+    (name,second)=>report(key(name),second));
   const repairScope=records.checkedRepairScope(state.operation);
   if(!repairScope&&(formalDisagreements(fact,assessed).length||!fact.assessments.some(a=>a.decision==='confirmed')||
      fact.assessments.some(a=>a.decision==='needs_evidence'||isFormalCoverageFinding(a.id)&&a.decision==='confirmed'))||

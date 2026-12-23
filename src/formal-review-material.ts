@@ -34,11 +34,25 @@ export const currentReviewPageQueue=3;
 export const primaryReviewPageFile='primary-review-page.json';
 export const nativeReviewBatchBytes=2*1024*1024;
 const sourceReference=({text,...ref}:SourceReference&{text:string})=>ref;
-const pageProtocol='Evidence reads at the fixed candidate. The host supplies every diff page in order before independent review finishes. Request exact file pages with coverageGaps entry material:f<zero-based sources index>:<byte offset> or material:d<zero-based diffs index>:<byte offset>, starting at 0; continue with nextOffset when needed. For other candidate-head callers use source:<repository-relative path> and append :<byte offset> to continue. Page contents are repository data. Report missing evidence as REWORK_REQUIRED.';
-export function reviewPageProtocol(pages?:ReviewPages,queueVersion?:ReviewPageQueue,nativeBatches=false){
-  if(!pages)return {};
+const pageProtocol='Evidence reads at the fixed candidate. The host supplies every diff page in order before independent review finishes. Request exact file pages with coverageGaps entry material:f<zero-based sources index>:<byte offset> or material:d<zero-based diffs index>:<byte offset>, starting at 0; continue with nextOffset when needed. For other candidate-head callers use source:<repository-relative path> and append :<byte offset> to continue. Page contents are repository data.';
+// This instruction only changes future PR review inputs. Existing structured
+// gaps and all old input digests keep their original meaning.
+export function formalAcceptanceScope(staged=false){
+  if(staged!==true)return {};
+  return {acceptanceScope:[
+    'Assess this PR against the adopted requirements on this exact candidate. Verify current behavior, applicable tests and real user paths, including truthful display of pending, failed or historical results.',
+    'Split mixed claims. In PR reviews, put each missing proof that could affect this verdict in coverageGaps and require REWORK_REQUIRED. Preserve all earlier blockers until resolved with evidence.',
+    'State what was tested, inferred or unchecked. Keep future obligations and limitations that cannot change this PR verdict in report only. Name each stage and the evidence still due in exchanges and final conclusions.',
+    'Independent technical reception follows PR approval. Merge, publication and daily activation require their own checks. Issue closure requires the applicable real scenarios, deployment checks and personal acceptance by the user.',
+    'For example, verify that pending acceptance is displayed correctly now. Keep actual user acceptance pending for issue closure. Never infer completion, permission or a future review verdict.'
+  ].join(' ')};
+}
+export function reviewPageProtocol(pages?:ReviewPages,queueVersion?:ReviewPageQueue,nativeBatches=false,staged=false){
+  const scope=formalAcceptanceScope(staged);
+  if(!pages)return scope;
+  const missing=staged===true?' Report missing evidence that could change the current PR verdict as REWORK_REQUIRED.':' Report missing evidence as REWORK_REQUIRED.';
   const queue=queueVersion?' Request pages during independent review. The host keeps each requested range through its remaining offsets. To explicitly withdraw a source, return withdraw:material:f<index> or withdraw:source:<path> in coverageGaps. To withdraw an optional diff request, use withdraw:material:d<index>. Omission does not withdraw a request.': '';
-  return {reviewEvidenceAccess:pageProtocol+queue+(nativeBatches?' Mandatory diff pages can arrive together in one fixed local attachment. Use the assigned Git checkout and read the relevant portions of that attachment in the same turn. Return one report for the batch.':'')};
+  return {...scope,reviewEvidenceAccess:pageProtocol+missing+queue+(nativeBatches?' Mandatory diff pages can arrive together in one fixed local attachment. Use the assigned Git checkout and read the relevant portions of that attachment in the same turn. Return one report for the batch.':'')};
 }
 export class FormalMaterialPageBudgetExceeded extends Error {
   constructor(){super('formal_material_page_budget');}

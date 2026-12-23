@@ -19,7 +19,8 @@ import type {AuthorityRecords} from './authority-store.js';
 import type {OwnerObservation} from './authority-source.js';
 import type {ResourceRecords,ResourceOutcome} from './resource-store.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
-import {combineVerification,verificationParts,verifiedRepairBasis,verifiedRepairScope,formalDisagreements,dualReviewDecision,sameFormalCandidate,validateFormalCandidate,validateFormalReview,validateFormalVerification,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
+import {replayVerification} from './formal-verification.js';
+import {verifiedRepairBasis,verifiedRepairScope,dualReviewDecision,sameFormalCandidate,validateFormalCandidate,validateFormalReview,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {agyClosedSession} from './agy-permissions.js';
 import {proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,checkMaterialPrefix,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
@@ -183,18 +184,8 @@ export class FormalReviews{
     };
     const {batch}=dualReviewDecision(f.request,series('correctness'),series('impact'));
     if(!batch)throw new Error('formal_repair_scope_unverified');
-    // One immutable partition applies to both reviewers and every round.
-    // Pre-partition reviews retain the digest of their single full report.
-    const parts=verificationParts(batch,get('fact-0').batchSha256);
-    const aggregate=(name:string,impact=false)=>combineVerification(batch,parts.map(part=>get(name+part.suffix,impact)));
-    for(let n=0;n<rounds;n++){
-      aggregate('fact-'+n);aggregate('impact-'+n,true);
-    }
-    const fact=aggregate('fact-'+rounds),peer=aggregate('impact-'+rounds,true);
-    if(rounds<3&&(formalDisagreements(fact,peer).length||fact.assessments.some(a=>a.decision==='needs_evidence')))
-      throw new Error('formal_repair_scope_unverified');
-    const lastKey=prefix+'impact-'+rounds+parts.at(-1)!.suffix;
-    return {basis:verifiedRepairBasis(batch,fact,peer),fact,peer,lastKey};
+    const {fact,peer,lastKey}=replayVerification(batch,f.request.focusedVerification===true,rounds,get);
+    return {basis:verifiedRepairBasis(batch,fact,peer),fact,peer,lastKey:prefix+lastKey};
   }
   // Share this check between admission, the write transaction and cold
   // recovery. A proposed subset can narrow the unanimous set, never enlarge it.
@@ -476,6 +467,8 @@ export class FormalReviews{
     if(request.nativePrimaryLocalEvidence!==undefined&&(![true,'batched'].includes(request.nativePrimaryLocalEvidence)||
        !request.nativePrimaryWorkspace||!request.material?.reviewPages))
       throw new Error('formal_primary_native_workspace_required');
+    for(const flag of [request.focusedVerification,request.stagedAcceptance])
+      if(flag!==undefined&&(flag!==true||!request.workflowReview))throw new Error('formal_request_invalid');
     if(request.verifyReviewCoverage!==undefined&&
        (request.verifyReviewCoverage!==true||request.nativePrimaryLocalEvidence!=='batched'))
       throw new Error('formal_request_invalid');
@@ -954,21 +947,15 @@ export class FormalReviews{
       const rounds=result.exchangeRounds;
       if(result.reviewKey!==prefix+'correctness-final'||result.peerReviewKey!==prefix+'impact-final'||
          result.batchSha256!==batch.sha256||!Number.isSafeInteger(rounds)||rounds<1||rounds>3)return false;
-      const verified=(name:string,seat:'correctness'|'impact')=>combineVerification(batch,verificationParts(batch,
-        (seat==='impact'?stage(name)?.returned?.result.report:stage(name)?.returned?.result)?.batchSha256).map(part=>{
-        const observed=stage(name+part.suffix),original=stage(seat+'-initial')!.returned!;
+      const {fact,peer:impact}=replayVerification(batch,f.request.focusedVerification===true,rounds,(name,second)=>{
+        const observed=stage(name),original=stage((second?'impact':'correctness')+'-initial')!.returned!;
         if(!observed?.dispatched||!observed.returned||observed.returned.proof.native.sessionId!==original.proof.native.sessionId)
           throw new Error('formal_original_reviews_required');
-        if(observed.stage.role!==(seat==='impact'?'verifier_impact':'reviewer')||
+        if(observed.stage.role!==(second?'verifier_impact':'reviewer')||
            !sameFormalCandidate(observed.stage.candidate,f.request.candidate)||observed.stage.materialSha256!==f.request.material.sha256)
           throw new Error('formal_original_reviews_required');
-        return seat==='impact'?observed.returned.result.report:observed.returned.result;
-      }));
-      for(let i=0;i<rounds;i++){
-        verified('fact-'+i,'correctness');
-        verified('impact-'+i,'impact');
-      }
-      const fact=verified('fact-'+rounds,'correctness'),impact=verified('impact-'+rounds,'impact');
+        return second?observed.returned.result.report:observed.returned.result;
+      });
       return [fact,impact].every(report=>report.assessments.every(finding=>finding.decision==='refuted'))&&
         canonical(fact)===canonical(result.synthesis);
     }catch{return false;}
