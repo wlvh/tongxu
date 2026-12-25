@@ -3782,6 +3782,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          const original=JSON.parse(fs.readFileSync(dir+'session.json','utf8'));session=original.sessionId;
          if(m.params.sessionId!==session)throw Error('not_original_session');
          if(m.method==='session/load'){
+           if(fs.existsSync('fixture-logged-out')){
+             emit({id:m.id,error:{code:-32000,message:'Authentication required'}});return;
+           }
            const frames=file=>fs.readFileSync(dir+file+'.ndjson','utf8').trim().split(String.fromCharCode(10)).map(line=>JSON.parse(line));
            const prompt=frames('stdin').find(x=>x.method==='session/prompt');
            emit({method:'session/update',params:{sessionId:session,update:{sessionUpdate:'user_message_chunk',content:prompt.params.prompt[0]}}});
@@ -4396,7 +4399,24 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
            assert.equal(restored.stages.at(-1).key,'round-1'+interruptedKey);
            assert.ok(restored.canResumeReviewPage);
            const originals=restored.fullStages.slice(0,-1);
-           if(mode==='cold-verification-split')await checkBlockedSubscription(restored);
+           if(mode==='cold-verification-split'){
+             await checkBlockedSubscription(restored);
+             const prior=f.q.formalReviews().state(prepared.operation);
+             // Simulate a login failure without changing the review checkout.
+             const loaded=join(f.root,'logged-out');
+             const peerPath=prior.request.aiSelections.verifier_impact.executable;
+             const peerScript=await readFile(peerPath,'utf8');
+             const before=(await f.calls()).length+(await peer.calls()).length;
+             await writeFile(peerPath,peerScript.replace("'fixture-logged-out'",JSON.stringify(loaded)));
+             await writeFile(loaded,'expired');
+             await f.controls.begin(f.entry.id,prepared.operation);
+             const blocked=await ended(f,prepared.operation);
+             assert.equal(blocked.detail.reason,'formal_peer_history_login_required',JSON.stringify(blocked.detail));
+             assert.ok(blocked.canResumeReviewPage);
+             assert.deepEqual(blocked.fullStages,restored.fullStages);
+             assert.equal((await f.calls()).length+(await peer.calls()).length,before);
+             await rm(loaded);
+           }
            const before=(await f.calls()).length+(await peer.calls()).length;
            await f.controls.drain();
            f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,

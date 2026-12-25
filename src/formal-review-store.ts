@@ -25,7 +25,7 @@ import {replayVerification} from './formal-verification.js';
 import {verifiedRepairBasis,verifiedRepairScope,dualReviewDecision,sameFormalCandidate,validateFormalCandidate,validateFormalReview,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {agyClosedSession} from './agy-permissions.js';
-import {proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,checkMaterialPrefix,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
+import {peerLoginRequired,proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,checkMaterialPrefix,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {formalPeerClosureKey,formalPeerCompany,formalPeerIsAgy,formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,verifyFormalAgyPeer,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
@@ -1163,11 +1163,18 @@ export class FormalReviews{
     // A failed, zero-input inspection keeps the original reason. Only
     // consecutive inspection events after this dispatch may be skipped.
     let boundary=last;
-    if(last?.detail?.reason==='formal_resume_original_changed'&&lastPage?.dispatched&&!lastPage.returned){
+    if(['formal_resume_original_changed','executor_rpc_error'].includes(last?.detail?.reason)&&lastPage?.dispatched&&!lastPage.returned){
       const sent=f.events.findLastIndex(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key===lastPage.stage.key);
       const after=f.events.slice(sent+1).filter(e=>e.kind!=='formal_review_subscription_observed'&&e.kind!=='formal_review_existing_credits_approved');
       if(sent>=0&&after.length>1&&after.every((e,i)=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&
-          (!i||e.data.detail?.reason==='formal_resume_original_changed')))boundary=after[0]!.data;
+          (!i||e.data.detail?.reason==='formal_resume_original_changed'||
+            e.data.detail?.reason===after[0]!.data.detail?.reason&&e.data.detail?.originalExecutionRetained===true&&
+              ['formal_subscription_inspection_unavailable','formal_subscription_no_credit_limit','formal_subscription_route_changed',
+               'formal_subscription_original_unverified','formal_billing_boundary_unavailable','formal_original_executor_config_changed',
+               'ordinary_usage_unavailable','formal_existing_credit_scope_changed','formal_existing_credit_status_unknown'].includes(e.data.detail.closeoutReason)||
+            e.data.detail?.reason==='executor_rpc_error'&&formalPeerIsAgy(f.request)&&
+            peerLoginRequired(f.request.directory,executionRound,f.request.aiSelections.verifier_impact.executable,
+              peer?.returned?.proof.native.sessionId,f.events[f.events.indexOf(e)-1]!.observed_at,e.observed_at))))boundary=after[0]!.data;
     }
     const closedBeforeReport=boundary?.phase==='waiting'&&['fresh_provider_owner_observation_required',
       'fresh_exact_owner_source_required','executor_wait_timeout'].includes(boundary.detail?.reason);

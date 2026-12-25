@@ -1,3 +1,4 @@
+import {selectExternalExecutable,assertExternalExecutable} from './external-executable.js';
 import {reviewFileBytes} from './implementation-capture.js';
 import {factStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {join} from 'node:path';
@@ -178,14 +179,22 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  if(aborted)expectedInputs.push(aborted.input);
  const location=join(host.directory,'peer-history-'+randomUUID());
  await newStage(location);
- const reader=new LiveProcess(location,launch.command,launch.args,workspace,process.env,undefined,launch.executableSelection,'acp');
+ // The previous executable was verified above as an historical record.
+ // For this new read resolve only the same configured entry, and pin it
+ // through the read and the next resume of this peer.
+ const executable=host.request.aiSelections.verifier_impact.executable;
+ if(launch.command!==executable||canonical(launch.args)!=='["acp"]')fail();
+ const selected=selectExternalExecutable(executable);
+ const reader=new LiveProcess(location,executable,['acp'],workspace,process.env,undefined,selected,'acp');
  reader.useFormalReviewOutput();
  try{
-   await reader.request('initialize',frames(other.input)[0].params,30000);
+   const agent=await reader.request('initialize',frames(other.input)[0].params,30000);
+   if(agent?.protocolVersion!==1||agent.agentInfo?.name!=='Antigravity ACP Server'||
+      !agent.agentCapabilities?.sessionCapabilities?.resume)fail();
    await reader.request('session/load',{sessionId,cwd:workspace,mcpServers:[]},60000);
    await reader.request('session/close',{sessionId},30000);
  }finally{await reader.close();}
- await checkCapture(location);
+ await checkCapture(location);assertExternalExecutable(selected);
  const replay=await read(location),events=frames(replay.output),methods=frames(replay.input);
  const updates=events.filter(e=>e.method==='session/update');
  const chunks=(kind:string)=>updates.filter(u=>u.params.update.sessionUpdate===kind).map(u=>u.params.update.content?.text).join('');
@@ -210,7 +219,7 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  return {initial,impact,sessionId,summary,exchange,verification,primarySource,peerDestination,repair,first:false as const,aborted,
    primarySegment:lastPrimary+1,peerSegment,interrupted:interrupted?{
    turnId:interrupted.binding.turnIds.at(-1)!,sessionId:interrupted.binding.sessionId,proofSha256:interrupted.proofSha256
- }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer};
+ }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer:async()=>{await currentPeer();assertExternalExecutable(selected);}};
 }
 
 function checkCancelledTool(updates:any[],aborted:ReturnType<typeof cancelledAgyPage>){

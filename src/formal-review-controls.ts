@@ -179,7 +179,8 @@ export class FormalReviewControls{
    ...(s.existingCredits?{existingCreditUse:'through-first-tested-fix'}:{}),
    ...(s.request.nativePrimaryWorkspace?{reviewExecution:s.request.nativePrimaryWorkspace.restriction??'inherit'}:{}),
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
-   detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
+   detail:s.canResumeReviewPage&&s.detail?.reason==='executor_rpc_error'&&s.closedBeforeReport?
+     {...s.detail,reason:'formal_peer_history_login_required'}:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
    canResumePreparedTest:!controllerActive&&s.canResumePreparedTest,
    canOpenVerifiedRepair:!controllerActive&&s.canOpenVerifiedRepair,

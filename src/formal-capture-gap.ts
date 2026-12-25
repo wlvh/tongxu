@@ -333,6 +333,36 @@ export async function observeInterruptedFormalReview(directory:string,stage:Form
 
 const rpcFrames=(wire:string)=>wire.trimEnd().split('\n').map(line=>JSON.parse(line));
 
+// An older host only recorded "executor_rpc_error". Recover its original
+// inspection boundary only from a unique closed, read-only history query
+// between those two progress events. Never infer this from an RPC code alone.
+export function peerLoginRequired(root:string,round:number,executable:string,sessionId:string,since:string,until:string){
+  try{
+    const from=Date.parse(since),to=Date.parse(until);
+    const workspace=join(root,'round-'+round+'-impact-project-worktree');
+    const matches=readdirSync(root).filter(n=>/^peer-history-[a-f0-9-]{36}$/.test(n)).filter(n=>{
+      const path=join(root,n,'launch.json'),stat=lstatSync(path);
+      if(!stat.isFile()||stat.size>65536||stat.nlink!==1||realpathSync(path)!==path)return false;
+      const at=Date.parse(JSON.parse(readFileSync(path,'utf8')).startedAt);
+      return at>=from&&at<=to;
+    });
+    if(matches.length!==1||!sessionId)return false;
+    const path=join(root,matches[0]!);
+    const files=readClosedCapture(path,closedCaptureFiles);
+    const read=capturedRead(path,files);
+    const launch=JSON.parse(read('launch.json')),end=Date.parse(JSON.parse(read('exit.json')).at);
+    const sent=rpcFrames(read('stdin.ndjson')),replies=rpcFrames(read('stdout.ndjson'));
+    return launch.command===executable&&launch.cwd===workspace&&canonical(launch.args)==='["acp"]'&&
+      capturedExternalExecutable(launch.executableSelection,executable)&&
+      Date.parse(launch.startedAt)>=from&&Date.parse(launch.startedAt)<=end&&end<=to&&
+      sent.length===2&&sent[0].method==='initialize'&&sent[1].method==='session/load'&&sent[0].id!==sent[1].id&&
+      canonical(sent[1].params)===canonical({sessionId,cwd:workspace,mcpServers:[]})&&
+      replies.length===2&&!replies.some(row=>row.method)&&replies[0].id===sent[0].id&&
+      replies[0].result?.agentInfo?.name==='Antigravity ACP Server'&&replies[1].id===sent[1].id&&
+      !replies[1].result&&replies[1].error?.code===-32000&&replies[1].error.message==='Authentication required';
+  }catch{return false;}
+}
+
 /** Recheck the original Google seat and exact input before closing a refusal,
  * missing final answer, or malformed answer without a formal judgment. */
 function readReviewAttachment(directory:string){

@@ -25,6 +25,7 @@ const formalTestReasons={
   formal_peer_selection_invalid:'第二席选择无法核对。使用 Codex 时须在正式审核第二席显式选择。',
   formal_peer_prompt_not_distinct:'两个审核会话的实际提示未区分，本轮暂停。',
   formal_peer_session_not_distinct:'两个审核席位的原会话身份冲突，本轮暂停。',
+  formal_peer_history_login_required:'Google 要求重新登录才能核对原审核会话。请登录原订阅账号后继续，已交回报告和原进度均保留。',
   formal_existing_credit_scope_changed:'原审核、轮次或费用授权已变化，暂停使用已有点数。',
   formal_existing_credit_status_unknown:'无法核实原 Pro 账号的已有点数或消费状态，已暂停发送。',
   formal_subscription_inspection_unavailable:'暂时无法完成订阅核验。原审核及已交回报告已保留，费用核验恢复后可继续。',
