@@ -5,6 +5,8 @@ import {cp,mkdir,readFile,mkdtemp,realpath,writeFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {hash} from '../../src/snapshot.js';
+import {captureCorrectionBootstrap} from '../../src/implementation-validation.js';
+import {implementationOutputSchema} from '../../src/repair-native.js';
 import {parseAIModels,requireModelChoice,codexModelList,inspectAIProvider,type AIProvider} from '../../src/ai-catalog.js';
 import {AISettings,captureFormalReviewAI,withAIPreferences,currentAIChoice,currentAIPreferences,modelsForAIRole,participantWithAI} from '../../src/ai-settings.js';
 import {capturedCodexModels,checkCodexSelected,codexTurnChoice,codexThreadChoice,recordedCodexTurnChoice,claudeChoiceArgs} from '../../src/ai-execution.js';
@@ -1246,6 +1248,32 @@ test(tool+' native implementation one-shot command '+decision+' remains verifiab
  const saved=await readNativeAcpTurn(directory,workspace,tool,f.binary,{model:choice.model,effort:choice.effort});
  assert.equal(JSON.parse(saved.final).report,'Command decision consumed');
 });
+async function checkUnsentSetup(root:string,program:NonNullable<Parameters<typeof captureCorrectionBootstrap>[4]>){
+ const directory=join(root,'operation','validation-correction','native'),reason='github_connection_unavailable';
+ await writeFile(directory+'-bootstrap-failure.json',canonical({reason,automaticRetry:false,originalFilesPreserved:true}));
+ const capture=()=>captureCorrectionBootstrap(directory,'before_input',reason,hash('unsent'),program);
+ const proof=capture();
+ assert.ok(proof.pid);assert.deepEqual(capture(),proof);
+ const path=join(directory,'stdin.ndjson'),status=join(directory,'capture-status.json');
+ const sent=await readFile(path,'utf8')+JSON.stringify(program.tool==='claude'?{type:'user'}:{jsonrpc:'2.0',method:'session/prompt',id:5})+'\n';
+ const old=JSON.parse(await readFile(status,'utf8'));old.files['stdin.ndjson']=hash(sent);
+ await writeFile(path,sent);await writeFile(status,canonical(old));
+ assert.throws(capture,/implementation_validation_bootstrap_unknown/);
+}
+for(const tool of ['kimi','gemini','opencode'] as const)test(tool+' seals only setup before a correction input',async t=>{
+ const f=await additionalFixture(t,tool,'refused'),workspace=join(f.root,'workspace'),operation=join(f.root,'operation');
+ await mkdir(join(operation,'validation-correction'),{recursive:true});await mkdir(workspace,{mode:0o700});await git(workspace,['init','--quiet']);
+ const selected=scope(),H='a'.repeat(40),program={tool,executable:f.binary,model:'fixture/model-next',effort:'future-depth',candidateH:H};
+ const choice={...program,resolvedModel:null,settingsRevision:0,role:'implementer' as const,project:{
+   account:selected.account.id,repository:selected.repository.id,nodeId:selected.repository.nodeId},catalogObservedAt:new Date().toISOString()};
+ const session=await openExternalImplementation({accountRoute:tool==='kimi'?'subscription':'existing_account',choice,workspace,
+   directory:join(operation,'validation-correction','native'),system:'Fixture correction',rolePolicySource:'tongxu_implementation',
+   executionKind:'fixture',candidateH:H,operation,inputManifestSha256:hash('manifest'),timeoutMs:3000,checkRunning:()=>{},
+   beforeTurn:async()=>{throw Error('github_connection_unavailable');},beforeSendSync:()=>assert.fail(),dispatchGate:()=>assert.fail()});
+ try{await assert.rejects(session.turn('{}',{repository:'fixture/repo',H,B:H,pr:1,target:'main'}),/github_connection_unavailable/);}
+ finally{await session.close();}
+ await checkUnsentSetup(f.root,program);assert.equal((await f.calls()).length,0);
+});
 for(const tool of ['kimi','gemini','opencode'] as const)test(tool+' reports an original native refusal without accepting it as an implementation reply',async t=>{
  const f=await additionalFixture(t,tool,'refused'),workspace=join(f.root,'assigned'),directory=join(f.root,'native');
  await mkdir(workspace,{mode:0o700});await git(workspace,['init','--quiet']);
@@ -1324,6 +1352,14 @@ for await(const line of createInterface({input:process.stdin})){
  const bound={directory,workspace,executable,choice:{model:'fixture-model',effort:null},
    resolvedModel:null,schema:{type:'object',properties:{report:{type:'string'}}}};
  let dispatches=0;
+ const program={tool:'claude',executable,...bound.choice,candidateH:'f'.repeat(40)};
+ const staging=join(root,'operation','validation-correction');
+ await mkdir(staging,{recursive:true});
+ const setup=await openNativeClaudeProject({...bound,implementation:true,directory:join(staging,'native'),timeoutMs:3000,
+   schema:implementationOutputSchema(program.candidateH),beforeTurn:async()=>{throw Error('github_connection_unavailable');},
+   beforeSendSync:()=>assert.fail(),checkRunning:()=>{},dispatchGate:()=>assert.fail()});
+ try{await assert.rejects(setup.turn('unsent'),/github_connection_unavailable/);}finally{await setup.close();}
+ await checkUnsentSetup(root,program);
  const session=await openNativeClaudeProject({...bound,timeoutMs:3000,beforeTurn:async()=>{},beforeSendSync:()=>{},
    checkRunning:()=>{},dispatchGate:effect=>{dispatches++;return effect();}});
  try{assert.equal(await session.turn('Fixture input'),JSON.stringify({report:'Native fixture complete'}));}

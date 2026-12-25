@@ -1,4 +1,4 @@
-import {implementationFileBytes,implementationOutputBytes,reviewExtraBytes,reviewFileBytes} from './implementation-capture.js';
+import {implementationFileBytes,implementationOutputBytes,localReviewOutput,reviewExtraBytes,reviewFileBytes} from './implementation-capture.js';
 import {reviewProgress} from './formal-review-wait.js';
 import {readingReviewHistory,reviewGroupEnded} from './review-process-history.js';
 import {formalMaterialPageTurns,extraVerificationTurns} from './formal-review-contract.js';
@@ -351,7 +351,7 @@ export class BoundedCodexSession {
    * turns may append to the native capture; this immutable snapshot does not. */
   async snapshotCompletedTurn(){
     if(this.previous||this.o.persistent||this.activeTurn||this.turnRunning||this.pendingTurn||this.boundaryFailure||this.rpc.failure||!this.binding?.turnIds.length)throw new Error('native_original_turn_not_complete');
-    const formal=this.binding.formalMaterialPaging&&this.binding.candidate.kind==='github-pr'&&this.o.nativeProject?.formalReview;
+    const formal=this.o.nativeProject?.formalReview&&(localReviewOutput(this.binding.candidate)||this.binding.formalMaterialPaging&&this.binding.candidate.kind==='github-pr');
     const originals:Record<string,Buffer>={};let size=0;for(const name of this.o.nativeProject?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles){const bytes=await regular(join(this.o.directory,name),formal?reviewFileBytes(name,nativeCaptureFileLimit):nativeCaptureFileLimit);size+=bytes.length;if(size>nativeTurnCaptureLimit+(formal?reviewExtraBytes:0))throw new Error('native_original_turn_capture_limit');originals[name]=bytes;}
     const binding=JSON.parse(originals['binding.json']!.toString()) as ResultBinding,pairs=JSON.parse(originals['reconciled-tools.json']!.toString()),inputs=JSON.parse(originals['inputs.json']!.toString()),contract=JSON.parse(originals['expected-requests.json']!.toString()),raw=originals['stdout.ndjson']!,wire=originals['stdin.ndjson']!;
     const sent=wire.toString().trim().split('\n').map(x=>JSON.parse(x));
@@ -526,7 +526,7 @@ export class BoundedCodexSession {
       return true;
     }:undefined);
     if(o.nativeProject&&o.role==='implementer')this.rpc.useImplementationOutput();
-    if(o.formalMaterialPaging&&o.nativeProject?.formalReview&&o.candidate.kind==='github-pr')this.rpc.useFormalReviewOutput();
+    if(o.nativeProject?.formalReview&&(localReviewOutput(o.candidate)||o.formalMaterialPaging&&o.candidate.kind==='github-pr'))this.rpc.useFormalReviewOutput();
     try {
       await this.request('initialize', { clientInfo: { name: o.readonlyMessage?'tongxu-owned-readonly-message':o.role === 'secretary' ? (o.secretaryContacts||o.secretaryQueueActions)?'tongxu-task-secretary':'tongxu-readonly-secretary' : 'tongxu-controlled-repair', version: '0.1.0' }, capabilities: { experimentalApi: true } });
       const notification = { method: 'initialized', params: {} }; this.contract.push(notification); save(join(o.directory, 'expected-requests.json'), this.contract); this.rpc.send(notification);

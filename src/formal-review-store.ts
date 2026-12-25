@@ -1152,7 +1152,16 @@ export class FormalReviews{
     const canCheckOriginalReview=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!unresolved&&
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
-    const canCheckRefusedReview=canCheckAgyRefusal||canCheckOriginalReview&&
+    // Refusal is terminal, including after material exchange and during
+    // verification. This gate never offers a retry or admits a write stage.
+    const lateRefusal=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&
+      !!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&initial?.stage.key===roundPrefix+'correctness-initial'&&
+      peer?.stage.key===roundPrefix+'impact-initial'&&lastPage?.stage.role==='reviewer'&&lastPage.dispatched&&!lastPage.returned&&
+      (lastPage.stage.key===roundPrefix+'correctness-exchange'||!!factStage(lastPage.stage.key)||lastPage.stage.key===roundPrefix+'repair-scope')&&
+      roundStages.slice(0,-1).every(s=>s.dispatched&&s.returned&&['reviewer','verifier_impact'].includes(s.stage.role))&&
+      !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned)&&
+      !!lstatSync(join(initial.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false})?.isFile();
+    const canCheckRefusedReview=lateRefusal||canCheckAgyRefusal||canCheckOriginalReview&&
       (last?.detail?.reason==='native_model_cyber_policy_refused'||
        !!lstatSync(join((interruptedMaterial?initial:unresolved)!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
     const canCheckUnsentNativeReview=canCheckUnstarted&&!!f.request.nativePrimaryWorkspace&&!!initial&&
@@ -1458,19 +1467,20 @@ export class FormalReviews{
       const eligible=gap.reason==='native_model_cyber_policy_refused'?
         state.canCheckRefusedReview&&!gap.interruptedReadback:state.canCheckInterruptedReview&&!!gap.interruptedReadback;
       const endedStage=stages.find(s=>s.stage.key===gap.unretainedStage);
-      const material=endedStage?.stage.key.startsWith(prefix+'correctness-material-');
+      const material=endedStage?.stage.key.startsWith(prefix+'correctness-material-')||
+        gap.reason==='native_model_cyber_policy_refused'&&endedStage?.stage.role==='reviewer'&&endedStage.stage.key!==prefix+'correctness-initial';
       if(material&&endedStage){
         const retained=(role:'reviewer'|'verifier_impact')=>dispatched.filter(s=>s.stage.role===role&&s.returned)
           .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
         const peers=retained('verifier_impact'),earlier=retained('reviewer');
         if(!['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)||!formalPeerIsAgy(f.request)||!gap.lanes[0]||
-           peers.length!==1||canonical(retainReturnedAgyInitial(f.request.directory,peers[0]!))!==canonical(gap.lanes[1]))
+           !peers.length||canonical(retainReturnedAgyInitial(f.request.directory,peers[0]!,peers.slice(1)))!==canonical(gap.lanes[1]))
           throw new Error('formal_capture_gap_unbound');
         checkMaterialPrefix(f.request.directory,endedStage.stage,earlier,gap.lanes[0]);
         const stdin=readFileSync(join(earlier[0]!.stage.directory,'stdin.ndjson'));
         for(const {stage} of [...earlier.slice(1),endedStage]){
           const wire=originalCodexStageInput(stdin,stage);
-          if(wire?.taskAndEvidence?.originalInput)
+          if(stage.key.startsWith(prefix+'correctness-material-')&&wire?.taskAndEvidence?.originalInput)
             attachedPrimaryReviewPage(stage,wire,readFileSync(join(stage.directory,primaryReviewPageFile)));
         }
       }

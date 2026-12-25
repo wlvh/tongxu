@@ -345,7 +345,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
  const sharedText='Create a report task, inspect its status, then download the finished report.';
  if(sharedCase){
    const key=fault==='shared-interface-fail'?'token':'id';
-   const provider="export const create=()=>({id:'R-1'});export const status=(id,ready)=>{if(id!=='R-1')throw Error('unknown report');return ready?'ready':'queued';};export const download=id=>{if(id!=='R-1')throw Error('unknown report');return 'report bytes';};";
+   const provider="import fs from 'node:fs';export const create=()=>({id:'R-1'});export const status=(id,ready)=>{if(id!=='R-1')throw Error('unknown report');return ready?'ready':'queued';};export const download=id=>{if(id!=='R-1')throw Error('unknown report');return fs.existsSync('report-format.txt')?fs.readFileSync('report-format.txt','utf8'):'report bytes';};";
    const page="export function fromDownloads(api,ready){const job=api.create(),id=job."+key+";if(api.status(id,ready)!=='ready')throw Error('report pending');return api.download(id);}";
    const scripts={
      shared:"import assert from 'node:assert/strict';import * as api from './src/report-service.mjs';import {fromDownloads} from './src/download-page.mjs';assert.equal(fromDownloads(api,true),'report bytes');assert.throws(()=>fromDownloads(api,false),/report pending/);",
@@ -1470,6 +1470,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      const id=first.requestId;await review(id);
      const before=await modelInputs();
      await prepare(id,true);
+     assert.deepEqual((await detail(id)).billing,{route:'api',serviceOrigin:'https://api.example.test',needsConfirmation:true});
      assert.equal((await start(id,true)).value.waitingForOwner,true);
      const view=(await owner()).value.preview;
      assert.equal(view.nativeExecution,'inherit');
@@ -1485,6 +1486,7 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      assert.deepEqual(await modelInputs(),before);
      await reopen();
      const second=await create(202);await review(second);await prepare(second,true);
+     assert.deepEqual((await detail(second)).billing,{route:'api',serviceOrigin:'https://api.example.test',needsConfirmation:false});
      const secondStart=await start(second,true);
      assert.equal(secondStart.status,202,JSON.stringify(secondStart.value));
      assert.ok(!secondStart.value.waitingForOwner);
@@ -2094,8 +2096,9 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
      }
      assert.equal((await ask('supplement',{conversationId,requestId:id,target:a.target,text:revisionText})).status,202);
      const originalPaths:string[]=[];
+     let release!:()=>void;const waiting=new Promise<void>(resolve=>{release=resolve;});
      const select=t.mock.method(ExtraCliSession.prototype,'select',async function(this:ExtraCliSession){
-       originalPaths.push(this.directory);throw new Error('fixture_peer_failed_before_first_input');
+       originalPaths.push(this.directory);await waiting;throw new Error('fixture_peer_failed_before_first_input');
      });
      const existingPlanner=IssueImplementationControls.prototype.supplementPlanningInput;
      const oldPlanner=!supplementEnvironment?t.mock.method(IssueImplementationControls.prototype,'supplementPlanningInput',
@@ -2110,8 +2113,12 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
          while(!originalPaths.length&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
          assert.ok(originalPaths.length,'the registered Docker environment must reach the review despite the unusable current default');
        }
+       const planning=(await until(v=>v.supplements[0]?.original.planning?.state==='running')).supplements[0].original.planning;
+       assert.equal(planning.workId,a.done.draft.id);
+       assert.equal((await get('/api/project-work/'+planning.workId)).value.ownsIssueReview,true);
+       release();
        await until(v=>v.supplements[0]?.original.planning?.state==='ready_to_retry');
-     }finally{select.mock.restore();oldPlanner?.mock.restore();}
+     }finally{release();select.mock.restore();oldPlanner?.mock.restore();}
      await reopen();
      assert.equal((await ask('review-supplement',{requestId:id})).status,202);
      const rejected=(await until(v=>v.supplements[0]?.original.planning?.state==='returned')).supplements[0];
@@ -2796,6 +2803,34 @@ export async function firstUseProjectWork(t:TestContext,fault?:string,direct=fal
    assert.equal((await post(a.route+'/explain',explain)).value.sessionId,output.sessionId);
    assert.equal(await jointCount(),1);assert.deepEqual(await readFile(f.trace),afterExplanation);
    assert.equal((await get(c.work.route)).value.sharedRequests,undefined);
+   if(fault==='shared-interface-pass'){
+     const advance=async(bytes:string)=>{
+       await writeFile(join(f.objects,'report-format.txt'),bytes);
+       await git(f.objects,['add','report-format.txt']);
+       await git(f.objects,['-c','user.name=Fixture','-c','user.email=f@local','commit','-m','Update report format']);
+       repository.defaultBranchRef.target.oid=await git(f.objects,['rev-parse','HEAD']);
+       await reopen(formalReader);
+       const live=await group();
+       assert.equal(live.canVerify,true,JSON.stringify(live));assert.equal(live.validation,null);assert.equal(live.delivery,null);
+       return live.historicalDeliveries;
+     };
+     assert.equal((await advance('changed'))[0].H,subject.H);
+     const failed=(await ask('verify-shared-supplement',{requestId:id})).value;
+     assert.equal(failed.state,'failed',JSON.stringify(failed));
+     await reopen(formalReader);
+     const blocked=await group();
+     assert.equal(blocked.validation.H,failed.H);assert.equal(blocked.validation.state,'failed');
+     assert.equal(blocked.canVerify,false);assert.equal(blocked.delivery,null);
+     const historical=a.route+'/shared-history/'+id+'/'+subject.H;
+     assert.equal((await get(historical)).value.explanation.sessionId,output.sessionId);
+     assert.equal((await get(c.work.route+'/shared-history/'+id+'/'+subject.H)).status,503);
+     await advance('report bytes');
+     const recovered=(await ask('verify-shared-supplement',{requestId:id})).value;
+     assert.equal(recovered.state,'tested',JSON.stringify(recovered));
+     assert.equal((await group()).delivery.H,recovered.H);
+     assert.deepEqual((await advance('next')).map((ref:any)=>ref.H).sort(),[subject.H,recovered.H].sort());
+     assert.deepEqual(await readFile(f.trace),afterExplanation);
+   }
    if(sharedInstallation){
      const {FormalReviews}=await import('../../src/formal-review-store.js');
      const {MergeRecords}=await import('../../src/merge-store.js');

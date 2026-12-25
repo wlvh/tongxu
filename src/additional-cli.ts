@@ -98,7 +98,7 @@ export async function retainKimiDataConfig(directory:string,profile:ExtraProfile
   originals[kimiDataConfig]=source;
 }
 export const extraProfileArgs=(tool:AdditionalProgram,directory:string)=>tool==='gemini'?['--acp','--admin-policy',join(directory,'deny-tools.toml'),'--extensions']:tool==='opencode'?['--pure','acp']:['acp'];
-const nativeInitializeParams=()=>({protocolVersion:1,clientInfo:{name:'tongxu-native',version:'0.1.0'},clientCapabilities:{}});
+export const nativeInitializeParams=()=>({protocolVersion:1,clientInfo:{name:'tongxu-native',version:'0.1.0'},clientCapabilities:{}});
 export const extraInitializeParams=()=>({protocolVersion:1,clientInfo:{name:'tongxu-readonly',version:'0.1.0'},clientCapabilities:{fs:{readTextFile:true,writeTextFile:true},terminal:true}});
 export function extraProfileFiles(tool:AdditionalProgram,directory:string,system:string):Record<string,string>{
   if(tool==='agy')throw Error('agy_native_project_required');

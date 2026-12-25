@@ -20,6 +20,9 @@ import {FormalWorkCriteriaChanged,ProjectWork,sharedCombinationEvidence} from '.
 import type {PublishedSupplementCheck} from '../../src/formal-repair-inbox.js';
 import {readProjectExplanation,runProjectExplanation} from '../../src/project-delivery-explanation.js';
 import {LiveProcess} from '../../src/live-process.js';
+import {dockerProtocolFixture} from '../w2/docker-protocol-fixture.js';
+import {dependencyDigest} from '../../src/sandbox.js';
+import {implementationOutputBytes} from '../../src/implementation-capture.js';
 import {BoundedCodexSession,implementationOutputSchema,nativeProjectInput,readRepairSession} from '../../src/repair-native.js';
 import {firstCodingWorkflowRevision,readCodingWorkflowRevision,readCodingWorkflowSource} from '../../src/coding-workflow-source.js';
 import {integrationOriginals,previewWorkIntegration,readWorkIntegrationPreview,readWorkIntegrationValidation,sharedWorkIntegration,validateWorkIntegration} from '../../src/project-work-integration-preview.js';
@@ -207,6 +210,22 @@ test('published repair planning reads the tested Git successor and retains the o
  const changed=await writePlan({schemaVersion:2,executor:{...executor,endpoint:'unix:///different.sock'},tools:[fixedTest]});
  await assert.rejects(supplementTestPlan(original,amendment,changed),/formal_repair_supplement_test_config_changed/);
  await assert.rejects(supplementTestPlan(original,amendment,proof),/formal_repair_supplement_evidence_missing/);
+});
+test('large implementation originals stay readable at restart and during combination snapshots',async t=>{
+ const f=await repairFixture(t),directory=join(f.root,'billing'),observed=await captureWorkBilling(f.config,directory,()=>{});
+ const native=join(f.root,'retained'),file=join(native,'stdout.ndjson');
+ await mkdir(native);
+ const frames=Math.min(1040,Math.floor(implementationOutputBytes/65536));
+ const frame=JSON.stringify({text:'x'.repeat(65524)})+'\n';
+ await writeFile(file,frame.repeat(frames));
+ const stat=fs.statSync(file);assert.equal(stat.size,frames*65536);t.diagnostic('retained bytes '+stat.size);
+ const ref=await sealWorkCurrent(join(f.root,'current.json'),{metadataDirectory:directory},observed.observedAt,86400000,[directory],[file]);
+ const check=integrationOriginals(native,false,['stdout.ndjson'],true);
+ assert.equal(assertWorkCurrent(ref).observedAt,observed.observedAt);check();
+ const fd=fs.openSync(file,'r+');
+ try{fs.writeSync(fd,Buffer.from('z'),0,1,stat.size-5);}finally{fs.closeSync(fd);}
+ assert.throws(check,/project_work_integration_review_evidence_changed/);
+ assert.throws(()=>assertWorkCurrent(ref),/project_work_current_check_changed/);
 });
 test('current billing observations use only official metadata and immutable expiry; partial active attempts cannot be replaced',async t=>{
  const f=await repairFixture(t),parent=join(f.root,'attempt');await mkdir(parent);
@@ -966,7 +985,7 @@ test('a preview Git startup error has no unstarted proof and is never retried',a
   }finally{observe.mock.restore();syncBuiltinESMExports();}
 });
 
-test('a proven unstarted combination validation cold-reads, preserves its refusal and admits only one continuation',async t=>{
+for(const [index,step] of ['candidate','init','checkout','observation'].entries())test('a proven unstarted combination validation cold-reads, preserves its refusal and admits only one continuation: '+step,async t=>{
   const f=await repository(t),directory=join(f.root,'combination');
   await git(f.source,['rm','--','unrelated.bin']);
   await git(f.source,['-c','user.name=fixture','-c','user.email=fixture@local','commit','-m','Project test input uses supported files']);
@@ -987,6 +1006,41 @@ test('a proven unstarted combination validation cold-reads, preserves its refusa
   assert.equal((await previewWorkIntegration(directory,input,f.source,async()=>{}))?.state,'clean');
   const verification=join(directory,'validation');
   let checks=0,authorized=0;
+  if(step==='observation'){
+    const configured=process.env.TONGXU_TEST_DOCKER_CONFIG;
+    const docker=await dockerProtocolFixture(t,configured?JSON.parse(await readFile(configured,'utf8')).endpoint:undefined);
+    const dependencyDirectory=join(f.root,'node_modules');
+    await mkdir(dependencyDirectory);
+    const script="import fs from 'node:fs';for(const p of ['base.txt','work.txt'])if(fs.readFileSync(p,'utf8')!==p)process.exit(1)";
+    const plan=canonical({schemaVersion:2,executor:docker.config,dependencyDirectory,
+      tools:[{id:'registered',argv:[docker.config.node,'--input-type=module','--eval',script],timeoutMs:10000}]});
+    await writeFile(testPlan,plan);
+    const registered={...project,testPlanSha256:hash(plan),dependencyHash:await dependencyDigest(dependencyDirectory),generatedDirectories:['dist']};
+    const image=(await docker.read()).image;
+    const read=()=>readWorkIntegrationValidation(directory,input,undefined,image);
+    const verify=()=>validateWorkIntegration(directory,input,registered,async()=>{},async()=>{authorized++;return {};},image);
+    await docker.set({observeUnavailable:true});
+    await assert.rejects(verify,/docker_existing_runtime_unavailable/);
+    const capture=join(verification,'tests'),runtime=join(capture,'runtime');
+    const call=join(runtime,(await readdir(runtime)).find(n=>n.startsWith('call-'))!);
+    const original=await readFile(call);
+    await docker.set({observeUnavailable:false});
+    assert.equal((await read())?.state,'not_started');
+    const unknown=async()=>{
+      assert.equal((await read())?.state,'pending_or_unknown');
+      assert.equal((await verify())?.state,'pending_or_unknown');
+      assert.equal(authorized,1);
+    };
+    await rm(call);await unknown();await writeFile(call,original);
+    await mkdir(join(runtime,'probe'));await unknown();await rm(join(runtime,'probe'),{recursive:true});
+    for(const dir of ['work/node_modules','candidate-checkout/dist','generated-0']){
+      const extra=join(capture,dir,'extra');await writeFile(extra,'unexpected');await unknown();await rm(extra);
+    }
+    assert.deepEqual((await docker.read()).calls.map((argv:string[])=>argv[0]),['info','image']);
+    assert.equal((await verify())?.state,'tested');assert.equal(authorized,2);
+    assert.equal((await read())?.state,'tested');assert.deepEqual(await readFile(call),original);
+    return;
+  }
   const authorize=async()=>{
     authorized++;
     // A partial effect cannot be explained by a pre-start denial.
@@ -994,9 +1048,9 @@ test('a proven unstarted combination validation cold-reads, preserves its refusa
     throw new Error('fixture_reached_test_authorization');
   };
   await assert.rejects(validateWorkIntegration(directory,input,project,async()=>{
-    if(++checks===2)throw new Error('project_work_integration_preview_changed');
+    if(++checks===2+index)throw new Error('project_work_integration_preview_changed');
   },authorize),/project_work_integration_preview_changed/);
-  const first=join(directory,'validation','candidate'),refusalPath=join(first,'not-started.json'),refusal=await readFile(refusalPath);
+  const first=join(directory,'validation',step),refusalPath=join(first,'not-started.json'),refusal=await readFile(refusalPath);
   assert.deepEqual(JSON.parse(refusal.toString()),{reason:'project_work_integration_preview_changed',spawnInvoked:false});
   assert.equal((await readWorkIntegrationValidation(directory,input))?.state,'not_started');
   assert.equal(authorized,0);
@@ -1770,4 +1824,21 @@ test('project file names keep Unicode paths within the same protection boundarie
   const scope={protectedPaths:['文档/Résumé']};
   assert.equal(projectPathWritable(scope,'文档/Re\u0301sume\u0301/test.js'),false);
   assert.equal(projectPathWritable(scope,'文档/说明.md'),true);
+});
+
+test('Node discovery counts file-named assertions and rejects empty, skipped and todo files',async t=>{
+  const {projectNodeTestScript}=await import('../../src/project-node-tests.js');
+  const cwd=await mkdtemp(join(tmpdir(),'node-discovery-'));
+  t.after(()=>rm(cwd,{recursive:true,force:true}));
+  const name='example.test.mjs';
+  for(const [body,expected] of [
+    ["test(import.meta.filename,()=>assert.equal(2+2,4))",0],
+    ["test('example.test.mjs',()=>assert.equal(2+2,4))",0],
+    ["test('example.test.mjs',()=>assert.fail())",1],
+    ["test.skip('skip',()=>{})",1],["test.todo('todo')",1],['',1]
+  ] as const){
+    await writeFile(join(cwd,name),"import test from 'node:test';import assert from 'node:assert/strict';\n"+body);
+    const result=childProcess.spawnSync(process.execPath,['--input-type=module','-e',projectNodeTestScript],{cwd,encoding:'utf8',env:{...process.env,NODE_TEST_CONTEXT:undefined}});
+    assert.equal(result.status,expected,body+result.stdout+result.stderr);
+  }
 });

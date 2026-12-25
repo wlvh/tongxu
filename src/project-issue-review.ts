@@ -1,3 +1,5 @@
+import {reviewFileBytes} from './implementation-capture.js';
+import {closedReviewCommands} from './codex-results.js';
 import {readReviewHistory,reviewGroupEnded} from './review-process-history.js';
 import {dirname,join} from 'node:path';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
@@ -151,7 +153,7 @@ async function requireNativeReviewCheckout(directory:string,request:{material:Re
   }
   return workspace;
 }
-const read=async(directory:string,name:string)=>regular(join(directory,name),16*1024*1024);
+const read=async(directory:string,name:string)=>regular(join(directory,name),reviewFileBytes(name,16*1024*1024));
 async function requireClosedNativeReview(directory:string,request:{material:ReviewMaterial;nativeReview?:NativeReview},seat:CheckoutSeat){
   const workspace=await requireNativeReviewCheckout(directory,request,seat);
   const process=JSON.parse((await read(join(directory,seat),'process.json')).toString());
@@ -203,19 +205,27 @@ export async function readProjectIssueRevision(directory:string,input:RevisionIn
     const fixedInput=canonical(original)===canonical({input,author})?input:
       previousRework&&!nativeReview&&canonical(original)===canonical({input:previousInput,author})?previousInput:null;
     if(!fixedInput)throw new Error('project_issue_revision_original_changed');
-    const native=join(directory,'author'),capture=await readRepairSession(native);
+    const native=join(directory,'author');
     const wire=canonical(fixedInput),text=nativeReview?nativeProjectInput(author.system,wire):wire;
     const sent=rows(await read(native,'stdin.ndjson')),starts=sent.filter(m=>m.method==='thread/start'),turns=sent.filter(m=>m.method==='turn/start');
     const workspace=nativeReview?await requireClosedNativeReview(directory,input,'author'):null;
+    const refused=!!nativeReview&&await exists(join(native,'native-cyber-refusal.json'));
+    const capture=refused?{binding:JSON.parse((await read(native,'binding.json')).toString()),turns:[]}
+      :await readRepairSession(native);
     const correctStart=workspace?starts[0]?.params.cwd===workspace&&starts[0]?.params.baseInstructions===undefined&&
       starts[0]?.params.sandbox===nativeReview.restriction&&
       capture.binding.workspace===workspace:starts[0]?.params.baseInstructions===author.system;
     if(capture.binding.run!==directory||capture.binding.role!=='reviewer'||capture.binding.inputManifestSha256!==hash(canonical(request))||
-       canonical(capture.binding.candidate)!==canonical(subject(input.material))||capture.turns.length!==1||
+       canonical(capture.binding.candidate)!==canonical(subject(input.material))||capture.binding.turnIds.length!==1||
        starts.length!==1||!correctStart||turns.length!==1||
        canonical(turns[0].params.input)!==canonical([{type:'text',text}])||
        canonical(turns[0].params.outputSchema)!==canonical(projectIssueDraftSchema))
       throw new Error('project_issue_revision_original_changed');
+    if(refused){
+      const refusal=await readCodexCyberRefusal(native,{operation:directory,H:input.material.head,subscription:true});
+      if(refusal.inputSha256!==hash(text))throw new Error('project_issue_revision_original_changed');
+      return {state:'refused' as const,reason:refusal.reason,refusal:{...refusal,company:'OpenAI'}};
+    }
     const result=JSON.parse(capture.turns[0]!.final!.text),body=result.report;
     if(result.candidateH!==input.material.head||typeof body!=='string'||Buffer.byteLength(body)>64000||
        !hasIssueAcceptancePlan(body)||hash(body)===input.material.issue.bodySha256)
@@ -487,7 +497,7 @@ function issueReviewOriginalFiles(directory:string,request:ReviewRequest,extra:s
       if((error as NodeJS.ErrnoException).code==='ENOENT')return [name,null];
       throw error;
     }
-    if(!stat.isFile()||stat.nlink!==1||stat.size>16*1024*1024||realpathSync(path)!==path)
+    if(!stat.isFile()||stat.nlink!==1||stat.size>reviewFileBytes(path,16*1024*1024)||realpathSync(path)!==path)
       throw new Error('project_issue_review_approval_pending');
     const bytes=readFileSync(path);
     if(bytes.length!==stat.size)throw new Error('project_issue_review_approval_pending');
@@ -736,6 +746,7 @@ async function readInterruptedPrimary(original:NonNullable<Awaited<ReturnType<ty
     sealed.assertCurrent();start.admit();
     await privateDirectory(history,true);
     const rpc=new LiveProcess(history,launch.command,launch.args,workspace,process.env,undefined,launch.executableSelection);
+    rpc.useFormalReviewOutput();
     try{
       await rpc.request('initialize',initialize.params,12000);
       rpc.send(notification);
@@ -860,6 +871,7 @@ async function verifyInterruptedPeerReadback(request:ReviewRequest,
     original.assertCurrent();
     await privateDirectory(directory,true);
     const rpc=new LiveProcess(directory,initial.command,initial.args,workspace,process.env,undefined,initial.executableSelection,'acp');
+    rpc.useFormalReviewOutput();
     try{
       await rpc.request('initialize',first.params,12000);
       await rpc.request('session/load',params,30000);
@@ -1036,6 +1048,7 @@ async function verifyInterruptedExchangeReadback(request:ReviewRequest,
     original.assertCurrent();
     await privateDirectory(directory,true);
     const rpc=new LiveProcess(directory,launch.command,launch.args,workspace,process.env,undefined,launch.executableSelection,'acp');
+    rpc.useFormalReviewOutput();
     try{for(const [method,params] of methods)await rpc.request(method,params,30000);}
     finally{await rpc.close();}
   }
@@ -1412,7 +1425,8 @@ export async function readFirstCompositionReviewTurn(directory:string,expected:P
      turns[0].params.threadId!==binding.threadId||canonical(turns[0].params.input)!==canonical([{type:'text',text:input}])||
      canonical(turns[0].params.outputSchema)!==canonical(formalReviewSchema)||
      canonical(JSON.parse((await read(native,'inputs.json')).toString()))!==canonical([{input,subjectCandidate:candidate,schema:formalReviewSchema}])||
-     canonical(JSON.parse((await read(native,'reconciled-tools.json')).toString()))!=='[]'||saved.turns.length!==1||!first?.final||!report||
+     !closedReviewCommands(binding,sent,rows(await read(native,'stdout.ndjson')),JSON.parse((await read(native,'reconciled-tools.json')).toString()))||
+     saved.turns.length!==1||!first?.final||!report||
      canonical(JSON.parse((await read(native,'turn-1-final.json')).toString()))!==
        canonical({turnId:first.id,subjectCandidate:candidate,final:first.final,report:JSON.parse(first.final.text)}))
     throw new Error('formal_composition_review_original_changed');
@@ -1452,12 +1466,12 @@ export async function readStoppedCompositionReview(directory:string,expected:Pic
   const starts=wire.filter(m=>m.method==='thread/start'),sent=wire.filter(m=>m.method==='turn/start');
   const allowed=new Set(['initialize','initialized','account/read','config/read','account/rateLimits/read','model/list','thread/start','turn/start']);
   const workspace=request.nativeReview?await requireClosedNativeReview(root,request,'correctness'):join(native,'workspace');
-  if(wire.some(m=>!allowed.has(m.method))||starts.length!==1||starts[0].params.cwd!==workspace||
+  if(wire.some(m=>m.method?!allowed.has(m.method):!request.nativeReview)||starts.length!==1||starts[0].params.cwd!==workspace||
      starts[0].params.baseInstructions!==(request.nativeReview?undefined:request.correctness.system)||
      binding.run!==root||binding.workspace!==workspace||binding.role!=='reviewer'||binding.sourceKind!==executionKind||
      binding.inputManifestSha256!==hash(canonical(request))||!binding.sessionId||binding.sessionId===kimi.sessionId||
      !!binding.formalMaterialPaging!==!!pages||canonical(binding.candidate)!==canonical(candidate)||
-     canonical(JSON.parse((await read(native,'reconciled-tools.json')).toString()))!=='[]'||
+     !closedReviewCommands(binding,wire,received,JSON.parse((await read(native,'reconciled-tools.json')).toString()))||
      !sent.length||sent.length>limit||sent.length!==gpt.turns.length||sent.length!==binding.turnIds.length||
      !Array.isArray(inputList)||inputList.length<sent.length||inputList.length>sent.length+1||
      binding.promptSha256!==hash(JSON.stringify({system:reviewSystem(request,'correctness'),inputs:inputList})))throw changed();
@@ -1728,6 +1742,7 @@ async function runContinuedPeerExchange(directory:string,request:ReviewRequest,r
     const capture=join(directory,'minimality');
     peer=await ExtraCliSession.open('agy',request.peer.executable,capture,reviewSystem(request,'minimality'),
       request.executionKind==='fixture',false,()=>{admit();controller.launch('minimality');},workspace,!!onNativeCommand,resume.peerSession);
+    peer.rpc.useFormalReviewOutput();
     const opened=peer;
     onPeer(()=>opened.close());
     await opened.select({model:request.peer.model,effort:request.peer.effort});
@@ -1801,6 +1816,7 @@ async function runReviewAttempt(directory:string,request:ReviewRequest,config:Re
     onSession(gpt);
     kimi=await ExtraCliSession.open(peer.tool,peer.executable,join(directory,'minimality'),reviewSystem(request,'minimality'),
       request.executionKind==='fixture',false,beforeLaunch('minimality'),peerWorkspace,!!onNativeCommand,resume?.peerSession);
+    kimi.rpc.useFormalReviewOutput();
     const openedPeer=kimi;onPeer(()=>openedPeer.close());
     await kimi.select({model:peer.model,effort:peer.effort});
     const primary=gpt;

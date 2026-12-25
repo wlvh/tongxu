@@ -15,6 +15,9 @@ export function implementationFileBytes(path:string,ordinary:number){
 // Two simultaneous review lanes and a closure check can hold several
 // copies of the same transcript. Bound them by the host's replay capacity.
 export const reviewOutputBytes=Math.max(16*1024*1024,Math.floor(implementationOutputBytes/4));
+export function localReviewOutput(candidate:{kind?:string;repository:string}){
+  return candidate.kind==='local-git'&&['local/project-issue-review','local/project-integration-review','local/ordered-composition-review'].includes(candidate.repository);
+}
 export const reviewExtraBytes=reviewOutputBytes-16*1024*1024;
 export function reviewFileBytes(path:string,ordinary:number){
   return ['stdout.ndjson','stderr.txt'].includes(basename(path))?reviewOutputBytes:ordinary;

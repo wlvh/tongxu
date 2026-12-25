@@ -1,3 +1,5 @@
+import {reviewFileBytes} from './implementation-capture.js';
+import {closedReviewCommands} from './codex-results.js';
 import {readingReviewHistory} from './review-process-history.js';
 import {lstatSync,readFileSync,readdirSync,realpathSync,writeFileSync} from 'node:fs';
 import {readdir} from 'node:fs/promises';
@@ -34,7 +36,7 @@ function childrenEnded(pid:number){
 function optional(path:string){
   try{
     const stat=lstatSync(path);
-    if(!stat.isFile()||stat.nlink!==1||stat.size>16*1024*1024||realpathSync(path)!==path)throw fail();
+    if(!stat.isFile()||stat.nlink!==1||stat.size>reviewFileBytes(path,16*1024*1024)||realpathSync(path)!==path)throw fail();
     const bytes=readFileSync(path);
     if(bytes.length!==stat.size)throw fail();
     return bytes;
@@ -120,8 +122,10 @@ function reviewClosure(directory:string,expected:Buffer,mode:'unsent'|'prepared-
        canonical(capture.files)!==canonical({'stdin.ndjson':hash(sent),'stdout.ndjson':hash(received),'stderr.txt':hash(errors)}))
       throw fail();
     const requests=frames(sent);
+    if(first&&!closedReviewCommands(json(read(seat+'/binding.json')),requests,frames(received),
+      json(read(seat+'/reconciled-tools.json'))))throw fail();
     if(requests.filter(frame=>frame?.method==='turn/start').length!==(first?1:0)||
-       requests.some(frame=>!setupMethods[seat].has(frame?.method)&&!(first&&frame?.method==='turn/start'))||
+       requests.some(frame=>!setupMethods[seat].has(frame?.method)&&!(first&&(frame?.method==='turn/start'||nativeReview&&!frame?.method)))||
        !first&&frames(received).some(frame=>!frame||typeof frame!=='object'||/^(?:turn|item)\//.test(frame.method??'')||
          /^(?:agent_message_chunk|tool_call|tool_call_update)$/.test(frame.params?.update?.sessionUpdate??'')))throw fail();
   }

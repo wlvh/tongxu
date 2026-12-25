@@ -1,4 +1,5 @@
 import {randomUUID} from 'node:crypto';
+import {implementationOutputBytes} from '../../src/implementation-capture.js';
 import {setTimeout as delay} from 'node:timers/promises';
 import {assertWorkCurrent,captureWorkBilling,sealWorkCurrent} from '../../src/project-work-current.js';
 import {assertEndedHostCurrent,readEndedNativeImplementationFailure} from '../../src/implementation-readonly-failure.js';
@@ -14,7 +15,7 @@ import {prepareIssueImplementation,runIssueImplementation,runValidationCorrectio
 import {observeValidationFailure} from '../../src/implementation-validation.js';
 import {readImplementationResult} from '../../src/implementation-owner-feedback.js';
 
-for(const scenario of ['pass','correction','still-failing','changed','no-proof','first-failure','timeout','timeout-declined','permission','api','changed-api','changed-selection','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','brackets','ignored-target','dir-to-file','staged-dir-to-file','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
+for(const scenario of ['correction-bootstrap','owner-baseline','generated-overlap','timeout-compaction','pass','correction','still-failing','changed','no-proof','first-failure','timeout','timeout-declined','permission','api','changed-api','changed-selection','default-api','changed-account','no-fee','git-mv','git-rm','plain-mv','timeout-mv','correction-mv','staged-conflict','unicode','file-to-dir','brackets','ignored-target','dir-to-file','staged-dir-to-file','group-mode','large-diff','long-wait','large-output','correction-output'])test('native implementation registered tests and final tree: '+scenario,async t=>{
  const f=await implementationProject(t,undefined,scenario.endsWith('dir-to-file'));
  const root=join(f.root,'native-validation');
  const body={goals:['Test the final tree'],nonGoals:[],preserve:[],acceptance:['Trim labels'],constraints:[]};
@@ -23,9 +24,10 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    issue:{number:1,body:'trim',bodySha256:hash('trim'),adjudication:'fixture'},nativeExecution:'inherit',
    workspaceRequest:{...f.request,executionRoot:root,allowedPaths:[],projectFiles:true,nativeWorkingTree:true,
      authorization:{...f.request.authorization,maxRepairRounds:1}}};
+ if(scenario==='generated-overlap')request.workspaceRequest.generatedDirectories=['dist'];
  const timeout=scenario.startsWith('timeout'),moved=scenario.endsWith('-mv');
  const api=['api','changed-api','changed-selection','default-api','changed-account','no-fee'].includes(scenario),implicit=scenario==='default-api';
- const correction=['correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api','changed-selection','default-api','changed-account','no-fee'].includes(scenario);
+ const correction=['correction-bootstrap','correction-output','correction-mv','correction','still-failing','first-failure','permission','api','changed-api','changed-selection','default-api','changed-account','no-fee'].includes(scenario);
  const endpoint=join(f.root,'account-endpoint'),selector=join(f.root,'selected-credential');
  let script=await readFile(f.config.codexExecutable,'utf8');
  if(api){
@@ -52,12 +54,16 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  if(scenario==='permission'||scenario==='timeout-declined')script=script.replaceAll("approvalPolicy:'never'","approvalPolicy:'on-request'");
  const testCode=String.raw`
  const scenario='${scenario}',stored=trace+'.original';
+ const compact={type:'contextCompaction',id:'compact-1'};
  const declined={type:'commandExecution',command:'touch declined-sample.txt',cwd:process.cwd(),id:'local-1',status:'declined',exitCode:null};
- const report=()=>finish({candidateH:context.taskAndEvidence.project.candidateH,decision:'implemented',report:'Fixture registered test'});
+ const report=()=>finish({candidateH:context.taskAndEvidence.project.candidateH,decision:scenario==='owner-baseline'?'needs_owner':'implemented',report:'Fixture registered test'});
  const edit=wrong=>fs.writeFileSync('src/normalize.mjs','export function normalizeLabel(value,fallback="'+(wrong?'Wrong':'Untitled')+'"){return value.trim() || fallback;}\n// native\n');
  if(m.method==='thread/read'||m.method==='thread/resume'){
    thread=JSON.parse(fs.readFileSync(stored,'utf8'));thread.ephemeral=false;
-   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:${timeout}?'interrupted':'completed',items:scenario==='timeout-declined'?[declined]:[]}];turn=1;
+   if(scenario==='correction-bootstrap'&&m.method==='thread/read'&&${implementationOutputBytes>20*1024*1024})
+     for(let i=0;i<34;i++)emit({method:'account/rateLimits/updated',params:{sample:'x'.repeat(256*1024)}});
+   if(scenario==='timeout-compaction'&&${implementationOutputBytes>19*1024*1024})thread.historyOutput='x'.repeat(17*1024*1024);
+   thread.status={type:'idle'};thread.turns=[{id:'fixture-turn-1',status:${timeout}?'interrupted':'completed',items:scenario==='timeout-declined'?[declined]:scenario==='timeout-compaction'?[compact]:[]}];turn=1;
    emit({id:m.id,result:{thread,model:${api&&!implicit?"'fixture-astra'":"'fixture'"},modelProvider:'openai',reasoningEffort:${api&&!implicit?"'max'":"'high'"},cwd:thread.cwd,
      sandbox:{type:'readOnly',networkAccess:false},approvalPolicy:scenario==='permission'?'on-request':'never',instructionSources:[]}});return;
  }
@@ -77,6 +83,8 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
        threadId:thread.id,turnId:current,kind:'command',environmentId:'local',itemId:declined.id,
        cwd:declined.cwd,command:declined.command,availableDecisions:['accept','cancel']}});return;
    }
+   if(scenario==='timeout-compaction')for(const method of ['item/started','item/completed'])
+     emit({method,params:{threadId:thread.id,turnId:current,completedAtMs:Date.now(),item:compact}});
    if(${timeout})return;
    if(scenario==='changed')fs.appendFileSync('src/normalize.mjs','// changed after test\n');
    if(${correction}&&turn===1&&JSON.parse(m.result.contentItems[0].text).passed){edit(true);tool('tongxu_run_tests',{});return;}
@@ -92,6 +100,8 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
      if(scenario.endsWith('-output')){
        for(let i=0;i<72;i++)emit({method:'account/rateLimits/updated',params:{sample:'x'.repeat(256*1024)}});
      }
+     if(scenario==='owner-baseline'){tool('tongxu_run_tests',{});return;}
+     if(scenario==='generated-overlap'){fs.mkdirSync('dist');fs.writeFileSync('dist/stale.txt','tracked stale');report();return;}
      if(turn===1)fs.writeFileSync(stored,JSON.stringify(thread));edit(scenario==='still-failing'&&turn===2);if(turn===1){
        const git=(...args)=>process.getBuiltinModule('child_process').execFileSync('/usr/bin/git',args);
        if(scenario==='plain-mv')fs.renameSync('README.md','README.txt');
@@ -141,6 +151,18 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
  const entry={...gate,nativeCommandSession:(...args:Parameters<NonNullable<ImplementationGate['nativeCommandSession']>>)=>{decisions.push(args);}};
  const run=()=>runIssueImplementation(plan,sha,request,operation,entry);
  let result:any;
+ if(scenario==='owner-baseline'){
+   state.result=await run();
+   assert.equal(state.result.status,'owner_decision_required');
+   assert.equal(state.result.H1,null);
+   assert.equal((await readImplementationResult(state)).baselineFailure.tests.passed,false);
+   assert.equal(await exists(join(root,'workspace','.git','tongxu-writer.json')),false);
+   assert.equal(launches,1);return;
+ }
+ if(scenario==='generated-overlap'){
+   await assert.rejects(run,/project_output_overlaps_source/);
+   assert.equal(await exists(join(operation,'attempt-1','post-repair-1','runtime')),false);return;
+ }
  if(scenario==='no-fee'){
    await assert.rejects(run,/project_work_api_confirmation_required/);
    assert.equal(launches,0);return;
@@ -163,6 +185,8 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    const options={controllerReturned:true,checkId:randomUUID(),generation:1};
    const interrupted={...state,operation:randomUUID(),reason:'executor_wait_timeout',phase:'active_or_unknown'};
    const proof=await readEndedNativeImplementationFailure(interrupted,options);
+   if(scenario==='timeout-compaction'&&implementationOutputBytes>19*1024*1024)
+     assert.ok((await readFile(join(proof.record.history,'stdout.ndjson'))).length>16*1024*1024);
    assert.equal(launches,1);
    assert.equal(proof.record.testToolResults.length,1);assert.equal(proof.record.testToolResults[0].passed,true);
    assert.deepEqual(proof.record.changed,[...(moved?['README.md','README.txt']:[]),'src/normalize.mjs']);
@@ -201,6 +225,22 @@ for(const scenario of ['pass','correction','still-failing','changed','no-proof',
    const input=validationCorrectionInput(failure,request,null);
    const ref={nativeDirectory:join(operation,'validation-correction','native'),failureSha256:hash(canonical(failure.record)),inputSha256:hash(input),definition:null};
    state.validationCorrection=ref;await mkdir(join(operation,'validation-correction'),{mode:0o700});
+   if(scenario==='correction-bootstrap'){
+     const {captureCorrectionBootstrap}=await import('../../src/implementation-validation.js');
+     let captured:ReturnType<typeof captureCorrectionBootstrap>|undefined;
+     const interrupted=runValidationCorrection(failure,request,ref,input,null,{...entry,
+       refreshIssue:async()=>{throw Error('github_connection_unavailable');},
+       correctionBootstrapEnded(value){captured=value;}});
+     await assert.rejects(interrupted,/github_connection_unavailable/);
+     assert.ok(captured);assert.equal(launches,1);
+     const wire=await readFile(join(ref.nativeDirectory,'stdin.ndjson'),'utf8');
+     assert.doesNotMatch(wire,/turn\/start/);assert.equal(wire.match(/thread\/read/g)?.length,2);
+     if(implementationOutputBytes>20*1024*1024)assert.ok((await readFile(join(ref.nativeDirectory,'stdout.ndjson'))).length>16*1024*1024);
+     const proof=()=>captureCorrectionBootstrap(ref.nativeDirectory,captured!.phase,captured!.reason,ref.inputSha256);
+     assert.deepEqual(proof(),captured);
+     await writeFile(join(ref.nativeDirectory,'stdin.ndjson'),wire+'{}\n');assert.throws(proof,/implementation_validation_bootstrap_unknown/);
+     return;
+   }
    if(scenario==='changed-account'){
      await writeFile(join(f.root,'auth.json'),'synthetic account B');
      await assert.rejects(runValidationCorrection(failure,request,ref,input,null,entry),/billing_route_changed/);

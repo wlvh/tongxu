@@ -1,3 +1,5 @@
+import {factStage} from './formal-review-segments.js';
+import {reviewFileBytes,reviewOutputBytes} from './implementation-capture.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,readdirSync,readSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
@@ -251,21 +253,23 @@ function checkRetainedWire(earlier:ReturnedStageCapture[],sessionId:string,origi
 export function checkMaterialPrefix(root:string,last:FormalStage,earlier:ReturnedStageCapture[],lane:Lane){
   const prefix=last.key.split('/')[0]!;
   const dir=join(root,prefix+'-correctness-initial');
+  const later=last.key===prefix+'/correctness-exchange'||!!factStage(last.key)||last.key===prefix+'/repair-scope';
   if(!earlier.length||earlier[0]!.stage.directory!==dir||last.role!=='reviewer'||
-     last.key!==prefix+'/correctness-material-'+earlier.length||
+     !later&&last.key!==prefix+'/correctness-material-'+earlier.length||
      lane.role!=='reviewer'||canonical(lane.inputs)!==canonical([...earlier.map(s=>s.stage.inputSha256),last.inputSha256]))
     throw interruptedUnverified();
   const read=capturedRead(dir,lane.files),binding=JSON.parse(read('binding.json'));
   if(binding.run!==root||binding.sessionId!==lane.sessionId||binding.inputManifestSha256!==last.materialSha256||
      earlier.some(({stage,proof},i)=>stage.role!=='reviewer'||stage.materialSha256!==last.materialSha256||
-       stage.key!==prefix+(i?'/correctness-material-'+i:'/correctness-initial')||
+       (!later?stage.key!==prefix+(i?'/correctness-material-'+i:'/correctness-initial'):
+         !stage.key.startsWith(prefix+'/')||i===0&&stage.key!==prefix+'/correctness-initial')||
        (proof.native as {turnId?:string}).turnId!==binding.turnIds[i]))
     throw interruptedUnverified();
   checkRetainedWire(earlier,binding.sessionId,{'stdin.ndjson':Buffer.from(read('stdin.ndjson')),
     'stdout.ndjson':Buffer.from(read('stdout.ndjson'))});
 }
 
-export function retainReturnedAgyInitial(root:string,initial:ReturnedStageCapture):Lane{
+export function retainReturnedAgyInitial(root:string,initial:ReturnedStageCapture,later:ReturnedStageCapture[]=[]):Lane{
   const {stage,proof}=initial;
   if(stage.role!=='verifier_impact'||!/^round-[1-9][0-9]*\/impact-initial$/.test(stage.key)||
      stage.directory!==join(root,stage.key.replace('/','-')))throw interruptedUnverified();
@@ -273,20 +277,28 @@ export function retainReturnedAgyInitial(root:string,initial:ReturnedStageCaptur
   const files=readCaptureGapOriginals(dir,[...new Set([...closedCaptureFiles,...Object.keys(proof.originals)])],undefined,true);
   const read=capturedRead(dir,files),sessionId=JSON.parse(read('session.json')).sessionId;
   const sent=rpcFrames(read('stdin.ndjson')),received=rpcFrames(read('stdout.ndjson'));
-  const prompts=sent.filter(row=>row.method==='session/prompt'),prompt=prompts[0];
+  const prompts=sent.filter(row=>row.method==='session/prompt'),prompt=prompts.at(-1);
+  const records=[initial,...later];
+  const inputs=records.map(row=>row.stage.inputSha256);
   if(JSON.parse(read('profile.json')).tool!=='agy'||!ownedProcessGroupEnded(JSON.parse(read('process.json')).pid)||
-     prompts.length!==1||prompt.params?.sessionId!==sessionId||prompt.params.prompt?.length!==1||
-     hash(prompt.params.prompt[0].text)!==stage.inputSha256||
+     prompts.length!==records.length||prompts.some((row,i)=>row.params?.sessionId!==sessionId||
+       row.params.prompt?.length!==1||hash(row.params.prompt[0].text)!==inputs[i]||
+       received.filter(reply=>!reply.method&&reply.id===row.id&&reply.result?.stopReason==='end_turn').length!==1)||
      !agyClosedPromptTerminal(sent,received,sessionId,prompt.id,JSON.parse(read('exit.json'))))
     throw interruptedUnverified();
   verifyAgyPermissionReplies(sent,received,sessionId);
-  for(const [name,ref] of Object.entries(proof.originals)){
-    const bytes=Buffer.from(read(name));
-    if((!streams.includes(name)&&bytes.length!==ref.bytes)||bytes.length<ref.bytes||
-       hash(bytes.subarray(0,ref.bytes))!==ref.sha256)throw interruptedUnverified();
+  for(const row of records){
+    if(row.stage.role!=='verifier_impact'||row.stage.materialSha256!==stage.materialSha256||
+       row.stage.directory!==join(root,row.stage.key.replace('/','-'))||row.proof.native.sessionId!==sessionId)
+      throw interruptedUnverified();
+    for(const [name,ref] of Object.entries(row.proof.originals)){
+      const bytes=name===agyInputAttachment&&row!==initial?readReviewAttachment(row.stage.directory).content:Buffer.from(read(name));
+      const prefix=streams.includes(name)||name==='prompt-boundaries.ndjson';
+      if(!prefix&&bytes.length!==ref.bytes||bytes.length<ref.bytes||hash(bytes.subarray(0,ref.bytes))!==ref.sha256)
+        throw interruptedUnverified();
+    }
   }
-  if(sessionId!==proof.native.sessionId)throw interruptedUnverified();
-  return {role:'verifier_impact',sessionId,inputs:[stage.inputSha256],files};
+  return {role:'verifier_impact',sessionId,inputs,files};
 }
 
 export function retainReturnedReviewLane(stage:FormalStage,proof:ReturnedStageCapture['proof'],earlier:ReturnedStageCapture[]=[]):Lane{
@@ -346,8 +358,9 @@ export function readClosedAgyReplyWithoutJudgment(request:PeerRequest,stage:Form
   const directory=join(dirname(stage.directory),stage.key.split('/')[0]+'-impact-initial');
   const late=stage.directory!==directory;
   const files=readClosedCapture(directory,agyCaptureNames(false,!!request.agyLocalEvidence&&!late),expected?.files,'agy-closed');
+  if(files['stdout.ndjson']!.bytes+files['stderr.txt']!.bytes>reviewOutputBytes)throw interruptedUnverified();
   const originals=Object.fromEntries(Object.entries(files).map(([name,ref])=>{
-    if(ref.bytes>16*1024*1024)throw interruptedUnverified();
+    if(ref.bytes>reviewFileBytes(name,16*1024*1024))throw interruptedUnverified();
     const bytes=readFileSync(join(directory,name));
     if(bytes.length!==ref.bytes||hash(bytes)!==ref.sha256)throw interruptedUnverified();
     return [name,bytes];
@@ -624,7 +637,10 @@ export function verifyCaptureGap(directory:string,gap:FormalCaptureGap){
       if(!lane.inputs.length)requireUnsentCapture(original,lane.role,lane.role==='reviewer'||!!gap.peerMode);
       const interruptedPage=name==='correctness'&&['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)&&
         !!gap.unretainedStage?.startsWith('round-'+gap.round+'/correctness-material-');
-      const unresolvedLane=interruptedPage||gap.unretainedStage===`round-${gap.round}/${name}-initial`;
+      const refusedPrimary=name==='correctness'&&gap.reason==='native_model_cyber_policy_refused'&&
+        (gap.unretainedStage==='round-'+gap.round+'/correctness-exchange'||gap.unretainedStage==='round-'+gap.round+'/repair-scope'||
+          !!factStage(gap.unretainedStage??''));
+      const unresolvedLane=interruptedPage||refusedPrimary||gap.unretainedStage===`round-${gap.round}/${name}-initial`;
       const agyInterruption=gap.reason==='formal_agy_permission_interrupted'||gap.reason==='formal_agy_prompt_interrupted'?gap.reason:null;
       const agyInterrupted=unresolvedLane&&agyInterruption;
       const agyWithoutJudgment=withoutJudgment&&(unresolvedLane||lateStage&&lane.role==='verifier_impact');

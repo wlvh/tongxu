@@ -95,6 +95,12 @@ function verifyClaudeCommands(wire:any[],events:any[],sessionId:string){
 type NativeClaudeOptions={implementation?:true;commandApproval?:boolean;directory:string;workspace:string;executable:string;choice?:AIModelChoice;
  resolvedModel:string|null;schema:unknown;timeoutMs:number;beforeTurn():Promise<void>;beforeSendSync():void;
  checkCommand?():void;checkRunning():void;dispatchGate<T>(effect:()=>T):T};
+export function claudeSetupOnly(args:string[],choice:AIModelChoice,schema:unknown,sent:any[],received:any[]){
+ const session=args[8];
+ return !!session&&/^[a-f0-9-]{36}$/.test(session)&&canonical(args)===canonical(argsFor(session,choice,schema))&&
+   canonical(sent)===canonical([initialization])&&received.length===1&&received[0].type==='control_response'&&
+   received[0].response?.request_id===initialization.request_id;
+}
 export async function openNativeClaudeProject(o:NativeClaudeOptions){
  await newStage(o.directory);
  const identity=await nativeClaudeProjectIdentity(o.executable,o.directory,o.workspace),sessionId=randomUUID();

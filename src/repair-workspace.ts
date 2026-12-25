@@ -3,7 +3,7 @@ import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { randomUUID,createHash } from 'node:crypto';
 import { readFile, writeFile, readdir, lstat, realpath, mkdir, rename } from 'node:fs/promises';
-import { readFileSync, writeFileSync, renameSync, lstatSync, realpathSync, mkdirSync, linkSync, unlinkSync, rmdirSync } from 'node:fs';
+import { readFileSync, writeFileSync, chmodSync, renameSync, lstatSync, realpathSync, mkdirSync, linkSync, unlinkSync, rmdirSync } from 'node:fs';
 import { join, resolve, isAbsolute, dirname } from 'node:path';
 import { hash, privateDirectory } from './snapshot.js';
 import { save } from './live-process.js';
@@ -217,6 +217,7 @@ export async function checkRepairIndex(workspace:string,operation:string,allowed
   if(changed.length&&readOnly===true)throw new Error('implementation_first_send_index_changed');
   if(changed.length&&!readOnly){const b=Buffer.from(JSON.stringify({H,indexBase64:index.toString('base64'),headRaw:headRaw.toString(),indexRaw:indexRaw.toString(),blobs,changes,matched,policy:'preserve_original_index; only registered allowed-path bytes may be committed'})),folder=join(operation,'index-observations'),path=join(folder,hash(b)+'.json');await mkdir(folder,{recursive:true,mode:0o700});try{await writeFile(path,b,{flag:'wx',mode:0o600});}catch(e:any){if(e.code!=='EEXIST'||!(await regular(path,32*1024*1024)).equals(b))throw e;}}
   if(!matched)throw new Error('repair_preserved_index_requires_explicit_reconciliation');
+  return changed.filter(path=>!head.has(path)&&staged.has(path));
 }
 export type Grant = { id: string; source: string; workspace: string; H: string; treeSha256: string; allowedPaths: string[]; allowRepair: boolean; allowReconcileEnded: boolean; maxRepairRounds: number; profile?: 'project-v1'; materialPaths?: string[]; projectFiles?:ProjectFiles };
 export type Lease = { operation: string; controllerPid: number; generation: string; status: 'held' };
@@ -391,10 +392,13 @@ export class RepairTools {
     this.expected = current;
     return this.check();
   }
-  async seedRetainedNativeChanges(retained:Tree){
+  async seedRetainedNativeChanges(retained:Tree,source?:string){
     const current=await this.check(),changes=this.writableChanges(retained);
     if(!this.nativeGitFiles||!this.grant.projectFiles||this.phase!=='read'||treeHash(current)!==this.grant.treeSha256)
       throw new Error('implementation_retained_native_tree_changed');
+    // Only original stage-zero additions whose blobs and modes match the
+    // retained proof can be forced through an ignore rule.
+    const additions=source?await checkRepairIndex(source,this.operation,changes,retained,undefined,'verify-matching',true):[];
     this.commitStart(()=>{
       for(const path of changes.filter(path=>!retained[path])){
         const file=join(this.workspace,path);
@@ -414,10 +418,15 @@ export class RepairTools {
         // it when both the recorded byte count and the original digest agree.
         const bytes=Buffer.from((Buffer.byteLength(value.text)+3===value.bytes?'\uFEFF':'')+value.text);
         if(bytes.length!==value.bytes||hash(bytes)!==value.sha256)throw new Error('implementation_retained_native_tree_changed');
-        writeFileSync(temporary,bytes,{flag:'wx',mode:0o600|(value.executable??0)});
+        writeFileSync(temporary,bytes,{flag:'wx',mode:0o600});
+        // A restrictive umask must not silently drop the saved execute bits.
+        chmodSync(temporary,0o600|((value.executable??0)&0o111));
         renameSync(temporary,file);
       }
     });
+    for(let i=0;i<additions.length;i+=64)
+      await mutateGit(this.workspace,['--literal-pathspecs','add','--force','--',...additions.slice(i,i+64)],
+        join(this.operation,'retained-index-'+i),effect=>this.commitStart(effect));
     this.expected=retained;
     await this.check();
   }

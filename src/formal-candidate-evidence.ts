@@ -5,8 +5,8 @@ import {hash,privateDirectory} from './snapshot.js';
 import {parsePlan} from './verification.js';
 import {canonical} from './comparison.js';
 import {exists,git,processState,regular,tree,treeHash} from './repair-workspace.js';
-import {projectTestPlan,type ProjectContract} from './project-repair.js';
-import {readdir} from 'node:fs/promises';
+import {checkProjectOutputs,projectTestPlan,type ProjectContract} from './project-repair.js';
+import {readdir,realpath,lstat} from 'node:fs/promises';
 
 function originalFile(path:string,limit:number){
   if(realpathSync(path)!==path)throw new Error('formal_original_next_verifier_unknown');
@@ -48,7 +48,7 @@ function endedGitGroup(pid:unknown){
   catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}
 }
 
-export async function proveUnstartedHistoricalWork(directory:string,workspace:string,project:ProjectContract,observationFailed:boolean,preparation?:HistoricalPreparation){
+export async function proveUnstartedHistoricalWork(directory:string,workspace:string,project:ProjectContract,observationFailed:boolean,preparation?:HistoricalPreparation,expectedImage=project.expectedImage){
   const unknown=()=>new Error('formal_historical_work_test_start_unknown');
   const evidence=new Map<string,Buffer>();
   const read=async(path:string)=>{
@@ -73,7 +73,7 @@ export async function proveUnstartedHistoricalWork(directory:string,workspace:st
        await exists(join(directory,'output'))&&(await readdir(join(directory,'output'))).length)throw unknown();
     const original=await exists(join(directory,'test-intent.json'))?await read(join(directory,'test-intent.json')):null;
     if(original&&(original.kind!=='registered-project-tests-v1'||original.directory!==directory||original.workspace!==workspace||
-       original.testPlanSha256!==project.testPlanSha256||canonical(original.generatedDirectories)!==canonical([])||
+       original.testPlanSha256!==project.testPlanSha256||canonical(original.generatedDirectories)!==canonical(project.generatedDirectories)||
        original.candidateTreeSha256!==treeHash(await tree(workspace,true))))throw unknown();
     const gitRuns=names.filter(name=>/^git-setup-/.test(name)).map(name=>join(directory,name));
     const expected=gitRuns.map((_,i)=>join(directory,'git-setup-'+i));
@@ -103,17 +103,32 @@ export async function proveUnstartedHistoricalWork(directory:string,workspace:st
   }
   const intent=await read(join(directory,'test-intent.json'));
   const input=await read(join(directory,'input.json')),work=join(directory,'work');
+  const fixed=await projectTestPlan(project),source=await tree(workspace,true,project.nativeWorkingTree);
+  checkProjectOutputs(source,fixed.generatedDirectories);
+  const views=[work];
+  if(project.projectFiles)views.push(join(directory,'candidate-checkout'));
+  else if(project.materialView)views.push(join(directory,'material-work'));
+  const empty=async(path:string)=>{
+    if(await realpath(path)!==path||!(await lstat(path)).isDirectory()||(await readdir(path)).length)throw unknown();
+  };
+  const generated=fixed.generatedDirectories.map((_,i)=>'generated-'+i);
+  if(names.some(name=>name.startsWith('generated-')&&!generated.includes(name)))throw unknown();
+  for(const name of generated)await empty(join(directory,name));
+  for(const view of views){
+    if(view!==work&&await exists(join(view,'.git')))throw unknown();
+    for(const path of fixed.generatedDirectories)await empty(join(view,path));
+    if(treeHash(await tree(view,true,false,!!fixed.dependencies))!==input.candidateTreeSha256)throw unknown();
+  }
   if(intent.kind!=='registered-project-tests-v1'||intent.directory!==directory||intent.workspace!==workspace||
-     progress?.phase!=='runtime_requested'||canonical(intent.generatedDirectories)!==canonical([])||
+     progress?.phase!=='runtime_requested'||canonical(intent.generatedDirectories)!==canonical(fixed.generatedDirectories)||
      [intent,input].some(row=>row.testPlanSha256!==project.testPlanSha256)||input.dependencyHash!==project.dependencyHash||
      canonical(input.sourceCandidate)!==canonical(project.sourceCandidate)||
-     input.candidateTreeSha256!==intent.candidateTreeSha256||input.candidateTreeSha256!==treeHash(await tree(workspace,true))||
-     input.candidateTreeSha256!==treeHash(await tree(work,true))||
+     input.candidateTreeSha256!==intent.candidateTreeSha256||input.candidateTreeSha256!==treeHash(source)||
      input.H!==await git(work,['rev-parse','HEAD'])||input.T!==await git(work,['rev-parse','HEAD^{tree}'])||
      (await readdir(directory)).some(name=>name==='result.json'||/^tool-/.test(name))||
      (await readdir(join(directory,'output'))).length)throw unknown();
 
-  const runtime=join(directory,'runtime'),probe=join(runtime,'probe'),fixed=await projectTestPlan(project);
+  const runtime=join(directory,'runtime'),probe=join(runtime,'probe');
   if(!fixed.plan.executor)throw unknown();
   if(await exists(probe)){
     const path=join(probe,'execution.json'),bytes=await regular(path);
@@ -129,7 +144,7 @@ export async function proveUnstartedHistoricalWork(directory:string,workspace:st
     const rows=[];
     for(const call of calls)rows.push(await read(join(runtime,call)));
     const config=fixed.plan.executor,base=['--host',config.endpoint,'--config',join(runtime,'client-config')];
-    for(const args of [['info','--format','{{json .}}'],['image','inspect',config.image]]){
+    for(const args of [['info','--format','{{json .}}'],['image','inspect',expectedImage??config.image]]){
       const row=rows.find(row=>canonical(row.argv)===canonical([...base,...args]));
       if(!row||!Number.isInteger(row.exit)||!Number.isFinite(Date.parse(row.finishedAt)))throw unknown();
     }

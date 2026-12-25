@@ -463,6 +463,24 @@ export class IssueImplementationControls{
     return {sourceId:'implementation-'+hash(canonical([s.source,s.id])).slice(0,32),id:s.id,task:s.task,logicalOwner:s.logicalOwner,supplement:s.supplement,issue:s.issue,workflow:s.workflow,lastRecordedAt:s.lastRecordedAt,H0:s.H0,H1:s.result?.H1??null,phase:s.phase,reason:s.reason,...(s.plan?.request.nativeExecution?{nativeExecution:s.plan.request.nativeExecution}:{}),...(s.readonlyFailureBlocked?{readonlyFailureBlocked:s.readonlyFailureBlocked}:{}),controllerActive:this.active.has(s.source+':'+s.id),status:s.result?.status??(s.validationFailure&&!s.validationCorrection?'validation_failed':null),stopped:s.stopped,hostEvidenceComplete:s.result?.hostEvidenceComplete===true,failureKind:s.result?.failureKind??null,completeCapture:s.result?.completeCapture===true||!!s.validationFailure,
       ...(nativeCommand?{nativeCommand:{...nativeCommand,provider:programNames[(s.plan?.request.implementationAI?.roles.implementer?.tool??'codex') as AIProgram]}}:{}),...(s.result?.failureClosure?{failureClosureRecorded:true}:{}),...(s.validationCorrection?{validationCorrectionRegistered:true}:{})};
   }
+  private standaloneCommands(entry:Entry){
+    return !this.generated.has(entry.id)&&!entry.workRequestId&&entry.projectFiles===true&&entry.executionKind==='native_capture';
+  }
+  async answerStandaloneNativeCommand(id:string,body:Row){
+    const entry=this.entry(id);
+    if(!this.standaloneCommands(entry)||!exactKeys(body,['requestId','sha256','decision'])||!messageId(body.requestId)||
+       !isAuthorityDigest(body.sha256)||!['accept','decline'].includes(body.decision))
+      throw new Error('native_command_approval_changed');
+    await this.catalog(id);await this.verify();
+    const q=await QueueStore.open(entry.store);
+    try{
+      const state=q.issueImplementations().state(id,body.requestId);
+      const command=this.publicState(state,true).nativeCommand;
+      if(state.result||!command||command.sha256!==body.sha256||body.decision==='accept'&&!command.allowOnce)
+        throw new Error('native_command_approval_changed');
+      return this.answerNativeCommand(id,body.requestId,body.sha256,body.decision);
+    }finally{q.close();}
+  }
   async answerNativeCommand(id:string,requestId:string,sha256:string,decision:NativeCommandDecision){
     this.entry(id);
     const key=id+':'+requestId,active=this.nativeCommandSessions.get(key);
@@ -472,7 +490,7 @@ export class IssueImplementationControls{
     return {requestId,sha256,decision};
   }
   async taskSources(){const sources:Array<{id:string;title:string;store:string;item:string}>=[];for(const entry of this.entries){const q=await QueueStore.open(entry.store);try{for(const state of q.issueImplementations().requests(entry.id)){if(q.issueImplementations().original(entry.id,state.id).continuation)continue;const definition=q.tasks().definition(state.task);if(definition.repository.toLowerCase()!==entry.repository.toLowerCase())throw new Error('implementation_project_binding_changed');sources.push({id:'implementation-'+hash(canonical([entry.id,state.id])).slice(0,32),title:'Issue #'+state.issue+' · '+definition.title,store:entry.store,item:state.task});}}finally{q.close();}}return sources;}
-  async state(source?:string,includeNativeCommand=false){return Promise.all((source?[this.entry(source)]:this.entries).map(async entry=>{const q=await QueueStore.open(entry.store);try{return {id:entry.id,requests:q.issueImplementations().requests(entry.id).map(s=>this.publicState(s,includeNativeCommand))};}finally{q.close();}}));}
+  async state(source?:string,includeNativeCommand:boolean|'standalone'=false){return Promise.all((source?[this.entry(source)]:this.entries).map(async entry=>{const q=await QueueStore.open(entry.store);try{return {id:entry.id,requests:q.issueImplementations().requests(entry.id).map(s=>this.publicState(s,includeNativeCommand==='standalone'?this.standaloneCommands(entry):includeNativeCommand))};}finally{q.close();}}));}
   async firstInputContinuation(id:string,requestId:string){
     const entry=this.entry(id),q=await QueueStore.open(entry.store);
     try{
@@ -1739,7 +1757,7 @@ export class IssueImplementationControls{
   }
   private canRecoverSupplement(state:Row){
     const request=state.plan?.request;
-    return state.phase==='active_or_unknown'&&state.reason==='executor_wait_timeout'&&!state.stopped&&
+    return state.phase==='active_or_unknown'&&state.supplementTimedOut&&!state.stopped&&
       !state.supplementRecovery&&!state.firstInputContinuation&&!state.validationFailure&&!!request?.nativeExecution&&
       !!request.continuation?.amendment&&!request.continuation.endedRepair;
   }

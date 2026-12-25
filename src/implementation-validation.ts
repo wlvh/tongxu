@@ -1,3 +1,5 @@
+import {claudeSetupOnly} from './live-claude-project.js';
+import {acpOptions,nativeInitializeParams} from './additional-cli.js';
 import {implementationFileBytes,implementationOutputBytes} from './implementation-capture.js';
 import {inspectRolePrompt} from './role-prompts.js';
 import {implementationFirstInput} from './implementation-first-input.js';
@@ -10,7 +12,7 @@ import {basename,dirname,join} from 'node:path';
 import {canonical,samples} from './comparison.js';
 import {hash} from './snapshot.js';
 import {regular,exists,tree,treeHash,scopeChanges,changedWorkspacePaths,processState,ownedProcessGroupEnded,checkRepairIndex,projectTestNamespace,indexedFileStat,projectFilePath,type Tree,type Grant,type Lease} from './repair-workspace.js';
-import {projectTestPlan,projectModelTestResult} from './project-repair.js';
+import {checkProjectOutputs,projectTestPlan,projectModelTestResult} from './project-repair.js';
 import {dockerTerminalEvidence,dockerEvidenceMatches} from './docker-sandbox.js';
 import {implementationOutputSchema} from './repair-native.js';
 import {implementationCaptureDirectory} from './implementation-first-send.js';
@@ -40,6 +42,8 @@ function dockerClientClosed(record:Row,use:ValidationUse){
  * This reads original Docker evidence only; it never launches/reconciles. */
 export async function readFailedValidationTests(directory:string,plan:Row,requireFailed=true,logSelection?:ValidationLogSelection,use:ValidationUse='execution'){
  const result=await json(join(directory,'result.json')),input=await json(join(directory,'input.json')),intent=await json(join(directory,'test-intent.json')),progress=await json(join(directory,'test-progress.json')),fixed=await projectTestPlan(plan.project),tested=await tree(join(directory,!plan.project.projectFiles&&plan.project.materialView?'material-work':'work'),true,false,!!fixed.dependencies),frozen=treeHash(tested);
+ checkProjectOutputs(tested,fixed.generatedDirectories);
+ if(canonical(intent.generatedDirectories)!==canonical(fixed.generatedDirectories))throw new Error('implementation_validation_test_unknown');
  const last=result.tools.at(-1);
  // The runner stops at the first failed command, so a rejected prefix can be complete evidence.
  const earlyFailure=result.passed===false&&result.tools.length<fixed.plan.tools.length&&
@@ -275,7 +279,9 @@ export type CorrectionBootstrapBinding={
  nativeDirectory:string;operation:string;requestSha256:string;failureSha256:string;
  inputSha256:string;definitionSha256:string;lease:Lease;
 };
+type ExternalBootstrap={tool:string;model:string;effort:string|null;executable:string;candidateH:string};
 export type CorrectionBootstrapEvidence={
+ external?:ExternalBootstrap;
  phase:'before_launch'|'initializing'|'before_input';reason:string;
  files:Record<string,string>|null;refusalSha256:string;pid:number|null;
 };
@@ -289,7 +295,7 @@ const correctionMetadataFiles=new Set(['binding.json','capture-status.json','eff
 const correctionMetadataMethods=new Set(['initialize','initialized','account/read','config/read',
  'account/rateLimits/read','model/list','thread/start','thread/read','thread/resume']);
 
-function correctionFile(path:string,limit=16*1024*1024){
+function correctionFile(path:string,limit=implementationFileBytes(path,16*1024*1024)){
  const stat=lstatSync(path);
  if(!stat.isFile()||stat.nlink!==1||stat.size>limit||realpathSync(path)!==path)unknownCorrectionBootstrap();
  return readFileSync(path);
@@ -303,9 +309,59 @@ function correctionFrames(raw:Buffer){
  return raw.length?new TextDecoder('utf8',{fatal:true}).decode(raw).trim().split('\n').map(line=>JSON.parse(line)):[];
 }
 
+// Only setup RPCs can precede the dispatch gate. Neither an empty answer
+// nor a normal process exit can establish that the prompt was never sent.
+function externalSetupOnly(program:ExternalBootstrap,read:(name:string)=>Row,files:Record<string,string>,
+ launch:Row,sent:Row[],received:Row[],phase:CorrectionBootstrapEvidence['phase']){
+ const {tool,model,effort,executable,candidateH}=program,choice={model,effort};
+ const identity=read('executable.json');
+ if(launch.command!==executable||identity.externalSelection?.configuredPath!==executable||
+    canonical(identity.externalSelection)!==canonical(launch.executableSelection))unknownCorrectionBootstrap();
+ if(tool==='claude'){
+   if(identity.executable!==executable||!identity.supportsNativeProject||
+      !claudeSetupOnly(launch.args,choice,implementationOutputSchema(candidateH),sent,received)||
+      phase==='before_input'&&read('native-project.json').workspace!==launch.cwd)unknownCorrectionBootstrap();
+   return;
+ }
+ const profile=read('profile.json'),args=tool==='gemini'?['--acp']:['acp'];
+ if(!['kimi','gemini','opencode'].includes(tool)||profile.tool!==tool||identity.path!==executable||
+    identity.capabilities?.kind!=='acp-native-project-v1'||canonical(launch.args)!==canonical(args)||
+    canonical(profile.args)!==canonical(args)||!sent.length||sent.length>5||
+    sent.some((frame,i)=>frame.id!==i+1||frame.jsonrpc!=='2.0')||
+    received.some(frame=>frame.jsonrpc!=='2.0'||frame.method!==undefined&&
+      (frame.method!=='session/update'||frame.id!==undefined||frame.params?.update?.sessionUpdate!=='config_option_update')))unknownCorrectionBootstrap();
+ const replies=received.filter(frame=>!frame.method);
+ if(replies.length!==sent.length||replies.some((frame,i)=>frame.id!==i+1||
+    Object.hasOwn(frame,'result')===Object.hasOwn(frame,'error')))unknownCorrectionBootstrap();
+ const same=(i:number,method:string,params:Row)=>canonical(sent[i])===canonical({jsonrpc:'2.0',id:i+1,method,params});
+ if(!same(0,'initialize',nativeInitializeParams())||sent.length>1&&!same(1,'session/new',{cwd:launch.cwd,mcpServers:[]})||
+    files['initialize.json']&&canonical(read('initialize.json'))!==canonical(replies[0]?.result))unknownCorrectionBootstrap();
+ if(!files['session.json']){
+   if(phase!=='initializing'||sent.length>2||received.length!==replies.length||files['selection.json']||files['native-project.json'])unknownCorrectionBootstrap();
+   return;
+ }
+ const session=read('session.json'),sessionId=session.sessionId;
+ if(typeof sessionId!=='string'||!sessionId||canonical(session)!==canonical(replies[1]?.result)||
+    received.some(frame=>frame.method&&frame.params?.sessionId!==sessionId))unknownCorrectionBootstrap();
+ const end=sent.length-Number(same(sent.length-1,'session/close',{sessionId}));
+ const option=acpOptions(session.configOptions??[],'model');
+ if(end<2||end>4||end>=3&&!(option?same(2,'session/set_config_option',{sessionId,configId:option.id,value:model}):
+   same(2,'session/set_model',{sessionId,modelId:model})))unknownCorrectionBootstrap();
+ if(end===4){
+   const depth=acpOptions((option?replies[2]?.result?.configOptions:session.configOptions)??[],'thought_level');
+   if(!depth||effort===null||!same(3,'session/set_config_option',{sessionId,configId:depth.id,value:effort}))unknownCorrectionBootstrap();
+ }
+ if(phase==='before_input'){
+   const native=read('native-project.json'),selected=read('selection.json');
+   if(native.workspace!==launch.cwd||native.tool!==tool||end!==(effort===null?3:4)||
+      replies.slice(0,end).some(reply=>reply.error)||canonical(selected.requested)!==canonical(choice)||
+      selected.modelSelectionAcknowledged!==true)unknownCorrectionBootstrap();
+ }
+}
+
 /** Capture the phase observed by the executing controller after its native
  * child has closed. A directory left by an interrupted controller is unknown. */
-export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrapEvidence['phase'],reason:string,inputSha256:string):CorrectionBootstrapEvidence{
+export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrapEvidence['phase'],reason:string,inputSha256:string,external?:ExternalBootstrap):CorrectionBootstrapEvidence{
  const refusal=correctionFile(path+'-bootstrap-failure.json',65536);
  if(canonical(JSON.parse(refusal.toString()))!==canonical({reason,automaticRetry:false,originalFilesPreserved:true}))
    unknownCorrectionBootstrap();
@@ -315,10 +371,15 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
    files!.workspace=hash('');
  }
  const originals=new Map<string,Buffer>();
+ const allowed=external?new Set(['executable.json','launch.json','process.json','exit.json','capture-status.json',
+   'stdin.ndjson','stdout.ndjson','stderr.txt','native-project.json',...(external.tool==='claude'?['auth-route.json']:
+   ['profile.json','initialize.json','session.json','selection.json',...(external.tool==='kimi'?['profile-observed.json']:[])])]):correctionMetadataFiles;
+ let output=0;
  for(const name of names??[]){
    if(name==='workspace')continue;
-   if(!correctionMetadataFiles.has(name))unknownCorrectionBootstrap();
+   if(!allowed.has(name))unknownCorrectionBootstrap();
    const bytes=correctionFile(join(path,name));
+   if((name==='stdout.ndjson'||name==='stderr.txt')&&(output+=bytes.length)>implementationOutputBytes)unknownCorrectionBootstrap();
    originals.set(name,bytes);files![name]=hash(bytes);
  }
  if(phase==='before_launch'){
@@ -331,7 +392,8 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
  };
  const launch=read('launch.json'),process=read('process.json'),exit=read('exit.json'),capture=read('capture-status.json');
  const nativeWorkspace=join(dirname(dirname(dirname(path))),'workspace');
- const correctWorkspace=files?.workspace?launch.cwd===join(path,'workspace'):
+ const correctWorkspace=external?!files?.workspace&&launch.cwd===nativeWorkspace&&ownedProcessGroupEnded(process.pid):
+   files?.workspace?launch.cwd===join(path,'workspace'):
    launch.cwd===nativeWorkspace&&canonical(launch.args)===canonical(['app-server','--listen','stdio://'])&&ownedProcessGroupEnded(process.pid);
  if(!correctWorkspace||launch.status!=='launch_registered'||!Number.isFinite(Date.parse(launch.startedAt))||
     process.status!=='spawn_attempted'||!Number.isSafeInteger(process.pid)||process.pid<=0||processState(process.pid)!=='ended'||
@@ -341,6 +403,10 @@ export function captureCorrectionBootstrap(path:string,phase:CorrectionBootstrap
    if(!originals.has(name)||files![name]!==capture.files?.[name])unknownCorrectionBootstrap();
  }
  const sent=correctionFrames(originals.get('stdin.ndjson')!),received=correctionFrames(originals.get('stdout.ndjson')!);
+ if(external){
+   externalSetupOnly(external,read,files!,launch,sent,received,phase);
+   return {phase,reason,files,refusalSha256:hash(refusal),pid:process.pid,external};
+ }
  const attachments=sent.filter(frame=>frame.method==='thread/resume'),history=sent.filter(frame=>frame.method==='thread/read');
  if(!sent.length||sent.some(frame=>!correctionMetadataMethods.has(frame.method))||
     ((attachments.length||history.length)&&!!files?.workspace)||attachments.length>1||history.length>2||
@@ -381,7 +447,7 @@ export function checkCorrectionBootstraps(operation:string,attempts:CorrectionBo
      const path=binding.nativeDirectory;
      if(binding.operation!==operation||!validValidationCorrectionDirectory(operation,path))unknownCorrectionBootstrap();
      if(path===active&&!evidence){expected.push(basename(path));continue;}
-     if(!evidence||canonical(captureCorrectionBootstrap(path,evidence.phase,evidence.reason,binding.inputSha256))!==canonical(evidence))
+     if(!evidence||canonical(captureCorrectionBootstrap(path,evidence.phase,evidence.reason,binding.inputSha256,evidence.external))!==canonical(evidence))
        unknownCorrectionBootstrap();
      expected.push(basename(path)+'-bootstrap-failure.json');
      if(evidence.files!==null)expected.push(basename(path));

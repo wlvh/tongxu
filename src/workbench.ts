@@ -789,7 +789,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             });
             return {state:status?.state??'awaiting_shared_review',planning:status??null,...history,...(canContinue?{canContinue}:{})};
           }
-          const value={state:'reviewed',decision:{requirement:decision.requirement,acceptance:decision.acceptance,sha256:decision.inputSha256,reviewRun:decision.reviewRun},
+          const historicalDeliveries=work.sharedHistory(scope,group.id);
+          const value={state:'reviewed',...(historicalDeliveries.length?{historicalDeliveries}:{}),decision:{requirement:decision.requirement,acceptance:decision.acceptance,sha256:decision.inputSha256,reviewRun:decision.reviewRun},
             ...(historical?{planning:planning.status}:{}),...history};
           if(!registered&&(receipts.length!==group.members.length||receipts.some(row=>!row.original.successful||row.original.sharedDecisionSha256!==
              (planning.environmentReview?.members.find(member=>member.id===row.id)?.retained?.decisionSha256??decision.inputSha256))))
@@ -799,9 +800,11 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
             const validation=registered?.validation??await work.sharedSupplementCombination(scope,decision,members);
             const delivery=registered?await sharedDeliveryView(scope,registered):null;
             const interruptedPreparation=validation?.state==='pending_or_unknown'?await work.sharedPreparationFingerprint(scope,decision,members):undefined;
+            const canVerify=!validation||['not_started','receipt_pending','clean'].includes(validation.state)||validation.state==='tested'&&!delivery;
+            if(canVerify&&historicalDeliveries.length)await work.checkSharedVerificationSource(scope,decision,members);
             return {...value,members:group.members.map((member,index)=>({...member,H:members[index]!.H})),validation,delivery,
               ...(interruptedPreparation?{interruptedPreparation}:{}),
-              canVerify:!validation||['not_started','receipt_pending','clean'].includes(validation.state)||validation.state==='tested'&&!delivery};
+              canVerify};
           }catch(error){return {...value,reason:(error as Error).message};}
         },
         async verify(scope,group,results,check,reprepare){
@@ -920,6 +923,14 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(!p.projectWork){if(req.method==='GET'&&url.pathname==='/api/project-work'){json(res,200,{available:false,works:[]});return;}throw new Error('project_work_not_configured');}
         const work=await openProjectWork(),detail=/^\/api\/project-work\/([0-9a-f-]{36})$/.exec(url.pathname);
         if(req.method==='GET'){
+          const history=/^\/api\/project-work\/([0-9a-f-]{36})\/shared-history\/([0-9a-f-]{36})\/([0-9a-f]{40})$/.exec(url.pathname);
+          if(history){
+            const [,id,receipt,H]=history;
+            if(!work.sharedHistory(selection,receipt!,id).some(ref=>ref.H===H))throw new Error('project_shared_supplement_binding_changed');
+            const original=await work.sharedDelivery(selection,receipt!,H,id,true);
+            if(!original||original.applicability()==='current')throw new Error('project_shared_supplement_binding_changed');
+            json(res,200,await sharedDeliveryView(selection,original));return;
+          }
           if(url.pathname==='/api/project-work')json(res,200,{...await work.state(selection),ownerPending:workOwner.pendingFor(selection)});
           else if(detail){
             const result=await work.detail(selection,detail[1]!),delivery=result.draft.delivery;
@@ -948,7 +959,8 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               if(receipt.cancelled)return receipt;
               try{
                 const delivery=await sharedDeliveryView(selection,await work.sharedDelivery(selection,receipt.requestId,undefined,result.draft.id,true));
-                return delivery?{...receipt,delivery}:receipt;
+                const history=work.sharedHistory(selection,receipt.requestId,result.draft.id);
+                return {...receipt,...(delivery?{delivery}:{}),...(history.length?{history}:{})};
               }catch(error){return {...receipt,evidenceUnavailable:true,reason:(error as Error).message};}
             })),()=>github!.assertSelection(selection));
             const workBinding={projectWorkId:result.draft.id,workflowRevision:result.draft.preparation?.workflowPrompt?.revision};
@@ -1025,7 +1037,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(!selection)throw new Error('implementation_requires_project');
         if(!p.issueImplementation&&!p.projectWork){if(req.method==='GET'&&url.pathname==='/api/implementation'){json(res,200,{available:false,options:[],entries:[]});return;}throw new Error('implementation_not_configured');}
         const controls=await openImplementation(selection);
-        if(req.method==='GET'&&url.pathname==='/api/implementation'){json(res,200,{available:true,options:controls.options(),entries:await controls.state()});return;}
+        if(req.method==='GET'&&url.pathname==='/api/implementation'){json(res,200,{available:true,options:controls.options(),entries:await controls.state(undefined,'standalone')});return;}
         const report=/^\/api\/implementation-report\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})(?:\/logs\/([A-Za-z0-9_-]{1,64})\/(stdout|stderr))?$/.exec(url.pathname);
         if(req.method==='GET'&&report){
           const [,entry,request,tool,stream]=report;
@@ -1033,7 +1045,7 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
           else json(res,200,await controls.report(entry!,request!));
           return;
         }
-        const action=/^\/api\/implementation\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(prepare|start|cancel|stop|continue-first-input)$/.exec(url.pathname);
+        const action=/^\/api\/implementation\/([A-Za-z0-9][A-Za-z0-9_.:-]{0,127})\/(prepare|start|cancel|stop|continue-first-input|native-command)$/.exec(url.pathname);
         if(req.method!=='POST'||!action){json(res,405,{error:'implementation_route_not_allowed'});return;}
         if(req.headers.origin!=='http://'+host||req.headers['content-type']!=='application/json'){json(res,403,{error:'same_origin_json_required'});return;}
         const chunks:Buffer[]=[];let size=0;for await(const chunk of req){size+=chunk.length;if(size>4096){json(res,413,{error:'implementation_request_limit'});return;}chunks.push(Buffer.from(chunk));}
@@ -1042,6 +1054,9 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
         if(action[2]==='prepare'){
           const result=await withAI(()=>controls.prepare(action[1]!,body));
           json(res,200,{...result,repositoryObservation:observe()});return;
+        }
+        if(action[2]==='native-command'){
+          json(res,200,await controls.answerStandaloneNativeCommand(action[1]!,body));return;
         }
         if(!exactKeys(body,['requestId']))throw new Error('implementation_request_invalid');
         if(action[2]==='start'){

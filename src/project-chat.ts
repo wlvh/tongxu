@@ -261,7 +261,6 @@ export class ProjectChat{
       this.ensureConversation(scope,b.conversationId,b.question);
       const history=this.rows(b.conversationId);
       if((history.at(-1)?.id??null)!==b.parent)throw new Error('project_chat_parent_changed');
-      if(!queued)this.modelHistory(history);
       const status=queued?'queued':'registered';
       this.db.prepare('INSERT INTO messages(id,conversation,parent,question,phase,created_at,pid,owner) VALUES (?,?,?,?,?,?,?,?)').run(b.requestId,b.conversationId,b.parent,b.question,status,now(),queued?null:process.pid,queued?null:this.owner);
       if(b.workTarget)this.db.prepare('INSERT INTO task_work_requests(id,target) VALUES(?,?)').run(b.requestId,canonical(b.workTarget));

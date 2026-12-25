@@ -127,6 +127,12 @@ export async function readImplementationResult(state:Row,inspectTestImage?:(imag
    }
   }
   if(hash(canonical(original))!==inputManifestSha256||capture.binding.inputManifestSha256!==inputManifestSha256||capture.binding.role!=='implementer'||capture.binding.sessionId!==state.result.sessionId||manifest.planSha256!==state.plan.sha256||canonical(manifest.request)!==canonical(state.plan.request)||capture.turns.length!==1||canonical(JSON.parse(capture.turns[0]!.final!.text))!==canonical(state.result.report))throw new Error('implementation_original_capture_changed');
+  if(state.result.baselineFailure){
+   const baseline=await readLatestProjectToolValidation(root,native,plan,undefined,undefined,use);
+   if(state.result.status!=='owner_decision_required'||state.result.H1!==null||baseline.result.passed||
+      baseline.callId!==state.result.baselineFailure.callId||canonical(baseline.result)!==canonical(state.result.baselineFailure.tests))
+     throw new Error('implementation_validation_capture_changed');
+  }
   if(recovery){
    const post=join(root,'supplement-recovery','post-repair');
    const prior=state.supplementRecovery.proof.record.testToolResults?.at(-1);

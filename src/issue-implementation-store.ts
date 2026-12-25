@@ -19,7 +19,7 @@ import type {SupplementRecoveryReference} from './implementation-ai.js';
 import type {ImplementationOwnerTarget} from './implementation-owner-feedback.js';
 type Row=Record<string,any>;
 // Older readers rejected all test effects before inspecting their evidence.
-function blocksHostFailureCheck(e:Row,native=false){return e.data?.permanent&&(native?e.kind==='issue_implementation_native_timeout_check_rejected':e.kind==='issue_implementation_rejected_edit_check_rejected'||e.kind==='issue_implementation_readonly_check_rejected'&&e.data.reason!=='implementation_readonly_project_test_effect_unreconciled');}
+function blocksHostFailureCheck(e:Row,native=false){return e.data?.permanent&&(native?e.kind==='issue_implementation_native_timeout_check_rejected'&&e.data.reason!=='executor_rpc_timeout':e.kind==='issue_implementation_rejected_edit_check_rejected'||e.kind==='issue_implementation_readonly_check_rejected'&&e.data.reason!=='implementation_readonly_project_test_effect_unreconciled');}
 type ValidationCorrectionReference={failureSha256:string;inputSha256:string;definition:Row;nativeDirectory:string};
 
 // Older shadow evaluators must not finish an active implementation or release
@@ -202,6 +202,7 @@ export class IssueImplementations {
     const f=this.fixed(source,id);if(f.terminal||!f.events.some(e=>e.kind==='issue_implementation_'+kind+'_check_started'&&e.data.checkId===checkId))throw new Error('implementation_readonly_check_not_registered');
     if(f.events.some(e=>e.kind==='issue_implementation_'+kind+'_check_rejected'&&e.data.checkId===checkId))return;
     const temporary=['repair_index_changed_during_observation','implementation_readonly_observation_changed','implementation_readonly_controller_active_or_unknown','implementation_readonly_child_active_or_unknown','implementation_validation_writer_active_or_unknown','git_write_active_or_unknown'];
+    if(kind==='native_timeout')temporary.push('executor_rpc_timeout');
     this.event(kind+'_check_rejected',this.key(source,id),{checkId,reason,permanent:!temporary.includes(reason),observation});
   });}
   recordEndedHostFailure(source:string,id:string,proof:EndedHostFailureProof){return this.transaction(()=>{
@@ -278,7 +279,13 @@ export class IssueImplementations {
       const attempts=this.correctionBootstraps(source,id),attempt=attempts.at(-1);
       if(!attempt||attempt.evidence||canonical(attempt.binding)!==canonical(binding))
         throw new Error('implementation_validation_bootstrap_unknown');
-      if(canonical(captureCorrectionBootstrap(binding.nativeDirectory,evidence.phase,evidence.reason,binding.inputSha256))!==canonical(evidence))
+      if(evidence.external){
+        const request=this.fixed(source,id).selected?.plan.request,choice=request?.implementationAI?.roles.implementer;
+        if(!choice||request.nativeExecution!=='inherit'||canonical(evidence.external)!==canonical({tool:choice.tool,
+          executable:choice.executable,model:choice.model,effort:choice.effort,candidateH:request.workspaceRequest.candidate.H}))
+          throw new Error('implementation_validation_bootstrap_unknown');
+      }
+      if(canonical(captureCorrectionBootstrap(binding.nativeDirectory,evidence.phase,evidence.reason,binding.inputSha256,evidence.external))!==canonical(evidence))
         throw new Error('implementation_validation_bootstrap_unknown');
       this.event('correction_bootstrap_ended',this.key(source,id),{binding,evidence});
     });
@@ -403,6 +410,12 @@ export class IssueImplementations {
     const workflow=prompt?{revision:prompt.revision,executionContract:prompt.executionContract,promptSha256:prompt.sha256}:null;
     const reason=f.events.findLast(e=>e.kind==='issue_implementation_problem')?.data.reason??null;
     const nativeTimeout=!!f.request.nativeExecution&&reason==='executor_wait_timeout';
-    return {source,id,workflow,lastRecordedAt:f.events.at(-1)?.observed_at??null,task:f.request.task,logicalOwner:f.request.continuation?.logicalOwner??f.request.task,supplement:!!f.request.continuation,issue:f.request.issue.number,H0:f.request.workspaceRequest.candidate.H,phase:f.terminal?'returned':f.events.some(e=>e.kind==='issue_implementation_validation_failed')&&!f.events.some(e=>e.kind==='issue_implementation_validation_correction')?'validation_failed':f.dispatched?'active_or_unknown':f.selected?'prepared':'registered',stopped:f.events.some(e=>e.kind==='issue_implementation_stopped'),reason,supplementRecovery:f.events.find(e=>e.kind==='issue_implementation_supplement_recovery_prepared')?.data??null,readonlyFailureBlocked:f.events.findLast(e=>blocksHostFailureCheck(e,nativeTimeout))?.data.reason??null,operation:f.selected?.operation??null,requestSha256:f.registered.requestSha256,plan:f.selected?.plan??null,definitionConsent:f.events.find(e=>e.kind==='issue_implementation_definition_consent')?.data??null,nativeTimeoutFailure:f.events.findLast(e=>e.kind==='issue_implementation_native_timeout_failure_recorded')?.data??null,rejectedEditFailure:f.events.findLast(e=>e.kind==='issue_implementation_rejected_edit_failure_recorded')?.data??null,readonlyFailure:f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data??null,validationFailure:f.events.find(e=>e.kind==='issue_implementation_validation_failed')?.data??null,validationCorrection:f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data??null,firstInputContinuation:f.events.find(e=>e.kind==='issue_implementation_first_input')?.data??null,firstInputRetired:f.events.find(e=>e.kind==='issue_implementation_first_input_dispatch')?.data.retired??null,result:f.terminal?JSON.parse(this.bytes(f.terminal.resultSha256).toString()):null};}
+    // A later preflight problem describes that check. The dispatch and the
+    // original timeout remain independently verifiable until recovery starts.
+    const dispatched=f.events.findLastIndex(e=>e.kind==='issue_implementation_dispatched');
+    const supplementTimedOut=!!f.request.continuation&&dispatched>=0&&
+      f.events.slice(dispatched+1).some(e=>e.kind==='issue_implementation_problem'&&e.data.reason==='executor_wait_timeout')&&
+      !f.events.some(e=>e.kind==='issue_implementation_supplement_recovery_dispatched');
+    return {source,id,workflow,lastRecordedAt:f.events.at(-1)?.observed_at??null,task:f.request.task,logicalOwner:f.request.continuation?.logicalOwner??f.request.task,supplement:!!f.request.continuation,issue:f.request.issue.number,H0:f.request.workspaceRequest.candidate.H,phase:f.terminal?'returned':f.events.some(e=>e.kind==='issue_implementation_validation_failed')&&!f.events.some(e=>e.kind==='issue_implementation_validation_correction')?'validation_failed':f.dispatched?'active_or_unknown':f.selected?'prepared':'registered',stopped:f.events.some(e=>e.kind==='issue_implementation_stopped'),reason,supplementTimedOut,supplementRecovery:f.events.find(e=>e.kind==='issue_implementation_supplement_recovery_prepared')?.data??null,readonlyFailureBlocked:f.events.findLast(e=>blocksHostFailureCheck(e,nativeTimeout))?.data.reason??null,operation:f.selected?.operation??null,requestSha256:f.registered.requestSha256,plan:f.selected?.plan??null,definitionConsent:f.events.find(e=>e.kind==='issue_implementation_definition_consent')?.data??null,nativeTimeoutFailure:f.events.findLast(e=>e.kind==='issue_implementation_native_timeout_failure_recorded')?.data??null,rejectedEditFailure:f.events.findLast(e=>e.kind==='issue_implementation_rejected_edit_failure_recorded')?.data??null,readonlyFailure:f.events.filter(e=>e.kind==='issue_implementation_readonly_failure_recorded').at(-1)?.data??null,validationFailure:f.events.find(e=>e.kind==='issue_implementation_validation_failed')?.data??null,validationCorrection:f.events.find(e=>e.kind==='issue_implementation_validation_correction')?.data??null,firstInputContinuation:f.events.find(e=>e.kind==='issue_implementation_first_input')?.data??null,firstInputRetired:f.events.find(e=>e.kind==='issue_implementation_first_input_dispatch')?.data.retired??null,result:f.terminal?JSON.parse(this.bytes(f.terminal.resultSha256).toString()):null};}
   requests(source:string){return (this.db.prepare("SELECT data FROM events WHERE kind='issue_implementation_registered' ORDER BY id").all() as Row[]).map(e=>JSON.parse(e.data).value).filter(e=>e.source===source).map(e=>this.state(source,e.id));}
 }

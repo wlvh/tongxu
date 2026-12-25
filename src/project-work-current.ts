@@ -1,3 +1,4 @@
+import {implementationFileBytes} from './implementation-capture.js';
 import {mkdir,readdir,writeFile} from 'node:fs/promises';
 import {readFileSync,readdirSync,lstatSync,realpathSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
@@ -23,7 +24,7 @@ import {modelChoice} from './ai-execution.js';
 import {confirmedNativeClaudeSubscription,nativeClaudeProjectIdentity} from './live-claude-project.js';
 export type CurrentCheckRef={path:string;sha256:string};
 type Row=Record<string,any>;
-const read=(path:string)=>{const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>32*1024*1024||realpathSync(path)!==path)throw new Error('project_work_current_check_changed');return readFileSync(path);};
+const read=(path:string)=>{const s=lstatSync(path);if(!s.isFile()||s.isSymbolicLink()||s.nlink!==1||s.size>implementationFileBytes(path,32*1024*1024)||realpathSync(path)!==path)throw new Error('project_work_current_check_changed');return readFileSync(path);};
 const frames=(path:string)=>read(path).toString().trim().split('\n').filter(Boolean).map(x=>JSON.parse(x));
 function predecessor(value:Row,live:boolean){
  const p=value.binding.predecessor;if(!p)return;const q=new DatabaseSync(join(p.store,'queue.sqlite'),{readOnly:true});
@@ -192,7 +193,7 @@ export async function captureWorkBilling(config:RepairConfig,directory:string,ch
 /** Seal current observations, keeping every historical source untouched. */
 export async function sealWorkCurrent(path:string,binding:Row,observedAt:string,duration:number,directories:string[],extraFiles:string[]=[]){
  const files:Record<string,string>={};let bytes=0;
- const seal=async(path:string)=>{if(files[path])return;const b=await regular(path,32*1024*1024);if((bytes+=b.length)>256*1024*1024||Object.keys(files).length>=4096)throw new Error('project_work_current_check_limit');files[path]=hash(b);};
+ const seal=async(path:string)=>{if(files[path])return;const b=await regular(path,implementationFileBytes(path,32*1024*1024));if((bytes+=b.length)>256*1024*1024||Object.keys(files).length>=4096)throw new Error('project_work_current_check_limit');files[path]=hash(b);};
  const walk=async(directory:string)=>{for(const e of await readdir(directory,{withFileTypes:true})){const p=join(directory,e.name);if(e.isSymbolicLink())throw new Error('project_work_current_check_changed');if(e.isDirectory())await walk(p);else await seal(p);}};
  for(const directory of directories)await walk(directory);
  for(const path of extraFiles)await seal(path);

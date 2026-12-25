@@ -20,7 +20,7 @@ import {checkCapture} from './live-process.js';
 import {parseCodexResult} from './codex-results.js';
 import {currentAIChoice,currentAIPreferences} from './ai-settings.js';
 import {modelChoice} from './ai-execution.js';
-import {projectNodeTestScript} from './project-node-tests.js';
+import {legacyNodeSuite,projectNodeTestScript} from './project-node-tests.js';
 import {projectTestPlan} from './project-repair.js';
 const exec=promisify(execFile);
 export type FixedRepository={path:string;H:string;repository:string};
@@ -157,11 +157,12 @@ export async function requirePlainNodeValidation(source:FixedRepository){
 }
 
 export async function projectNodeValidation(source:FixedRepository,issue:ReviewedWorkIssue,goal:string,
-  verification:DockerConfig,issueReviewSha256:string){
+  verification:DockerConfig,issueReviewSha256:string,legacy=false){
+  const script=legacy?legacyNodeSuite.script:projectNodeTestScript;
   const {proposal}=await projectValidationProposal(source,issue,goal,
-    {description:'Run the Node test suite discovered in the actual project checkout; use or extend its behavioral test cases for the approved Issue.',script:projectNodeTestScript},
+    {description:'Run the Node test suite discovered in the actual project checkout; use or extend its behavioral test cases for the approved Issue.',script},
     'The host registers the Node test runner. The engineering owner can investigate the checkout and add or extend the needed behavior tests before validating the candidate.');
-  const reference:RegisteredWorkValidation={kind:'project_node_tests',testPlanSha256:hash(canonical(workAcceptancePlan(verification,projectNodeTestScript))),issueReviewSha256};
+  const reference:RegisteredWorkValidation={kind:'project_node_tests',testPlanSha256:hash(canonical(workAcceptancePlan(verification,script))),issueReviewSha256};
   return {proposal,reference};
 }
 
@@ -363,8 +364,9 @@ export async function readWorkProposal(directory:string,source:FixedRepository,s
     }else if(hash(canonical(workAcceptancePlan(config,proposal.validation.script)))!==registeredValidation.testPlanSha256){
       throw new Error('project_work_registered_validation_changed');
     }else if(['reviewed_issue_test','project_node_tests'].includes(registeredValidation.kind)){
-      const build=registeredValidation.kind==='reviewed_issue_test'?reviewedIssueTest:projectNodeValidation;
-      const fresh=await build(source,issue,proposal.goal,config,registeredValidation.issueReviewSha256);
+      const fresh=registeredValidation.kind==='reviewed_issue_test'
+        ?await reviewedIssueTest(source,issue,proposal.goal,config,registeredValidation.issueReviewSha256)
+        :await projectNodeValidation(source,issue,proposal.goal,config,registeredValidation.issueReviewSha256,proposal.validation.script===legacyNodeSuite.script);
       if(!fresh||canonical(fresh.reference)!==canonical(registeredValidation)||canonical(fresh.proposal)!==canonical(proposal))
         throw new Error('project_work_registered_validation_changed');
     }else if(!exactKeys(registeredValidation,['source','requestId','catalogSha256','preparationSha256','testPlanSha256','issueReviewSha256'])||

@@ -245,6 +245,29 @@ test('a historical combination review offers an explicit fresh review for the sa
   respond(p,1,{error:'project_work_integration_preview_changed'},503);await continueReview;
 });
 
+test('a pending combination does not swallow stopping another work in this project',async()=>{
+ const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40);
+ const b={...summary,id:'33333333-3333-4333-8333-333333333333',issue:{number:202,title:'B'},issueReviewActive:true,ownsIssueReview:true};
+ const draft={...detail.draft,stage:'delivered',projectDevelopment:true,catalog:{path:'fixture'},delivery:{status:'received',H}};
+ const combined={...detail,draft,resultStatus:{current:true},integrationSource:{H0:'c'.repeat(40),H,B,target:'main'},
+   integrationPreview:{state:'clean',tree:'fixture-tree'},integrationValidation:null};
+ const works=[draft,b];
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({works,selected:summary.id,detail:combined})+");view='project-work';renderProjectWork();");
+ const view=p.nodes.get('content'),wait=find(view,'生成组合提交并运行登记测试').onclick();
+ assert.match(p.fetchCalls[0]!.path,/integration-verify$/);
+ find(view,'打开 #202 B').onclick();respond(p,1,{works});await flush();
+ const active={...detail,draft:{...detail.draft,...b},ownsIssueReview:true};
+ respond(p,2,active);await flush();
+ assert.equal(p.run('projectWorkDetailRunning(projectWorkData())'),true);
+ const stop=find(view,'停止这项工作的后续动作');
+ const action=stop.onclick();stop.onclick();
+ assert.equal(p.fetchCalls.length,4);assert.equal(p.fetchCalls[3]!.path,'/api/project-work/'+b.id+'/stop');
+ respond(p,3,{stopRequested:true});await flush();
+ respond(p,4,{works});await flush();respond(p,5,{...active,draft:{...active.draft,stopRequested:true}});await action;
+ assert.match(bodyText(view),/已请求停止/);
+ respond(p,0,{error:'project_work_stopped'},503);await wait;
+ assert.equal(p.fetchCalls.filter(call=>call.options.method==='POST').length,2);
+});
 test('a clean combination uses the project mode from detail and sends the exact work head and target',async()=>{
   const p=await workPage(),H='a'.repeat(40),B='b'.repeat(40);
   const draft={...detail.draft,stage:'delivered',projectDevelopment:true,catalog:{path:'fixture'},delivery:{status:'received',H}};
@@ -605,6 +628,9 @@ test('existing project authorization shows the verified V4 file-only action and 
   p.fetchCalls[0]!.resolve({ok:false,status:503,json:async()=>({error:'project_work_stopped'})});await action;
   p.run('projectWorkData().detail.preparationModes={files:false,project:true};projectWorkData().detail.draft.preparation.preparationVersion=5;renderProjectWork();');
   assert.equal(find(content,'仅确认这项工作的文件范围'),undefined);
+  assert.match(texts(content),/计费渠道待核/);
+  p.run("projectWorkData().detail.billing={route:'api',serviceOrigin:'https://api.example.test',needsConfirmation:false};renderProjectWork();");
+  assert.match(texts(content),/按量计费 API.*api.example.test.*可复用/);assert.doesNotMatch(texts(content),/和订阅/);
   const project=find(content,'使用项目授权开始这项工作');assert.ok(project);
   const next=project.onclick();
   assert.deepEqual(JSON.parse(p.fetchCalls[1]!.options.body),{version:1,proposalSha256:'a'.repeat(64),projectDevelopment:true});
@@ -777,4 +803,49 @@ test('a refusal from the acceptance planner is visible without creating a replac
  const content=p.nodes.get('content');
  assert.match(bodyText(content),/Original planner refusal/);assert.match(bodyText(content),/验收计划拟定者/);
  assert.equal(find(content,'在 GitHub 打开待提交的 Issue'),undefined);assert.equal(p.fetchCalls.length,0);
+});
+
+test('cold read of an uncertain Issue draft checks the original and only dispatches an edited goal',async()=>{
+ const p=await workPage(),issueProposal={requestId:summary.id,state:'pending_or_unknown',goal:'original'};
+ p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({works:[],issueProposal})+");view='project-work';renderProjectWork();render=()=>{};");
+ const content=p.nodes.get('content'),goal=p.nodes.get('work-issue-proposal-goal')!;
+ goal.value='changed';goal.oninput();goal.value='original';goal.oninput();
+ const check=find(content,'核对原草案请求').onclick();
+ assert.equal(p.run('projectWorkData().issueProposalId'),issueProposal.requestId);
+ assert.equal(p.fetchCalls[0]!.path,'/api/project-work');assert.notEqual(p.fetchCalls[0]!.options.method,'POST');
+ respond(p,0,{works:[],issueProposal});await check;
+ p.run('renderProjectWork()');
+ const fresh=p.nodes.get('work-issue-proposal-goal')!;fresh.value='new request';fresh.oninput();
+ const submit=find(content,'为新目标拟定 Issue 和验收计划').onclick();
+ const posted=JSON.parse(p.fetchCalls[1]!.options.body);
+ assert.equal(posted.goal,'new request');assert.ok(posted.requestId);assert.notEqual(posted.requestId,issueProposal.requestId);
+ respond(p,1,{error:'github_connection_unavailable'},503);await submit;
+});
+test('Issue revision refusal and shared explanation approval location remain visible on the member page',async()=>{
+ const p=await workPage(),H='a'.repeat(40);
+ const delivery={H,B:'b'.repeat(40),T:'c'.repeat(40),target:'main',criteria:{testPlanSha256:hash('plan')},
+   workId:'33333333-3333-4333-8333-333333333333',explanation:{state:'running'}};
+ const value={...detail,canReviseIssue:true,issueReview:{state:'returned',approved:false},issueRevision:{
+   state:'refused',reason:'native_model_cyber_policy_refused',refusal:{company:'OpenAI',model:'fixture',message:'original revision refusal'}},
+   sharedRequests:[{requestId:'shared-receipt',conversationId:summary.conversationId,delivery}]};
+ p.run('Object.assign(projectWorkData(),'+JSON.stringify({works:[summary],selected:summary.id,detail:value})+");view='project-work';renderProjectWork();");
+ const content=p.nodes.get('content');assert.match(bodyText(content),/original revision refusal/);
+ find(content,'前往负责的工作查看解读命令许可').onclick();
+ assert.equal(p.run('projectWorkData().selected'),delivery.workId);
+ assert.equal(p.fetchCalls.filter(c=>c.options.method==='POST').length,0);
+});
+test('standalone native commands are answered on their own catalog and request, never after a selection change',async()=>{
+ const p=await workPage(),sha256=hash('command'),id='example-request',entry='catalog';
+ p.run(await readFile(new URL('../../../web/workbench/implementation.js',import.meta.url),'utf8'));
+ const nativeCommand={sha256,allowOnce:true,provider:'Codex',cwd:'/fixture/workspace',command:'git status --short'};
+ const data={loaded:true,available:true,options:[{id:entry,issues:[],projectFiles:true}],entries:[{id:entry,requests:[
+   {id,phase:'active_or_unknown',issue:1,controllerActive:true,nativeCommand}]}]};
+ const panel=p.run('Object.assign(implementationData(),'+JSON.stringify(data)+');render=()=>{};implementationPanel()');
+ assert.match(bodyText(panel),/git status --short/);assert.match(bodyText(panel),/fixture.workspac/);
+ const approve=find(panel,'允许此命令一次'),deny=find(panel,'拒绝此命令');
+ const action=deny.onclick();assert.equal(p.fetchCalls[0]!.path,'/api/implementation/catalog/native-command');
+ assert.deepEqual(JSON.parse(p.fetchCalls[0]!.options.body),{requestId:id,sha256,decision:'decline'});
+ respond(p,0,{});await flush();respond(p,1,data);await action;
+ p.run('gh.epoch++');approve.onclick();assert.equal(p.fetchCalls.length,2);
 });

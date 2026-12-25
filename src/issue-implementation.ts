@@ -222,7 +222,7 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
       session=codex;
     }
     if(native)connectNativeCommands(session,external,operation,checkWriteHandoff);
-    if(retainedTree)await gate.seedRetainedNativeChanges(retainedTree);
+    if(retainedTree)await gate.seedRetainedNativeChanges(retainedTree,retained!.workspace);
     await gate.handoff(session.sessionId,retained?'resumed_implementer_session':'new_implementer_context');
     // This report belongs to its original H0. A test tool may also identify a
     // temporary tested commit; only the host can form the final H1 afterwards.
@@ -264,10 +264,12 @@ export async function runIssueImplementation(planPath:string,expectedPlanSha256:
       const test=amendment&&status==='no_change'&&native&&!validation
         ?await testProject(plan.workspace,join(operation,'attempt-1','post-repair-1'),plan.project,testGate)
         :validation?.result;
-      if(native&&test&&(!test.passed||!test.executionHealthy))throw new Error('implementation_registered_tests_failed');
+      if(native&&test&&(!test.executionHealthy||!test.passed&&status!=='owner_decision_required'))throw new Error('implementation_registered_tests_failed');
       const covered=status==='no_change'&&amendment&&test?.passed&&
         test.tools.some((tool:Row)=>tool.id==='supplement-'+amendment.inputSha256.slice(0,20)&&tool.exitCode===0);
-      const evidence=covered?{coveringCandidate:plan.candidate.H,...(validation?{projectValidationCallId:validation.callId}:{}),
+      const evidence=native&&status==='owner_decision_required'&&validation&&!validation.result.passed
+        ?{baselineFailure:{callId:validation.callId,tests:validation.result}}
+        :covered?{coveringCandidate:plan.candidate.H,...(validation?{projectValidationCallId:validation.callId}:{}),
         tests:test,treeSha256:treeHash(current),testCandidateBinding:await bindProjectTestToCandidate(plan.workspace,plan.candidate,test)}:{};
       const result={status,requestId:request.id,task:request.task,H0:plan.project.sourceCandidate.H,H1:null,report,sessionId,completeCapture:true,newNativeContext:!retained,...(retained?{nativeSessionResumed:true}:{}),...runtime,...evidence,...(firstSend?{firstInputContinuation:firstSend.reference}:{})};
       save(join(operation,'result.json'),result);gate.phase='closed';await releaseWorkspace(plan.workspace,lease,result.status);return result;
@@ -354,6 +356,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
  const native=request.nativeExecution;
  if(!validValidationCorrectionDirectory(operation,reference.nativeDirectory))throw new Error('implementation_validation_binding_changed');
  let session:BoundedCodexSession|Awaited<ReturnType<typeof openExternalImplementation>>|undefined,sessionId:string,dispatched=false,dispatchRegistered=false,launchAttempted=false,turnEntered=false;
+ let program:CorrectionBootstrapEvidence['external'];
  try{
   const grant=JSON.parse((await regular(plan.grant)).toString()) as Grant;
   const projectFiles=plan.project?.projectFiles===true,projectFileToolsVersion=projectFiles?implementationProjectFileToolsVersion(request,proof.manifest):undefined;
@@ -388,6 +391,7 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
   if(choice&&choice.tool!=='codex'){
     if(native!=='inherit')throw new Error('ai_provider_native_restriction_unsupported');
     launchAttempted=true;
+    program={tool:choice.tool,executable:choice.executable,model:choice.model,effort:choice.effort,candidateH:plan.candidate.H};
     session=await openExternalImplementation({commandApproval:!!external.nativeCommandSession,choice,workspace:plan.workspace,directory:reference.nativeDirectory,
       system:proof.manifest.prompt.system,rolePolicySource:implementationPolicySource(request),operation,inputManifestSha256:proof.manifest.inputManifestSha256,
       candidateH:plan.candidate.H,
@@ -451,9 +455,10 @@ export async function runValidationCorrection(proof:ValidationFailureProof,reque
     await session?.close();session=undefined;
     if(!dispatchRegistered)
       external.correctionBootstrapEnded(captureCorrectionBootstrap(reference.nativeDirectory,
-        turnEntered?'before_input':launchAttempted?'initializing':'before_launch',reason,reference.inputSha256));
-  }catch{
-    // Preserve the original error. An unsealed attempt stays unknown.
+        turnEntered?'before_input':launchAttempted?'initializing':'before_launch',reason,reference.inputSha256,program));
+  }catch(proofError){
+    if(!dispatchRegistered)throw new Error('implementation_validation_bootstrap_unknown',{cause:proofError});
+    // The original dispatch was registered. Never classify it as unsent.
   }
   throw error;
  }finally{await session?.close();}

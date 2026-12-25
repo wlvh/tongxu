@@ -23,7 +23,7 @@ import {assertWorkEnvironmentEnded} from './project-work-environment.js';
 import {ProjectWorkStore,workProjectKey,type ProjectWorkDraft,type ProjectDevelopment,type PendingIssueRevision,type ProjectIssue as Issue} from './project-work-store.js';
 import {prepareRegisteredWork,prepareWorkProposal,readWorkProposal,checkWorkMaterial,fixedGit,readWorkPreparationDiagnostic,
   hasRegisteredIssueTest,installedProjectValidation,projectNodeValidation,registeredPlanFile,requirePlainNodeValidation,reviewedIssueTest,workAcceptancePlan,type FixedRepository} from './project-work-preparation.js';
-import {projectNodeTestScript} from './project-node-tests.js';
+import {legacyNodeSuite,projectNodeTestScript} from './project-node-tests.js';
 import {applyWorkOwnerProposal,receiveWorkResult,verifyRepositoryPath,ensureWorkCommit,workAuthorityProfile,writeFixed,publishWorkIssueRevision,issueRevisionIntentKind,assertIssueRevisionUnsent} from './project-work-runtime.js';
 import {exactKeys,isAuthorityDigest,type AuthorityProfile,type ScopeBody} from './authority-contract.js';
 import {canonical} from './comparison.js';
@@ -111,13 +111,14 @@ export class ProjectWork{
     try{return await read;}finally{this.supplementReads.delete(key);}
   }
   supplementReviewState(input:SupplementReviewInput,selected?:SupplementVerification,recheck?:SupplementEnvironmentReview){
-    return this.issueReviews.has(supplementPlanningDirectory(this.config.root,input))
-      ?Promise.resolve({state:'running'}):supplementPlanningStatus(this.config.root,input,this.config.verification,selected,recheck);
+    const job=this.issueReviews.get(supplementPlanningDirectory(this.config.root,input));
+    return job?Promise.resolve({state:'running',workId:job.ownerWork}):supplementPlanningStatus(this.config.root,input,this.config.verification,selected,recheck);
   }
   async sharedSupplementPlanning(group:SupplementGroup,executionKind?:string,recorded=false){
     const requestId='supplement-'+group.id;
-    if(this.issueReviews.has(supplementPlanningDirectory(this.config.root,{requestId})))
-      return {input:null,source:null,status:{state:'running' as const},decision:null,historicalDecision:null,environmentReview:undefined};
+    const job=this.issueReviews.get(supplementPlanningDirectory(this.config.root,{requestId}));
+    if(job)
+      return {input:null,source:null,status:{state:'running' as const,workId:job.ownerWork},decision:null,historicalDecision:null,environmentReview:undefined};
     return readSharedSupplementPlanning(this.config.root,group,this.config.verification,executionKind??(await this.executor()).executionKind??'native_capture',recorded);
   }
   sharedPlanningActive(id:string){
@@ -288,11 +289,19 @@ export class ProjectWork{
     const original=this.sharedIntegrationInputs(scope,decision,members),{resolved,repositories,baseRepository,authority,binding,bytes}=original,{B,target}=binding;
     if(!verifyMembers){
       const {directory,testPlan,check}=await this.sharedAttempt(original,members[0]!);
-      if(!await exists(testPlan))return null;
+      const registered=this.store.sharedIntegrations(scope,decision.group.id).filter(ref=>ref.source.B===B&&ref.source.target===target&&
+        ref.criteria?.requirements.requirementSha256===binding.criteria.requirements.requirementSha256);
+      if(!await exists(testPlan)){
+        if(registered.length)throw new Error('project_shared_supplement_binding_changed');
+        return null;
+      }
       if(!(await regular(testPlan)).equals(Buffer.from(bytes)))throw new Error('project_shared_supplement_binding_changed');
       const combination=await sharedWorkIntegration(directory,binding,baseRepository,members);
       const result=await readWorkIntegrationValidation(combination.directory,combination.input,undefined,imageId);
       check?.();
+      if(registered.length&&(registered.length!==1||!result||result.state!=='tested'&&result.state!=='failed'||
+        canonical(registered[0])!==canonical(this.sharedReviewBinding(decision,members,original,result))))
+        throw new Error('project_shared_supplement_binding_changed');
       return result?{...result,B}:combination.preview;
     }
     const admit=()=>{
@@ -393,6 +402,20 @@ export class ProjectWork{
     check();
     return {check,applicability:()=>applicability,test,reviewed,covered,stores:covered.map(member=>member.store),validation:{...verified,B:source.B},directory:combination.directory,anchor};
   }
+  // History is an index of references only. Verify a selected original on demand
+  // instead of replaying every historical member capture on each status poll.
+  sharedHistory(scope:ProjectChatScope,receipt:string,workId?:string){
+    return this.store.sharedIntegrations(scope,receipt).flatMap(({source,shared,H,workId:anchor})=>
+      shared?.validation.passed&&(!workId||shared.members.some(member=>member.workId===workId))&&
+      (source.B!==scope.repository.defaultHead||source.target!==scope.repository.defaultBranch)
+        ?[{workId:anchor,H,B:source.B,target:source.target}]:[]);
+  }
+  async checkSharedVerificationSource(scope:ProjectChatScope,decision:SharedSupplementDecision,members:CoveredMember[]){
+    const {binding,resolved}=this.sharedIntegrationInputs(scope,decision,members);
+    await Promise.all(resolved.map(draft=>this.checkIntegrationSource(scope,draft,binding)));
+    this.assertIntegrationTarget?.(scope,binding);
+    this.assertRegisteredDevelopment(scope);
+  }
   private sharedReference(scope:ProjectChatScope,receipt:string,H?:string,workId?:string,display=false){
     // Failed combinations remain available by their exact head, but cannot
     // compete with a registered success when opening the receipt. Multiple
@@ -402,7 +425,7 @@ export class ProjectWork{
       (!workId||binding.shared?.members.some(member=>member.workId===workId)));
     const current=matches.filter(binding=>binding.source.B===scope.repository.defaultHead&&
       binding.source.target===scope.repository.defaultBranch);
-    const candidates=display&&!current.length?matches:current;
+    const candidates=display&&H!==undefined?matches:current;
     if(candidates.length>1)throw new Error('project_shared_supplement_binding_changed');
     return candidates[0]??null;
   }
@@ -1211,7 +1234,8 @@ export class ProjectWork{
       const material=this.requiresIssueReview(scope,d)?this.issueReviewMaterial(scope,d):null;
       const path=material&&this.issueReviewPath(material);
       const review=material&&path&&(this.issueReviews.get(path)??[path,this.issueReviewPath(material,'fixture'),this.issueReviewPath(material,'native_capture')].map(p=>this.issueReviews.get(p+'-revision')).find(Boolean));
-      return {id:d.id,issue:{number:d.issue.number,title:d.issue.title,url:d.issue.url},conversationId:d.conversationId,version:d.version,stage:d.stage,problem:sourceProblem??d.problem,hasImplementation:!!d.catalog,stopRequested:!!d.stopRequested,delivery:d.delivery,createdAt:d.createdAt,updatedAt:d.updatedAt,active:this.active.has(d.id),issueReviewActive:!!review,ownsIssueReview:!!review&&review.ownerWork===d.id,execution:execution??null};
+      const ownsReview=[...this.issueReviews?.values()??[]].some(job=>job.ownerWork===d.id);
+      return {id:d.id,issue:{number:d.issue.number,title:d.issue.title,url:d.issue.url},conversationId:d.conversationId,version:d.version,stage:d.stage,problem:sourceProblem??d.problem,hasImplementation:!!d.catalog,stopRequested:!!d.stopRequested,delivery:d.delivery,createdAt:d.createdAt,updatedAt:d.updatedAt,active:this.active.has(d.id),issueReviewActive:!!review||ownsReview,ownsIssueReview:ownsReview,execution:execution??null};
     }),supported:'Registered Docker Node validation; separate result branch; no automatic merge',newModelInputs:0};
   }
   async detail(scope:ProjectChatScope,id:string){
@@ -1237,13 +1261,21 @@ export class ProjectWork{
         }catch{/* Possible sends and unverifiable originals stay readback-only. */}
       }
     }
+    let billing:{route:string;serviceOrigin?:string;needsConfirmation?:boolean}|null=null;
     let validationProblem:string|null=null,fileScopedProblem:string|null=null,preparationModes:{files:boolean;project:boolean}|null=null;
     if(draft.preparation?.proposal&&!draft.catalog){try{
       const verified=await this.readPreparation(scope,draft);
       validationProblem=verified.validationProblem??null;fileScopedProblem=verified.fileScopedProblem??null;
       preparationModes={files:verified.ready&&!fileScopedProblem,project:verified.ready&&!!(verified.workflowPrompt||verified.nativeProjectScope)&&
         (!verified.registeredValidation||!!draft.currentCheck)&&(!draft.restart||!!draft.restart.predecessor.project)};
-    }catch{}}
+      if(draft.currentCheck){
+        const current=assertWorkCurrent(draft.currentCheck,this.currentBinding(draft));
+        if(current.codexApiAccount){
+          const fee=this.store.apiFeePreview(scope,this.activeDevelopment(scope),current.codexApiAccount,current.expiresAt);
+          billing={route:'api',serviceOrigin:fee.account.serviceOrigin,needsConfirmation:fee.needsConfirmation};
+        }else billing={route:current.accountRoute};
+      }
+    }catch{/* A missing or expired observation cannot establish the billing route. */}}
     const history=[];for(const previous of draft.prior??[]){const old={...draft,...previous,issueFacts:previous.issueFacts};history.push({version:previous.version,delivery:previous.delivery,issueVersion:workIssueFactView(old),execution:previous.catalog?await this.implementationState(scope,old):null,preparationDiagnostic:await diagnostic(old)});}
     let validationFailure=null,validationRecovery=null;
     if(draft.catalog&&draft.source&&result?.requests.length){
@@ -1319,6 +1351,7 @@ export class ProjectWork{
       return review&&command?[{kind:review.kind,H:review.H,...command}]:[];
     });
     return {draft:{...draft,issueReviewRequired:this.requiresIssueReview(scope,draft)?true as const:undefined},execution:result,history,validationProblem,fileScopedProblem,preparationModes,canPrepareRegisteredValidation,issueAcceptancePlan:hasIssueAcceptancePlan(draft.issue.body),issueReview:review,issueRevision,issueRevisionCloseout,canReviseIssue:!!revisionSource,issueProposalChoices,
+      billing,ownsIssueReview:[...this.issueReviews.values()].some(job=>job.ownerWork===id),
       ...(reviewCommands.length?{reviewCommands}:{}),
       ownsExplanation:[...this.explanations.values()].some(job=>job.ownerWork===draft.id&&!job.stop),
       issueVersion:workIssueFactView(factWork),canCheckIssueFacts:!!draft.catalog&&!!draft.preparation?.workflowPrompt&&!!draft.issue.githubIssue&&!draft.stopRequested,
@@ -1836,7 +1869,7 @@ export class ProjectWork{
     // A partial metadata capture is retained, never silently replaced.
     const billing=await captureWorkBilling(config,billingDirectory,()=>this.currentGate(scope,d),selection);
     const T=(await fixedGit(sourceFor(scope,d),['rev-parse',d.preparation!.H+'^{tree}'])).toString().trim(),environment=join(directory,'environment');
-    const nodeSuite=d.preparation!.proposal?.validation.script===projectNodeTestScript;
+    const nodeSuite=[projectNodeTestScript,legacyNodeSuite.script].includes(d.preparation!.proposal?.validation.script??'');
     const observed=await exists(join(environment,'observation.json'))?await readWorkEnvironment(environment,d.preparation!.H,T):
       await prepareWorkEnvironment(this.verificationFor(d),environment,d.preparation!.H,T,{expectedImage,start:effect=>{
         this.store.withIntegrationStart(()=>{this.currentGate(scope,d);effect();});

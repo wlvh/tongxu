@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { hash, privateDirectory } from './snapshot.js';
 import { save } from './live-process.js';
-import { git, gitReadOnly, projectFilePath, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, projectFileMovesVersion, projectWorkspaceFileLimit, type Grant, type Tree } from './repair-workspace.js';
+import { git, gitReadOnly, checkRepairIndex, projectFilePath, mutateGit, regular, exists, tree, treeHash, localCandidate, processState, projectTestNamespace, projectFileMovesVersion, projectWorkspaceFileLimit, type Grant, type Tree } from './repair-workspace.js';
 import { parsePlan, fingerprint } from './verification.js';
 import { validateDependencies, dependencyDigest } from './sandbox.js';
 import { DockerRuntime, reconcileDocker,type DockerStartGate } from './docker-sandbox.js';
@@ -85,6 +85,12 @@ export async function projectTestPlan(p: Pick<ProjectContract,'testPlan'|'testPl
   const dependencyHash=await dependencyDigest(dependencies);
   if (p.dependencyHash!==undefined&&dependencyHash!==p.dependencyHash)throw new Error('project_dependencies_changed');
   return { plan, bytes, dependencies, dependencyHash, generatedDirectories };
+}
+// A separate Docker output mount would hide these candidate files, even
+// when the Git tree and both host-side copies agree.
+export function checkProjectOutputs(files:Tree,outputs:readonly string[]){
+  if(Object.keys(files).some(path=>outputs.some(dir=>path===dir||path.startsWith(dir+'/')||dir.startsWith(path+'/'))))
+    throw new Error('project_output_overlaps_source');
 }
 export function projectMaterial(source: Tree, p: ProjectContract): Tree {
   const selected: Tree = Object.create(null);
@@ -188,7 +194,7 @@ export async function prepareProjectRepair(configPath: string, requestPath: stri
   await prepareGit(['checkout', '-B', 'project-base', r.candidate.H]); await prepareGit(['switch', '-c', 'repair-project']);
   if ((await git(workspace, ['ls-files', '--stage'])).split('\n').some(line => line.startsWith('160000 '))) throw new Error('project_submodule_material_unavailable');
   const initial = await tree(workspace, true); projectMaterial(initial, project);
-  if (Object.keys(initial).some(path => project.generatedDirectories.some(d => path === d || path.startsWith(d + '/')))) throw new Error('project_output_overlaps_source');
+  checkProjectOutputs(initial,project.generatedDirectories);
   await projectTestPlan(project);
   for (const path of [...r.allowedPaths, ...r.protectedPaths]) if (!initial[path]) throw new Error('project_scope_path_missing');
   grant.treeSha256 = treeHash(initial); save(join(root, 'grant.json'), grant);
@@ -202,6 +208,12 @@ export async function prepareProjectRepair(configPath: string, requestPath: stri
   }
 }
 
+const testInputCommit=['-c','user.name=Tongxu fixed test input','-c','user.email=tests@localhost','-c','commit.gpgSign=false','commit','--allow-empty','-m','fixed project test input'];
+function batches(paths:string[],size:number,prefix:string[]){
+  return Array.from({length:Math.ceil(paths.length/size)},(_,i)=>[...prefix,...paths.slice(i*size,(i+1)*size)]);
+}
+const stageAdditions=(paths:string[])=>batches(paths,64,['--literal-pathspecs','add','--force','--']);
+const checkoutFiles=(paths:string[],dir:string)=>batches(paths,32,['checkout-index','--force','--ignore-skip-worktree-bits','--prefix='+dir+'/', '--']);
 type ProjectTestPreparation={startGit:(directory:string,effect:()=>void)=>void;requestRuntime:()=>void};
 
 /** Run unchanged registered tools against a disposable exact Git input. The
@@ -215,6 +227,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
   if(fixed.dependencies&&!p.nativeWorkingTree&&await exists(join(workspace,'node_modules')))
     throw new Error('project_dependency_overlaps_source');
   const current = await tree(workspace, true, p.nativeWorkingTree), inputHash = treeHash(current);
+  checkProjectOutputs(current,fixed.generatedDirectories);
   const sourceHead = await git(workspace, ['rev-parse', 'HEAD']), sourceHeadTree = await git(workspace, ['rev-parse', sourceHead + '^{tree}']);
   if (fixed.dependencies && Object.keys(current).some(path => path === 'node_modules' || path.startsWith('node_modules/'))) throw new Error('project_dependency_overlaps_source');
   await privateDirectory(directory, true); const work = join(directory, 'work'), output = join(directory, 'output');
@@ -274,9 +287,8 @@ export async function testProject(workspace: string, directory: string, p: Proje
   await setupGit(['add', '--all']);
   // git mv may have registered a destination matching .gitignore. Preserve
   // only actual index members. The candidate blob/mode checks below still apply.
-  for(let i=0;i<indexedAdditions.length;i+=64)
-    await setupGit(['--literal-pathspecs','add','--force','--',...indexedAdditions.slice(i,i+64)]);
-  await setupGit(['-c', 'user.name=Tongxu fixed test input', '-c', 'user.email=tests@localhost', '-c', 'commit.gpgSign=false', 'commit', '--allow-empty', '-m', 'fixed project test input']);
+  for(const args of stageAdditions(indexedAdditions))await setupGit(args);
+  await setupGit(testInputCommit);
   const H=await git(work,['rev-parse','HEAD']),T=await git(work,['rev-parse','HEAD^{tree}']);
   const tracked=new Map((await gitReadOnly(work,['ls-tree','-r','-z',H])).split('\0').filter(Boolean).map(row=>{
     const tab=row.indexOf('\t');
@@ -297,8 +309,7 @@ export async function testProject(workspace: string, directory: string, p: Proje
   const checkout=join(directory,'candidate-checkout');
   if(sourcePaths.length||p.projectFiles){
     await mkdir(checkout,{mode:0o700});
-    for(let start=0;start<sourcePaths.length;start+=32)
-      await setupGit(['checkout-index','--force','--ignore-skip-worktree-bits','--prefix='+checkout+'/', '--',...sourcePaths.slice(start,start+32)]);
+    for(const args of checkoutFiles(sourcePaths,checkout))await setupGit(args);
     for(const path of sourcePaths){
       const file=join(checkout,path);
       if(hash(await regular(file,projectWorkspaceFileLimit))!==current[path]!.sha256 ||
@@ -351,12 +362,20 @@ export async function checkPreparedProjectTest(workspace:string,directory:string
   const fixed=await projectTestPlan(p),current=await tree(workspace,true,true),inputHash=treeHash(current);
   const entries=await readdir(directory,{withFileTypes:true});
   const gitDirs=entries.filter(x=>/^git-setup-\d+$/.test(x.name)&&x.isDirectory());
-  if(gitDirs.length!==5+Math.ceil(Object.keys(current).length/32)||entries.some(e=>e.isSymbolicLink()||
+  const paths=Object.keys(current);
+  const headFiles=(await gitReadOnly(workspace,['ls-tree','-r','--name-only','-z',p.sourceCandidate.H])).split('\0');
+  const writable=[...headFiles,...paths].filter(path=>!p.protectedPaths.includes(path));
+  const indexed=new Set(await checkRepairIndex(workspace,directory,writable,current,undefined,'verify-matching',true));
+  const additions=paths.filter(path=>indexed.has(path));
+  const steps=[['init','--template='],['fetch','--no-tags','--no-recurse-submodules',workspace,p.sourceCandidate.H],
+    ['checkout','--detach','FETCH_HEAD'],['add','--all'],...stageAdditions(additions),testInputCommit,...checkoutFiles(paths,executionWork)];
+  if(gitDirs.length!==steps.length||entries.some(e=>e.isSymbolicLink()||
       !gitDirs.includes(e)&&!['test-intent.json','test-progress.json','input-state.json','input.json','work','output','candidate-checkout'].includes(e.name)))fail();
   for(let i=0;i<gitDirs.length;i++){
     const sub='git-setup-'+i+'/';
     const launch=await read(sub+'launch.json'),exit=await read(sub+'exit.json'),proc=await read(sub+'process.json');
-    if(launch.cwd!==work||launch.command!=='/usr/bin/git'||launch.status!=='launch_registered'||
+    const argv=['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',work,...steps[i]!];
+    if(canonical(launch.args)!==canonical(argv)||launch.cwd!==work||launch.command!=='/usr/bin/git'||launch.status!=='launch_registered'||
        processState(proc.pid)!=='ended'||exit.code!==0||exit.signal!==null)fail();
   }
   const H=await gitReadOnly(work,['rev-parse','HEAD']),T=await gitReadOnly(work,['rev-parse','HEAD^{tree}']);

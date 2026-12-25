@@ -460,7 +460,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const retained=(role:'reviewer'|'verifier_impact')=>stages
     .filter(s=>s.stage.role===role&&s.returned)
     .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
-  const earlier=!peer&&original.stage.key.includes('/correctness-material-')?retained('reviewer'):[];
+  const earlier=!peer&&(state.canCheckRefusedReview||original.stage.key.includes('/correctness-material-'))?retained('reviewer'):[];
   const completedPeer=earlier.length?retained('verifier_impact')[0]:undefined;
   if(earlier.length){
    if(!completedPeer||!formalPeerIsAgy(this.request))throw new Error('formal_original_interrupted_review_unverified');
@@ -484,7 +484,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   if(canonical(current)!==canonical(work))throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
   const lanes=prior?[retainReturnedReviewLane(prior.stage,prior.proof,primary),gap.lane]:
-    completedPeer?[gap.lane,retainReturnedAgyInitial(this.directory,completedPeer)]:[gap.lane];
+    completedPeer?[gap.lane,retainReturnedAgyInitial(this.directory,completedPeer,retained('verifier_impact').slice(1))]:[gap.lane];
   records.recordCaptureGap(this.operation,{round:this.round,reason:gap.reason,lanes,
    ...('attachment' in gap&&gap.attachment?{latePeerAttachment:gap.attachment}:{}),
    unretainedStage:original.stage.key,...('proof' in gap?{interruptedReadback:gap.proof}:{}),

@@ -1,3 +1,4 @@
+import {closedReviewCommands} from './codex-results.js';
 import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {reviewFileBytes} from './implementation-capture.js';
 import {OwnerSourceTransportFailure} from './authority-source.js';
@@ -500,11 +501,12 @@ export class FormalReviewControls{
    if(!['round-'+round+'/fix',...(changed?['round-'+round+'/fix-supplement']:[])].includes(stage.stage.key))
      throw new Error('formal_repair_supplement_writer_unresolved');
    const currentRound=s.stages.filter((row:Row)=>row.stage.key.startsWith('round-'+round+'/'));
-   const directory=reviewSegmentPath(join(s.request.directory,'round-'+round+'-correctness-initial'),reviewSegment({stage:stage.stage,returned:stage.returned},currentRound));
+   const segment=reviewSegment({stage:stage.stage,returned:stage.returned},currentRound);
+   const directory=reviewSegmentPath(join(s.request.directory,'round-'+round+'-correctness-initial'),segment);
    const root=join(s.request.directory,round===s.request.round?'project':'project-round-'+round),workspace=join(root,'workspace'),operation=join(root,'operation');
    const json=async(path:string)=>JSON.parse((await regular(path,16*1024*1024)).toString());
    const process=await json(join(directory,'process.json')),capture=await readRepairSession(directory),native=stage.returned.proof.native;
-   const final=capture.turns.at(-1),pairs:Row[]=await json(join(directory,'reconciled-tools.json'));
+   const final=capture.turns.at(-1),pairs=await json(join(directory,'reconciled-tools.json')) as Array<{request:any;response:any}>;
    const retained=async(dir:string,originals:Row,name:string,prefix=false)=>{
      const bytes=await regular(join(dir,name),reviewFileBytes(name,16*1024*1024)),ref=originals[name];
      if(!ref||bytes.length<ref.bytes||!prefix&&bytes.length!==ref.bytes||hash(bytes.subarray(0,ref.bytes))!==ref.sha256)
@@ -519,7 +521,7 @@ export class FormalReviewControls{
       capture.binding.threadId!==native.threadId||capture.binding.run!==s.request.directory||final?.id!==native.turnId||
       capture.binding.candidate.H!==originalH||capture.binding.inputManifestSha256!==s.request.material.sha256||
       canonical(JSON.parse(final?.final?.text??'null'))!==canonical(report)||
-      pairs.some(pair=>!['tongxu_read_file','tongxu_run_tests',...(changed?['tongxu_replace_file',...(s.request.project.formalProjectFileTools===projectFileMovesVersion?['tongxu_create_file','tongxu_delete_file','tongxu_rename_file']:[])]:[])].includes(pair.request?.params?.tool)))
+      !nativeWorkspace&&pairs.some(pair=>!['tongxu_read_file','tongxu_run_tests',...(changed?['tongxu_replace_file',...(s.request.project.formalProjectFileTools===projectFileMovesVersion?['tongxu_create_file','tongxu_delete_file','tongxu_rename_file']:[])]:[])].includes(pair.request?.params?.tool)))
      throw new Error('formal_repair_supplement_writer_unresolved');
    if(await exists(join(directory,'native-tool-transports.json'))){
      const transports=await json(join(directory,'native-tool-transports.json'));
@@ -532,7 +534,7 @@ export class FormalReviewControls{
       grant.H!==originalH||grant.workspace!==workspace||await exists(join(workspace,'.git','tongxu-writer.json')))
      throw new Error('formal_repair_supplement_writer_unresolved');
    const testDirectory=join(operation,'tests'),tests=new Map<string,Row>();
-   for(const pair of pairs.filter(item=>item.request.params.tool==='tongxu_run_tests')){
+   for(const pair of pairs.filter(item=>!nativeWorkspace&&item.request.params.tool==='tongxu_run_tests')){
      const id=pair.request.params.callId;
      if(typeof id!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(id))throw new Error('formal_repair_supplement_writer_unresolved');
      tests.set('tool-'+id,pair.response.result);
@@ -564,8 +566,10 @@ export class FormalReviewControls{
      if(!s.request.project.projectFiles||canonical(grant.projectFiles)!==canonical(scope)||grant.allowedPaths.length)
        throw new Error('formal_repair_supplement_writer_unresolved');
      const wire=(await regular(join(directory,'stdin.ndjson'),16*1024*1024)).toString().trim().split('\n').map(line=>JSON.parse(line));
-     const starts=wire.filter(row=>row.method==='thread/start');
-     if(starts.length!==1)throw new Error('formal_repair_supplement_writer_unresolved');
+     const resumed=!!nativeWorkspace&&segment>0;
+     const starts=wire.filter(row=>row.method===(resumed?'thread/resume':'thread/start'));
+     if(starts.length!==1||resumed!==(capture.binding.nativeResumeReplyId!==undefined))
+       throw new Error('formal_repair_supplement_writer_unresolved');
      let replay=await json(join(root,'initial-tree.json'));
      if(treeHash(replay)!==grant.treeSha256)throw new Error('formal_repair_supplement_writer_unresolved');
      if(nativeWorkspace){
@@ -573,10 +577,26 @@ export class FormalReviewControls{
        // receipts. Bind its sealed configuration and the actual Git delta
        // to the same release, final tree and registered tests below.
        const settings=await json(join(directory,'native-project.json')),start=starts[0].params;
+       // readRepairSession verifies the resume chain and its two history
+       // observations. Match just this transport to its own returned stages.
+       const local=currentRound.filter((row:Row)=>row.returned&&['reviewer','fix'].includes(row.stage.role)&&
+         reviewSegment({stage:row.stage,returned:row.returned},currentRound)===segment);
+       const inputs=wire.filter(row=>row.method==='turn/start');
+       const received=(await regular(join(directory,'stdout.ndjson'),reviewFileBytes('stdout.ndjson',16*1024*1024)))
+         .toString().trim().split('\n').map(line=>JSON.parse(line));
+       if(inputs.length!==local.length||local.length!==capture.binding.turnIds.length||
+          local.some((row:Row,i:number)=>{
+            const proof=row.returned.proof;
+            return proof.native.sessionId!==native.sessionId||proof.native.threadId!==native.threadId||
+              proof.native.turnId!==capture.binding.turnIds[i]||
+              hash(inputs[i]?.params?.input?.[0]?.text??'')!==(proof.followupSha256??row.stage.inputSha256);
+          })||!closedReviewCommands(capture.binding,wire,received,pairs))
+         throw new Error('formal_repair_supplement_writer_unresolved');
+       if(resumed)await retained(directory,stage.returned.proof.originals,'implementation-resume.json');
        if(!plan.project.nativeWorkingTree||!s.request.project.nativeWorkingTree||!ownedProcessGroupEnded(process.pid)||
           settings.workspace!==workspace||capture.binding.workspace!==workspace||start.cwd!==workspace||
           settings.requested!==nativeWorkspace.restriction||start.sandbox!==nativeWorkspace.restriction||
-          start.dynamicTools!==undefined||pairs.length)
+          start.dynamicTools!==undefined)
          throw new Error('formal_repair_supplement_writer_unresolved');
        const paths=changedWorkspacePaths(replay,current,grant);
        const gitPaths=(await gitReadOnly(workspace,['diff','--no-renames','--name-only','-z',originalH,H,'--'])).split('\0').filter(Boolean).sort();

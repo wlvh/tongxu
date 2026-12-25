@@ -356,8 +356,9 @@ async function interruptedTests(op:string,native:string,plan:Row,lease:Lease,bin
  return {tests,clients};
 }
 function terminalNativeItems(items:Row[],tests:TestResult[],commandEnded:(item:Row)=>boolean){
- const allowed=['userMessage','agentMessage','reasoning','commandExecution','fileChange','dynamicToolCall'];
+ const allowed=['userMessage','agentMessage','reasoning','commandExecution','fileChange','dynamicToolCall','contextCompaction'];
  if(new Set(items.map(i=>i.id)).size!==items.length||items.some(i=>typeof i.id!=='string'||!allowed.includes(i.type)||
+    i.type==='contextCompaction'&&i.status!=null&&i.status!=='completed'||
     i.type==='agentMessage'&&i.phase==='final_answer'||
     i.type==='fileChange'&&i.status!=='completed'||
     i.type==='dynamicToolCall'&&(i.status!=='completed'||i.success!==true||i.tool!=='tongxu_run_tests'||
@@ -372,7 +373,7 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  const fixed=s.plan,request=fixed?.request,op=fixed?.operationRoot;
  const ordinarySupplement=options.supplementRecovery&&request?.continuation?.amendment&&!request.continuation.endedRepair;
  if(!fixed||!request?.nativeExecution||Boolean(request.continuation)!==Boolean(ordinarySupplement)||s.firstInputContinuation||s.validationFailure||
-    s.reason!=='executor_wait_timeout'||!/^[0-9a-f-]{36}$/.test(options.checkId))fail('native_timeout_original_required');
+    (ordinarySupplement?!s.supplementTimedOut:s.reason!=='executor_wait_timeout')||!/^[0-9a-f-]{36}$/.test(options.checkId))fail('native_timeout_original_required');
  const {plan,manifest,initial,grant}=await readFirstSendMaterial(fixed);
  const workspace=plan.workspace,native=join(op,'implementer'),path=join(workspace,'.git','tongxu-writer.json');
  if(!plan.project?.nativeWorkingTree||!grant.projectFiles||!await exists(path))throw new Error('implementation_readonly_native_timeout_original_required');
@@ -415,12 +416,15 @@ export async function readEndedNativeImplementationFailure(s:Row,options:Evidenc
  const terminal=commandTerminals(binding,sent,received);
  const ended=(item:Row)=>terminal(item,binding.turnIds[0]);
  const completed=terminalNativeItems(items('item/completed'),tests,ended);
- if(canonical(items('item/started').map(i=>i.id).sort())!==canonical(completed.map(i=>i.id)))fail('native_turn_unresolved');
+ const starts=items('item/started'),byId=new Map(completed.map(item=>[item.id,item.type]));
+ if(starts.length!==byId.size||starts.some(item=>byId.get(item.id)!==item.type||!byId.delete(item.id)))
+   fail('native_turn_unresolved');
  const history=join(op,'native-timeout-read-'+options.checkId),params={threadId:binding.threadId,includeTurns:true};
  const initialize={clientInfo:{name:'tongxu-native-timeout-readback',version:'1.0.0'},capabilities:{experimentalApi:true}};
  if(!options.retained){
   await newStage(history);
   const reader=new LiveProcess(history,launch.command,launch.args,workspace,process.env,undefined,launch.executableSelection);
+  reader.useImplementationOutput();
   try{
    await reader.request('initialize',initialize,12000);
    reader.send({method:'initialized',params:{}});

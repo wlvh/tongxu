@@ -499,6 +499,19 @@ for(const {cold,boundary} of [
     assert.equal(message?.status,'failed');
     assert.equal(message.problem,'project_chat_context_limit');
     assert.equal(message.id,followup.requestId);
+    // Once idle, intake must persist even though the same history is too long.
+    const idle={...followup,requestId:randomUUID(),parent:message.id,question:'Keep this original request too'};
+    const received=await active.post('/api/project-secretary/ask',idle);
+    assert.equal(received.data.requestId,idle.requestId);
+    let saved;
+    for(let n=0;n<150;n++){
+      saved=(await active.get(conversation)).data.messages.at(-1);
+      if(saved?.status==='failed')break;
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    assert.equal(saved.status,'failed');
+    assert.equal(saved.id,idle.requestId);assert.equal(saved.question,idle.question);
+    assert.equal(saved.problem,'project_chat_context_limit');
     assert.equal(message.question,followup.question);
     assert.equal(message.answer,null);
     const duplicate=await active.post('/api/project-secretary/ask',followup);

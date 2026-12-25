@@ -64,11 +64,11 @@ async function startIssueWork(option,issue,expectedProject=implementationKey()){
   catch(error){if(current())data.actionError=implementationReason(error.message);}
   finally{data.pending=false;if(current())await loadImplementations();}
 }
-async function continueIssueWork(entry,request,action,expectedProject=implementationKey()){
+async function continueIssueWork(entry,request,action,expectedProject=implementationKey(),extra={}){
   if(expectedProject!==implementationKey())return;
   const data=implementationData();if(!data||data.pending)return;data.pending=true;data.error=null;data.actionError=null;render();
   const selected=implementationKey(),epoch=gh.epoch,current=()=>selected===implementationKey()&&epoch===gh.epoch;
-  try{if(action==='prepare'){const prepared=await implementationAction(entry,'prepare',{requestId:request.id,issueNumber:request.issue});if(!current()||prepared.phase!=='prepared'||prepared.stopped)return;await implementationAction(entry,'start',{requestId:request.id});}else await implementationAction(entry,action,{requestId:request.id});}catch(error){if(current())data.actionError=implementationReason(error.message);}finally{data.pending=false;if(current())await loadImplementations();}
+  try{if(action==='prepare'){const prepared=await implementationAction(entry,'prepare',{requestId:request.id,issueNumber:request.issue});if(!current()||prepared.phase!=='prepared'||prepared.stopped)return;await implementationAction(entry,'start',{requestId:request.id});}else await implementationAction(entry,action,{...extra,requestId:request.id});}catch(error){if(current())data.actionError=implementationReason(error.message);}finally{data.pending=false;if(current())await loadImplementations();}
 }
 async function downloadImplementationLog(path,name,nonce,project){
   const current=()=>nonce===reportNonce&&project===implementationKey()&&$('report-dialog').open;
@@ -88,6 +88,7 @@ async function openImplementationReport(entry,request,expectedProject=implementa
   try{const result=await api(reportPath);if(nonce!==reportNonce||project!==implementationKey())return;
     $('report-meta').textContent=(result.status==='completed'?'实现与注册测试完成；尚未正式审核、发布或本人验收。':'原执行结果：'+(result.status==='validation_failed'?'注册测试未通过':result.status==='no_change'?'核对完成，无需修改':result.status==='owner_decision_required'?'需要本人决定':result.status))+' 原提交 '+result.H0.slice(0,12)+(result.H1?' → 成果提交 '+result.H1.slice(0,12):'');
     $('report-body').textContent=result.report?.report||(result.observationOnly?'尚无可核对的完整报告；以下是保留工作区的只读差异观察，不表示原执行已结束。':'本请求在发送前撤回，未产生模型报告。');
+    if(result.baselineFailure)$('report-body').textContent+='\n\n改动前的登记测试未通过。本次未修改文件，等待本人决定。';
     if(result.nativeRuntime){
       const runtime=result.nativeRuntime;
       const routes={chatgpt_subscription:'ChatGPT 订阅',claude_subscription:'Claude 订阅',subscription:'现有订阅',existing_account:'现有账号',native_api_account:'已配置的 API 账号'};
@@ -148,6 +149,19 @@ function implementationPanel(){
     }
     for(const request of entries){const label=request.status==='completed'?'实现完成，待正式审核':request.status==='no_change'?'核对完成，无需修改':request.status==='owner_decision_required'?'需要本人决定':request.status==='cancelled_unstarted'?'已撤回，未发送':request.stopped?'已请求停止，沿原执行核对':request.controllerActive?'正在处理':request.phase==='active_or_unknown'?'原执行待核，不自动重发':request.phase==='prepared'?'已准备，待执行':'已登记，待补准备';
       const row=append(el('div',null,'report-row'),append(el('div'),el('strong',(request.supplement?'原任务补充 · Issue #':'Issue #')+request.issue+' · '+label),el('p',request.reason?implementationReason(request.reason):request.H1?'成果提交 '+request.H1.slice(0,12):'原材料和请求会保留。','small'))),actions=el('div',null,'actions');
+      const command=request.nativeCommand;
+      if(command&&request.controllerActive&&!request.stopped){
+        const epoch=gh.epoch;
+        row.firstChild.append(el('strong',command.provider+' 正等待这条命令的决定'),el('pre',command.command),el('p',command.cwd,'small'));
+        if(command.reason)row.firstChild.append(el('p',command.reason));
+        for(const [label,decision] of [['允许此命令一次','accept'],['拒绝此命令','decline']]){
+          if(decision==='accept'&&!command.allowOnce)continue;
+          const button=el('button',label);button.disabled=data.pending;
+          button.onclick=()=>{if(epoch===gh.epoch&&implementationData()===data)
+            return continueIssueWork(option.id,request,'native-command',project,{sha256:command.sha256,decision});};
+          actions.append(button);
+        }
+      }
       if(request.workflow){
         const source=el('a',request.workflow.revision.slice(0,12));
         source.href='https://github.com/wlvh/coding-workflow/commit/'+encodeURIComponent(request.workflow.revision);

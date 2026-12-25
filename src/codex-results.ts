@@ -1,4 +1,4 @@
-import {implementationOutputBytes,reviewOutputBytes} from './implementation-capture.js';
+import {implementationOutputBytes,localReviewOutput,reviewOutputBytes} from './implementation-capture.js';
 import {formalMaterialPageTurns,extraVerificationTurns} from './formal-review-contract.js';
 import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -115,6 +115,51 @@ export function commandTerminals(binding:ResultBinding,sent:any[],received:any[]
       [state.start.item,state.end.item,item].every(i=>i.command===p.command&&i.cwd===p.cwd);
   };
 }
+// Native review has no host edit tools. A reply without a method must
+// account for one original permission, its actual decision and an ended
+// command in this turn. A final answer alone cannot release a writer.
+export function closedReviewCommands(binding:ResultBinding,sent:any[],received:any[],pairs:ReconciledToolCall[]){
+  const replies=sent.filter(row=>!row.method);
+  const requests=received.filter(row=>row.method&&Object.hasOwn(row,'id'));
+  if(!Array.isArray(pairs)||pairs.length!==replies.length||pairs.length!==requests.length||
+     new Set(pairs.map(p=>p.request?.id)).size!==pairs.length)return false;
+  if(!pairs.length)return true;
+  const terminal=commandTerminals(binding,sent,received);
+  const commands=new Map<string,{start?:any;request?:any;end?:any}>();
+  for(const row of received){
+    const p=row.params;
+    if(row.method===codexCommandApprovalMethod){
+      const command=commands.get(p?.itemId);
+      if(!command?.start||command.request||command.end)return false;
+      command.request=row;
+      continue;
+    }
+    if(!['item/started','item/completed'].includes(row.method)||p?.item?.type!=='commandExecution')continue;
+    if(p.threadId!==binding.threadId||!binding.turnIds.includes(p.turnId)||!p.item.id)return false;
+    const cmd=commands.get(p.item.id)??{};
+    if(row.method==='item/started'){
+      if(cmd.start||cmd.end)return false;
+      cmd.start=p;
+    }else{
+      if(!cmd.start||cmd.end||cmd.start.turnId!==p.turnId||!terminal(p.item,p.turnId))return false;
+      cmd.end=p;
+    }
+    commands.set(p.item.id,cmd);
+  }
+  if([...commands.values()].some(c=>!c.end))return false;
+  return pairs.every((pair,i)=>{
+    const p=pair.request.params;
+    if(!commandApprovalPair(pair,binding)||!localCommandRequest(p)||!isDeepStrictEqual(requests[i],pair.request)||
+       !isDeepStrictEqual(replies[i],pair.response)||pair.response.id!==pair.request.id||
+       !isDeepStrictEqual(pair.response,{id:pair.request.id,result:{decision:pair.response.result.decision}})||
+       typeof p.command!=='string'||!p.command.trim()||typeof p.cwd!=='string'||resolve(p.cwd)!==p.cwd)return false;
+    if(pair.response.result.decision==='accept'&&((p.cwd!==binding.workspace&&!p.cwd.startsWith(binding.workspace+'/'))||
+       p.availableDecisions!=null&&(!Array.isArray(p.availableDecisions)||!p.availableDecisions.includes('accept'))))return false;
+    const cmd=commands.get(p.itemId);
+    return !!cmd&&[cmd.start,cmd.end].every(row=>row.turnId===p.turnId&&row.item.command===p.command&&
+      (row.item.cwd===p.cwd||p.environmentId==null&&row.item.cwd==null));
+  });
+}
 export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconciled: ReconciledToolCall[] = [], sequence:{allowInterruptedPredecessors?:boolean}={}) {
   if(Object.keys(sequence).some(k=>k!=='allowInterruptedPredecessors')||sequence.allowInterruptedPredecessors!==undefined&&typeof sequence.allowInterruptedPredecessors!=='boolean')throw new Error('invalid_result_sequence_policy');
   validateBinding(binding);
@@ -123,7 +168,7 @@ export function parseCodexResult(bytes: Buffer, binding: ResultBinding, reconcil
     throw new Error('invalid_tool_reconciliation');
   const protocol = binding.protocol==='codex-app-server/thread-turn-v1'?{cliVersion:resultCliVersion(binding),turnRootId:true}:protocols[binding.protocol];
   const implementation=binding.role==='implementer'&&binding.candidate.repository==='local/project-repair';
-  const formal=binding.formalMaterialPaging&&binding.role==='reviewer'&&binding.candidate.kind==='github-pr';
+  const formal=binding.role==='reviewer'&&(localReviewOutput(binding.candidate)||binding.formalMaterialPaging&&binding.candidate.kind==='github-pr');
   if (bytes.length > (implementation?implementationOutputBytes:formal?reviewOutputBytes:RESULT_BYTES)) throw new Error('result_input_limit');
   const gaps = new Set<string>(), turns: TurnState[] = binding.turnIds.map(id => ({ id, started: false, terminal: null, final: null, errors: [] }));
   const starts = new Map<string, unknown>(), completions = new Map<string, unknown>(), items = new Map<string, any>();
