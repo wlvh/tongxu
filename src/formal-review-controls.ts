@@ -101,6 +101,13 @@ async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>
 const paths=(v:unknown,max:number)=>Array.isArray(v)&&v.length<=max&&new Set(v).size===v.length&&v.every(safeRelativePath);
 const automaticCheckLimit=360;
 
+// Source polls are due relative to the start of the preceding check. A
+// second full timer interval after a slow check wastes the remaining proof.
+export function sourceCheckDelay(interval:number,nextDueAt:string|null,now=Date.now()){
+ const due=nextDueAt?Date.parse(nextDueAt):NaN;
+ return Number.isFinite(due)?Math.max(1,Math.min(interval,due-now)):interval;
+}
+
 /** Only installation configuration selects source, adopted Issue and repair
  * boundaries. The browser chooses one option and an id, never permissions or
  * arbitrary paths. Reads never launch roles or resume an unknown native turn. */
@@ -1252,14 +1259,15 @@ export class FormalReviewControls{
   if(this.readOriginal!==readSource)return run();
   const {pr}=host.q.formalDeliveryAnchor(source.item);
   const sourceInterval=Math.floor(host.q.events().configurationFor(pr).pollIntervalMs/2);
-  const watch=(interval:number,read:()=>Promise<unknown>)=>{
+  const watch=(interval:number,read:()=>Promise<unknown>,nextDelay?:()=>number)=>{
    let timer:ReturnType<typeof setTimeout>|undefined,active:Promise<void>|undefined,finished=false;
    const schedule=(delay=interval)=>{
     if(finished)return;
     timer=setTimeout(()=>{
      active=Promise.resolve().then(()=>{
-      if(!host.q.formalReviews().state(host.operation).stopped)return read();
-     }).then(()=>schedule(),error=>{
+      if(host.q.formalReviews().state(host.operation).stopped){finished=true;return;}
+      return read();
+     }).then(()=>schedule(nextDelay?.()??interval),error=>{
       // A full observation interval after the two failed GETs could consume
       // the remaining grant freshness. Retry only the failed reader.
       schedule(error instanceof OwnerSourceTransportFailure?Math.min(15000,Math.ceil(interval/4)):interval);
@@ -1277,12 +1285,16 @@ export class FormalReviewControls{
   // The two reads age independently. A slow PR scan must not delay the next
   // Owner read, and neither reader overlaps its own preceding check.
   const stopOwner=watch(host.ownerObservationInterval(),()=>host.renewOwnerSources());
-  const stopSource=watch(sourceInterval,()=>sourceTick(source.store,false,{items:[source.item],prs:[pr],
-    formalFixRunning:()=>{
-      const s=host.q.formalReviews().state(host.operation);
-      return !s.stopped&&!s.terminal&&s.executionRound===host.round&&s.stages.some((r:Row)=>
-        r.stage.key==='round-'+host.round+'/fix'&&r.dispatched&&!r.returned);
-    }}));
+  let nextDue:string|null=null;
+  const stopSource=watch(sourceInterval,async()=>{
+    const result=await sourceTick(source.store,false,{items:[source.item],prs:[pr],
+      formalFixRunning:()=>{
+        const s=host.q.formalReviews().state(host.operation);
+        return !s.stopped&&!s.terminal&&s.executionRound===host.round&&s.stages.some((r:Row)=>
+          r.stage.key==='round-'+host.round+'/fix'&&r.dispatched&&!r.returned);
+      }});
+    nextDue=result.state.subjects.find(s=>s.pr===pr)?.nextDueAt??null;
+  },()=>sourceCheckDelay(sourceInterval,nextDue));
   try{return await run();}
   finally{await Promise.all([stopOwner(),stopSource()]);}
  }

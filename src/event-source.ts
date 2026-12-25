@@ -138,8 +138,16 @@ export async function readEventSource(profile:EventProfile,pr:number,directory:s
       // A middle page failure is blocking, but the closing pair may also
       // reveal a concurrent change to the PR or its target.
       if(failed)transportGap=failed.reason instanceof Error?failed.reason.message:'event_source_unavailable';
-    }else for(const source of sources)await pages(source,records);
-    await get(fixed,'pr',`${root}/pulls/${pr}`);await get(fixed,'target',ref);
+      // Neither closing read uses the result of the other. Keep both behind
+      // all pages and preserve the same order in the recorded evidence.
+      const prEnd:SourceRead[]=[],targetEnd:SourceRead[]=[];
+      const closed=await Promise.allSettled([get(fixed,'pr',endpoint,1,prEnd),get(fixed,'target',ref,1,targetEnd)]);
+      records.push(...prEnd,...targetEnd);
+      for(const result of closed)if(result.status==='rejected')throw result.reason;
+    }else{
+      for(const source of sources)await pages(source,records);
+      await get(fixed,'pr',endpoint);await get(fixed,'target',ref);
+    }
   }catch(e){transportGap??=e instanceof Error?e.message:'event_source_unavailable';}
   const result=interpretEventSource(p,pr,records,transportGap,knownPublished),value=Object.freeze({profileSha256:hash(canonical(p)),pr,records,result,transportGap,knownPublished,observedAt:new Date().toISOString()});observations.add(value);return value;
 }

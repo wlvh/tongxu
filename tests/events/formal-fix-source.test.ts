@@ -9,6 +9,19 @@ import { sourceTick } from '../../src/event-tick.js';
 import { readEventSource,requireEventSource } from '../../src/event-source.js';
 import { PublicationHttp } from '../../src/publication-http.js';
 
+import { sourceCheckDelay } from '../../src/formal-review-controls.js';
+
+test('a repair checks when due even when the previous observation took most of the interval',()=>{
+  const start=Date.parse('2026-12-25T17:58:25.365Z'),due=new Date(start+60000).toISOString();
+  const completed=Date.parse('2026-12-25T17:58:35.339Z');
+  assert.equal(sourceCheckDelay(30000,due,completed),30000);
+  const afterTimer=completed+30000;
+  assert.equal(sourceCheckDelay(30000,due,afterTimer),20026);
+  assert.ok(afterTimer+20026+66270<completed+120000);
+  assert.equal(sourceCheckDelay(30000,due,start+65000),1);
+  assert.equal(sourceCheckDelay(30000,null,start),30000);
+});
+
 const activeFix=()=>({until:Date.now()+60000,running:()=>true});
 
 test('fix polls overlap five sources, preserve page order and keep both PR/ref reads outside the overlap',async t=>{
