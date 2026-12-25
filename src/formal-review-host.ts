@@ -306,9 +306,10 @@ export class QueueFormalRoundHost implements FormalRoundHost{
        this.accepting();
        this.records().check(this.operation,this.observations);
      };
-     const workSha256=this.records().state(this.operation).workSha256;
+     const {workSha256,existingCredits}=this.records().state(this.operation);
+     const permission=existingCredits?{round:this.round,approval:existingCredits}:undefined;
      const scope=workSha256===this.request.workSha256?this.request:{...this.request,workSha256};
-     this.readingSubscription??=observeFormalSubscription(this.operation,scope,check).then(proof=>{
+     this.readingSubscription??=observeFormalSubscription(this.operation,scope,check,permission).then(proof=>{
        check();
        this.records().subscriptionObserved(this.operation,proof.receipt);
        return proof;
@@ -462,17 +463,26 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     if(!this.subscription)throw Error('formal_billing_boundary_unavailable');
     this.subscription.assertCurrent();
   }
+  const authorized=()=>{
+    const digest=this.subscription?.receipt.existingCreditsApprovalSha256;
+    if(digest){
+      const approval=this.records().existingCreditApproval(this.operation);
+      if(!approval||!stage.key.startsWith('round-'+approval.round+'/')||hash(canonical(approval))!==digest)
+        throw Error('formal_existing_credit_scope_changed');
+    }
+    return effect();
+  };
   const continued=this.pageContinuation;
   if(continued&&continued.key===stage.key){
     this.accepting();
     return this.records().continueInterruptedPage(this.operation,stage.key,this.observations,continued,()=>{
       this.assertCombinationCurrent();assertRepairNotRevoked(this.directory);
-      return effect();
+      return authorized();
     });
   }
   return this.effect(stage,()=>{
    assertRepairNotRevoked(this.directory);
-   return effect();
+   return authorized();
   },true);
  }
  record(stage:FormalStage,result:Row,proof:Row,originals:Record<string,Buffer>){this.records().returned(this.operation,stage.key,result,proof,originals);}

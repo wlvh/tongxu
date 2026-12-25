@@ -8,7 +8,7 @@ import {fixture} from './repair-fixture.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
-import {observeFormalSubscription,subscriptionLimit,checkOriginalBilling} from '../../src/formal-subscription.js';
+import {prepareExistingCreditApproval,observeFormalSubscription,subscriptionLimit,checkOriginalBilling} from '../../src/formal-subscription.js';
 import {QueueFormalRoundHost,type FormalFrozenRequest} from '../../src/formal-review-host.js';
 
 const cap={limit:'0',unit:'credit',used:'0.00',remainingPercent:0,resetsAt:Math.floor(Date.now()/1000)+86400};
@@ -27,12 +27,12 @@ test('ordinary allowance, credits and an arbitrary configuration value are not a
  assert.equal(subscriptionLimit(account,{...usage,rateLimitsByLimitId:{codex:{...snapshot,spendControlReached:false}}}),'formal_subscription_no_credit_limit');
 });
 
-async function subscription(t:Parameters<typeof fixture>[0],limited:boolean){
+async function subscription(t:Parameters<typeof fixture>[0],limited:boolean,personal=false){
  const f=await fixture(t);
  const cwd=f.root,exe=f.config.codexExecutable;
- const data={...usage,rateLimits:{...snapshot,individualLimit:limited?cap:null,credits:{hasCredits:true}}};
+ const data=personal?available:{...usage,rateLimits:{...snapshot,individualLimit:limited?cap:null,credits:{hasCredits:true}}};
  const script=(await readFile(exe,'utf8'))
-   .replace("result={account:{type:'chatgpt'}}","result="+JSON.stringify(account))
+   .replace("result={account:{type:'chatgpt'}}","result="+JSON.stringify(personal?pro:account))
    .replace("result={ordinaryUsageAllowed:true}","result="+JSON.stringify(data));
  await writeFile(exe,script);
  const old=join(cwd,'original');
@@ -125,4 +125,65 @@ test('a different login in the same workspace after the source wait blocks the f
  finally{await session.close();}
  assert.equal(inputs,0);
  assert.equal((await readFile(trace,'utf8')).includes('model-input'),false);
+});
+
+const creditDecision=()=>({ownerDecisionSha256:hash('Explicit owner consent for existing credits'),
+ checkedAt:new Date().toISOString(),autoReload:false,otherAutomaticPurchases:false,acceptsUncappedExistingUsage:true,
+ until:'first-tested-fix'} as const);
+const pro={...account,account:{...account.account,planType:'pro'}};
+const available={...usage,rateLimits:{...snapshot,planType:'pro',individualLimit:null,spendControlReached:false,
+ credits:{hasCredits:true,unlimited:false,balance:'15.6'}}};
+
+test('a Pro decision permits existing credits in the original review only and records no fictitious cap',async t=>{
+ const {request,trace,evidence,bytes}=await subscription(t,false,true);
+ const before=await observeFormalSubscription('original',request,()=>{});
+ assert.throws(before.assertCurrent,/no_credit_limit/);
+ const approval=await prepareExistingCreditApproval('original',1,request,creditDecision());
+ const permission={round:1,approval};
+ const observed=await observeFormalSubscription('original',request,()=>{},permission);
+ observed.assertCurrent();
+ assert.equal(observed.receipt.creditLimitVerified,false);
+ assert.equal(observed.receipt.existingCreditsApprovalSha256,hash(canonical(approval)));
+ assert.equal(observed.receipt.modelInputs,0);
+ assert.equal(observed.renewAt,Date.parse(observed.receipt.observedAt)+86400000);
+ observed.verifyLive(pro,provider,available);
+ assert.throws(()=>observed.verifyLive(account,provider,available),/route_changed/);
+ assert.throws(()=>observed.verifyLive(pro,{...provider,chatgpt_base_url:'https://other.invalid'},available),/route_changed/);
+ assert.throws(()=>observed.verifyLive(pro,provider,{...available,ordinaryUsageAllowed:false}),/ordinary_usage/);
+ for(const change of [{limitId:'other'},{spendControlReached:true},{credits:null},
+   {credits:{...available.rateLimits.credits,balance:'-4'}},{credits:{...available.rateLimits.credits,unlimited:true}}])
+   assert.throws(()=>observed.verifyLive(pro,provider,{...available,rateLimits:{...available.rateLimits,...change}}),/credit_status_unknown/);
+ assert.deepEqual(await readFile(evidence),bytes);
+ const original=await readFile(trace);
+ for(const [id,round,scope] of [['other',1,request],['original',2,request],
+   ['original',1,{...request,authorization:{...request.authorization,receive:'changed'}}],
+   ['original',1,{...request,candidate:{...request.candidate,H:'c'.repeat(40)}}],
+   ['original',1,{...request,workSha256:hash('other')}]] as const)
+   await assert.rejects(observeFormalSubscription(id,scope,()=>{},{round,approval}),/credit_scope_changed/);
+ for(const delta of [{autoReload:true},{otherAutomaticPurchases:true},{acceptsUncappedExistingUsage:false},
+     {ownerDecisionSha256:null},{until:'publish'},{route:hash('foreign')},{api:true}]){
+   await assert.rejects(observeFormalSubscription('original',request,()=>{},
+     {round:1,approval:{...approval,...delta} as typeof approval}),/credit_scope_changed/);
+ }
+ assert.deepEqual(await readFile(trace),original);
+});
+
+test('revoking the credit decision inside either send transaction prevents the model input',async t=>{
+ const {request}=await subscription(t,false,true);
+ request.round=1;
+ const approval=await prepareExistingCreditApproval('original',1,request,creditDecision());
+ const stage={role:'reviewer',key:'round-1/fact-1-part-2',action:{}} as any;
+ for(const resumed of [false,true]){
+   let inputs=0,revoked=false;
+   const submit=(...args:any[])=>{revoked=true;args.find(a=>typeof a==='function')();};
+   const store={state:()=>({stopped:false,workSha256:request.workSha256,existingCredits:approval}),
+     check:()=>{},subscriptionObserved:()=>{},existingCreditApproval:()=>revoked?undefined:approval,
+     effect:submit,continueInterruptedPage:submit};
+   const host=new QueueFormalRoundHost({formalReviews:()=>store} as never,'original',
+     {...request,prompts:{prompts:{}},material:{}} as FormalFrozenRequest,async()=>{},()=>{});
+   if(resumed)host.pageContinuation={key:stage.key} as never;
+   await host['ensureSubscription']();
+   assert.throws(()=>host.submit(stage,()=>inputs++),/credit_scope_changed/);
+   assert.equal(inputs,0);assert.equal(revoked,true);
+ }
 });

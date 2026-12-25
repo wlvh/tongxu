@@ -25,6 +25,8 @@ const formalTestReasons={
   formal_peer_selection_invalid:'第二席选择无法核对。使用 Codex 时须在正式审核第二席显式选择。',
   formal_peer_prompt_not_distinct:'两个审核会话的实际提示未区分，本轮暂停。',
   formal_peer_session_not_distinct:'两个审核席位的原会话身份冲突，本轮暂停。',
+  formal_existing_credit_scope_changed:'原审核、轮次或费用授权已变化，暂停使用已有点数。',
+  formal_existing_credit_status_unknown:'无法核实原 Pro 账号的已有点数或消费状态，已暂停发送。',
   formal_subscription_inspection_unavailable:'暂时无法完成订阅核验。原审核及已交回报告已保留，费用核验恢复后可继续。',
   formal_subscription_original_unverified:'未能从原费用凭据核实订阅账号和服务地址。已保留原审核，未发送新输入。',
   formal_subscription_route_changed:'计费账号、工作区、服务提供方或地址与原委托不一致。请核对原账号，未切换费用渠道。',
@@ -116,6 +118,7 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
     const row=append(el('div',null,'report-row'),append(el('div'),el('strong',prefix+'第 '+r.round+' 轮 · '+phase+(r.formalPeer?' · '+r.formalPeer.label:r.formalPeerCompany?' · '+r.formalPeerCompany:'')),
       el('p',coordinates+(r.holdsTarget?' · 占用该目标分支':'')+(r.executionKind==='fixture'?' · 明确模型协议样例':'')+(reason?' · '+formalReason(reason):'')+
         (r.detail?.closeoutReason?' · '+formalReason(r.detail.closeoutReason):''),'small')));
+    if(r.existingCreditUse==='through-first-tested-fix')row.append(el('p','本人已确认关闭自动购买。仅本轮审核至首个受测修复候选可用原账号已有点数，无法单独限制本任务用量。停止后不再派发。','small'));
     if(r.reviewExecution)row.append(el('p','本轮首席启动时的设置 · '+({inherit:'沿用原生配置','read-only':'只读','workspace-write':'工作区写入'}[r.reviewExecution]),'small'));
     const command=r.nativeCommand;
     if(command&&r.controllerActive&&!r.stopped){

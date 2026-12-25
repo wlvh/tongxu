@@ -62,6 +62,8 @@ macOS 测试的临时目录也须是真实规范路径：若当前临时路径�
 
 `tests/w5/formal-review-phases.test.ts` 核新旧输入、四阶段的材料范围与混合缺证。`formal-verification.test.ts` 核独立全量判断、互送全表、无新依据不重复判断、跨页补证与重开、旧版整批或分段三轮重放。原报告缺失或变更时不能据此交接或通过。
 
+`tests/w5/formal-review-native.test.ts` 核新版程序接续既有线程，分别检查线程创建版本与实际启动程序。原线程或身份变化时拒绝。`formal-subscription.test.ts` 另核 Pro 仅原操作使用已有点数，缺少本人确认、允许自动购买、范围变化和发出前撤销均阻止新输入。
+
 `tests/w5/formal-subscription.test.ts` 用本地协议样例核同一委托下的订阅续查、上限过期、原件变化、同一工作区的登录人变化和零派发。样例中的零点数上限只验证程序判断，不能替代真实账号的费用证明。`tests/w7/formal-review-ui.test.ts` 核费用提示。`formal-workbench` 在初审、未发补读、交换和分段核实分别注入两次订阅查询失败，核原阶段、报告及发送次数，再恢复；另核原修复树单独恢复测试时没有模型费用查询。
 
 在 `tests/w7/formal-workbench.test.ts` 中，`cold-verification-split` 让第二批核实时的授权依据过期，恢复后核对第一批输入没有重发，原会话完成剩余判断。`cold-mixed-reopen-split` 和 `cold-mixed-test-recovery-split` 用 52 条意见核对重开交接和继续测试。两种路径都须核对全部 40 加 12 条，只允许一项独立修复，其余 51 项保留，不能发布。

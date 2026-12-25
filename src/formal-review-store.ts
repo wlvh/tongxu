@@ -1,3 +1,5 @@
+import {checkExistingCreditApproval,type ExistingCreditApproval} from './formal-subscription.js';
+import type {FormalFrozenRequest} from './formal-review-host.js';
 import {factStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {existsSync,lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
@@ -1163,7 +1165,7 @@ export class FormalReviews{
     let boundary=last;
     if(last?.detail?.reason==='formal_resume_original_changed'&&lastPage?.dispatched&&!lastPage.returned){
       const sent=f.events.findLastIndex(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key===lastPage.stage.key);
-      const after=f.events.slice(sent+1).filter(e=>e.kind!=='formal_review_subscription_observed');
+      const after=f.events.slice(sent+1).filter(e=>e.kind!=='formal_review_subscription_observed'&&e.kind!=='formal_review_existing_credits_approved');
       if(sent>=0&&after.length>1&&after.every((e,i)=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&
           (!i||e.data.detail?.reason==='formal_resume_original_changed')))boundary=after[0]!.data;
     }
@@ -1260,7 +1262,8 @@ export class FormalReviews{
       roundInputs.at(-1)?.stage.key===roundPrefix+'fix'&&roundInputs.some(s=>s.stage.key===roundPrefix+'repair-scope')&&
       !!lstatSync(join(testDirectory,'input.json'),{throwIfNoEntry:false})?.isFile()&&
       !['runtime','test-continuation.json','result.json'].some(n=>lstatSync(join(testDirectory,n),{throwIfNoEntry:false}));
-    return {holdsTarget,generation:op.generation,canResumePreparedTest,canResumeReviewPage,closedBeforeReport,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    const existingCredits=this.creditApproval(f,id);
+    return {...(existingCredits?{existingCredits}:{}),holdsTarget,generation:op.generation,canResumePreparedTest,canResumeReviewPage,closedBeforeReport,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{
@@ -1536,6 +1539,33 @@ export class FormalReviews{
     }
     this.event('capture_gap',id,gap);
   });}
+  // Owner-side only. A model, a project file and a review result have no
+  // route to this action. Revoking the original operation also stops its use.
+  private creditApproval(f:ReturnType<FormalReviews['fixed']>,id:string){
+    const saved=f.events.findLast(e=>e.kind==='formal_review_existing_credits_approved')?.data as ExistingCreditApproval|undefined;
+    if(!saved||saved.round!==this.executionRound(f)||this.terminalEvent(f)||
+       f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request))return;
+    checkExistingCreditApproval(saved,id,this.executionRound(f),
+      {...f.request,workSha256:this.workSha256(f)} as FormalFrozenRequest,saved.route);
+    return saved;
+  }
+  existingCreditApproval(id:string){return this.creditApproval(this.fixed(id),id);}
+  authorizeExistingCredits(id:string,decision:ExistingCreditApproval,confirmed:boolean){
+    return this.transaction(()=>{
+      const f=this.fixed(id),s=this.state(id),r=f.request;
+      if(confirmed!==true||r.executionKind!=='native_capture'||!r.workflowReview||!r.nativePrimaryWorkspace||
+         r.peerMode||!s.holdsTarget||s.terminal||s.stopped||s.captureGap||!s.canResumeReviewPage||
+         s.phase!=='waiting'||s.stages.some((v:Row)=>v.stage.role==='fix'))
+        throw Error('formal_existing_credit_scope_changed');
+      checkExistingCreditApproval(decision,id,this.executionRound(f),
+        {...r,workSha256:this.workSha256(f)} as FormalFrozenRequest,decision.route);
+      const original=this.creditApproval(f,id);
+      if(original&&canonical(original)!==canonical(decision))throw Error('formal_existing_credit_scope_changed');
+      if(!original)this.event('existing_credits_approved',id,decision);
+      if(!this.state(id).canResumeReviewPage)throw Error('formal_existing_credit_scope_changed');
+      return this.existingCreditApproval(id)!;
+    });
+  }
   // A billing read is separate from progress. It never replaces a waiting
   // stage, an authority observation or a verification receipt.
   subscriptionObserved(id:string,receipt:Awaited<ReturnType<typeof import('./formal-subscription.js').observeFormalSubscription>>['receipt']){
@@ -1543,6 +1573,11 @@ export class FormalReviews{
       const f=this.checkOperation(id,undefined,false);
       if(receipt.operation!==id||receipt.workSha256!==this.workSha256(f)||receipt.modelInputs!==0||f.request.executionKind!=='native_capture'||
          !receipt.ref.path.startsWith(f.request.directory+'/subscription-'))throw Error('formal_subscription_original_unverified');
+      if(receipt.existingCreditsApprovalSha256){
+        const approved=this.creditApproval(f,id);
+        if(!approved||hash(canonical(approved))!==receipt.existingCreditsApprovalSha256||receipt.creditLimitVerified)
+          throw Error('formal_existing_credit_scope_changed');
+      }
       this.event('subscription_observed',id,receipt);
     });
   }
