@@ -4050,7 +4050,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          if(!closed&&existsSync(history)){closed=true;throw Error('formal_controller_closing');}
          if(interruptedFix&&stage.role==='fix')for(const marker of [fixHistory,fixHistory+'.again']){
            if(!existsSync(marker)||existsSync(marker+'.observed'))continue;
-           writeFileSync(marker+'.observed','source unavailable');throw Error('formal_candidate_no_longer_current');
+           writeFileSync(marker+'.observed','source unavailable');
+           throw Error(marker===fixHistory?'formal_candidate_no_longer_current':'authority_current_candidate_or_scope_mismatch');
          }
          if(peerVerification&&stage.key.endsWith('/impact-1')&&existsSync(history+'.peer-check')&&!existsSync(history+'.peer-failed')){
            writeFileSync(history+'.peer-failed','expired');throw Error('fresh_provider_owner_observation_required');
@@ -4647,7 +4648,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
                  const count=repeatFixGap?2:1;
                  for(let i=0;i<count;i++){
                    assert.equal(restored.phase,'waiting',JSON.stringify(restored.detail));
-                   assert.equal(restored.detail.reason,'formal_candidate_no_longer_current');
+                   assert.equal(restored.detail.reason,i===0?'formal_candidate_no_longer_current':'authority_current_candidate_or_scope_mismatch');
                    assert.ok(restored.holdsTarget&&restored.stages.at(-1).dispatched&&!restored.stages.at(-1).returned);
                    const saved=partial+(i?' and resumed once':'');
                    assert.equal(await readFile(sample,'utf8'),saved);

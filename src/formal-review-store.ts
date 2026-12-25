@@ -1315,7 +1315,7 @@ export class FormalReviews{
       roundStages.at(-2)?.stage.key===roundPrefix+'repair-scope'&&
       roundStages.slice(0,-1).every(s=>s.dispatched&&s.returned&&s.stage.role!=='fix')&&
       f.events.slice(lastSend+1).some(e=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&
-        e.data.detail?.reason==='formal_candidate_no_longer_current'));
+        ['formal_candidate_no_longer_current','authority_current_candidate_or_scope_mismatch'].includes(e.data.detail?.reason)));
     const existingCredits=this.creditApproval(f,id);
     return {fixContinuations,fixContinuation,canResumeInterruptedFix,...(existingCredits?{existingCredits}:{}),holdsTarget,generation:op.generation,canResumePreparedTest,canResumeReviewPage,closedBeforeReport,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,

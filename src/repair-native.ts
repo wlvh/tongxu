@@ -992,6 +992,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
  const link=binding.nativeResumeReplyId?await value('implementation-resume.json'):null;
  const exit=await value('exit.json'),stop=await value('native-boundary-failure.json'),process=await value('process.json');
  const status=await value('capture-status.json'),truncated=stop.reason==='executor_output_limit';
+ const sourceInterrupted=['formal_candidate_no_longer_current','authority_current_candidate_or_scope_mismatch'].includes(stop.reason);
  if(binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||!binding.formalMaterialPaging||
     !directory.startsWith(binding.run+'/')||!reviewCaptureDirectory.test(directory.slice(binding.run.length+1))||
     (link?link.writerRefusal!==undefined&&!validRefusalList(link.writerRefusal)||directory!==link.source+'-continued'.repeat(1+(link.writerRefusal?.length??0)):directory.endsWith('-continued'))||
@@ -1001,8 +1002,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
  if(truncated){
    if(!link||status.status!=='failed'||status.failure!==stop.reason||(await value('capture-failure.json')).reason!==stop.reason)fail();
  }else{
-   if(!['fresh_provider_owner_observation_required','fresh_exact_owner_source_required','executor_wait_timeout',
-      'formal_candidate_no_longer_current'].includes(stop.reason))fail();
+   if(!sourceInterrupted&&!['fresh_provider_owner_observation_required','fresh_exact_owner_source_required','executor_wait_timeout'].includes(stop.reason))fail();
    await checkCapture(directory);
  }
  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(await read(name))!==status.files?.[name])fail();
@@ -1038,7 +1038,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    const continuation=task?.stage==='continue-interrupted-repair';
    const repair=task?.stage==='authorized-repair'||continuation;
    let repairInputSha256:string|undefined;
-   if(stop.reason==='formal_candidate_no_longer_current'&&!repair)fail();
+   if(sourceInterrupted&&!repair)fail();
    if(repair){
      const files=task.authorizedFiles,scope=task.repairScope;
      if(!link||truncated||task.checkpoint!==undefined||!Array.isArray(scope?.selected)||!scope.selected.length||scope.publication!==false||
@@ -1087,7 +1087,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    const commands:FormalCommand[]=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command,declinedIn:declined.get(id)}));
    const compactions=repair?repairCompactions(events):undefined;
    const localEnds=events.filter(e=>e.method==='item/completed'&&e.params.item.type==='commandExecution');
-   const lostTail=continuation&&stop.reason==='formal_candidate_no_longer_current'&&!pairs.length&&
+   const lostTail=continuation&&sourceInterrupted&&!pairs.length&&
      binding.sourceKind==='native_capture'&&localEnds.length===commands.length-1;
    if(repair&&!lostTail&&localEnds.length!==commands.length)fail();
    // A sleep can cut the local wire before the original command's exit.

@@ -86,7 +86,7 @@ export async function readEventSource(profile:EventProfile,pr:number,directory:s
   const p=parseEventProfile(Buffer.from(canonical(profile)));if(!p.prs.includes(pr))throw new Error('event_subject_not_registered');
   await privateDirectory(directory,true);const records:SourceRead[]=[];let total=0,transportGap:string|null=null;
   const http=(H:string,target:string)=>new PublicationHttp(directory,p.ghExecutable,p.ghSha256,p.repository,pr,H,target,true,p.executionKind==='github'),root=`repos/${p.repository}`;
-  const get=async(client:PublicationHttp,kind:string,endpoint:string,page=1)=>{
+  const get=async(client:PublicationHttp,kind:string,endpoint:string,page=1,output=records)=>{
     // Only a periodic poll of an active fix may spend the remaining time on
     // an empty opening GET. Keep all captures in this poll. Never retry a
     // partial HTTP reply as an outage or discard any observed candidate.
@@ -112,7 +112,7 @@ export async function readEventSource(profile:EventProfile,pr:number,directory:s
       }
     }
     total+=reply.body.length;if(total>maxBytes)throw new Error('event_source_aggregate_limit');
-    const record={kind,endpoint,page,status:reply.status,body:reply.body,headers:reply.headers,directory:reply.directory};records.push(record);
+    const record={kind,endpoint,page,status:reply.status,body:reply.body,headers:reply.headers,directory:reply.directory};output.push(record);
     const exit=JSON.parse((await ordinaryFile(join(reply.directory,'exit.json'),64*1024)).toString());if(exit.code!==0||exit.signal!==null||exit.failure!==null)throw new Error('event_source_process_failed');return record;
   };
   try{
@@ -120,14 +120,27 @@ export async function readEventSource(profile:EventProfile,pr:number,directory:s
     const first=decode(await get(initial,'pr',endpoint));
     if(first.number!==pr||first.base?.repo?.id!==p.repositoryId||first.base.repo.full_name?.toLowerCase()!==p.repository.toLowerCase()||!shaPattern.test(first.head?.sha??'')||!validBranchRef(first.base?.ref))throw new Error('event_initial_candidate_invalid');
     const fixed=http(first.head.sha,first.base.ref),ref=`${root}/git/ref/heads/${encodeURIComponent(first.base.ref)}`;await get(fixed,'target',ref);
-    for(const [kind,path] of [['comments',`issues/${pr}/comments`],['inline',`pulls/${pr}/comments`],['reviews',`pulls/${pr}/reviews`],['checks',`commits/${first.head.sha}/check-runs?filter=latest&`],['statuses',`commits/${first.head.sha}/statuses`]] as const){
+    const sources=[['comments',`issues/${pr}/comments`],['inline',`pulls/${pr}/comments`],['reviews',`pulls/${pr}/reviews`],['checks',`commits/${first.head.sha}/check-runs?filter=latest&`],['statuses',`commits/${first.head.sha}/statuses`]] as const;
+    const pages=async([kind,path]:typeof sources[number],output:SourceRead[])=>{
       for(let page=1;page<=10;page++){
-        const endpoint=`${root}/${path}${kind==='checks'?'':'?'}per_page=100&page=${page}`,r=await get(fixed,kind,endpoint,page);
+        const endpoint=`${root}/${path}${kind==='checks'?'':'?'}per_page=100&page=${page}`,r=await get(fixed,kind,endpoint,page,output);
         if(r.status!==200||!next(r))break;
       }
-    }
+    };
+    if(fixWindow){
+      // Separate endpoints can overlap inside the same PR/ref bracket.
+      // Drain all reads before releasing the poll, even on partial failure.
+      const groups=sources.map(():SourceRead[]=>[]);
+      const results=await Promise.allSettled(sources.map((source,i)=>pages(source,groups[i]!)));
+      records.push(...groups.flat());
+      if(total>maxBytes)throw new Error('event_source_aggregate_limit');
+      const failed=results.find(r=>r.status==='rejected');
+      // A middle page failure is blocking, but the closing pair may also
+      // reveal a concurrent change to the PR or its target.
+      if(failed)transportGap=failed.reason instanceof Error?failed.reason.message:'event_source_unavailable';
+    }else for(const source of sources)await pages(source,records);
     await get(fixed,'pr',`${root}/pulls/${pr}`);await get(fixed,'target',ref);
-  }catch(e){transportGap=e instanceof Error?e.message:'event_source_unavailable';}
+  }catch(e){transportGap??=e instanceof Error?e.message:'event_source_unavailable';}
   const result=interpretEventSource(p,pr,records,transportGap,knownPublished),value=Object.freeze({profileSha256:hash(canonical(p)),pr,records,result,transportGap,knownPublished,observedAt:new Date().toISOString()});observations.add(value);return value;
 }
 export function requireEventSource(value:EventSourceObservation,p:EventProfile,pr:number){
