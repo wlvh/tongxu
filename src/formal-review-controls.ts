@@ -182,6 +182,7 @@ export class FormalReviewControls{
    detail:s.canResumeReviewPage&&s.detail?.reason==='executor_rpc_error'&&s.closedBeforeReport?
      {...s.detail,reason:'formal_peer_history_login_required'}:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
+   canResumeInterruptedFix:!controllerActive&&s.canResumeInterruptedFix&&!this.hosts.get(s.operation)?.ownsDual(),
    canResumePreparedTest:!controllerActive&&s.canResumePreparedTest,
    canOpenVerifiedRepair:!controllerActive&&s.canOpenVerifiedRepair,
    ...(s.priorReview?{priorReview:{status:s.priorReview.status,batchSha256:s.priorReview.batchSha256,exchangeRounds:s.priorReview.exchangeRounds}}:{}),
@@ -1276,7 +1277,12 @@ export class FormalReviewControls{
   // The two reads age independently. A slow PR scan must not delay the next
   // Owner read, and neither reader overlaps its own preceding check.
   const stopOwner=watch(host.ownerObservationInterval(),()=>host.renewOwnerSources());
-  const stopSource=watch(sourceInterval,()=>sourceTick(source.store,false,{items:[source.item],prs:[pr]}));
+  const stopSource=watch(sourceInterval,()=>sourceTick(source.store,false,{items:[source.item],prs:[pr],
+    formalFixRunning:()=>{
+      const s=host.q.formalReviews().state(host.operation);
+      return !s.stopped&&!s.terminal&&s.executionRound===host.round&&s.stages.some((r:Row)=>
+        r.stage.key==='round-'+host.round+'/fix'&&r.dispatched&&!r.returned);
+    }}));
   try{return await run();}
   finally{await Promise.all([stopOwner(),stopSource()]);}
  }
@@ -1463,6 +1469,11 @@ export class FormalReviewControls{
     }
     if(state.terminal||state.stopped&&!state.captureGap)return state;
     let host=this.hosts.get(operation);
+    if(state.canResumeInterruptedFix&&!host){
+      const resume=this.makeHost(q,operation,state,entry,source);
+      this.hosts.set(operation,resume);
+      return await this.whileCheckingSource(resume,source,()=>resume.resumeInterruptedFix());
+    }
     if(state.request.workflowReview&&!state.captureGap&&!host?.ownsDual()&&
        state.stages.some((stage:Row)=>stage.stage.role==='fix'&&stage.dispatched))
      throw new Error('formal_fix_original_effect_unverified');

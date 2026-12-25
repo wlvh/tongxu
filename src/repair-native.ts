@@ -934,7 +934,9 @@ async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{
     replies.length!==1||!replies[0].result?.thread)throw new Error('formal_resume_original_changed');
  return {thread:replies[0].result.thread,digest:hash(canonical(files.map(bytes=>hash(bytes)))),command:opened.command};
 }
-type FormalMessage={turnId:string;input:string;final:string|null;commands?:Array<{id:string;command:string;declinedIn?:string}>;interruptedAnswer?:string};
+type FormalCommand={id:string;command:string;declinedIn?:string;
+  outcome?:{cwd:string;status:'completed'|'failed';exitCode:number}};
+type FormalMessage={turnId:string;input:string;final:string|null;commands?:FormalCommand[];interruptedAnswer?:string};
 
 // A negative reply does not authorize a command. Accept it in an
 // interrupted read-only transport only when both directions agree and
@@ -981,7 +983,8 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
  if(truncated){
    if(!link||status.status!=='failed'||status.failure!==stop.reason||(await value('capture-failure.json')).reason!==stop.reason)fail();
  }else{
-   if(!['fresh_provider_owner_observation_required','fresh_exact_owner_source_required','executor_wait_timeout'].includes(stop.reason))fail();
+   if(!['fresh_provider_owner_observation_required','fresh_exact_owner_source_required','executor_wait_timeout',
+      'formal_candidate_no_longer_current'].includes(stop.reason))fail();
    await checkCapture(directory);
  }
  for(const name of ['stdin.ndjson','stdout.ndjson','stderr.txt'])if(hash(await read(name))!==status.files?.[name])fail();
@@ -1010,6 +1013,20 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
      if(turn.terminal!=='completed'||!turn.final)fail();
      messages.push({turnId:turn.id,input:text,final:turn.final!.text});continue;
    }
+   // A stale source can interrupt a dispatched repair. Prove which request
+   // it was here. The host must still recheck the current candidate, scope,
+   // retained changes and writer before the next input.
+   const task=JSON.parse(text).taskAndEvidence;
+   const repair=task?.stage==='authorized-repair';
+   if(stop.reason==='formal_candidate_no_longer_current'&&!repair)fail();
+   if(repair){
+     const files=task.authorizedFiles,scope=task.repairScope;
+     if(!link||truncated||task.checkpoint!==undefined||!Array.isArray(scope?.selected)||!scope.selected.length||scope.publication!==false||
+        scope.batchSha256!==task.batch?.sha256||files?.publishing!==false||files.range!=='private_project_checkout'||
+        canonical(files.candidate)!==canonical(binding.candidate)||task.material?.sha256!==binding.inputManifestSha256||
+        canonical(inputs[i].subjectCandidate)!==canonical(binding.candidate)||canonical(intent.subjectCandidate)!==canonical(binding.candidate)||
+        canonical(request.params.outputSchema)!==canonical(inputs[i].schema)||canonical(task.responseShape)!==canonical(inputs[i].schema))fail();
+   }
    const events=received.filter(e=>e.params?.threadId===binding.threadId&&e.params?.turnId===turnId);
    const starts=events.filter(e=>e.method==='item/started').map(e=>e.params.item);
    const answers=starts.filter(a=>a.type==='agentMessage'&&a.phase==='final_answer');
@@ -1028,7 +1045,8 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    }
    const interruptedAnswer=truncated?events.filter(e=>e.method==='item/agentMessage/delta'&&e.params.itemId===answers[0].id)
      .map(e=>e.params.delta).join(''):undefined;
-   const commands=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command,declinedIn:declined.get(id)}));
+   const commands:FormalCommand[]=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command,declinedIn:declined.get(id)}));
+   if(repair&&events.filter(e=>e.method==='item/completed'&&e.params.item.type==='commandExecution').length!==commands.length)fail();
    // A sleep can cut the local wire before the original command's exit.
    // Only an interrupted first review may defer an absent terminal to the
    // separate closed-thread lookup and the two native history reads. A local
@@ -1038,7 +1056,14 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
       new Set(commands.map(c=>c.id)).size!==commands.length||commands.some(c=>{
         const terminal=events.filter(e=>e.method==='item/completed'&&e.params.item.id===c.id);
         if(!terminal.length)return !first||!!c.declinedIn;
-        return terminal.length!==1||terminal[0].params.item.command!==c.command||!ended(terminal[0].params.item,turnId);
+        if(terminal.length!==1||terminal[0].params.item.command!==c.command||!ended(terminal[0].params.item,turnId))return true;
+        if(repair&&!c.declinedIn){
+          const start=events.find(e=>e.method==='item/started'&&e.params.item.id===c.id);
+          const {cwd,status,exitCode}=terminal[0].params.item;
+          if(typeof cwd!=='string'||!cwd||start?.params.item.cwd!==cwd||events.indexOf(start)>=events.indexOf(terminal[0]))return true;
+          c.outcome={cwd,status,exitCode};
+        }
+        return false;
       }))fail();
    messages.push({turnId,input:text,final:null,interruptedAnswer,commands});
  }
@@ -1242,7 +1267,9 @@ export function verifyImplementationHistory(thread:any,original:{binding:ResultB
         previous.commands.some(command=>!items.some(item=>item.type==='commandExecution'&&item.id===command.id&&
           item.command===command.command&&(command.declinedIn?
             item.cwd===command.declinedIn&&item.status==='declined'&&item.exitCode===null:
-            ['completed','failed'].includes(item.status)&&Number.isSafeInteger(item.exitCode)))));
+            ['completed','failed'].includes(item.status)&&Number.isSafeInteger(item.exitCode)&&
+              (!command.outcome||command.outcome.cwd===item.cwd&&command.outcome.status===item.status&&
+               command.outcome.exitCode===item.exitCode)))));
   }))throw new Error('native_resume_history_changed_or_active');
   if(!sameOwnedThread(thread,{...original.binding,workspace})||!Array.isArray(thread.turns)||
      canonical(thread.turns.map((turn:any)=>[turn.id,turn.status]))!==canonical(expected)||['active','systemError'].includes(thread.status?.type))

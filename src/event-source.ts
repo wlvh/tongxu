@@ -1,5 +1,6 @@
 import { PublicationHttp,ordinaryFile } from './publication-http.js';
 import {join} from 'node:path';
+import {readdir} from 'node:fs/promises';
 import {setTimeout as delay} from 'node:timers/promises';
 import { canonical } from './comparison.js';
 import { privateDirectory,hash } from './snapshot.js';
@@ -81,19 +82,35 @@ export function interpretEventSource(p:EventProfile,pr:number,records:SourceRead
   return {complete:gaps.length===0,candidate,semantic,semanticSha256:hash(canonical(semantic)),gaps:[...new Set(gaps)],prReportedBase:first?.base?.sha??null,nonAtomicRemoteObservation:true,modelTasksStarted:0};
 }
 
-export async function readEventSource(profile:EventProfile,pr:number,directory:string,knownPublished:Array<{id:number;bodySha256:string}>=[]):Promise<EventSourceObservation>{
+export async function readEventSource(profile:EventProfile,pr:number,directory:string,knownPublished:Array<{id:number;bodySha256:string}>=[],fixWindow?:{until:number;running:()=>boolean}):Promise<EventSourceObservation>{
   const p=parseEventProfile(Buffer.from(canonical(profile)));if(!p.prs.includes(pr))throw new Error('event_subject_not_registered');
   await privateDirectory(directory,true);const records:SourceRead[]=[];let total=0,transportGap:string|null=null;
   const http=(H:string,target:string)=>new PublicationHttp(directory,p.ghExecutable,p.ghSha256,p.repository,pr,H,target,true,p.executionKind==='github'),root=`repos/${p.repository}`;
   const get=async(client:PublicationHttp,kind:string,endpoint:string,page=1)=>{
-    const reply=await client.request('GET',endpoint).catch(async error=>{
-      // Give each missing HTTP response one retry of the same read-only request.
-      // Both transport attempts are retained. The closing PR and target reads
-      // still have to agree with the opening pair before the result is current.
-      if(!(error instanceof Error)||!['publication_http_response_unknown','publication_http_timeout'].includes(error.message))throw error;
-      await delay(1000);
-      return client.request('GET',endpoint);
-    });
+    // Only a periodic poll of an active fix may spend the remaining time on
+    // an empty opening GET. Keep all captures in this poll. Never retry a
+    // partial HTTP reply as an outage or discard any observed candidate.
+    const window=kind==='pr'&&!records.length?fixWindow:undefined;
+    let reply;
+    for(let attempt=0;;attempt++){
+      try{reply=await client.request('GET',endpoint);break;}
+      catch(error){
+        if(!(error instanceof Error)||!['publication_http_response_unknown','publication_http_timeout'].includes(error.message))throw error;
+        if(attempt>=(window?5:1))throw error;
+        const wait=1000*2**attempt;
+        if(window){
+          const captures=await readdir(directory);
+          if(captures.length!==attempt+1)throw error;
+          for(const capture of captures){
+            const output=await ordinaryFile(join(directory,capture,'stdout.http'),0).catch(()=>null);
+            if(output?.length!==0)throw error;
+          }
+          if(!window.running()||!(Date.now()+wait<window.until))throw error;
+        }
+        await delay(wait);
+        if(window&&(!window.running()||!(Date.now()<window.until)))throw error;
+      }
+    }
     total+=reply.body.length;if(total>maxBytes)throw new Error('event_source_aggregate_limit');
     const record={kind,endpoint,page,status:reply.status,body:reply.body,headers:reply.headers,directory:reply.directory};records.push(record);
     const exit=JSON.parse((await ordinaryFile(join(reply.directory,'exit.json'),64*1024)).toString());if(exit.code!==0||exit.signal!==null||exit.failure!==null)throw new Error('event_source_process_failed');return record;

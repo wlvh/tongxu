@@ -9,7 +9,7 @@ import {readLatestProjectToolValidation} from './implementation-validation.js';
 import {checkFormalWorkTests,effectiveFormalWorkTest,equivalentFormalWorkExecution} from './formal-project-work-tests.js';
 import {formalRepairRevisions,formalRepairSupplementDefinition,readRepairInbox} from './formal-repair-inbox.js';
 import {dualReviewDecision,formalDisagreements,isFormalCoverageFinding,validateFormalReview} from './formal-review-contract.js';
-import {observeFormalFixClosure,formalFixFailureReason,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
+import {observeFormalFixClosure,formalFixFailureReason,formalTestController,type FormalFixTest,type FormalFixValidation} from './formal-fix-closure.js';
 import {formalPeerSummary} from './formal-peer.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
 import type {FormalReviews} from './formal-review-store.js';
@@ -45,9 +45,11 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   const json=async(path:string,limit?:number)=>JSON.parse((await read(path,limit)).toString());
   const lease=JSON.parse((await regular(join(workspace,'.git','tongxu-writer.json'))).toString()) as Lease;
   if(lease.operation!==operation||lease.status!=='held')unknown();
-  const controller=processState(lease.controllerPid);
-  if(controller==='alive')throw new Error(formalFixOriginalControllerActive);
-  if(controller!=='ended')unknown();
+  for(const pid of new Set([lease.controllerPid,formalTestController(state,lease)])){
+    const controller=processState(pid);
+    if(controller==='alive')throw new Error(formalFixOriginalControllerActive);
+    if(controller!=='ended')unknown();
+  }
 
   const {candidate,project:requested}=request;
   const plan=await json(join(root,'plan.json')) as RepairPlan;

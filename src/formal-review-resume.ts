@@ -333,3 +333,35 @@ export async function confirmPageContinuation(continuation:ReviewContinuation,di
  checkedPages.add(proof);
  return proof;
 }
+
+// A write continuation is never a second dispatch or an analysis page.
+// Mint its proof only after the same thread has answered both history probes.
+export type FixContinuation=Omit<ConfirmedPageContinuation,'seat'>&{
+ controllerPid:number;leaseGeneration:string;scopeSha256:string;treeSha256:string;indexSha256:string;
+};
+const checkedFixes=new WeakSet<FixContinuation>();
+export function assertFixContinuation(value:FixContinuation){
+ if(!checkedFixes.has(value)||value.controllerPid!==process.pid)fail();
+}
+export async function confirmFixContinuation(operation:string,
+ inspected:Awaited<ReturnType<typeof import('./formal-fix-closure.js').inspectInterruptedFix>>,
+ directory:string,followupSha256:string){
+ const {primarySource,stage,native,history,lease,scopeSha256,treeSha256,indexSha256}=inspected;
+ const previous=history.previousMessages.at(-1)!;
+ if(directory!==primarySource+'-continued'||hash(previous.input)!==stage.inputSha256||previous.final!==null||
+    !stage.key.endsWith('/fix')||stage.role!=='fix'||stage.inputSha256===followupSha256)return fail();
+ const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
+ const binding=JSON.parse((await read('binding.json')).toString()),sent=frames(await read('stdin.ndjson'));
+ const link=JSON.parse((await read('implementation-resume.json')).toString());
+ if(binding.sessionId!==native.sessionId||binding.threadId!==native.threadId||binding.run!==history.binding.run||
+    binding.workspace!==history.binding.workspace||binding.turnIds.length||!binding.nativeResumeReplyId||
+    sent.some(frame=>frame.method==='turn/start'||frame.method==='thread/start')||
+    link.proofSha256!==history.proofSha256||link.source!==primarySource||!link.before)return fail();
+ await verifyCapturedImplementationResume(directory,binding,sent,await read('stdout.ndjson'));
+ inspected.check();
+ const proof=Object.freeze({operation,key:stage.key,inputSha256:stage.inputSha256,followupSha256,sessionId:native.sessionId,
+   priorTurnId:previous.turnId,interruptedCaptureSha256:history.proofSha256,controllerPid:process.pid,
+   leaseGeneration:lease.generation,scopeSha256,treeSha256,indexSha256});
+ checkedFixes.add(proof);
+ return proof;
+}
