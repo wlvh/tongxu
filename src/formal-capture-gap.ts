@@ -1,3 +1,4 @@
+import {impactExchangeStage} from './formal-review-segments.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {closeSync,constants,fstatSync,lstatSync,openSync,readFileSync,readdirSync,readSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
@@ -541,7 +542,70 @@ export function cancelledAgyPage(directory:string,stage:FormalStage,workspace:st
       ref.sha256!==attachment.sha256||ref.bytes!==attachment.bytes||
       body.phase!=='fixed-review-material'||body.material?.sha256!==stage.materialSha256)
     throw interruptedUnverified();
-  return {input,requestId:prompt.id as number,permission,files,attachmentSha256:attachment.sha256};
+  return {input,requestId:prompt.id as number,permission,files,attachmentSha256:attachment.sha256,readTool:undefined};
+}
+
+// The last successful prompt is sealed by the queue. The only admissible
+// suffix is one verification prompt, one unanswered read of its own evidence,
+// and a confirmed cancellation. No shell command or other tool is resumable
+// under this rule.
+export function cancelledAgyVerification(directory:string,stage:FormalStage,workspace:string,executable:string,
+  sessionId:string,previous:Record<string,any>){
+  const files=readClosedCapture(directory,[...agyOriginalFiles,'selection.json'],undefined,'agy-closed');
+  const read=capturedRead(directory,files),launch=JSON.parse(read('launch.json'));
+  if(!impactExchangeStage(stage.key)||stage.role!=='verifier_impact'||
+     !sessionId||previous.native?.sessionId!==sessionId||!Number.isSafeInteger(previous.native.requestId)||
+     launch.cwd!==workspace||launch.command!==executable||!ownedProcessGroupEnded(JSON.parse(read('process.json')).pid))
+    throw interruptedUnverified();
+  const prefix=previous.originals;
+  for(const name of ['process.json','launch.json','session.json','initialize.json','executable.json','native-project.json','profile.json','selection.json']){
+    if(!prefix?.[name]||canonical(files[name])!==canonical(prefix[name]))throw interruptedUnverified();
+  }
+  const split=(name:string)=>{
+    const bytes=Buffer.from(read(name)),ref=prefix[name];
+    if(!ref||!Number.isSafeInteger(ref.bytes)||ref.bytes<=0||ref.bytes>=bytes.length||bytes[ref.bytes-1]!==10||
+       bytes.at(-1)!==10||hash(bytes.subarray(0,ref.bytes))!==ref.sha256)throw interruptedUnverified();
+    return {prior:rpcFrames(bytes.subarray(0,ref.bytes).toString()),tail:rpcFrames(bytes.subarray(ref.bytes).toString())};
+  };
+  const tx=split('stdin.ndjson'),rx=split('stdout.ndjson'),boundaries=split('prompt-boundaries.ndjson');
+  const [prompt,close]=tx.tail,[boundary]=boundaries.tail,input=prompt?.params?.prompt?.[0]?.text;
+  if(tx.prior.findLast(frame=>frame.method==='session/prompt')?.id!==previous.native.requestId||
+     rx.prior.at(-1)?.id!==previous.native.requestId||rx.prior.at(-1)?.result?.stopReason!=='end_turn'||
+     tx.tail.length!==2||prompt.method!=='session/prompt'||typeof input!=='string'||hash(input)!==stage.inputSha256||
+     canonical(prompt)!==canonical({jsonrpc:'2.0',id:prompt.id,method:'session/prompt',params:prompt.params})||
+     canonical(close)!==canonical({jsonrpc:'2.0',id:close.id,method:'session/close',params:{sessionId}})||
+     prompt.id!==previous.native.requestId+1||close.id!==prompt.id+1||
+     canonical(prompt.params)!==canonical({sessionId,prompt:[{type:'text',text:input}]})||
+     boundaries.tail.length!==1||boundaries.prior.at(-1)?.requestId!==previous.native.requestId||
+     boundary.schemaVersion!==1||boundary.requestId!==prompt.id||boundary.stdoutEvents!==rx.prior.length||
+     boundary.stdinBytes!==prefix['stdin.ndjson'].bytes||boundary.stdinSha256!==prefix['stdin.ndjson'].sha256||
+     boundary.stdoutBytes!==prefix['stdout.ndjson'].bytes||boundary.stdoutSha256!==prefix['stdout.ndjson'].sha256||
+     boundary.requestSha256!==hash(JSON.stringify(prompt)+'\n')||
+     !read('stdin.ndjson').endsWith(JSON.stringify(prompt)+'\n'+JSON.stringify(close)+'\n')||
+     !agyClosedPendingPrompt(close,prompt,rx.tail.slice(-2),sessionId))throw interruptedUnverified();
+  const request=rx.tail.at(-3),permission=agyCommandPermission(request,sessionId);
+  const updates=rx.tail.slice(0,-3),tool=request?.params?.toolCall,raw=tool?.rawInput;
+  const attachment=readReviewAttachment(stage.directory),path=join(stage.directory,agyInputAttachment);
+  const envelope=JSON.parse(input),ref=envelope.taskAndEvidence?.originalInput,body=JSON.parse(attachment.content.toString());
+  if(!permission||permission.path!==path||tool.kind!=='read'||tool.name!=='read_file'||tool.status!=='pending'||
+     tool.sessionUpdate!=='tool_call'||tool.rawOutput!==undefined||tool.content!==undefined||
+     !Number.isSafeInteger(raw?.StartLine)||raw.StartLine<1||!Number.isSafeInteger(raw.EndLine)||raw.EndLine<raw.StartLine||
+     canonical(raw)!==canonical({Path:path,StartLine:raw.StartLine,EndLine:raw.EndLine})||
+     canonical(tool.args)!==canonical(raw)||canonical(tool.locations)!==canonical([{path}])||
+     updates.length<2||updates.some(row=>row.method!=='session/update'||Object.hasOwn(row,'id')||row.params?.sessionId!==sessionId)||
+     updates.slice(0,-2).some(row=>!['agent_thought_chunk','usage_update'].includes(row.params.update?.sessionUpdate))||
+     canonical(updates.at(-2).params.update)!==canonical({...tool,status:'in_progress'})||
+     canonical(updates.at(-1).params.update)!==canonical({...tool,sessionUpdate:'tool_call_update'})||
+     rx.prior.some(row=>row.params?.update?.toolCallId===permission.toolCallId||
+       row.method==='session/request_permission'&&row.id===permission.id)||
+     ref?.path!==path||ref.sha256!==attachment.sha256||ref.bytes!==attachment.bytes||envelope.workspace!==workspace||
+     envelope.taskAndEvidence.phase!==stage.key.split('/')[1]||body.material?.sha256!==stage.materialSha256||
+     canonical(body.batch?.candidate)!==canonical(stage.candidate)||envelope.expectedResponse?.candidateH!==stage.candidate.H||
+     envelope.expectedResponse.batchSha256!==body.batch.sha256||
+     hash(canonical({candidate:body.batch.candidate,reviewSha256:body.batch.reviewSha256,findings:body.batch.findings}))!==body.batch.sha256)
+    throw interruptedUnverified();
+  return {input:input as string,requestId:prompt.id as number,permission,files,attachmentSha256:attachment.sha256,
+    readTool:tool,other:body.other};
 }
 
 export async function observeInterruptedAgyPermission(directory:string,stage:FormalStage,workspace:string,executable:string,attached=false){

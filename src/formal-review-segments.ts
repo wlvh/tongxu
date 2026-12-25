@@ -53,3 +53,10 @@ export function factStage(key:string){
   const m=/^round-[1-9]\d*\/fact-([0-3])(?:-part-([2-4]))?$/.exec(key);
   return m?{round:Number(m[1]),part:Number(m[2]??1)}:null;
 }
+
+// Only independent verification exchanges can continue a cancelled peer
+// attachment read. Initial judgments and final verdicts have other gates.
+export function impactExchangeStage(key:string){
+  const m=/^round-[1-9]\d*\/impact-([1-3])(?:-part-([2-4]))?$/.exec(key);
+  return m?{round:Number(m[1]),part:Number(m[2]??1)}:null;
+}

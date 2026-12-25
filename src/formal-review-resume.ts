@@ -1,12 +1,12 @@
 import {selectExternalExecutable,assertExternalExecutable} from './external-executable.js';
 import {reviewFileBytes} from './implementation-capture.js';
-import {factStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
+import {factStage,impactExchangeStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
 import {LiveProcess,checkCapture,newStage} from './live-process.js';
-import {cancelledAgyPage} from './formal-capture-gap.js';
+import {cancelledAgyPage,cancelledAgyVerification} from './formal-capture-gap.js';
 import {agyClosedSession} from './agy-permissions.js';
 import {verifyFormalAgyPeer} from './formal-peer.js';
 import {exists,gitReadOnly,ownedProcessGroupEnded,regular} from './repair-workspace.js';
@@ -14,6 +14,7 @@ import {closedFormalReviewThread,interruptedReviewPage,verifyCapturedImplementat
 import type {QueueFormalRoundHost} from './formal-review-host.js';
 import {primaryReviewPageFile} from './formal-review-material.js';
 
+type Cancellation=ReturnType<typeof cancelledAgyPage>|ReturnType<typeof cancelledAgyVerification>;
 const fail=():never=>{throw new Error('formal_resume_original_changed');};
 const frames=(b:Buffer)=>b.toString().trim().split('\n').map(line=>JSON.parse(line));
 
@@ -52,11 +53,14 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const priorPeer=active.findLast(row=>row.stage.role==='verifier_impact')!;
  const firstResumed=!!primary.returned?.proof.followupSha256;
  const peerPage=!repair&&next.stage.role==='verifier_impact';
- const checkedInterruption=!repair&&next.dispatched&&'deadlineOrAuthority' in prior&&prior.deadlineOrAuthority;
+ const lateVerification=peerPage&&impactExchangeStage(next.stage.key);
+ const checkedInterruption=!repair&&next.dispatched&&(lateVerification||'deadlineOrAuthority' in prior&&prior.deadlineOrAuthority);
  const lastPrimary=checkedInterruption||exchange||repair||firstResumed?reviewSegment(priorPrimary,active):Number(next.dispatched);
  const lastPeer=reviewSegment(priorPeer,active);
  const primarySource=reviewSegmentPath(primary.stage.directory,lastPrimary);
- const peerSegment=lastPeer+(repair?0:peerPage?2:1);
+ // A cancelled first material page occupied a separate empty transport.
+ // A cancelled exchange follows successful prompts in the last transport.
+ const peerSegment=lastPeer+(repair?0:peerPage&&!lateVerification?2:1);
  const peerDestination=reviewSegmentPath(peer.stage.directory,peerSegment);
  const interrupted=!repair&&!peerPage&&next.dispatched?await interruptedReviewPage(primarySource,'resume'):null;
  if(interrupted&&(hash(interrupted.previousMessages.at(-1)!.input)!==next.stage.inputSha256||
@@ -136,27 +140,34 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const launch=await json(impact,'launch.json');
  const previousPeer=active.filter(row=>row.stage.role==='verifier_impact');
  const parts=new Map<number,typeof previousPeer>();
- const cancelled:Array<ReturnType<typeof cancelledAgyPage>>=[];
+ const cancelled:Cancellation[]=[];
+ const resumedReads=new Map<number,typeof next>();
  let position=-1;
  for(const row of previousPeer){
    const segment=reviewSegment(row,active);
    const continued=!!row.returned?.proof.followupSha256;
-   if(continued?segment!==position+2:segment!==position&&segment!==position+1)fail();
+   if(continued&&impactExchangeStage(row.stage.key)){
+     if(position<0||segment!==position+1)fail();
+     resumedReads.set(position,row);
+   }else if(continued?segment!==position+2:segment!==position&&segment!==position+1)fail();
    position=segment;
    if(!parts.has(segment))parts.set(segment,[]);
    parts.get(segment)!.push(row);
  }
+ if(lateVerification)resumedReads.set(lastPeer,next);
+ let aborted:Cancellation|null=null;
  for(const [segment,late] of parts){
    const dir=reviewSegmentPath(impact,segment),wire=segment?await read(dir):other,tx=frames(wire.input),rx=frames(wire.output);
    await checkCapture(dir);
    const requests=tx.filter(r=>r.method==='session/prompt');
-   if(!late.length||requests.length!==late.length||!agyClosedSession(tx,rx,sessionId)||
+   const cancelledRead=resumedReads.get(segment);
+   if(!late.length||requests.length!==late.length+Number(!!cancelledRead)||!cancelledRead&&!agyClosedSession(tx,rx,sessionId)||
       !ownedProcessGroupEnded((await json(dir,'process.json')).pid))fail();
    for(const [index,stage] of late.entries()){
      const saved=stage.returned!,proof=saved.proof;
      const digest=proof.followupSha256??stage.stage.inputSha256;
      if(proof.native.sessionId!==sessionId||hash(requests[index].params.prompt[0].text)!==digest)fail();
-     if(proof.followupSha256){
+     if(proof.followupSha256&&!impactExchangeStage(stage.stage.key)){
        const original=cancelledAgyPage(reviewSegmentPath(impact,segment-1),stage.stage,workspace,launch.command,sessionId);
        if(index||original.files['stdin.ndjson']!.sha256!==proof.originals['interrupted-stdin.ndjson']?.sha256)fail();
        expectedInputs.push(original.input);cancelled.push(original);
@@ -169,14 +180,31 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
        if(!ref||ref.bytes>b.length||hash(b.subarray(0,ref.bytes))!==ref.sha256)fail();
        evidence[name]=b.subarray(0,ref.bytes);
      }
-     const closing=index===late.length-1;
+     const closing=index===late.length-1&&!cancelledRead;
      if(closing)Object.assign(evidence,{'exit.json':await get(dir,'exit.json'),'stdin.ndjson':wire.input,'stdout.ndjson':wire.output});
      verifyFormalAgyPeer(host.request,{...stage.stage,inputSha256:digest},proof.native,evidence,saved.result.finalText,closing);
      expectedInputs.push(requests[index].params.prompt[0].text);expectedReplies.push(saved.result.finalText);
    }
+   if(cancelledRead){
+     const original=cancelledAgyVerification(dir,cancelledRead.stage,workspace,launch.command,sessionId,late.at(-1)!.returned!.proof);
+     const key=cancelledRead.stage.key;
+     const otherKey=key.replace(/\/impact-([1-3])/,(_,round)=>'/fact-'+(Number(round)-1));
+     const fact=active.find(s=>s.stage.key===otherKey);
+     if(!host.request.focusedVerification&&(!fact?.returned||canonical(original.other)!==canonical(fact.returned.result)))fail();
+     if(cancelledRead===next&&!repair)aborted=original;
+     else{
+       const proof=cancelledRead.returned!.proof;
+       if(!proof.followupSha256||canonical(original.files['stdin.ndjson'])!==canonical(proof.originals['interrupted-stdin.ndjson']))fail();
+       cancelled.push(original);
+     }
+     expectedInputs.push(original.input);
+   }
  }
- const aborted=peerPage?cancelledAgyPage(reviewSegmentPath(impact,lastPeer+1),next.stage,workspace,launch.command,sessionId):null;
- if(aborted)expectedInputs.push(aborted.input);
+ if(peerPage&&!lateVerification){
+   aborted=cancelledAgyPage(reviewSegmentPath(impact,lastPeer+1),next.stage,workspace,launch.command,sessionId);
+   expectedInputs.push(aborted.input);
+ }
+ if(peerPage&&!aborted)fail();
  const location=join(host.directory,'peer-history-'+randomUUID());
  await newStage(location);
  // The previous executable was verified above as an historical record.
@@ -212,6 +240,24 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
    checkCancelledTool(updates.slice(index,after),original);
  }
  if(aborted)checkCancelledTool(updates,aborted);
+ if(resumedReads.size){
+   // Do not allow the same concatenated text to conceal an inserted,
+   // missing or split user turn, or an answer to a cancelled prompt.
+   const replies=events.filter(e=>!e.method);
+   if(events.some(e=>e.method&&(e.method!=='session/update'||Object.hasOwn(e,'id')))||
+      replies.length!==methods.length||replies.some((r,i)=>r.id!==methods[i].id||r.error||!r.result)||
+      replies[1].result.sessionId!==undefined&&replies[1].result.sessionId!==sessionId)fail();
+   const pending=new Set([...cancelled,...(aborted?[aborted]:[])].map(x=>x.input));
+   const expected:string[]=[];
+   let i=0;
+   for(const input of expectedInputs){
+     expected.push('user:'+input);
+     if(!pending.has(input))expected.push('agent:'+expectedReplies[i++]);
+   }
+   const messages=updates.map(u=>u.params.update).filter(u=>['user_message_chunk','agent_message_chunk'].includes(u.sessionUpdate));
+   const actual=messages.map(u=>(u.sessionUpdate==='user_message_chunk'?'user:':'agent:')+u.content?.text);
+   if(i!==expectedReplies.length||canonical(actual)!==canonical(expected))fail();
+ }
  const summary={head:host.request.candidate.H,operation:host.operation,ended,location,historySha256:hash(replay.output),
    next:repair?'round-'+host.round+'/repair-scope':next.stage.key,inputSha256:repair?repair.priorResultSha256:next.stage.inputSha256,
    sessionId,primarySession:binding.sessionId,
@@ -222,10 +268,16 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer:async()=>{await currentPeer();assertExternalExecutable(selected);}};
 }
 
-function checkCancelledTool(updates:any[],aborted:ReturnType<typeof cancelledAgyPage>){
+function checkCancelledTool(updates:any[],aborted:Cancellation){
  const index=updates.findLastIndex(u=>u.params.update.sessionUpdate==='user_message_chunk');
  const tail=updates.slice(index+1).map(u=>u.params.update);
  const calls=tail.filter(u=>u.sessionUpdate==='tool_call'),tool=calls[0];
+ if(aborted.readTool){
+   if(index<0||updates[index].params.update.content?.text!==aborted.input||
+      tail.slice(0,-1).some(u=>!['agent_thought_chunk','usage_update'].includes(u.sessionUpdate))||
+      !tail.length||canonical(tail.at(-1))!==canonical({...aborted.readTool,status:'failed'}))fail();
+   return;
+ }
  // Require the original closed prompt plus a fresh native replay of the
  // precise failed command. No reply was sent. Never infer this from failed alone.
  if(index<0||calls.length!==1||tail.some(u=>!['agent_thought_chunk','tool_call','usage_update','session_info_update','available_commands_update'].includes(u.sessionUpdate))||
@@ -246,6 +298,11 @@ export async function confirmPeerContinuation(c:ReviewContinuation,directory:str
  if(!('aborted' in c)||!c.aborted||directory!==c.peerDestination||sessionId!==c.sessionId)return fail();
  const {summary,aborted}=c;
  const previous=directory.slice(0,-'-continued'.length);
+ if(aborted.readTool){
+   const attachment=join(c.initial,'..',summary.next.replace('/','-'),'agy-review-input.json');
+   if(aborted.permission.path!==attachment||hash(await regular(attachment,nativeCaptureFileLimit))!==aborted.attachmentSha256||
+      hash(await regular(join(summary.location,'stdout.ndjson'),reviewFileBytes('stdout.ndjson',nativeCaptureFileLimit)))!==summary.historySha256)fail();
+ }
  for(const [name,ref] of Object.entries(aborted.files)){
    if(hash(await regular(join(previous,name),reviewFileBytes(name,nativeCaptureFileLimit)))!==ref.sha256)fail();
  }

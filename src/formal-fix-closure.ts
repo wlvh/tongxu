@@ -1,9 +1,9 @@
-import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
+import {impactExchangeStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {lstatSync,readdirSync,readFileSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {canonical} from './comparison.js';
 import {hash} from './snapshot.js';
-import {readCaptureGapOriginals} from './formal-capture-gap.js';
+import {cancelledAgyVerification,readCaptureGapOriginals} from './formal-capture-gap.js';
 import {formalPeerIsAgy} from './formal-peer.js';
 import type {FormalReviews} from './formal-review-store.js';
 import type {RepairPlan} from './repair.js';
@@ -132,7 +132,13 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
         if(hash(history.previousMessages.at(-1)!.input)!==previous!.stage.inputSha256)unknown();
         if(present(join(directory,'capture-failure.json')))names.push('capture-failure.json');
       }
-      const originals=interrupted?Object.fromEntries(names.map(n=>[n,{sha256:hash(fixedBytes(join(directory,n)))}])):
+      const cancelled=!codex&&previous?.returned?.proof.followupSha256&&impactExchangeStage(previous.stage.key)&&
+        position(previous)===segment+1&&formalPeerIsAgy(request)?
+        cancelledAgyVerification(directory,previous.stage,join(request.directory,'round-'+round+'-impact-project-worktree'),
+          request.aiSelections.verifier_impact.executable,all[0]!.returned!.proof.native.sessionId,laneStages.at(-1)!.returned!.proof):null;
+      if(cancelled&&(canonical(cancelled.files['stdin.ndjson'])!==canonical(previous!.returned!.proof.originals['interrupted-stdin.ndjson'])||
+        hash(remember(join(previous!.stage.directory,'agy-review-input.json')))!==cancelled.attachmentSha256))unknown();
+      const originals=cancelled?cancelled.files:interrupted?Object.fromEntries(names.map(n=>[n,{sha256:hash(fixedBytes(join(directory,n)))}])):
         readCaptureGapOriginals(directory,names,undefined,lane==='impact'&&formalPeerIsAgy(request));
       const wire:Record<string,Buffer>={};
       for(const [name,ref] of Object.entries(originals)){
@@ -142,7 +148,7 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
       const inputs=wire['stdin.ndjson']!.toString().trim().split('\n').map(line=>JSON.parse(line))
         .filter(frame=>frame.method===(codex?'turn/start':'session/prompt'))
         .map(frame=>(codex?frame.params.input[0].text:frame.params.prompt[0].text) as string);
-      if(interrupted&&hash(inputs.pop()!)!==previous!.stage.inputSha256)unknown();
+      if((interrupted||cancelled)&&hash(inputs.pop()!)!==previous!.stage.inputSha256)unknown();
       if(canonical(inputs.map(input=>hash(input)))!==canonical(laneStages.map(s=>s.returned!.proof.followupSha256??s.stage.inputSha256)))unknown();
       if(lane==='correctness')for(const [index,s] of laneStages.entries())if(s.stage.role==='fix'){
         const input=JSON.parse(inputs[index]!),logical=request.nativePrimaryWorkspace?input.taskAndEvidence:input;

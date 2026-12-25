@@ -1,3 +1,4 @@
+import {impactExchangeStage} from './formal-review-segments.js';
 import {verificationRound,moreVerification,type VerificationPair} from './formal-verification.js';
 import {originalReviewBeforePage,confirmPeerContinuation,confirmPageContinuation} from './formal-review-resume.js';
 import {reviewFileBytes,reviewExtraBytes} from './implementation-capture.js';
@@ -162,7 +163,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         const afterPeer='aborted' in continuation&&!!continuation.aborted;
         if(afterPeer){
           const page=host.q.formalReviews().stage(host.operation,continuation.summary.next);
-          if(name!=='correctness-exchange'||!page.returned?.proof.followupSha256||
+          const verification=impactExchangeStage(page.stage.key);
+          const expected=verification?['fact-'+(verification.round+1),'repair-scope','correctness-final']:['correctness-exchange'];
+          if(!expected.includes(name)||!page.returned?.proof.followupSha256||
              page.stage.inputSha256!==continuation.summary.inputSha256||
              page.returned.proof.native.sessionId!==continuation.sessionId||!kimi)
             throw new Error('formal_resume_original_changed');
@@ -372,7 +375,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       const envelope=JSON.parse(wireInput);
       if(resumePage.aborted!.input!==wireInput||!originalInput||resumePage.aborted!.attachmentSha256!==hash(originalInput))
         throw new Error('formal_resume_original_changed');
-      input=canonical({...envelope,taskAndEvidence:{...envelope.taskAndEvidence,phase:'continue-interrupted-material',
+      input=impactExchangeStage(stage.key)?canonical({...envelope,taskAndEvidence:{...envelope.taskAndEvidence,
+        phase:'continue-interrupted-verification',originalInputSha256:hash(wireInput),
+        instructions:'Continue only this cancelled verification in the same session. Use the unchanged originalInput attachment and complete the previously requested assessments for its batch. The interrupted file read was not approved. Do not assume it ran. Preserve completed work and follow the original verification instructions and response schema.'}}):
+        canonical({...envelope,taskAndEvidence:{...envelope.taskAndEvidence,phase:'continue-interrupted-material',
         originalInputSha256:hash(wireInput),instructions:'Continue only this cancelled material page in your existing review session. Read the saved originalInput attachment. The previous unanswered permission was not granted. Do not assume it ran or repeat any completed command. Report new findings and outstanding requests only, under the original rules.'}});
       host.pageContinuation=await confirmPeerContinuation(resumePage,laneDirectory('impact'),peer.session.sessionId,hash(input));
     }
