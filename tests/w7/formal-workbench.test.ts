@@ -3621,7 +3621,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-initial','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split','cold-verification-peer-writer-fix-gap-split','cold-verification-peer-writer-fix-gap-changed-split','cold-verification-peer-writer-fix-gap-repeat-split','cold-verification-peer-writer-fix-gap-repeat-changed-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-initial','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split','cold-verification-peer-writer-fix-gap-split','cold-verification-peer-writer-fix-gap-changed-split','cold-verification-peer-writer-fix-gap-repeat-split','cold-verification-peer-writer-fix-gap-repeat-changed-split','cold-verification-peer-writer-fix-gap-repeat-account-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
@@ -3654,6 +3654,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const repeatedWriter=mode==='cold-verification-peer-writer-repeat-split';
  const interruptedFix=!!mode?.startsWith('cold-verification-peer-writer-fix-gap-');
  const repeatFixGap=!!mode?.startsWith('cold-verification-peer-writer-fix-gap-repeat-');
+ const failedFixAccount=mode==='cold-verification-peer-writer-fix-gap-repeat-account-split';
  const changedFixCommand=interruptedFix&&mode!.endsWith('-changed-split');
  const writerConflict=interruptedFix||repeatedWriter||mode==='cold-verification-peer-writer-split';
  const peerFix=writerConflict||mode==='cold-verification-peer-fix-split';
@@ -3918,6 +3919,15 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
      });
    }else if(coldPage){
      const limitHistory=history+'.exchange',factHistory=history+'.verification',fixHistory=history+'.fix';
+     if(failedFixAccount){
+       const marker="if(m.method==='account/read')result={account:{type:'chatgpt'}};";
+       assert.ok(code.includes(marker));
+       code=code.replace(marker,`if(m.method==='account/read'&&fs.existsSync(${JSON.stringify(fixHistory+'.again')})&&
+          !fs.existsSync(${JSON.stringify(fixHistory+'.account')})){
+         fs.writeFileSync(${JSON.stringify(fixHistory+'.account')},'offline routing failure',{flag:'wx'});
+         emit({error:{code:-32603,message:'workspace routing discovery failed'},id:m.id});return;
+       }${marker}`);
+     }
      if(mixed){
        peerCode=peerCode.replace("verdict:'PASS',report:'Independent fixture full review',findings:[],coverageGaps:[]",
          "verdict:envelope.phase==='initial-report-exchange'?'REWORK_REQUIRED':'PASS',report:'Independent fixture full review',findings:envelope.phase==='initial-report-exchange'?[{id:'fixed',priority:1,description:'fix value',evidence:['sample.js']},{id:'blocked',priority:1,description:'missing caller details',evidence:['test.mjs']}]:[],coverageGaps:envelope.phase==='initial-report-exchange'?['missing live receipt']:[]");
@@ -4654,6 +4664,8 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
                    assert.equal(await readFile(sample,'utf8'),saved);
                    assert.equal(await readFile(lock,'utf8'),lease);
                    const dir=repair+'-continued'.repeat(i);
+                   const accountGap=failedFixAccount&&i===1;
+                   let refusedDigest:string|undefined;
                    const turnId=JSON.parse(await readFile(history+'.fix'+(i?'.again':''),'utf8')).id;
                    const pid=JSON.parse(await readFile(join(dir,'process.json'),'utf8')).pid;
                    interrupted.push({dir,stdin:await stream(dir,'stdin'),stdout:await stream(dir,'stdout'),pid,turnId});
@@ -4677,13 +4689,56 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
                        await assert.rejects(inspectInterruptedFix(state),/formal_exchange_interruption_unconfirmed|formal_fix_original_effect_unverified/);
                        activeGroup=0;
                      }
-                     f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
-                       undefined,undefined,()=>snapshot);
-                     const reopened=await f.controls.report(f.entry.id,prepared.operation);
-                     assert.ok(reopened.canResumeInterruptedFix,JSON.stringify(reopened.detail));
-                     assert.deepEqual(reopened.fullStages,restored.fullStages);
-                     await f.controls.begin(f.entry.id,prepared.operation);
-                     restored=await ended(f,prepared.operation);
+                     const resumeFix=async()=>{
+                       f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+                         undefined,undefined,()=>snapshot);
+                       const reopened=await f.controls.report(f.entry.id,prepared.operation);
+                       assert.ok(reopened.canResumeInterruptedFix,JSON.stringify(reopened.detail));
+                       assert.deepEqual(reopened.fullStages,restored.fullStages);
+                       await f.controls.begin(f.entry.id,prepared.operation);
+                       restored=await ended(f,prepared.operation);
+                     };
+                     await resumeFix();
+                     if(accountGap){
+                       assert.equal(restored.phase,'waiting',JSON.stringify(restored.detail));
+                       assert.equal(restored.detail.reason,'executor_rpc_error');
+                       assert.ok(restored.holdsTarget&&!restored.stages.at(-1).returned);
+                       assert.equal((await f.calls()).length,inputs+2+i);
+                       assert.equal((await peer.calls()).length,peerInputs);
+                       assert.equal(await readFile(sample,'utf8'),saved);
+                       assert.equal(await readFile(lock,'utf8'),lease);
+                       assert.deepEqual(f.q.formalReviews().state(prepared.operation).fixContinuations,state.fixContinuations);
+                       await f.controls.drain();
+                       const rejected=dir+'-continued';
+                       const names=['capture-status.json','executable.json','exit.json','expected-requests.json',
+                         'launch.json','process.json','stderr.txt','stdin.ndjson','stdout.ndjson'];
+                       const digest=async()=>{
+                         assert.deepEqual((await readdir(rejected)).sort(),names);
+                         return hash(canonical(Object.fromEntries(await Promise.all(names.map(async name=>
+                           [name,hash(await readFile(join(rejected,name)))])))));
+                       };
+                       refusedDigest=await digest();
+                       const account=frames(await stream(rejected,'stdin'));
+                       assert.deepEqual(account.map(row=>row.method),['initialize','initialized','account/read']);
+                       assert.deepEqual(account.at(-1),{id:2,method:'account/read',params:{refreshToken:false}});
+                       assert.deepEqual(frames(await stream(rejected,'stdout')).at(-1),
+                         {error:{code:-32603,message:'workspace routing discovery failed'},id:2});
+                       const exit=JSON.parse(await readFile(join(rejected,'exit.json'),'utf8'));
+                       assert.equal(exit.code,0);assert.equal(exit.signal,null);
+                       const {verifiedWriterChecks}=await import('../../src/formal-review-writer.js');
+                       const checked=await verifiedWriterChecks(dir,prior.request.directory,f.n.config.codexExecutable,[refusedDigest],'fix-account');
+                       const unexpected=join(rejected,'turn-1-intent.json');
+                       await writeFile(unexpected,'{}',{flag:'wx'});
+                       try{assert.throws(checked.assertCurrent,/formal_resume_original_changed/);}
+                       finally{await rm(unexpected);}
+                       checked.assertCurrent();
+                       await resumeFix();
+                       assert.equal(await digest(),refusedDigest);
+                       const link=JSON.parse(await readFile(join(rejected+'-continued','implementation-resume.json'),'utf8'));
+                       assert.equal(link.source,dir);
+                       assert.equal(link.fixAccountCheck,true);
+                       assert.deepEqual(link.writerRefusal,[refusedDigest]);
+                     }
                    }finally{endedPid.mock.restore();}
                    assert.deepEqual(restored.fullStages.slice(0,prefix.length),prefix);
                    for(const old of interrupted){
@@ -4691,7 +4746,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
                      assert.equal(await stream(old.dir,'stdout'),old.stdout);
                    }
                    assert.equal((await peer.calls()).length,peerInputs);
-                   const wire=frames(await stream(dir+'-continued','stdin'));
+                   const wire=frames(await stream(dir+'-continued'.repeat(accountGap?2:1),'stdin'));
                    const turns=wire.filter(frame=>frame.method==='turn/start');
                    assert.ok(!wire.some(frame=>frame.method==='thread/start'));
                    const changed=changedFixCommand&&i===count-1;
@@ -4718,6 +4773,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
                        assert.equal(proof.priorTurnId,interrupted[index]!.turnId);
                        assert.equal(proof.leaseGeneration,JSON.parse(lease).generation);
                        assert.equal(proof.sessionId,reports[0].proof.native.sessionId);
+                       assert.deepEqual(proof.writerRefusal,index===1&&accountGap?[refusedDigest]:undefined);
                      }
                    }
                    if(changed){
@@ -4734,7 +4790,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
                  assert.equal(restored.phase,'needs_evidence',JSON.stringify(restored.detail));
                  const final=restored.fullStages.at(-1)!;
                  assert.equal(final.key,'round-1/fix');
-                 assert.equal(final.proof.captureSegment,6+count);
+                 assert.equal(final.proof.captureSegment,6+count+Number(failedFixAccount));
                  assert.equal(final.proof.native.threadId,resume.params.threadId);
                  assert.equal(final.proof.native.sessionId,reports[0].proof.native.sessionId);
                  assert.equal(final.proof.inputSha256,hash(originalFix));

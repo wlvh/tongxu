@@ -9,8 +9,8 @@ import {readCaptureGapOriginals} from './formal-capture-gap.js';
 import {reviewFileBytes} from './implementation-capture.js';
 import {codexSubscriptionProvider} from './live-codex.js';
 import {boundedConfigWarning} from './project-work-current.js';
-import {closedFormalReviewThread,nativeCaptureFileLimit,verifyImplementationHistory} from './repair-native.js';
-import {ownedProcessGroupEnded} from './repair-workspace.js';
+import {closedFormalReviewThread,interruptedReviewPage,nativeCaptureFileLimit,verifyImplementationHistory} from './repair-native.js';
+import {ownedProcessGroupEnded,regular} from './repair-workspace.js';
 import {hash} from './snapshot.js';
 
 const invalid=():never=>{throw new Error('formal_resume_original_changed');};
@@ -35,9 +35,10 @@ function notification(frame:Frame){
 
 // Capture the complete inventory. A new turn intent, partial file or extra
 // directory also invalidates a previously observed refusal.
-function capture(directory:string,files:Record<string,string>,query=false){
+function capture(directory:string,files:Record<string,string>,kind:'probe'|'fix-account'|'primary'='primary'){
+  const query=kind==='probe';
   const root=query?join(directory,probe):directory,names=query?common:primary;
-  const inventory=query?[...common]:[...primary,probe];
+  const inventory=kind==='primary'?[...primary,probe]:[...names];
   if(!lstatSync(root).isDirectory()||realpathSync(root)!==root||
      canonical(readdirSync(root).sort())!==canonical(inventory.sort()))invalid();
   const refs=readCaptureGapOriginals(root,names);
@@ -83,7 +84,7 @@ export async function verifyReviewWriterRefusal(directory:string,source:string,o
     const {binding}=original,{threadId,workspace:cwd}=binding;
     if(binding.run!==operationDirectory||original.executable!==executable)invalid();
     const files:Record<string,string>={};
-    const main=capture(directory,files),lookup=capture(directory,files,true);
+    const main=capture(directory,files),lookup=capture(directory,files,'probe');
     const identity=main.json('executable.json'),version=cliVersion(identity.version,'codex'),real=binding.sourceKind==='native_capture';
     if(main.pid===lookup.pid||main.start>lookup.start||lookup.end>main.end||
        identity.path!==executable||!capturedExternalExecutable(identity.externalSelection,executable)||
@@ -120,7 +121,7 @@ export async function verifyReviewWriterRefusal(directory:string,source:string,o
     const assertCurrent=()=>{
       try{
         const now:Record<string,string>={};
-        capture(directory,now);capture(directory,now,true);
+        capture(directory,now);capture(directory,now,'probe');
         if(canonical(now)!==fixed)invalid();
       }catch{invalid();}
     };
@@ -129,19 +130,65 @@ export async function verifyReviewWriterRefusal(directory:string,source:string,o
   }catch{return invalid();}
 }
 
+// No thread was opened by this client. Only an independently verified
+// interrupted repair can use this gap, never a review awaiting a writer.
+async function interruptedRepairAccounts(source:string,root:string,executable:string){
+  const prior=await interruptedReviewPage(source,'resume'),last=prior.previousMessages.at(-1);
+  if(prior.binding.run!==root||prior.executable!==executable||prior.status!=='interrupted'||
+     !last?.repairInputSha256||last.final!==null||last.turnId!==prior.binding.turnIds.at(-1))invalid();
+  const original=JSON.parse((await regular(join(source,'executable.json'))).toString());
+  let after=Date.parse(JSON.parse((await regular(join(source,'exit.json'))).toString()).at);
+  const expected=[
+    {id:1,method:'initialize',params:{clientInfo:{name:'tongxu-controlled-repair',version:'0.1.0'},capabilities:{experimentalApi:true}}},
+    {method:'initialized',params:{}},
+    {id:2,method:'account/read',params:{refreshToken:false}}
+  ];
+  return (directory:string)=>{
+    const files:Record<string,string>={},main=capture(directory,files,'fix-account');
+    const {launch}=main,identity=main.json('executable.json'),version=cliVersion(identity.version,'codex');
+    if(!Number.isFinite(after)||main.start<after||launch.command!==executable||launch.cwd!==prior.binding.workspace||
+       canonical(launch.args)!=='["app-server","--listen","stdio://"]'||
+       !exactKeys(launch,['command','executableSelection','args','cwd','startedAt','status'])||
+       !exactKeys(main.json('process.json'),['pid','status'])||!exactKeys(main.json('exit.json'),['code','signal','at'])||
+       !exactKeys(main.json('capture-status.json'),['status','failure','files'])||
+       !exactKeys(main.json('capture-status.json').files,[...streams])||
+       identity.path!==executable||!capturedExternalExecutable(identity.externalSelection,executable)||
+       identity.realpath!==identity.externalSelection.realpath||identity.sha256!==identity.externalSelection.sha256||
+       canonical(launch.executableSelection)!==canonical(identity.externalSelection)||
+       canonical(identity)!==canonical(original)||canonical(main.json('expected-requests.json'))!==canonical(expected))invalid();
+    const replies=transcript(main,expected,version,prior.binding.sourceKind==='native_capture');
+    if(canonical(replies[1])!==canonical({id:2,error:{code:-32603,message:'workspace routing discovery failed'}}))invalid();
+    after=main.end;
+    const fixed=canonical(files);
+    return {files:Object.freeze(files),assertCurrent:()=>{
+      try{
+        const now:Record<string,string>={};
+        capture(directory,now,'fix-account');
+        if(canonical(now)!==fixed)invalid();
+      }catch{invalid();}
+    }};
+  };
+}
+
 // Each manual recheck can itself be refused. Account for every intervening
 // launch in order; never jump over a partial transport or an unknown send.
-export async function verifiedWriterChecks(source:string,root:string,executable:string,expected?:readonly string[]){
-  if(expected&&(!Array.isArray(expected)||!expected.length||expected.length>128))return invalid();
+export async function verifiedWriterChecks(source:string,root:string,executable:string,expected?:readonly string[],mode?:'fix-account'){
+  if(expected!==undefined&&(!Array.isArray(expected)||!expected.length||expected.length>128)||
+     mode!==undefined&&mode!=='fix-account')return invalid();
   const checks:(()=>void)[]=[],digests:string[]=[];
+  const originals:Readonly<Record<string,string>>[]=[];
+  const account=mode==='fix-account'?await interruptedRepairAccounts(source,root,executable).catch(invalid):null;
   for(let n=1;n<=(expected?.length??128);n++){
     const path=source+'-continued'.repeat(n);
     if(!expected&&!lstatSync(path,{throwIfNoEntry:false}))break;
-    const proof=await verifyReviewWriterRefusal(path,source,root,executable,n);
+    let proof;
+    try{proof=account?account(path):await verifyReviewWriterRefusal(path,source,root,executable,n);}
+    catch{return invalid();}
     const digest=hash(canonical(proof.files));
     if(expected&&expected[n-1]!==digest)return invalid();
-    checks.push(proof.assertCurrent);digests.push(digest);
+    checks.push(proof.assertCurrent);digests.push(digest);originals.push(proof.files);
   }
   if(!checks.length)return invalid();
-  return {digests,assertCurrent:()=>checks.forEach(check=>check())};
+  if(account)checks.forEach(check=>check());
+  return {digests,originals,assertCurrent:()=>checks.forEach(check=>check())};
 }

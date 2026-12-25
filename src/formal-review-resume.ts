@@ -338,7 +338,7 @@ export async function confirmPageContinuation(continuation:ReviewContinuation,di
 // Mint its proof only after the same thread has answered both history probes.
 export type FixContinuation=Omit<ConfirmedPageContinuation,'seat'>&{
  controllerPid:number;leaseGeneration:string;scopeSha256:string;treeSha256:string;indexSha256:string;
- previousInputSha256?:string;
+ previousInputSha256?:string;writerRefusal?:readonly string[];
 };
 const checkedFixes=new WeakSet<FixContinuation>();
 export function assertFixContinuation(value:FixContinuation){
@@ -346,10 +346,11 @@ export function assertFixContinuation(value:FixContinuation){
 }
 export async function confirmFixContinuation(operation:string,
  inspected:Awaited<ReturnType<typeof import('./formal-fix-closure.js').inspectInterruptedFix>>,
- directory:string,followupSha256:string){
+ directory:string,wire:string,writerRefusal?:readonly string[]){
+ const followupSha256=hash(wire);
  const {primarySource,stage,native,history,lease,scopeSha256,treeSha256,indexSha256}=inspected;
  const previous=history.previousMessages.at(-1)!;
- if(directory!==primarySource+'-continued'||hash(previous.input)!==inspected.previousInputSha256||previous.final!==null||
+ if(directory!==reviewSegmentPath(primarySource,1+(writerRefusal?.length??0))||hash(previous.input)!==inspected.previousInputSha256||previous.final!==null||
     !stage.key.endsWith('/fix')||stage.role!=='fix'||stage.inputSha256===followupSha256)return fail();
  const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
  const binding=JSON.parse((await read('binding.json')).toString()),sent=frames(await read('stdin.ndjson'));
@@ -357,10 +358,12 @@ export async function confirmFixContinuation(operation:string,
  if(binding.sessionId!==native.sessionId||binding.threadId!==native.threadId||binding.run!==history.binding.run||
     binding.workspace!==history.binding.workspace||binding.turnIds.length||!binding.nativeResumeReplyId||
     sent.some(frame=>frame.method==='turn/start'||frame.method==='thread/start')||
-    link.proofSha256!==history.proofSha256||link.source!==primarySource||!link.before)return fail();
- await verifyCapturedImplementationResume(directory,binding,sent,await read('stdout.ndjson'));
+    link.proofSha256!==history.proofSha256||link.source!==primarySource||!link.before||
+    canonical(link.writerRefusal??null)!==canonical(writerRefusal??null)||!!link.fixAccountCheck!==!!writerRefusal)return fail();
+ await verifyCapturedImplementationResume(directory,binding,sent,await read('stdout.ndjson'),wire);
  inspected.check();
  const proof=Object.freeze({operation,key:stage.key,inputSha256:stage.inputSha256,followupSha256,sessionId:native.sessionId,
+   ...(writerRefusal?{writerRefusal:Object.freeze([...writerRefusal])}:{}),
    previousInputSha256:inspected.previousInputSha256,priorTurnId:previous.turnId,interruptedCaptureSha256:history.proofSha256,controllerPid:process.pid,
    leaseGeneration:lease.generation,scopeSha256,treeSha256,indexSha256});
  checkedFixes.add(proof);

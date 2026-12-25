@@ -8,6 +8,7 @@ import {formalPeerIsAgy,verifyFormalAgyPeer} from './formal-peer.js';
 import {primaryReviewPageFile} from './formal-review-material.js';
 import type {FormalReviews} from './formal-review-store.js';
 import type {FixContinuation} from './formal-review-resume.js';
+import {verifiedWriterChecks} from './formal-review-writer.js';
 import type {RepairPlan} from './repair.js';
 import {reviewExtraBytes,reviewFileBytes} from './implementation-capture.js';
 import {interruptedReviewPage,readRepairSession} from './repair-native.js';
@@ -167,13 +168,13 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
      canonical(handoff.lease)!==canonical(lease)||canonical(handoff.grant)!==canonical(grant)||handoff.verifiedTreeSha256!==grant.treeSha256)unknown();
   let revisions=request.material.sourceEvidence?.adoptedProjectSupplements as AdoptedRepairRevision[]|undefined;
   const turnImages=new Map<string,string>();
-  const priorClients:number[]=[];
+  const priorClients:number[]=[],interruptedSources:string[]=[],accountChecks:(()=>void)[]=[];
   let interruptedFix:InterruptedFix|undefined;
   for(const lane of ['correctness','impact'] as const){
     const initial=join(request.directory,'round-'+round+'-'+lane+'-initial'),codex=lane==='correctness'||!!request.peerMode;
     const all=stages.filter(s=>s!==pending&&(s.stage.role==='verifier_impact')===(lane==='impact'));
     if(!all.length||all[0]!.stage.directory!==initial)unknown();
-    const position=(stage:typeof all[number])=>reviewSegment(stage,all);
+    const position=(stage:typeof all[number])=>reviewSegment(stage,stage.stage.role==='fix'?stages:all);
     const sections=[...new Set(all.map(position))].map(segment=>({segment,rows:all.filter(stage=>position(stage)===segment)}));
     const firstInterrupted=lane==='correctness'&&position(all[0]!)===1&&!!all[0]!.returned?.proof.followupSha256;
     if(!sections[0]?.rows.length||!firstInterrupted&&position(all[0]!)!==0||sections.flatMap(s=>s.rows).some((stage,i)=>stage!==all[i]))unknown();
@@ -183,14 +184,42 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
     // earlier wire in order, including those with no completed turns.
     const gaps=lane==='correctness'?chain.length+Number(pendingFix):0;
     const start=gaps?position(scope!):-1;
+    const fixSegments:number[]=[];
     if(gaps){
-      if(!pendingFix&&position(last!)!==start+chain.length)unknown();
       const offset=sections.findIndex(s=>s.segment===start);
       if(offset<0||sections[offset]!.rows.at(-1)!==scope)unknown();
-      for(let i=1;i<gaps;i++)sections.splice(offset+i,0,{segment:start+i,rows:[]});
+      let segment=start;
+      for(let i=0;i<gaps;i++){
+        const source=reviewSegmentPath(initial,segment);
+        fixSegments.push(segment);
+        interruptedSources.push(source);
+        if(i)sections.splice(offset+i,0,{segment,rows:[]});
+        const sent=chain[i];
+        if(!sent)break; // The host checks any unsent attempts after the last interrupted input.
+        const expected=sent.writerRefusal;
+        if(expected!==undefined){
+          const executable=request.aiSelections?.reviewer?.executable??request.config.codexExecutable;
+          const verified=await verifiedWriterChecks(source,request.directory,executable,expected,'fix-account');
+          if(verified.originals.length!==expected.length)unknown();
+          accountChecks.push(verified.assertCurrent);
+          for(const [j,refs] of verified.originals.entries()){
+            const dir=reviewSegmentPath(source,j+1);
+            directories[dir]=directoryNames(dir);
+            if(canonical(directories[dir])!==canonical(Object.keys(refs).sort())||hash(canonical(refs))!==expected[j])unknown();
+            for(const [name,digest] of Object.entries(refs))if(hash(remember(join(dir,name)))!==digest)unknown();
+          }
+        }
+        segment+=1+(expected?.length??0);
+        const link=json(join(reviewSegmentPath(initial,segment),'implementation-resume.json'));
+        if(expected!==undefined||link.writerRefusal!==undefined||link.fixAccountCheck!==undefined){
+          if(!expected||link.fixAccountCheck!==true||link.source!==source||link.proofSha256!==sent.interruptedCaptureSha256||
+             canonical(link.writerRefusal)!==canonical(expected))unknown();
+        }
+      }
+      if(!pendingFix&&position(last!)!==segment)unknown();
     }
     for(const [index,{segment,rows:laneStages}] of sections.entries()){
-      const step=segment-start,isFix=step>=0&&step<gaps;
+      const step=fixSegments.indexOf(segment),isFix=step>=0;
       const previous=isFix?last:sections[index+1]?.rows[0],prior=!!previous;
       const directory=reviewSegmentPath(initial,segment);
       if(pendingFix)directories[directory]=directoryNames(directory);
@@ -316,7 +345,7 @@ async function verifyFixTransports(state:State,validation:Pick<FormalFixValidati
 
   if((pendingFix||state.fixContinuation)&&!interruptedFix)unknown();
   return {request,stages,last:last!,root,workspace,operation,lock,lease,grant,plan,project,controller,native,interruptedFix,chain,priorClients,
-    files,directories,remember,scan,json,turnImages,revisions};
+    files,directories,remember,scan,json,turnImages,revisions,interruptedSources,accountChecks};
 }
 
 /** Re-establish the original repair under its existing lease. No model,
@@ -371,6 +400,7 @@ export async function inspectInterruptedFix(state:State){
   };
   const check=()=>{
     checked.clear();
+    for(const assertCurrent of verified.accountChecks)assertCurrent();
     checkOriginals();
     if(directoryNames(operation).some(n=>n!==handoff&&n!=='index-observations')||
        ['project-work-tests','supplement-tests'].some(n=>present(join(root,n))))unknown();
@@ -378,7 +408,7 @@ export async function inspectInterruptedFix(state:State){
   };
   check();
   return {lease,grant,plan,workspace,operation,initial,current,stage:last.stage,native,check,checkOriginals,
-    treeSha256:treeHash(current),indexSha256,...interrupted};
+    treeSha256:treeHash(current),indexSha256,interruptedSources:verified.interruptedSources,...interrupted};
 }
 
 export async function inspectPreparedFixTest(state:State){
@@ -405,6 +435,7 @@ export async function inspectPreparedFixTest(state:State){
   const check=()=>{
     if(processState(lease.controllerPid)!=='ended'||processState(controller)!=='ended'||present(join(operation,'revoked.json'))||
        canonical(JSON.parse(fixedBytes(verified.lock).toString()))!==canonical(lease))unknown();
+    for(const assertCurrent of verified.accountChecks)assertCurrent();
     for(const [path,digest] of Object.entries(files))if(hash(fixedBytes(path))!==digest)unknown();
   };
   check();
