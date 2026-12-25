@@ -608,7 +608,11 @@ export class BoundedCodexSession {
         });
       }
       const t = thread.thread;
-      if (!t?.id || !t.sessionId || t.cwd !== cwd || t.cliVersion !== (this.previous?resultCliVersion(this.previous.binding):cliVersion(identity.version,'codex')) || t.parentThreadId != null || t.forkedFromId != null || o.persistent&&t.ephemeral!==false) throw new Error('native_root_identity_mismatch');
+      // A resumed thread reports the version that created it. The current
+      // executable has its own identity and capability check for this launch.
+      const originalThread=this.previous?.binding??nativeResume?.binding;
+      const threadVersion=originalThread?resultCliVersion(originalThread):cliVersion(identity.version,'codex');
+      if (!t?.id || !t.sessionId || t.cwd !== cwd || t.cliVersion !== threadVersion || t.parentThreadId != null || t.forkedFromId != null || o.persistent&&t.ephemeral!==false) throw new Error('native_root_identity_mismatch');
       if(this.previous){
         const b=this.previous.binding;if(t.id!==b.threadId||t.sessionId!==b.sessionId||canonical(thread.instructionSources)!==canonical(this.previous.thread.instructionSources))throw new Error('native_resume_identity_changed');
         // The real resume protocol does not repeat thread/started. Retain the
@@ -1272,6 +1276,7 @@ async function capturedResumeSource(directory:string,binding:ResultBinding,sent:
   if(link.before!==undefined&&(!probe||probe.digest!==link.before||probe.command!==launch.command))
     throw new Error('formal_resume_original_changed');
   if(original.proofSha256!==link.proofSha256||!sameRun||original.executable!==launch.command||
+     resultCliVersion(original.binding)!==resultCliVersion(binding)||
      link.interruption?.issueReview===true&&binding.role!=='reviewer'||
      link.interruption?.sameSupplement===true&&binding.role!=='implementer'||
      sent.some(m=>m.method==='thread/start')||resumes.length!==1||resume.id!==binding.nativeResumeReplyId||
