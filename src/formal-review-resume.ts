@@ -1,3 +1,4 @@
+import {verifiedWriterChecks} from './formal-review-writer.js';
 import {selectExternalExecutable,assertExternalExecutable} from './external-executable.js';
 import {reviewFileBytes} from './implementation-capture.js';
 import {factStage,impactExchangeStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
@@ -54,13 +55,14 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  const firstResumed=!!primary.returned?.proof.followupSha256;
  const peerPage=!repair&&next.stage.role==='verifier_impact';
  const lateVerification=peerPage&&impactExchangeStage(next.stage.key);
+ const writerCheck=!repair&&next.stage.key.endsWith('/repair-scope')&&!next.dispatched;
  const checkedInterruption=!repair&&next.dispatched&&(lateVerification||'deadlineOrAuthority' in prior&&prior.deadlineOrAuthority);
- const lastPrimary=checkedInterruption||exchange||repair||firstResumed?reviewSegment(priorPrimary,active):Number(next.dispatched);
+ const lastPrimary=writerCheck||checkedInterruption||exchange||repair||firstResumed?reviewSegment(priorPrimary,active):Number(next.dispatched);
  const lastPeer=reviewSegment(priorPeer,active);
  const primarySource=reviewSegmentPath(primary.stage.directory,lastPrimary);
  // A cancelled first material page occupied a separate empty transport.
  // A cancelled exchange follows successful prompts in the last transport.
- const peerSegment=lastPeer+(repair?0:peerPage&&!lateVerification?2:1);
+ const peerSegment=lastPeer+(repair||writerCheck?0:peerPage&&!lateVerification?2:1);
  const peerDestination=reviewSegmentPath(peer.stage.directory,peerSegment);
  const interrupted=!repair&&!peerPage&&next.dispatched?await interruptedReviewPage(primarySource,'resume'):null;
  if(interrupted&&(hash(interrupted.previousMessages.at(-1)!.input)!==next.stage.inputSha256||
@@ -68,6 +70,9 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
    interrupted.binding.threadId!==primary.returned!.proof.native.threadId||
    interrupted.binding.inputManifestSha256!==next.stage.materialSha256||
    interrupted.binding.candidate.H!==next.stage.candidate.H))fail();
+ const refusal=writerCheck?await verifiedWriterChecks(primarySource,
+   host.directory,host.request.aiSelections.reviewer?.executable??host.request.config.codexExecutable):null;
+ if(refusal&&lastPrimary+1+refusal.digests.length>stages.length+1)fail();
  const initial=primary.stage.directory,impact=peer.stage.directory;
  const get=(d:string,name:string)=>regular(join(d,name),reviewFileBytes(name,nativeCaptureFileLimit));
  const json=async(d:string,name:string)=>JSON.parse((await get(d,name)).toString());
@@ -122,8 +127,8 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  };
  await currentPeer();
  const expectedInputs:string[]=[],expectedReplies:string[]=[];
- if(exchange||checkedInterruption||repair){
-   const closed=repair||peerPage?await closedFormalReviewThread(primarySource,'resume'):interrupted;
+ if(exchange||checkedInterruption||repair||writerCheck){
+   const closed=writerCheck||repair||peerPage?await closedFormalReviewThread(primarySource,'resume'):interrupted;
    if(!closed||!repair&&(exchange&&!checkedInterruption)!==!!closed.previousMessages.at(-1)?.interruptedAnswer)fail();
    const earlier=active.filter(row=>row.stage.role==='reviewer');
    const messages=closed!.previousMessages.filter(m=>m.final!==null);
@@ -260,12 +265,12 @@ export async function originalReviewBeforePage(host:QueueFormalRoundHost){
  }
  const summary={head:host.request.candidate.H,operation:host.operation,ended,location,historySha256:hash(replay.output),
    next:repair?'round-'+host.round+'/repair-scope':next.stage.key,inputSha256:repair?repair.priorResultSha256:next.stage.inputSha256,
-   sessionId,primarySession:binding.sessionId,
+   sessionId,primarySession:binding.sessionId,...(refusal?{writerRefusal:refusal.digests}:{}),
    ...(aborted?{cancelled:{files:aborted.files,requestId:aborted.requestId,attachmentSha256:aborted.attachmentSha256}}:{})};
  return {initial,impact,sessionId,summary,exchange,verification,primarySource,peerDestination,repair,first:false as const,aborted,
-   primarySegment:lastPrimary+1,peerSegment,interrupted:interrupted?{
+   primarySegment:lastPrimary+1+(refusal?.digests.length??0),peerSegment,interrupted:interrupted?{
    turnId:interrupted.binding.turnIds.at(-1)!,sessionId:interrupted.binding.sessionId,proofSha256:interrupted.proofSha256
- }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer:async()=>{await currentPeer();assertExternalExecutable(selected);}};
+ }:null,previousKeys:new Set(active.map(s=>s.stage.key)),currentPeer:async()=>{await currentPeer();assertExternalExecutable(selected);refusal?.assertCurrent();}};
 }
 
 function checkCancelledTool(updates:any[],aborted:Cancellation){

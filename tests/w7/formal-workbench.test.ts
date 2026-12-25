@@ -3621,7 +3621,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-initial','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','page-active','gap-before-page','cold-initial','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='page-refused'||mode==='page-active'?'a material follow-up preserves the original policy refusal '+mode:
@@ -3651,7 +3651,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const primaryPermission=mode==='primary-permission'||mode==='page-refused';
  const deniedPage=mode==='page-refused'||mode==='page-active';
  const split=!!mode?.endsWith('-split');
- const peerFix=mode==='cold-verification-peer-fix-split';
+ const repeatedWriter=mode==='cold-verification-peer-writer-repeat-split';
+ const writerConflict=repeatedWriter||mode==='cold-verification-peer-writer-split';
+ const peerFix=writerConflict||mode==='cold-verification-peer-fix-split';
  const mixed=peerFix||!!mode?.startsWith('cold-mixed'),resumeMixed=!!mode?.startsWith('cold-mixed-reopen');
  const interruptedKey='/fact-0'+(split?'-part-2':'');
  const coldPage=!!mode?.startsWith('cold-'),beforePage=coldPage||mode==='gap-before-page';
@@ -3794,7 +3796,7 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
              if(${mode==='cold-peer-changed'})row.params.update.content.text+='!';
              emit(row);
            }
-           for(let segment=1;segment<=(${peerVerification}?3:2);segment++){
+           for(let segment=1;segment<=${writerConflict?4:peerVerification?3:2};segment++){
              const next=dir.slice(0,-1)+'-continued'.repeat(segment)+'/';
              if(!fs.existsSync(next+'stdin.ndjson'))continue;
              const read=file=>fs.readFileSync(next+file+'.ndjson','utf8').trim().split(String.fromCharCode(10)).map(line=>JSON.parse(line));
@@ -3976,6 +3978,12 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
          }
        }
        if(${peerVerification}&&fs.existsSync(${JSON.stringify(history+'.peer-check')})){
+         const conflict=${JSON.stringify(history+'.writer-conflict')};
+         const rejected=${repeatedWriter}&&fs.existsSync(conflict)?conflict+'.again':conflict;
+         if(${writerConflict}&&m.method==='thread/resume'&&!fs.existsSync(rejected)){
+           fs.writeFileSync(rejected,m.params.threadId,{flag:'wx'});
+           emit({id:m.id,error:{code:-32600,message:'thread '+m.params.threadId+' already has an active writer'}});return;
+         }
          const file=base.slice(0,-1)+'-continued-continued-continued-continued/',json=n=>JSON.parse(fs.readFileSync(file+n+'.json','utf8'));
          for(const [i,id] of json('binding').turnIds.entries()){
            turn++;
@@ -4513,6 +4521,69 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
                assert.equal((await f.calls()).length+(await peer.calls()).length,count);
                assert.ok(!restored.stages.at(-1).returned);
                return;
+             }
+             if(writerConflict){
+               // Both seats have finished. The primary transport failed to
+               // acquire the original thread before sending the scope check.
+               assert.equal(restored.phase,'waiting',JSON.stringify(restored.detail));
+               assert.equal(restored.detail?.reason,'executor_rpc_error');
+               const unsent=restored.stages.at(-1);
+               assert.equal(unsent.key,'round-1/repair-scope');
+               assert.ok(!unsent.dispatched&&!unsent.returned&&restored.holdsTarget);
+               const reports=restored.fullStages.slice(0,-1);
+               assert.equal(reports.at(-1).key,'round-1/impact-1-part-2');
+               assert.ok(reports.every((s:any)=>s.proof?.completeCapture));
+               const failed=prior.stages[0]!.stage.directory+'-continued'.repeat(5);
+               const stream=(dir:string,name:string)=>readFile(join(dir,name+'.ndjson'),'utf8');
+               const frames=(raw:string)=>raw.trim().split('\n').map(line=>JSON.parse(line));
+               const sent=await stream(failed,'stdin'),received=await stream(failed,'stdout');
+               const commands=frames(sent),resume=commands.at(-1);
+               assert.equal(resume.method,'thread/resume');
+               assert.equal(resume.params.threadId,reports[0].proof.native.threadId);
+               assert.ok(!commands.some(frame=>frame.method==='turn/start'||frame.method==='thread/start'));
+               const rejection=frames(received).find(frame=>frame.id===resume.id&&!frame.method);
+               assert.deepEqual(rejection.error,{code:-32600,message:'thread '+resume.params.threadId+' already has an active writer'});
+               assert.equal(JSON.parse(await readFile(join(failed,'exit.json'),'utf8')).code,0);
+               const {verifyReviewWriterRefusal}=await import('../../src/formal-review-writer.js');
+               const rejected=await verifyReviewWriterRefusal(failed,failed.slice(0,-'-continued'.length),
+                 prior.request.directory,f.n.config.codexExecutable);
+               // No rejected resume can erase an independent intent to send.
+               const unexpected=join(failed,'turn-1-intent.json');
+               await writeFile(unexpected,'{}',{flag:'wx'});
+               try{assert.throws(rejected.assertCurrent,/formal_resume_original_changed/);}
+               finally{await rm(unexpected);}
+               rejected.assertCurrent();
+               const inputs=(await f.calls()).length,peerInputs=(await peer.calls()).length;
+               await f.controls.drain();
+               f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+                 undefined,undefined,()=>snapshot);
+               const cold=await f.controls.report(f.entry.id,prepared.operation);
+               assert.deepEqual(cold.fullStages,restored.fullStages);
+               assert.ok(cold.canResumeReviewPage&&!cold.ownsOriginalSessions,JSON.stringify(cold.detail));
+               await f.controls.begin(f.entry.id,prepared.operation);
+               restored=await ended(f,prepared.operation);
+               if(repeatedWriter){
+                 assert.equal(restored.detail.reason,'executor_rpc_error');
+                 assert.equal(restored.stages.at(-1).dispatched,false);
+                 assert.equal((await f.calls()).length,inputs);
+                 assert.equal((await peer.calls()).length,peerInputs);
+                 assert.ok(restored.canResumeReviewPage);
+                 await f.controls.begin(f.entry.id,prepared.operation);
+                 restored=await ended(f,prepared.operation);
+               }
+               assert.deepEqual(restored.fullStages.slice(0,reports.length),reports);
+               assert.equal(await stream(failed,'stdin'),sent);
+               assert.equal(await stream(failed,'stdout'),received);
+               assert.equal((await peer.calls()).length,peerInputs);
+               assert.equal((await f.calls()).length,inputs+2,JSON.stringify(restored.detail));
+               const added=restored.fullStages.slice(reports.length);
+               assert.deepEqual(added.map((s:any)=>s.key),['round-1/repair-scope','round-1/fix']);
+               assert.ok(added.every((s:any)=>s.proof.captureSegment===(repeatedWriter?7:6)&&
+                 s.proof.native.threadId===resume.params.threadId&&s.proof.native.sessionId===reports[0].proof.native.sessionId));
+               const next=frames(await stream(failed+'-continued'.repeat(repeatedWriter?2:1),'stdin'));
+               assert.equal(next.filter(frame=>frame.method==='thread/resume'&&frame.params.threadId===resume.params.threadId).length,1);
+               assert.deepEqual(next.filter(frame=>frame.method==='turn/start')
+                 .map(frame=>JSON.parse(frame.params.input[0].text).taskAndEvidence.stage),['repair-scope','authorized-repair']);
              }
              if(peerFix)await checkMixed();
              else assert.equal(restored.phase,'pass',JSON.stringify(restored.detail));

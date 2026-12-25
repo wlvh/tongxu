@@ -1250,7 +1250,18 @@ export class FormalReviews{
         return !!previous&&!!expected&&roundStages.at(-2)?.stage.key===expected&&reviewSegment(previous,roundStages)>0&&
           !!lstatSync(join(reviewSegmentPath(peer.stage.directory,reviewSegment(previous,roundStages)),'exit.json'),{throwIfNoEntry:false})?.isFile();
       })();
-    const canResumeReviewPage=canInspectPeerExchange||canResumePeerPage||canResumeInitial||canResumeVerification||canResumeExchange||holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
+    // Inspect an unsent planning stage only after both reviewers returned.
+    // The reader must prove a specific native writer refusal before resuming.
+    const canInspectWriter=holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
+      !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
+      !!f.request.agyLocalEvidence&&!f.request.budgets.length&&f.request.nativePrimaryLocalEvidence==='batched'&&
+      last?.phase==='waiting'&&lastPage?.stage.key===roundPrefix+'repair-scope'&&!lastPage.dispatched&&!lastPage.returned&&
+      lastPage.stage.role==='reviewer'&&!!initial?.returned&&!!peer?.returned&&!!priorReviewer&&
+      !!impactExchangeStage(roundStages.at(-2)?.stage.key??'')&&
+      roundStages.slice(0,-1).every(s=>s.dispatched&&!!s.returned&&['reviewer','verifier_impact'].includes(s.stage.role))&&
+      !!lstatSync(join(reviewSegmentPath(initial.stage.directory,reviewSegment(priorReviewer,roundStages)+1),
+         'exit.json'),{throwIfNoEntry:false})?.isFile();
+    const canResumeReviewPage=canInspectWriter||canInspectPeerExchange||canResumePeerPage||canResumeInitial||canResumeVerification||canResumeExchange||holdsTarget&&!stopped&&!stored&&!captureGap&&!!f.request.workflowReview&&
       !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
       last?.phase==='waiting'&&!!lastPage&&!lastPage.returned&&(
         !lastPage.dispatched&&last.detail?.reason==='formal_live_source_incomplete'||

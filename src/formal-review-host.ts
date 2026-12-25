@@ -166,7 +166,8 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    if(!state.canResumeReviewPage)return null;
    await this.refreshReviewInput(this.roundStages(state).at(-1)!.stage,true);
    const last=this.roundStages(state).at(-1)!;
-   const original=await this.observeEndedDual(last.dispatched?last.stage.key:undefined);
+   const writerCheck=last.stage.key.endsWith('/repair-scope')&&!last.dispatched;
+   const original=await this.observeEndedDual(last.dispatched||writerCheck?last.stage.key:undefined);
    const first=last.stage.key.endsWith('/correctness-initial');
    if(original.ended.length!==(first?1:2)||!original.workspace||original.workspace.lease)throw new Error('formal_resume_original_changed');
    if(first){

@@ -52,6 +52,7 @@ export type NativeProjectExecution = {
   restriction?: 'read-only' | 'workspace-write';
   checkRunning?: () => void;
   resumeCompletedFrom?: string;
+  writerRefusal?:readonly string[];
   resumeInterruptedFrom?:InterruptedImplementationCapture;
   formalReview?:true;
   verifySubscription?:(account:Record<string,any>,config:Record<string,any>,usage:Record<string,any>)=>void;
@@ -280,11 +281,13 @@ export class BoundedCodexSession {
     if(o.readonlyMessage!==undefined&&(o.readonlyMessage!==true||o.gate||!o.control||!o.persistent||!o.arrangementSource||!['reviewer','verifier_fact','issue_owner','acceptance'].includes(o.role))||['issue_owner','acceptance'].includes(o.role)&&!o.readonlyMessage)throw new Error('native_message_profile_required');
     if(o.persistent!==undefined&&(typeof o.persistent!=='boolean'||o.persistent&&(!o.control||o.gate)))throw new Error('native_persistence_requires_owned_no_tool_profile');
     if(o.resumeFrom!==undefined&&(!o.persistent||resolve(o.resumeFrom)!==o.resumeFrom))throw new Error('native_resume_requires_exact_owned_source');
+    if(o.nativeProject?.writerRefusal!==undefined&&(!o.nativeProject.resumeCompletedFrom||!nativeReviewer||
+       o.candidate.kind!=='github-pr'||!validRefusalList(o.nativeProject.writerRefusal)))throw new Error('formal_resume_original_changed');
     if(o.nativeProject?.resumeCompletedFrom!==undefined&&((o.role!=='implementer'&&!(o.role==='reviewer'&&o.nativeProject.formalReview&&
       (o.candidate.kind==='local-git'&&o.candidate.repository==='local/project-issue-review'||
        o.candidate.kind==='github-pr'&&o.formalMaterialPaging&&o.dispatchGate&&
        reviewCaptureDirectory.test(o.nativeProject.resumeCompletedFrom.slice(o.operation.length+1))&&
-       o.directory===o.nativeProject.resumeCompletedFrom+'-continued')))||
+       o.directory===o.nativeProject.resumeCompletedFrom+'-continued'.repeat(1+(o.nativeProject.writerRefusal?.length??0)))))||
       resolve(o.nativeProject.resumeCompletedFrom)!==o.nativeProject.resumeCompletedFrom||
       !o.nativeProject.resumeCompletedFrom.startsWith(o.operation+'/')||o.nativeProject.resumeCompletedFrom===o.directory))
       throw new Error('native_resume_requires_exact_owned_source');
@@ -405,6 +408,8 @@ export class BoundedCodexSession {
   private async initialize() {
     const o = this.o;
     const interruption=o.nativeProject?.resumeInterruptedFrom;
+    const refusal=o.nativeProject?.writerRefusal?
+      await checkedWriterRefusal(o.nativeProject.resumeCompletedFrom!,o.operation,o.executable,o.nativeProject.writerRefusal):null;
     const nativeResume=interruption?await interruptedImplementationThread(interruption,'resume',o.nativeProject?.apiAccount):
       o.nativeProject?.resumeCompletedFrom?await completedNativeThread(o.nativeProject.resumeCompletedFrom,o.role,'resume',o.nativeProject.apiAccount):undefined;
     if(nativeResume&&(canonical(nativeResume.binding.candidate)!==canonical(o.candidate)||nativeResume.executable!==o.executable||
@@ -557,6 +562,7 @@ export class BoundedCodexSession {
         const original=before?.thread??(await this.request('thread/read',{threadId,includeTurns:true})).thread;
         verifyImplementationHistory(original,nativeResume,nativeResume.binding.workspace);
         o.nativeProject!.checkRunning?.();
+        refusal?.assertCurrent();
         nativeResumeReplyId=this.requestId+1;
         const resumed=await this.request('thread/resume',{threadId,cwd,excludeTurns:true,
           ...(o.nativeProject!.restriction?{sandbox:o.nativeProject!.restriction}:{})});
@@ -566,7 +572,7 @@ export class BoundedCodexSession {
           throw new Error('native_resume_identity_changed');
         save(join(o.directory,'implementation-resume.json'),interruption?
           {interruption,proofSha256:nativeResume.proofSha256}:{source:o.nativeProject!.resumeCompletedFrom,proofSha256:nativeResume.proofSha256,
-            ...(before?{before:before.digest}:{})});
+            ...(before?{before:before.digest}:{}),...(refusal?{writerRefusal:o.nativeProject!.writerRefusal}:{})});
         return resumed;
       })():o.nativeProject ? await this.request('thread/start', {
         ...codexThreadChoice(o.aiModel), cwd,
@@ -968,7 +974,7 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
  const status=await value('capture-status.json'),truncated=stop.reason==='executor_output_limit';
  if(binding.role!=='reviewer'||binding.candidate.kind!=='github-pr'||!binding.formalMaterialPaging||
     !directory.startsWith(binding.run+'/')||!reviewCaptureDirectory.test(directory.slice(binding.run.length+1))||
-    (link?directory!==link.source+'-continued':directory.endsWith('-continued'))||
+    (link?link.writerRefusal!==undefined&&!validRefusalList(link.writerRefusal)||directory!==link.source+'-continued'.repeat(1+(link.writerRefusal?.length??0)):directory.endsWith('-continued'))||
     !await originalProcessEnded(directory,process.pid,use)||exit.code!==0||exit.signal!==null||
     stop.stage!=='turn_rejected'||canonical(stop.turnIds)!==canonical(binding.turnIds)||
     await exists(join(directory,'completed.json'))||await exists(join(directory,'native-cyber-refusal.json')))fail();
@@ -1218,7 +1224,7 @@ export async function verifyInterruptedIssueReview(source:InterruptedImplementat
   if(source.issueReview!==true)throw new Error('native_resume_requires_exact_owned_source');
   await interruptedImplementationThread(source,readingReviewHistory()?'history':'resume');
 }
-function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string;
+export function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string;
     previousMessages?:FormalMessage[]},workspace:string){
   const expected=original.interruptedReviewTurn?[[original.interruptedReviewTurn,'interrupted']]:[];
   if(original.previousMessages){
@@ -1250,12 +1256,20 @@ export async function verifyCapturedImplementationResume(directory:string,bindin
 }
 // Return the already verified ancestor. Reopening a long audit must visit
 // each closed transport once, including the two original history reads.
+function validRefusalList(value:unknown){
+  return Array.isArray(value)&&value.length>0&&value.length<=128&&value.every(v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v));
+}
+async function checkedWriterRefusal(source:string,run:string,executable:string,digests:readonly string[]){
+  const {verifiedWriterChecks}=await import('./formal-review-writer.js');
+  return verifiedWriterChecks(source,run,executable,digests);
+}
 async function capturedResumeSource(directory:string,binding:ResultBinding,sent:any[],raw:Buffer,use:ThreadUse){
  const read=async(name:string)=>JSON.parse((await regular(join(directory,name),nativeCaptureFileLimit)).toString());
   const link=await read('implementation-resume.json');
   if(!link.interruption&&(typeof link.source!=='string'||!link.source.startsWith(binding.run+'/')||resolve(link.source)!==link.source||link.source===directory))
     throw new Error('native_resume_requires_exact_owned_source');
-  if(binding.candidate.kind==='github-pr'&&(link.interruption||directory!==link.source+'-continued'||
+  if(link.writerRefusal!==undefined&&!validRefusalList(link.writerRefusal))throw new Error('formal_resume_original_changed');
+  if(binding.candidate.kind==='github-pr'&&(link.interruption||directory!==link.source+'-continued'.repeat(1+(link.writerRefusal?.length??0))||
      !reviewCaptureDirectory.test(link.source.slice(binding.run.length+1))))
     throw new Error('formal_resume_original_changed');
   const settings=await exists(join(directory,'native-project.json'))?await read('native-project.json'):undefined;
@@ -1272,6 +1286,10 @@ async function capturedResumeSource(directory:string,binding:ResultBinding,sent:
     original.binding.run!==binding.run&&original.binding.workspace!==binding.workspace&&original.binding.sessionId===binding.sessionId&&
     original.binding.threadId===binding.threadId&&canonical(original.binding.candidate)===canonical(binding.candidate):
     scope(original.binding)===scope(binding);
+  if(link.writerRefusal!==undefined){
+    if(binding.candidate.kind!=='github-pr'||!link.before||!link.writerRefusal)throw new Error('formal_resume_original_changed');
+    await checkedWriterRefusal(link.source,binding.run,launch.command,link.writerRefusal);
+  }
   const probe=link.before!==undefined&&binding.candidate.kind==='github-pr'?await formalThreadProbe(directory,original.binding):null;
   if(link.before!==undefined&&(!probe||probe.digest!==link.before||probe.command!==launch.command))
     throw new Error('formal_resume_original_changed');

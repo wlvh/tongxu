@@ -94,7 +94,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const codexFiles=(lane:string)=>(lane==='correctness'?nativePrimary:nativePeer&&contingency)?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles;
   const impactSystem=host.request.effectiveSystems?.peer??prompts.impact.system;
   if(contingency&&(!host.request.effectiveSystems||correctnessSystem===impactSystem))throw new Error('formal_peer_prompt_not_distinct');
-  let {gpt,kimi,codexPeer}=host.dual,retain=false,closingPeerForFix=false;
+  let {gpt,kimi,codexPeer}=host.dual,retain=false,closingPeerForFix=false,openingScope=false;
   let lastCorrectness:unknown;
   let peerFinal:{input:string;sessionId:string;requestId:number;final:string}|undefined;
   let lastCodexPeer:unknown;
@@ -103,8 +103,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const outputReserve=expanded?reviewExtraBytes:0;
   const continuation=host.dual.continuation??await originalReviewBeforePage(host);
   if(continuation)host.dual.continuation=continuation;
+  const writerRefusal=continuation&&'writerRefusal' in continuation.summary?continuation.summary.writerRefusal:undefined;
   const laneDirectory=(lane:string)=>!continuation?join(host.directory,key(lane+'-initial').replace('/','-')):
-    lane==='correctness'?continuation.primarySource+'-continued':continuation.peerDestination;
+    lane==='correctness'?continuation.primarySource+'-continued'.repeat(1+(writerRefusal?.length??0)):continuation.peerDestination;
   const appendPrevious=(files:Record<string,Buffer>)=>{
     if(continuation){
       files['source-continuation.json']=Buffer.from(canonical(continuation.summary));
@@ -170,13 +171,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
              page.returned.proof.native.sessionId!==continuation.sessionId||!kimi)
             throw new Error('formal_resume_original_changed');
         }else if(stage.key!==continuation.summary.next||!continuation.repair&&stage.inputSha256!==continuation.summary.inputSha256||
-            !continuation.repair&&await exists(laneDirectory('impact')))throw new Error('formal_resume_original_changed');
+            !continuation.repair&&!writerRefusal&&await exists(laneDirectory('impact')))throw new Error('formal_resume_original_changed');
         if(await exists(laneDirectory('correctness')))throw new Error('formal_resume_original_changed');
         await host.refreshReviewInput(stage,true);
         await continuation.currentPeer();
       }else if(!initial||await exists(stage.directory))throw new Error('formal_original_reviewer_context_not_owned');
       const readonly=nativePrimary?null:await host.reviewGate();
       const workspace=nativePrimary?await host.nativeReviewWorkspace():null;
+      openingScope=name==='repair-scope';
       gpt=host.dual.gpt=await BoundedCodexSession.start({
         ...selectedProviderOptions(host.aiSelections?.reviewer,'codex',config.codexExecutable),
         directory:laneDirectory('correctness'),operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
@@ -184,7 +186,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
         ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
         ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,verifySubscription:host.verifySubscription,
-          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.primarySource}:{}),
+          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.primarySource,...(writerRefusal?{writerRefusal}:{})}:{}),
           checkRunning:()=>host.observeReview(host.activeStage())}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
           check:async()=>{await host.refresh(host.activeStage());},
@@ -194,6 +196,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           if(nativePrimary&&active.role!=='fix')await host.nativeReviewWorkspace();},
         beforeSendSync:()=>host.assertCombinationCurrent(),toolResponseGate:effect=>host.effect(host.activeStage(),effect),dispatchGate:effect=>host.submit(host.activeStage(),effect)
       });
+      openingScope=false;
     }
     if(bytes){
       await privateDirectory(stage.directory,!await exists(stage.directory));
@@ -778,7 +781,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       return await host.finish({status:'needs_evidence',candidate:source,reason,
         ...(error instanceof FormalCaptureBudgetExceeded?{unsentStage:attemptedStage}:{}),originalClosure});
     }
-    retain=!(error instanceof Error&&['repair_revoked','formal_agy_response_format_invalid'].includes(error.message))&&
+    // No prompt has left the registered scope check when opening its
+    // original thread failed. Close the idle peer so cold recovery can
+    // verify its exact history instead of waiting on an abandoned client.
+    retain=!openingScope&&!(error instanceof Error&&['repair_revoked','formal_agy_response_format_invalid'].includes(error.message))&&
       !closingPeerForFix&&host.retainDual();
     throw error;
   }
