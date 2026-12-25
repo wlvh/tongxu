@@ -1299,18 +1299,25 @@ export class FormalReviews{
       roundInputs.at(-1)?.stage.key===roundPrefix+'fix'&&roundInputs.some(s=>s.stage.key===roundPrefix+'repair-scope')&&
       !!lstatSync(join(testDirectory,'input.json'),{throwIfNoEntry:false})?.isFile()&&
       !['runtime','test-continuation.json','result.json'].some(n=>lstatSync(join(testDirectory,n),{throwIfNoEntry:false}));
-    const fixContinuation=f.events.findLast(e=>e.kind==='formal_review_fix_continued')?.data as FixContinuation|undefined;
-    const canResumeInterruptedFix=!!(holdsTarget&&!stopped&&!stored&&!failedFix&&!captureGap&&!fixContinuation&&
+    const fixKey=roundPrefix+'fix';
+    const fixContinuations=f.events.filter(e=>e.kind==='formal_review_fix_continued'&&e.data.key===fixKey)
+      .map(e=>e.data as FixContinuation);
+    const fixContinuation=fixContinuations.at(-1);
+    // A preceding interruption is consumed by its continuation. Never offer a
+    // second attempt on the strength of an earlier waiting event.
+    const lastSend=f.events.findLastIndex(e=>e.data.key===fixKey&&
+      (e.kind==='formal_review_fix_continued'||e.kind==='formal_review_stage_dispatched'));
+    const canResumeInterruptedFix=!!(holdsTarget&&!stopped&&!stored&&!failedFix&&!captureGap&&lastSend>=0&&
       !fixWorkspaceRelease&&f.request.workflowReview&&f.request.nativePrimaryWorkspace&&f.request.nativePeerWorkspace&&
       formalPeerIsAgy(f.request)&&f.request.nativePrimaryWorkspace.restriction!=='read-only'&&
       !f.request.projectWork&&!f.request.projectWorkTest&&!f.request.projectCombination&&!f.request.supplementVerification&&
       !f.request.budgets.length&&lastPage?.stage.key===roundPrefix+'fix'&&lastPage.dispatched&&!lastPage.returned&&
       roundStages.at(-2)?.stage.key===roundPrefix+'repair-scope'&&
       roundStages.slice(0,-1).every(s=>s.dispatched&&s.returned&&s.stage.role!=='fix')&&
-      f.events.some(e=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&
+      f.events.slice(lastSend+1).some(e=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&
         e.data.detail?.reason==='formal_candidate_no_longer_current'));
     const existingCredits=this.creditApproval(f,id);
-    return {fixContinuation,canResumeInterruptedFix,...(existingCredits?{existingCredits}:{}),holdsTarget,generation:op.generation,canResumePreparedTest,canResumeReviewPage,closedBeforeReport,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    return {fixContinuations,fixContinuation,canResumeInterruptedFix,...(existingCredits?{existingCredits}:{}),holdsTarget,generation:op.generation,canResumePreparedTest,canResumeReviewPage,closedBeforeReport,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{
@@ -1426,6 +1433,9 @@ export class FormalReviews{
       if(!state.canResumeInterruptedFix||!decision||!dispatched||returned||proof.operation!==id||
          stage.role!=='fix'||stage.action.action!=='implement'||stage.inputSha256!==proof.inputSha256||
          stage.authorization!==state.request.authorization.implement||proof.sessionId!==original?.sessionId||
+         proof.previousInputSha256!==(state.fixContinuation?.followupSha256??stage.inputSha256)||
+         state.fixContinuations.some((c:FixContinuation)=>c.priorTurnId===proof.priorTurnId||c.followupSha256===proof.followupSha256||
+           c.leaseGeneration!==proof.leaseGeneration||c.interruptedCaptureSha256===proof.interruptedCaptureSha256)||
          decision.scope.publication!==false||hash(canonical(decision.scope))!==proof.scopeSha256)
         throw new Error('formal_fix_original_effect_unverified');
       this.event('fix_continued',id,proof);
@@ -1507,17 +1517,22 @@ export class FormalReviews{
     if(s.stage.role==='fix'&&request.workflowReview){
       const scope=this.checkedRepairScope(id);
       if(scope){
-        const continued=this.fixed(id).events.find(e=>e.kind==='formal_review_fix_continued'&&e.data.key===key)?.data;
+        const chain=this.state(id).fixContinuations,continued=chain.at(-1);
         if(continued){
-          const next=originalCodexStageInput(originals['stdin.ndjson']!,{...s.stage,inputSha256:continued.followupSha256});
-          const body=next?.taskAndEvidence;
           if(!request.nativePrimaryWorkspace||!originals['interrupted-stdin.ndjson']||!originals['implementation-resume.json']||
-             proof.followupSha256!==continued.followupSha256||proof.native?.sessionId!==continued.sessionId||
-             proof.native.turnId===continued.priorTurnId||hash(canonical(scope))!==continued.scopeSha256||
-             hash(originals['source-continuation.json']!)!==hash(canonical(continued))||
-             body?.stage!=='continue-interrupted-repair'||body.originalInputSha256!==s.stage.inputSha256||
-             body.previousTurnId!==continued.priorTurnId||canonical(body.repairScope)!==canonical(scope))
+             proof.followupSha256!==continued.followupSha256||
+             hash(originals['source-continuation.json']!)!==hash(canonical(continued)))
             throw new Error('formal_fix_original_effect_unverified');
+          for(const [i,c] of chain.entries()){
+            const stdin=originals[i===chain.length-1?'stdin.ndjson':'interrupted-stdin-'+(i+1)+'.ndjson'];
+            const body=stdin&&originalCodexStageInput(stdin,{...s.stage,inputSha256:c.followupSha256})?.taskAndEvidence;
+            if(c.key!==key||c.inputSha256!==s.stage.inputSha256||proof.native?.sessionId!==c.sessionId||
+               proof.native.turnId===c.priorTurnId||hash(canonical(scope))!==c.scopeSha256||
+               (c.previousInputSha256??s.stage.inputSha256)!==(i?chain[i-1]!.followupSha256:s.stage.inputSha256)||
+               body?.stage!=='continue-interrupted-repair'||body.originalInputSha256!==s.stage.inputSha256||
+               body.previousTurnId!==c.priorTurnId||body.treeSha256!==c.treeSha256||body.indexSha256!==c.indexSha256||
+               canonical(body.repairScope)!==canonical(scope))throw new Error('formal_fix_original_effect_unverified');
+          }
         }else if(proof.followupSha256)throw new Error('formal_fix_original_effect_unverified');
         const saved=originalCodexStageInput(originals[continued?'interrupted-stdin.ndjson':'stdin.ndjson']!,s.stage);
         const input=request.nativePrimaryWorkspace?saved?.taskAndEvidence:saved;

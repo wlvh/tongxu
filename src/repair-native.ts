@@ -567,7 +567,7 @@ export class BoundedCodexSession {
         const resumed=await this.request('thread/resume',{threadId,cwd,excludeTurns:true,
           ...(o.nativeProject!.restriction?{sandbox:o.nativeProject!.restriction}:{})});
         const current=await this.request('thread/read',{threadId,includeTurns:true});
-        verifyImplementationHistory(current.thread,nativeResume,cwd);
+        verifyImplementationHistory(current.thread,nativeResume,cwd,original);
         if(!sameOwnedThread(resumed.thread,{...nativeResume.binding,workspace:cwd})||resumed.model!==nativeResume.model||resumed.modelProvider!==nativeResume.modelProvider)
           throw new Error('native_resume_identity_changed');
         save(join(o.directory,'implementation-resume.json'),interruption?
@@ -935,8 +935,26 @@ async function formalThreadProbe(directory:string,binding:ResultBinding,start?:{
  return {thread:replies[0].result.thread,digest:hash(canonical(files.map(bytes=>hash(bytes)))),command:opened.command};
 }
 type FormalCommand={id:string;command:string;declinedIn?:string;
+  requireFailedTail?:{processId:string;startedAtMs:number;lastEventMs:number;exitMs:number};
   outcome?:{cwd:string;status:'completed'|'failed';exitCode:number}};
-type FormalMessage={turnId:string;input:string;final:string|null;commands?:FormalCommand[];interruptedAnswer?:string};
+type FormalMessage={turnId:string;input:string;final:string|null;commands?:FormalCommand[];interruptedAnswer?:string;
+  repairInputSha256?:string;compactions?:{id:string;startedAtMs:number;completedAtMs:number}[]};
+
+function repairCompactions(events:any[]){
+ const starts=events.filter(e=>e.method==='item/started'&&e.params.item.type==='contextCompaction');
+ const ends=events.filter(e=>e.method==='item/completed'&&e.params.item.type==='contextCompaction');
+ if(starts.length!==ends.length||new Set(starts.map(e=>e.params.item.id)).size!==starts.length)
+   throw Error('formal_exchange_interruption_unconfirmed');
+ return starts.map((start,i)=>{
+   const end=ends[i],a=start.params.item,b=end.params.item;
+   if(!a.id||typeof a.id!=='string'||a.id!==b.id||events.indexOf(start)>=events.indexOf(end)||
+      !Number.isSafeInteger(a.startedAtMs)||a.completedAtMs!==null||a.startedAtMs!==b.startedAtMs||
+      !Number.isSafeInteger(b.completedAtMs)||b.completedAtMs<a.startedAtMs||
+      start.params.startedAtMs!==a.startedAtMs||end.params.completedAtMs!==b.completedAtMs)
+     throw Error('formal_exchange_interruption_unconfirmed');
+   return {id:a.id,startedAtMs:b.startedAtMs,completedAtMs:b.completedAtMs};
+ });
+}
 
 // A negative reply does not authorize a command. Accept it in an
 // interrupted read-only transport only when both directions agree and
@@ -1016,16 +1034,37 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    // A stale source can interrupt a dispatched repair. Prove which request
    // it was here. The host must still recheck the current candidate, scope,
    // retained changes and writer before the next input.
-   const task=JSON.parse(text).taskAndEvidence;
-   const repair=task?.stage==='authorized-repair';
+   const envelope=JSON.parse(text),task=envelope.taskAndEvidence;
+   const continuation=task?.stage==='continue-interrupted-repair';
+   const repair=task?.stage==='authorized-repair'||continuation;
+   let repairInputSha256:string|undefined;
    if(stop.reason==='formal_candidate_no_longer_current'&&!repair)fail();
    if(repair){
      const files=task.authorizedFiles,scope=task.repairScope;
      if(!link||truncated||task.checkpoint!==undefined||!Array.isArray(scope?.selected)||!scope.selected.length||scope.publication!==false||
-        scope.batchSha256!==task.batch?.sha256||files?.publishing!==false||files.range!=='private_project_checkout'||
-        canonical(files.candidate)!==canonical(binding.candidate)||task.material?.sha256!==binding.inputManifestSha256||
+        files?.publishing!==false||files.range!=='private_project_checkout'||canonical(files.candidate)!==canonical(binding.candidate)||
         canonical(inputs[i].subjectCandidate)!==canonical(binding.candidate)||canonical(intent.subjectCandidate)!==canonical(binding.candidate)||
         canonical(request.params.outputSchema)!==canonical(inputs[i].schema)||canonical(task.responseShape)!==canonical(inputs[i].schema))fail();
+     // The previous turn advances with each interruption. The scope and
+     // input digest must always resolve back to the first authorized repair.
+     const priorTurn=messages.at(-1);
+     if(continuation){
+       if(count!==1||prior?.status!=='interrupted'||!priorTurn?.repairInputSha256||priorTurn.final!==null||
+          priorTurn.turnId!==task.previousTurnId||priorTurn.repairInputSha256!==task.originalInputSha256||
+          canonical(task.candidate)!==canonical(binding.candidate)||!link.before||link.writerRefusal||
+          settings.model!==prior?.model||settings.modelProvider!==prior?.modelProvider||
+          !/^[a-f0-9]{64}$/.test(task.treeSha256)||!/^[a-f0-9]{64}$/.test(task.indexSha256))fail();
+       const original=JSON.parse(priorTurn!.input);
+       if(!isDeepStrictEqual(envelope.rolePolicy,original.rolePolicy)||
+          !isDeepStrictEqual(scope,original.taskAndEvidence.repairScope)||
+          !isDeepStrictEqual(files,original.taskAndEvidence.authorizedFiles)||
+          !isDeepStrictEqual(task.responseShape,original.taskAndEvidence.responseShape))fail();
+       repairInputSha256=priorTurn!.repairInputSha256;
+     }else{
+       if(priorTurn?.repairInputSha256||scope.batchSha256!==task.batch?.sha256||
+          task.material?.sha256!==binding.inputManifestSha256)fail();
+       repairInputSha256=hash(text);
+     }
    }
    const events=received.filter(e=>e.params?.threadId===binding.threadId&&e.params?.turnId===turnId);
    const starts=events.filter(e=>e.method==='item/started').map(e=>e.params.item);
@@ -1046,17 +1085,32 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
    const interruptedAnswer=truncated?events.filter(e=>e.method==='item/agentMessage/delta'&&e.params.itemId===answers[0].id)
      .map(e=>e.params.delta).join(''):undefined;
    const commands:FormalCommand[]=starts.filter(a=>a.type==='commandExecution').map(({id,command})=>({id,command,declinedIn:declined.get(id)}));
-   if(repair&&events.filter(e=>e.method==='item/completed'&&e.params.item.type==='commandExecution').length!==commands.length)fail();
+   const compactions=repair?repairCompactions(events):undefined;
+   const localEnds=events.filter(e=>e.method==='item/completed'&&e.params.item.type==='commandExecution');
+   const lostTail=continuation&&stop.reason==='formal_candidate_no_longer_current'&&!pairs.length&&
+     binding.sourceKind==='native_capture'&&localEnds.length===commands.length-1;
+   if(repair&&!lostTail&&localEnds.length!==commands.length)fail();
    // A sleep can cut the local wire before the original command's exit.
-   // Only an interrupted first review may defer an absent terminal to the
-   // separate closed-thread lookup and the two native history reads. A local
-   // conflicting terminal is never overridden by a later observation.
+   // A continued repair may lose one local terminal at shutdown. Require
+   // both provider reads to prove this exact command was the final item,
+   // failed with -1 after the local stream ended and before exit. Never
+   // replace a conflicting local result or infer success from an exit.
    const first=!link&&!truncated&&count===1;
    if(truncated&&!interruptedAnswer||commands.some(c=>typeof c.id!=='string'||!c.id||typeof c.command!=='string')||
       new Set(commands.map(c=>c.id)).size!==commands.length||commands.some(c=>{
         const terminal=events.filter(e=>e.method==='item/completed'&&e.params.item.id===c.id);
+        if(!terminal.length&&lostTail){
+          const start=starts.find(a=>a.id===c.id),lastEventMs=received.at(-1).emittedAtMs,exitMs=Date.parse(exit.at);
+          if(start?.type!=='commandExecution'||start.source!=='unifiedExecStartup'||start.status!=='inProgress'||
+             start.exitCode!==null||start.completedAtMs!==null||start.cwd!==binding.workspace||
+             typeof start.processId!=='string'||!/^\d+$/.test(start.processId)||!Number.isSafeInteger(start.startedAtMs)||
+             !Number.isSafeInteger(lastEventMs)||start.startedAtMs>lastEventMs||!Number.isSafeInteger(exitMs)||lastEventMs>=exitMs)return true;
+          c.requireFailedTail={processId:start.processId,startedAtMs:start.startedAtMs,lastEventMs,exitMs};
+          return false;
+        }
         if(!terminal.length)return !first||!!c.declinedIn;
-        if(terminal.length!==1||terminal[0].params.item.command!==c.command||!ended(terminal[0].params.item,turnId))return true;
+        if(terminal.length!==1||terminal[0].params.item.type!=='commandExecution'||
+           terminal[0].params.item.command!==c.command||!ended(terminal[0].params.item,turnId))return true;
         if(repair&&!c.declinedIn){
           const start=events.find(e=>e.method==='item/started'&&e.params.item.id===c.id);
           const {cwd,status,exitCode}=terminal[0].params.item;
@@ -1065,7 +1119,8 @@ async function closedReviewDuringAnalysis(directory:string,use:ThreadUse):Promis
         }
         return false;
       }))fail();
-   messages.push({turnId,input:text,final:null,interruptedAnswer,commands});
+   if(lostTail&&commands.filter(c=>c.requireFailedTail).length!==1)fail();
+   messages.push({turnId,input:text,final:null,interruptedAnswer,commands,...(repair?{repairInputSha256,compactions}:{})});
  }
  return {binding,executable:launch.command,model:settings.model,modelProvider:settings.modelProvider,status:'interrupted',previousMessages:messages,
    proofSha256:hash(canonical([prior?.proofSha256??null,status,process,exit,stop,binding]))};
@@ -1250,7 +1305,7 @@ export async function verifyInterruptedIssueReview(source:InterruptedImplementat
   await interruptedImplementationThread(source,readingReviewHistory()?'history':'resume');
 }
 export function verifyImplementationHistory(thread:any,original:{binding:ResultBinding;status:'completed'|'interrupted';interruptedReviewTurn?:string;
-    previousMessages?:FormalMessage[]},workspace:string){
+    previousMessages?:FormalMessage[]},workspace:string,before?:any){
   const expected=original.interruptedReviewTurn?[[original.interruptedReviewTurn,'interrupted']]:[];
   if(original.previousMessages){
     for(const m of original.previousMessages)expected.push([m.turnId,m.final===null?'interrupted':'completed']);
@@ -1258,7 +1313,19 @@ export function verifyImplementationHistory(thread:any,original:{binding:ResultB
   if(original.previousMessages?.some((previous,i)=>{
     const items=thread?.turns?.[i]?.items;
     if(!Array.isArray(items))return true;
+    if(previous.repairInputSha256&&!['idle','notLoaded'].includes(thread.status?.type))return true;
     const users=items.filter(item=>item.type==='userMessage'),finals=items.filter(item=>item.type==='agentMessage'&&item.phase==='final_answer');
+    if(previous.compactions&&!isDeepStrictEqual(previous.compactions,items.filter(item=>item.type==='contextCompaction')
+       .map(({id,startedAtMs,completedAtMs})=>({id,startedAtMs,completedAtMs}))))return true;
+    const tail=previous.commands?.find(command=>command.requireFailedTail);
+    if(tail){
+      const expected=tail.requireFailedTail!,last=items.at(-1);
+      if(last?.type!=='commandExecution'||last.id!==tail.id||last.command!==tail.command||last.cwd!==workspace||
+         last.source!=='unifiedExecStartup'||last.processId!==expected.processId||last.startedAtMs!==expected.startedAtMs||
+         last.status!=='failed'||last.exitCode!==-1||!Number.isSafeInteger(last.completedAtMs)||
+         last.completedAtMs<expected.lastEventMs||last.completedAtMs>expected.exitMs||
+         before&&!isDeepStrictEqual(last,before.turns?.[i]?.items?.at(-1)))return true;
+    }
     return users.length!==1||users[0].content?.length!==1||users[0].content[0].text!==previous.input||
       (previous.final!==null?finals.length!==1||finals[0].text!==previous.final:
         (previous.interruptedAnswer?finals.length!==1||finals[0].text!==previous.interruptedAnswer:finals.length!==0)||!previous.commands||
@@ -1329,8 +1396,9 @@ async function capturedResumeSource(directory:string,binding:ResultBinding,sent:
      histories.length!==(probe?1:2)||!probe&&histories[0].id>=resume.id||histories.at(-1).id<=resume.id||
      histories.some(m=>m.params?.threadId!==binding.threadId||m.params?.includeTurns!==true||reply(m.id).length!==1)||
      sent.filter(m=>m.method==='turn/start').some(m=>m.id<=histories.at(-1).id))throw new Error('native_resume_original_scope_changed');
-  verifyImplementationHistory(probe?.thread??reply(histories[0].id)[0]?.result?.thread,original,original.binding.workspace);
-  verifyImplementationHistory(reply(histories.at(-1).id)[0]?.result?.thread,original,binding.workspace);
+  const before=probe?.thread??reply(histories[0].id)[0]?.result?.thread;
+  verifyImplementationHistory(before,original,original.binding.workspace);
+  verifyImplementationHistory(reply(histories.at(-1).id)[0]?.result?.thread,original,binding.workspace,before);
   const resumed=reply(resume.id);
   if(resumed.length!==1||resumed[0]?.result?.model!==original.model||resumed[0]?.result?.modelProvider!==original.modelProvider||
      !sameOwnedThread(resumed[0]?.result?.thread,binding))

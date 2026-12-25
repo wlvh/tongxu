@@ -338,6 +338,7 @@ export async function confirmPageContinuation(continuation:ReviewContinuation,di
 // Mint its proof only after the same thread has answered both history probes.
 export type FixContinuation=Omit<ConfirmedPageContinuation,'seat'>&{
  controllerPid:number;leaseGeneration:string;scopeSha256:string;treeSha256:string;indexSha256:string;
+ previousInputSha256?:string;
 };
 const checkedFixes=new WeakSet<FixContinuation>();
 export function assertFixContinuation(value:FixContinuation){
@@ -348,7 +349,7 @@ export async function confirmFixContinuation(operation:string,
  directory:string,followupSha256:string){
  const {primarySource,stage,native,history,lease,scopeSha256,treeSha256,indexSha256}=inspected;
  const previous=history.previousMessages.at(-1)!;
- if(directory!==primarySource+'-continued'||hash(previous.input)!==stage.inputSha256||previous.final!==null||
+ if(directory!==primarySource+'-continued'||hash(previous.input)!==inspected.previousInputSha256||previous.final!==null||
     !stage.key.endsWith('/fix')||stage.role!=='fix'||stage.inputSha256===followupSha256)return fail();
  const read=(name:string)=>regular(join(directory,name),reviewFileBytes(name,nativeCaptureFileLimit));
  const binding=JSON.parse((await read('binding.json')).toString()),sent=frames(await read('stdin.ndjson'));
@@ -360,7 +361,7 @@ export async function confirmFixContinuation(operation:string,
  await verifyCapturedImplementationResume(directory,binding,sent,await read('stdout.ndjson'));
  inspected.check();
  const proof=Object.freeze({operation,key:stage.key,inputSha256:stage.inputSha256,followupSha256,sessionId:native.sessionId,
-   priorTurnId:previous.turnId,interruptedCaptureSha256:history.proofSha256,controllerPid:process.pid,
+   previousInputSha256:inspected.previousInputSha256,priorTurnId:previous.turnId,interruptedCaptureSha256:history.proofSha256,controllerPid:process.pid,
    leaseGeneration:lease.generation,scopeSha256,treeSha256,indexSha256});
  checkedFixes.add(proof);
  return proof;

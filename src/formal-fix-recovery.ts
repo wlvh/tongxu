@@ -45,7 +45,8 @@ export async function recoverEndedFormalFix(records:FormalReviews,state:State){
   const json=async(path:string,limit?:number)=>JSON.parse((await read(path,limit)).toString());
   const lease=JSON.parse((await regular(join(workspace,'.git','tongxu-writer.json'))).toString()) as Lease;
   if(lease.operation!==operation||lease.status!=='held')unknown();
-  for(const pid of new Set([lease.controllerPid,formalTestController(state,lease)])){
+  const controllers=(state.fixContinuations??[]).map((c:{controllerPid:number})=>c.controllerPid);
+  for(const pid of new Set([lease.controllerPid,...controllers,formalTestController(state,lease)])){
     const controller=processState(pid);
     if(controller==='alive')throw new Error(formalFixOriginalControllerActive);
     if(controller!=='ended')unknown();

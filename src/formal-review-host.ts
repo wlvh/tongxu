@@ -1,5 +1,5 @@
 import {confirmFixContinuation} from './formal-review-resume.js';
-import {reviewSegment} from './formal-review-segments.js';
+import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import {observeFormalSubscription,checkOriginalBilling,SubscriptionInspectionError} from './formal-subscription.js';
 import {reviewOutputBytes} from './implementation-capture.js';
@@ -935,7 +935,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const previous=history.previousMessages.at(-1)!;
   const system=this.request.effectiveSystems?.correctness??this.request.workflowReview!.correctness.system;
   const prefix='round-'+this.round+'/',directory=primarySource+'-continued',source=this.request.candidate;
-  if(hash(previous.input)!==stage.inputSha256||hash(system)!==stage.systemSha256||
+  if(hash(previous.input)!==inspected.previousInputSha256||hash(system)!==stage.systemSha256||
      canonical(input.repairScope)!==canonical(repairScope)||input.batch?.sha256!==repairScope.batchSha256||
      canonical(input.fact)!==canonical(fact)||canonical(input.assessed)!==canonical(peer)||await exists(directory))
     throw Error('formal_repair_scope_unverified');
@@ -977,13 +977,17 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     const originals=capture.originals;
     originals['source-continuation.json']=Buffer.from(canonical(proof));
     originals['implementation-resume.json']=await regular(join(directory,'implementation-resume.json'));
-    originals['interrupted-stdin.ndjson']=await regular(join(primarySource,'stdin.ndjson'),nativeCaptureFileLimit);
+    const count=state.fixContinuations.length+1;
+    for(let i=0;i<count;i++){
+      const path=reviewSegmentPath(inspected.originalSource,i);
+      originals['interrupted-stdin'+(i?'-'+i:'')+'.ndjson']=await regular(join(path,'stdin.ndjson'),nativeCaptureFileLimit);
+    }
     const rows=this.roundStages(state),scope=rows.at(-2)!;
     const actor={company:'OpenAI',sessionId:native.sessionId,threadId:native.threadId,turnId:capture.turnId};
     checkOriginals();
     this.record(stage,report,{role:'reviewer',inputSha256:stage.inputSha256,systemSha256:stage.systemSha256,
       candidate:source,completeCapture:true,executionKind:this.request.executionKind,native:actor,
-      followupSha256:proof.followupSha256,captureSegment:reviewSegment(scope,rows)+1},originals);
+      followupSha256:proof.followupSha256,captureSegment:reviewSegment(scope,rows)+count},originals);
     if(report.decision!=='repaired')throw Error('formal_native_fix_report_change_mismatch');
     const fix=await this.commitFix(report,{gate,session,firstSessionId:native.sessionId,firstThreadId:native.threadId});
     await this.closeDual();
