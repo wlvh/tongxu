@@ -1848,3 +1848,29 @@ test('Node discovery counts file-named assertions and rejects empty, skipped and
     assert.equal(result.status,expected,body+result.stdout+result.stderr);
   }
 });
+
+test('both members read the current shared validation without a verification or a delivery',async t=>{
+ const {ProjectChat}=await import('../../src/project-chat.js');
+ const group={id:'receipt',members:[{id:'A'},{id:'B'}]};
+ let current:any=null,checks=0,unavailable=false;
+ t.mock.method(ProjectChat,'observeSharedSupplementMember',()=>group);
+ t.mock.method(ProjectChat,'sharedCombinationCheckpoint',()=>()=>{checks++});
+ const work=Object.assign(Object.create(ProjectWork.prototype),{
+   sharedSource:{root:'fixture'},sharedSupplementPlanning:async()=>({decision:{group}}),
+   sharedMembers:async()=>group.members,sharedSupplementCombination:async(...args:unknown[])=>{
+     assert.equal(args.length,3);assert.equal(args[2],group.members);return current;
+   },checkSharedVerificationSource:async()=>{if(unavailable)throw Error('github_connection_unavailable');}
+ });
+ const scope={repository:{defaultHead:'new-base',defaultBranch:'main'}};
+ for(const member of group.members){
+   current=null;
+   assert.deepEqual(await work.sharedMemberValidation(scope,group.id,member.id),{state:'not_started',B:'new-base',target:'main'});
+   current={state:'failed',H:'failed-current',privateLog:'never exposed'};
+   assert.deepEqual(await work.sharedMemberValidation(scope,group.id,member.id),{state:'failed',H:'failed-current',B:'new-base',target:'main'});
+ }
+ assert.equal(checks,4);
+ current=null;unavailable=true;
+ await assert.rejects(work.sharedMemberValidation(scope,group.id,'A'),/github_connection_unavailable/);
+ await assert.rejects(work.sharedMemberValidation(scope,group.id,'C'),/binding_changed/);
+ await assert.rejects(work.sharedMemberValidation(scope,'foreign','B'),/binding_changed/);
+});

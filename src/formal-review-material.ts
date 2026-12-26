@@ -29,8 +29,8 @@ const changedPaths=async(objects:string,from:string,to:string)=>decode(await git
 type SourceReference={path:string;H:string;object:string;mode:string;sha256:string;bytes:number};
 type DiffReference={from:string;to:string;sha256:string;bytes:number};
 export type ReviewPages={diffs:DiffReference[];sources:SourceReference[]};
-export type ReviewPageQueue=2|3;
-export const currentReviewPageQueue=3;
+export type ReviewPageQueue=2|3|4;
+export const currentReviewPageQueue=4;
 export const primaryReviewPageFile='primary-review-page.json';
 export const nativeReviewBatchBytes=2*1024*1024;
 const sourceReference=({text,...ref}:SourceReference&{text:string})=>ref;
@@ -202,7 +202,7 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
         if(batchBytes+bytes>nativeReviewBatchBytes)await flush();
         batch.push(page);batchBytes+=bytes;
       }
-      if(version===3||version===1&&legacyCoverage)
+      if(version>=3||version===1&&legacyCoverage)
         markDelivered({key:'material:'+id,id,offset,kind:'material'},page.nextOffset);
       if(!nativeBatches)await send(page);
       offset=page.nextOffset;
@@ -224,9 +224,18 @@ export async function continueReviewPages<T extends {coverageGaps:string[]}>(obj
       await send(page);
     }
   }
+  // Each spelling retains its own request, withdrawal and continuation.
+  // Only coalesce the wire delivery after both readers verify the Git bytes.
+  // Older queues must reproduce their original turn order and input hashes.
+  const supplied=new Set<string>();
   for(const request of pending.values()){
     const page=await readRequest(request);
     markDelivered(request,page.nextOffset);
+    if(version===4&&'object' in page){
+      const range=canonical([page.H,page.path,page.object,page.mode,page.sha256,page.offset,page.nextOffset]);
+      if(supplied.has(range))continue;
+      supplied.add(range);
+    }
     await send(page);
   }
   return result;

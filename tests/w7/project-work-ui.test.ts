@@ -849,3 +849,19 @@ test('standalone native commands are answered on their own catalog and request, 
  respond(p,0,{});await flush();respond(p,1,data);await action;
  p.run('gh.epoch++');approve.onclick();assert.equal(p.fetchCalls.length,2);
 });
+
+test('each member sees the current shared attempt alongside older deliveries without sending a request',async()=>{
+ const old='f'.repeat(40),H='9'.repeat(40),B='8'.repeat(40);
+ for(const state of ['failed','not_started','pending_or_unknown','tested']){
+   const p=await workPage();
+   const data={...detail,sharedRequests:[{requestId:'shared',conversationId:summary.conversationId,
+     history:[{H:old,B:'old-base',target:'main'}],validation:{state,H,B,target:'main'}}]};
+   p.run('Object.assign(projectWorkData(),'+JSON.stringify({selected:summary.id,detail:data,works:[summary]})+
+     ");state=null;view='project-work';renderProjectWork();");
+   const root=p.nodes.get('content'),text=bodyText(root);
+   assert.ok(find(root,'查看共同补充 shared'));assert.ok(find(root,'核对历史成果 '+old));
+   assert.ok(text.includes(state==='failed'?'当前共同验证失败，提交 '+H:state==='not_started'?'当前组合尚未验证':
+      state==='tested'?'当前共同验证已通过，交付登记待核':'当前共同验证状态待核'));
+   assert.doesNotMatch(text,/共同组合成果/);assert.equal(p.fetchCalls.length,0);
+ }
+});

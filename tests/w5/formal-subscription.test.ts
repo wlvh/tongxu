@@ -5,6 +5,10 @@ import {BoundedCodexSession} from '../../src/repair-native.js';
 import {formalReviewSchema} from '../../src/formal-review-contract.js';
 import {mkdir,readFile,writeFile} from 'node:fs/promises';
 import {fixture} from './repair-fixture.js';
+import {messageFixture} from '../w6/message-fixture.js';
+import {messageAuthority} from '../w6/message-authority-fixture.js';
+import {formalSeatPrompt} from '../../src/formal-peer-policy.js';
+import type {FormalStage} from '../../src/formal-review-store.js';
 import {captureWorkBilling} from '../../src/project-work-current.js';
 import {canonical} from '../../src/comparison.js';
 import {hash} from '../../src/snapshot.js';
@@ -186,4 +190,126 @@ test('revoking the credit decision inside either send transaction prevents the m
    assert.throws(()=>host.submit(stage,()=>inputs++),/credit_scope_changed/);
    assert.equal(inputs,0);assert.equal(revoked,true);
  }
+});
+
+// Real storage and send gates. Both executables, the owner source and the
+// captured report are local fixtures. The submit callback never calls a model.
+async function creditFixture(t:Parameters<typeof fixture>[0]){
+ const f=await messageFixture(t),owner=await messageAuthority(f,true);
+ owner.a.enableGovernedReceiver();owner.a.enableFormalReviewResources();
+ const records=f.q.formalReviews(),{request:base,trace}=await subscription(t,false,true);
+ const original=owner.a.inspectRecordedDecision(owner.scope.sha);
+ const adoptedScope={adoption:owner.scope.sha,proposal:original.proposal,source:original.source.sourceUrl};
+ const {repository,target,candidate:ref}=owner.request;
+ const issue={number:72,body:'Explicit credit fixture',url:'https://github.com/'+repository+'/issues/72'};
+ const pr=f.q.status().items.find((item:any)=>item.id===f.item).candidate.pr;
+ const candidate={repository,pr,H:ref!.H,B:ref!.B,target,requirementsSha256:hash(canonical({issue,adoptedScope}))};
+ const grant=await owner.adopt({kind:'delegate',adoption:owner.scope.sha,roles:['background'],targets:[target],
+   actions:['receive'],paths:[],resourceRefs:[],expiresAt:new Date(Date.now()+3600000).toISOString()});
+ const request={...base,kind:'tongxu-formal-pr-review',item:f.item,round:1,candidate,budgets:[],prompts:{prompts:{}},
+   material:{issue,adoptedScope,sha256:hash('fixture material'),reviewPages:{}},
+   project:{nativeWorkingTree:true},nativePeerWorkspace:true,nativePrimaryLocalEvidence:'batched',
+   authorization:{...base.authorization,receive:grant.sha},focusedVerification:true,stagedAcceptance:true,
+   aiSelections:{verifier_impact:{tool:'agy',role:'formal_peer',model:'gemini-3-fixture',effort:null}},
+   workflowReview:{correctness:{system:'one'},impact:{system:'two'}},
+   effectiveSystems:{correctness:formalSeatPrompt('one',undefined,true),peer:formalSeatPrompt('two',undefined,true)}
+ } as unknown as FormalFrozenRequest;
+ const op=records.register('credit-check',f.item,request).operation;
+ const approval=await prepareExistingCreditApproval(op,1,request,creditDecision());
+ const {payloadSha256,...binding}=owner.request,action={...binding,action:'receive' as const,formalWorkSha256:request.workSha256};
+ const observations=[owner.scope.observation,grant.observation];
+ owner.a.reserveAction('receive',action,'background',grant.sha,observations);
+ const stage:FormalStage={key:'round-1/correctness-initial',role:'reviewer',actorRole:'background',action,candidate,
+   authorityIntent:'receive',budgetIntent:'receive',authorization:grant.sha,resources:[],inputSha256:hash('initial'),
+   systemSha256:hash('one'),materialSha256:request.material.sha256,directory:join(request.directory,'round-1-correctness-initial')};
+ const host=new QueueFormalRoundHost(f.q,op,request,async()=>{},()=>{});
+ host['observations']=observations;
+ const approve=()=>{
+   const before=records.state(op);
+   assert.deepEqual(records.authorizeExistingCredits(op,approval,true),approval);
+   const after=records.state(op);
+   assert.deepEqual(after.stages,before.stages);
+   assert.equal(after.phase,before.phase);
+   assert.equal(after.canResumeReviewPage,before.canResumeReviewPage);
+   assert.deepEqual(after.existingCredits,approval);
+ };
+ return {records,op,stage,host,approval,trace,approve,observations,owner,request};
+}
+
+for(const phase of ['prepared','waiting'] as const)test('a Pro review can consent before the first input while '+phase,async t=>{
+ const {records,op,stage,approval,host,approve,trace,request}=await creditFixture(t);
+ let invoked=0;
+ const send=()=>host.submit(stage,()=>invoked++);
+ if(phase==='waiting'){
+   await assert.rejects(host['ensureSubscription'](),/formal_subscription_no_credit_limit/);
+   records.progress(op,'waiting',{reason:'formal_subscription_no_credit_limit'});
+ }
+ assert.equal(records.state(op).phase,phase);
+ assert.equal(records.state(op).canResumeReviewPage,false);
+ assert.throws(send,/formal_billing_boundary_unavailable|formal_subscription_no_credit_limit/);
+ assert.equal(invoked,0);
+ assert.throws(()=>records.authorizeExistingCredits(op,approval,false),/credit_scope_changed/);
+ assert.throws(()=>records.authorizeExistingCredits(op,{...approval,route:hash('other')},true),/credit_scope_changed/);
+ const other={...request,candidate:{...request.candidate,H:'a'.repeat(40)}};
+ if(other.candidate.H===request.candidate.H)other.candidate.H='b'.repeat(40);
+ const changed=await prepareExistingCreditApproval(op,1,other,creditDecision());
+ assert.throws(()=>records.authorizeExistingCredits(op,changed,true),/credit_scope_changed/);
+ assert.equal(records.existingCreditApproval(op),undefined);
+ approve();approve();
+ records.prepareStage(op,stage);
+ host.retrySubscription();
+ await host['ensureSubscription']();
+ send();
+ assert.equal(invoked,1);
+ assert.throws(send,/no_resend/);
+ assert.equal(invoked,1);
+ records.stop(op);
+ assert.equal(records.existingCreditApproval(op),undefined);
+ assert.throws(()=>records.authorizeExistingCredits(op,approval,true),/credit_scope_changed/);
+ assert.equal((await readFile(trace,'utf8')).includes('model-input'),false);
+});
+
+test('an approved fee never overrides a revoked review action',async t=>{
+ const {records,op,stage,host,approve,owner}=await creditFixture(t);
+ records.prepareStage(op,stage);
+ records.progress(op,'waiting',{reason:'formal_subscription_no_credit_limit'});
+ approve();
+ await host['ensureSubscription']();
+ await owner.adopt({kind:'revoke',decision:stage.authorization});
+ assert.throws(()=>host.submit(stage,()=>assert.fail('revoked')),/owner_decision_revoked/);
+ assert.equal(records.stage(op,stage.key).dispatched,false);
+});
+
+for(const phase of ['between turns','interrupted turn'] as const)test('credit registration preserves dispatch history: '+phase,async t=>{
+ const {records,op,stage,approval,host,approve,observations}=await creditFixture(t);
+ records.prepareStage(op,stage);
+ records.dispatched(op,stage.key,observations);
+ records.progress(op,'waiting',{reason:'executor_wait_timeout'});
+ assert.throws(()=>records.authorizeExistingCredits(op,approval,true),/credit_scope_changed/);
+ if(phase==='interrupted turn'){
+   await mkdir(stage.directory);
+   await writeFile(join(stage.directory,'native-boundary-failure.json'),'{}');
+   assert.equal(records.state(op).canResumeReviewPage,true);
+   approve();
+   // Inspection eligibility cannot replace actual proof at dispatch.
+   await host['ensureSubscription']();
+   assert.throws(()=>host.submit(stage,()=>assert.fail('duplicate')),/no_resend/);
+   return;
+ }
+ const input=Buffer.from('{"method":"turn/start"}\n');
+ records.returned(op,stage.key,{report:'Storage fixture'},{role:'reviewer',inputSha256:stage.inputSha256,
+   systemSha256:stage.systemSha256,completeCapture:true,executionKind:'native_capture',candidate:stage.candidate},
+   {'stdin.ndjson':input});
+ const next={...stage,key:'round-1/impact-initial',role:'verifier_impact' as const,directory:stage.directory+'-peer'};
+ records.prepareStage(op,next);
+ assert.equal(records.state(op).canResumeReviewPage,false);
+ approve();
+ const repair={...stage,key:'round-1/fix',role:'fix' as const};
+ records.prepareStage(op,repair);
+ assert.throws(()=>records.authorizeExistingCredits(op,approval,true),/credit_scope_changed/);
+ await host['ensureSubscription']();
+ assert.deepEqual(records.existingCreditApproval(op),approval);
+ records.finish(op,{status:'needs_evidence'});
+ assert.equal(records.existingCreditApproval(op),undefined);
+ assert.throws(()=>records.authorizeExistingCredits(op,approval,true),/credit_scope_changed/);
 });

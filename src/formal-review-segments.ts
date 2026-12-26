@@ -60,3 +60,20 @@ export function impactExchangeStage(key:string){
   const m=/^round-[1-9]\d*\/impact-([1-3])(?:-part-([2-4]))?$/.exec(key);
   return m?{round:Number(m[1]),part:Number(m[2]??1)}:null;
 }
+
+// For a stage which did not return a report there is no returned proof.
+// Use the queue's authenticated send or continuation event, never a newest
+// directory lookup. Original inputs keep their own digest throughout.
+export type ReviewDispatch={segment?:number;followupSha256?:string;sessionId?:string;priorTurnId?:string};
+export function dispatchedReviewStage<T extends Stage['stage']>(row:{stage:T;dispatch?:ReviewDispatch}){
+  return {...row.stage,dispatch:row.dispatch};
+}
+export function pendingReviewSegment(stage:Stage['stage']&{dispatch?:ReviewDispatch},prior:Stage[]){
+  const last=prior.at(-1),base=last?reviewSegment(last,prior):0;
+  const resumed=!!stage.dispatch?.followupSha256;
+  const step=resumed&&stage.role==='verifier_impact'&&!impactExchangeStage(stage.key)?2:1;
+  const segment=stage.dispatch?.segment??(base+(resumed?step:0));
+  if(!Number.isSafeInteger(segment)||segment<base||segment>prior.length+3||resumed&&segment!==base+step)
+    throw new Error('formal_resume_original_changed');
+  return segment;
+}

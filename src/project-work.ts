@@ -410,6 +410,27 @@ export class ProjectWork{
       (source.B!==scope.repository.defaultHead||source.target!==scope.repository.defaultBranch)
         ?[{workId:anchor,H,B:source.B,target:source.target}]:[]);
   }
+  // A past success is a history link. To report today's outcome, inspect
+  // the attempt for the current base and the original, approved group.
+  async sharedMemberValidation(scope:ProjectChatScope,receipt:string,memberId:string){
+    if(!this.sharedSource)throw new Error('project_shared_supplement_binding_changed');
+    const group=ProjectChat.observeSharedSupplementMember(this.sharedSource.root,scope,memberId);
+    if(!group||group.id!==receipt||!group.members.some(m=>m.id===memberId))
+      throw new Error('project_shared_supplement_binding_changed');
+    const check=ProjectChat.sharedCombinationCheckpoint(this.sharedSource.root,scope,group);
+    const decision=(await this.sharedSupplementPlanning(group,undefined,true))?.decision;
+    if(!decision)return null;
+    const members=await this.sharedMembers(scope,decision);
+    const current=await this.sharedSupplementCombination(scope,decision,members);
+    if(!current||current.state==='clean'||current.state==='not_started')
+      await this.checkSharedVerificationSource(scope,decision,members);
+    check();
+    const {defaultHead:B,defaultBranch:target}=scope.repository;
+    if(!current||current.state==='clean'||current.state==='not_started')return {state:'not_started',B,target};
+    if(current.state==='failed')return {state:'failed',H:current.H,B,target};
+    // A test without a verified delivery is not a delivery.
+    return {state:current.state==='tested'?'tested': 'pending_or_unknown',B,target};
+  }
   async checkSharedVerificationSource(scope:ProjectChatScope,decision:SharedSupplementDecision,members:CoveredMember[]){
     const {binding,resolved}=this.sharedIntegrationInputs(scope,decision,members);
     await Promise.all(resolved.map(draft=>this.checkIntegrationSource(scope,draft,binding)));

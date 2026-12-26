@@ -15,6 +15,7 @@ const formalTestReasons={
   formal_second_seat_input_unsent:'已核实第二席未收到输入，第一席原报告已保留。',
   owner_authorization_expired:'正式委托已到期，保留已收到的原报告，剩余阶段未完成。',
   formal_agy_response_missing:'Antigravity 回合已结束，原会话没有最终答复。原记录已保留，本轮需要重新取得正式结论。',
+  formal_primary_response_format_invalid:'OpenAI 已交回原文，报告格式未通过校验。请查看原文，仍需正式结论。',
   formal_agy_response_format_invalid:'Antigravity 已交回原文，回复格式未通过校验。原件已保留，本轮需要重新取得可接收的正式结论。',
   formal_agy_permission_interrupted:'已核实 Antigravity 原回合中断，一次性原生许可未获答复，原输入及已收到的报告已保留。',
   formal_original_source_interrupted:'来源连接中断后已核清原审查。保留已收到的报告，本轮审核未完成。',
@@ -58,6 +59,7 @@ async function formalAction(entry,action,body){const result=await workspaceFetch
 async function formalWork(entry,action,operation,expectedProject=formalProject(),options){if(expectedProject!==formalProject())return;const project=formalProject(),data=formalData();if(data.pending)return;data.pending=true;data.error=null;render();let failure=null;try{if(action==='prepare'){const s=await formalAction(entry,'prepare',{requestId:crypto.randomUUID(),...(options?{expectedCandidate:options.candidate,projectWorkId:options.projectWorkId}:{})});if(project!==formalProject())return;await formalAction(entry,'start',{operation:s.operation});}else await formalAction(entry,action,action==='check'?{}:action==='replace-ended'?{operation,round:options}:action==='command-decision'?{operation,...options}:{operation});}catch(error){failure=formalReason(error.message);}finally{data.pending=false;if(project===formalProject()){await loadFormalReviews();if(project===formalProject()&&failure){data.error=failure;render();}}}}
 function formalStageText(stage,showQuestions){
   const raw=stage.result,report=raw?.report&&typeof raw.report==='object'?raw.report:raw;
+  if(stage.rejectedPrimaryReport)return ['OpenAI · '+stage.key,formalReason('formal_primary_response_format_invalid'),stage.rejectedPrimaryReport].join('\n');
   if(stage.rejectedAgyReport)return ['Google · '+stage.key,formalReason('formal_agy_response_format_invalid'),stage.rejectedAgyReport].join('\n');
   if(stage.refusal)return [stage.role+' · '+stage.key,formalReason(stage.refusal.reason),
     stage.refusal.provider+' · '+stage.refusal.model,stage.refusal.message].join('\n');
@@ -110,7 +112,7 @@ function formalReviewPanel(source,work){const project=formalProject(),panel=el('
     const labels={pass:material?(r.formalPeer?'原结论 应急双席 PASS':'原结论 PASS'):r.formalPeer?'应急双席 PASS':'正式 PASS',needs_evidence:'待补充具体证据',owner_decision:'需要业务决定',awaiting_publication:'本地修复完成，待发布与新候选材料',waiting:'沿原执行核对，不能盲目重发',closed_unstarted:'已核实未派发并结清',
       fix_validation_failed:'登记验证失败，原修复已结清',workspace_release_pending:'原终态已保存，写入占用待结清'};
     const nativeCloseout=r.phase==='needs_evidence'&&!r.holdsTarget&&
-      (['formal_agy_response_format_invalid','formal_agy_response_missing'].includes(r.detail?.reason)?'原报告格式异常已结清':['native_model_cyber_policy_refused','native_model_refused'].includes(r.detail?.reason)?'原审查拒绝已结清':['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_second_seat_input_unsent','formal_original_source_interrupted','formal_agy_permission_interrupted','formal_agy_prompt_interrupted'].includes(r.detail?.reason)?'原审查中断已结清':null);
+      (['formal_primary_response_format_invalid','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(r.detail?.reason)?'原报告格式异常已结清':['native_model_cyber_policy_refused','native_model_refused'].includes(r.detail?.reason)?'原审查拒绝已结清':['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_second_seat_input_unsent','formal_original_source_interrupted','formal_agy_permission_interrupted','formal_agy_prompt_interrupted'].includes(r.detail?.reason)?'原审查中断已结清':null);
     const phase=nativeCloseout||(r.phase==='closed_unstarted'?labels.closed_unstarted:r.candidateCancelling?'新候选验证正在核对原资源':r.stopped?'已请求停止':r.controllerActive?'正在处理':successor?'已发布，已进入第 '+successor.round+' 轮':r.candidateMaterialOnly?'新候选验证待核对':labels[r.phase]||r.phase);
     const {pr,H,B,target}=r.candidate;
     const coordinates=[pr&&'PR #'+pr,'H '+H.slice(0,12),B&&'B '+B.slice(0,12),target].filter(Boolean).join(' · ');

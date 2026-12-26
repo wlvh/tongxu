@@ -233,6 +233,13 @@ function renderProjectWork(){
       open.onclick=()=>chooseProjectConversation(receipt.conversationId);
       section.append(open);
       if(receipt.evidenceUnavailable)section.append(el('p','共同成果的本地原件未能核实，已保留登记记录。','github-error'));
+      if(!receipt.cancelled&&!receipt.delivery&&receipt.validation){
+        const v=receipt.validation;
+        const message=v.state==='failed'?'当前共同验证失败，提交 '+v.H:
+          v.state==='not_started'?'当前组合尚未验证':
+          v.state==='tested'?'当前共同验证已通过，交付登记待核':'当前共同验证状态待核';
+        section.append(el('p',message+(v.B?' · 目标 '+v.target+' '+v.B:''),v.state==='failed'?'github-error':'small'));
+      }
       for(const ref of receipt.history||[]){
         const history=el('section',null,'collaboration'),open=el('button','核对历史成果 '+ref.H,'outline');
         history.append(el('p','原目标 '+ref.target+' '+ref.B,'small'),open);section.append(history);

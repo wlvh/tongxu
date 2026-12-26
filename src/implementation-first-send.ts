@@ -61,7 +61,8 @@ const intentSnapshots=new WeakMap<FirstSendProof,{plan:RepairPlan;initial:Tree;i
 const exec=promisify(execFile),readGit=async(workspace:string,args:string[])=>(await exec('/usr/bin/git',['--literal-pathspecs','--no-replace-objects','-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-C',workspace,...args],{env:{...safeEnv,GIT_OPTIONAL_LOCKS:'0',GIT_NO_LAZY_FETCH:'1'},timeout:15000,maxBuffer:8*1024*1024})).stdout.trim();
 const proofDigest=(proof:FirstSendProof)=>hash(canonical({record:proof.record,lease:proof.lease,currentLease:proof.currentLease,released:proof.released,retired:proof.retired}));
 export function requireFirstSendProof(proof:FirstSendProof){if(issued.get(proof)!==proofDigest(proof)||hash(proof.input)!==proof.record.firstInputSha256||hash(canonical(proof.baseline))!==proof.record.baselineCanonicalSha256||hash(canonical(proof.manifest))!==proof.record.manifestCanonicalSha256)throw new Error('implementation_first_send_proof_required');return proof.record;}
-const json=async(path:string)=>JSON.parse((await regular(path,24*1024*1024)).toString());
+const firstSendFileBytes=24*1024*1024;
+const json=async(path:string)=>JSON.parse((await regular(path,firstSendFileBytes)).toString());
 const frames=(b:Buffer)=>{if(!b.length||b.at(-1)!==10)throw new Error('implementation_metadata_partial_frame');return new TextDecoder('utf8',{fatal:true}).decode(b).trim().split('\n').map(l=>JSON.parse(l));};
 export async function readFirstSendMaterial(fixed:Row){
   const planBytes=await regular(fixed.path),plan=JSON.parse(planBytes.toString()) as RepairPlan,root=fixed.request.workspaceRequest.executionRoot,op=fixed.operationRoot;
@@ -85,7 +86,8 @@ export async function readFirstSendBaseline(fixed:Row){
   const {plan,initial,manifest,grant}=await readFirstSendMaterial(fixed),root=fixed.request.workspaceRequest.executionRoot;
   if(plan.project?.materialView!=='selected_files')throw new Error('implementation_first_send_plan_changed');
   const names=(await readdir(root)).filter(n=>n.startsWith('preflight-tests-'));if(names.length!==1)throw new Error('implementation_first_send_baseline_not_unique');
-  const directory=join(root,names[0]!),intent=await json(join(directory,'test-intent.json')),input=await json(join(directory,'input.json')),result=await json(join(directory,'result.json')),progress=await json(join(directory,'test-progress.json')),test=await projectTestPlan(plan.project),frozen=treeHash(initial),T=await readGit(plan.workspace,['rev-parse',plan.candidate.H+'^{tree}']);
+  const directory=join(root,names[0]!),intent=await json(join(directory,'test-intent.json')),input=await json(join(directory,'input.json')),resultBytes=await regular(join(directory,'result.json'),firstSendFileBytes),
+    result=JSON.parse(resultBytes.toString()),progress=await json(join(directory,'test-progress.json')),test=await projectTestPlan(plan.project),frozen=treeHash(initial),T=await readGit(plan.workspace,['rev-parse',plan.candidate.H+'^{tree}']);
   if(intent.directory!==directory||intent.workspace!==plan.workspace||intent.kind!=='registered-project-tests-v1'||intent.candidateTreeSha256!==frozen||result.candidateTreeSha256!==frozen||frozen!==grant.treeSha256||canonical(input.sourceCandidate)!==canonical(plan.project.sourceCandidate)||[intent,input,result].some(x=>x.testPlanSha256!==plan.project!.testPlanSha256)||progress.phase!=='completed'||progress.toolsRequested!==test.plan.tools.length||result.tools.length!==test.plan.tools.length||result.executionHealthy!==true||result.failure!==null||result.sourceInput?.sourceHead!==plan.candidate.H||result.sourceInput.sourceHeadTree!==T||result.T!==T||input.T!==T||input.H!==result.H||await fingerprint(join(directory,'work'),Object.keys(initial))!==input.preFingerprint||await readGit(join(directory,'work'),['rev-parse','HEAD'])!==result.H||treeHash(await tree(join(directory,'material-work'),true))!==frozen)throw new Error('implementation_first_send_baseline_changed');
   const expectedPassed=result.tools.every((t:any)=>t.status==='completed'&&t.exitCode===0&&!t.sampleSet);
   if(result.passed!==expectedPassed||result.exit?.code!==(expectedPassed?0:1)||result.sourceInput.frozenWorkingTreeSha256!==frozen||result.sourceInput.testedCommit!==result.H||result.sourceInput.testedTree!==result.T||input.dependencyHash!==plan.project.dependencyHash||canonical(input.protectedPaths)!==canonical(plan.project.protectedPaths))throw new Error('implementation_first_send_baseline_changed');
@@ -96,7 +98,7 @@ export async function readFirstSendBaseline(fixed:Row){
     const dir=join(directory,'tool-'+i),raw=await regular(join(dir,'execution.json')),record=JSON.parse(raw.toString()),out=await regular(join(dir,'stdout'),4*1024*1024),err=await regular(join(dir,'stderr'),4*1024*1024);
     if(canonical(record.connection)!==canonical(probeRecord.connection)||tool.id!==test.plan.tools[i]!.id||canonical(tool.argv)!==canonical(test.plan.tools[i]!.argv)||processState(record.clientPid)!=='ended'||hash(raw)!==tool.dockerRecordSha256||hash(out)!==tool.stdoutSha256||hash(err)!==tool.stderrSha256||!tool.inputUnchanged||!tool.dependenciesUnchanged||tool.stdout!==out.toString().slice(0,16000)||tool.stderr!==err.toString().slice(0,16000)||canonical(tool.registeredSampleIds)!=='[]'||tool.sampleSet||!dockerEvidenceMatches(raw,test.plan.executor!,{run:frozen,stage:i,tool:tool.id,head:result.H,tree:result.T,planHash:plan.project.testPlanSha256},{...tool,dockerExecutionDirectory:'tool-'+i,stdout:{sha256:hash(out),bytes:out.length},stderr:{sha256:hash(err),bytes:err.length}},test.plan.tools[i]!.timeoutMs))throw new Error('implementation_first_send_baseline_changed');
   }
-  return {plan,initial,manifest,grant,baseline:result,directory,controllerPid:intent.controllerPid,input:implementationFirstInput(fixed.request,plan,initial,result)};
+  return {plan,initial,manifest,grant,baseline:result,baselineResultSha256:hash(resultBytes),directory,controllerPid:intent.controllerPid,input:implementationFirstInput(fixed.request,plan,initial,result)};
 }
 function controllerEnded(lease:Lease,ownController:boolean){
   return processState(lease.controllerPid)==='ended'||ownController&&lease.controllerPid===process.pid;
@@ -313,7 +315,7 @@ function assertNativeFileSet(native:string,files:string[]){
 }
 function assertEvidenceFile(path:string,sha:string){
   const stat=lstatSync(path);
-  if(!stat.isFile()||stat.nlink!==1||stat.size>24*1024*1024||realpathSync(path)!==path||hash(readFileSync(path))!==sha)
+  if(!stat.isFile()||stat.nlink!==1||stat.size>firstSendFileBytes||realpathSync(path)!==path||hash(readFileSync(path))!==sha)
     throw new Error('implementation_first_send_original_changed');
 }
 function assertRetiredAttempts(op:string,root:string,files:Record<string,string>,pending?:{path:string;archive:string}){
@@ -364,7 +366,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
     throw new Error('implementation_first_send_operation_not_metadata');
   const fenced=hasIntent||!!sourceFailure,ownsOriginal=(hasIntent||issueFailure)&&ownController;
   const data=fixed.request.workspaceRequest.projectFiles
-    ? {...await readFirstSendMaterial(fixed),baseline:null,directory:null,controllerPid:null,input:null}
+    ? {...await readFirstSendMaterial(fixed),baseline:null,baselineResultSha256:null,directory:null,controllerPid:null,input:null}
     : await readFirstSendBaseline(fixed);
   const {plan,initial,manifest,grant}=data,lock=join(plan.workspace,'.git/tongxu-writer.json');
   const currentLease=await exists(lock)?await json(lock) as Lease:null;
@@ -451,7 +453,7 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
     throw new Error('implementation_first_send_operation_not_metadata');
   const index=fenced||checkpoint?hash(await regular(join(plan.workspace,'.git/index'),8*1024*1024)):'';
   const files:Record<string,string>={};let total=0;
-  const seal=async(dir:string)=>{for(const e of await readdir(dir,{withFileTypes:true})){if(dir===root&&e.name==='workspace')continue;const path=join(dir,e.name);if(e.isSymbolicLink())throw new Error('implementation_first_send_unsafe_evidence');if(checkpoint&&(path===history||path===followup||path===retiredRoot||Object.hasOwn(retired,path.slice(root.length+1))))continue;if(e.isDirectory())await seal(path);else{const b=await regular(path,24*1024*1024);total+=b.length;if(total>48*1024*1024)throw new Error('implementation_first_send_evidence_limit');files[path.slice(root.length+1)]=hash(b);}}};await seal(root);
+  const seal=async(dir:string)=>{for(const e of await readdir(dir,{withFileTypes:true})){if(dir===root&&e.name==='workspace')continue;const path=join(dir,e.name);if(e.isSymbolicLink())throw new Error('implementation_first_send_unsafe_evidence');if(checkpoint&&(path===history||path===followup||path===retiredRoot||Object.hasOwn(retired,path.slice(root.length+1))))continue;if(e.isDirectory())await seal(path);else{const b=await regular(path,firstSendFileBytes);total+=b.length;if(total>48*1024*1024)throw new Error('implementation_first_send_evidence_limit');files[path.slice(root.length+1)]=hash(b);}}};await seal(root);
   const cwd=join(native,'workspace'),{input,nativeNames,nativePid}=await readUnsentThread(fixed,plan,initial,manifest,grant,lease,
     native,cwd,join(op,handoffName),join(op,'failure.json'),hasIntent,sourceFailure,data.baseline,data.input,validationDefinition,refusal);
   if('issueSourceFailureEvent' in origin&&origin.issueFailureSha256&&
@@ -472,7 +474,10 @@ export async function readFirstSendProof(fixed:Row,origin:FirstSendOrigin,ownCon
        (await readdir(cwd)).length)throw new Error('implementation_first_send_source_changed');
   }
   if(input===null)throw new Error('implementation_first_send_input_possible');
-  const record={schemaVersion:1,...origin,operationRoot:op,requestSha256:hash(canonical(fixed.request)),planSha256:fixed.sha256,inputManifestSha256:manifest.inputManifestSha256,baselineDirectory:data.directory,baselineResultSha256:data.directory?hash(await regular(join(data.directory,'result.json'))):null,baselineCanonicalSha256:hash(canonical(data.baseline)),manifestCanonicalSha256:hash(canonical(manifest)),firstInputSha256:hash(input),nativeDirectory:join(op,'first-input','native'),lease,files,...(hasIntent?{dispatchIntentSha256:files['operation/implementer/turn-1-intent.json']}: {}),...(sourceFailure?{indexSha256:index}:{})};
+  // The seal must cover the bytes we actually parsed, including whitespace.
+  if(data.directory&&files[join(data.directory,'result.json').slice(root.length+1)]!==data.baselineResultSha256)
+    throw new Error('implementation_first_send_original_changed');
+  const record={schemaVersion:1,...origin,operationRoot:op,requestSha256:hash(canonical(fixed.request)),planSha256:fixed.sha256,inputManifestSha256:manifest.inputManifestSha256,baselineDirectory:data.directory,baselineResultSha256:data.baselineResultSha256,baselineCanonicalSha256:hash(canonical(data.baseline)),manifestCanonicalSha256:hash(canonical(manifest)),firstInputSha256:hash(input),nativeDirectory:join(op,'first-input','native'),lease,files,...(hasIntent?{dispatchIntentSha256:files['operation/implementer/turn-1-intent.json']}: {}),...(sourceFailure?{indexSha256:index}:{})};
   if(checkpoint&&canonical(checkpoint.proof)!==canonical(record))throw new Error('implementation_first_send_checkpoint_changed');
   const proof={record,input,baseline:data.baseline,manifest,lease,currentLease,released,retired};
   issued.set(proof,proofDigest(proof));
@@ -533,14 +538,14 @@ export function assertFirstSendFilesSync(proof:FirstSendProof,root:string,pendin
   assertRetiredAttempts(record.operationRoot,root,proof.retired,pending);
   assertOriginalNativeFiles(record);
 }
-export async function checkFirstSendFiles(proof:FirstSendProof,root:string){requireFirstSendProof(proof);for(const [name,sha] of Object.entries(proof.record.files))if(hash(await regular(join(root,name),24*1024*1024))!==sha)throw new Error('implementation_first_send_original_changed');}
+export async function checkFirstSendFiles(proof:FirstSendProof,root:string){requireFirstSendProof(proof);for(const [name,sha] of Object.entries(proof.record.files))if(hash(await regular(join(root,name),firstSendFileBytes))!==sha)throw new Error('implementation_first_send_original_changed');}
 /** Legacy results retain their old path; continuations must match the original store event. */
 export async function implementationCaptureDirectory(state:Row){
   const root=state.plan.operationRoot,ref=state.result?.firstInputContinuation;if(!ref)return join(root,'implementer');
   const recorded=state.firstInputContinuation;
   if(!recorded||ref.proof?.operationRoot!==root||ref.proof.requestSha256!==state.requestSha256||canonical(ref)!==canonical(recorded)||ref.nativeDirectory!==join(root,'first-input','native')||ref.requestSha256!==state.requestSha256||ref.planSha256!==state.plan.sha256)throw new Error('implementation_first_send_capture_changed');
   if(hash(canonical(ref.proof))!==ref.proofSha256)throw new Error('implementation_first_send_capture_changed');
-  for(const [name,sha] of Object.entries(ref.proof.files) as Array<[string,string]>)if(hash(await regular(join(state.plan.request.workspaceRequest.executionRoot,name),24*1024*1024))!==sha)throw new Error('implementation_first_send_original_changed');
+  for(const [name,sha] of Object.entries(ref.proof.files) as Array<[string,string]>)if(hash(await regular(join(state.plan.request.workspaceRequest.executionRoot,name),firstSendFileBytes))!==sha)throw new Error('implementation_first_send_original_changed');
   const inputs=await json(join(ref.nativeDirectory,'inputs.json')),binding=await json(join(ref.nativeDirectory,'binding.json')),manifest=await json(join(root,'input-manifest.json')),plan=await json(state.plan.path),sent=frames(await regular(join(ref.nativeDirectory,'stdin.ndjson'),16*1024*1024)),turns=sent.filter(m=>m.method==='turn/start'),starts=sent.filter(m=>m.method==='thread/start');
   if(inputs.length!==1||hash(inputs[0].input)!==ref.firstInputSha256||turns.length!==1||starts.length!==1||canonical(turns[0].params.input)!==canonical([{type:'text',text:inputs[0].input}])||canonical(inputs[0].subjectCandidate)!==canonical(plan.candidate)||canonical(inputs[0].schema)!==canonical(implementationOutputSchema(plan.candidate.H))||starts[0].params.baseInstructions!==manifest.prompt.system||canonical(starts[0].params.dynamicTools)!==canonical(implementationTools(state.plan.request,plan,manifest))||binding.role!=='implementer'||binding.run!==root||binding.workspace!==join(ref.nativeDirectory,'workspace')||canonical(binding.candidate)!==canonical(plan.candidate)||binding.inputManifestSha256!==manifest.inputManifestSha256||binding.promptSha256!==hash(JSON.stringify({system:manifest.prompt.system,inputs})))throw new Error('implementation_first_send_capture_changed');
   assertFirstInputHistory(state);

@@ -136,3 +136,32 @@ for(const refuse of [false,true])test('implementation synchronous first send per
  assert.equal(checked,1);const sent=(await readFile(join(f.operation,'native/stdin.ndjson'),'utf8')).trim().split('\n').map(s=>JSON.parse(s));assert.equal(sent.filter(m=>m.method==='turn/start').length,refuse?0:1);
  if(!refuse)assert.equal(JSON.parse(await readFile(join(f.operation,'durable-dispatch.json'),'utf8')).inputSha256,hash(input));
 });
+
+test('a completed native receipt can exceed one MiB before original-session resume',async t=>{
+ const f=await fixture(t,'',false),executable=f.config.codexExecutable,operation=join(f.root,'retained');
+ const workspace=join(operation,'checkout'),directory=join(operation,'implementer');
+ await mkdir(workspace,{recursive:true});
+ const candidate={kind:'local-git' as const,repository:'local/project-repair',pr:null,H:'a'.repeat(40),B:'a'.repeat(40),target:'project-base'};
+ const script=(await readFile(executable,'utf8'))
+  .replace("source:'appServer',cliVersion:","source:'appServer',ephemeral:false,cliVersion:")
+  .replace("if(m.params.outputSchema.properties.verdict){",
+   "if(m.params.outputSchema.properties.decision){finish({candidateH:context.taskAndEvidence.H,decision:'no_change',report:'fixture'});return;}if(m.params.outputSchema.properties.verdict){");
+ await writeFile(executable,script);
+ const settings={operation,directory,executable,candidate,role:'implementer' as const,system:'Local protocol fixture',
+   inputManifestSha256:hash('local input'),scopeSource:'fixture',arrangementSource:'fixture',disabledMcpServers:[],
+   allowedInstructionSources:[],executionKind:'fixture' as const,beforeTurn:async()=>{},timeoutMs:5000,
+   nativeProject:{workspace,rolePolicySource:'tongxu_implementation' as const},dispatchGate:<T>(send:()=>T)=>send()};
+ const session=await BoundedCodexSession.start(settings);
+ try{await session.turn(JSON.stringify({H:candidate.H}),candidate,implementationOutputSchema(candidate.H));}
+ finally{await session.close();}
+ const file=join(directory,'completed.json'),receipt=await readFile(file,'utf8');
+ for(const bytes of [1048576,1048577]){
+   const raw=receipt+' '.repeat(bytes-Buffer.byteLength(receipt));
+   await writeFile(file,raw);
+   await assert.rejects(BoundedCodexSession.start({...settings,directory:join(operation,'next-'+bytes),
+      nativeProject:{...settings.nativeProject,resumeCompletedFrom:directory},
+      beforeNativeLaunch(){throw Error('fixture_stop_before_launch');},dispatchGate(){throw Error('unexpected_send');}}),
+      /fixture_stop_before_launch/);
+   assert.equal(await readFile(file,'utf8'),raw);
+ }
+});

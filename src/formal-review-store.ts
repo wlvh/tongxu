@@ -1,6 +1,6 @@
 import {checkExistingCreditApproval,type ExistingCreditApproval} from './formal-subscription.js';
 import type {FormalFrozenRequest} from './formal-review-host.js';
-import {factStage,impactExchangeStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
+import {dispatchedReviewStage,pendingReviewSegment,type ReviewDispatch,factStage,impactExchangeStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {existsSync,lstatSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import type {FormalCombinationBinding,FormalCriteriaStaleness} from './project-work.js';
@@ -25,7 +25,7 @@ import {replayVerification} from './formal-verification.js';
 import {verifiedRepairBasis,verifiedRepairScope,dualReviewDecision,sameFormalCandidate,validateFormalCandidate,validateFormalReview,type FormalCandidate,type FormalReview} from './formal-review-contract.js';
 import type {EndedRepairSupplement,SupplementTarget} from './project-chat.js';
 import {agyClosedSession} from './agy-permissions.js';
-import {peerLoginRequired,proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,checkMaterialPrefix,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
+import {peerLoginRequired,proveInvalidFormalReview,proveUnsentFormalReviewer,readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,checkMaterialPrefix,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import {proveUnstartedCandidateVerification} from './formal-candidate-evidence.js';
 import {formalPeerClosureKey,formalPeerCompany,formalPeerIsAgy,formalPeerNative,formalPeerSummary,formalSeatPrompt,publishedFormalPeerEvidence,selectFormalPeerMode,verifyFormalAgyPeer,verifyFormalCodexPeer,type FormalPeerMode,type PublishedFormalPeerEvidence} from './formal-peer.js';
 import {formalFixFailureReason,requireFormalFixClosure,type FormalFixClosure,type FormalFixClosureProof,type FormalFixValidation} from './formal-fix-closure.js';
@@ -94,13 +94,17 @@ export type FormalStage={key:string;role:'reviewer'|'verifier_fact'|'verifier_im
 export type FormalCaptureGap={
   round:number;
   peerMode?:FormalPeerMode;
-  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_original_native_input_unsent'|'formal_agy_permission_interrupted'|'formal_agy_prompt_interrupted'|'formal_agy_response_format_invalid'|'formal_agy_response_missing'|'native_model_cyber_policy_refused'|'native_model_refused';
+  reason:'formal_review_capture_budget'|'formal_review_capture_retention_limit'|'formal_material_page_budget'|'native_provider_subscription_quota_exhausted'|'formal_original_native_turn_interrupted'|'formal_original_native_input_unsent'|'formal_agy_permission_interrupted'|'formal_agy_prompt_interrupted'|'formal_primary_response_format_invalid'|'formal_agy_response_format_invalid'|'formal_agy_response_missing'|'native_model_cyber_policy_refused'|'native_model_refused';
   unsentStage?:string;
   unretainedStage?:string;
   latePeerAttachment?:{sha256:string;bytes:number};
   failedPeerPrompt?:number;
   interruptedReadback?:{name:string;files:FormalCaptureGap['lanes'][number]['files']};
   lanes:Array<{role:'reviewer'|'verifier_impact';sessionId:string|null;inputs:string[];
+    // inputs are the logical queue requests. The last transport can hold
+    // fewer turns and can carry a separately approved continuation.
+    history?:{local:string[];prior:Record<string,{sha256:string;bytes:number}>[];
+      attachments:Record<string,{sha256:string;bytes:number}>};
     files:Record<string,{sha256:string;bytes:number}>}>;
 };
 export type FormalDeliveryReference={operation:string;requestSha256:string;terminalSha256:string;packet:number;
@@ -1143,20 +1147,37 @@ export class FormalReviews{
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned);
     // Refusal is terminal, including after material exchange and during
     // verification. This gate never offers a retry or admits a write stage.
+    const hasPrimaryRefusal=()=>{
+      if(!initial||!lastPage)return false;
+      const previous=roundStages.slice(0,-1).filter(row=>row.stage.role==='reviewer'&&row.returned);
+      const segment=pendingReviewSegment(dispatchedReviewStage(lastPage),previous);
+      return !!lstatSync(join(reviewSegmentPath(initial.stage.directory,segment),'native-cyber-refusal.json'),
+        {throwIfNoEntry:false})?.isFile();
+    };
     const lateRefusal=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&!!f.request.nativePrimaryWorkspace&&
       !!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&initial?.stage.key===roundPrefix+'correctness-initial'&&
       peer?.stage.key===roundPrefix+'impact-initial'&&lastPage?.stage.role==='reviewer'&&lastPage.dispatched&&!lastPage.returned&&
-      (lastPage.stage.key===roundPrefix+'correctness-exchange'||!!factStage(lastPage.stage.key)||lastPage.stage.key===roundPrefix+'repair-scope')&&
+      (lastPage.stage.key===roundPrefix+'correctness-exchange'||lastPage.stage.key===roundPrefix+'correctness-final'||!!factStage(lastPage.stage.key)||lastPage.stage.key===roundPrefix+'repair-scope')&&
       roundStages.slice(0,-1).every(s=>s.dispatched&&s.returned&&['reviewer','verifier_impact'].includes(s.stage.role))&&
       !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned)&&
-      !!lstatSync(join(initial.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false})?.isFile();
+      hasPrimaryRefusal();
     const canCheckRefusedReview=lateRefusal||canCheckAgyRefusal||canCheckOriginalReview&&
       (last?.detail?.reason==='native_model_cyber_policy_refused'||
-       !!lstatSync(join((interruptedMaterial?initial:unresolved)!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false}));
+       (unresolved?.stage.role==='reviewer'?hasPrimaryRefusal():
+        !!lstatSync(join(unresolved!.stage.directory,'native-cyber-refusal.json'),{throwIfNoEntry:false})?.isFile()));
     const canCheckUnsentNativeReview=canCheckUnstarted&&!!f.request.nativePrimaryWorkspace&&!!initial&&
       (last?.phase==='waiting'||stopped)&&
       !!lstatSync(join(initial.stage.directory,'native-boundary-failure.json'),{throwIfNoEntry:false})?.isFile();
-    const canCheckInterruptedReview=canCheckInvalidAgy||canCheckUnsentNativeReview||canCheckOriginalReview&&!canCheckRefusedReview&&
+    const canCheckInvalidPrimary=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&
+      !!f.request.nativePrimaryWorkspace&&!!f.request.nativePeerWorkspace&&formalPeerIsAgy(f.request)&&
+      last?.phase==='waiting'&&lastPage?.stage.role==='reviewer'&&lastPage.dispatched&&!lastPage.returned&&
+      (primaryOnly||interruptedMaterial||lastPage.stage.key===roundPrefix+'correctness-exchange'||lastPage.stage.key===roundPrefix+'correctness-final'||!!factStage(lastPage.stage.key))&&
+      roundStages.slice(0,-1).every(s=>s.dispatched&&s.returned&&['reviewer','verifier_impact'].includes(s.stage.role))&&
+      !stages.some(s=>!s.stage.key.startsWith(roundPrefix)&&s.dispatched&&!s.returned)&&
+      typeof formatError==='string'&&(['formal_primary_response_format_invalid','formal_review_binding_or_report_invalid',
+        'formal_pass_has_unresolved_work','formal_owner_question_required','formal_complete_batch_verification_required'].includes(formatError)||
+        /^(Unexpected token |Unexpected end of JSON input|Expected .*JSON )/.test(formatError));
+    const canCheckInterruptedReview=canCheckInvalidPrimary||canCheckInvalidAgy||canCheckUnsentNativeReview||canCheckOriginalReview&&!canCheckRefusedReview&&
       (stopped||waitingForInterruptedReview||interruptedAgyPermission);
     const canCloseExpiredDual=holdsTarget&&!stored&&!captureGap&&!!f.request.workflowReview&&!!f.request.nativePeerWorkspace&&
       formalPeerIsAgy(f.request)&&last?.phase==='waiting'&&last.detail?.reason==='owner_authorization_expired'&&
@@ -1326,7 +1347,7 @@ export class FormalReviews{
       f.events.slice(lastSend+1).some(e=>e.kind==='formal_review_progress'&&e.data.phase==='waiting'&&
         ['formal_candidate_no_longer_current','authority_current_candidate_or_scope_mismatch'].includes(e.data.detail?.reason)));
     const existingCredits=this.creditApproval(f,id);
-    return {fixContinuations,fixContinuation,canResumeInterruptedFix,...(existingCredits?{existingCredits}:{}),holdsTarget,generation:op.generation,canResumePreparedTest,canResumeReviewPage,closedBeforeReport,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
+    return {fixContinuations,fixContinuation,canResumeInterruptedFix,...(existingCredits?{existingCredits}:{}),holdsTarget,generation:op.generation,canResumePreparedTest,canResumeReviewPage,closedBeforeReport,canOpenVerifiedRepair,repairOpening,priorReview,canCheckUnstarted,canCheckInterruptedReview:canCheckInterruptedReview&&!canResumeReviewPage,canCheckInvalidPrimary,canCheckInvalidAgy,canCheckAgyRefusal,canCheckRefusedReview,canCloseExpiredDual,canCloseUnsentPeer,canCloseSourceInterruptedReview,candidateCancelling,candidateMaterialCancelling:cancellation?.stale.materialPacket===f.registration.packet,...(recovered?{recoveredProjectCombination:recovered.binding}:{}),operation:id,...f.registration,request:f.request,...(captureGap?{captureGap}:{}),executionRound,workSha256:this.workSha256(f),replacement,phase:fixWorkspaceRelease?fixWorkspaceReleased?stored?.result.status:'workspace_release_pending':
       stored?.result.status==='closed_unstarted'?stored.result.status:last?.phase??op.result.formalReview.phase,detail:last?.detail??null,stopped,stages,terminal,failedFix,fixWorkspaceRelease,fixWorkspaceReleased,
       canCheckEndedFix:holdsTarget&&!fixWorkspaceReleased&&!!(failedFix||fixWorkspaceRelease||canReadFixOriginals),
       resourcesSettled:stages.every(s=>s.stage.resources.every((r:ResourceRequest)=>{try{
@@ -1362,7 +1383,13 @@ export class FormalReviews{
     this.event('progress',id,{phase:'prepared',detail:{replacedRound:round,originalsRetained:true}});
     return this.state(id);
   });}
-  stage(id:string,key:string){const f=this.fixed(id),prepared=f.events.find(e=>e.kind==='formal_review_stage_prepared'&&e.data.stage.key===key)?.data;if(!prepared)throw new Error('formal_original_stage_required');const returned=f.events.find(e=>e.kind==='formal_review_stage_returned'&&e.data.key===key)?.data;if(returned)for(const ref of Object.values(returned.proof.originals) as Row[])if(this.bytes(ref.sha256).length!==ref.bytes)throw new Error('formal_original_capture_changed');if(returned?.proof.evidenceIndexSha256){const refs=JSON.parse(this.bytes(returned.proof.evidenceIndexSha256).toString());for(const ref of refs)if(this.bytes(ref.sha256).length!==ref.bytes)throw new Error('formal_original_evidence_changed');}return {stage:prepared.stage as FormalStage,dispatched:f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key===key),returned:returned??null};}
+  stage(id:string,key:string){const f=this.fixed(id),prepared=f.events.find(e=>e.kind==='formal_review_stage_prepared'&&e.data.stage.key===key)?.data;if(!prepared)throw new Error('formal_original_stage_required');const returned=f.events.find(e=>e.kind==='formal_review_stage_returned'&&e.data.key===key)?.data;if(returned)for(const ref of Object.values(returned.proof.originals) as Row[])if(this.bytes(ref.sha256).length!==ref.bytes)throw new Error('formal_original_capture_changed');if(returned?.proof.evidenceIndexSha256){const refs=JSON.parse(this.bytes(returned.proof.evidenceIndexSha256).toString());for(const ref of refs)if(this.bytes(ref.sha256).length!==ref.bytes)throw new Error('formal_original_evidence_changed');}
+    const sent=f.events.find(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key===key)?.data;
+    const continued=f.events.find(e=>e.kind==='formal_review_page_continued'&&e.data.key===key)?.data;
+    const dispatch:ReviewDispatch|undefined=continued?{segment:continued.segment,followupSha256:continued.followupSha256,
+      sessionId:continued.sessionId,priorTurnId:continued.priorTurnId}:sent?.segment?{segment:sent.segment}:undefined;
+    return {stage:prepared.stage as FormalStage,dispatched:!!sent,returned:returned??null,...(dispatch?{dispatch}:{})};
+  }
   originalStageInputIncludes(id:string,key:string,match:(input:Row)=>boolean){
     const {stage,returned}=this.stage(id,key);
     if(!returned)return false;
@@ -1451,7 +1478,7 @@ export class FormalReviews{
       return effect();
     });
   }
-  continueInterruptedPage<T>(id:string,key:string,observations:OwnerObservation[],proof:ConfirmedPageContinuation,effect:()=>T){
+  continueInterruptedPage<T>(id:string,key:string,observations:OwnerObservation[],proof:ConfirmedPageContinuation,effect:()=>T,segment?:number){
     checkPageContinuation(proof);
     return this.transaction(()=>{
       const current=this.checkStageValue(id,key,observations),f=this.fixed(id);
@@ -1463,12 +1490,12 @@ export class FormalReviews{
          proof.operation!==id||proof.key!==key||proof.inputSha256!==current.stage.inputSha256||
          f.events.some(e=>e.kind==='formal_review_page_continued'&&e.data.key===key))
         throw new Error('formal_original_sent_or_unknown_no_resend');
-      this.event('page_continued',id,proof);
+      this.event('page_continued',id,segment?{...proof,segment}:proof);
       return effect();
     });
   }
   dispatched(id:string,key:string,observations:OwnerObservation[]){return this.transaction(()=>{const s=this.checkStageValue(id,key,observations);if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');this.event('stage_dispatched',id,{key,inputSha256:s.stage.inputSha256});return this.stage(id,key);});}
-  effect<T>(id:string,key:string,observations:OwnerObservation[],effect:()=>T,firstInput=false):T{return this.transaction(()=>{const s=this.checkStageValue(id,key,observations);if(firstInput){if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');this.event('stage_dispatched',id,{key,inputSha256:s.stage.inputSha256});}return effect();});}
+  effect<T>(id:string,key:string,observations:OwnerObservation[],effect:()=>T,firstInput=false,segment?:number):T{return this.transaction(()=>{const s=this.checkStageValue(id,key,observations);if(firstInput){if(s.dispatched)throw new Error('formal_original_sent_or_unknown_no_resend');this.event('stage_dispatched',id,{key,inputSha256:s.stage.inputSha256,...(segment?{segment}:{})});}return effect();});}
   returned(id:string,key:string,result:Row,proof:Row,originals:Record<string,Buffer>){return this.transaction(()=>{const refs:Row={};if(!Object.keys(originals).length||Object.keys(originals).length>20)throw new Error('formal_original_capture_required');for(const [name,bytes] of Object.entries(originals)){const sha256=hash(bytes);this.db.prepare('INSERT OR IGNORE INTO blobs VALUES(?,?)').run(sha256,bytes);if(this.bytes(sha256).length!==bytes.length)throw new Error('formal_original_capture_changed');refs[name]={sha256,bytes:bytes.length};}proof={...proof,originals:refs};const s=this.stage(id,key),request=this.fixed(id).request;
     const role=s.stage.role==='fix'?(request.workflowReview?'reviewer':'verifier_fact'):s.stage.role;
     if(!s.dispatched||proof.inputSha256!==s.stage.inputSha256||proof.systemSha256!==s.stage.systemSha256||!sameFormalCandidate(proof.candidate,s.stage.candidate)||proof.completeCapture!==true||proof.role!==role||proof.executionKind!==request.executionKind)throw new Error('formal_complete_original_capture_required');
@@ -1567,7 +1594,7 @@ export class FormalReviews{
     const agyInterrupted=gap.reason==='formal_agy_permission_interrupted'||gap.reason==='formal_agy_prompt_interrupted';
     if(canonical(unmatched)!==canonical(gap.unretainedStage?[gap.unretainedStage]:[])||
        gap.unretainedStage&&!agyInterrupted&&!['formal_review_capture_retention_limit','native_provider_subscription_quota_exhausted',
-         'formal_original_native_turn_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(gap.reason)||
+         'formal_original_native_turn_interrupted','formal_primary_response_format_invalid','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(gap.reason)||
        gap.unsentStage&&((gap.reason!=='formal_review_capture_budget'&&!nativeUnsent)||!stages.some(s=>s.stage.key===gap.unsentStage&&!s.dispatched)))
       throw new Error('formal_capture_gap_unbound');
     if(nativeUnsent){
@@ -1592,23 +1619,38 @@ export class FormalReviews{
         throw new Error('formal_capture_gap_unbound');
       verifyCaptureGap(f.request.directory,gap);
     }else if(gap.failedPeerPrompt!==undefined)throw new Error('formal_capture_gap_unbound');
-    if(agyInterrupted||['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)){
-      const eligible=gap.reason==='native_model_cyber_policy_refused'?
+    const primaryInvalid=gap.reason==='formal_primary_response_format_invalid';
+    if(agyInterrupted||primaryInvalid||['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)){
+      const eligible=primaryInvalid?state.canCheckInvalidPrimary&&!gap.interruptedReadback:gap.reason==='native_model_cyber_policy_refused'?
         state.canCheckRefusedReview&&!gap.interruptedReadback:state.canCheckInterruptedReview&&!!gap.interruptedReadback;
       const endedStage=stages.find(s=>s.stage.key===gap.unretainedStage);
       const material=endedStage?.stage.key.startsWith(prefix+'correctness-material-')||
-        gap.reason==='native_model_cyber_policy_refused'&&endedStage?.stage.role==='reviewer'&&endedStage.stage.key!==prefix+'correctness-initial';
+        (primaryInvalid||gap.reason==='native_model_cyber_policy_refused')&&endedStage?.stage.role==='reviewer'&&endedStage.stage.key!==prefix+'correctness-initial';
+      if(primaryInvalid&&endedStage){
+        const prior=dispatched.filter(s=>s.stage.role==='reviewer'&&s.returned)
+          .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
+        const workspace=join(f.request.directory,gap.round===f.request.round?'project':'project-round-'+gap.round,'workspace');
+        const original=proveInvalidFormalReview(f.request.directory,dispatchedReviewStage(endedStage),workspace,
+          f.request.aiSelections?.reviewer?.executable??f.request.config.codexExecutable,prior);
+        if(canonical(original.lane)!==canonical(gap.lanes[0]))throw new Error('formal_capture_gap_unbound');
+      }
       if(material&&endedStage){
         const retained=(role:'reviewer'|'verifier_impact')=>dispatched.filter(s=>s.stage.role===role&&s.returned)
           .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
         const peers=retained('verifier_impact'),earlier=retained('reviewer');
-        if(!['formal_original_native_turn_interrupted','native_model_cyber_policy_refused'].includes(gap.reason)||!formalPeerIsAgy(f.request)||!gap.lanes[0]||
+        if(!['formal_original_native_turn_interrupted','formal_primary_response_format_invalid','native_model_cyber_policy_refused'].includes(gap.reason)||!formalPeerIsAgy(f.request)||!gap.lanes[0]||
            !peers.length||canonical(retainReturnedAgyInitial(f.request.directory,peers[0]!,peers.slice(1)))!==canonical(gap.lanes[1]))
           throw new Error('formal_capture_gap_unbound');
-        checkMaterialPrefix(f.request.directory,endedStage.stage,earlier,gap.lanes[0]);
-        const stdin=readFileSync(join(earlier[0]!.stage.directory,'stdin.ndjson'));
+        checkMaterialPrefix(f.request.directory,dispatchedReviewStage(endedStage),earlier,gap.lanes[0]);
         for(const {stage} of [...earlier.slice(1),endedStage]){
+          const previous=dispatched.find(row=>row.stage.key===stage.key)!;
+          const segment=previous.returned?reviewSegment(previous,stages):pendingReviewSegment(dispatchedReviewStage(previous),
+            dispatched.filter(row=>row.stage.role==='reviewer'&&row.returned));
+          const receipt=previous.returned?.proof;
+          const resumed=receipt?.followupSha256??previous.dispatch?.followupSha256;
+          const stdin=readFileSync(join(reviewSegmentPath(earlier[0]!.stage.directory,segment-Number(!!resumed)),'stdin.ndjson'));
           const wire=originalCodexStageInput(stdin,stage);
+          if(!wire)throw new Error('formal_capture_gap_unbound');
           if(stage.key.startsWith(prefix+'correctness-material-')&&wire?.taskAndEvidence?.originalInput)
             attachedPrimaryReviewPage(stage,wire,readFileSync(join(stage.directory,primaryReviewPageFile)));
         }
@@ -1622,7 +1664,8 @@ export class FormalReviews{
       verifyCaptureGap(f.request.directory,gap);
     }else if(gap.interruptedReadback)throw new Error('formal_capture_gap_unbound');
     if(['formal_agy_response_format_invalid','formal_agy_response_missing','native_model_refused'].includes(gap.reason)){
-      const stage=stages.find(s=>s.stage.key===gap.unretainedStage)?.stage;
+      const current=stages.find(s=>s.stage.key===gap.unretainedStage);
+      const stage=current&&dispatchedReviewStage(current);
       const lane=gap.lanes[1];
       const eligible=gap.reason==='native_model_refused'?state.canCheckAgyRefusal:state.canCheckInvalidAgy;
       if(!eligible||!stage||stage.role!=='verifier_impact'||!lane||
@@ -1646,8 +1689,11 @@ export class FormalReviews{
   // Owner-side only. A model, a project file and a review result have no
   // route to this action. Revoking the original operation also stops its use.
   private creditApproval(f:ReturnType<FormalReviews['fixed']>,id:string){
-    const saved=f.events.findLast(e=>e.kind==='formal_review_existing_credits_approved')?.data as ExistingCreditApproval|undefined;
-    if(!saved||saved.round!==this.executionRound(f)||this.terminalEvent(f)||
+    // Reopening an ended review must not reactivate its earlier cost consent.
+    const last=f.events.findLast(e=>e.kind==='formal_review_existing_credits_approved'||e.kind==='formal_review_terminal');
+    if(last?.kind!=='formal_review_existing_credits_approved')return;
+    const saved=last.data as ExistingCreditApproval;
+    if(saved.round!==this.executionRound(f)||
        f.events.some(e=>e.kind==='formal_review_stopped')||this.ancestorsStopped(f.request))return;
     checkExistingCreditApproval(saved,id,this.executionRound(f),
       {...f.request,workSha256:this.workSha256(f)} as FormalFrozenRequest,saved.route);
@@ -1657,17 +1703,25 @@ export class FormalReviews{
   authorizeExistingCredits(id:string,decision:ExistingCreditApproval,confirmed:boolean){
     return this.transaction(()=>{
       const f=this.fixed(id),s=this.state(id),r=f.request;
+      const stages=s.stages.filter((v:Row)=>v.stage.key.startsWith('round-'+s.executionRound+'/'));
+      // Consent can precede the first dispatch or be recorded between turns.
+      // Only a sent turn with no result needs the interrupted-page checks.
+      const beforeFirst=s.phase==='prepared'&&stages.every((v:Row)=>!v.dispatched&&!v.returned);
+      const waiting=s.phase==='waiting'&&(s.canResumeReviewPage||
+        stages.every((v:Row,i:number)=>v.dispatched?!!v.returned:!v.returned&&i===stages.length-1));
       if(confirmed!==true||r.executionKind!=='native_capture'||!r.workflowReview||!r.nativePrimaryWorkspace||
-         r.peerMode||!s.holdsTarget||s.terminal||s.stopped||s.captureGap||!s.canResumeReviewPage||
-         s.phase!=='waiting'||s.stages.some((v:Row)=>v.stage.role==='fix'))
+         r.peerMode||!s.holdsTarget||s.terminal||s.stopped||s.captureGap||s.candidateCancelling||
+         !beforeFirst&&!waiting||s.stages.some((v:Row)=>v.stage.role==='fix'))
         throw Error('formal_existing_credit_scope_changed');
+      this.check(id);
       checkExistingCreditApproval(decision,id,this.executionRound(f),
         {...r,workSha256:this.workSha256(f)} as FormalFrozenRequest,decision.route);
       const original=this.creditApproval(f,id);
       if(original&&canonical(original)!==canonical(decision))throw Error('formal_existing_credit_scope_changed');
       if(!original)this.event('existing_credits_approved',id,decision);
-      if(!this.state(id).canResumeReviewPage)throw Error('formal_existing_credit_scope_changed');
-      return this.existingCreditApproval(id)!;
+      const saved=this.existingCreditApproval(id);
+      if(!saved||canonical(saved)!==canonical(decision))throw Error('formal_existing_credit_scope_changed');
+      return saved;
     });
   }
   // A billing read is separate from progress. It never replaces a waiting
@@ -1753,7 +1807,10 @@ export class FormalReviews{
     if(gap&&['formal_agy_response_format_invalid','formal_agy_response_missing','native_model_refused'].includes(gap.reason)){
       const lane=gap.lanes[1];
       if(!lane||!gap.unretainedStage)throw new Error('formal_capture_gap_unbound');
-      if(readClosedAgyReplyWithoutJudgment(f.request,this.stage(id,gap.unretainedStage).stage,lane).reason!==gap.reason)throw new Error('formal_capture_gap_unbound');
+      const previous=this.state(id).stages.filter((s:Row)=>s.stage.key.startsWith('round-'+gap.round+'/')&&
+        s.stage.role==='verifier_impact'&&s.returned).map((s:Row)=>({stage:s.stage,proof:s.returned.proof}));
+      if(readClosedAgyReplyWithoutJudgment(f.request,dispatchedReviewStage(this.stage(id,gap.unretainedStage)),lane,previous).reason!==gap.reason)
+        throw new Error('formal_capture_gap_unbound');
     }
     if(f.events.some(e=>e.kind==='formal_review_stage_dispatched'&&e.data.key!==gap?.unretainedStage&&!f.events.some(r=>r.kind==='formal_review_stage_returned'&&r.data.key===e.data.key)))throw new Error('formal_original_stage_unknown');
     if(!(checked??this.state(id)).resourcesSettled)throw new Error('formal_original_resource_outcome_unknown');

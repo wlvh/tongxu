@@ -3386,3 +3386,20 @@ try{
  await retry();
  assert.equal(await turnCount(replacement),1);
 });
+
+test('first send verifies the same baseline bytes on both sides of one MiB',async t=>{
+ const f=await metadataFirstInputFixture(t,false);
+ const {readFirstSendProof,checkFirstSendFiles}=await import('../../src/implementation-first-send.js');
+ const candidate=f.messages.q.issueImplementations().firstSendCandidate('implementation',f.id);
+ const root=f.fixed.request.workspaceRequest.executionRoot;
+ const dir=(await readdir(root)).find(name=>name.startsWith('preflight-tests-'))!;
+ const file=join(root,dir,'result.json'),raw=await readFile(file);
+ for(const length of [1048576,1048577]){
+   const bytes=Buffer.concat([raw,Buffer.alloc(length-raw.length,32)]);
+   await writeFile(file,bytes);
+   const proof=await readFirstSendProof(candidate.plan,candidate.origin);
+   assert.equal(proof.record.baselineResultSha256,hash(bytes));
+   await writeFile(file,Buffer.concat([bytes,Buffer.from(' ')]));
+   await assert.rejects(checkFirstSendFiles(proof,root),/first_send_original_changed/);
+ }
+});

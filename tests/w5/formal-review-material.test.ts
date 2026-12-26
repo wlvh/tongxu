@@ -149,3 +149,47 @@ test('mandatory diff delivery satisfies requests before and after their page wit
  assert.equal(hash(received.map(page=>page.text).join('')),pages.diffs[0]!.sha256);
  assert.ok(received.reduce((n,page)=>n+Buffer.byteLength(canonical(page)),0)>4*1024*1024);
 });
+
+test('head source aliases share verified ranges without changing prior deliveries or withdrawal scope',async t=>{
+ const {objects,git}=await fixture(t),path='src/allowed.mjs',alias='src/twin.mjs';
+ const text='/'+ 'λ'.repeat(155000);
+ await Promise.all([path,alias].map(p=>writeFile(join(objects,p),text)));
+ git(['add','.']);git(['-c','user.name=fixture','-c','user.email=f@local','commit','-m','identical blobs']);
+ const B=git(['rev-parse','HEAD']);
+ git(['-c','user.name=fixture','-c','user.email=f@local','commit','--allow-empty','-m','new head']);
+ const H=git(['rev-parse','HEAD']);
+ const ref=async(revision:string,path:string)=>{
+   const {text,...source}=await readFormalSource(objects,revision,path);
+   return source;
+ };
+ const head=await ref(H,path),base=await ref(B,path),twin=await ref(H,alias);
+ assert.equal(head.object,base.object);assert.equal(head.object,twin.object);
+ const pages={diffs:[],sources:[head,base,twin]};
+ const direct='source:'+path,listed='material:f0:0';
+ type Sent={id?:string;H:string;path:string;offset:number;text:string};
+ const run=async(gaps:string[],version?:2|3,again:string[]=[])=>{
+   const sent:Sent[]=[];
+   await continueReviewPages(objects,H,pages,{coverageGaps:gaps},async(page,i)=>{
+     assert.equal(i,sent.length+1);sent.push(page as Sent);
+     return {coverageGaps:i===1?again:[]};
+   },version);
+   return sent;
+ };
+ for(const gaps of [[direct,listed],[listed,direct]]){
+   const sent=await run(gaps);
+   assert.deepEqual(sent.map(p=>p.offset),[0,262143]);
+   assert.equal(sent.map(p=>p.text).join(''),text);
+   assert.deepEqual(sent,await run([gaps[0]!],undefined,[gaps[1]!]));
+   for(const version of [2,3] as const)
+     assert.deepEqual((await run(gaps,version)).map(p=>p.offset),[0,0,262143,262143]);
+ }
+ const remaining=await run([direct,listed],undefined,['withdraw:'+direct]);
+ assert.equal(remaining[1]!.id,'f0');
+ assert.equal(remaining.map(p=>p.text).join(''),text);
+ const distinct=await run([direct,'material:f1:0','material:f2:0','material:f0:262145']);
+ assert.deepEqual(distinct.filter(p=>p.offset===0).map(p=>[p.H,p.path]),[[H,path],[B,path],[H,alias]]);
+ assert.deepEqual(distinct.filter(p=>p.H===H&&p.path===path).map(p=>p.offset),[0,262145,262143]);
+ await assert.rejects(run([direct,'material:f0:262144']),/formal_material_page_invalid/);
+ pages.sources[0]={...head,sha256:'0'.repeat(64)};
+ await assert.rejects(run([direct,listed]),/formal_material_page_changed/);
+});

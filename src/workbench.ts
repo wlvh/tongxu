@@ -960,7 +960,14 @@ export async function startWorkbench(planPath: string,runtimeIdentity?:Workbench
               try{
                 const delivery=await sharedDeliveryView(selection,await work.sharedDelivery(selection,receipt.requestId,undefined,result.draft.id,true));
                 const history=work.sharedHistory(selection,receipt.requestId,result.draft.id);
-                return {...receipt,...(delivery?{delivery}:{}),...(history.length?{history}:{})};
+                const links=history.length?{history}:{};
+                if(delivery)return {...receipt,...links,delivery};
+                try{
+                  const validation=await work.sharedMemberValidation(selection,receipt.requestId,receipt.memberId);
+                  return {...receipt,...links,...(validation?{validation}:{})};
+                }catch{
+                  return {...receipt,...links,validation:{state:'pending_or_unknown'}};
+                }
               }catch(error){return {...receipt,evidenceUnavailable:true,reason:(error as Error).message};}
             })),()=>github!.assertSelection(selection));
             const workBinding={projectWorkId:result.draft.id,workflowRevision:result.draft.preparation?.workflowPrompt?.revision};

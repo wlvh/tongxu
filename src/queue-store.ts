@@ -1081,14 +1081,14 @@ BEGIN SELECT RAISE(ABORT,'receiver_claim_active'); END;
     };
     return this.db.isTransaction?read():this.transaction(read);
   }
-  formalIntegrationStageEffect<T>(operation:string,key:string,observations:OwnerObservation[],expected:string,effect:()=>T,firstInput:boolean):T{
+  formalIntegrationStageEffect<T>(operation:string,key:string,observations:OwnerObservation[],expected:string,effect:()=>T,firstInput:boolean,segment?:number):T{
     const {item,packet,request}=this.formalReviews().state(operation);
     const current=()=>this.formalIntegrationBasis(item,packet,request.executionKind);
     const basis=current();
     if(!basis||basis.sha256!==expected)throw new Error('formal_integration_review_material_changed');
     return this.withFormalCompositionEffect(compositionSourceStores(basis.sources),(_locked,assertFiles)=>{
       if(current()?.sha256!==expected)throw new Error('formal_integration_review_material_changed');
-      return this.formalReviewRecords(fn=>fn()).effect(operation,key,observations,()=>{assertFiles();return effect();},firstInput);
+      return this.formalReviewRecords(fn=>fn()).effect(operation,key,observations,()=>{assertFiles();return effect();},firstInput,segment);
     });
   }
   private checkedFormalComposition(item:string,packet:number,executionKind:string,composition:Composition,locked?:ReadonlyMap<string,QueueStore>):FormalCompositionReview|null{

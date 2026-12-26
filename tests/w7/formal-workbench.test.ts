@@ -3685,7 +3685,7 @@ for(const scope of ['project','files'] as const)test('formal primary gets its na
  assert.equal((await f.calls()).length,0);
 });
 
-for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','exchange-refused','fact-refused','page-active','large-refusal','gap-before-page','cold-initial','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split','cold-verification-peer-writer-fix-gap-split','cold-verification-peer-writer-fix-gap-changed-split','cold-verification-peer-writer-fix-gap-repeat-split','cold-verification-peer-writer-fix-gap-repeat-changed-split','cold-verification-peer-writer-fix-gap-repeat-account-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
+for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permission','page-interrupted','page-refused','exchange-refused','fact-refused','page-active','large-refusal','gap-before-page','cold-initial','cold-initial-refused','cold-initial-deadline','cold-initial-deadline-changed','cold-initial-active','cold-initial-other','cold-initial-stopped','cold-before-page','cold-peer-page','cold-peer-page-primary-refusal','cold-peer-page-primary-invalid','cold-peer-page-peer-refusal','cold-peer-page-peer-invalid','cold-peer-page-active','cold-peer-page-mismatch','cold-submitted','cold-output-limit','cold-output-changed',...(process.env.TONGXU_TEST_DOCKER_CONFIG?['cold-mixed','cold-mixed-reopen','cold-mixed-dependent','cold-mixed-test-recovery','cold-mixed-reopen-split','cold-mixed-test-recovery-split','cold-verification-peer-fix-split','cold-verification-peer-writer-split','cold-verification-peer-writer-repeat-split','cold-verification-peer-writer-fix-gap-split','cold-verification-peer-writer-fix-gap-changed-split','cold-verification-peer-writer-fix-gap-repeat-split','cold-verification-peer-writer-fix-gap-repeat-changed-split','cold-verification-peer-writer-fix-gap-repeat-account-split']:[]),'cold-verification','cold-verification-split','cold-verification-peer-split','cold-verification-peer-mismatch-split','cold-verification-changed','cold-verification-fragment','cold-verification-json','cold-large-output','cold-command-busy','cold-terminal-changed','cold-peer-changed','cold-primary-changed','gap-recovered','gap-moved','gap-stop','gap-revoked','non-json','no-final','exchange-no-final','exchange-schema-invalid','exchange-close-timeout','refusal','expired-after-initial','unsent-peer','unsent-primary-held','unsent-primary-usage'])test(
  mode==='gap-before-page'||mode?.startsWith('cold-')?'before the next review page '+mode:
  mode?.startsWith('gap-')?'active formal review source gap '+mode:
  mode==='fact-refused'?'formal primary refusal at fact verification checks the peer exchange and releases the target':
@@ -3729,6 +3729,9 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
  const interruptedKey='/fact-0'+(split?'-part-2':'');
  const coldPage=!!mode?.startsWith('cold-'),beforePage=coldPage||mode==='gap-before-page';
  const peerCancelled=!!mode?.startsWith('cold-peer-page');
+ const primaryInvalid=mode==='cold-peer-page-primary-invalid';
+ const lateOutcome=primaryInvalid||mode==='cold-peer-page-primary-refusal'||mode==='cold-peer-page-peer-refusal'||mode==='cold-peer-page-peer-invalid';
+ const primaryDenied=mode==='cold-peer-page-primary-refusal',peerInvalid=mode==='cold-peer-page-peer-invalid';
  const peerVerification=!!mode?.startsWith('cold-verification-peer-');
  const firstInterrupted=!!mode?.startsWith('cold-initial');
  const pageDeadline=!!mode?.startsWith('cold-initial-deadline');
@@ -3975,6 +3978,10 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        fs.writeFileSync(${JSON.stringify(history)},JSON.stringify(item));return;
      }
      if(turn===2&&context.phase!=='continue-interrupted-initial')throw Error('repeated_initial');
+     if(${mode==='cold-initial-refused'}&&turn===2){
+       emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',
+         error:{codexErrorInfo:'cyberPolicy',message:'First resumed turn refused.'}}}});return;
+     }
      if(${pageDeadline}&&turn===4){fs.writeFileSync(${JSON.stringify(history+'.late')},current);return;}
      if(${pageDeadline}&&turn===5&&context.phase!=='continue-interrupted-material')throw Error('repeated_page');
      if(mode==='host-unavailable'&&turn===1)`);
@@ -4222,6 +4229,18 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        return original.apply(this,args);
      });
    }
+   if(primaryDenied)code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(context.phase==='initial-report-exchange'){
+     emit({method:'turn/completed',params:{threadId:thread.id,turn:{id:current,status:'failed',
+       error:{codexErrorInfo:'cyberPolicy',message:'Original resumed refusal.'}}}});return;
+   }if(mode==='host-unavailable'&&turn===1)`);
+   if(primaryInvalid)code=code.replace("if(mode==='host-unavailable'&&turn===1)",`if(context.phase==='initial-report-exchange'){
+     finish(${rejectedJson});return;
+   }if(mode==='host-unavailable'&&turn===1)`);
+   if(lateOutcome&&!primaryDenied&&!primaryInvalid)peerCode=peerCode.replace("if(mode==='after-terminal-text'){",`
+     if(context.taskAndEvidence.phase==='${peerInvalid?'initial-report-exchange':'continue-interrupted-material'}'){
+       emit(chunk(${JSON.stringify(peerInvalid?rejectedJson:refusalMessage)}));
+       emit({id:m.id,result:{stopReason:'${peerInvalid?'end_turn':'refusal'}'}});return;
+     }if(mode==='after-terminal-text'){`);
    await writeFile(executable,code);
    const register=FormalReviews.prototype.register,refresh=QueueFormalRoundHost.prototype.refresh;
    t.mock.method(FormalReviews.prototype,'register',function(this:FormalReviews,...args:Parameters<typeof register>){
@@ -4392,6 +4411,18 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
    }else{
      await f.controls.begin(f.entry.id,prepared.operation);
      let restored=await ended(f,prepared.operation);
+     if(mode==='cold-initial-refused'){
+       assert.equal(restored.canCheckRefusedReview,true,JSON.stringify(restored.detail));
+       const current=f.q.formalReviews().state(prepared.operation).stages[0]!;
+       assert.notEqual(current.dispatch?.followupSha256,original.inputSha256);
+       assert.equal(restored.fullStages[0].refusal?.inputSha256,current.dispatch?.followupSha256);
+       await f.controls.begin(f.entry.id,prepared.operation);
+       const closed=await ended(f,prepared.operation);
+       assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
+       assert.equal(closed.holdsTarget,false);assert.equal((await peer.calls()).length,0);
+       assert.equal(closed.fullStages[0].refusal.message,'First resumed turn refused.');
+       assert.equal((await f.calls()).length,2);return;
+     }
      if(pageDeadline){
        assert.equal(restored.detail?.reason,'executor_wait_timeout',JSON.stringify(restored.detail));
        assert.ok(restored.canResumeReviewPage);assert.equal(restored.stages.at(-1).key,'round-1/correctness-material-2');
@@ -4453,6 +4484,47 @@ for(const mode of [null,'string','same-numeric-id','owner-waits','primary-permis
        await f.controls.begin(f.entry.id,prepared.operation);
        restored=await ended(f,prepared.operation);
        assert.deepEqual(restored.fullStages.slice(0,saved.length),saved);
+       if(lateOutcome){
+         const reason=primaryInvalid?'formal_review_binding_or_report_invalid':primaryDenied?'native_model_cyber_policy_refused':peerInvalid?'formal_agy_response_format_invalid':'native_model_refused';
+         assert.equal(restored.detail?.reason,reason,JSON.stringify(restored.detail));
+         const prior=restored.fullStages.slice(0,-1),count=async()=>[(await f.calls()).length,(await peer.calls()).length],before=await count();
+         const reopen=async()=>{
+           await f.controls.drain();
+           f.controls=await FormalReviewControls.load(f.catalog,hash(await readFile(f.catalog)),f.sources,undefined,async()=>f.live,
+             undefined,undefined,()=>snapshot);
+           const current=await f.controls.report(f.entry.id,prepared.operation);
+           assert.deepEqual(current.fullStages.slice(0,-1),prior);
+           assert.deepEqual(await count(),before);
+           return current;
+         };
+         const cold=await reopen();
+         assert.ok(peerInvalid||primaryInvalid?cold.canCheckInterruptedReview:cold.canCheckRefusedReview);
+         const message=primaryDenied?'Original resumed refusal.':refusalMessage;
+         if(!peerInvalid&&!primaryInvalid)assert.equal(cold.fullStages.at(-1).refusal?.message,message);
+         if(primaryDenied){
+           const stage=f.q.formalReviews().state(prepared.operation).stages[0]!.stage;
+           const input=join(stage.directory,'stdin.ndjson'),bytes=await readFile(input);
+           try{
+             await writeFile(input,Buffer.concat([bytes,Buffer.from('\n')]));
+             await f.controls.begin(f.entry.id,prepared.operation);
+             const blocked=await ended(f,prepared.operation);
+             assert.ok(blocked.holdsTarget);assert.equal(blocked.phase,'waiting');
+             assert.deepEqual(await count(),before);
+           }finally{await writeFile(input,bytes);}
+         }
+         await f.controls.begin(f.entry.id,prepared.operation);
+         const closed=await ended(f,prepared.operation);
+         assert.equal(closed.phase,'needs_evidence',JSON.stringify(closed.detail));
+         assert.equal(closed.holdsTarget,false);assert.equal(closed.resourcesSettled,true);
+         const after=await reopen(),final=after.fullStages.at(-1)!;
+         if(primaryInvalid){
+           assert.equal(after.result.reason,'formal_primary_response_format_invalid');
+           assert.deepEqual(JSON.parse(final.rejectedPrimaryReport),JSON.parse(rejectedJson));return;
+         }
+         assert.equal(after.result.reason,reason);
+         assert.equal(peerInvalid?final.rejectedAgyReport:final.refusal?.message,peerInvalid?rejectedJson:message);
+         return;
+       }
        if(mode!=='cold-peer-page'){
          assert.equal(restored.phase,'waiting');
          assert.equal((await f.calls()).length+(await peer.calls()).length,inputs);

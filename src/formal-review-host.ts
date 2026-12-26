@@ -1,6 +1,6 @@
 import {verifiedWriterChecks} from './formal-review-writer.js';
 import {confirmFixContinuation} from './formal-review-resume.js';
-import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
+import {dispatchedReviewStage,reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import {observeFormalSubscription,checkOriginalBilling,SubscriptionInspectionError} from './formal-subscription.js';
 import {reviewOutputBytes} from './implementation-capture.js';
@@ -24,7 +24,7 @@ import {prepareResourceRequest,resourceAction} from './resource-claims.js';
 import {resourceRequestHash,type ResourceRequest} from './resource-contract.js';
 import type {ActionRequest} from './authority-contract.js';
 import type {FormalReviews,FormalStage} from './formal-review-store.js';
-import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,readClosedAgyReplyWithoutJudgment,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
+import {observeInterruptedAgyPermission,observeInterruptedFormalReview,proveInvalidFormalReview,proveRefusedFormalReview,proveUnsentFormalReviewer,readClosedAgyReplyWithoutJudgment,retainReturnedAgyInitial,retainReturnedReviewLane,verifyCaptureGap} from './formal-capture-gap.js';
 import type {DualReviewPrompts} from './formal-dual-review.js';
 import type {FormalRoundHost,OwnedFormalFact} from './formal-review.js';
 import {readRepairInbox,freezeRepairInbox,formalRepairSupplementPlan,formalRepairRevisions,type AdoptedRepairRevision,type FormalProjectWork,type ReadRepairInbox,type FormalRepairInboxItem,type RepairCheckpoint} from './formal-repair-inbox.js';
@@ -458,8 +458,13 @@ export class QueueFormalRoundHost implements FormalRoundHost{
    return effect();
   };
   const integration=(this.material.sourceEvidence as Row|undefined)?.integrationReview;
-  return integration?this.q.formalIntegrationStageEffect(this.operation,stage.key,this.observations,integration.sha256,send,firstInput):
-    this.records().effect(this.operation,stage.key,this.observations,send,firstInput);
+  const segment=this.dispatchSegment(stage);
+  return integration?this.q.formalIntegrationStageEffect(this.operation,stage.key,this.observations,integration.sha256,send,firstInput,segment):
+    this.records().effect(this.operation,stage.key,this.observations,send,firstInput,segment);
+ }
+ private dispatchSegment(stage:FormalStage){
+  const c=this.dual.continuation;
+  return c&&(stage.role==='reviewer'?c.primarySegment:stage.role==='verifier_impact'?c.peerSegment:undefined);
  }
  private fixContinuation?:{proof:import('./formal-review-resume.js').FixContinuation;check:()=>void};
  pageContinuation?:import('./formal-review-resume.js').ConfirmedPageContinuation;
@@ -493,7 +498,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
     return this.records().continueInterruptedPage(this.operation,stage.key,this.observations,continued,()=>{
       this.assertCombinationCurrent();assertRepairNotRevoked(this.directory);
       return authorized();
-    });
+    },this.dispatchSegment(stage));
   }
   return this.effect(stage,()=>{
    assertRepairNotRevoked(this.directory);
@@ -552,7 +557,7 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const retained=(role:'reviewer'|'verifier_impact')=>stages
     .filter(s=>s.stage.role===role&&s.returned)
     .map(s=>({stage:s.stage,proof:s.returned!.proof as Parameters<typeof retainReturnedReviewLane>[1]}));
-  const earlier=!peer&&(state.canCheckRefusedReview||original.stage.key.includes('/correctness-material-'))?retained('reviewer'):[];
+  const earlier=!peer&&(state.canCheckInvalidPrimary||state.canCheckRefusedReview||original.stage.key.includes('/correctness-material-'))?retained('reviewer'):[];
   const completedPeer=earlier.length?retained('verifier_impact')[0]:undefined;
   if(earlier.length){
    if(!completedPeer||!formalPeerIsAgy(this.request))throw new Error('formal_original_interrupted_review_unverified');
@@ -564,14 +569,17 @@ export class QueueFormalRoundHost implements FormalRoundHost{
   const primary=peer?retained('reviewer'):[],prior=primary.pop();
   if(peer&&!prior)throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
+  const unresolved=dispatchedReviewStage(original);
   const gap=endedAgyReply?
-   readClosedAgyReplyWithoutJudgment(this.request,original.stage,undefined,retained('verifier_impact')):
+   readClosedAgyReplyWithoutJudgment(this.request,unresolved,undefined,retained('verifier_impact')):
+   state.canCheckInvalidPrimary?
+   {reason:'formal_primary_response_format_invalid' as const,lane:proveInvalidFormalReview(this.directory,unresolved,workspace,executable,earlier).lane}:
    state.canCheckRefusedReview?
-   {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,original.stage,workspace,executable,earlier)}:
+   {reason:'native_model_cyber_policy_refused' as const,lane:proveRefusedFormalReview(this.directory,unresolved,workspace,executable,earlier)}:
    peer&&formalPeerIsAgy(this.request)?
    await observeInterruptedAgyPermission(this.directory,original.stage,workspace,executable,this.request.agyLocalEvidence):
    {reason:'formal_original_native_turn_interrupted' as const,
-    ...await observeInterruptedFormalReview(this.directory,original.stage,workspace,executable,earlier)};
+    ...await observeInterruptedFormalReview(this.directory,unresolved,workspace,executable,earlier)};
   const current=await this.verifyEndedReviewWorkspace();
   if(canonical(current)!==canonical(work))throw new Error('formal_original_interrupted_review_unverified');
   await checkPeer();
