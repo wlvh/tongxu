@@ -41,6 +41,17 @@ export function candidateSourceInput(repository:string,pr:number,issue:number,ta
   const [owner,name]=repository.split('/');
   return {query:candidateSourceQuery,variables:{owner,name,pr,issue,target:'refs/heads/'+target}};
 }
+// Only real, authenticated GitHub reads use the operator's existing HTTPS
+// routing. Never accept routes from a repository, model or request payload.
+function githubReadEnvironment(directory:string,existingLogin:boolean):NodeJS.ProcessEnv{
+  const env:NodeJS.ProcessEnv={PATH:'/usr/bin:/bin',HOME:directory,GH_CONFIG_DIR:directory,
+    GH_HOST:'github.com',GH_PROMPT_DISABLED:'1',GH_PAGER:'cat',PAGER:'cat'};
+  if(existingLogin){
+    for(const key of ['HOME','GH_CONFIG_DIR','GH_TOKEN','GITHUB_TOKEN','HTTPS_PROXY','https_proxy','NO_PROXY','no_proxy'])
+      env[key]=process.env[key];
+  }
+  return env;
+}
 export class PublicationHttp {
   private selected?:GhExecutableSelection;
   get executableSelection(){return this.selected?{...this.selected}:undefined;}
@@ -68,7 +79,7 @@ export class PublicationHttp {
     return this.capture('POST','graphql',candidateSourceInput(this.repository,this.pr,issue,this.target));
   }
   private async capture(method:'GET'|'POST',endpoint:string,payload?:any,hooks?:DispatchHooks):Promise<HttpReply>{
-    const probeEnvironment=this.readOnly&&!this.existingGitHubAuth?{cwd:this.directory,env:{PATH:'/usr/bin:/bin',HOME:this.directory,GH_CONFIG_DIR:this.directory,GH_HOST:'github.com',GH_PROMPT_DISABLED:'1',GH_PAGER:'cat',PAGER:'cat'}}:undefined;
+    const probeEnvironment=this.readOnly?{cwd:this.directory,env:githubReadEnvironment(this.directory,false)}:undefined;
     const selected=this.selected??=await selectGhExecutable(this.executable,this.executableHash,undefined,probeEnvironment);
     assertGhExecutableUnchanged(selected);
     const dir = join(this.directory, `http-${randomUUID()}`); await privateDirectory(dir, true);
@@ -77,7 +88,8 @@ export class PublicationHttp {
     writeFileSync(join(dir, 'stdin.json'), input, { flag: 'wx', mode: 0o600 });
     for (const name of ['stdout.http', 'stderr.txt']) writeFileSync(join(dir, name), '', { flag: 'wx', mode: 0o600 });
     save(join(dir, 'request.json'), { command: this.executable, executableHash: selected.sha256, executableSelection:selected, args, method, endpoint, bodySha256: hash(input), preparedAt: new Date().toISOString() });
-    const env: NodeJS.ProcessEnv = { ...(this.readOnly?{PATH:'/usr/bin:/bin',HOME:this.existingGitHubAuth?process.env.HOME:dir,GH_CONFIG_DIR:this.existingGitHubAuth?process.env.GH_CONFIG_DIR:dir,GH_TOKEN:this.existingGitHubAuth?process.env.GH_TOKEN:undefined,GITHUB_TOKEN:this.existingGitHubAuth?process.env.GITHUB_TOKEN:undefined}:process.env), GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat', PAGER: 'cat' };
+    const env: NodeJS.ProcessEnv = this.readOnly?githubReadEnvironment(dir,this.existingGitHubAuth):
+      { ...process.env, GH_HOST: 'github.com', GH_PROMPT_DISABLED: '1', GH_PAGER: 'cat', PAGER: 'cat' };
     delete env.GH_DEBUG; delete env.GH_FORCE_TTY;
     let failure:string|null=null,result:Promise<void>|undefined,stop=()=>{},invoked=false,accepting=true,spawnAttempted=false,inputMayHaveBeenSubmitted=false;
     // The controller can hold its original queue transaction through both

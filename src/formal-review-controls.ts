@@ -2,6 +2,7 @@ import {closedReviewCommands} from './codex-results.js';
 import {reviewSegment,reviewSegmentPath} from './formal-review-segments.js';
 import {reviewFileBytes} from './implementation-capture.js';
 import {OwnerSourceTransportFailure} from './authority-source.js';
+import {SubscriptionInspectionError} from './formal-subscription.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import type {WorkIntegrationCriteria} from './project-work-integration-preview.js';
 import {readCaptureGapOriginals,readClosedAgyReplyWithoutJudgment,retainReturnedReviewLane} from './formal-capture-gap.js';
@@ -101,6 +102,13 @@ async function readSource(entry:FormalEntry,source:Source):Promise<FormalSource>
 const paths=(v:unknown,max:number)=>Array.isArray(v)&&v.length<=max&&new Set(v).size===v.length&&v.every(safeRelativePath);
 const automaticCheckLimit=360;
 
+// Source polls are due relative to the start of the preceding check. A
+// second full timer interval after a slow check wastes the remaining proof.
+export function sourceCheckDelay(interval:number,nextDueAt:string|null,now=Date.now()){
+ const due=nextDueAt?Date.parse(nextDueAt):NaN;
+ return Number.isFinite(due)?Math.max(1,Math.min(interval,due-now)):interval;
+}
+
 /** Only installation configuration selects source, adopted Issue and repair
  * boundaries. The browser chooses one option and an id, never permissions or
  * arbitrary paths. Reads never launch roles or resume an unknown native turn. */
@@ -176,10 +184,13 @@ export class FormalReviewControls{
   const nativeReviewClosed=r?.status==='needs_evidence'&&(!!r.expiredDualCloseoutSha256||!!r.unsentPeerCloseoutSha256||
     ['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing','native_model_cyber_policy_refused','native_model_refused'].includes(s.captureGap?.reason));
   return {id:s.request.id,operation:s.operation,entry:s.request.entry,...(formalPeer?{formalPeer}:{}),...(formalPeerIsAgy(s.request)?{formalPeerCompany:'Google',formalPeerModel:s.request.aiSelections.verifier_impact.model}:{}),...(criteria?{criteriaSha256:hash(canonical(criteria))}:{}),...(s.projectCriteriaStatus?{projectCriteriaStatus:s.projectCriteriaStatus}:{}),...(materialStatus?{materialStatus}:{}),...(s.request.candidateMaterialOnly?{candidateMaterialOnly:true,candidateCancelling:s.candidateCancelling,candidateMaterialChanged:!r?.superseded&&r?.stale?.materialPacket===s.packet}:{}),round:s.request.round,executionRound:s.executionRound,previousOperation:s.request.previousOperation,item:s.item,candidate:s.request.candidate,
+   ...(s.existingCredits?{existingCreditUse:'through-first-tested-fix'}:{}),
    ...(s.request.nativePrimaryWorkspace?{reviewExecution:s.request.nativePrimaryWorkspace.restriction??'inherit'}:{}),
    phase:s.fixWorkspaceRelease&&!s.fixWorkspaceReleased?'workspace_release_pending':r?.status??s.phase,
-   detail:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
+   detail:s.canResumeReviewPage&&s.detail?.reason==='executor_rpc_error'&&s.closedBeforeReport?
+     {...s.detail,reason:'formal_peer_history_login_required'}:s.fixWorkspaceReleased||nativeReviewClosed?(r?.reason?{reason:r.reason}:null):s.detail,stopped:s.stopped,
    ...(nativeCommand?{nativeCommand}:{}),canCloseEndedFix:s.canCheckEndedFix&&!controllerActive,canCheckInterruptedReview:!controllerActive&&!s.terminal&&(s.canCheckInterruptedReview||['formal_original_native_turn_interrupted','formal_original_native_input_unsent','formal_agy_permission_interrupted','formal_agy_prompt_interrupted','formal_agy_response_format_invalid','formal_agy_response_missing'].includes(s.captureGap?.reason)),
+   canResumeInterruptedFix:!controllerActive&&s.canResumeInterruptedFix&&!this.hosts.get(s.operation)?.ownsDual(),
    canResumePreparedTest:!controllerActive&&s.canResumePreparedTest,
    canOpenVerifiedRepair:!controllerActive&&s.canOpenVerifiedRepair,
    ...(s.priorReview?{priorReview:{status:s.priorReview.status,batchSha256:s.priorReview.batchSha256,exchangeRounds:s.priorReview.exchangeRounds}}:{}),
@@ -1220,8 +1231,11 @@ export class FormalReviewControls{
    }
    const nativePeer=workflowReview&&(agy||config.executionKind!=='fixture'&&
      (aiSelections?.verifier_impact?.tool==='kimi'||peerMode&&projectFiles))?{nativePeerWorkspace:true as const,...(agy?{agyResponseHeader:2 as const,agyLocalEvidence:true as const}:{})}:{};
-   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary}));
-   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary};
+   // Only newly registered operations opt in. Old plans and their original
+   // inputs must remain byte-for-byte reproducible on resume.
+   const reviewPolicy=workflowReview?{stagedAcceptance:true as const,focusedVerification:true as const}:{};
+   const workSha256=hash(canonical({materialSha256:material.sha256,configSha256:entry.config.sha256,prompts,project,authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary,...reviewPolicy}));
+   const request:FormalFrozenRequest={kind:'tongxu-formal-pr-review',id:requestId,entry:id,item:selected.id,round,previousOperation:published?.operation??null,candidate,executionKind:config.executionKind??'native_capture',workSha256,directory,material,...(material.reviewPages?{pageQueue:currentReviewPageQueue}:{}),config,configRef:entry.config,prompts,project,authorization,budgets:entry.budgets,aiSelections,...(workflowReview?{workflowReview}:{}),...(this.workbenchProject?{workbenchProject:this.workbenchProject}:{}),...(projectWork?{projectWork}:{}),...(projectCombination!==undefined?{projectCombination}:{}),...(supplementVerification?{supplementVerification}:{}),...projectWorkTests,...historicalInput,...(peerMode?{peerMode}:{}),...(effectiveSystems?{effectiveSystems}:{}),...nativePeer,...nativePrimary,...reviewPolicy};
    if(projectWorkTest&&published&&!historicalWorkRevalidation)await verifiedFormalWorkTests(projectWorkTest,projectWorkVerification,candidate.H,adoptedSupplements,fixed.workspace,published.request.project);
    const workCheck=projectCombination?(await this.checkWorkTest(projectCombination,project,projectWorkTest,undefined,dual)).check:undefined;
    const registered=records.register('fr-'+hash(canonical([id,requestId,round])).slice(0,60),selected.id,request,published?selected.currentPacket:undefined,explicit,checkHistoricalTest,workCheck);return this.public(registered);
@@ -1265,14 +1279,15 @@ export class FormalReviewControls{
   if(this.readOriginal!==readSource)return run();
   const {pr}=host.q.formalDeliveryAnchor(source.item);
   const sourceInterval=Math.floor(host.q.events().configurationFor(pr).pollIntervalMs/2);
-  const watch=(interval:number,read:()=>Promise<unknown>)=>{
+  const watch=(interval:number,read:()=>Promise<unknown>,nextDelay?:()=>number)=>{
    let timer:ReturnType<typeof setTimeout>|undefined,active:Promise<void>|undefined,finished=false;
    const schedule=(delay=interval)=>{
     if(finished)return;
     timer=setTimeout(()=>{
      active=Promise.resolve().then(()=>{
-      if(!host.q.formalReviews().state(host.operation).stopped)return read();
-     }).then(()=>schedule(),error=>{
+      if(host.q.formalReviews().state(host.operation).stopped){finished=true;return;}
+      return read();
+     }).then(()=>schedule(nextDelay?.()??interval),error=>{
       // A full observation interval after the two failed GETs could consume
       // the remaining grant freshness. Retry only the failed reader.
       schedule(error instanceof OwnerSourceTransportFailure?Math.min(15000,Math.ceil(interval/4)):interval);
@@ -1290,7 +1305,16 @@ export class FormalReviewControls{
   // The two reads age independently. A slow PR scan must not delay the next
   // Owner read, and neither reader overlaps its own preceding check.
   const stopOwner=watch(host.ownerObservationInterval(),()=>host.renewOwnerSources());
-  const stopSource=watch(sourceInterval,()=>sourceTick(source.store,false,{items:[source.item],prs:[pr]}));
+  let nextDue:string|null=null;
+  const stopSource=watch(sourceInterval,async()=>{
+    const result=await sourceTick(source.store,false,{items:[source.item],prs:[pr],
+      formalFixRunning:()=>{
+        const s=host.q.formalReviews().state(host.operation);
+        return !s.stopped&&!s.terminal&&s.executionRound===host.round&&s.stages.some((r:Row)=>
+          r.stage.key==='round-'+host.round+'/fix'&&r.dispatched&&!r.returned);
+      }});
+    nextDue=result.state.subjects.find(s=>s.pr===pr)?.nextDueAt??null;
+  },()=>sourceCheckDelay(sourceInterval,nextDue));
   try{return await run();}
   finally{await Promise.all([stopOwner(),stopSource()]);}
  }
@@ -1477,6 +1501,11 @@ export class FormalReviewControls{
     }
     if(state.terminal||state.stopped&&!state.captureGap)return state;
     let host=this.hosts.get(operation);
+    if(state.canResumeInterruptedFix&&!host){
+      const resume=this.makeHost(q,operation,state,entry,source);
+      this.hosts.set(operation,resume);
+      return await this.whileCheckingSource(resume,source,()=>resume.resumeInterruptedFix());
+    }
     if(state.request.workflowReview&&!state.captureGap&&!host?.ownsDual()&&
        state.stages.some((stage:Row)=>stage.stage.role==='fix'&&stage.dispatched))
      throw new Error('formal_fix_original_effect_unverified');
@@ -1485,6 +1514,7 @@ export class FormalReviewControls{
      this.hosts.set(operation,host);
     }
     if(state.captureGap)return await host.finishCaptureGap();
+    host.retrySubscription();
     const closed=state.request.workflowReview?null:await host.settleRejectedReview();
     if(closed)return closed;
     try{
@@ -1507,7 +1537,10 @@ export class FormalReviewControls{
    const invalid=state.canCheckInvalidAgy||['formal_agy_response_format_invalid','formal_agy_response_missing'].includes(state.captureGap?.reason);
    const missing=['external_cli_final_missing','formal_agy_response_missing'].includes(state.detail?.reason)||
      state.captureGap?.reason==='formal_agy_response_missing';
-   const displayed=state.canCloseExpiredDual?'owner_authorization_expired':state.canCloseUnsentPeer?'source_tick_controller_active':
+   // Keep the original interrupted or unsent stage eligible for inspection.
+   // The page shows both its original reason and the separate billing failure.
+   const blockedInspection=error instanceof SubscriptionInspectionError&&state.canResumeReviewPage&&!state.stopped;
+   const displayed=blockedInspection?state.detail.reason:state.canCloseExpiredDual?'owner_authorization_expired':state.canCloseUnsentPeer?'source_tick_controller_active':
      state.canCloseSourceInterruptedReview?state.detail.reason:refusalReason??(invalid?(missing?'formal_agy_response_missing':'formal_agy_response_format_invalid'):reason);
    records.progress(operation,'waiting',{reason:displayed,
     ...(displayed!==reason?{closeoutReason:reason}:{}),

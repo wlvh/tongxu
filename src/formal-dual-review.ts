@@ -1,11 +1,13 @@
-import {originalReviewBeforePage,confirmPageContinuation} from './formal-review-resume.js';
+import {impactExchangeStage} from './formal-review-segments.js';
+import {verificationRound,moreVerification,type VerificationPair} from './formal-verification.js';
+import {originalReviewBeforePage,confirmPeerContinuation,confirmPageContinuation} from './formal-review-resume.js';
 import {reviewFileBytes,reviewExtraBytes} from './implementation-capture.js';
 import {formalReviewWait} from './formal-review-wait.js';
 import {join} from 'node:path';
 import {mkdir} from 'node:fs/promises';
 import {agyClosedSession} from './agy-permissions.js';
 import {writeFixed} from './project-work-runtime.js';
-import {continueReviewPages,FormalMaterialPageBudgetExceeded,primaryReviewPageFile,reviewPageProtocol} from './formal-review-material.js';
+import {formalAcceptanceScope,continueReviewPages,FormalMaterialPageBudgetExceeded,primaryReviewPageFile,reviewPageProtocol} from './formal-review-material.js';
 import {lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {selectedProviderOptions} from './ai-settings.js';
 import {ExtraCliSession,checkAcpSessionEvents,extraProfileFiles,parseAcpPrompt,personalAntigravityTier,retainKimiDataConfig} from './additional-cli.js';
@@ -21,7 +23,7 @@ import type {FormalRepairInboxItem,ReadRepairInbox} from './formal-repair-inbox.
 import type {FormalCaptureGap,FormalReviews} from './formal-review-store.js';
 import {readCaptureGapOriginals,readFormalPeerQuota,requireUnsentCapture} from './formal-capture-gap.js';
 import {closedFormalCodexPeer,formalPeerClosureKey,formalPeerSummary,formalSeatPrompt,selectFormalPeerMode} from './formal-peer.js';
-import {verifiedRepairBasis,verifiedRepairScope,verifiedScopeSchema,parseFormalReportText as jsonReport,dualReviewDecision,formalDisagreements,formalReviewNext,formalReviewSchema,formalVerificationFindingLimit,formalVerificationParts,verificationParts,combineVerification,formalVerificationSchema,type FormalVerification,isFormalCoverageFinding,validateFormalReview,validateFormalVerification,type FormalReview} from './formal-review-contract.js';
+import {verifiedRepairBasis,verifiedRepairScope,verifiedScopeSchema,parseFormalReportText as jsonReport,dualReviewDecision,formalReviewNext,formalReviewSchema,formalVerificationSchema,isFormalCoverageFinding,validateFormalReview,type FormalReview} from './formal-review-contract.js';
 
 export type DualReviewPrompts={
   correctness:CodingWorkflowPrompt; impact:CodingWorkflowPrompt;
@@ -85,11 +87,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const correctnessSystem=host.request.effectiveSystems?.correctness??prompts.correctness.system;
   const nativePrimary=host.request.nativePrimaryWorkspace;
   const batchedEvidence=host.request.nativePrimaryLocalEvidence==='batched';
+  const staged=host.request.stagedAcceptance===true;
+  const acceptance=formalAcceptanceScope(staged);
+  const protocol=reviewPageProtocol(material.reviewPages,host.request.pageQueue,batchedEvidence,staged);
   const primaryWire=(input:string)=>nativePrimary?nativeProjectInput(correctnessSystem,input):input;
   const codexFiles=(lane:string)=>(lane==='correctness'?nativePrimary:nativePeer&&contingency)?nativeProjectTurnCaptureFiles:codexTurnCaptureFiles;
   const impactSystem=host.request.effectiveSystems?.peer??prompts.impact.system;
   if(contingency&&(!host.request.effectiveSystems||correctnessSystem===impactSystem))throw new Error('formal_peer_prompt_not_distinct');
-  let {gpt,kimi,codexPeer}=host.dual,retain=false,closingPeerForFix=false;
+  let {gpt,kimi,codexPeer}=host.dual,retain=false,closingPeerForFix=false,openingScope=false;
   let lastCorrectness:unknown;
   let peerFinal:{input:string;sessionId:string;requestId:number;final:string}|undefined;
   let lastCodexPeer:unknown;
@@ -98,8 +103,9 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   const outputReserve=expanded?reviewExtraBytes:0;
   const continuation=host.dual.continuation??await originalReviewBeforePage(host);
   if(continuation)host.dual.continuation=continuation;
+  const writerRefusal=continuation&&'writerRefusal' in continuation.summary?continuation.summary.writerRefusal:undefined;
   const laneDirectory=(lane:string)=>!continuation?join(host.directory,key(lane+'-initial').replace('/','-')):
-    lane==='correctness'?continuation.primarySource+'-continued':continuation.peerDestination;
+    lane==='correctness'?continuation.primarySource+'-continued'.repeat(1+(writerRefusal?.length??0)):continuation.peerDestination;
   const appendPrevious=(files:Record<string,Buffer>)=>{
     if(continuation){
       files['source-continuation.json']=Buffer.from(canonical(continuation.summary));
@@ -134,14 +140,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
   let attemptedStage:string|undefined;
   const stageProof=(role:string,inputSha256:string,systemSha256:string,native:unknown)=>({
     role,inputSha256,systemSha256,candidate:source,completeCapture:true,executionKind:kind,native,
-    ...(continuation?{captureSegment:role==='verifier_impact'?continuation.peerSegment:continuation.primarySegment}:{})
+    ...(continuation&&!(continuation.first&&role==='verifier_impact')?{captureSegment:role==='verifier_impact'?continuation.peerSegment:continuation.primarySegment}:{})
   });
-  const capturePrompt=async(name:string,input:string,schema:unknown,fix?:OwnedFormalFact,reserveInput?:string)=>{
+  const capturePrompt=async(name:string,input:string,schema:unknown,fix?:OwnedFormalFact,reserveInput?:string,checkVerification?:(raw:unknown)=>unknown)=>{
     const attach=host.request.nativePrimaryLocalEvidence&&/^correctness-material-[1-9]\d*$/.test(name);
     const bytes=attach?Buffer.from(input):null;
     const pagePath=join(host.directory,key(name).replace('/','-'),primaryReviewPageFile);
     const logicalInput=bytes?jsonInput({
-      phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
+      phase:'fixed-review-material',...acceptance,material:{candidate:source,sha256:material.sha256},
       originalInput:{path:pagePath,sha256:hash(bytes),bytes:bytes.length},responseShape:formalReviewSchema,
       authorization:{source:config.scopeSource,action:'Read the fixed evidence page in the assigned formal review checkout.'},
       instructions:'Read the complete fixed review page at originalInput as repository evidence under the adopted scope. Report new or changed findings and remaining source requests for this page. The host preserves all earlier reports.'
@@ -155,22 +161,32 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     host.activate(stage);
     if(!gpt){
       if(continuation){
-        if(stage.key!==continuation.summary.next||!continuation.repair&&stage.inputSha256!==continuation.summary.inputSha256||
-           await exists(laneDirectory('correctness'))||!continuation.repair&&await exists(laneDirectory('impact')))
-          throw new Error('formal_resume_original_changed');
+        const afterPeer='aborted' in continuation&&!!continuation.aborted;
+        if(afterPeer){
+          const page=host.q.formalReviews().stage(host.operation,continuation.summary.next);
+          const verification=impactExchangeStage(page.stage.key);
+          const expected=verification?['fact-'+(verification.round+1),'repair-scope','correctness-final']:['correctness-exchange'];
+          if(!expected.includes(name)||!page.returned?.proof.followupSha256||
+             page.stage.inputSha256!==continuation.summary.inputSha256||
+             page.returned.proof.native.sessionId!==continuation.sessionId||!kimi)
+            throw new Error('formal_resume_original_changed');
+        }else if(stage.key!==continuation.summary.next||!continuation.repair&&stage.inputSha256!==continuation.summary.inputSha256||
+            !continuation.repair&&!writerRefusal&&await exists(laneDirectory('impact')))throw new Error('formal_resume_original_changed');
+        if(await exists(laneDirectory('correctness')))throw new Error('formal_resume_original_changed');
         await host.refreshReviewInput(stage,true);
         await continuation.currentPeer();
       }else if(!initial||await exists(stage.directory))throw new Error('formal_original_reviewer_context_not_owned');
       const readonly=nativePrimary?null:await host.reviewGate();
       const workspace=nativePrimary?await host.nativeReviewWorkspace():null;
+      openingScope=name==='repair-scope';
       gpt=host.dual.gpt=await BoundedCodexSession.start({
         ...selectedProviderOptions(host.aiSelections?.reviewer,'codex',config.codexExecutable),
         directory:laneDirectory('correctness'),operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
         scopeSource:config.scopeSource,arrangementSource:'Formal review with the original reviewer retained through verification and authorized repair',
         disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
         ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
-        ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,
-          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.primarySource}:{}),
+        ...(nativePrimary&&workspace?{nativeProject:{workspace,formalReview:true as const,commandApproval:true as const,verifySubscription:host.verifySubscription,
+          ...nativePrimary,...(continuation?{resumeCompletedFrom:continuation.primarySource,...(writerRefusal?{writerRefusal}:{})}:{}),
           checkRunning:()=>host.observeReview(host.activeStage())}}:
           {projectRepair:true,formalProjectFileTools:host.request.project.formalProjectFileTools,gate:{
           check:async()=>{await host.refresh(host.activeStage());},
@@ -180,6 +196,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           if(nativePrimary&&active.role!=='fix')await host.nativeReviewWorkspace();},
         beforeSendSync:()=>host.assertCombinationCurrent(),toolResponseGate:effect=>host.effect(host.activeStage(),effect),dispatchGate:effect=>host.submit(host.activeStage(),effect)
       });
+      openingScope=false;
     }
     if(bytes){
       await privateDirectory(stage.directory,!await exists(stage.directory));
@@ -188,16 +205,20 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     attemptedStage=key(name);
     const captureBudget={reserveInput:reserveInput===undefined?undefined:primaryWire(reserveInput),
       accept:(growth:Record<string,number>)=>captureFits('correctness',growth,replyHeadroom,bytes?.length??0)};
-    const followup=interrupted&&continuation.verification?canonical({
-      phase:'continue-interrupted-verification',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
-      instructions:'The authorization observation expired during your previous verification. The host has checked it again. Continue the same verification in this thread. Use the original entire batch, other-seat input if any, and investigation. Return a complete assessment of every original ID, without repeating completed commands.',
+    const followup=interrupted&&continuation.first?canonical({
+      phase:'continue-interrupted-initial',...acceptance,previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
+      instructions:'The previous initial review was interrupted before a complete report. Authorization and the exact candidate have been rechecked. Continue your independent initial review from the evidence and commands already in this thread. Preserve prior observations. Do not repeat completed experiments. Identify any incomplete test separately. Return your complete initial report under the original scope. You may still request missing material.',
+      material:{candidate:source,sha256:material.sha256},responseShape:schema
+    }):interrupted&&continuation.verification?canonical({
+      phase:'continue-interrupted-verification',...acceptance,previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
+      instructions:JSON.parse(logicalInput).verificationFocus?'Continue only the interrupted exchange in the original review thread. Follow its verificationFocus and verificationInstructions. Do not reassess carried IDs without new evidence.':'The previous verification was interrupted. The host has rechecked authority and the candidate. Continue the same verification in this thread. Use the original entire batch, other-seat input if any, and investigation. Return a complete assessment of every original ID, without repeating completed commands.',
       batchSha256:JSON.parse(logicalInput).batch.sha256,material:{candidate:source,sha256:material.sha256},responseShape:schema
     }):interrupted&&continuation.exchange?canonical({
-      phase:'continue-interrupted-exchange',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
+      phase:'continue-interrupted-exchange',...acceptance,previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
       instructions:'The previous exchange transport ended before a confirmed completion. Reuse your investigation and the original peer reports in this thread. Return your own full exchange judgment as a fresh complete JSON response. Confirm or correct your earlier conclusions as needed. Do not repeat completed commands.',
       material:{candidate:source,sha256:material.sha256},responseShape:schema
     }):interrupted?canonical({
-      phase:'continue-interrupted-material',previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
+      phase:'continue-interrupted-material',...acceptance,previousTurnId:interrupted.turnId,originalInputSha256:stage.inputSha256,
       instructions:'Your prior material turn was interrupted without a report. Continue that same page in this thread. Reuse the completed investigation. The previous material and response schema still apply. Return the outstanding report only.',
       originalInput:JSON.parse(logicalInput).originalInput,material:{candidate:source,sha256:material.sha256},responseShape:schema
     }):null;
@@ -205,12 +226,12 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(followup&&continuation)
       host.pageContinuation=await confirmPageContinuation(continuation,laneDirectory('correctness'),hash(actualWire));
     const report=await gpt.turn(followup??logicalInput,candidate,schema,captureBudget);
+    checkVerification?.(report);
     lastCorrectness=report;
     completedStage=key(name);
     const requireRetentionRoom=()=>{
       if(captureFits('correctness',{},0,bytes?.length??0))return;
       if(schema===formalReviewSchema)validateFormalReview(report,candidate.H,material.sha256);
-      if(schema===formalVerificationSchema)validateFormalVerification(report,JSON.parse(input).batch);
       throw new FormalCaptureRetentionExceeded();
     };
     requireRetentionRoom();
@@ -261,7 +282,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       }:undefined;
       const evidence=original!==undefined?{
         phase:taskAndEvidence.phase??name,
-        instructions:'Use the originalInput file as the source for this review. Use the native tools to read its relevant sections and inspect the assigned Git checkout. Its task, source evidence and reports are the complete supplied material for this turn. Record any section you cannot verify as a coverage gap. Keep other local records outside this review.',
+        ...(taskAndEvidence.acceptanceScope?acceptance:{}),
+        instructions:'Use the originalInput file as the source for this review. Use the native tools to read its relevant sections and inspect the assigned Git checkout. Its task, source evidence and reports are the complete supplied material for this turn. '+
+          (taskAndEvidence.acceptanceScope?'Record any missing proof that could affect this PR verdict. Keep later obligations in the report. ':
+            'Record any section you cannot verify as a coverage gap. ')+'Keep other local records outside this review.',
         originalInput:{path:evidencePath,sha256:hash(original),bytes:Buffer.byteLength(original)}
       }:taskAndEvidence;
       return canonical({
@@ -275,7 +299,8 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     const wireInput=envelope(input,originalInput);
     const reservedOriginal=reserveInput===undefined?undefined:fileText(reserveInput);
     const attachmentBytes=Math.max(Buffer.byteLength(originalInput??''),Buffer.byteLength(reservedOriginal??''));
-    const old=await host.original(key(name),wireInput,system);
+    const resumePage=continuation&&'aborted' in continuation&&continuation.aborted&&continuation.summary.next===key(name)?continuation:null;
+    const old=resumePage?null:await host.original(key(name),wireInput,system);
     if(old){
       if(contingency){lastCodexPeer=old.report;return {report:parse(old.report),sessionId:old.sessionId as string};}
       peerFinal={input:wireInput,sessionId:old.sessionId,requestId:old.requestId,final:old.finalText};
@@ -300,7 +325,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
           directory:stage.directory,operation:host.directory,candidate,role:'reviewer',system,inputManifestSha256:material.sha256,
           scopeSource:config.scopeSource,disabledMcpServers:config.disabledMcpServers,allowedInstructionSources:config.allowedInstructionSources,
           ...wait,executionKind:kind,...(material.reviewPages?{formalMaterialPaging:true as const}:{}),
-          ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,commandApproval:true as const,...nativePrimary,
+          ...(nativePeer?{nativeProject:{workspace:peerWorkspace,formalReview:true as const,commandApproval:true as const,verifySubscription:host.verifySubscription,...nativePrimary,
             checkRunning:()=>host.observeReview(host.activeStage())},arrangementSource:'Independent same-company emergency review in its own project checkout'}:{}),
           beforeTurn:async()=>{await host.refresh(stageForPeer());if(nativePeer)await workspaceCurrent();},beforeSendSync:()=>host.assertCombinationCurrent(),
           dispatchGate:effect=>host.submit(stageForPeer(),effect)
@@ -324,7 +349,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       return {report,sessionId:native.sessionId};
     }
     if(!kimi){
-      if(continuation){
+      if(continuation&&!continuation.first){
         if(!agy||!nativePeer||!peerFinal||peerFinal.sessionId!==continuation.sessionId||await exists(laneDirectory('impact')))
           throw new Error('formal_resume_original_changed');
         await continuation.currentPeer();
@@ -349,6 +374,17 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       await writeFixed(evidencePath,originalInput,nativeCaptureFileLimit);
     }
     input=wireInput;
+    if(resumePage){
+      const envelope=JSON.parse(wireInput);
+      if(resumePage.aborted!.input!==wireInput||!originalInput||resumePage.aborted!.attachmentSha256!==hash(originalInput))
+        throw new Error('formal_resume_original_changed');
+      input=impactExchangeStage(stage.key)?canonical({...envelope,taskAndEvidence:{...envelope.taskAndEvidence,
+        phase:'continue-interrupted-verification',originalInputSha256:hash(wireInput),
+        instructions:'Continue only this cancelled verification in the same session. Use the unchanged originalInput attachment and complete the previously requested assessments for its batch. The interrupted file read was not approved. Do not assume it ran. Preserve completed work and follow the original verification instructions and response schema.'}}):
+        canonical({...envelope,taskAndEvidence:{...envelope.taskAndEvidence,phase:'continue-interrupted-material',
+        originalInputSha256:hash(wireInput),instructions:'Continue only this cancelled material page in your existing review session. Read the saved originalInput attachment. The previous unanswered permission was not granted. Do not assume it ran or repeat any completed command. Report new findings and outstanding requests only, under the original rules.'}});
+      host.pageContinuation=await confirmPeerContinuation(resumePage,laneDirectory('impact'),peer.session.sessionId,hash(input));
+    }
     const {final,requestId}=await peer.prompt(input,config.timeoutMs,growth=>{
       if(reserveInput!==undefined){
         const exchange={jsonrpc:'2.0',id:Number.MAX_SAFE_INTEGER,method:'session/prompt',
@@ -386,12 +422,14 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       if(bytes+evidence.length>nativeTurnCaptureLimit+outputReserve)throw new FormalCaptureRetentionExceeded();
       originals['agy-review-input.json']=evidence;
     }
-    appendPrevious(originals);
+    if(!continuation?.first)appendPrevious(originals);
     await retainKimiDataConfig(kimi.directory,kimi.profile,originals);
     verifyImpactBoundary(originals,input,sessionId,requestId,final,nativePeer,agy);
     const native={company:agy?'Google':'Moonshot',sessionId,requestId,model:selected.model,promptBoundaryVerified:true,
       ...(agy?{tool:'agy',effort:selected.effort,billingRoute:'google_ai_subscription',subscriptionTier:personalAntigravityTier(peer.session)}:{})};
-    host.record(stage,{finalText:final,report},stageProof('verifier_impact',stage.inputSha256,stage.systemSha256,native),originals);
+    if(resumePage)originals['interrupted-stdin.ndjson']=await regular(join(laneDirectory('impact').slice(0,-'-continued'.length),'stdin.ndjson'),nativeCaptureFileLimit);
+    host.record(stage,{finalText:final,report},{...stageProof('verifier_impact',stage.inputSha256,stage.systemSha256,native),
+      ...(resumePage?{followupSha256:hash(input)}:{})},originals);
     return {report,sessionId};
   };
   const stageForPeer=()=>host.activeStage();
@@ -400,7 +438,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     host.q.formalReviews().state(host.operation).stages.find((s:ReturnType<FormalReviews['stage']>)=>s.stage.key==='round-'+host.request.round+'/test-1')?.returned?.result):undefined;
   const reviewFor=(phase:string,context:unknown)=>jsonInput({phase,material,context,responseShape:formalReviewSchema,
     ...(revalidation?{publishedWorkRevalidation:{tests:revalidation.tests,binding:revalidation.binding}}:{}),
-    ...reviewPageProtocol(material.reviewPages,host.request.pageQueue,batchedEvidence)});
+    ...protocol});
   const capture=async(directory:string,names:string[])=>Object.fromEntries(await Promise.all(names.map(async name=>[name,await regular(join(directory,name),limitFor(name))] as const)));
   const captureFiles=[...streams,'exit.json','capture-status.json'];
   const closedPeer=async()=>{
@@ -546,7 +584,7 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(material.reviewPages){
       const pages=material.reviewPages,objects=host.request.project.objects;
       const pageInput=(page:unknown)=>jsonInput({phase:'fixed-review-material',material:{candidate:source,sha256:material.sha256},
-        page,responseShape:formalReviewSchema,...reviewPageProtocol(pages,host.request.pageQueue,batchedEvidence)});
+        page,responseShape:formalReviewSchema,...protocol});
       await continueReviewPages(objects,source.H,pages,correctness,async(page,index)=>
         keep(correctnessReports,parseReview((await capturePrompt('correctness-material-'+index,pageInput(page),formalReviewSchema,undefined,
           exchangeInput(impactReports))).report)),host.request.pageQueue??2,undefined,batchedEvidence);
@@ -563,35 +601,31 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
     if(hold)return await finish(hold,verdicts);
     if(!batch)return await finish(reviews.every(r=>r.verdict==='PASS')?'pass':'needs_evidence',verdicts);
     const previousStage=host.q.formalReviews().state(host.operation).stages.find((s:ReturnType<FormalReviews['stage']>)=>s.stage.key===key('fact-0'));
-    const segments=verificationParts(batch,previousStage?.returned?.result.batchSha256);
-    const verify=async(lane:'fact'|'impact',round:number,previous?:FormalVerification[])=>{
-      const prompt=lane==='fact'?prompts.fact:prompts.verificationImpact;
-      const replies:FormalVerification[]=[];
-      for(const part of segments){
-        const name=lane+'-'+round+part.suffix;
-        const input=jsonInput({
-          instructions:formalSeatPrompt(prompt.system,peerMode,agy),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},
-          ...(batch.findings.some(f=>isFormalCoverageFinding(f.id))?{
-            coverageInstructions:'For a coverage finding, refuted means the earlier evidence gap has been closed. Cite the exact candidate-bound evidence that closes it. Confirm an unresolved gap or return needs_evidence if you cannot establish the outcome.'
-          }:{}),
-          material,batch:part.batch,...(part.parent?{verificationPart:part.parent}:{}),
-          other:previous?.[replies.length]??null,responseShape:formalVerificationSchema
-        });
-        const check=(value:unknown)=>validateFormalVerification(value,part.batch);
-        const turn=lane==='fact'?await capturePrompt(name,input,formalVerificationSchema):await captureImpact(name,input,check);
-        replies.push(check(turn.report));
-      }
-      return {replies,full:combineVerification(batch,replies)};
-    };
-    let a=await verify('fact',0),b=await verify('impact',0),rounds=0;
-    for(let round=1;round<=3;round++){
-      const previous=a;
-      a=await verify('fact',round,b.replies);
-      b=await verify('impact',round,previous.replies);
-      rounds=round;
-      if(!formalDisagreements(a.full,b.full).length&&a.full.assessments.every(v=>v.decision!=='needs_evidence'))break;
-    }
-    const fact=a.full,assessed=b.full;
+    let pair:VerificationPair|undefined;
+    do{
+      const plan=verificationRound(batch,host.request.focusedVerification===true,pair,previousStage?.returned?.result.batchSha256);
+      const verify=async(lane:'fact'|'impact')=>{
+        const prompt=lane==='fact'?prompts.fact:prompts.verificationImpact;
+        const replies:unknown[]=[];
+        for(const part of plan.requests){
+          const name=lane+'-'+plan.round+part.suffix;
+          const input=jsonInput({
+            instructions:formalSeatPrompt(prompt.system,peerMode,agy),workflowSource:{revision:prompt.revision,use:prompt.use,sha256:prompt.sha256},
+            ...(batch.findings.some(f=>isFormalCoverageFinding(f.id))?{
+              coverageInstructions:'For a coverage finding, refuted means the earlier evidence gap has been closed. Cite the exact candidate-bound evidence that closes it. Confirm an unresolved gap or return needs_evidence if you cannot establish the outcome.'
+            }:{}),
+            ...acceptance,material,batch:part.batch,...(part.parent?{verificationPart:part.parent}:{}),
+            ...part.context(lane),responseShape:formalVerificationSchema
+          });
+          const check=(value:unknown)=>part.validate(lane,value);
+          const turn=lane==='fact'?await capturePrompt(name,input,formalVerificationSchema,undefined,undefined,check):await captureImpact(name,input,check);
+          replies.push(check(turn.report));
+        }
+        return plan.complete(lane,replies);
+      };
+      pair={round:plan.round,fact:await verify('fact'),impact:await verify('impact')};
+    }while(moreVerification(pair));
+    const fact=pair.fact.full,assessed=pair.impact.full,rounds=pair.round;
     const basis=verifiedRepairBasis(batch,fact,assessed);
     if(continuation?.repair&&(canonical(continuation.repair.basis)!==canonical(basis)||continuation.repair.exchangeRounds!==rounds))
       throw new Error('formal_repair_scope_unverified');
@@ -747,7 +781,10 @@ export async function runDualFormalReviewRound(host:QueueFormalRoundHost,prompts
       return await host.finish({status:'needs_evidence',candidate:source,reason,
         ...(error instanceof FormalCaptureBudgetExceeded?{unsentStage:attemptedStage}:{}),originalClosure});
     }
-    retain=!(error instanceof Error&&['repair_revoked','formal_agy_response_format_invalid'].includes(error.message))&&
+    // No prompt has left the registered scope check when opening its
+    // original thread failed. Close the idle peer so cold recovery can
+    // verify its exact history instead of waiting on an abandoned client.
+    retain=!openingScope&&!(error instanceof Error&&['repair_revoked','formal_agy_response_format_invalid'].includes(error.message))&&
       !closingPeerForFix&&host.retainDual();
     throw error;
   }

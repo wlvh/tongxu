@@ -238,3 +238,18 @@ test('emergency Codex peer is identified in preparation, waiting and the retaine
  assert.match(element('report-body').textContent,/OpenAI 第二席 · 临时应急 · 同公司不同提示/);
  assert.doesNotMatch(element('report-body').textContent,/Moonshot/);
 });
+
+test('a subscription check distinguishes a missing cap from a different account after refresh',async()=>{
+ const f=await ui();
+ for(const [reason,message] of [
+   ['formal_subscription_no_credit_limit',/暂停发送.*已有点数/],
+   ['formal_subscription_route_changed',/计费账号.*地址.*未切换/],
+   ['formal_subscription_original_unverified',/原费用凭据.*未发送/]
+ ] as const){
+   const action=f.run("formalWork('entry','start','original')");
+   f.calls.at(-1).resolve({ok:false,json:async()=>({error:reason})});
+   await action;
+   assert.match(f.run('formalData().error'),message);
+   assert.equal(f.run('formalData().pending'),false);
+ }
+});
